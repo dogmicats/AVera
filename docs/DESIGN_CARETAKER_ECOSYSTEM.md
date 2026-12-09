@@ -41,19 +41,39 @@
    - **第一级 · 人类一键可执行解法（Actionable Fix）**：每条故障强制提供具体操作按钮而非冷冰冰错误码——如 `[打开代理设置测通]`、`[粘贴更新站点 Cookie]`、`[切备用源重跑]`、`[打开收件箱手改番号]`；
    - **第二级 · 一键交由 AI 排查（MCP Diagnostic Handoff）**：针对站点大改版、复杂规则冲突或外部脚本异常，每条故障提供 **`[复制脱敏诊断包 / 通过 MCP 交给 AI 排查]`**——自动打包结构化错误摘要、脱敏日志片段（严格剔除一切 Token/Cookie/Key）、当前相关配置与最近成功快照；用户直接对连着 AVera MCP 的外部 AI 说一句“把管家标红的故障查一下并修配置”，AI 即可通过 MCP 诊断、调整并 Dry-Run 验证恢复。
 
+### 1.5 新片入库全自动飞轮（Auto-Ingest Flywheel：新片优先直通车 + 老库闲时游标）
+为避免“新下载影片要干等夜间游标转完万级老库才能刮削、找字幕、分章节”，AVera 将**「新片入库优先通道（`server/ingest/pipeline.py`）」**与**「存量老库闲时补全（Caretaker Nightly）」**解耦并形成完整自动化闭环：
+
+1. **自动发现新片（分盘防风控）**：
+   - **本地物理库（`is_cloud_mount=0`）**：后台定时轻量增量扫库（默认每 10 分钟按目录 `mtime` 差量检测，跨 Docker/SMB/Windows 稳定，支持每库自定义间隔或关闭）；
+   - **网盘/挂载库（`is_cloud_mount=1` / `.strm`）**：严禁高频轮询，默认低频定时（或仅手动）+ 提供精准唤醒 Webhook `POST /api/v1/libraries/{library_key}/notify`（供下载器/外部脚本新片落盘时单目录触发）。
+2. **四棒分级自动流水线（每棒独立可配 `immediate | night_only | off`，全异步不阻塞扫库）**：
+   - **第 1 棒 · 入库分流与秒级 Tier 0 刮削**：已有 NFO 秒吸收并标 `tier0_status='complete'`；无 NFO 裸视频标 `tier0_status='pending_scrape'`，标准番号立刻异步跑 **Tier 0 刮削**（3 秒出封面/标题/演员，失败进分诊收件箱），脏命名（`is_non_standard=1`）直接自动入分诊收件箱；同步触发插件事件 `on_ingest` / `on_scrape_done`、自动调用 `pool.reconcile_fulfilled()` 核销订阅池心愿并继承备注、检测同番号新旧版本自动标出洗版候选，若该非只读本地库显式开启 `organizer.enabled=1 && auto_on_tier0=1` 则自动执行规范命名整理；
+   - **第 2 棒 · 零成本即时预热（0 Token）**：秒级提取 OKLCH 动态色卡、128KB 图片尺寸探针与 `banner_ok` 标志、关联同目录外挂字幕；本地物理库 MKV/MP4 自动 1 秒无损抽内嵌软字幕文本（网盘库严禁抽轨）；
+   - **第 3 棒 · 自动字幕寻源**：若仍无可用字幕，优先走内置 **`xunlei`（迅雷）+ `javzimu`** 择优拉取（v3 ≥ 75 落库）；`-C` 硬字幕影片自动标 `analysis_only=1`（仅供剧情拆解防重影）；
+   - **第 4 棒 · 受预算与 7 道保险丝保护的 AI 自动加工**：
+     - 标题/简介仍含日文 → 自动排队 **LLM 补译**并刷新 `catalog_fts`；
+     - 已有可用字幕（≥30 行）→ 自动排队 **LLM 剧情分章节（`analyze_chapters`）**生成秒级剧情时间线、AI 桥段标签与金句（**视觉轻小说故事模式仍保持点开再生成的懒加载**，绝不预跑烧 Token）；
+     - 同步把 `analyze_chapters` 正式接入自治管家 `ai_warmup` 夜间游标队列，逐步补全历史老片。
+3. **成果统一汇入战报卡片**：每日/每轮新片自动处理结果（新入库数、自动刮削数、补中字数、拆章节数、新发现洗版数、待人工确认数）统一收口在自治管家一级战报卡片与次级明细页，全程幂等、重启可续、绝不打扰用户。
+
 ---
 
 ## 2. 分来源订阅池（Subscription Pool）：与库存物理分离又实时联动
 
 明确回答“**想看清单（Wanted）与洗版候选从哪里来、又如何既不污染现有库存又能跟库存联动**”——AVera 建立结构清晰的**「订阅池（Subscription Pool）」**，作为全部“尚未入库或待升级候选”的统一候车厅。
 
-### 2.1 池内分来源分区（Multi-Source Channels）
-订阅池按来源清晰分层管理，每个来源频道独立维护开关、拉取频率、过滤规则与计数统计：
-1. **演员追更雷达**：关注演员的新片预告、未入库新作与历史缺片（含多因子合集降噪与眼缘高亮）；
-2. **外部想看与片单导入**：经油猴浏览器伴侣单条拉入或**一键整页导入的 JavDB 想看/片单**；
-3. **RSS / 论坛推荐流**：接入外部资讯流、论坛影评流等通用订阅源；
-4. **洗版与破解升级源**：库内主动洗版巡检 + 外部破解/高码源插件（如个人接入的 LTX 破解流插件）推送的候选；
-5. **手动录入 / MCP 批量写入**。
+### 2.1 池内分来源分区与池级推送策略（Multi-Source Channels & Auto-Push vs Manual）
+订阅池支持 5 类内置来源频道与插件/用户自定义子池（如 `ltx_cracked`、`fav_actor_auto`），**每个池子独立维护开关、拉取频率、过滤规则、分发策略与计数统计**：
+1. **演员追更雷达**（`actor_radar`）：关注演员的新片预告、未入库新作与历史缺片（含多因子合集降噪与眼缘高亮）；
+2. **外部想看与片单导入**（`userscript_import`）：经油猴浏览器伴侣单条拉入或**一键整页导入的 JavDB 想看/片单**；
+3. **RSS / 论坛推荐流**（`rss_forum`）：接入外部资讯流、论坛影评流等通用订阅源；
+4. **洗版与破解升级源**（`quality_upgrade`）：库内主动洗版巡检 + 外部破解/高码源插件（如 LTX 破解流插件）推送的候选；
+5. **手动录入 / MCP 批量写入**（`manual_mcp`）及 **插件自定义子池**（如 `custom:<slug>`）。
+
+- **每个池子可独立配置两种分发模式（`dispatch_mode`）**：
+  - **`manual_review`（手动筛选 · 默认，适用于破解/论坛等海量候选池）**：条目停留在池内待选态，由用户通过**卡片墙多选批量勾选**或 **Y/N/S 极速滑卡**人工挑选，再决定哪些标记为「要 / 推送下游（如 115 插件）」、哪些划掉进永久墓碑；
+  - **`auto_push`（入池自动推送 · 适用于高信任池，如关注演员雷达或油猴亲手导的想看单）**：条目经库存去重、墓碑拦截与池级安全过滤（`auto_push_filters`：如屏蔽合集、单轮上限、可选要求“必须带磁力/ED2K 才自动推”）后，**自动流转为 `wanted` 并立刻触发 `on_wanted` 下游推送**（如自动提交 115 离线插件或写入 Wanted RSS），实现零人工二次点击。
 
 ### 2.2 与正式库存的「物理分离 + `canonical_key` 实时双向联动」契约
 1. **严格物理分离（绝不污染正式片库）**：
@@ -66,8 +86,9 @@
      - **`tombstoned`（已跳过/永久忽略）**：命中墓碑台账，永不再现。
 3. **下载入库后自动转正联动（闭环圆梦）**：
    - 一旦池中某条 `wanted` 或 `upgrade_available` 的影片真正落盘并被 AVera 扫描入库，系统按 `canonical_key` 自动触发转正：① 将订阅池条目流转为 `fulfilled（已入库）` 退出待选列表；② **自动把池中沉淀的网友原话评注（`ingest_note`）、来源标签（如 `网友推荐`）以及用户预置的收藏意向无损继承到正式影片详情页**。
-4. **池内双视图交互（卡片墙 + 极速滑卡 Triage 模式）**：
-   - 既支持按来源、状态（新片/可洗版/已选想看）以网格浏览，也支持一键切入**极速滑卡审片模式**（手机单手滑卡 / 桌面 `Y/N/S` 快捷键，详见 [DESIGN_DATA_SCRAPER.md](./DESIGN_DATA_SCRAPER.md) §8）批量清空大量新片或破解洗版候选。
+4. **池内双视图交互（卡片墙多选批量 + 极速滑卡 Triage 模式）**：
+   - 既支持按来源子池、状态（新片/可洗版/已选想看）以网格浏览，并支持**多选批量勾选（全选 / 框选 / 按条件勾选）后一键批量执行 `POST /api/v1/pool/items/batch-decide`**（批量「要并推送下游动作如 115 插件」/ 批量「忽略进永久墓碑」/ 批量「稍后」，逐条返回推送回执）；
+   - 也支持一键切入**极速滑卡审片模式**（手机单手滑卡 / 桌面 `Y/N/S` 快捷键，详见 [DESIGN_DATA_SCRAPER.md](./DESIGN_DATA_SCRAPER.md) §8）高速清空大量新片或破解洗版候选。
 
 ### 2.3 吸收实战血泪教训的 4 项原生防重与过滤硬能力
 针对传统订阅器“一条影评提 8 部只认 1 部、删了又被反复推回来、网友评价入库后看不见”的经典缺陷，订阅池摄入引擎天生内置：
@@ -121,9 +142,14 @@
 | **`Automations`（事件自动化）** | 响应 `on_ingest` / `on_scrape_done` / `on_favorite` / `on_wanted` / `on_watch_done` | 关注演员出高眼缘新片自动推通知或触发自定义流 |
 | **`Themes & Widgets`（外观与卡片）** | 扩展宝石色板与首页策展组件 | 社区自定义暗夜主题、定制统计卡片 |
 
-### 5.2 传播性与跨端零改造成本
+### 5.2 传播性、标准宿主 API 与跨端零改造成本
 - **订阅式插件市场**：支持粘贴 GitHub 仓库地址添加第三方插件源，一键安装、升级、停用与热重载；同时支持挂载外部本地目录 `/plugins` 加载不公开的个人私有插件。
-- **Schema 驱动五端自动渲染**：插件通过 `manifest.json` 声明配置表单 Schema 与动作挂载槽位，**服务端自动下发至 `capabilities`，五端统一用 AVera 同款暗夜液态玻璃控件渲染**——写一次服务端插件，五端同步生效，无需修改任何客户端代码。
+- **Schema 驱动五端自动渲染**：插件通过 `manifest.json` 声明配置表单 Schema（敏感凭据如 115 Cookie 标为 `"format": "password"` 只写不回显）与动作挂载槽位，**服务端自动下发至 `capabilities`，五端统一用 AVera 同款暗夜液态玻璃控件渲染**——写一次服务端插件，五端同步生效，无需修改任何客户端代码。
+- **统一插件宿主能力（`PluginHostAPI`）**：除基础 `register_action` 与 `on_event` 外，宿主直接向插件开放 4 项高频原子能力，让个人定制插件（如 LTX 抓取 + 115 离线推送）只需几十行代码即可闭环：
+  1. `api.ingest_pool(items, channel=...)`：写入订阅池并自动执行多番号拆分、库存画质对账、墓碑去重及池级 `auto_push` 触发；
+  2. `api.register_schedule(job_id, fn, sla_minutes=..., schedule_mode=...)`：将插件定时任务直接挂入自治管家调度与 SLA 看门狗；
+  3. `api.get_http_client(channel="scraper_proxy")`：直接复用 AVera 四通道分流代理，插件无需重复维护代理配置；
+  4. `api.get_resources(canonical_key)`：一键获取该影片已嗅探到的优选磁力/ED2K 列表，方便动作插件直接推送给 115 / 下载器。
 
 ### 5.3 如何优雅协助有“强烈个人自动化脚本”的高阶用户？
 对于极度个性化、不便也不应写死进主仓的外部私有脚本（例如私有论坛桥、115 定制洗版链路、特定站点的加密会话同步），AVera 通过 **3 个标准开放口**让它们无缝融入主系统，而不必各写一套监控与管理后台：
@@ -148,4 +174,9 @@
 ### 6.2 核心 MCP 工具面（Tool Surface）
 - **检索与策展**：`search_smart`（三维语义+结构化检索）、`get_item_detail`（含剧情章节/色卡/版本）、`get_actor_profile`（含衣橱/雷达缺片）、`get_taste_profile`、`manage_collections`、`manage_wanted`；
 - **刮削与配置调优**：`inspect_scrape_diagnostics`（查看失败或不满样本的原始抓取与治理过程）、`test_scraper_rules`（Dry-Run 试跑新清洗规则/优先级链）、`update_scraper_config`、`fix_item_match`；
-- **自治管家与故障排查**：`get_caretaker_digest`（获取今日成果与全部 SLA 状态）、`get_sanitized_incident`（拉取脱敏故障诊断包）、`trigger_caretaker_job`（立即或排入闲时执行补全/补译/洗版扫描）。
+- **自治管家与故障排查**：`get_caretaker_digest`（获取今日成果与全部 SLA 状态）、`get_sanitized_incident`（拉取脱敏故障诊断包）、`trigger_caretaker_job`（立即或排入闲时执行补全/补译/洗版扫描）；
+- **AI Agent 自然语言开发与调试插件（Plugin Co-Creation）**：让用户直接用自然语言指挥外部 AI Agent 替自己定制私人插件（如 LTX 破解抓取入池 + 115 离线推送）：
+  - `get_plugin_sdk_spec`（`read`）：返回六槽位 `manifest.json` Schema、`PluginHostAPI` 全部方法签名与官方样板代码，保证任意外部 AI 100% 遵循规范；
+  - `write_plugin_draft`（`admin`，强制 `dry_run=true` 先预览完整代码与目录清单，且受独立开关 **`AVERA_MCP_ALLOW_PLUGIN_WRITE=1` 默认关闭** 保护）：严格限定仅可写入外部 `/plugins/<plugin_id>/` 目录（严禁路径穿越、严禁碰主仓）；
+  - `test_plugin_sandbox`（`admin`）：在隔离边界内校验 `manifest.json`、试加载 `plugin.py` 并干跑指定抓取/动作回调，将运行输出与报错栈返给 AI 迭代修复；
+  - `reload_plugins`（`admin`）：热重载上线；所有私密凭据（如 115 Cookie）必须在 `manifest.json` 声明为 `"format": "password"`，**由用户自己在 AVera 前端界面填写，严禁经由 AI 对话明文传递**。
