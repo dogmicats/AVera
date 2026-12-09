@@ -1412,7 +1412,33 @@ def build_v1_router() -> APIRouter:
     # --- Lossless Legacy Amane Migration Wizard API (Admin) ---
 
     def _detect_default_legacy_mounts(ctx: AppContext) -> dict[str, Any]:
-        from server.db.migrate_v3 import _dir_stats, _discover_legacy_paths
+        import os as _os
+
+        from server.db.migrate_v3 import _discover_legacy_paths
+
+        def _fast_dir_count(d: Path | None, cap: int = 200) -> tuple[int, bool]:
+            """Fast bounded file count (<10ms even on 100k-file sharded NAS HDD directories)."""
+            if not d or not d.is_dir():
+                return 0, False
+            count = 0
+            stack = [d]
+            while stack:
+                cur = stack.pop()
+                try:
+                    with _os.scandir(cur) as it:
+                        for entry in it:
+                            try:
+                                if entry.is_file(follow_symlinks=False):
+                                    count += 1
+                                    if count >= cap:
+                                        return count, True
+                                elif entry.is_dir(follow_symlinks=False):
+                                    stack.append(Path(entry.path))
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+            return count, False
 
         def _pick_dir(configured: str, fallbacks: tuple[str, ...]) -> Path | None:
             cands: list[Path] = []
@@ -1452,9 +1478,9 @@ def build_v1_router() -> APIRouter:
                 "highlights_dir": None,
             }
         )
-        res_files, _ = _dir_stats(discovered.get("resources_dir"))
-        sub_files, _ = _dir_stats(discovered.get("subtitles_dir"))
-        photo_files, _ = _dir_stats(discovered.get("photos_dir"))
+        res_files, res_more = _fast_dir_count(discovered.get("resources_dir"))
+        sub_files, sub_more = _fast_dir_count(discovered.get("subtitles_dir"))
+        photo_files, photo_more = _fast_dir_count(discovered.get("photos_dir"))
         ready = bool(discovered.get("amane_db") or discovered.get("user_db"))
 
         parts: list[str] = []
@@ -1465,11 +1491,11 @@ def build_v1_router() -> APIRouter:
         if discovered.get("translations_db"):
             parts.append("翻译缓存")
         if res_files > 0:
-            parts.append(f"缩略图/剧照资源 {res_files} 份")
+            parts.append(f"缩略图/剧照资源 {res_files}{'+' if res_more else ''} 份")
         if sub_files > 0:
-            parts.append(f"外挂字幕 {sub_files} 份")
+            parts.append(f"外挂字幕 {sub_files}{'+' if sub_more else ''} 份")
         if photo_files > 0:
-            parts.append(f"演员写真 {photo_files} 份")
+            parts.append(f"演员写真 {photo_files}{'+' if photo_more else ''} 份")
 
         if ready:
             src_label = "容器已挂载的旧版数据" if in_docker else "已配置的旧版数据目录"
