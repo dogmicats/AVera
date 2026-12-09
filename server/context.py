@@ -26,6 +26,11 @@ from server.config import (
 from server.db.backup import BackupManager
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.migrate_v3 import LegacyMigrationEngine
+from server.domains.discovery import DiscoveryDomainService
+from server.domains.media_experience import MediaExperienceDomainService
+from server.domains.preferences_qr import PreferencesAndQRService
+from server.domains.query_builder import UnifiedQueryBuilder
+from server.domains.search_stats_tier import SearchStatsTierService
 from server.ingest.pool import SubscriptionPoolService
 from server.ingest.sniffer import ResourceSnifferService
 from server.mcp.server import AveraMCPServer
@@ -95,7 +100,7 @@ class AppContext:
 
         # M3 Full-Scenario AI Experience, Library Caretaker, Subscription Pool, 6-Slot Plugins & Native MCP
         self.palettes = PaletteService(self.db)
-        self.subtitles = SubtitlePlotService(self.db, self.llm, settings.subtitles_dir)
+        self.subtitles = SubtitlePlotService(self.db, self.llm, settings.subtitles_dir, proxy_router=self.proxy_router)
         self.shorts = ShortsWaveEngine(self.db, self.subtitles, self.palettes)
         self.vision = VisionIntelligenceService(
             self.db,
@@ -106,6 +111,7 @@ class AppContext:
             default_ml_api_key=settings.ml_api_key,
         )
         self.search_curate = SearchAndCurateService(self.db, self.palettes, self.vision, self.rule_packs)
+        self.pool = SubscriptionPoolService(self.db)
         self.organizer = FileOrganizerService(self.db)
         self.caretaker = CaretakerService(
             self.db,
@@ -116,8 +122,9 @@ class AppContext:
             self.subtitles,
             self.vision,
             organizer=self.organizer,
+            search_curate=self.search_curate,
+            pool=self.pool,
         )
-        self.pool = SubscriptionPoolService(self.db)
         self.sniffer = ResourceSnifferService(self.db, proxy_router=self.proxy_router)
         self.plugins = PluginManager(
             self.db,
@@ -127,6 +134,29 @@ class AppContext:
         self.plugins.reload_all()
         self.caretaker.event_emitter = self.plugins.emit_event
         self.mcp = AveraMCPServer(self)
+
+        # M3.5 Unified Domain Services (canonical_key-centered, shared by /api/v1/* and /api/user/*)
+        self.query_builder = UnifiedQueryBuilder(self.db)
+        self.discovery = DiscoveryDomainService(
+            self.db,
+            settings.assets_dir,
+            self.query_builder,
+            self.search_curate,
+            self.vision,
+        )
+        self.media_exp = MediaExperienceDomainService(
+            self.db,
+            settings.assets_dir,
+            self.vision,
+            self.play_cache,
+        )
+        self.search_stats_tier = SearchStatsTierService(
+            self.db,
+            settings.assets_dir,
+            settings.backups_dir,
+            play_cache=self.play_cache,
+        )
+        self.prefs_qr = PreferencesAndQRService(self.db, self.auth)
 
     def reload_path_mappings(self) -> None:
         with self.db.catalog_db() as conn:

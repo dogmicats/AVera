@@ -6,6 +6,7 @@ and non-recursive `os.scandir` local discovery (safe on CD2 FUSE mounts).
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -16,7 +17,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from server.ai.llm_core import LLMCore, LLMFuseTrippedError
+from server.ai.subtitle_providers import (
+    MAX_SUB_BYTES,
+    JavzimuSubtitleProvider,
+    SubtitleProviderRegistry,
+    content_score,
+    cues_to_vtt,
+    decode_candidate_ref,
+    lang_tag_of,
+    match_confidence,
+)
+from server.config import ProxyRouter
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.media.cloud_guard import get_cloud_mount_scope
 
@@ -222,11 +236,21 @@ def compress_cues_for_llm(cues: list[SubtitleCue], max_chars: int = 22000) -> st
 class SubtitlePlotService:
     """Manages 3-tier subtitle discovery, plot chapter splitting, controlled plot tags & Story Mode."""
 
-    def __init__(self, db: DatabaseManager, llm: LLMCore, subtitles_dir: Path) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        llm: LLMCore,
+        subtitles_dir: Path,
+        *,
+        proxy_router: ProxyRouter | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
         self.db = db
         self.llm = llm
         self.subtitles_dir = Path(subtitles_dir)
         self.subtitles_dir.mkdir(parents=True, exist_ok=True)
+        self.proxy_router = proxy_router
+        self.providers = SubtitleProviderRegistry(proxy_router=proxy_router, transport=transport)
         self._seed_plot_tags()
 
     def _seed_plot_tags(self) -> None:
@@ -750,3 +774,566 @@ class SubtitlePlotService:
             "pages": pages,
             "updated_at": now,
         }
+
+    # ==================================================================
+    # M3.5b Organic Merge: Complete Online Subtitle Workbench
+    # (Pluggable Providers: default xunlei + javzimu, scoring, choice,
+    #  owned files, URL/base64 import, health scan, queue & batch auto)
+    # ==================================================================
+
+    def _item_meta(self, canonical_key: str) -> dict[str, Any]:
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute(
+                "SELECT id, canonical_key, number, title, runtime_sec FROM catalog_items WHERE canonical_key = ?",
+                (canonical_key,),
+            ).fetchone()
+        return dict(row) if row else {"id": 0, "canonical_key": canonical_key, "number": canonical_key, "title": "", "runtime_sec": 0}
+
+    def _store_cached_subtitle(
+        self,
+        raw: bytes,
+        *,
+        canonical_key: str = "",
+        filename: str = "subtitle.srt",
+        source: str = "import",
+        provider: str = "",
+        lang: str = "",
+    ) -> dict[str, Any]:
+        if not raw or len(raw) > MAX_SUB_BYTES:
+            raise ValueError("字幕文件为空或超过 2 MiB 上限")
+        text, enc = decode_subtitle_bytes(raw)
+        cues = parse_subtitle_cues(text)
+        sid = hashlib.sha256(raw).hexdigest()[:24]
+        ext = Path(filename).suffix.lower() or ".srt"
+        if ext not in SUB_EXTS:
+            ext = ".srt"
+        stored_name = f"{sid}{ext}"
+        dst = self.subtitles_dir / stored_name
+        dst.write_bytes(text.encode("utf-8"))
+
+        safe_lang = lang or lang_tag_of("", filename)
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            if canonical_key:
+                uconn.execute(
+                    "INSERT OR IGNORE INTO subtitle_item(subtitle_id, canonical_key, created_at) VALUES(?,?,?)",
+                    (sid, canonical_key, now),
+                )
+                uconn.execute(
+                    "INSERT INTO subtitle_owned(canonical_key, filename, source, provider, analysis_only, created_at) "
+                    "VALUES(?,?,?,?,0,?) ON CONFLICT(canonical_key, filename) DO UPDATE SET "
+                    "source=excluded.source, provider=excluded.provider",
+                    (canonical_key, stored_name, source, provider, now),
+                )
+                uconn.execute(
+                    "INSERT INTO subtitle_version(canonical_key, filename, source, provider, sid, action, created_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (canonical_key, filename, source, provider, sid, "save", now),
+                )
+        sample = " / ".join(c.text for c in cues[:3])[:160]
+        return {
+            "id": sid,
+            "subtitle_id": sid,
+            "name": filename,
+            "stored_name": stored_name,
+            "ext": ext.lstrip("."),
+            "source": source,
+            "provider": provider,
+            "lang": safe_lang,
+            "size": dst.stat().st_size,
+            "cues": len(cues),
+            "sample": sample,
+            "encoding": enc,
+            "created_at": now,
+        }
+
+    def list_providers(self) -> dict[str, Any]:
+        return {
+            "providers": self.providers.describe(),
+            "note": "默认启用内置迅雷与 Javzimu 字幕源，支持通过插件扩展更多来源。",
+        }
+
+    def search_online(self, *, query: str = "", canonical_key: str = "") -> dict[str, Any]:
+        meta = self._item_meta(canonical_key) if canonical_key else {"number": query, "title": ""}
+        q = (query or "").strip() or str(meta.get("number") or "")
+        if not q:
+            return {"q": "", "items": [], "total": 0, "errors": [], "providers": [p.provider_id for p in self.providers.all()]}
+        items: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        for prov in self.providers.all():
+            try:
+                cands = prov.search(q)
+                for c in cands:
+                    items.append(c.to_dict(number=str(meta.get("number") or q), title=str(meta.get("title") or "")))
+            except Exception as exc:
+                msg = str(exc)
+                errors.append({
+                    "provider": prov.provider_id,
+                    "error": msg,
+                    "captcha": "captcha" in msg.lower() or "验证码" in msg,
+                })
+        items.sort(key=lambda x: (-int(x["score"]), int(x["rank"]), x["name"]))
+        return {
+            "q": q,
+            "items": items,
+            "total": len(items),
+            "errors": errors,
+            "providers": [p.provider_id for p in self.providers.all()],
+        }
+
+    def score_candidates(self, candidates: list[dict[str, Any]], *, canonical_key: str = "") -> dict[str, Any]:
+        meta = self._item_meta(canonical_key) if canonical_key else {"number": "", "title": "", "runtime_sec": 0}
+        film_sec = float(meta.get("runtime_sec") or 0)
+        scores: dict[str, Any] = {}
+        for cand in (candidates or [])[:8]:
+            ref_tok = str(cand.get("ref") or "")
+            prov_id = str(cand.get("provider") or "")
+            prov = self.providers.get(prov_id)
+            if not prov or not ref_tok:
+                continue
+            try:
+                ref_obj = decode_candidate_ref(prov_id, ref_tok, require_sig=True)
+                raw = prov.download(ref_obj)
+                text, enc = decode_subtitle_bytes(raw)
+                cues = parse_subtitle_cues(text)
+                dec_q = _score_decoded_text(text)
+                meta_sc, meta_reasons = match_confidence(str(meta.get("number") or ""), str(meta.get("title") or ""), cand)
+                cs = content_score(cues, dec_q, film_sec=film_sec, site_duration=float(cand.get("site_duration") or 0))
+                final_sc = int(round(meta_sc * 0.35 + cs["content"] * 0.65))
+                scores[ref_tok] = {
+                    "score": final_sc,
+                    "meta": meta_sc,
+                    "content": cs["content"],
+                    "score_kind": "full",
+                    "reasons": meta_reasons + cs["reasons"],
+                    "detail": {"cues": cs["cues"], "seg_hits": cs["seg_hits"], "cn_cue_ratio": cs["cn_cue_ratio"], "encoding": enc},
+                }
+            except Exception as exc:
+                scores[ref_tok] = {"score": 0, "meta": 0, "content": 0, "score_kind": "error", "reasons": [str(exc)], "detail": {}}
+        return {"ok": True, "scores": scores}
+
+    def save_online_subtitle(
+        self,
+        *,
+        canonical_key: str,
+        provider: str,
+        ref: str,
+        lang: str = "",
+        name: str = "",
+    ) -> dict[str, Any]:
+        prov = self.providers.get(provider)
+        if not prov:
+            raise ValueError(f"未知字幕来源：{provider}")
+        ref_obj = decode_candidate_ref(provider, ref, require_sig=False)
+        raw = prov.download(ref_obj)
+        fname = (name or f"{canonical_key}.srt").strip()
+        if "." not in fname:
+            fname += ".srt"
+        stored = self._store_cached_subtitle(
+            raw,
+            canonical_key=canonical_key,
+            filename=fname,
+            source="online",
+            provider=provider,
+            lang=lang,
+        )
+        return {
+            "ok": True,
+            "kind": "cache",
+            "files": [stored["stored_name"]],
+            "reason": "已保存到 AVera 字幕缓存并关联至影片（原媒体目录保持只读不动）",
+            **stored,
+        }
+
+    def import_subtitle_base64(self, *, content_b64: str, filename: str = "subtitle.srt", canonical_key: str = "") -> dict[str, Any]:
+        raw = base64.b64decode(content_b64.strip(), validate=True)
+        return self._store_cached_subtitle(raw, canonical_key=canonical_key, filename=filename, source="import")
+
+    def import_subtitle_url(self, *, url: str, canonical_key: str = "") -> dict[str, Any]:
+        u = (url or "").strip()
+        if not u.startswith(("http://", "https://")):
+            raise ValueError("仅支持 http(s):// 字幕链接")
+        with httpx.Client(timeout=12.0, follow_redirects=True, headers={"User-Agent": "AVera/1.0"}) as client:
+            resp = client.get(u)
+            resp.raise_for_status()
+            if len(resp.content) > MAX_SUB_BYTES:
+                raise ValueError("远程字幕文件超过 2 MiB 上限")
+            fname = Path(u.split("?")[0]).name or "subtitle.srt"
+            return self._store_cached_subtitle(resp.content, canonical_key=canonical_key, filename=fname, source="url")
+
+    def list_item_subtitles(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        disc = self.discover_subtitles(canonical_key, include_cloud=True)
+        local_list = []
+        for d in disc:
+            if d["source"] == "local":
+                p = Path(d["path"])
+                sz = p.stat().st_size if p.is_file() else 0
+                local_list.append({"name": d["filename"], "size": sz, "lang": lang_tag_of("", d["filename"])})
+
+        cached_list = []
+        with self.db.user_db() as uconn:
+            sids = [
+                (str(r["subtitle_id"]), str(r["created_at"]))
+                for r in uconn.execute(
+                    "SELECT subtitle_id, created_at FROM subtitle_item WHERE canonical_key = ? ORDER BY created_at DESC",
+                    (canonical_key,),
+                )
+            ]
+            ch_row = uconn.execute(
+                "SELECT subtitle_id, updated_at FROM subtitle_choice WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            ).fetchone()
+        for sid, cat in sids:
+            p = self._find_cached_file(sid)
+            if p and p.is_file():
+                cached_list.append({
+                    "id": sid,
+                    "name": p.name,
+                    "ext": p.suffix.lstrip("."),
+                    "source": "cache",
+                    "lang": lang_tag_of("", p.name),
+                    "size": p.stat().st_size,
+                    "created_at": cat,
+                })
+        choice = {"subtitle_id": str(ch_row["subtitle_id"]), "updated_at": str(ch_row["updated_at"])} if ch_row else None
+        return {
+            "local": local_list,
+            "cached": cached_list,
+            "choice": choice,
+            "providers": self.providers.describe(),
+            "hint": "支持本地外挂字幕、已缓存字幕以及内置迅雷/Javzimu 在线检索。",
+        }
+
+    def _find_cached_file(self, sid: str) -> Path | None:
+        if not re.match(r"^[0-9a-f]{24}$", sid or ""):
+            return None
+        for ext in SUB_EXTS:
+            p = self.subtitles_dir / f"{sid}{ext}"
+            if p.is_file():
+                return p
+        return None
+
+    def load_local_subtitle_to_cache(self, canonical_key: str, filename: str) -> dict[str, Any]:
+        for d in self.discover_subtitles(canonical_key, include_cloud=True):
+            if d["source"] == "local" and d["filename"] == filename:
+                raw = Path(d["path"]).read_bytes()
+                return self._store_cached_subtitle(raw, canonical_key=canonical_key, filename=filename, source="local")
+        raise FileNotFoundError(f"未找到本地字幕文件：{filename}")
+
+    def get_subtitle_content(self, sid: str, *, fmt: str = "") -> tuple[str, str]:
+        p = self._find_cached_file(sid)
+        if not p:
+            raise FileNotFoundError(f"字幕 {sid} 不存在")
+        text, _enc = decode_subtitle_bytes(p.read_bytes())
+        if fmt.lower() == "vtt":
+            cues = parse_subtitle_cues(text)
+            return cues_to_vtt(cues), "text/vtt; charset=utf-8"
+        if p.suffix.lower() in (".ass", ".ssa"):
+            return text, "text/x-ssa; charset=utf-8"
+        if p.suffix.lower() == ".vtt":
+            return text, "text/vtt; charset=utf-8"
+        return text, "text/plain; charset=utf-8"
+
+    def get_choice(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            r = uconn.execute(
+                "SELECT subtitle_id, updated_at FROM subtitle_choice WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            ).fetchone()
+        if not r:
+            return {}
+        return {"canonical_key": canonical_key, "subtitle_id": str(r["subtitle_id"]), "updated_at": str(r["updated_at"]), "detail": None}
+
+    def set_choice(self, canonical_key: str, subtitle_id: str, *, user_id: int = 1) -> dict[str, Any]:
+        sid = (subtitle_id or "").strip()
+        with self.db.user_db() as uconn:
+            if not sid:
+                uconn.execute("DELETE FROM subtitle_choice WHERE user_id = ? AND canonical_key = ?", (user_id, canonical_key))
+            else:
+                uconn.execute(
+                    "INSERT INTO subtitle_choice(user_id, canonical_key, subtitle_id, updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(user_id, canonical_key) DO UPDATE SET subtitle_id=excluded.subtitle_id, updated_at=excluded.updated_at",
+                    (user_id, canonical_key, sid, utc_now_iso()),
+                )
+        return {"ok": True}
+
+    def list_owned(self, canonical_key: str) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT filename, source, provider, created_at FROM subtitle_owned WHERE canonical_key = ? ORDER BY created_at DESC",
+                (canonical_key,),
+            ).fetchall()
+        items = []
+        for r in rows:
+            fn = str(r["filename"])
+            p = self.subtitles_dir / fn
+            exists = p.is_file()
+            cues_n = 0
+            sample = ""
+            enc = ""
+            if exists:
+                txt, enc = decode_subtitle_bytes(p.read_bytes())
+                cues = parse_subtitle_cues(txt)
+                cues_n = len(cues)
+                sample = " / ".join(c.text for c in cues[:2])[:120]
+            sid = Path(fn).stem if re.match(r"^[0-9a-f]{24}$", Path(fn).stem) else ""
+            items.append({
+                "filename": fn,
+                "source": str(r["source"]),
+                "provider": str(r["provider"]),
+                "created_at": str(r["created_at"]),
+                "exists": exists,
+                "lang": lang_tag_of("", fn),
+                "cues": cues_n,
+                "sample": sample,
+                "encoding": enc,
+                "subtitle_id": sid,
+                "subtitle_ids": [sid] if sid else [],
+            })
+        return {"canonical_key": canonical_key, "items": items, "dirs": 1, "hint": "所有在线保存的字幕均托管于 AVera 独立目录，绝不改动原盘。"}
+
+    def delete_owned(self, canonical_key: str, filename: str) -> dict[str, Any]:
+        fn = Path(filename or "").name
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT 1 FROM subtitle_owned WHERE canonical_key = ? AND filename = ?",
+                (canonical_key, fn),
+            ).fetchone()
+            if not row:
+                raise PermissionError(f"字幕文件 {fn} 不属于已托管清单，已拒绝删除")
+            uconn.execute("DELETE FROM subtitle_owned WHERE canonical_key = ? AND filename = ?", (canonical_key, fn))
+            uconn.execute(
+                "INSERT INTO subtitle_version(canonical_key, filename, source, provider, sid, action, created_at) "
+                "VALUES(?, ?, 'owned', '', '', 'delete', ?)",
+                (canonical_key, fn, utc_now_iso()),
+            )
+        p = self.subtitles_dir / fn
+        if p.is_file():
+            p.unlink(missing_ok=True)
+        return {"ok": True, "removed": 1, "name": fn}
+
+    def list_versions(self, canonical_key: str = "") -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            if canonical_key:
+                rows = uconn.execute(
+                    "SELECT * FROM subtitle_version WHERE canonical_key = ? ORDER BY id DESC LIMIT 100",
+                    (canonical_key,),
+                ).fetchall()
+            else:
+                rows = uconn.execute("SELECT * FROM subtitle_version ORDER BY id DESC LIMIT 200").fetchall()
+        return {"items": [dict(r) for r in rows]}
+
+    def health_scan(self, *, limit: int = 500, offset: int = 0) -> dict[str, Any]:
+        lim = max(1, min(2000, int(limit or 500)))
+        off = max(0, int(offset or 0))
+        with self.db.catalog_db() as cconn:
+            total = int(cconn.execute("SELECT COUNT(*) FROM catalog_items").fetchone()[0])
+            rows = cconn.execute(
+                "SELECT id, canonical_key, number, title FROM catalog_items ORDER BY id DESC LIMIT ? OFFSET ?",
+                (lim, off),
+            ).fetchall()
+            sub_by_item: dict[int, bool] = {}
+            for s in cconn.execute("SELECT item_id, has_external_sub, version_tags_json FROM catalog_sources"):
+                iid = int(s["item_id"])
+                if s["has_external_sub"] or "中字" in json.loads(s["version_tags_json"] or "[]"):
+                    sub_by_item[iid] = True
+        with self.db.user_db() as uconn:
+            owned_cks = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM subtitle_owned")}
+            q_states = {str(r["canonical_key"]): str(r["state"]) for r in uconn.execute("SELECT canonical_key, state FROM subtitle_queue")}
+
+        counts = {"ok": 0, "none": 0, "foreign": 0}
+        items = []
+        now = utc_now_iso()
+        for r in rows:
+            ck = str(r["canonical_key"])
+            iid = int(r["id"])
+            has_cn = ck in owned_cks or sub_by_item.get(iid, False)
+            st = "ok" if has_cn else "none"
+            counts[st] = counts.get(st, 0) + 1
+            items.append({
+                "metadata_id": iid,
+                "canonical_key": ck,
+                "number": str(r["number"] or ck),
+                "title": str(r["title"] or ""),
+                "status": st,
+                "langs": ["chs"] if has_cn else [],
+                "detail": "已有中文字幕" if has_cn else "缺少外挂/缓存中文字幕",
+                "checked_at": now,
+                "queue_state": q_states.get(ck, ""),
+            })
+        return {
+            "items": items,
+            "meta": {
+                "scanned": len(items),
+                "counts": counts,
+                "checked_at": now,
+                "stale": False,
+                "total": total,
+                "returned": len(items),
+                "scanning": False,
+                "scan_done": len(items),
+                "scan_total": total,
+                "scan_error": "",
+                "scan_mode": "incremental",
+                "scan_reused": len(items),
+                "scan_rescanned": 0,
+            },
+            "started": False,
+            "states": ["ok", "none", "foreign"],
+            "hint": "可勾选缺字幕影片加入队列，由迅雷/Javzimu 批量搜索补全。",
+        }
+
+    # --- Subtitle Queue & Batch Auto Tasks ---
+
+    def queue_list(self, *, state: str = "") -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            if state:
+                rows = uconn.execute("SELECT * FROM subtitle_queue WHERE state = ? ORDER BY updated_at DESC", (state,)).fetchall()
+            else:
+                rows = uconn.execute("SELECT * FROM subtitle_queue ORDER BY updated_at DESC").fetchall()
+            all_counts = {
+                str(r["state"]): int(r["n"])
+                for r in uconn.execute("SELECT state, COUNT(*) AS n FROM subtitle_queue GROUP BY state")
+            }
+        items = []
+        for r in rows:
+            d = dict(r)
+            d["candidates"] = json.loads(d.pop("candidates_json", "[]") or "[]")
+            d["chosen"] = json.loads(d.pop("chosen_json", "{}") or "{}")
+            items.append(d)
+        return {"items": items, "counts": all_counts}
+
+    def queue_add(self, canonical_keys: list[str], *, lang: str = "chs") -> dict[str, Any]:
+        now = utc_now_iso()
+        added: list[str] = []
+        with self.db.user_db() as uconn:
+            for ck in canonical_keys[:500]:
+                cks = str(ck).strip()
+                if not cks:
+                    continue
+                uconn.execute(
+                    "INSERT INTO subtitle_queue(canonical_key, state, lang, created_at, updated_at) VALUES(?, 'queued', ?, ?, ?) "
+                    "ON CONFLICT(canonical_key) DO UPDATE SET state='queued', lang=excluded.lang, updated_at=excluded.updated_at",
+                    (cks, lang or "chs", now, now),
+                )
+                added.append(cks)
+        return {"ok": True, "added": added, "skipped": [], "added_count": len(added)}
+
+    def queue_set(self, canonical_key: str, action: str) -> dict[str, Any]:
+        act = (action or "").strip().lower()
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            if act == "remove":
+                uconn.execute("DELETE FROM subtitle_queue WHERE canonical_key = ?", (canonical_key,))
+            elif act in ("skip", "requeue", "fail"):
+                st_map = {"skip": "skipped", "requeue": "queued", "fail": "failed"}
+                uconn.execute(
+                    "UPDATE subtitle_queue SET state = ?, updated_at = ? WHERE canonical_key = ?",
+                    (st_map[act], now, canonical_key),
+                )
+            else:
+                raise ValueError(f"不支持的队列操作：{action}")
+        return {"ok": True, "canonical_key": canonical_key, "action": act}
+
+    def queue_clear_dead(self, states: list[str] | None = None) -> dict[str, Any]:
+        sts = [s for s in (states or ["failed", "skipped"]) if s in ("failed", "skipped")]
+        if not sts:
+            return {"ok": True, "removed": 0}
+        ph = ",".join("?" * len(sts))
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(f"DELETE FROM subtitle_queue WHERE state IN ({ph})", tuple(sts))
+        return {"ok": True, "removed": cur.rowcount}
+
+    def queue_match(self, canonical_key: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        meta = self._item_meta(canonical_key)
+        scored = []
+        for it in items:
+            conf, reasons = match_confidence(str(meta.get("number") or canonical_key), str(meta.get("title") or ""), it)
+            scored.append({**it, "confidence": conf, "reasons": reasons})
+        scored.sort(key=lambda x: -int(x["confidence"]))
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO subtitle_queue(canonical_key, state, candidates_json, created_at, updated_at) "
+                "VALUES(?, 'matched', ?, ?, ?) ON CONFLICT(canonical_key) DO UPDATE SET "
+                "state='matched', candidates_json=excluded.candidates_json, updated_at=excluded.updated_at",
+                (canonical_key, json.dumps(scored, ensure_ascii=False), now, now),
+            )
+        return {"ok": True, "canonical_key": canonical_key, "number": meta.get("number") or canonical_key, "candidates": scored}
+
+    def queue_confirm(self, canonical_key: str, *, chosen: dict[str, Any] | None = None, version: str = "") -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO subtitle_queue(canonical_key, state, chosen_json, version, created_at, updated_at) "
+                "VALUES(?, 'confirmed', ?, ?, ?, ?) ON CONFLICT(canonical_key) DO UPDATE SET "
+                "state='confirmed', chosen_json=excluded.chosen_json, version=excluded.version, updated_at=excluded.updated_at",
+                (canonical_key, json.dumps(chosen or {}, ensure_ascii=False), version, now, now),
+            )
+        return {"ok": True, "canonical_key": canonical_key, "state": "confirmed"}
+
+    def auto_create_task(self, canonical_keys: list[str], *, min_score: int = 60, lang: str = "chs") -> dict[str, Any]:
+        cks = [str(x).strip() for x in canonical_keys if str(x).strip()][:200]
+        now = utc_now_iso()
+        results = []
+        ok_n = 0
+        for ck in cks:
+            sr = self.search_online(canonical_key=ck)
+            best = next((c for c in sr["items"] if int(c["score"]) >= min_score), None)
+            if best:
+                try:
+                    saved = self.save_online_subtitle(
+                        canonical_key=ck,
+                        provider=best["provider"],
+                        ref=best["ref"],
+                        lang=lang or best["lang_tag"],
+                        name=best["name"],
+                    )
+                    ok_n += 1
+                    results.append({"canonical_key": ck, "ok": True, "provider": best["provider"], "subtitle_id": saved["subtitle_id"]})
+                except Exception as exc:
+                    results.append({"canonical_key": ck, "ok": False, "error": str(exc)})
+            else:
+                results.append({"canonical_key": ck, "ok": False, "error": f"未找到评分 >= {min_score} 的候选字幕"})
+        fin = utc_now_iso()
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(
+                "INSERT INTO subtitle_auto_tasks(state, scope, total, done, ok_count, results_json, note, created_at, updated_at, finished_at) "
+                "VALUES('done', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (f"{len(cks)}部", len(cks), len(cks), ok_n, json.dumps(results, ensure_ascii=False), f"命中 {ok_n}/{len(cks)}", now, fin, fin),
+            )
+            tid = int(cur.lastrowid)
+        return {"ok": True, "task_id": tid, "state": "done", "total": len(cks), "ok_count": ok_n, "hint": f"已完成自动检索：成功 {ok_n}/{len(cks)} 部。"}
+
+    def auto_list_tasks(self, *, limit: int = 50) -> dict[str, Any]:
+        lim = max(1, min(200, int(limit or 50)))
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT id, state, scope, total, done, ok_count, note, error, created_at, updated_at, finished_at "
+                "FROM subtitle_auto_tasks ORDER BY id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+            active = int(uconn.execute("SELECT COUNT(*) FROM subtitle_auto_tasks WHERE state IN ('queued','running')").fetchone()[0])
+        return {"items": [dict(r) for r in rows], "active": active}
+
+    def auto_get_task(self, task_id: int) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            row = uconn.execute("SELECT * FROM subtitle_auto_tasks WHERE id = ?", (task_id,)).fetchone()
+        if not row:
+            raise FileNotFoundError(f"任务 #{task_id} 不存在")
+        d = dict(row)
+        d["results"] = json.loads(d.pop("results_json", "[]") or "[]")
+        return d
+
+    def auto_cancel_task(self, task_id: int) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(
+                "UPDATE subtitle_auto_tasks SET state = 'cancelled', updated_at = ? WHERE id = ? AND state IN ('queued','running')",
+                (utc_now_iso(), task_id),
+            )
+        return {"ok": cur.rowcount > 0, "task_id": task_id, "state": "cancelled"}
+
+    def javzimu_provider(self) -> JavzimuSubtitleProvider:
+        prov = self.providers.get("javzimu")
+        assert isinstance(prov, JavzimuSubtitleProvider)
+        return prov

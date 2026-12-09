@@ -1,0 +1,906 @@
+"""Unified Cross-DB Query Builder, Filter Engine & Card Enricher (M3.5a).
+
+Inherits legacy `amane-user/core/filters.py` semantics (`browse_where`, `browse_sort`,
+`marks_extra`, `override_ids_for`, `libs` multi-select AND, search relevance prefix,
+Top-20 high-frequency facet suggestions) cleanly on AVera's `canonical_key` dual-DB schema.
+Drives `/api/v1/catalog/items`, `/api/user/browse`, and `/api/user/cast/find`.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import sqlite3
+from collections import Counter
+from typing import Any, Callable
+
+from server.db.connection import DatabaseManager
+from server.db.text_norm import norm_query
+from server.providers.base import compute_marks
+
+_SQLITE_IN_BATCH = 500
+_PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9]{1,11}$")
+_TOKEN_SPLIT_RE = re.compile(r"[\s\-_/]+")
+
+CORE_SORTS: dict[str, tuple[str, str]] = {
+    "recent": ("m.updated_at", "desc"),
+    "release": ("m.release_date", "desc"),
+    "number": ("m.number", "asc"),
+    "score": ("_best_score", "desc"),
+    "title": ("m.title COLLATE NOCASE", "asc"),
+    "runtime": ("m.runtime_sec", "desc"),
+    "cast_age": ("_cast_age", "asc"),
+    "random": ("RANDOM()", "desc"),
+    "versions": ("_versions", "desc"),
+    "myrating": ("_myrating", "desc"),
+    "updated_at": ("m.updated_at", "desc"),
+    "created_at": ("m.created_at", "desc"),
+    "file_count": ("_versions", "desc"),
+}
+
+
+class BadFilterError(ValueError):
+    """Raised when a query filter parameter is malformed (mapped to HTTP 400)."""
+
+
+def _parse_int_csv(raw: str, *, max_items: int = 20, lo: int | None = None, hi: int | None = None) -> list[int]:
+    if not raw or not raw.strip():
+        return []
+    out: list[int] = []
+    for part in raw.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        try:
+            v = int(p)
+        except ValueError as exc:
+            raise BadFilterError(f"无效的数字参数：{p!r}") from exc
+        if lo is not None and v < lo:
+            v = lo
+        if hi is not None and v > hi:
+            v = hi
+        if v not in out:
+            out.append(v)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _parse_str_csv(raw: str, *, max_items: int = 20) -> list[str]:
+    if not raw or not raw.strip():
+        return []
+    out: list[str] = []
+    for part in raw.split(","):
+        p = part.strip()
+        if p and p not in out:
+            out.append(p)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _best_score_of(scores_json: str) -> float:
+    try:
+        scores = json.loads(scores_json or "{}")
+    except Exception:
+        return 0.0
+    if not isinstance(scores, dict):
+        return 0.0
+    for key in ("javdb", "r18dev", "javbus", "emby", "nfo", "avg", "score"):
+        try:
+            val = float(scores.get(key) or 0)
+        except (TypeError, ValueError):
+            val = 0.0
+        if val > 0:
+            return round(val, 2)
+    return 0.0
+
+
+def _age_at_release(release: str, birthday: str) -> int:
+    if len(release) < 10 or len(birthday) < 10:
+        return 0
+    try:
+        ry, rm, rd = int(release[:4]), int(release[5:7]), int(release[8:10])
+        by, bm, bd = int(birthday[:4]), int(birthday[5:7]), int(birthday[8:10])
+    except ValueError:
+        return 0
+    age = ry - by - (1 if (rm, rd) < (bm, bd) else 0)
+    return age if 18 <= age <= 90 else 0
+
+
+class UnifiedQueryBuilder:
+    """Shared filter/sort/overlay engine for AVera `/api/v1/*` and `/api/user/*`."""
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self.db = db
+
+    # ------------------------------------------------------------------
+    # Override overlay helpers (`meta_override` in user.db)
+    # ------------------------------------------------------------------
+
+    def override_keys_for(self, kind: str, name: str, user_id: int = 1, limit: int = 800) -> set[str]:
+        """Return canonical_keys whose `meta_override` matches `(kind, name)` (virtual facet union)."""
+        field_map = {"tag": "tags", "actor": "actors", "series": "series", "studio": "studio"}
+        field = field_map.get(kind, kind)
+        target = name.strip()
+        if not target:
+            return set()
+        hits: set[str] = set()
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT canonical_key, fields_json FROM meta_override WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+        for r in rows:
+            try:
+                fields = json.loads(r["fields_json"] or "{}")
+            except Exception:
+                continue
+            val = fields.get(field)
+            if isinstance(val, list):
+                if any(str(x).strip() == target for x in val):
+                    hits.add(str(r["canonical_key"]))
+            elif isinstance(val, str) and val.strip() == target:
+                hits.add(str(r["canonical_key"]))
+            if len(hits) >= limit:
+                break
+        return hits
+
+    def override_keys_matching_tokens(self, tokens: list[str], user_id: int = 1, limit: int = 20) -> list[str]:
+        if not tokens:
+            return []
+        lows = [t.lower() for t in tokens if t]
+        out: list[str] = []
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT canonical_key, fields_json FROM meta_override WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+        for r in rows:
+            blob = (r["fields_json"] or "").lower()
+            if all(t in blob for t in lows):
+                out.append(str(r["canonical_key"]))
+                if len(out) >= limit:
+                    break
+        return out
+
+    def load_overrides_map(self, canonical_keys: list[str], user_id: int = 1) -> dict[str, dict[str, Any]]:
+        if not canonical_keys:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        uniq = list(dict.fromkeys(canonical_keys))
+        with self.db.user_db() as uconn:
+            for i in range(0, len(uniq), _SQLITE_IN_BATCH):
+                chunk = uniq[i : i + _SQLITE_IN_BATCH]
+                ph = ",".join("?" * len(chunk))
+                for r in uconn.execute(
+                    f"SELECT canonical_key, fields_json, cover, wide FROM meta_override "
+                    f"WHERE user_id = ? AND canonical_key IN ({ph})",
+                    (user_id, *chunk),
+                ):
+                    try:
+                        fields = json.loads(r["fields_json"] or "{}")
+                    except Exception:
+                        fields = {}
+                    out[str(r["canonical_key"])] = {
+                        "fields": fields,
+                        "cover": str(r["cover"] or ""),
+                        "wide": str(r["wide"] or ""),
+                    }
+        return out
+
+    def apply_overrides_to_card(self, card: dict[str, Any], override: dict[str, Any] | None) -> dict[str, Any]:
+        if not override:
+            return card
+        fields = override.get("fields") or {}
+        if fields:
+            card["overridden"] = True
+            for k in ("number", "title", "plot", "series", "studio", "note"):
+                if fields.get(k):
+                    card[k] = fields[k]
+            if fields.get("release"):
+                card["release"] = fields["release"]
+                if "release_date" in card:
+                    card["release_date"] = fields["release"]
+            if isinstance(fields.get("actors"), list) and fields["actors"]:
+                card["actors"] = fields["actors"][:8]
+            if isinstance(fields.get("tags"), list) and fields["tags"]:
+                card["tags"] = fields["tags"][:12]
+        cover = override.get("cover") or ""
+        if cover:
+            card["poster"] = cover
+            card["fanart"] = override.get("wide") or cover
+            card["poster_is_custom"] = True
+        return card
+
+    # ------------------------------------------------------------------
+    # High-frequency Top-20 Facet Suggestions (Advanced Filter Drawer)
+    # ------------------------------------------------------------------
+
+    def top_facet_suggestions(
+        self,
+        kind: str = "tag",
+        *,
+        q: str = "",
+        limit: int = 20,
+        user_id: int = 1,
+    ) -> list[dict[str, Any]]:
+        """Return top-N high-frequency facet suggestions (default Top-20) excluding hidden facets."""
+        lim = max(1, min(int(limit or 20), 60))
+        q_low = norm_query(q).lower() if q else ""
+        with self.db.user_db() as uconn:
+            hidden = {
+                str(r["facet_key"])
+                for r in uconn.execute(
+                    "SELECT facet_key FROM facet_hidden WHERE user_id = ? AND kind = ?",
+                    (user_id, kind),
+                )
+            }
+        counts: Counter[str] = Counter()
+        with self.db.catalog_db() as cconn:
+            if kind == "tag":
+                for r in cconn.execute("SELECT tags_json FROM catalog_items"):
+                    for t in json.loads(r["tags_json"] or "[]"):
+                        ts = str(t).strip()
+                        if ts:
+                            counts[ts] += 1
+            elif kind == "actor":
+                for r in cconn.execute("SELECT actors_json FROM catalog_items"):
+                    for a in json.loads(r["actors_json"] or "[]"):
+                        as_ = str(a).strip()
+                        if as_:
+                            counts[as_] += 1
+            elif kind in ("series", "studio", "publisher", "director"):
+                for r in cconn.execute(f"SELECT {kind} AS v FROM catalog_items WHERE {kind} != ''"):
+                    vs = str(r["v"]).strip()
+                    if vs:
+                        counts[vs] += 1
+            elif kind == "prefix":
+                for r in cconn.execute("SELECT number FROM catalog_items WHERE number != ''"):
+                    m = re.match(r"^\s*([A-Za-z][A-Za-z0-9]{1,11})[\s_-]", str(r["number"]))
+                    if m:
+                        counts[m.group(1).upper()] += 1
+            else:
+                raise BadFilterError(f"不支持的分类维度：{kind}")
+
+        # Union virtual facets (meta_override + self_facets) for series & tag
+        if kind in ("series", "tag"):
+            with self.db.user_db() as uconn:
+                for r in uconn.execute(
+                    "SELECT name FROM self_facets WHERE user_id = ? AND kind = ?",
+                    (user_id, kind),
+                ):
+                    counts.setdefault(str(r["name"]), 0)
+                for r in uconn.execute(
+                    "SELECT fields_json FROM meta_override WHERE user_id = ?",
+                    (user_id,),
+                ):
+                    try:
+                        f = json.loads(r["fields_json"] or "{}")
+                    except Exception:
+                        continue
+                    if kind == "series" and f.get("series"):
+                        counts[str(f["series"]).strip()] += 1
+                    elif kind == "tag" and isinstance(f.get("tags"), list):
+                        for t in f["tags"]:
+                            ts = str(t).strip()
+                            if ts:
+                                counts[ts] += 1
+
+        out: list[dict[str, Any]] = []
+        for name, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            if name in hidden:
+                continue
+            if q_low and q_low not in norm_query(name).lower() and q_low not in name.lower():
+                continue
+            out.append({"kind": kind, "name": name, "count": int(cnt)})
+            if len(out) >= lim:
+                break
+        return out
+
+    # ------------------------------------------------------------------
+    # Alias & Pinyin Expansion for Search Tokens
+    # ------------------------------------------------------------------
+
+    def _expand_token_targets(self, tok: str, user_id: int = 1) -> list[str]:
+        targets: list[str] = []
+        tok_low = tok.lower()
+        with self.db.user_db() as uconn:
+            for r in uconn.execute(
+                "SELECT target FROM search_alias WHERE user_id = ? AND LOWER(alias) = ?",
+                (user_id, tok_low),
+            ):
+                if r["target"] not in targets:
+                    targets.append(str(r["target"]))
+            for r in uconn.execute(
+                "SELECT target FROM name_variant WHERE LOWER(alias) = ? LIMIT 12",
+                (tok_low,),
+            ):
+                if r["target"] not in targets:
+                    targets.append(str(r["target"]))
+            if tok_low.isascii() and tok_low.isalpha() and 2 <= len(tok_low) <= 20:
+                pat = f"{tok_low}%" if len(tok_low) == 2 else f"%{tok_low}%"
+                for r in uconn.execute(
+                    "SELECT name FROM name_pinyin WHERE initials LIKE ? OR pinyin LIKE ? "
+                    "ORDER BY CASE WHEN initials = ? THEN 0 WHEN initials LIKE ? THEN 1 ELSE 2 END, LENGTH(name) ASC LIMIT 6",
+                    (pat, pat, tok_low, f"{tok_low}%"),
+                ):
+                    if r["name"] not in targets:
+                        targets.append(str(r["name"]))
+        return targets[:6]
+
+    # ------------------------------------------------------------------
+    # Unified Browse / Catalog / CastFinder Query Executor
+    # ------------------------------------------------------------------
+
+    def query_items(
+        self,
+        params: dict[str, Any],
+        *,
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        card_style: str = "compat",  # "compat" | "v1"
+    ) -> dict[str, Any]:
+        """Execute unified multi-dimensional catalog query across catalog.db + user.db."""
+        q_raw = str(params.get("q") or params.get("search") or "").strip()
+        q_norm = norm_query(q_raw) if q_raw else ""
+        qmode = "or" if str(params.get("qmode") or "and").lower() == "or" else "and"
+        sort_key = str(params.get("sort") or params.get("sort_by") or "recent").strip().lower()
+        if sort_key not in CORE_SORTS:
+            sort_key = "recent"
+        default_order = CORE_SORTS[sort_key][1]
+        order = str(params.get("order") or default_order).strip().lower()
+        order = "asc" if order == "asc" else "desc"
+        cast_age_gender = "male" if str(params.get("cast_age_gender") or "female").lower() == "male" else "female"
+
+        try:
+            limit = max(1, min(int(params.get("limit") or 40), 200))
+            offset = max(0, int(params.get("offset") or 0))
+        except (TypeError, ValueError) as exc:
+            raise BadFilterError("limit/offset 必须为整数") from exc
+
+        # 1. Cross-DB user filters (collection / watchlater / myrating / state)
+        allowed_cks: set[str] | None = None
+        excluded_cks: set[str] = set()
+        user_ratings_map: dict[str, int] = {}
+
+        def _intersect_cks(s: set[str]) -> None:
+            nonlocal allowed_cks
+            allowed_cks = s if allowed_cks is None else (allowed_cks & s)
+
+        with self.db.user_db() as uconn:
+            for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,)):
+                user_ratings_map[str(r["canonical_key"])] = int(r["score"])
+
+            coll_raw = str(params.get("collection") or "").strip()
+            if coll_raw:
+                if coll_raw == "any":
+                    fav_set = {
+                        str(r["canonical_key"])
+                        for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,))
+                    }
+                    _intersect_cks(fav_set)
+                elif coll_raw == "none":
+                    fav_set = {
+                        str(r["canonical_key"])
+                        for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,))
+                    }
+                    placed = {
+                        str(r["canonical_key"])
+                        for r in uconn.execute("SELECT DISTINCT canonical_key FROM collection_items WHERE user_id = ?", (user_id,))
+                    }
+                    _intersect_cks(fav_set - placed)
+                else:
+                    cids = _parse_int_csv(coll_raw, max_items=12)
+                    for cid in cids:
+                        cset = {
+                            str(r["canonical_key"])
+                            for r in uconn.execute(
+                                "SELECT canonical_key FROM collection_items WHERE user_id = ? AND collection_id = ?",
+                                (user_id, cid),
+                            )
+                        }
+                        _intersect_cks(cset)
+
+            wl_raw = str(params.get("watchlater") or "").strip().lower()
+            if wl_raw in ("1", "true", "yes"):
+                wl_set = {
+                    str(r["canonical_key"])
+                    for r in uconn.execute("SELECT canonical_key FROM watch_later WHERE user_id = ?", (user_id,))
+                }
+                _intersect_cks(wl_set)
+
+            mr_raw = str(params.get("myrating") or "").strip().lower()
+            if mr_raw:
+                if mr_raw == "none":
+                    excluded_cks |= set(user_ratings_map.keys())
+                else:
+                    try:
+                        min_stars = max(1, min(5, int(mr_raw)))
+                    except ValueError as exc:
+                        raise BadFilterError("myrating 必须为 1-5 或 none") from exc
+                    _intersect_cks({ck for ck, sc in user_ratings_map.items() if sc >= min_stars})
+
+            state_raw = str(params.get("state") or "").strip().lower()
+            if state_raw and state_raw != "any":
+                if state_raw == "fav":
+                    _intersect_cks({
+                        str(r["canonical_key"])
+                        for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,))
+                    })
+                elif state_raw == "rated":
+                    _intersect_cks({ck for ck, sc in user_ratings_map.items() if sc >= 4})
+                elif state_raw == "watched":
+                    _intersect_cks({
+                        str(r["canonical_key"])
+                        for r in uconn.execute("SELECT canonical_key FROM history WHERE user_id = ? AND position > 0", (user_id,))
+                    })
+                elif state_raw == "unwatched":
+                    excluded_cks |= {
+                        str(r["canonical_key"])
+                        for r in uconn.execute("SELECT canonical_key FROM history WHERE user_id = ? AND position > 0", (user_id,))
+                    }
+
+        # Short-circuit if cross-DB intersection is already empty
+        if allowed_cks is not None and len(allowed_cks) == 0:
+            return {
+                "items": [],
+                "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "sort": sort_key,
+                "order": order,
+                "cast_age_gender": cast_age_gender,
+                "qmode": qmode,
+                "q_norm": q_norm,
+            }
+
+        # 2. Load catalog base pool + source stats + actor metadata in bulk (fast & avoids N+1!)
+        with self.db.catalog_db() as cconn:
+            lib_id_to_key = {
+                int(r["id"]): str(r["library_key"])
+                for r in cconn.execute("SELECT id, library_key FROM libraries")
+            }
+            actor_rows = cconn.execute("SELECT id, canonical_name, gender, birthday FROM actors").fetchall()
+            actor_by_id = {int(r["id"]): dict(r) for r in actor_rows}
+            actor_by_name = {str(r["canonical_name"]): dict(r) for r in actor_rows}
+
+            # Map item_id -> libraries, sources count, version_tags, has_sub, mosaic, online
+            src_info: dict[int, dict[str, Any]] = {}
+            for s in cconn.execute(
+                "SELECT item_id, library_key, is_online, version_tags_json, has_external_sub, media_info_json "
+                "FROM catalog_sources"
+            ):
+                iid = int(s["item_id"])
+                slot = src_info.setdefault(
+                    iid,
+                    {"libs": set(), "count": 0, "online": False, "vtags": set(), "has_sub": False, "mosaics": set()},
+                )
+                slot["count"] += 1
+                if s["library_key"]:
+                    slot["libs"].add(str(s["library_key"]))
+                if s["is_online"]:
+                    slot["online"] = True
+                vtags = json.loads(s["version_tags_json"] or "[]")
+                slot["vtags"].update(vtags)
+                if s["has_external_sub"] or any(t in ("中字", "CHS", "CHT", "SUB") for t in vtags):
+                    slot["has_sub"] = True
+                mi = json.loads(s["media_info_json"] or "{}")
+                mos = str(mi.get("mosaic") or "").upper()
+                if mos:
+                    slot["mosaics"].add(mos)
+                for t in vtags:
+                    tu = str(t).upper()
+                    if t in ("破解",) or tu in ("CRACKED", "UC"):
+                        slot["mosaics"].add("CRACKED")
+                    elif t in ("流出",) or tu == "LEAKED":
+                        slot["mosaics"].add("LEAKED")
+                    elif t in ("无码",) or tu in ("UNCENSORED", "U"):
+                        slot["mosaics"].add("UNCENSORED")
+
+            item_actor_ids: dict[int, list[int]] = {}
+            for ia in cconn.execute("SELECT item_id, actor_id FROM item_actors"):
+                item_actor_ids.setdefault(int(ia["item_id"]), []).append(int(ia["actor_id"]))
+
+            rows = [dict(r) for r in cconn.execute("SELECT * FROM catalog_items").fetchall()]
+
+        # 3. Parse all filter specs once
+        req_lib_keys: list[str] = []
+        libs_raw = str(params.get("libs") or "").strip()
+        if libs_raw:
+            for tok in _parse_str_csv(libs_raw, max_items=12):
+                if tok.isdigit() and int(tok) in lib_id_to_key:
+                    req_lib_keys.append(lib_id_to_key[int(tok)])
+                else:
+                    req_lib_keys.append(tok)
+        elif params.get("library_id") or params.get("library_key"):
+            raw_lk = str(params.get("library_key") or params.get("library_id") or "").strip()
+            if raw_lk.isdigit() and int(raw_lk) in lib_id_to_key:
+                req_lib_keys.append(lib_id_to_key[int(raw_lk)])
+            elif raw_lk:
+                req_lib_keys.append(raw_lk)
+
+        facet_kind = str(params.get("facet_kind") or "").strip().lower()
+        facet_name = str(params.get("facet_name") or "").strip()
+        facet_override_cks = (
+            self.override_keys_for(facet_kind, facet_name, user_id=user_id)
+            if facet_kind in ("series", "tag", "studio", "actor") and facet_name
+            else set()
+        )
+
+        # Direct named filters (used by v1 & cast/find)
+        series_name = str(params.get("series_name") or params.get("series") or "").strip()
+        studio_name = str(params.get("studio_name") or params.get("studio") or "").strip()
+        director_name = str(params.get("director_name") or params.get("director") or "").strip()
+        publisher_name = str(params.get("publisher_name") or params.get("publisher") or "").strip()
+        actor_filter = str(params.get("actor") or "").strip()
+        tag_filter = str(params.get("tag") or "").strip()
+        req_actor_ids = _parse_int_csv(str(params.get("actor_id") or ""), max_items=20)
+        req_tag_names = _parse_str_csv(str(params.get("tag_names") or ""), max_items=12)
+
+        mosaic_vals = [m.upper() for m in _parse_str_csv(str(params.get("mosaic") or ""), max_items=6)]
+        ctype_vals = [c.upper() for c in _parse_str_csv(str(params.get("ctype") or ""), max_items=10)]
+        sub_raw = str(params.get("sub") or params.get("has_subtitle") or "").strip().lower()
+        multi_raw = str(params.get("multi") or "").strip()
+        online_only = str(params.get("online_only") or "").strip().lower() in ("1", "true", "yes")
+        non_std_raw = params.get("non_standard")
+        year_from = str(params.get("year_from") or "").strip()
+        year_to = str(params.get("year_to") or "").strip()
+        min_score = 0.0
+        if str(params.get("min_score") or "").strip():
+            try:
+                min_score = float(params["min_score"])
+            except ValueError as exc:
+                raise BadFilterError("min_score 必须为数字") from exc
+
+        prefix_raw = str(params.get("prefix") or "").strip().upper()
+        prefix_invalid = bool(prefix_raw and not _PREFIX_RE.match(prefix_raw))
+
+        cast_age_min = None
+        cast_age_max = None
+        if str(params.get("cast_age_min") or "").strip():
+            cast_age_min = max(18, min(90, int(params["cast_age_min"])))
+        if str(params.get("cast_age_max") or "").strip():
+            cast_age_max = max(18, min(90, int(params["cast_age_max"])))
+        if cast_age_min is not None and cast_age_max is not None and cast_age_min > cast_age_max:
+            cast_age_min, cast_age_max = cast_age_max, cast_age_min
+
+        female_n = _parse_int_csv(str(params.get("female_n") or ""), max_items=8, lo=0, hi=99)
+        male_n = _parse_int_csv(str(params.get("male_n") or ""), max_items=8, lo=0, hi=99)
+        female_min = int(params["female_min"]) if str(params.get("female_min") or "").strip().isdigit() else None
+        female_max = int(params["female_max"]) if str(params.get("female_max") or "").strip().isdigit() else None
+        male_min = int(params["male_min"]) if str(params.get("male_min") or "").strip().isdigit() else None
+        male_max = int(params["male_max"]) if str(params.get("male_max") or "").strip().isdigit() else None
+        cast_min = int(params["cast_min"]) if str(params.get("cast_min") or "").strip().isdigit() else None
+        cast_max = int(params["cast_max"]) if str(params.get("cast_max") or "").strip().isdigit() else None
+
+        # Search tokens + alias/pinyin expansion
+        tokens = [t for t in _TOKEN_SPLIT_RE.split(q_norm) if t][:6] if q_norm else []
+        tok_expansions = {t: self._expand_token_targets(t, user_id=user_id) for t in tokens}
+        override_search_cks = set(self.override_keys_matching_tokens(tokens, user_id=user_id)) if tokens else set()
+
+        # 4. Filter rows deterministically
+        matched: list[dict[str, Any]] = []
+        if not prefix_invalid:
+            for r in rows:
+                ck = str(r["canonical_key"])
+                iid = int(r["id"])
+                if allowed_cks is not None and ck not in allowed_cks:
+                    continue
+                if ck in excluded_cks:
+                    continue
+
+                sinfo = src_info.get(iid) or {
+                    "libs": set(), "count": 0, "online": False, "vtags": set(), "has_sub": False, "mosaics": set()
+                }
+                if online_only and not sinfo["online"]:
+                    continue
+                if non_std_raw is not None and str(non_std_raw) != "":
+                    want_ns = 1 if str(non_std_raw).lower() in ("1", "true", "yes") else 0
+                    if int(r["is_non_standard"] or 0) != want_ns:
+                        continue
+
+                # Multi-library AND semantics (inherits core/filters.py)
+                if req_lib_keys and not all(lk in sinfo["libs"] for lk in req_lib_keys):
+                    continue
+
+                if prefix_raw and not str(r["number"] or "").upper().startswith(prefix_raw):
+                    continue
+
+                actors = json.loads(r["actors_json"] or "[]")
+                tags = json.loads(r["tags_json"] or "[]")
+                score_val = _best_score_of(str(r["scores_json"] or "{}"))
+
+                if facet_kind and facet_name:
+                    in_override = ck in facet_override_cks
+                    if not in_override:
+                        if facet_kind == "series" and str(r["series"] or "") != facet_name:
+                            continue
+                        if facet_kind == "studio" and str(r["studio"] or "") != facet_name:
+                            continue
+                        if facet_kind == "actor" and not any(facet_name in str(a) for a in actors):
+                            continue
+                        if facet_kind == "tag" and facet_name not in tags:
+                            continue
+
+                if series_name and str(r["series"] or "") != series_name:
+                    continue
+                if studio_name and str(r["studio"] or "") != studio_name:
+                    continue
+                if director_name and str(r["director"] or "") != director_name:
+                    continue
+                if publisher_name and str(r["publisher"] or "") != publisher_name:
+                    continue
+                if actor_filter and not any(actor_filter.lower() in str(a).lower() for a in actors):
+                    continue
+                if tag_filter and tag_filter not in tags:
+                    continue
+                if req_tag_names and not all(tn in tags for tn in req_tag_names):
+                    continue
+
+                if req_actor_ids:
+                    aids_here = set(item_actor_ids.get(iid, []))
+                    if not all(aid in aids_here for aid in req_actor_ids):
+                        continue
+
+                if mosaic_vals:
+                    ok_m = False
+                    for mv in mosaic_vals:
+                        if mv == "NONE" and not sinfo["mosaics"]:
+                            ok_m = True
+                        elif mv in sinfo["mosaics"]:
+                            ok_m = True
+                    if not ok_m:
+                        continue
+
+                if ctype_vals and str(r["content_type"] or "").upper() not in ctype_vals:
+                    continue
+                if sub_raw in ("1", "true", "yes") and not sinfo["has_sub"]:
+                    continue
+                if sub_raw in ("0", "false", "no") and sinfo["has_sub"]:
+                    continue
+                if multi_raw == "1" and sinfo["count"] < 2:
+                    continue
+                if multi_raw == "0" and sinfo["count"] != 1:
+                    continue
+
+                rel = str(r["release_date"] or "")
+                yr = rel[:4] if len(rel) >= 4 else ""
+                if year_from and year_from.isdigit() and (not yr or yr < year_from):
+                    continue
+                if year_to and year_to.isdigit() and (not yr or yr > year_to):
+                    continue
+                if min_score > 0 and score_val < min_score:
+                    continue
+
+                # Cast counts & ages
+                f_cnt = 0
+                m_cnt = 0
+                ages_gender: list[int] = []
+                for a_name in actors:
+                    meta_a = actor_by_name.get(str(a_name))
+                    g = str(meta_a.get("gender") or "female").lower() if meta_a else "female"
+                    if g == "male":
+                        m_cnt += 1
+                    else:
+                        f_cnt += 1
+                    if meta_a and g == cast_age_gender:
+                        age = _age_at_release(rel, str(meta_a.get("birthday") or ""))
+                        if age:
+                            ages_gender.append(age)
+                total_cast = len(actors)
+
+                if female_n and f_cnt not in female_n:
+                    continue
+                if male_n and m_cnt not in male_n:
+                    continue
+                if female_min is not None and f_cnt < female_min:
+                    continue
+                if female_max is not None and f_cnt > female_max:
+                    continue
+                if male_min is not None and m_cnt < male_min:
+                    continue
+                if male_max is not None and m_cnt > male_max:
+                    continue
+                if cast_min is not None and total_cast < cast_min:
+                    continue
+                if cast_max is not None and total_cast > cast_max:
+                    continue
+                if cast_age_min is not None or cast_age_max is not None:
+                    lo_a = cast_age_min if cast_age_min is not None else 18
+                    hi_a = cast_age_max if cast_age_max is not None else 90
+                    if not any(lo_a <= a <= hi_a for a in ages_gender):
+                        continue
+
+                # Search token matching (AND / OR + alias/pinyin + override)
+                rel_rank = 4
+                if tokens:
+                    num_u = str(r["number"] or "").upper()
+                    num_compact = num_u.replace("-", "")
+                    hay_norm = norm_query(
+                        f"{ck} {r['number']} {r['title']} {r['original_title']} "
+                        f"{' '.join(actors)} {' '.join(tags)} {r['series']} {r['studio']}"
+                    ).lower()
+                    token_hits: list[bool] = []
+                    for tok in tokens:
+                        tl = tok.lower()
+                        tl_compact = tl.replace("-", "")
+                        hit = (
+                            tl in hay_norm
+                            or (tl_compact and tl_compact in num_compact.lower())
+                            or any(exp.lower() in hay_norm for exp in tok_expansions.get(tok, []))
+                        )
+                        token_hits.append(hit)
+                    ok_q = (any(token_hits) if qmode == "or" else all(token_hits)) or (ck in override_search_cks)
+                    if not ok_q:
+                        continue
+                    qn_u = q_norm.upper()
+                    qn_c = qn_u.replace("-", "")
+                    if num_u == qn_u or num_compact == qn_c:
+                        rel_rank = 0
+                    elif num_u.startswith(qn_u) or num_compact.startswith(qn_c):
+                        rel_rank = 1
+                    elif q_norm.lower() in norm_query(str(r["title"] or "")).lower():
+                        rel_rank = 2
+                    elif q_norm.lower() in norm_query(str(r["series"] or "")).lower():
+                        rel_rank = 3
+
+                matched.append({
+                    "row": r,
+                    "actors": actors,
+                    "tags": tags,
+                    "score": score_val,
+                    "sinfo": sinfo,
+                    "rel_rank": rel_rank,
+                    "female_count": f_cnt,
+                    "male_count": m_cnt,
+                    "cast_total": total_cast,
+                    "age_min": min(ages_gender) if ages_gender else None,
+                    "age_max": max(ages_gender) if ages_gender else None,
+                    "my_rating": user_ratings_map.get(ck, 0),
+                })
+
+        # 5. Deterministic sorting (matching legacy SORTS + search relevance prefix)
+        if sort_key == "random":
+            import random
+            random.shuffle(matched)
+        else:
+            rev = order == "desc"
+
+            def _sort_val(entry: dict[str, Any]) -> Any:
+                r = entry["row"]
+                if sort_key in ("recent", "updated_at"):
+                    return str(r["updated_at"] or "")
+                if sort_key == "created_at":
+                    return str(r["created_at"] or "")
+                if sort_key == "release":
+                    return str(r["release_date"] or "")
+                if sort_key == "number":
+                    return str(r["number"] or "")
+                if sort_key == "score":
+                    return float(entry["score"])
+                if sort_key == "title":
+                    return str(r["title"] or "").lower()
+                if sort_key == "runtime":
+                    return int(r["runtime_sec"] or 0)
+                if sort_key in ("versions", "file_count"):
+                    return int(entry["sinfo"]["count"])
+                if sort_key == "myrating":
+                    return int(entry["my_rating"])
+                if sort_key == "cast_age":
+                    val = entry["age_max"] if rev else entry["age_min"]
+                    return val if val is not None else (-1 if rev else 999)
+                return str(r["updated_at"] or "")
+
+            # Primary tie-breaker: id DESC, then primary sort key, then search relevance rank ASC
+            matched.sort(key=lambda e: int(e["row"]["id"]), reverse=True)
+            matched.sort(key=_sort_val, reverse=rev)
+            if tokens:
+                matched.sort(key=lambda e: e["rel_rank"])
+
+        total = len(matched)
+        page = matched[offset : offset + limit]
+
+        # 6. Enrich page cards with overrides, marks, collections, history progress
+        page_cks = [str(e["row"]["canonical_key"]) for e in page]
+        overrides = self.load_overrides_map(page_cks, user_id=user_id)
+        coll_map: dict[str, list[int]] = {}
+        hist_map: dict[str, dict[str, Any]] = {}
+        if page_cks:
+            with self.db.user_db() as uconn:
+                for i in range(0, len(page_cks), _SQLITE_IN_BATCH):
+                    chunk = page_cks[i : i + _SQLITE_IN_BATCH]
+                    ph = ",".join("?" * len(chunk))
+                    for cr in uconn.execute(
+                        f"SELECT canonical_key, collection_id FROM collection_items "
+                        f"WHERE user_id = ? AND canonical_key IN ({ph})",
+                        (user_id, *chunk),
+                    ):
+                        coll_map.setdefault(str(cr["canonical_key"]), []).append(int(cr["collection_id"]))
+                    for hr in uconn.execute(
+                        f"SELECT canonical_key, position, duration, finished FROM history "
+                        f"WHERE user_id = ? AND canonical_key IN ({ph})",
+                        (user_id, *chunk),
+                    ):
+                        hist_map[str(hr["canonical_key"])] = dict(hr)
+
+        items_out: list[dict[str, Any]] = []
+        for e in page:
+            r = e["row"]
+            iid = int(r["id"])
+            ck = str(r["canonical_key"])
+            sinfo = e["sinfo"]
+            marks = compute_marks(sinfo["vtags"], has_external_sub=sinfo["has_sub"])
+            urls = sign_fn(iid) if sign_fn else {}
+            h = hist_map.get(ck)
+            if card_style == "v1":
+                card: dict[str, Any] = {
+                    "id": iid,
+                    "canonical_key": ck,
+                    "number": r["number"] or ck,
+                    "title": r["title"] or "",
+                    "original_title": r["original_title"] or "",
+                    "actors": e["actors"],
+                    "tags": e["tags"],
+                    "studio": r["studio"] or "",
+                    "series": r["series"] or "",
+                    "release_date": r["release_date"] or "",
+                    "runtime_sec": int(r["runtime_sec"] or 0),
+                    "scores": json.loads(r["scores_json"] or "{}"),
+                    "score": e["score"],
+                    "is_non_standard": bool(r["is_non_standard"]),
+                    "marks": marks,
+                    "versions": sinfo["count"],
+                    "my_rating": e["my_rating"],
+                    "collection_ids": sorted(set(coll_map.get(ck, []))),
+                    "female_count": e["female_count"],
+                    "male_count": e["male_count"],
+                    "cast_total": e["cast_total"],
+                    "poster": urls.get("thumb_md", "") if r["poster_path"] else "",
+                    "fanart": urls.get("thumb_orig", "") if r["fanart_path"] else "",
+                    "urls": urls,
+                    "updated_at": r["updated_at"] or "",
+                }
+            else:
+                card = {
+                    "id": iid,
+                    "canonical_key": ck,
+                    "number": r["number"] or ck,
+                    "title": r["title"] or "",
+                    "plot": r["plot"] or "",
+                    "actors": e["actors"][:8],
+                    "tags": e["tags"][:12],
+                    "studio": r["studio"] or "",
+                    "series": r["series"] or "",
+                    "release": r["release_date"] or "",
+                    "runtime": int(r["runtime_sec"] or 0),
+                    "content_type": r["content_type"] or "",
+                    "score": e["score"],
+                    "poster": urls.get("thumb_md", "") if r["poster_path"] else "",
+                    "fanart": urls.get("thumb_orig", "") if r["fanart_path"] else "",
+                    "updated_at": r["updated_at"] or "",
+                    "marks": marks,
+                    "versions": sinfo["count"],
+                    "my_rating": e["my_rating"],
+                    "collection_ids": sorted(set(coll_map.get(ck, []))),
+                    "position": round(float(h["position"]), 1) if h else 0.0,
+                    "duration": round(float(h["duration"]), 1) if h else 0.0,
+                    "female_count": e["female_count"],
+                    "male_count": e["male_count"],
+                    "cast_total": e["cast_total"],
+                }
+            self.apply_overrides_to_card(card, overrides.get(ck))
+            items_out.append(card)
+
+        return {
+            "items": items_out,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "sort": sort_key,
+            "order": order,
+            "cast_age_gender": cast_age_gender,
+            "qmode": qmode,
+            "q_norm": q_norm,
+        }

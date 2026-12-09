@@ -1,0 +1,1257 @@
+"""M3.5b Playback Experience, Highlights, Preview Sprites, Temp Covers, Annotations, Comments, Stills, Covers & Streams.
+
+Inherits real legacy algorithms from `amane-user/api/{cover,stream,play,item}.py` and
+`extensions/public/{highlights,stills}/server_ext.py` while respecting AVera's cloud-mount anti-ban
+guard (`is_cloud_mount`) and short-lived HMAC signed URLs (NEVER query `?token=`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import math
+import os
+import random
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, Callable
+
+from PIL import Image, ImageFilter, ImageStat
+
+from server.ai.vision import VisionIntelligenceService
+from server.db.connection import DatabaseManager, utc_now_iso
+from server.domains.discovery import decode_base64_image
+from server.media.cloud_guard import is_library_cloud_mount
+from server.media.streaming import CloudBlockCache
+from server.providers.fs_probe import PathState, probe_path
+
+PREVIEW_VERSION = 3
+SCAN_VERSION = 2
+COVER_KINDS = ("series", "tag", "studio", "actor", "library")
+_SAFE_PHOTO_RE = re.compile(r"^[0-9a-f]{8,64}\.(?:jpg|png|webp|gif)$")
+
+
+def score_image_frame(img_path: Path) -> dict[str, float]:
+    """Inherited legacy `highlights/server_ext.py` frame quality scorer (`SCAN_VERSION = 2`):
+    `0.45*skin_r + 0.25*sharp + 0.20*light + 0.10*busy` on 160x90 RGB.
+    """
+    with Image.open(img_path) as im:
+        rgb = im.convert("RGB").resize((160, 90))
+        raw_bytes = rgb.tobytes()
+        n = max(1, len(raw_bytes) // 3)
+        skin = 0
+        lum_sum = 0
+        for idx in range(0, len(raw_bytes), 3):
+            r, g, b = raw_bytes[idx], raw_bytes[idx + 1], raw_bytes[idx + 2]
+            mx = max(r, g, b)
+            mn = min(r, g, b)
+            if r > 95 and g > 40 and b > 20 and (mx - mn) > 15 and r > g and r > b and abs(r - g) > 12:
+                skin += 1
+            lum_sum += (r * 299 + g * 587 + b * 114) // 1000
+        skin_r = skin / n
+        mean_lum = lum_sum / n
+        light = 1.0 - min(1.0, abs(mean_lum - 120.0) / 120.0)
+
+        gray = rgb.convert("L")
+        edges = gray.filter(ImageFilter.FIND_EDGES)
+        sharp = min(1.0, (ImageStat.Stat(edges).stddev[0] if edges else 0.0) / 40.0)
+
+        hist = gray.histogram()
+        total_h = sum(hist) or 1
+        ent = 0.0
+        for c in hist:
+            if c > 0:
+                p = c / total_h
+                ent -= p * math.log2(p)
+        busy = min(1.0, ent / 7.5)
+        score = round(0.45 * skin_r + 0.25 * sharp + 0.20 * light + 0.10 * busy, 4)
+        return {
+            "score": score,
+            "skin": round(skin_r, 4),
+            "sharp": round(sharp, 4),
+            "light": round(light, 4),
+            "busy": round(busy, 4),
+            "luma": round(mean_lum, 1),
+        }
+
+
+def build_wide_jpeg(img: Image.Image, *, width: int = 720) -> bytes:
+    """Inherited 16:9 blurred backdrop + centered sharp foreground wide companion image."""
+    tw = max(320, min(1280, int(width)))
+    th = int(tw * 9 / 16)
+    rgb = img.convert("RGB")
+    bg = rgb.resize((tw, th), Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=20))
+    w, h = rgb.size
+    scale = th / float(max(1, h))
+    fw = max(1, int(w * scale))
+    if fw > tw:
+        scale = tw / float(max(1, w))
+        fw = tw
+        fh = max(1, int(h * scale))
+    else:
+        fh = th
+    fg = rgb.resize((fw, fh), Image.Resampling.LANCZOS)
+    bg.paste(fg, ((tw - fw) // 2, (th - fh) // 2))
+    buf = io.BytesIO()
+    bg.save(buf, format="JPEG", quality=82, optimize=True)
+    return buf.getvalue()
+
+
+def _cover_frame(img: Image.Image, width: int) -> Image.Image:
+    """Center-crop cover fit to 2:3 vertical aspect `(width, int(width * 3 / 2))`."""
+    tw = max(200, min(600, int(width)))
+    th = int(tw * 3 / 2)
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    target_ar = tw / float(th)
+    src_ar = w / float(max(1, h))
+    if src_ar > target_ar:
+        new_w = max(1, int(h * target_ar))
+        left = (w - new_w) // 2
+        cropped = rgb.crop((left, 0, left + new_w, h))
+    else:
+        new_h = max(1, int(w / target_ar))
+        top = (h - new_h) // 2
+        cropped = rgb.crop((0, top, w, top + new_h))
+    return cropped.resize((tw, th), Image.Resampling.LANCZOS)
+
+
+def build_animated_gif(images: list[Image.Image], *, duration: int = 700, width: int = 320, max_frames: int = 6) -> tuple[bytes, Image.Image]:
+    """Inherited animated GIF cover builder (crossfade + Ken Burns 2-frame fallback + 96-color adaptive palette)."""
+    frames = [_cover_frame(im, width) for im in images[:max_frames]]
+    if not frames:
+        raise ValueError("没有可用于生成动图的源图片")
+    if len(frames) == 1:
+        f0 = frames[0]
+        w, h = f0.size
+        zw, zh = int(w * 1.08), int(h * 1.08)
+        zoomed = f0.resize((zw, zh), Image.Resampling.LANCZOS)
+        left, top = (zw - w) // 2, (zh - h) // 2
+        frames.append(zoomed.crop((left, top, left + w, top + h)))
+
+    seq: list[Image.Image] = []
+    for i, fr in enumerate(frames):
+        seq.append(fr)
+        if i % 2 == 0 and len(seq) < max_frames + 2:
+            nxt = frames[(i + 1) % len(frames)]
+            seq.append(Image.blend(fr, nxt, 0.5))
+
+    pal_frames = [f.convert("P", palette=Image.Palette.ADAPTIVE, colors=96) for f in seq]
+    buf = io.BytesIO()
+    pal_frames[0].save(
+        buf,
+        format="GIF",
+        save_all=True,
+        append_images=pal_frames[1:],
+        duration=max(200, min(2000, int(duration))),
+        loop=0,
+        optimize=True,
+        disposal=2,
+    )
+    return buf.getvalue(), frames[0]
+
+
+class MediaExperienceDomainService:
+    """Unified M3.5b domain service for highlights, preview sprites, temp covers, annotations, comments, stills, covers & streams."""
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        assets_dir: Path,
+        vision: VisionIntelligenceService,
+        play_cache: CloudBlockCache,
+    ) -> None:
+        self.db = db
+        self.assets_dir = Path(assets_dir)
+        self.photos_dir = self.assets_dir / "photos"
+        self.frames_dir = self.assets_dir / "frames"
+        self.picks_dir = self.frames_dir / "picks"
+        self.preview_dir = self.frames_dir / "preview"
+        for d in (self.photos_dir, self.frames_dir, self.picks_dir, self.preview_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        self.vision = vision
+        self.play_cache = play_cache
+
+    def _save_photo(self, blob: bytes, ext: str) -> str:
+        digest = hashlib.sha1(blob).hexdigest()
+        fname = f"{digest}.{ext}"
+        dst = self.photos_dir / fname
+        if not dst.is_file():
+            tmp = dst.with_suffix(".tmp")
+            tmp.write_bytes(blob)
+            tmp.replace(dst)
+        return fname
+
+    def resolve_photo_path(self, filename: str) -> Path | None:
+        if not _SAFE_PHOTO_RE.match(filename or ""):
+            return None
+        p = (self.photos_dir / filename).resolve()
+        if self.photos_dir.resolve() not in p.parents or not p.is_file():
+            return None
+        return p
+
+    # ------------------------------------------------------------------
+    # 1. Highlights, Frame Picks, Preview Sprite Sheet & Temp Cover
+    # ------------------------------------------------------------------
+
+    def _pick_source_for_item(self, canonical_key: str, source_id: int = 0) -> dict[str, Any] | None:
+        with self.db.catalog_db() as cconn:
+            if source_id > 0:
+                row = cconn.execute(
+                    "SELECT cs.*, ci.runtime_sec, ci.id AS cid FROM catalog_sources cs "
+                    "JOIN catalog_items ci ON ci.id = cs.item_id WHERE cs.id = ?",
+                    (source_id,),
+                ).fetchone()
+                return dict(row) if row else None
+            row = cconn.execute(
+                "SELECT cs.*, ci.runtime_sec, ci.id AS cid FROM catalog_sources cs "
+                "JOIN catalog_items ci ON ci.id = cs.item_id "
+                "WHERE ci.canonical_key = ? AND cs.is_online = 1 ORDER BY cs.is_strm ASC, cs.file_size DESC LIMIT 1",
+                (canonical_key,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def _positions(duration: float, count: int, seed: int) -> list[int]:
+        lo = duration * 0.05
+        hi = duration * 0.93
+        if hi - lo < count:
+            lo, hi = 0.0, max(duration, float(count))
+        step = (hi - lo) / max(1, count)
+        rnd = random.Random(seed & 0x7FFFFFFF)
+        out = [int(round((lo + step * i + rnd.random() * step) * 1000)) for i in range(count)]
+        out.sort()
+        return out
+
+    def _extract_frame(self, src_path: Path, ms: int, dst: Path, *, width: int = 320, timeout: float = 25.0) -> bool:
+        if dst.is_file() and dst.stat().st_size > 500:
+            return True
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return False
+        if probe_path(src_path).state != PathState.PRESENT_FILE:
+            return False
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(".part.jpg")
+        cmd = [
+            ffmpeg, "-nostdin", "-loglevel", "error",
+            "-probesize", "1048576", "-analyzeduration", "500000",
+            "-ss", f"{max(0.0, ms / 1000.0):.3f}",
+            "-i", str(src_path),
+            "-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn",
+            "-vf", f"scale={width}:-2", "-q:v", "3", "-y", str(tmp),
+        ]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+            if proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 200:
+                os.replace(tmp, dst)
+                return True
+        except Exception:
+            pass
+        tmp.unlink(missing_ok=True)
+        return False
+
+    def get_highlights(
+        self,
+        canonical_key: str,
+        *,
+        n: int = 6,
+        source_id: int = 0,
+        seed: int | None = None,
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        count = max(1, min(16, int(n or 6)))
+        src = self._pick_source_for_item(canonical_key, source_id=source_id)
+        if not src:
+            return {"ok": False, "canonical_key": canonical_key, "items": [], "pending": 0, "reason": "未找到可用本地片源"}
+        fid = int(src["id"])
+        dur = float(src.get("duration_sec") or src.get("runtime_sec") or 0)
+        eff_seed = fid if seed is None else int(seed)
+        is_cloud = bool(src.get("is_strm")) or is_library_cloud_mount(self.db, str(src.get("library_key") or ""))
+
+        items: list[dict[str, Any]] = []
+        pending = 0
+        if dur > 0:
+            ms_list = self._positions(dur, count, eff_seed)
+            for ms in ms_list:
+                fp = self.frames_dir / str(fid) / f"{ms}.jpg"
+                if not fp.is_file() and not is_cloud:
+                    self._extract_frame(Path(src["file_path"]), ms, fp, width=320)
+                if fp.is_file():
+                    items.append({"t": round(ms / 1000.0, 1), "ms": ms, "url": f"/api/user/highlights/{fid}/{ms}.jpg", "picked": False})
+                else:
+                    pending += 1
+
+        # Merge user picks
+        with self.db.user_db() as uconn:
+            picks = uconn.execute(
+                "SELECT file_id, ms, strong FROM frame_picks WHERE user_id = ? AND canonical_key = ? ORDER BY ms ASC",
+                (user_id, canonical_key),
+            ).fetchall()
+        by_ms = {it["ms"]: it for it in items}
+        for pk in picks:
+            pms = int(pk["ms"])
+            pfid = int(pk["file_id"]) or fid
+            if pms in by_ms:
+                by_ms[pms]["picked"] = True
+            else:
+                items.append({
+                    "t": round(pms / 1000.0, 1),
+                    "ms": pms,
+                    "url": f"/api/user/highlights/pick/{pfid}/{pms}.jpg",
+                    "picked": True,
+                })
+        items.sort(key=lambda x: x["ms"])
+        return {
+            "ok": True,
+            "id": int(src["cid"]),
+            "canonical_key": canonical_key,
+            "file_id": fid,
+            "file_key": f"f{fid}",
+            "duration": round(dur, 1),
+            "count": count,
+            "seed": eff_seed,
+            "items": items,
+            "pending": pending,
+            "reason": "网盘防风控模式已跳过后台抽帧" if (is_cloud and pending > 0) else "",
+        }
+
+    def snap_highlight(
+        self,
+        canonical_key: str,
+        *,
+        t_sec: float = 0.0,
+        source_id: int = 0,
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        src = self._pick_source_for_item(canonical_key, source_id=source_id)
+        if not src:
+            return {"ok": False, "reason": "未找到可用片源"}
+        fid = int(src["id"])
+        dur = float(src.get("duration_sec") or src.get("runtime_sec") or 0)
+        t_clamped = max(0.0, min(float(t_sec), max(0.0, dur - 0.5))) if dur > 0 else max(0.0, float(t_sec))
+        ms = int(round(t_clamped * 1000))
+        dst = self.picks_dir / str(fid) / f"{ms}.jpg"
+        extracted = self._extract_frame(Path(src["file_path"]), ms, dst, width=1280)
+        luma = 120.0
+        strong = 0
+        if extracted and dst.is_file():
+            sc = score_image_frame(dst)
+            luma = sc["luma"]
+            strong = 1 if (25.0 <= luma <= 240.0 and dst.stat().st_size >= 40000) else 0
+        url = f"/api/user/highlights/pick/{fid}/{ms}.jpg"
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO frame_picks(user_id, canonical_key, file_id, ms, strong, created_at) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(user_id, canonical_key, file_id, ms) DO UPDATE SET strong=excluded.strong",
+                (user_id, canonical_key, fid, ms, strong, now),
+            )
+            if strong == 1:
+                uconn.execute(
+                    "INSERT OR IGNORE INTO still_likes(user_id, canonical_key, url, ratio, created_at) VALUES(?,?,?,0.0,?)",
+                    (user_id, canonical_key, url, now),
+                )
+        return {
+            "ok": True,
+            "id": int(src["cid"]),
+            "canonical_key": canonical_key,
+            "file_key": f"f{fid}",
+            "t": round(ms / 1000.0, 1),
+            "ms": ms,
+            "url": url,
+            "picked": True,
+            "still": bool(strong),
+            "luma": luma,
+        }
+
+    def set_snap_still(self, canonical_key: str, ms: int, still: bool, *, user_id: int = 1) -> dict[str, Any]:
+        strong = 1 if still is True else 0
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT file_id FROM frame_picks WHERE user_id = ? AND canonical_key = ? AND ms = ?",
+                (user_id, canonical_key, int(ms)),
+            ).fetchone()
+            if not row:
+                raise FileNotFoundError("未找到对应截帧记录")
+            fid = int(row["file_id"])
+            uconn.execute(
+                "UPDATE frame_picks SET strong = ? WHERE user_id = ? AND canonical_key = ? AND ms = ?",
+                (strong, user_id, canonical_key, int(ms)),
+            )
+            url = f"/api/user/highlights/pick/{fid}/{int(ms)}.jpg"
+            if strong == 1:
+                uconn.execute(
+                    "INSERT OR IGNORE INTO still_likes(user_id, canonical_key, url, ratio, created_at) VALUES(?,?,?,0.0,?)",
+                    (user_id, canonical_key, url, utc_now_iso()),
+                )
+            else:
+                uconn.execute(
+                    "DELETE FROM still_likes WHERE user_id = ? AND canonical_key = ? AND url = ?",
+                    (user_id, canonical_key, url),
+                )
+        return {"ok": True, "still": bool(strong)}
+
+    def delete_snap(self, canonical_key: str, ms: int, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT file_id FROM frame_picks WHERE user_id = ? AND canonical_key = ? AND ms = ?",
+                (user_id, canonical_key, int(ms)),
+            ).fetchall()
+            uconn.execute(
+                "DELETE FROM frame_picks WHERE user_id = ? AND canonical_key = ? AND ms = ?",
+                (user_id, canonical_key, int(ms)),
+            )
+            for r in rows:
+                url = f"/api/user/highlights/pick/{int(r['file_id'])}/{int(ms)}.jpg"
+                uconn.execute(
+                    "DELETE FROM still_likes WHERE user_id = ? AND canonical_key = ? AND url = ?",
+                    (user_id, canonical_key, url),
+                )
+        return {"ok": True}
+
+    def list_picks(self, *, limit: int = 200, user_id: int = 1, sign_fn: Callable[[int], dict[str, Any]] | None = None) -> dict[str, Any]:
+        lim = max(1, min(500, int(limit or 200)))
+        with self.db.user_db() as uconn:
+            total = int(uconn.execute("SELECT COUNT(*) FROM frame_picks WHERE user_id = ?", (user_id,)).fetchone()[0])
+            rows = uconn.execute(
+                "SELECT canonical_key, file_id, ms, strong, created_at FROM frame_picks "
+                "WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+                (user_id, lim),
+            ).fetchall()
+        cks = list({str(r["canonical_key"]) for r in rows})
+        meta: dict[str, dict[str, Any]] = {}
+        if cks:
+            with self.db.catalog_db() as cconn:
+                for i in range(0, len(cks), 500):
+                    chunk = cks[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for cr in cconn.execute(
+                        f"SELECT id, canonical_key, number, title, poster_path FROM catalog_items WHERE canonical_key IN ({ph})",
+                        tuple(chunk),
+                    ):
+                        meta[str(cr["canonical_key"])] = dict(cr)
+        items = []
+        for r in rows:
+            ck = str(r["canonical_key"])
+            m = meta.get(ck) or {}
+            iid = int(m.get("id") or 0)
+            items.append({
+                "metadata_id": iid,
+                "canonical_key": ck,
+                "file_id": int(r["file_id"]),
+                "ms": int(r["ms"]),
+                "t": round(int(r["ms"]) / 1000.0, 1),
+                "still": bool(r["strong"]),
+                "created_at": str(r["created_at"]),
+                "url": f"/api/user/highlights/pick/{int(r['file_id'])}/{int(r['ms'])}.jpg",
+                "number": str(m.get("number") or ck),
+                "title": str(m.get("title") or ""),
+                "poster": sign_fn(iid).get("thumb_md", "") if (sign_fn and iid and m.get("poster_path")) else "",
+            })
+        return {"items": items, "total": total}
+
+    def get_preview_meta(self, canonical_key: str, *, source_id: int = 0) -> dict[str, Any]:
+        src = self._pick_source_for_item(canonical_key, source_id=source_id)
+        if not src:
+            return {"ok": False, "pending": False, "file_id": 0, "reason": "无可用片源"}
+        fid = int(src["id"])
+        meta_p = self.preview_dir / str(fid) / "meta.json"
+        sprite_p = self.preview_dir / str(fid) / "sprite.jpg"
+        if meta_p.is_file() and sprite_p.is_file():
+            try:
+                cached = json.loads(meta_p.read_text(encoding="utf-8"))
+                if int(cached.get("v") or 0) == PREVIEW_VERSION:
+                    cached["url"] = f"/api/user/preview/{fid}/sprite.jpg?v={PREVIEW_VERSION}"
+                    return {"ok": True, **cached}
+            except Exception:
+                pass
+        if bool(src.get("is_strm")) or is_library_cloud_mount(self.db, str(src.get("library_key") or "")):
+            return {"ok": False, "pending": False, "file_id": fid, "reason": "网盘防风控模式不自动生成进度条雪碧图"}
+        return {"ok": False, "pending": True, "file_id": fid, "reason": "预览图生成中"}
+
+    def get_preview_settings(self) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            row = uconn.execute("SELECT value_json FROM app_settings WHERE key = 'preview_settings'").fetchone()
+        saved = json.loads(row["value_json"] or "{}") if row else {}
+        sprite_bytes, sprite_n = self._dir_usage(self.preview_dir)
+        frames_bytes, frames_n = self._dir_usage(self.frames_dir)
+        return {
+            "ok": True,
+            "enabled": True,
+            "warm": bool(saved.get("warm", True)),
+            "shorts_warm": bool(saved.get("shorts_warm", False)),
+            "budget_mb": int(saved.get("budget_mb", 2048)),
+            "interval": 120,
+            "used_mb": round(sprite_bytes / 1048576.0, 2),
+            "count": sprite_n,
+            "frames_mb": round(frames_bytes / 1048576.0, 2),
+            "frames_count": frames_n,
+            "frames_scored": 0,
+            "total_mb": round((sprite_bytes + frames_bytes) / 1048576.0, 2),
+            "tile_w": 128,
+            "cache_dir": str(self.frames_dir),
+            "cache_dir_set": str(saved.get("cache_dir") or ""),
+            "cache_ok": self.frames_dir.is_dir(),
+            "writable": os.access(self.frames_dir, os.W_OK),
+        }
+
+    def update_preview_settings(self, body: dict[str, Any]) -> dict[str, Any]:
+        cur = self.get_preview_settings()
+        cfg = {
+            "warm": bool(body.get("warm", cur["warm"])),
+            "budget_mb": max(0, int(body.get("budget_mb", cur["budget_mb"]))),
+            "cache_dir": str(body.get("cache_dir", cur["cache_dir_set"]) or ""),
+        }
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR REPLACE INTO app_settings(key, value_json, is_secret, updated_at) VALUES('preview_settings', ?, 0, ?)",
+                (json.dumps(cfg, ensure_ascii=False), utc_now_iso()),
+            )
+        return {"ok": True}
+
+    def purge_preview_cache(self, what: str = "sprite") -> dict[str, Any]:
+        removed = 0
+        targets: list[Path] = []
+        if what in ("sprite", "all"):
+            targets.append(self.preview_dir)
+        if what in ("frames", "all"):
+            targets.append(self.frames_dir)
+        for root in targets:
+            if not root.is_dir():
+                continue
+            for p in list(root.rglob("*")):
+                if p.is_file():
+                    if what == "frames" and (self.preview_dir in p.parents or self.picks_dir in p.parents):
+                        continue
+                    try:
+                        p.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        pass
+        return {"ok": True, "removed": removed, "what": what}
+
+    def get_temp_cover_path(self, canonical_key: str, *, user_id: int = 1) -> Path | None:
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT file_id, ms, ready FROM temp_cover WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            ).fetchone()
+        if not row or not int(row["ready"]):
+            return None
+        p = self.frames_dir / str(row["file_id"]) / f"{row['ms']}.cover.jpg"
+        if p.is_file():
+            return p
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "UPDATE temp_cover SET ready = 0 WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            )
+        return None
+
+    def ensure_temp_cover(self, canonical_key: str, *, user_id: int = 1) -> Path | None:
+        ex = self.get_temp_cover_path(canonical_key, user_id=user_id)
+        if ex:
+            return ex
+        src = self._pick_source_for_item(canonical_key)
+        if not src or bool(src.get("is_strm")) or is_library_cloud_mount(self.db, str(src.get("library_key") or "")):
+            return None
+        fid = int(src["id"])
+        dur = float(src.get("duration_sec") or src.get("runtime_sec") or 60)
+        ms = self._positions(dur, 6, fid)[2]
+        dst = self.frames_dir / str(fid) / f"{ms}.cover.jpg"
+        ok = self._extract_frame(Path(src["file_path"]), ms, dst, width=720)
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO temp_cover(user_id, canonical_key, file_id, ms, ready, updated_at) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(user_id, canonical_key) DO UPDATE SET file_id=excluded.file_id, ms=excluded.ms, "
+                "ready=excluded.ready, updated_at=excluded.updated_at",
+                (user_id, canonical_key, fid, ms, 1 if ok else 0, utc_now_iso()),
+            )
+        return dst if ok else None
+
+    @staticmethod
+    def _dir_usage(root: Path) -> tuple[int, int]:
+        total_b = 0
+        cnt = 0
+        if root.is_dir():
+            for p in root.rglob("*"):
+                if p.is_file():
+                    try:
+                        total_b += p.stat().st_size
+                        cnt += 1
+                    except OSError:
+                        pass
+        return total_b, cnt
+
+    # ------------------------------------------------------------------
+    # 2. Annotations & User Comments CRUD
+    # ------------------------------------------------------------------
+
+    def list_item_comments(self, canonical_key: str, *, user_id: int = 1) -> list[dict[str, Any]]:
+        with self.db.user_db() as uconn:
+            mine = [
+                {
+                    "id": int(r["id"]),
+                    "body": str(r["body"]),
+                    "created_at": str(r["created_at"]),
+                    "updated_at": str(r["updated_at"]),
+                    "mine": True,
+                }
+                for r in uconn.execute(
+                    "SELECT id, body, created_at, updated_at FROM user_comments "
+                    "WHERE user_id = ? AND canonical_key = ? ORDER BY id DESC",
+                    (user_id, canonical_key),
+                )
+            ]
+        with self.db.catalog_db() as cconn:
+            ext = [
+                {
+                    "id": int(r["id"]),
+                    "body": str(r["body"]),
+                    "source": str(r["source"]),
+                    "created_at": str(r["created_at"]),
+                    "mine": False,
+                }
+                for r in cconn.execute(
+                    "SELECT id, source, body, created_at FROM catalog_comments "
+                    "WHERE canonical_key = ? ORDER BY created_at DESC LIMIT 40",
+                    (canonical_key,),
+                )
+            ]
+        return mine + ext
+
+    def add_comment(self, canonical_key: str, body: str, *, user_id: int = 1) -> dict[str, Any]:
+        text = (body or "").strip()
+        if not text or len(text) > 4000:
+            raise ValueError("影评内容需为 1–4000 字")
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(
+                "INSERT INTO user_comments(user_id, canonical_key, body, created_at, updated_at) VALUES(?,?,?,?,?)",
+                (user_id, canonical_key, text, now, now),
+            )
+            cid = int(cur.lastrowid)
+        return {"ok": True, "id": cid, "body": text, "created_at": now}
+
+    def update_comment(self, canonical_key: str, comment_id: int, body: str, *, user_id: int = 1) -> dict[str, Any]:
+        text = (body or "").strip()
+        if not text or len(text) > 4000:
+            raise ValueError("影评内容需为 1–4000 字")
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(
+                "UPDATE user_comments SET body = ?, updated_at = ? WHERE id = ? AND user_id = ? AND canonical_key = ?",
+                (text, utc_now_iso(), comment_id, user_id, canonical_key),
+            )
+            if cur.rowcount == 0:
+                raise FileNotFoundError("影评不存在")
+        return {"ok": True, "id": comment_id, "body": text}
+
+    def delete_comment(self, canonical_key: str, comment_id: int | None = None, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            if comment_id is None:
+                uconn.execute("DELETE FROM user_comments WHERE user_id = ? AND canonical_key = ?", (user_id, canonical_key))
+            else:
+                uconn.execute(
+                    "DELETE FROM user_comments WHERE id = ? AND user_id = ? AND canonical_key = ?",
+                    (comment_id, user_id, canonical_key),
+                )
+        return {"ok": True}
+
+    def list_my_comments(
+        self,
+        *,
+        limit: int = 200,
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        lim = max(1, min(500, int(limit or 200)))
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT id, canonical_key, body, created_at, updated_at FROM user_comments "
+                "WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                (user_id, lim),
+            ).fetchall()
+        cks = list({str(r["canonical_key"]) for r in rows})
+        meta: dict[str, dict[str, Any]] = {}
+        if cks:
+            with self.db.catalog_db() as cconn:
+                for i in range(0, len(cks), 500):
+                    chunk = cks[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for cr in cconn.execute(
+                        f"SELECT id, canonical_key, number, title, poster_path FROM catalog_items WHERE canonical_key IN ({ph})",
+                        tuple(chunk),
+                    ):
+                        meta[str(cr["canonical_key"])] = dict(cr)
+        items = []
+        for r in rows:
+            ck = str(r["canonical_key"])
+            m = meta.get(ck) or {}
+            iid = int(m.get("id") or 0)
+            items.append({
+                "id": int(r["id"]),
+                "metadata_id": iid,
+                "canonical_key": ck,
+                "body": str(r["body"]),
+                "created_at": str(r["created_at"]),
+                "updated_at": str(r["updated_at"]),
+                "number": str(m.get("number") or ck),
+                "title": str(m.get("title") or ""),
+                "poster": sign_fn(iid).get("thumb_md", "") if (sign_fn and iid and m.get("poster_path")) else "",
+            })
+        return {"items": items}
+
+    def list_annotations(self, canonical_key: str, *, file_key: str = "", user_id: int = 1) -> dict[str, Any]:
+        fk = (file_key or "").strip()[:64]
+        with self.db.user_db() as uconn:
+            if fk:
+                rows = uconn.execute(
+                    "SELECT id, file_key, t_ms, body, created_at FROM annotations "
+                    "WHERE user_id = ? AND canonical_key = ? AND file_key = ? ORDER BY t_ms ASC, id ASC",
+                    (user_id, canonical_key, fk),
+                ).fetchall()
+            else:
+                rows = uconn.execute(
+                    "SELECT id, file_key, t_ms, body, created_at FROM annotations "
+                    "WHERE user_id = ? AND canonical_key = ? ORDER BY t_ms ASC, id ASC",
+                    (user_id, canonical_key),
+                ).fetchall()
+            fcounts = uconn.execute(
+                "SELECT file_key, COUNT(*) AS n FROM annotations WHERE user_id = ? AND canonical_key = ? GROUP BY file_key",
+                (user_id, canonical_key),
+            ).fetchall()
+        items = []
+        for r in rows:
+            d = {"id": int(r["id"]), "t_ms": int(r["t_ms"]), "body": str(r["body"]), "created_at": str(r["created_at"])}
+            if not fk:
+                d["file_key"] = str(r["file_key"])
+            items.append(d)
+        files = [{"file_key": str(fc["file_key"]), "name": str(fc["file_key"] or "默认片源"), "count": int(fc["n"])} for fc in fcounts]
+        return {"items": items, "files": files}
+
+    def list_all_annotations(
+        self,
+        *,
+        limit: int = 300,
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        lim = max(1, min(1000, int(limit or 300)))
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT id, canonical_key, file_key, t_ms, body, created_at FROM annotations "
+                "WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                (user_id, lim),
+            ).fetchall()
+        cks = list({str(r["canonical_key"]) for r in rows})
+        meta: dict[str, dict[str, Any]] = {}
+        if cks:
+            with self.db.catalog_db() as cconn:
+                for i in range(0, len(cks), 500):
+                    chunk = cks[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for cr in cconn.execute(
+                        f"SELECT id, canonical_key, number, title, poster_path FROM catalog_items WHERE canonical_key IN ({ph})",
+                        tuple(chunk),
+                    ):
+                        meta[str(cr["canonical_key"])] = dict(cr)
+        items = []
+        for r in rows:
+            ck = str(r["canonical_key"])
+            m = meta.get(ck) or {}
+            iid = int(m.get("id") or 0)
+            items.append({
+                "id": int(r["id"]),
+                "metadata_id": iid,
+                "canonical_key": ck,
+                "file_key": str(r["file_key"]),
+                "file_name": str(r["file_key"] or ""),
+                "t_ms": int(r["t_ms"]),
+                "body": str(r["body"]),
+                "created_at": str(r["created_at"]),
+                "number": str(m.get("number") or ck),
+                "title": str(m.get("title") or ""),
+                "poster": sign_fn(iid).get("thumb_md", "") if (sign_fn and iid and m.get("poster_path")) else "",
+            })
+        return {"items": items}
+
+    def add_annotation(
+        self,
+        canonical_key: str,
+        *,
+        body: str,
+        t_sec: float = 0.0,
+        file_key: str = "",
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        text = (body or "").strip()
+        if not text or len(text) > 200:
+            raise ValueError("时间轴批注需为 1–200 字")
+        fk = (file_key or "").strip()[:64]
+        t_ms = max(0, min(86400000, int(round(float(t_sec or 0.0) * 1000))))
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(
+                "INSERT INTO annotations(user_id, canonical_key, file_key, t_ms, body, created_at) VALUES(?,?,?,?,?,?)",
+                (user_id, canonical_key, fk, t_ms, text, utc_now_iso()),
+            )
+            aid = int(cur.lastrowid)
+        return {"ok": True, "id": aid, "file_key": fk, "t_ms": t_ms, "body": text}
+
+    def delete_annotation(self, canonical_key: str, annotation_id: int, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "DELETE FROM annotations WHERE id = ? AND user_id = ? AND canonical_key = ?",
+                (annotation_id, user_id, canonical_key),
+            )
+        return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # 3. Stills Gacha Wall & Liked Stills
+    # ------------------------------------------------------------------
+
+    def get_stills_gacha(
+        self,
+        *,
+        scope: str = "all",
+        scope_id: int = 0,
+        scope_name: str = "",
+        limit: int = 10,
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        lim = max(1, min(36, int(limit or 10)))
+        want = min(96, max(lim * 3, 24))
+        fav_cks: set[str] | None = None
+        if scope == "favorite":
+            with self.db.user_db() as uconn:
+                fav_cks = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,))}
+
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                "SELECT id, canonical_key, number, actors_json, tags_json, series, studio, publisher, director, extrafanart_json "
+                "FROM catalog_items WHERE extrafanart_json != '[]' ORDER BY RANDOM() LIMIT ?",
+                (want * 2,),
+            ).fetchall()
+
+        lanes: list[tuple[int, str, list[str]]] = []
+        for r in rows:
+            ck = str(r["canonical_key"])
+            if fav_cks is not None and ck not in fav_cks:
+                continue
+            if scope_name:
+                if scope == "tag" and scope_name not in json.loads(r["tags_json"] or "[]"):
+                    continue
+                if scope == "actor" and scope_name not in json.loads(r["actors_json"] or "[]"):
+                    continue
+                if scope in ("series", "studio", "publisher", "director") and str(r[scope] or "") != scope_name:
+                    continue
+            urls = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
+            if urls:
+                random.shuffle(urls)
+                lanes.append((int(r["id"]), str(r["number"] or ck), urls))
+            if len(lanes) >= want:
+                break
+
+        items: list[dict[str, Any]] = []
+        for round_no in range(4):
+            for iid, num, urls in lanes:
+                if len(items) >= lim:
+                    break
+                if round_no < len(urls):
+                    u = urls[round_no]
+                    dims = self.vision.probe_image_dims(u, allow_remote=False)
+                    ratio = round(dims[0] / float(dims[1]), 3) if (dims and dims[1] > 0) else 0.0
+                    items.append({"id": iid, "number": num, "url": u, "ratio": ratio})
+            if len(items) >= lim:
+                break
+        return {"scope": scope, "id": scope_id, "items": items, "candidates": len(lanes)}
+
+    def list_liked_stills(
+        self,
+        *,
+        limit: int = 200,
+        offset: int = 0,
+        order: str = "recent",
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        lim = max(1, min(200, int(limit or 200)))
+        off = max(0, int(offset or 0))
+        ord_sql = "RANDOM()" if order == "random" else "created_at DESC, rowid DESC"
+        with self.db.user_db() as uconn:
+            total = int(uconn.execute("SELECT COUNT(*) FROM still_likes WHERE user_id = ?", (user_id,)).fetchone()[0])
+            rows = uconn.execute(
+                f"SELECT canonical_key, url, ratio, created_at FROM still_likes "
+                f"WHERE user_id = ? ORDER BY {ord_sql} LIMIT ? OFFSET ?",
+                (user_id, lim, off),
+            ).fetchall()
+        cks = list({str(r["canonical_key"]) for r in rows})
+        meta: dict[str, dict[str, Any]] = {}
+        if cks:
+            with self.db.catalog_db() as cconn:
+                for i in range(0, len(cks), 500):
+                    chunk = cks[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for cr in cconn.execute(
+                        f"SELECT id, canonical_key, number, title FROM catalog_items WHERE canonical_key IN ({ph})",
+                        tuple(chunk),
+                    ):
+                        meta[str(cr["canonical_key"])] = dict(cr)
+        items = []
+        for r in rows:
+            ck = str(r["canonical_key"])
+            m = meta.get(ck) or {}
+            items.append({
+                "id": int(m.get("id") or 0),
+                "canonical_key": ck,
+                "number": str(m.get("number") or ck),
+                "title": str(m.get("title") or ""),
+                "url": str(r["url"]),
+                "ratio": round(float(r["ratio"] or 0.0), 3),
+                "created_at": str(r["created_at"]),
+            })
+        return {"items": items, "total": total, "offset": off, "limit": lim, "order": order}
+
+    def set_still_like(
+        self,
+        canonical_key: str,
+        url: str,
+        *,
+        ratio: float = 0.0,
+        liked: bool = True,
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        u = (url or "").strip()
+        if not u or len(u) > 2048:
+            raise ValueError("剧照地址无效")
+        r_val = float(ratio) if (0.1 <= float(ratio or 0.0) <= 10.0) else 0.0
+        with self.db.user_db() as uconn:
+            if liked:
+                uconn.execute(
+                    "INSERT INTO still_likes(user_id, canonical_key, url, ratio, created_at) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(user_id, canonical_key, url) DO UPDATE SET ratio=excluded.ratio",
+                    (user_id, canonical_key, u, r_val, utc_now_iso()),
+                )
+            else:
+                uconn.execute(
+                    "DELETE FROM still_likes WHERE user_id = ? AND canonical_key = ? AND url = ?",
+                    (user_id, canonical_key, u),
+                )
+            total = int(uconn.execute("SELECT COUNT(*) FROM still_likes WHERE user_id = ?", (user_id,)).fetchone()[0])
+        return {"ok": True, "liked": liked, "total": total}
+
+    # ------------------------------------------------------------------
+    # 4. Covers (`cover`, `cover-any`, 16:9 wide companion, animated GIF)
+    # ------------------------------------------------------------------
+
+    def upload_item_cover(self, canonical_key: str, data: str, ext: str = "", *, user_id: int = 1) -> dict[str, Any]:
+        blob, real_ext = decode_base64_image(data, ext)
+        fname = self._save_photo(blob, real_ext)
+        url = f"/api/user/photo/{fname}"
+        wide_url = ""
+        try:
+            with Image.open(io.BytesIO(blob)) as im:
+                w_bytes = build_wide_jpeg(im)
+            w_name = self._save_photo(w_bytes, "jpg")
+            wide_url = f"/api/user/photo/{w_name}"
+        except Exception:
+            wide_url = url
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO meta_override(user_id, canonical_key, fields_json, cover, wide, updated_at) "
+                "VALUES(?, ?, '{}', ?, ?, ?) ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
+                "cover=excluded.cover, wide=excluded.wide, updated_at=excluded.updated_at",
+                (user_id, canonical_key, url, wide_url, now),
+            )
+        # Lock poster in catalog_items so re-scraping never overwrites user cover
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT id, locked_fields_json FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
+            if row:
+                locks = set(json.loads(row["locked_fields_json"] or "[]")) | {"poster"}
+                cconn.execute(
+                    "UPDATE catalog_items SET locked_fields_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(sorted(locks)), now, row["id"]),
+                )
+        return {"canonical_key": canonical_key, "url": url, "wide": wide_url}
+
+    def delete_item_cover(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT fields_json FROM meta_override WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            ).fetchone()
+            if row:
+                fields = json.loads(row["fields_json"] or "{}")
+                if fields:
+                    uconn.execute(
+                        "UPDATE meta_override SET cover = '', wide = '', updated_at = ? WHERE user_id = ? AND canonical_key = ?",
+                        (utc_now_iso(), user_id, canonical_key),
+                    )
+                else:
+                    uconn.execute(
+                        "DELETE FROM meta_override WHERE user_id = ? AND canonical_key = ?",
+                        (user_id, canonical_key),
+                    )
+        return {"canonical_key": canonical_key, "cover": ""}
+
+    def get_cover_any(self, kind: str, key: str, *, user_id: int = 1) -> dict[str, Any]:
+        if kind not in COVER_KINDS:
+            raise ValueError(f"不支持的封面类别：{kind}")
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT url, wide FROM cover_override WHERE user_id = ? AND kind = ? AND key = ?",
+                (user_id, kind, key),
+            ).fetchone()
+        return {"kind": kind, "key": key, "url": str(row["url"]) if row else "", "wide": str(row["wide"]) if row else ""}
+
+    def upload_cover_any(self, kind: str, key: str, data: str, ext: str = "", *, user_id: int = 1) -> dict[str, Any]:
+        if kind not in COVER_KINDS:
+            raise ValueError(f"不支持的封面类别：{kind}")
+        blob, real_ext = decode_base64_image(data, ext)
+        fname = self._save_photo(blob, real_ext)
+        url = f"/api/user/photo/{fname}"
+        wide_url = ""
+        try:
+            with Image.open(io.BytesIO(blob)) as im:
+                w_bytes = build_wide_jpeg(im)
+            wide_url = f"/api/user/photo/{self._save_photo(w_bytes, 'jpg')}"
+        except Exception:
+            wide_url = url
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO cover_override(user_id, kind, key, url, wide, updated_at) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(user_id, kind, key) DO UPDATE SET url=excluded.url, wide=excluded.wide, updated_at=excluded.updated_at",
+                (user_id, kind, key, url, wide_url, utc_now_iso()),
+            )
+        return {"kind": kind, "key": key, "url": url, "wide": wide_url}
+
+    def delete_cover_any(self, kind: str, key: str, *, user_id: int = 1) -> dict[str, Any]:
+        if kind not in COVER_KINDS:
+            raise ValueError(f"不支持的封面类别：{kind}")
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(
+                "DELETE FROM cover_override WHERE user_id = ? AND kind = ? AND key = ?",
+                (user_id, kind, key),
+            )
+        return {"kind": kind, "key": key, "removed": cur.rowcount}
+
+    def _load_local_images(self, paths: list[str], limit: int) -> list[Image.Image]:
+        out: list[Image.Image] = []
+        for raw in paths:
+            if not raw or raw.startswith(("http://", "https://")):
+                continue
+            p = Path(raw)
+            if p.is_file():
+                try:
+                    with Image.open(p) as im:
+                        out.append(im.convert("RGB"))
+                except Exception:
+                    continue
+            if len(out) >= limit:
+                break
+        return out
+
+    def build_item_cover_gif(
+        self,
+        canonical_key: str,
+        *,
+        count: int = 6,
+        duration: int = 700,
+        width: int = 320,
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        cnt = max(2, min(8, int(count or 6)))
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute(
+                "SELECT id, poster_path, fanart_path, extrafanart_json FROM catalog_items WHERE canonical_key = ?",
+                (canonical_key,),
+            ).fetchone()
+        if not row:
+            raise FileNotFoundError(f"影片 {canonical_key} 不存在")
+        cands = [str(u) for u in json.loads(row["extrafanart_json"] or "[]")]
+        if row["poster_path"]:
+            cands.append(str(row["poster_path"]))
+        if row["fanart_path"]:
+            cands.append(str(row["fanart_path"]))
+        imgs = self._load_local_images(cands, cnt)
+        if not imgs:
+            raise ValueError("该影片暂无可用于合成动态封面的本地图片")
+        gif_bytes, first_frame = build_animated_gif(imgs, duration=duration, width=width, max_frames=cnt)
+        fname = self._save_photo(gif_bytes, "gif")
+        url = f"/api/user/photo/{fname}"
+        wide_url = f"/api/user/photo/{self._save_photo(build_wide_jpeg(first_frame), 'jpg')}"
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO meta_override(user_id, canonical_key, fields_json, cover, wide, updated_at) "
+                "VALUES(?, ?, '{}', ?, ?, ?) ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
+                "cover=excluded.cover, wide=excluded.wide, updated_at=excluded.updated_at",
+                (user_id, canonical_key, url, wide_url, utc_now_iso()),
+            )
+        return {"id": int(row["id"]), "url": url, "wide": wide_url, "frames": len(imgs), "bytes": len(gif_bytes)}
+
+    def build_facet_cover_gif(
+        self,
+        kind: str,
+        key: str,
+        *,
+        count: int = 6,
+        duration: int = 900,
+        width: int = 320,
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        if kind not in COVER_KINDS:
+            raise ValueError(f"不支持的封面类别：{kind}")
+        cnt = max(2, min(8, int(count or 6)))
+        cands: list[str] = []
+        with self.db.catalog_db() as cconn:
+            for r in cconn.execute(
+                "SELECT poster_path, actors_json, tags_json, series, studio FROM catalog_items ORDER BY release_date DESC, id DESC"
+            ):
+                hit = (
+                    (kind == "series" and str(r["series"] or "") == key)
+                    or (kind == "studio" and str(r["studio"] or "") == key)
+                    or (kind == "tag" and key in json.loads(r["tags_json"] or "[]"))
+                    or (kind == "actor" and any(key in str(a) for a in json.loads(r["actors_json"] or "[]")))
+                    or (kind == "library")
+                )
+                if hit and r["poster_path"]:
+                    cands.append(str(r["poster_path"]))
+                if len(cands) >= cnt + 4:
+                    break
+        imgs = self._load_local_images(cands, cnt)
+        if not imgs:
+            raise ValueError(f"分类 {kind}:{key} 暂无可用于合成动态封面的本地封面")
+        gif_bytes, first_frame = build_animated_gif(imgs, duration=duration, width=width, max_frames=cnt)
+        url = f"/api/user/photo/{self._save_photo(gif_bytes, 'gif')}"
+        wide_url = f"/api/user/photo/{self._save_photo(build_wide_jpeg(first_frame), 'jpg')}"
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO cover_override(user_id, kind, key, url, wide, updated_at) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(user_id, kind, key) DO UPDATE SET url=excluded.url, wide=excluded.wide, updated_at=excluded.updated_at",
+                (user_id, kind, key, url, wide_url, utc_now_iso()),
+            )
+        return {"kind": kind, "key": key, "url": url, "wide": wide_url, "frames": len(imgs), "bytes": len(gif_bytes)}
+
+    # ------------------------------------------------------------------
+    # 5. Multi-Version Signed Streams, Stream Choice & PlayCache
+    # ------------------------------------------------------------------
+
+    def list_streams(
+        self,
+        canonical_key: str,
+        *,
+        source_label: str = "avera.local",
+        sign_play_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Return multi-version streams with short-lived HMAC-signed playback URLs (NEVER query ?token=)."""
+        with self.db.catalog_db() as cconn:
+            item = cconn.execute(
+                "SELECT id FROM catalog_items WHERE canonical_key = ?",
+                (canonical_key,),
+            ).fetchone()
+            if not item:
+                return {"items": [], "source": source_label, "metadata_id": 0}
+            iid = int(item["id"])
+            lib_names = {str(r["library_key"]): str(r["name"]) for r in cconn.execute("SELECT library_key, name FROM libraries")}
+            srcs = cconn.execute(
+                "SELECT * FROM catalog_sources WHERE item_id = ? ORDER BY id ASC",
+                (iid,),
+            ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        for s in srcs:
+            sid = int(s["id"])
+            fp = str(s["file_path"] or "")
+            name = Path(fp).name if fp else f"source-{sid}"
+            vtags = json.loads(s["version_tags_json"] or "[]")
+            mi = json.loads(s["media_info_json"] or "{}")
+            urls = sign_play_fn(sid) if sign_play_fn else {}
+            avail = bool(s["is_online"])
+            out.append({
+                "key": f"f{sid}",
+                "file_id": sid,
+                "name": name,
+                "size": int(s["file_size"] or 0),
+                "duration": round(float(s["duration_sec"] or 0), 1),
+                "definition": str(mi.get("definition") or ("4K" if "4K" in vtags else "")),
+                "has_subtitle": bool(s["has_external_sub"]) or ("中字" in vtags),
+                "library": lib_names.get(str(s["library_key"]), str(s["library_key"] or "")),
+                "content_type": "video/mp4",
+                "available": avail,
+                "detail": "在线可播" if avail else "离线（冷盘未挂载）",
+                "url": urls.get("play_direct", ""),
+                "remux_url": urls.get("play_remux", ""),
+            })
+        out.sort(key=lambda x: (0 if x["available"] else 1, -x["size"]))
+        return {"items": out, "source": source_label, "metadata_id": iid, "canonical_key": canonical_key}
+
+    def get_stream_choice(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            r = uconn.execute(
+                "SELECT file_key, updated_at FROM stream_choice WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            ).fetchone()
+        return {
+            "canonical_key": canonical_key,
+            "file_key": str(r["file_key"]) if r else "",
+            "updated_at": str(r["updated_at"]) if r else "",
+        }
+
+    def set_stream_choice(self, canonical_key: str, file_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        fk = (file_key or "").strip()[:64]
+        with self.db.user_db() as uconn:
+            if not fk:
+                uconn.execute(
+                    "DELETE FROM stream_choice WHERE user_id = ? AND canonical_key = ?",
+                    (user_id, canonical_key),
+                )
+            else:
+                uconn.execute(
+                    "INSERT INTO stream_choice(user_id, canonical_key, file_key, updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(user_id, canonical_key) DO UPDATE SET file_key=excluded.file_key, updated_at=excluded.updated_at",
+                    (user_id, canonical_key, fk, utc_now_iso()),
+                )
+        return {"ok": True, "canonical_key": canonical_key, "file_key": fk}
+
+    def get_playcache_status(self) -> dict[str, Any]:
+        used_b, files_n = self._dir_usage(self.play_cache.cache_dir)
+        budget_mb = int(self.play_cache.max_bytes // 1048576)
+        return {
+            "enabled": budget_mb > 0,
+            "used_mb": round(used_b / 1048576.0, 1),
+            "budget_mb": budget_mb,
+            "files": files_n,
+            "dir": str(self.play_cache.cache_dir),
+            "remote_used_mb": round(used_b / 1048576.0, 1),
+            "remote_budget_mb": budget_mb,
+            "local_used_mb": 0.0,
+            "local_budget_mb": 128,
+        }
+
+    def update_playcache_settings(self, remote_mb: int) -> dict[str, Any]:
+        mb = int(remote_mb)
+        if mb < 0 or mb > 65536:
+            raise ValueError("remote_mb 必须在 0–65536 之间")
+        self.play_cache.max_bytes = max(16, mb) * 1048576 if mb > 0 else 0
+        if mb > 0:
+            self.play_cache.prune()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR REPLACE INTO app_settings(key, value_json, is_secret, updated_at) VALUES('playcache_mb', ?, 0, ?)",
+                (json.dumps({"remote_mb": mb}), utc_now_iso()),
+            )
+        return {"ok": True, "remote_mb": mb}
+
+    def clear_playcache(self) -> dict[str, Any]:
+        removed = 0
+        if self.play_cache.cache_dir.is_dir():
+            for p in list(self.play_cache.cache_dir.rglob("*.bin")):
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+        return {"ok": True, "remote_removed": removed, "local_removed": 0}

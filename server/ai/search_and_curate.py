@@ -848,3 +848,99 @@ class SearchAndCurateService:
             "folded_compilations": folded_compilations,
             "folded_count": len(folded_compilations),
         }
+
+    def poll_followed_actors(
+        self,
+        *,
+        fetcher: Any | None = None,
+        pool_service: Any | None = None,
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        """Active Actor Radar Polling merged directly into SearchAndCurateService (Audit #18 & M3.5c #4).
+
+        Scans all followed actors (`radar_follows`), ingests any newly discovered releases (from `fetcher`
+        callback or local un-synced radar candidates), automatically folds compilations, skips owned/tombstoned
+        entries, and enqueues genuine fresh non-compilation releases into `subscription_pool_items`.
+        """
+        with self.db.user_db() as uconn:
+            follows = [
+                str(r["actor_key"])
+                for r in uconn.execute(
+                    "SELECT actor_key FROM radar_follows WHERE user_id = ? ORDER BY created_at DESC",
+                    (user_id,),
+                ).fetchall()
+            ]
+            tombstones = {
+                str(r["canonical_key"])
+                for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,))
+            }
+        with self.db.catalog_db() as cconn:
+            owned = {str(r[0]) for r in cconn.execute("SELECT canonical_key FROM catalog_items")}
+
+        checked = 0
+        ingested = 0
+        folded = 0
+        enqueued = 0
+        for actor in follows:
+            checked += 1
+            discovered: list[dict[str, Any]] = []
+            if callable(fetcher):
+                try:
+                    discovered = list(fetcher(actor) or [])
+                except Exception:
+                    discovered = []
+            for cand in discovered:
+                ck = str(cand.get("canonical_key") or cand.get("number") or "").strip().upper()
+                if not ck or ck in owned or ck in tombstones:
+                    continue
+                res = self.ingest_radar_candidate(
+                    actor_key=actor,
+                    canonical_key=ck,
+                    title=str(cand.get("title") or ck),
+                    release_date=str(cand.get("release_date") or ""),
+                    source=str(cand.get("source") or "caretaker_radar"),
+                    runtime_sec=int(cand.get("runtime_sec") or 0),
+                    actors=cand.get("actors") or [actor],
+                    tags=cand.get("tags") or [],
+                )
+                ingested += 1
+                if res["is_compilation"]:
+                    folded += 1
+                elif pool_service is not None:
+                    pool_service.ingest_items(
+                        [{
+                            "number": ck,
+                            "title": str(cand.get("title") or ck),
+                            "ingest_note": f"演员雷达追更：{actor}",
+                            "state": "pending",
+                        }],
+                        source_channel="radar",
+                        user_id=user_id,
+                    )
+                    enqueued += 1
+
+        # Reconcile existing radar_items against owned/tombstones and auto-sync unqueued fresh items into pool
+        if pool_service is not None and follows:
+            feed = self.get_radar_feed(user_id=user_id)
+            fresh_batch = [
+                {
+                    "number": it["canonical_key"],
+                    "title": it["title"],
+                    "ingest_note": f"演员雷达追更：{it['actor_key']}",
+                    "state": "pending",
+                }
+                for it in feed["regular_items"]
+                if not it["owned"] and it["canonical_key"] not in tombstones
+            ]
+            if fresh_batch:
+                pr = pool_service.ingest_items(fresh_batch[:30], source_channel="radar", user_id=user_id)
+                enqueued += int(pr.get("added") or 0)
+
+        return {
+            "ok": True,
+            "actors_checked": checked,
+            "discovered": ingested,
+            "folded_compilations": folded,
+            "enqueued_to_pool": enqueued,
+            "polled_at": utc_now_iso(),
+        }

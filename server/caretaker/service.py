@@ -100,6 +100,8 @@ class CaretakerService:
         vision: VisionIntelligenceService,
         organizer: Any | None = None,
         event_emitter: Any | None = None,
+        search_curate: Any | None = None,
+        pool: Any | None = None,
     ) -> None:
         self.db = db
         self.rules = rules
@@ -110,6 +112,8 @@ class CaretakerService:
         self.vision = vision
         self.organizer = organizer
         self.event_emitter = event_emitter
+        self.search_curate = search_curate
+        self.pool = pool
         self._seed_jobs()
 
     def _seed_jobs(self) -> None:
@@ -668,6 +672,18 @@ class CaretakerService:
                 executed.append({"job_id": jid, "ok": True, "summary": res.get("summary", "")})
             except Exception as exc:
                 executed.append({"job_id": jid, "ok": False, "error": str(exc)})
+        # Scheduled Actor Radar polling during night window (M3.5c #4)
+        if in_night_window and self.search_curate is not None:
+            try:
+                rres = self.search_curate.poll_followed_actors(pool_service=self.pool)
+                if rres.get("actors_checked", 0) > 0:
+                    executed.append({
+                        "job_id": "actor_radar_poll",
+                        "ok": True,
+                        "summary": f"巡检 {rres['actors_checked']} 位关注演员，推送 {rres['enqueued_to_pool']} 条新片至订阅池",
+                    })
+            except Exception:
+                pass
         return executed
 
     def get_sanitized_incident(self, incident_id: int) -> dict[str, Any]:

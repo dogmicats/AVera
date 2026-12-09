@@ -1,0 +1,1805 @@
+"""M3.5a Discovery, Facets, Virtual Facets, Actors, Item Relations, Curation & Home Pool Domain Service.
+
+All data operations center on `canonical_key` across AVera's dual SQLite databases (`catalog.db` + `user.db`).
+Inherits real legacy formulas from `amane-user/api/{home,item,meta,virtual}.py` and
+`extensions/public/{facets,actors,collections,watch_later,ratings}/server_ext.py` while fixing known legacy bugs.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import hashlib
+import json
+import random
+import re
+import zlib
+from collections import Counter
+from pathlib import Path
+from typing import Any, Callable
+
+from server.ai.search_and_curate import SearchAndCurateService
+from server.ai.vision import VisionIntelligenceService
+from server.db.connection import DatabaseManager, utc_now_iso
+from server.db.text_norm import norm_query
+from server.domains.query_builder import UnifiedQueryBuilder, _age_at_release, _best_score_of, _parse_str_csv
+from server.providers.base import compute_marks
+
+FACET_KINDS = ("tag", "series", "studio", "publisher", "director", "user_tag")
+RATING_KINDS = {"tag", "series", "studio", "publisher", "director", "actor"}
+MAX_COLLECTIONS = 60
+MAX_COLLECTION_NAME = 24
+MAX_UPLOAD_BYTES = 12 * 1024 * 1024
+_PREFIX_EXTRACT_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9]{1,11})[\s_-]")
+_ALLOWED_IMG_EXTS = {"jpg", "png", "webp", "gif"}
+
+
+def stable_facet_id(kind: str, name: str) -> int:
+    """Deterministic positive 31-bit integer ID for a `(kind, name)` facet (0 reserved for virtual)."""
+    val = zlib.crc32(f"{kind}:{name}".encode("utf-8")) & 0x7FFFFFFF
+    return val or 1
+
+
+def sniff_image_ext(blob: bytes, hint_ext: str = "") -> str:
+    ext = (hint_ext or "").lower().lstrip(".")
+    if ext == "jpeg":
+        ext = "jpg"
+    if ext in _ALLOWED_IMG_EXTS:
+        return ext
+    if blob.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if blob.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if len(blob) >= 12 and blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
+        return "webp"
+    if blob.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    return ""
+
+
+def decode_base64_image(data: str, ext_hint: str = "") -> tuple[bytes, str]:
+    raw = (data or "").strip()
+    if not raw:
+        raise ValueError("图片数据不能为空")
+    if raw.startswith("data:") and "," in raw:
+        header, raw = raw.split(",", 1)
+        if not ext_hint:
+            if "png" in header:
+                ext_hint = "png"
+            elif "webp" in header:
+                ext_hint = "webp"
+            elif "gif" in header:
+                ext_hint = "gif"
+            elif "jpeg" in header or "jpg" in header:
+                ext_hint = "jpg"
+    try:
+        blob = base64.b64decode(raw, validate=False)
+    except Exception as exc:
+        raise ValueError("Base64 图片解码失败") from exc
+    if not blob:
+        raise ValueError("解码后图片为空")
+    if len(blob) > MAX_UPLOAD_BYTES:
+        raise ValueError("图片大小超过 12 MiB 上限")
+    ext = sniff_image_ext(blob, ext_hint)
+    if not ext:
+        raise ValueError("不支持的图片格式（仅支持 jpg/png/webp/gif）")
+    return blob, ext
+
+
+class DiscoveryDomainService:
+    """Unified M3.5a service for facets, virtual facets, actors, relations, collections, watch-later, ratings & banners."""
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        assets_dir: Path,
+        query_builder: UnifiedQueryBuilder,
+        search_curate: SearchAndCurateService,
+        vision: VisionIntelligenceService,
+    ) -> None:
+        self.db = db
+        self.assets_dir = Path(assets_dir)
+        self.photos_dir = self.assets_dir / "photos"
+        self.photos_dir.mkdir(parents=True, exist_ok=True)
+        self.qb = query_builder
+        self.search_curate = search_curate
+        self.vision = vision
+
+    def save_photo_bytes(self, blob: bytes, ext: str) -> tuple[str, Path]:
+        digest = hashlib.sha1(blob).hexdigest()
+        fname = f"{digest}.{ext}"
+        dst = self.photos_dir / fname
+        if not dst.is_file():
+            tmp = dst.with_suffix(".tmp")
+            tmp.write_bytes(blob)
+            tmp.replace(dst)
+        return fname, dst
+
+    # ------------------------------------------------------------------
+    # 1. Facets & Virtual Facets
+    # ------------------------------------------------------------------
+
+    def _collect_native_facets(
+        self,
+        kind: str,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Aggregate catalog_items into facet buckets keyed by canonical facet name."""
+        buckets: dict[str, dict[str, Any]] = {}
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                "SELECT id, canonical_key, number, tags_json, series, studio, publisher, director, "
+                "release_date, updated_at, poster_path FROM catalog_items ORDER BY release_date DESC, id DESC"
+            ).fetchall()
+
+        for r in rows:
+            iid = int(r["id"])
+            tags = json.loads(r["tags_json"] or "[]")
+            if kind in ("tag", "user_tag"):
+                names = [str(t).strip() for t in tags if str(t).strip()]
+            elif kind in ("series", "studio", "publisher", "director"):
+                v = str(r[kind] or "").strip()
+                names = [v] if v else []
+            else:
+                names = []
+
+            poster_url = (sign_fn(iid).get("thumb_md", "") if sign_fn else "") if r["poster_path"] else ""
+            m_pref = _PREFIX_EXTRACT_RE.match(str(r["number"] or ""))
+            pref = m_pref.group(1).upper() if m_pref else ""
+
+            for nm in names:
+                slot = buckets.get(nm)
+                if slot is None:
+                    slot = {
+                        "id": stable_facet_id(kind, nm),
+                        "name": nm,
+                        "count": 0,
+                        "item_ids": [],
+                        "posters": [],
+                        "posterItems": [],
+                        "tag_counter": Counter(),
+                        "prefix_counter": Counter(),
+                        "lastRelease": "",
+                        "lastIngest": "",
+                        "virtual": False,
+                    }
+                    buckets[nm] = slot
+                slot["count"] += 1
+                slot["item_ids"].append(iid)
+                if poster_url and len(slot["posters"]) < 4 and poster_url not in slot["posters"]:
+                    slot["posters"].append(poster_url)
+                    slot["posterItems"].append({"id": iid, "url": poster_url})
+                for t in tags:
+                    ts = str(t).strip()
+                    if ts and (kind != "tag" or ts != nm):
+                        slot["tag_counter"][ts] += 1
+                if pref:
+                    slot["prefix_counter"][pref] += 1
+                rel = str(r["release_date"] or "")[:10]
+                if rel > slot["lastRelease"]:
+                    slot["lastRelease"] = rel
+                upd = str(r["updated_at"] or "")[:10]
+                if upd > slot["lastIngest"]:
+                    slot["lastIngest"] = upd
+        return buckets
+
+    def resolve_facet_name(self, kind: str, facet_id: int, explicit_name: str = "") -> str:
+        if explicit_name.strip():
+            return explicit_name.strip()
+        buckets = self._collect_native_facets(kind)
+        for nm, b in buckets.items():
+            if int(b["id"]) == int(facet_id):
+                return nm
+        return ""
+
+    def list_facets(
+        self,
+        kind: str,
+        *,
+        sort_by: str = "count",
+        order: str = "desc",
+        search: str = "",
+        favorite: bool | None = None,
+        include_hidden: bool = False,
+        rating: str = "",
+        offset: int = 0,
+        limit: int = 40,
+        seed: int = 0,
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if kind not in FACET_KINDS:
+            raise ValueError(f"不支持的分类类型：{kind}")
+        lim = max(1, min(int(limit or 40), 500))
+        off = max(0, int(offset or 0))
+        buckets = self._collect_native_facets(kind, sign_fn=sign_fn)
+
+        with self.db.user_db() as uconn:
+            hidden_keys = {
+                str(r["facet_key"])
+                for r in uconn.execute(
+                    "SELECT facet_key FROM facet_hidden WHERE user_id = ? AND kind = ?",
+                    (user_id, kind),
+                )
+            }
+            rating_map = {
+                str(r["facet_key"]): int(r["stars"])
+                for r in uconn.execute(
+                    "SELECT facet_key, stars FROM facet_rating WHERE user_id = ? AND kind = ?",
+                    (user_id, kind),
+                )
+            }
+            fav_row = uconn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?",
+                (f"facet_favorites:{user_id}:{kind}",),
+            ).fetchone()
+            fav_keys = set(json.loads(fav_row["value_json"] or "[]")) if fav_row else set()
+            cover_map = {
+                str(r["key"]): str(r["url"] or "")
+                for r in uconn.execute(
+                    "SELECT key, url FROM cover_override WHERE user_id = ? AND kind = ?",
+                    (user_id, kind),
+                )
+            }
+
+        hidden_count = 0
+        q_low = norm_query(search).lower() if search else ""
+        entries: list[dict[str, Any]] = []
+
+        for nm, b in buckets.items():
+            fid = int(b["id"])
+            is_hidden = nm in hidden_keys or str(fid) in hidden_keys
+            if is_hidden:
+                hidden_count += 1
+                if not include_hidden:
+                    continue
+            is_fav = nm in fav_keys or str(fid) in fav_keys
+            my_rating = rating_map.get(nm, rating_map.get(str(fid), 0))
+            if favorite is True and not is_fav:
+                continue
+            if favorite is False and is_fav:
+                continue
+            if rating:
+                if rating == "none" and my_rating > 0:
+                    continue
+                elif rating.isdigit() and my_rating != int(rating):
+                    continue
+            if q_low and q_low not in norm_query(nm).lower() and q_low not in nm.lower():
+                continue
+
+            tot = max(1, int(b["count"]))
+            top_tags = [
+                {"id": stable_facet_id("tag", tn), "name": tn, "ratio": round(tc / tot, 3)}
+                for tn, tc in b["tag_counter"].most_common(5)
+            ]
+            logo_url = ""
+            if kind == "studio":
+                for ext in (".png", ".jpg", ".gif", ".svg"):
+                    if (self.photos_dir / f"studio-{fid}{ext}").is_file():
+                        logo_url = f"/api/user/studio-logo/{fid}"
+                        break
+            entries.append({
+                "id": fid,
+                "name": nm,
+                "count": int(b["count"]),
+                "isFavorite": is_fav,
+                "myRating": my_rating,
+                "posters": b["posters"],
+                "posterItems": b["posterItems"],
+                "topTags": top_tags,
+                "prefixes": [p for p, _ in b["prefix_counter"].most_common(3)],
+                "lastRelease": b["lastRelease"],
+                "lastIngest": b["lastIngest"],
+                "isHidden": is_hidden,
+                "logo": logo_url,
+                "cover": cover_map.get(nm, ""),
+            })
+
+        # Sort entries
+        rev = order.lower() != "asc"
+        if sort_by == "random":
+            random.Random(seed or 42).shuffle(entries)
+        elif sort_by == "name":
+            entries.sort(key=lambda x: x["name"].lower(), reverse=rev)
+        elif sort_by == "recent_update":
+            entries.sort(key=lambda x: (x["lastIngest"], x["count"]), reverse=rev)
+        elif sort_by == "recent_release":
+            entries.sort(key=lambda x: (x["lastRelease"], x["count"]), reverse=rev)
+        elif sort_by == "my_rating":
+            entries.sort(key=lambda x: (x["myRating"], x["count"]), reverse=rev)
+        else:
+            entries.sort(key=lambda x: (x["count"], x["name"]), reverse=rev)
+
+        total = len(entries)
+        page = entries[off : off + lim]
+
+        # Inject virtual facets on offset == 0 for series/tag (max 20)
+        if off == 0 and kind in ("series", "tag"):
+            vf = self.list_virtual_facets(user_id=user_id, sign_fn=sign_fn)["items"]
+            native_names = set(buckets.keys())
+            injected: list[dict[str, Any]] = []
+            for v in vf:
+                if v["kind"] != kind or v["name"] in native_names:
+                    continue
+                if q_low and q_low not in norm_query(v["name"]).lower() and q_low not in v["name"].lower():
+                    continue
+                injected.append({
+                    "id": 0,
+                    "name": v["name"],
+                    "count": v["films"],
+                    "isFavorite": False,
+                    "myRating": 0,
+                    "posters": v["posters"],
+                    "posterItems": [],
+                    "topTags": [],
+                    "prefixes": [],
+                    "lastRelease": "",
+                    "lastIngest": "",
+                    "isHidden": False,
+                    "logo": "",
+                    "cover": v["cover"],
+                    "virtual": True,
+                })
+                if len(injected) >= 20:
+                    break
+            if injected:
+                page = page + injected
+                total += len(injected)
+
+        return {
+            "kind": kind,
+            "items": page,
+            "total": total,
+            "offset": off,
+            "limit": lim,
+            "sort_by": sort_by,
+            "seed": seed,
+            "includeHidden": include_hidden,
+            "hiddenCount": hidden_count,
+            "order": "desc" if rev else "asc",
+        }
+
+    def get_facet_media(
+        self,
+        kind: str,
+        facet_id: int,
+        *,
+        name: str = "",
+        params: dict[str, Any] | None = None,
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        p = dict(params or {})
+        resolved_name = self.resolve_facet_name(kind, facet_id, explicit_name=name)
+        is_virtual = facet_id == 0
+        if not resolved_name:
+            return {
+                "kind": kind,
+                "id": facet_id,
+                "facet": {"id": facet_id, "name": "", "virtual": is_virtual},
+                "items": [],
+                "total": 0,
+                "offset": int(p.get("offset") or 0),
+                "limit": int(p.get("limit") or 30),
+                "sort_by": str(p.get("sort_by") or "release"),
+            }
+
+        qparams = dict(p)
+        qparams.setdefault("sort_by", "release")
+        qparams.setdefault("limit", 30)
+        if kind in ("series", "tag", "studio", "actor"):
+            qparams["facet_kind"] = kind
+            qparams["facet_name"] = resolved_name
+        elif kind == "publisher":
+            qparams["publisher_name"] = resolved_name
+        elif kind == "director":
+            qparams["director_name"] = resolved_name
+        elif kind == "user_tag":
+            qparams["facet_kind"] = "tag"
+            qparams["facet_name"] = resolved_name
+
+        res = self.qb.query_items(qparams, user_id=user_id, sign_fn=sign_fn, card_style="compat")
+        with self.db.user_db() as uconn:
+            r_row = uconn.execute(
+                "SELECT stars FROM facet_rating WHERE user_id = ? AND kind = ? AND facet_key IN (?, ?)",
+                (user_id, kind, resolved_name, str(facet_id)),
+            ).fetchone()
+            h_row = uconn.execute(
+                "SELECT 1 FROM facet_hidden WHERE user_id = ? AND kind = ? AND facet_key IN (?, ?)",
+                (user_id, kind, resolved_name, str(facet_id)),
+            ).fetchone()
+            c_row = uconn.execute(
+                "SELECT url FROM cover_override WHERE user_id = ? AND kind = ? AND key = ?",
+                (user_id, kind, resolved_name),
+            ).fetchone()
+            fav_row = uconn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?",
+                (f"facet_favorites:{user_id}:{kind}",),
+            ).fetchone()
+            fav_keys = set(json.loads(fav_row["value_json"] or "[]")) if fav_row else set()
+
+        facet_meta: dict[str, Any] = {
+            "id": facet_id,
+            "name": resolved_name,
+            "isFavorite": resolved_name in fav_keys or str(facet_id) in fav_keys,
+            "myRating": int(r_row["stars"]) if r_row else 0,
+            "isHidden": bool(h_row),
+            "prefixes": [],
+            "posters": [x["poster"] for x in res["items"][:4] if x.get("poster")],
+            "logo": f"/api/user/studio-logo/{facet_id}" if kind == "studio" else "",
+            "cover": str(c_row["url"]) if c_row else "",
+        }
+        if is_virtual:
+            facet_meta["virtual"] = True
+
+        return {
+            "kind": kind,
+            "id": facet_id,
+            "facet": facet_meta,
+            "items": res["items"],
+            "total": res["total"],
+            "offset": res["offset"],
+            "limit": res["limit"],
+            "sort_by": res["sort"],
+        }
+
+    def get_facet_co_tags(
+        self,
+        kind: str,
+        facet_id: int,
+        *,
+        name: str = "",
+        limit: int = 16,
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name)
+        lim = max(1, min(int(limit or 16), 64))
+        with self.db.user_db() as uconn:
+            hidden_tags = {
+                str(r["facet_key"])
+                for r in uconn.execute(
+                    "SELECT facet_key FROM facet_hidden WHERE user_id = ? AND kind = 'tag'",
+                    (user_id,),
+                )
+            }
+        tag_counts: Counter[str] = Counter()
+        total_films = 0
+        if resolved:
+            with self.db.catalog_db() as cconn:
+                for r in cconn.execute("SELECT tags_json, series, studio, publisher, director FROM catalog_items"):
+                    tags = [str(t).strip() for t in json.loads(r["tags_json"] or "[]") if str(t).strip()]
+                    hit = (
+                        (kind in ("tag", "user_tag") and resolved in tags)
+                        or (kind in ("series", "studio", "publisher", "director") and str(r[kind] or "") == resolved)
+                    )
+                    if not hit:
+                        continue
+                    total_films += 1
+                    for t in tags:
+                        if t in hidden_tags or (kind == "tag" and t == resolved):
+                            continue
+                        tag_counts[t] += 1
+        denom = max(1, total_films)
+        items = [
+            {"id": stable_facet_id("tag", tn), "name": tn, "count": int(cnt), "ratio": round(cnt / denom, 3)}
+            for tn, cnt in tag_counts.most_common(lim)
+        ]
+        return {"kind": kind, "id": facet_id, "total": denom, "items": items}
+
+    def series_by_tags(
+        self,
+        tags_raw: str,
+        *,
+        limit: int = 40,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        lim = max(1, min(int(limit or 40), 80))
+        tokens = _parse_str_csv(tags_raw, max_items=8)
+        if not tokens:
+            return {"items": [], "total": 0, "tags": []}
+
+        # Resolve tag IDs or direct tag names
+        tag_buckets = self._collect_native_facets("tag")
+        id_to_tag = {int(b["id"]): nm for nm, b in tag_buckets.items()}
+        wanted_names: list[str] = []
+        parsed_ids: list[int] = []
+        for tok in tokens:
+            if tok.isdigit() and int(tok) in id_to_tag:
+                wanted_names.append(id_to_tag[int(tok)])
+                parsed_ids.append(int(tok))
+            elif tok in tag_buckets:
+                wanted_names.append(tok)
+                parsed_ids.append(int(tag_buckets[tok]["id"]))
+
+        if not wanted_names:
+            return {"items": [], "total": 0, "tags": parsed_ids}
+        wanted_set = set(wanted_names)
+
+        # Series-level AND (inherits legacy facets/server_ext.py:1852-1897)
+        series_tags: dict[str, set[str]] = {}
+        series_counts: Counter[str] = Counter()
+        series_sample: dict[str, int] = {}
+        with self.db.catalog_db() as cconn:
+            for r in cconn.execute(
+                "SELECT id, series, tags_json, poster_path FROM catalog_items WHERE series != '' ORDER BY id ASC"
+            ):
+                sname = str(r["series"]).strip()
+                if not sname:
+                    continue
+                tags = set(json.loads(r["tags_json"] or "[]"))
+                overlap = tags & wanted_set
+                if overlap:
+                    series_tags.setdefault(sname, set()).update(overlap)
+                    series_counts[sname] += 1
+                    if sname not in series_sample and r["poster_path"]:
+                        series_sample[sname] = int(r["id"])
+
+        matched = [sn for sn, tset in series_tags.items() if len(tset) == len(wanted_set)]
+        matched.sort(key=lambda sn: (-series_counts[sn], sn))
+        items = [
+            {
+                "id": stable_facet_id("series", sn),
+                "name": sn,
+                "count": int(series_counts[sn]),
+                "poster": sign_fn(series_sample[sn]).get("thumb_md", "") if (sign_fn and sn in series_sample) else "",
+            }
+            for sn in matched[:lim]
+        ]
+        return {"items": items, "total": len(matched), "tags": parsed_ids}
+
+    def set_facet_favorite(self, kind: str, facet_id: int, favorite: bool, *, name: str = "", user_id: int = 1) -> dict[str, Any]:
+        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name) or str(facet_id)
+        key = f"facet_favorites:{user_id}:{kind}"
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            row = uconn.execute("SELECT value_json FROM app_settings WHERE key = ?", (key,)).fetchone()
+            cur = set(json.loads(row["value_json"] or "[]")) if row else set()
+            had = resolved in cur
+            if favorite:
+                cur.add(resolved)
+            else:
+                cur.discard(resolved)
+                cur.discard(str(facet_id))
+            uconn.execute(
+                "INSERT OR REPLACE INTO app_settings(key, value_json, is_secret, updated_at) VALUES(?,?,0,?)",
+                (key, json.dumps(sorted(cur), ensure_ascii=False), now),
+            )
+        changed = 1 if (favorite != had) else 0
+        return {"kind": kind, "id": facet_id, "favorite": favorite, "changed": changed, "unchanged": 1 - changed}
+
+    def set_facet_rating(self, kind: str, facet_id: int, stars: int, *, name: str = "", user_id: int = 1) -> dict[str, Any]:
+        if kind not in RATING_KINDS:
+            raise ValueError(f"不支持评分的维度：{kind}")
+        st = max(0, min(5, int(stars)))
+        resolved = name.strip() or (
+            self._resolve_actor_name_by_id(facet_id) if kind == "actor" else self.resolve_facet_name(kind, facet_id)
+        ) or str(facet_id)
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            if st == 0:
+                uconn.execute(
+                    "DELETE FROM facet_rating WHERE user_id = ? AND kind = ? AND facet_key IN (?, ?)",
+                    (user_id, kind, resolved, str(facet_id)),
+                )
+            else:
+                uconn.execute(
+                    "INSERT INTO facet_rating(user_id, kind, facet_key, stars, updated_at) VALUES(?,?,?,?,?) "
+                    "ON CONFLICT(user_id, kind, facet_key) DO UPDATE SET stars=excluded.stars, updated_at=excluded.updated_at",
+                    (user_id, kind, resolved, st, now),
+                )
+        return {"kind": kind, "id": facet_id, "stars": st}
+
+    def set_facet_hidden(self, kind: str, facet_id: int, hidden: bool, *, name: str = "", user_id: int = 1) -> dict[str, Any]:
+        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name) or str(facet_id)
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            if hidden:
+                uconn.execute(
+                    "INSERT OR IGNORE INTO facet_hidden(user_id, kind, facet_key, created_at) VALUES(?,?,?,?)",
+                    (user_id, kind, resolved, now),
+                )
+            else:
+                uconn.execute(
+                    "DELETE FROM facet_hidden WHERE user_id = ? AND kind = ? AND facet_key IN (?, ?)",
+                    (user_id, kind, resolved, str(facet_id)),
+                )
+        return {"kind": kind, "id": facet_id, "hidden": hidden}
+
+    # --- Virtual Facets (`self_facets` + `meta_override`) ---
+
+    def list_virtual_facets(
+        self,
+        *,
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        native_series = set(self._collect_native_facets("series").keys())
+        native_tags = set(self._collect_native_facets("tag").keys())
+
+        vf_cks: dict[tuple[str, str], set[str]] = {}
+        with self.db.user_db() as uconn:
+            for r in uconn.execute("SELECT kind, name FROM self_facets WHERE user_id = ?", (user_id,)):
+                vf_cks.setdefault((str(r["kind"]), str(r["name"])), set())
+            for r in uconn.execute("SELECT canonical_key, fields_json FROM meta_override WHERE user_id = ?", (user_id,)):
+                try:
+                    f = json.loads(r["fields_json"] or "{}")
+                except Exception:
+                    continue
+                s = str(f.get("series") or "").strip()
+                if s and s not in native_series:
+                    vf_cks.setdefault(("series", s), set()).add(str(r["canonical_key"]))
+                for t in (f.get("tags") or []):
+                    ts = str(t).strip()
+                    if ts and ts not in native_tags:
+                        vf_cks.setdefault(("tag", ts), set()).add(str(r["canonical_key"]))
+            cover_map = {
+                (str(r["kind"]), str(r["key"])): str(r["url"] or "")
+                for r in uconn.execute(
+                    "SELECT kind, key, url FROM cover_override WHERE user_id = ? AND kind IN ('series', 'tag')",
+                    (user_id,),
+                )
+            }
+
+        all_cks = sorted({ck for s in vf_cks.values() for ck in s})
+        ck_poster: dict[str, str] = {}
+        if all_cks and sign_fn:
+            with self.db.catalog_db() as cconn:
+                for i in range(0, len(all_cks), 500):
+                    chunk = all_cks[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for r in cconn.execute(
+                        f"SELECT id, canonical_key, poster_path FROM catalog_items WHERE canonical_key IN ({ph})",
+                        tuple(chunk),
+                    ):
+                        if r["poster_path"]:
+                            ck_poster[str(r["canonical_key"])] = sign_fn(int(r["id"])).get("thumb_md", "")
+
+        items = []
+        for (kind, name), cks in sorted(vf_cks.items(), key=lambda kv: (-len(kv[1]), kv[0][1])):
+            posters = [ck_poster[ck] for ck in sorted(cks) if ck in ck_poster][:4]
+            items.append({
+                "kind": kind,
+                "name": name,
+                "films": len(cks),
+                "cover": cover_map.get((kind, name), ""),
+                "posters": posters,
+            })
+        return {"items": items, "total": len(items)}
+
+    def create_virtual_facet(self, kind: str, name: str, *, user_id: int = 1) -> dict[str, Any]:
+        if kind not in ("series", "tag"):
+            raise ValueError("仅支持自建 series 或 tag 分类")
+        nm = name.strip()
+        if not nm or len(nm) > 60:
+            raise ValueError("名称需为 1–60 个字符")
+        if nm in self._collect_native_facets(kind):
+            raise FileExistsError(f"片库中已存在同名 {kind}：{nm}")
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR IGNORE INTO self_facets(user_id, kind, name, created_at) VALUES(?,?,?,?)",
+                (user_id, kind, nm, utc_now_iso()),
+            )
+        return {"kind": kind, "name": nm}
+
+    def rename_virtual_facet(self, kind: str, old_name: str, new_name: str, *, user_id: int = 1) -> dict[str, Any]:
+        if kind not in ("series", "tag"):
+            raise ValueError("仅支持重命名 series 或 tag")
+        src = old_name.strip()
+        dst = new_name.strip()
+        if not src or not dst or len(dst) > 60:
+            raise ValueError("原名称与新名称不能为空（≤60字符）")
+        now = utc_now_iso()
+        renamed = 0
+        with self.db.user_db() as uconn:
+            # Fix legacy bug: also rename in self_facets!
+            uconn.execute(
+                "DELETE FROM self_facets WHERE user_id = ? AND kind = ? AND name = ?",
+                (user_id, kind, src),
+            )
+            native_exists = dst in self._collect_native_facets(kind)
+            if not native_exists:
+                uconn.execute(
+                    "INSERT OR IGNORE INTO self_facets(user_id, kind, name, created_at) VALUES(?,?,?,?)",
+                    (user_id, kind, dst, now),
+                )
+            for r in uconn.execute(
+                "SELECT canonical_key, fields_json FROM meta_override WHERE user_id = ?",
+                (user_id,),
+            ).fetchall():
+                try:
+                    f = json.loads(r["fields_json"] or "{}")
+                except Exception:
+                    continue
+                changed = False
+                if kind == "series" and str(f.get("series") or "").strip() == src:
+                    f["series"] = dst
+                    changed = True
+                elif kind == "tag" and isinstance(f.get("tags"), list) and src in f["tags"]:
+                    f["tags"] = list(dict.fromkeys(dst if x == src else x for x in f["tags"]))
+                    changed = True
+                if changed:
+                    uconn.execute(
+                        "UPDATE meta_override SET fields_json = ?, updated_at = ? WHERE user_id = ? AND canonical_key = ?",
+                        (json.dumps(f, ensure_ascii=False), now, user_id, r["canonical_key"]),
+                    )
+                    renamed += 1
+        return {"kind": kind, "from": src, "to": dst, "renamed": renamed, "native": native_exists}
+
+    def delete_virtual_facet(self, kind: str, name: str, *, user_id: int = 1) -> dict[str, Any]:
+        if kind not in ("series", "tag"):
+            raise ValueError("仅支持删除 series 或 tag")
+        nm = name.strip()
+        removed = 0
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "DELETE FROM self_facets WHERE user_id = ? AND kind = ? AND name = ?",
+                (user_id, kind, nm),
+            )
+            for r in uconn.execute(
+                "SELECT canonical_key, fields_json, cover FROM meta_override WHERE user_id = ?",
+                (user_id,),
+            ).fetchall():
+                try:
+                    f = json.loads(r["fields_json"] or "{}")
+                except Exception:
+                    continue
+                changed = False
+                if kind == "series" and str(f.get("series") or "").strip() == nm:
+                    f.pop("series", None)
+                    changed = True
+                elif kind == "tag" and isinstance(f.get("tags"), list) and nm in f["tags"]:
+                    f["tags"] = [x for x in f["tags"] if x != nm]
+                    if not f["tags"]:
+                        f.pop("tags", None)
+                    changed = True
+                if changed:
+                    if not f and not str(r["cover"] or ""):
+                        uconn.execute(
+                            "DELETE FROM meta_override WHERE user_id = ? AND canonical_key = ?",
+                            (user_id, r["canonical_key"]),
+                        )
+                    else:
+                        uconn.execute(
+                            "UPDATE meta_override SET fields_json = ?, updated_at = ? WHERE user_id = ? AND canonical_key = ?",
+                            (json.dumps(f, ensure_ascii=False), now, user_id, r["canonical_key"]),
+                        )
+                    removed += 1
+        return {"kind": kind, "name": nm, "removed": removed}
+
+    # ------------------------------------------------------------------
+    # 2. Actors Suite (List / Lookup / Detail / Favorite / Gallery / Stills / Series / Co-Actors / Cast)
+    # ------------------------------------------------------------------
+
+    def _resolve_actor_name_by_id(self, actor_id: int) -> str:
+        with self.db.catalog_db() as cconn:
+            r = cconn.execute("SELECT canonical_name FROM actors WHERE id = ?", (actor_id,)).fetchone()
+        return str(r["canonical_name"]) if r else ""
+
+    def list_actors(
+        self,
+        *,
+        offset: int = 0,
+        limit: int = 30,
+        sort_by: str = "count",
+        order: str = "desc",
+        search: str = "",
+        gender: str = "",
+        favorite: bool = False,
+        rating: str = "",
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        lim = max(1, min(int(limit or 30), 200))
+        off = max(0, int(offset or 0))
+        with self.db.catalog_db() as cconn:
+            actors = [dict(r) for r in cconn.execute("SELECT * FROM actors").fetchall()]
+            counts = {
+                int(r["actor_id"]): int(r["n"])
+                for r in cconn.execute("SELECT actor_id, COUNT(*) AS n FROM item_actors GROUP BY actor_id")
+            }
+            sample_items: dict[int, list[tuple[int, str]]] = {}
+            if favorite:
+                for r in cconn.execute(
+                    "SELECT ia.actor_id, ci.id, ci.poster_path FROM item_actors ia "
+                    "JOIN catalog_items ci ON ci.id = ia.item_id WHERE ci.poster_path != '' ORDER BY ci.release_date DESC"
+                ):
+                    slot = sample_items.setdefault(int(r["actor_id"]), [])
+                    if len(slot) < 4:
+                        slot.append((int(r["id"]), str(r["poster_path"])))
+
+        with self.db.user_db() as uconn:
+            fav_keys = {
+                str(r["actor_key"])
+                for r in uconn.execute("SELECT actor_key FROM actor_favorites WHERE user_id = ?", (user_id,))
+            }
+            rating_map = {
+                str(r["facet_key"]): int(r["stars"])
+                for r in uconn.execute(
+                    "SELECT facet_key, stars FROM facet_rating WHERE user_id = ? AND kind = 'actor'",
+                    (user_id,),
+                )
+            }
+            gallery_first: dict[str, str] = {}
+            for r in uconn.execute(
+                "SELECT actor_key, url FROM actor_gallery WHERE user_id = ? ORDER BY id DESC",
+                (user_id,),
+            ):
+                gallery_first.setdefault(str(r["actor_key"]), str(r["url"]))
+
+        g_filters = {g.strip().lower() for g in gender.split(",") if g.strip()} if gender else set()
+        q_low = norm_query(search).lower() if search else ""
+        out: list[dict[str, Any]] = []
+
+        for a in actors:
+            aid = int(a["id"])
+            nm = str(a["canonical_name"])
+            bio = json.loads(a["bio_json"] or "{}")
+            aliases = json.loads(a["aliases_json"] or "[]")
+            ag = str(a["gender"] or "female").lower()
+            if g_filters and ag not in g_filters:
+                continue
+            is_fav = nm in fav_keys or str(aid) in fav_keys
+            if favorite and not is_fav:
+                continue
+            my_r = rating_map.get(nm, rating_map.get(str(aid), 0))
+            if rating:
+                if rating == "none" and my_r > 0:
+                    continue
+                elif rating.isdigit() and my_r != int(rating):
+                    continue
+            if q_low:
+                hay = norm_query(f"{nm} {' '.join(str(x) for x in aliases)}").lower()
+                if q_low not in hay and q_low not in nm.lower():
+                    continue
+
+            avatar = gallery_first.get(nm) or gallery_first.get(str(aid)) or str(a["avatar_path"] or "")
+            card: dict[str, Any] = {
+                "id": aid,
+                "name": nm,
+                "count": counts.get(aid, 0),
+                "gender": ag,
+                "birthday": str(a["birthday"] or ""),
+                "birthplace": str(bio.get("birthplace") or ""),
+                "height": int(bio.get("height") or 0),
+                "bust": int(bio.get("bust") or 0),
+                "waist": int(bio.get("waist") or 0),
+                "hip": int(bio.get("hip") or 0),
+                "cup": str(bio.get("cup") or ""),
+                "avatar": avatar,
+                "isFavorite": is_fav,
+                "myRating": my_r,
+                "updated_at": str(a["updated_at"] or ""),
+            }
+            if favorite and sign_fn:
+                card["posters"] = [
+                    {"id": iid, "url": sign_fn(iid).get("thumb_md", "")}
+                    for iid, _ in sample_items.get(aid, [])
+                ]
+            out.append(card)
+
+        rev = order.lower() != "asc"
+        if sort_by == "name":
+            out.sort(key=lambda x: x["name"].lower(), reverse=rev)
+        elif sort_by == "my_rating":
+            out.sort(key=lambda x: (x["myRating"], x["count"]), reverse=rev)
+        elif sort_by in ("birthday", "height", "bust", "waist", "hip", "cup", "updated_at"):
+            out.sort(key=lambda x: (x.get(sort_by) or "", x["count"]), reverse=rev)
+        else:
+            out.sort(key=lambda x: (x["count"], x["name"]), reverse=rev)
+
+        return {"items": out[off : off + lim], "total": len(out), "offset": off, "limit": lim}
+
+    def lookup_actor(self, name: str) -> dict[str, Any]:
+        target = name.strip()
+        if not target:
+            return {"id": 0, "name": ""}
+        t_low = norm_query(target).lower()
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT id, canonical_name FROM actors WHERE canonical_name = ?", (target,)).fetchone()
+            if row:
+                return {"id": int(row["id"]), "name": str(row["canonical_name"])}
+            for r in cconn.execute("SELECT id, canonical_name, aliases_json FROM actors"):
+                if norm_query(str(r["canonical_name"])).lower() == t_low:
+                    return {"id": int(r["id"]), "name": str(r["canonical_name"])}
+                aliases = json.loads(r["aliases_json"] or "[]")
+                if any(norm_query(str(al)).lower() == t_low for al in aliases):
+                    return {"id": int(r["id"]), "name": str(r["canonical_name"])}
+        return {"id": 0, "name": target}
+
+    def get_actor_detail(self, actor_id: int, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT * FROM actors WHERE id = ?", (actor_id,)).fetchone()
+            if not row:
+                raise FileNotFoundError(f"演员 #{actor_id} 不存在")
+            cnt = int(cconn.execute("SELECT COUNT(*) FROM item_actors WHERE actor_id = ?", (actor_id,)).fetchone()[0])
+        nm = str(row["canonical_name"])
+        bio = json.loads(row["bio_json"] or "{}")
+        aliases = json.loads(row["aliases_json"] or "[]")
+        gallery = self.list_actor_gallery(actor_id, user_id=user_id)["items"]
+        avatars = []
+        if row["avatar_path"]:
+            avatars.append(str(row["avatar_path"]))
+        for u in gallery:
+            if u not in avatars:
+                avatars.append(u)
+        with self.db.user_db() as uconn:
+            is_fav = bool(
+                uconn.execute(
+                    "SELECT 1 FROM actor_favorites WHERE user_id = ? AND actor_key IN (?, ?)",
+                    (user_id, nm, str(actor_id)),
+                ).fetchone()
+            )
+            r_row = uconn.execute(
+                "SELECT stars FROM facet_rating WHERE user_id = ? AND kind = 'actor' AND facet_key IN (?, ?)",
+                (user_id, nm, str(actor_id)),
+            ).fetchone()
+        return {
+            "id": actor_id,
+            "name": nm,
+            "count": cnt,
+            "gender": str(row["gender"] or "female").lower(),
+            "birthday": str(row["birthday"] or ""),
+            "birthplace": str(bio.get("birthplace") or ""),
+            "height": int(bio.get("height") or 0),
+            "bust": int(bio.get("bust") or 0),
+            "waist": int(bio.get("waist") or 0),
+            "hip": int(bio.get("hip") or 0),
+            "cup": str(bio.get("cup") or ""),
+            "overview": str(bio.get("overview") or ""),
+            "tagline": str(bio.get("tagline") or ""),
+            "aliases": aliases,
+            "avatar": avatars[0] if avatars else "",
+            "avatars": avatars,
+            "updated_at": str(row["updated_at"] or ""),
+            "isFavorite": is_fav,
+            "myRating": int(r_row["stars"]) if r_row else 0,
+        }
+
+    def set_actor_favorite(self, actor_id: int, favorite: bool, *, user_id: int = 1) -> dict[str, Any]:
+        nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            if favorite:
+                uconn.execute(
+                    "INSERT OR IGNORE INTO actor_favorites(user_id, actor_key, created_at) VALUES(?,?,?)",
+                    (user_id, nm, now),
+                )
+            else:
+                uconn.execute(
+                    "DELETE FROM actor_favorites WHERE user_id = ? AND actor_key IN (?, ?)",
+                    (user_id, nm, str(actor_id)),
+                )
+            total = int(uconn.execute("SELECT COUNT(*) FROM actor_favorites WHERE user_id = ?", (user_id,)).fetchone()[0])
+        return {"ok": True, "id": actor_id, "favorite": favorite, "total": total}
+
+    def list_actor_gallery(self, actor_id: int, *, user_id: int = 1) -> dict[str, Any]:
+        nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT url FROM actor_gallery WHERE user_id = ? AND actor_key IN (?, ?) ORDER BY id DESC",
+                (user_id, nm, str(actor_id)),
+            ).fetchall()
+        return {"actor_id": actor_id, "items": [str(r["url"]) for r in rows]}
+
+    def add_actor_gallery_url(self, actor_id: int, url: str, *, user_id: int = 1) -> dict[str, Any]:
+        u = url.strip()
+        if not u.startswith(("http://", "https://", "/api/")):
+            raise ValueError("无效的写真图片地址")
+        nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR IGNORE INTO actor_gallery(user_id, actor_key, url, created_at) VALUES(?,?,?,?)",
+                (user_id, nm, u, utc_now_iso()),
+            )
+        return {"ok": True, "items": self.list_actor_gallery(actor_id, user_id=user_id)["items"]}
+
+    def upload_actor_gallery_photo(self, actor_id: int, data: str, ext: str = "", *, user_id: int = 1) -> dict[str, Any]:
+        blob, real_ext = decode_base64_image(data, ext)
+        fname, _ = self.save_photo_bytes(blob, real_ext)
+        url = f"/api/user/photo/{fname}"
+        nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR IGNORE INTO actor_gallery(user_id, actor_key, url, created_at) VALUES(?,?,?,?)",
+                (user_id, nm, url, utc_now_iso()),
+            )
+        return {"ok": True, "url": url, "items": self.list_actor_gallery(actor_id, user_id=user_id)["items"]}
+
+    def delete_actor_gallery_url(self, actor_id: int, url: str, *, user_id: int = 1) -> dict[str, Any]:
+        nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "DELETE FROM actor_gallery WHERE user_id = ? AND actor_key IN (?, ?) AND url = ?",
+                (user_id, nm, str(actor_id), url.strip()),
+            )
+        return {"ok": True, "items": self.list_actor_gallery(actor_id, user_id=user_id)["items"]}
+
+    def get_actor_stills(self, actor_id: int, *, limit: int = 12) -> dict[str, Any]:
+        lim = max(1, min(int(limit or 12), 36))
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                "SELECT ci.id, ci.number, ci.extrafanart_json FROM item_actors ia "
+                "JOIN catalog_items ci ON ci.id = ia.item_id "
+                "WHERE ia.actor_id = ? AND ci.extrafanart_json != '[]' ORDER BY RANDOM() LIMIT ?",
+                (actor_id, max(lim * 3, 24)),
+            ).fetchall()
+        lanes: list[tuple[int, str, list[str]]] = []
+        for r in rows:
+            urls = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
+            if urls:
+                random.shuffle(urls)
+                lanes.append((int(r["id"]), str(r["number"]), urls))
+        items: list[dict[str, Any]] = []
+        for round_no in range(4):
+            for iid, num, urls in lanes:
+                if len(items) >= lim:
+                    break
+                if round_no < len(urls):
+                    u = urls[round_no]
+                    dims = self.vision.probe_image_dims(u, allow_remote=False)
+                    ratio = round(dims[0] / float(dims[1]), 3) if (dims and dims[1] > 0) else 0.0
+                    items.append({"id": iid, "number": num, "url": u, "ratio": ratio})
+            if len(items) >= lim:
+                break
+        return {"items": items, "actor_id": actor_id}
+
+    def get_actor_series(
+        self,
+        actor_id: int,
+        *,
+        limit: int = 24,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        lim = max(1, min(int(limit or 24), 60))
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                "SELECT ci.series AS name, COUNT(*) AS n, MAX(ci.release_date) AS last_rel, MIN(ci.id) AS sample_id "
+                "FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id "
+                "WHERE ia.actor_id = ? AND ci.series != '' GROUP BY ci.series ORDER BY n DESC, last_rel DESC LIMIT ?",
+                (actor_id, lim),
+            ).fetchall()
+        items = [
+            {
+                "id": stable_facet_id("series", str(r["name"])),
+                "name": str(r["name"]),
+                "count": int(r["n"]),
+                "poster": sign_fn(int(r["sample_id"])).get("thumb_md", "") if sign_fn else "",
+            }
+            for r in rows
+        ]
+        return {"items": items}
+
+    def get_actor_co_actors(
+        self,
+        actor_id: int,
+        *,
+        limit: int = 24,
+        offset: int = 0,
+        search: str = "",
+        gender: str = "",
+    ) -> dict[str, Any]:
+        lim = max(1, min(int(limit or 24), 60))
+        off = max(0, int(offset or 0))
+        q_low = norm_query(search).lower() if search else ""
+        g_low = gender.strip().lower()
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                "SELECT a.id, a.canonical_name AS name, a.gender, a.avatar_path, COUNT(*) AS shared "
+                "FROM item_actors ma JOIN actors a ON a.id = ma.actor_id "
+                "WHERE ma.item_id IN (SELECT item_id FROM item_actors WHERE actor_id = ?) "
+                "AND ma.actor_id != ? GROUP BY a.id ORDER BY shared DESC, a.id ASC",
+                (actor_id, actor_id),
+            ).fetchall()
+        filtered = []
+        for r in rows:
+            if g_low and str(r["gender"] or "").lower() != g_low:
+                continue
+            if q_low and q_low not in norm_query(str(r["name"])).lower() and q_low not in str(r["name"]).lower():
+                continue
+            filtered.append({
+                "id": int(r["id"]),
+                "name": str(r["name"]),
+                "gender": str(r["gender"] or "female").lower(),
+                "avatar": str(r["avatar_path"] or ""),
+                "shared": int(r["shared"]),
+            })
+        return {"items": filtered[off : off + lim], "total": len(filtered), "offset": off, "limit": lim}
+
+    def get_item_cast(self, canonical_key: str) -> dict[str, Any]:
+        with self.db.catalog_db() as cconn:
+            item = cconn.execute(
+                "SELECT id, release_date, actors_json FROM catalog_items WHERE canonical_key = ?",
+                (canonical_key,),
+            ).fetchone()
+            if not item:
+                return {"items": []}
+            rel = str(item["release_date"] or "")
+            rows = cconn.execute(
+                "SELECT a.id, a.canonical_name AS name, a.gender, a.birthday, a.avatar_path "
+                "FROM item_actors ia JOIN actors a ON a.id = ia.actor_id "
+                "WHERE ia.item_id = ? ORDER BY a.id ASC",
+                (item["id"],),
+            ).fetchall()
+        out = [
+            {
+                "id": int(r["id"]),
+                "name": str(r["name"]),
+                "gender": str(r["gender"] or "female").lower(),
+                "age": _age_at_release(rel, str(r["birthday"] or "")),
+                "avatar": str(r["avatar_path"] or ""),
+            }
+            for r in rows
+        ]
+        return {"items": out}
+
+    # ------------------------------------------------------------------
+    # 3. Item Relations (`similar`, `siblings`, `facets`) & `meta_override`
+    # ------------------------------------------------------------------
+
+    def get_item_similar(
+        self,
+        canonical_key: str,
+        *,
+        limit: int = 12,
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Exact legacy formula (`core/logic.py:3355`): 40*series + 12*actors + 3*tags + 6*studio + 2*year."""
+        lim = max(1, min(int(limit or 12), 24))
+        with self.db.catalog_db() as cconn:
+            base = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
+            if not base:
+                return {"items": []}
+            base_actors = set(json.loads(base["actors_json"] or "[]")[:8])
+            base_tags = set(json.loads(base["tags_json"] or "[]"))
+            base_series = str(base["series"] or "").strip()
+            base_studio = str(base["studio"] or "").strip()
+            base_year = str(base["release_date"] or "")[:4]
+
+            candidates = cconn.execute(
+                "SELECT * FROM catalog_items WHERE canonical_key != ?",
+                (canonical_key,),
+            ).fetchall()
+
+        scored: list[tuple[int, str, dict[str, Any]]] = []
+        for r in candidates:
+            actors = set(json.loads(r["actors_json"] or "[]"))
+            tags = set(json.loads(r["tags_json"] or "[]"))
+            sc = 0
+            if base_series and str(r["series"] or "").strip() == base_series:
+                sc += 40
+            if base_studio and str(r["studio"] or "").strip() == base_studio:
+                sc += 6
+            if base_year and str(r["release_date"] or "")[:4] == base_year:
+                sc += 2
+            sc += 12 * len(base_actors & actors)
+            sc += 3 * len(base_tags & tags)
+            if sc > 0:
+                scored.append((sc, str(r["release_date"] or ""), dict(r)))
+
+        scored.sort(key=lambda t: (t[1], int(t[2]["id"])), reverse=True)
+        scored.sort(key=lambda t: t[0], reverse=True)
+        top_rows = [t[2] for t in scored[:lim]]
+        items = [self._row_to_simple_card(r, sign_fn=sign_fn) for r in top_rows]
+        return {"items": items}
+
+    def get_item_siblings(
+        self,
+        canonical_key: str,
+        *,
+        limit: int = 40,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        lim = max(1, min(int(limit or 40), 80))
+        with self.db.catalog_db() as cconn:
+            base = cconn.execute("SELECT id, series FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
+            if not base or not str(base["series"] or "").strip():
+                return {"series_id": 0, "name": "", "items": [], "total": 0}
+            sname = str(base["series"]).strip()
+            rows = cconn.execute(
+                "SELECT id, canonical_key, number, title, release_date, poster_path, scores_json, actors_json "
+                "FROM catalog_items WHERE series = ? ORDER BY release_date DESC, id DESC LIMIT ?",
+                (sname, lim),
+            ).fetchall()
+        items = [
+            {
+                "id": int(r["id"]),
+                "canonical_key": str(r["canonical_key"]),
+                "number": str(r["number"] or r["canonical_key"]),
+                "title": str(r["title"] or ""),
+                "release": str(r["release_date"] or ""),
+                "poster": sign_fn(int(r["id"])).get("thumb_md", "") if (sign_fn and r["poster_path"]) else "",
+                "score": _best_score_of(str(r["scores_json"] or "{}")),
+                "actors": json.loads(r["actors_json"] or "[]")[:3],
+                "current": str(r["canonical_key"]) == canonical_key,
+            }
+            for r in rows
+        ]
+        return {"series_id": stable_facet_id("series", sname), "name": sname, "items": items, "total": len(items)}
+
+    def get_item_facets(
+        self,
+        canonical_key: str,
+        *,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
+            if not row:
+                raise FileNotFoundError(f"影片 {canonical_key} 不存在")
+            iid = int(row["id"])
+            m_pref = _PREFIX_EXTRACT_RE.match(str(row["number"] or ""))
+            prefix = m_pref.group(1).upper() if m_pref else ""
+
+            def _dim_block(kind: str, val: str, include_posters: bool = False) -> dict[str, Any] | None:
+                v = val.strip()
+                if not v:
+                    return None
+                cnt = int(cconn.execute(f"SELECT COUNT(*) FROM catalog_items WHERE {kind} = ?", (v,)).fetchone()[0])
+                blk: dict[str, Any] = {"id": stable_facet_id(kind, v), "name": v, "count": cnt}
+                if include_posters and sign_fn:
+                    p_rows = cconn.execute(
+                        f"SELECT id FROM catalog_items WHERE {kind} = ? AND poster_path != '' "
+                        "ORDER BY release_date DESC, id DESC LIMIT 3",
+                        (v,),
+                    ).fetchall()
+                    blk["posters"] = [sign_fn(int(pr["id"])).get("thumb_md", "") for pr in p_rows]
+                return blk
+
+            series_b = _dim_block("series", str(row["series"] or ""), include_posters=True)
+            studio_b = _dim_block("studio", str(row["studio"] or ""))
+            pub_b = _dim_block("publisher", str(row["publisher"] or ""))
+            dir_v = str(row["director"] or "").strip()
+            tags = [
+                {"id": stable_facet_id("tag", str(t)), "name": str(t), "count": 0}
+                for t in json.loads(row["tags_json"] or "[]")
+                if str(t).strip()
+            ]
+            directors = [{"id": stable_facet_id("director", dir_v), "name": dir_v, "count": 0}] if dir_v else []
+        return {
+            "id": iid,
+            "canonical_key": canonical_key,
+            "prefix": prefix,
+            "series": series_b,
+            "studio": studio_b,
+            "publisher": pub_b,
+            "tags": tags,
+            "user_tags": [],
+            "directors": directors,
+        }
+
+    # --- Meta Override CRUD ---
+
+    def get_meta_override(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT fields_json, cover, wide FROM meta_override WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            ).fetchone()
+        if not row:
+            return {"canonical_key": canonical_key, "fields": {}, "cover": "", "wide": ""}
+        return {
+            "canonical_key": canonical_key,
+            "fields": json.loads(row["fields_json"] or "{}"),
+            "cover": str(row["cover"] or ""),
+            "wide": str(row["wide"] or ""),
+        }
+
+    def put_meta_override(self, canonical_key: str, body: dict[str, Any], *, user_id: int = 1) -> dict[str, Any]:
+        now = utc_now_iso()
+        cur = self.get_meta_override(canonical_key, user_id=user_id)
+        fields = dict(cur["fields"])
+        limits = {"title": 200, "plot": 2000, "series": 200, "studio": 200, "release": 20, "note": 500, "number": 32}
+        for k, maxlen in limits.items():
+            if k in body:
+                v = str(body[k] or "").strip()[:maxlen]
+                if v:
+                    fields[k] = v
+                else:
+                    fields.pop(k, None)
+        for lk in ("actors", "tags"):
+            if lk in body:
+                if isinstance(body[lk], list):
+                    cleaned = list(dict.fromkeys(str(x).strip()[:60] for x in body[lk] if str(x).strip()))[:50]
+                    if cleaned:
+                        fields[lk] = cleaned
+                    else:
+                        fields.pop(lk, None)
+
+        cover = cur["cover"]
+        wide = cur["wide"]
+        with self.db.user_db() as uconn:
+            if not fields and not cover:
+                uconn.execute(
+                    "DELETE FROM meta_override WHERE user_id = ? AND canonical_key = ?",
+                    (user_id, canonical_key),
+                )
+            else:
+                uconn.execute(
+                    "INSERT INTO meta_override(user_id, canonical_key, fields_json, cover, wide, updated_at) "
+                    "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
+                    "fields_json=excluded.fields_json, updated_at=excluded.updated_at",
+                    (user_id, canonical_key, json.dumps(fields, ensure_ascii=False), cover, wide, now),
+                )
+
+        # Also lock overridden fields in catalog_items so re-scraping NEVER clobbers user edits!
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute(
+                "SELECT id, locked_fields_json FROM catalog_items WHERE canonical_key = ?",
+                (canonical_key,),
+            ).fetchone()
+            if row and fields:
+                locks = set(json.loads(row["locked_fields_json"] or "[]")) | set(fields.keys())
+                cconn.execute(
+                    "UPDATE catalog_items SET locked_fields_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(sorted(locks)), now, row["id"]),
+                )
+
+        return {"canonical_key": canonical_key, "fields": fields, "cover": cover, "wide": wide}
+
+    def delete_meta_override(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(
+                "DELETE FROM meta_override WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            )
+        return {"removed": cur.rowcount}
+
+    def clear_meta_overrides(self, *, confirm: bool = False, user_id: int = 1) -> dict[str, Any]:
+        if not confirm:
+            raise ValueError("清空全部手工修改必须传入 confirm=true")
+        with self.db.user_db() as uconn:
+            cur = uconn.execute("DELETE FROM meta_override WHERE user_id = ?", (user_id,))
+        return {"removed": cur.rowcount}
+
+    # ------------------------------------------------------------------
+    # 4. Curation: Static Collections, Watch Later, Ratings, History Delete
+    # ------------------------------------------------------------------
+
+    def list_collections(self, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT c.id, c.name, c.created_at, COUNT(ci.canonical_key) AS n "
+                "FROM collections c LEFT JOIN collection_items ci ON ci.collection_id = c.id "
+                "WHERE c.user_id = ? AND c.kind = 'static' GROUP BY c.id ORDER BY c.id ASC",
+                (user_id,),
+            ).fetchall()
+            placed = int(
+                uconn.execute(
+                    "SELECT COUNT(DISTINCT canonical_key) FROM collection_items WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()[0]
+            )
+            favs = int(uconn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (user_id,)).fetchone()[0])
+        return {
+            "items": [
+                {"id": int(r["id"]), "name": str(r["name"]), "created_at": str(r["created_at"]), "n": int(r["n"])}
+                for r in rows
+            ],
+            "placed": placed,
+            "favorites": favs,
+        }
+
+    def create_collection(self, name: str, *, user_id: int = 1) -> dict[str, Any]:
+        nm = re.sub(r"\s+", " ", (name or "").strip())[:MAX_COLLECTION_NAME]
+        if not nm:
+            raise ValueError("收藏夹名称不能为空")
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            cnt = int(
+                uconn.execute(
+                    "SELECT COUNT(*) FROM collections WHERE user_id = ? AND kind = 'static'",
+                    (user_id,),
+                ).fetchone()[0]
+            )
+            if cnt >= MAX_COLLECTIONS:
+                raise ValueError(f"最多创建 {MAX_COLLECTIONS} 个静态收藏夹")
+            dup = uconn.execute(
+                "SELECT id FROM collections WHERE user_id = ? AND name = ?",
+                (user_id, nm),
+            ).fetchone()
+            if dup:
+                raise FileExistsError(f"收藏夹「{nm}」已存在")
+            cur = uconn.execute(
+                "INSERT INTO collections(user_id, name, kind, rule_json, created_at) VALUES(?, ?, 'static', '{}', ?)",
+                (user_id, nm, now),
+            )
+            cid = int(cur.lastrowid)
+        return {"ok": True, "id": cid, "name": nm}
+
+    def rename_collection(self, cid: int, name: str, *, user_id: int = 1) -> dict[str, Any]:
+        nm = re.sub(r"\s+", " ", (name or "").strip())[:MAX_COLLECTION_NAME]
+        if not nm:
+            raise ValueError("收藏夹名称不能为空")
+        with self.db.user_db() as uconn:
+            ex = uconn.execute(
+                "SELECT id FROM collections WHERE id = ? AND user_id = ?",
+                (cid, user_id),
+            ).fetchone()
+            if not ex:
+                raise FileNotFoundError(f"收藏夹 #{cid} 不存在")
+            dup = uconn.execute(
+                "SELECT id FROM collections WHERE user_id = ? AND name = ? AND id != ?",
+                (user_id, nm, cid),
+            ).fetchone()
+            if dup:
+                raise FileExistsError(f"收藏夹「{nm}」已存在")
+            uconn.execute("UPDATE collections SET name = ? WHERE id = ?", (nm, cid))
+        return {"ok": True, "id": cid, "name": nm}
+
+    def delete_collection(self, cid: int, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            uconn.execute("DELETE FROM collection_items WHERE collection_id = ? AND user_id = ?", (cid, user_id))
+            cur = uconn.execute("DELETE FROM collections WHERE id = ? AND user_id = ?", (cid, user_id))
+        return {"ok": True, "removed": cur.rowcount}
+
+    def get_item_collections(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            ids = [
+                int(r["collection_id"])
+                for r in uconn.execute(
+                    "SELECT collection_id FROM collection_items WHERE user_id = ? AND canonical_key = ? ORDER BY collection_id ASC",
+                    (user_id, canonical_key),
+                )
+            ]
+        return {"ids": ids}
+
+    def set_item_collections(self, canonical_key: str, ids: list[int], *, user_id: int = 1) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            valid = {
+                int(r["id"])
+                for r in uconn.execute("SELECT id FROM collections WHERE user_id = ?", (user_id,))
+            }
+            chosen = sorted({int(x) for x in ids if int(x) in valid})
+            uconn.execute(
+                "DELETE FROM collection_items WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            )
+            for cid in chosen:
+                uconn.execute(
+                    "INSERT OR IGNORE INTO collection_items(user_id, collection_id, canonical_key, start_ms, created_at) "
+                    "VALUES(?,?,?,0,?)",
+                    (user_id, cid, canonical_key, now),
+                )
+            if chosen:
+                uconn.execute(
+                    "INSERT OR IGNORE INTO favorites(user_id, canonical_key, created_at) VALUES(?,?,?)",
+                    (user_id, canonical_key, now),
+                )
+            is_fav = bool(
+                uconn.execute(
+                    "SELECT 1 FROM favorites WHERE user_id = ? AND canonical_key = ?",
+                    (user_id, canonical_key),
+                ).fetchone()
+            )
+        return {"ok": True, "ids": chosen, "favorite": is_fav}
+
+    def list_watch_later(self, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            cks = [
+                str(r["canonical_key"])
+                for r in uconn.execute(
+                    "SELECT canonical_key FROM watch_later WHERE user_id = ? ORDER BY created_at DESC",
+                    (user_id,),
+                )
+            ]
+        ids: list[int] = []
+        if cks:
+            ck_to_id: dict[str, int] = {}
+            with self.db.catalog_db() as cconn:
+                for i in range(0, len(cks), 500):
+                    chunk = cks[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for r in cconn.execute(
+                        f"SELECT id, canonical_key FROM catalog_items WHERE canonical_key IN ({ph})",
+                        tuple(chunk),
+                    ):
+                        ck_to_id[str(r["canonical_key"])] = int(r["id"])
+            ids = [ck_to_id[ck] for ck in cks if ck in ck_to_id]
+        return {"ids": ids, "canonical_keys": cks, "total": len(cks)}
+
+    def add_watch_later(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR IGNORE INTO watch_later(user_id, canonical_key, created_at) VALUES(?,?,?)",
+                (user_id, canonical_key, utc_now_iso()),
+            )
+            total = int(uconn.execute("SELECT COUNT(*) FROM watch_later WHERE user_id = ?", (user_id,)).fetchone()[0])
+        return {"ok": True, "canonical_key": canonical_key, "watch_later": True, "total": total}
+
+    def remove_watch_later(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "DELETE FROM watch_later WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            )
+            total = int(uconn.execute("SELECT COUNT(*) FROM watch_later WHERE user_id = ?", (user_id,)).fetchone()[0])
+        return {"ok": True, "canonical_key": canonical_key, "watch_later": False, "total": total}
+
+    def list_ratings(self, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT canonical_key, score, updated_at FROM user_ratings WHERE user_id = ? "
+                "ORDER BY score DESC, updated_at DESC",
+                (user_id,),
+            ).fetchall()
+        ck_to_id: dict[str, int] = {}
+        cks = [str(r["canonical_key"]) for r in rows]
+        if cks:
+            with self.db.catalog_db() as cconn:
+                for i in range(0, len(cks), 500):
+                    chunk = cks[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for cr in cconn.execute(
+                        f"SELECT id, canonical_key FROM catalog_items WHERE canonical_key IN ({ph})",
+                        tuple(chunk),
+                    ):
+                        ck_to_id[str(cr["canonical_key"])] = int(cr["id"])
+        return {
+            "items": [
+                {
+                    "metadata_id": ck_to_id.get(str(r["canonical_key"]), 0),
+                    "canonical_key": str(r["canonical_key"]),
+                    "score": int(r["score"]),
+                    "updated_at": str(r["updated_at"]),
+                }
+                for r in rows
+            ]
+        }
+
+    def get_rating(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            r = uconn.execute(
+                "SELECT score, updated_at FROM user_ratings WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            ).fetchone()
+        return {"score": int(r["score"]) if r else 0, "updated_at": str(r["updated_at"]) if r else ""}
+
+    def set_rating(self, canonical_key: str, score: int, *, user_id: int = 1) -> dict[str, Any]:
+        sc = max(0, min(5, int(score)))
+        with self.db.user_db() as uconn:
+            if sc == 0:
+                uconn.execute(
+                    "DELETE FROM user_ratings WHERE user_id = ? AND canonical_key = ?",
+                    (user_id, canonical_key),
+                )
+            else:
+                uconn.execute(
+                    "INSERT INTO user_ratings(user_id, canonical_key, score, updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(user_id, canonical_key) DO UPDATE SET score=excluded.score, updated_at=excluded.updated_at",
+                    (user_id, canonical_key, sc, utc_now_iso()),
+                )
+        return {"ok": True, "score": sc}
+
+    def delete_history(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(
+                "DELETE FROM history WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            )
+        return {"ok": True, "removed": cur.rowcount}
+
+    # ------------------------------------------------------------------
+    # 5. Daily Config, Verified Banners & Home Free Pool
+    # ------------------------------------------------------------------
+
+    def get_daily_config(self, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?",
+                (f"daily_config:{user_id}",),
+            ).fetchone()
+        saved = json.loads(row["value_json"] or "{}") if row else {}
+        preset = str(saved.get("preset") or "balanced")
+        if preset not in ("taste", "balanced", "explore"):
+            preset = "balanced"
+        explore_ratio = saved.get("explore_ratio")
+        return {
+            "preset": preset,
+            "explore_ratio": float(explore_ratio) if explore_ratio is not None else None,
+            "presets": [
+                {"key": "taste", "label": "更懂我", "desc": "多一点你熟悉的口味"},
+                {"key": "balanced", "label": "均衡", "desc": "老口味和新发现各来一些"},
+                {"key": "explore", "label": "多惊喜", "desc": "多推你还没碰过的"},
+            ],
+        }
+
+    def set_daily_config(
+        self,
+        *,
+        preset: str | None = None,
+        explore_ratio: float | None = None,
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        cur = self.get_daily_config(user_id=user_id)
+        data = {"preset": cur["preset"], "explore_ratio": cur["explore_ratio"]}
+        if preset is not None:
+            p = preset.strip().lower()
+            if p not in ("taste", "balanced", "explore"):
+                raise ValueError("preset 仅支持 taste / balanced / explore")
+            data["preset"] = p
+        if explore_ratio is not None:
+            data["explore_ratio"] = round(max(0.0, min(0.5, float(explore_ratio))), 3)
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR REPLACE INTO app_settings(key, value_json, is_secret, updated_at) VALUES(?,?,0,?)",
+                (f"daily_config:{user_id}", json.dumps(data, ensure_ascii=False), utc_now_iso()),
+            )
+        return {"ok": True, **data}
+
+    def build_banners(
+        self,
+        *,
+        limit: int = 12,
+        day: str = "",
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Verified wide daily banners (`w >= 720, ratio >= 1.25`) powered by 128KB header probe."""
+        lim = max(1, min(int(limit or 12), 24))
+        day_s = day.strip() or dt.date.today().isoformat()
+        dcfg = self.get_daily_config(user_id=user_id)
+        recs = self.search_curate.build_daily_recommendations(
+            limit=max(lim, 12),
+            preset=dcfg["preset"],
+            explore_ratio=dcfg["explore_ratio"],
+            date_iso=day_s,
+            user_id=user_id,
+        )
+        if not recs:
+            return {"day": day_s, "items": []}
+
+        cks = [str(r["canonical_key"]) for r in recs]
+        with self.db.user_db() as uconn:
+            banner_cache = {
+                str(r["canonical_key"]): (str(r["url"]), float(r["ratio"]))
+                for r in uconn.execute("SELECT canonical_key, url, ratio FROM banner_ok WHERE url != ''")
+            }
+        with self.db.catalog_db() as cconn:
+            ph = ",".join("?" * len(cks))
+            rows_by_ck = {
+                str(r["canonical_key"]): dict(r)
+                for r in cconn.execute(f"SELECT * FROM catalog_items WHERE canonical_key IN ({ph})", tuple(cks))
+            }
+
+        verified: list[dict[str, Any]] = []
+        plain: list[dict[str, Any]] = []
+        now = utc_now_iso()
+        for rec in recs:
+            ck = str(rec["canonical_key"])
+            row = rows_by_ck.get(ck)
+            if not row:
+                continue
+            card = self._row_to_simple_card(row, sign_fn=sign_fn)
+            card["reason_kind"] = rec.get("reason", "")
+            card["reason_text"] = rec.get("reason_text", "")
+            if ck in banner_cache:
+                card["fanart_ratio"] = round(banner_cache[ck][1], 3)
+                card["banner_ok"] = True
+                verified.append(card)
+            else:
+                # Probe local fanart/stills zero-decode (128KB header)
+                cand_ref = str(row.get("fanart_path") or "")
+                dims = self.vision.probe_image_dims(cand_ref, allow_remote=False) if cand_ref else None
+                if dims and dims[0] >= 720 and dims[1] > 0 and (dims[0] / float(dims[1])) >= 1.25:
+                    ratio = round(dims[0] / float(dims[1]), 3)
+                    with self.db.user_db() as uconn:
+                        uconn.execute(
+                            "INSERT OR REPLACE INTO banner_ok(canonical_key, url, ratio, updated_at) VALUES(?,?,?,?)",
+                            (ck, cand_ref, ratio, now),
+                        )
+                    card["fanart_ratio"] = ratio
+                    card["banner_ok"] = True
+                    verified.append(card)
+                else:
+                    card["banner_ok"] = bool(rec.get("banner_ok", False))
+                    plain.append(card)
+
+        return {"day": day_s, "items": (verified + plain)[:lim]}
+
+    def build_hero_free_pool(
+        self,
+        params: dict[str, Any],
+        *,
+        exclude_cks: set[str] | None = None,
+        limit: int = 6,
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Home hero free-pool filter (`plib/ptag/pactor/pyear_from/pyear_to/pmin_score/pstate` or legacy `pool`)."""
+        plib = _parse_str_csv(str(params.get("plib") or ""))
+        ptag = _parse_str_csv(str(params.get("ptag") or ""))
+        pactor = str(params.get("pactor") or "").strip()
+        pyear_from = str(params.get("pyear_from") or "").strip()
+        pyear_to = str(params.get("pyear_to") or "").strip()
+        pmin_score = float(params["pmin_score"]) if str(params.get("pmin_score") or "").strip() else 0.0
+        pstate = str(params.get("pstate") or "").strip().lower()
+        legacy_pool = str(params.get("pool") or "all").strip().lower()
+        has_free = any([plib, ptag, pactor, pyear_from, pyear_to, pmin_score > 0, pstate and pstate != "any"])
+
+        eff_state = pstate if has_free else (legacy_pool if legacy_pool in ("fav", "unwatched", "rated") else "any")
+        state_allow: set[str] | None = None
+        state_deny: set[str] = set()
+        with self.db.user_db() as uconn:
+            if eff_state == "fav":
+                state_allow = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,))}
+            elif eff_state == "rated":
+                state_allow = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM user_ratings WHERE user_id = ? AND score >= 4", (user_id,))}
+            elif eff_state == "watched":
+                state_allow = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM history WHERE user_id = ? AND position > 0", (user_id,))}
+            elif eff_state == "unwatched":
+                state_deny = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM history WHERE user_id = ? AND position > 0", (user_id,))}
+
+        with self.db.catalog_db() as cconn:
+            lib_id_map = {str(r["id"]): str(r["library_key"]) for r in cconn.execute("SELECT id, library_key FROM libraries")}
+            plib_keys = {lib_id_map.get(x, x) for x in plib}
+            item_libs: dict[int, set[str]] = {}
+            if plib_keys:
+                for s in cconn.execute("SELECT item_id, library_key FROM catalog_sources"):
+                    item_libs.setdefault(int(s["item_id"]), set()).add(str(s["library_key"]))
+            rows = [dict(r) for r in cconn.execute("SELECT * FROM catalog_items ORDER BY RANDOM() LIMIT 240").fetchall()]
+
+        excl = exclude_cks or set()
+        cutoff_90d = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=90)).isoformat()
+        filtered: list[dict[str, Any]] = []
+        for r in rows:
+            ck = str(r["canonical_key"])
+            if ck in excl or ck in state_deny:
+                continue
+            if state_allow is not None and ck not in state_allow:
+                continue
+            if plib_keys and not (item_libs.get(int(r["id"]), set()) & plib_keys):
+                continue
+            tags = json.loads(r["tags_json"] or "[]")
+            if ptag and not any(t in tags for t in ptag):
+                continue
+            actors = json.loads(r["actors_json"] or "[]")
+            if pactor and not any(pactor.lower() in str(a).lower() for a in actors):
+                continue
+            yr = str(r["release_date"] or "")[:4]
+            if pyear_from and pyear_from.isdigit() and (not yr or yr < pyear_from):
+                continue
+            if pyear_to and pyear_to.isdigit() and (not yr or yr > pyear_to):
+                continue
+            if pmin_score > 0 and _best_score_of(str(r["scores_json"] or "{}")) < pmin_score:
+                continue
+            if not has_free and legacy_pool == "recent" and str(r["updated_at"] or "") < cutoff_90d:
+                continue
+            filtered.append(r)
+
+        if not filtered:
+            filtered = [r for r in rows if str(r["canonical_key"]) not in excl]
+
+        with_fanart = [r for r in filtered if r.get("fanart_path")]
+        chosen = (with_fanart if with_fanart else filtered)[:limit]
+        return [self._row_to_simple_card(r, sign_fn=sign_fn) for r in chosen]
+
+    def _row_to_simple_card(
+        self,
+        r: dict[str, Any],
+        *,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        iid = int(r["id"])
+        urls = sign_fn(iid) if sign_fn else {}
+        return {
+            "id": iid,
+            "canonical_key": str(r["canonical_key"]),
+            "number": str(r["number"] or r["canonical_key"]),
+            "title": str(r["title"] or ""),
+            "plot": str(r["plot"] or ""),
+            "actors": json.loads(r["actors_json"] or "[]")[:8],
+            "tags": json.loads(r["tags_json"] or "[]")[:12],
+            "studio": str(r["studio"] or ""),
+            "series": str(r["series"] or ""),
+            "release": str(r["release_date"] or ""),
+            "runtime": int(r["runtime_sec"] or 0),
+            "content_type": str(r["content_type"] or ""),
+            "score": _best_score_of(str(r["scores_json"] or "{}")),
+            "poster": urls.get("thumb_md", "") if r.get("poster_path") else "",
+            "fanart": urls.get("thumb_orig", "") if r.get("fanart_path") else "",
+            "updated_at": str(r["updated_at"] or ""),
+            "marks": [],
+        }

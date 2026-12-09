@@ -1,0 +1,1802 @@
+"""M3.5c Search Intelligence, Full 14-Report Watch Statistics Engine, Tier List Engine, Storage, Cast & Ops.
+
+Inherits exact formulas from legacy `amane-user/api/{search,stats,tier,storage,cast,misc}.py` and
+`core/{logic,storage}.py`, centered on AVera's `canonical_key` dual-DB schema.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import secrets
+import shutil
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any, Callable
+
+from server.config import FINISH_RATIO, VERSION
+from server.db.connection import DatabaseManager, utc_now_iso
+from server.db.text_norm import norm_query
+from server.domains.discovery import stable_facet_id
+from server.domains.query_builder import _best_score_of
+
+STATS_VERSION = 2
+STATS_KEEP_DAYS = 730
+STATS_JUMP_SECS = 1800.0
+STATS_HEAT_BUCKETS = 20
+STATS_OPEN_SECS = 60.0
+STATS_DROP_DAYS = 7
+
+TIER_VERSION = 1
+TIER_SLOTS: tuple[tuple[int, str], ...] = ((5, "夯"), (4, "顶级"), (3, "人上人"), (2, "NPC"), (1, "拉完了"))
+TIER_KINDS = ("film", "actor", "director", "studio", "tag", "series")
+TIER_KIND_CN = {"film": "影片", "actor": "演员", "director": "导演", "studio": "片商", "tag": "标签", "series": "系列"}
+
+SEARCH_HISTORY_KEEP = 30
+_MISS_KEEP = 200
+_NUMBER_LIKE_RE = re.compile(r"^(?:[a-z]{1,8}-?\d{2,6}|\d{3,})$", re.I)
+_BRAND_TAG_RE = re.compile(r"^(?:dmm|fanza|jav|mgstage|sod|prestige|moodyz|ideapocket)$", re.I)
+_ASCII_BRAND_RE = re.compile(r"^[A-Za-z0-9_.\-& ]{3,}$")
+_LOWER4_RE = re.compile(r"[a-z]{4,}")
+_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+
+
+def looks_like_number(raw: str) -> bool:
+    s = re.sub(r"[\s_]+", "", raw or "")
+    return bool(_NUMBER_LIKE_RE.match(s))
+
+
+def _load_tsv_dict(filename: str) -> list[list[str]]:
+    p = _DATA_DIR / filename
+    if not p.is_file():
+        return []
+    rows: list[list[str]] = []
+    for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        ln = line.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        rows.append(ln.split("\t"))
+    return rows
+
+
+def _stats_confidence(films: int, days: int) -> str:
+    if films >= 3 and days >= 7:
+        return "full"
+    if films > 0:
+        return "sparse"
+    return "estimate"
+
+
+def _stats_env(
+    ok: bool,
+    confidence: str,
+    data: dict[str, Any],
+    *,
+    reason: str = "",
+    date_from: str | None = None,
+    date_to: str | None = None,
+    scope: str = "real",
+    include_range: bool = True,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {"ok": ok, "version": STATS_VERSION, "confidence": confidence, "data": data}
+    if include_range:
+        out["range"] = {"from": date_from, "to": date_to}
+        out["scope"] = scope
+    if not ok and reason:
+        out["reason"] = reason
+    return out
+
+
+def _clean_date(raw: str) -> str | None:
+    s = (raw or "").strip()[:10]
+    if len(s) == 10:
+        try:
+            dt.date.fromisoformat(s)
+            return s
+        except ValueError:
+            return None
+    return None
+
+
+def _date_range(date_from: str = "", date_to: str = "") -> tuple[str | None, str | None]:
+    f = _clean_date(date_from)
+    t = _clean_date(date_to)
+    if f and t and f > t:
+        f, t = t, f
+    return f, t
+
+
+def _longest_streak(sorted_dates: list[str]) -> tuple[int, int]:
+    """Return `(current_streak, longest_streak)` from sorted unique ISO dates."""
+    if not sorted_dates:
+        return 0, 0
+    parsed = [dt.date.fromisoformat(d) for d in sorted_dates]
+    longest = 1
+    run = 1
+    for i in range(1, len(parsed)):
+        if (parsed[i] - parsed[i - 1]).days == 1:
+            run += 1
+            if run > longest:
+                longest = run
+        else:
+            run = 1
+    today = dt.date.today()
+    current = run if (today - parsed[-1]).days <= 1 else 0
+    return current, longest
+
+
+class SearchStatsTierService:
+    """Unified M3.5c domain service for search intelligence, watch stats, tier lists, storage & cast ops."""
+
+    def __init__(self, db: DatabaseManager, assets_dir: Path, backups_dir: Path, play_cache: Any = None) -> None:
+        self.db = db
+        self.assets_dir = Path(assets_dir)
+        self.backups_dir = Path(backups_dir)
+        self.play_cache = play_cache
+        self._pinyin_map: dict[str, tuple[str, str]] = {}
+        self._builtin_aliases: list[tuple[str, str, str]] = []
+        self._load_dictionaries()
+
+    def _load_dictionaries(self) -> None:
+        for cols in _load_tsv_dict("pinyin.tsv"):
+            if len(cols) >= 3:
+                self._pinyin_map[cols[0]] = (cols[1].lower(), cols[2].lower())
+        for cols in _load_tsv_dict("alias.tsv"):
+            if len(cols) >= 3:
+                self._builtin_aliases.append((cols[0].strip(), cols[1].strip(), cols[2].strip()))
+
+    def _name_sig(self, name: str) -> tuple[str, str]:
+        inits: list[str] = []
+        fulls: list[str] = []
+        for ch in name:
+            if ch in self._pinyin_map:
+                i, f = self._pinyin_map[ch]
+                inits.append(i)
+                fulls.append(f)
+            elif ch.isascii() and ch.isalnum():
+                lo = ch.lower()
+                inits.append(lo)
+                fulls.append(lo)
+        return "".join(inits), "".join(fulls)
+
+    # ==================================================================
+    # 1. Search Intelligence (suggest / history / aliases / misses / expand / reindex / names-check)
+    # ==================================================================
+
+    def reindex_pinyin(self, *, user_id: int = 1) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        entries: dict[tuple[str, str], tuple[str, str]] = {}
+        variants: list[tuple[str, str, str]] = []
+
+        with self.db.catalog_db() as cconn:
+            for r in cconn.execute("SELECT canonical_name FROM actors"):
+                nm = str(r["canonical_name"]).strip()
+                if nm:
+                    entries[("actor", nm)] = self._name_sig(nm)
+            for r in cconn.execute("SELECT tags_json, series FROM catalog_items"):
+                for t in json.loads(r["tags_json"] or "[]"):
+                    tn = str(t).strip()
+                    if tn:
+                        entries[("tag", tn)] = self._name_sig(tn)
+                sn = str(r["series"] or "").strip()
+                if sn:
+                    entries[("series", sn)] = self._name_sig(sn)
+
+        for (kind, nm) in list(entries.keys()):
+            if kind == "series" and len(nm) > 12:
+                continue
+            folded = norm_query(nm)
+            if folded and folded != nm:
+                variants.append((folded, kind, nm))
+
+        with self.db.user_db() as uconn:
+            uconn.execute("DELETE FROM name_pinyin")
+            uconn.executemany(
+                "INSERT OR REPLACE INTO name_pinyin(kind, name, initials, pinyin) VALUES(?,?,?,?)",
+                [(k, nm, sig[0], sig[1]) for (k, nm), sig in entries.items()],
+            )
+            uconn.execute("DELETE FROM name_variant WHERE user_id = ?", (user_id,))
+            uconn.executemany(
+                "INSERT OR IGNORE INTO name_variant(user_id, alias, kind, target) VALUES(?,?,?,?)",
+                [(user_id, a, k, t) for a, k, t in variants],
+            )
+        ms = int((time.perf_counter() - t0) * 1000)
+        return {"ok": True, "count": len(entries), "variant": len(variants), "ms": ms}
+
+    def reindex_status(self) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            names_n = int(uconn.execute("SELECT COUNT(*) FROM name_pinyin").fetchone()[0])
+        return {
+            "ok": True,
+            "tables": {"t2s": len(_load_tsv_dict("t2s.tsv")), "pinyin": len(self._pinyin_map), "alias": len(self._builtin_aliases)},
+            "names": names_n,
+            "stale": names_n == 0,
+            "src_sig": f"dict:{len(self._pinyin_map)}",
+            "stored_sig": f"names:{names_n}",
+            "qmode": "and|or（browse 的 qmode 参数）",
+        }
+
+    def suggest(
+        self,
+        q: str,
+        *,
+        types: list[str] | None = None,
+        per: int = 6,
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        raw = (q or "").strip()
+        if not raw:
+            return {"items": [], "q": "", "types": [], "supported": ["film", "actor", "director", "tag", "series", "studio"]}
+        kinds = [t for t in (types or ["film"]) if t in ("film", "actor", "director", "tag", "series", "studio")] or ["film"]
+        per_n = max(1, min(20, int(per or 6)))
+        q_norm = norm_query(raw)
+        q_low = q_norm.lower()
+        compact = re.sub(r"[\s\-_/]+", "", q_norm).upper()
+
+        # Resolve aliases & pinyin
+        alias_targets: list[tuple[str, str, str]] = []
+        with self.db.user_db() as uconn:
+            for r in uconn.execute(
+                "SELECT alias, kind, target FROM search_alias WHERE user_id = ? AND LOWER(alias) = ?",
+                (user_id, q_low),
+            ):
+                alias_targets.append((str(r["alias"]), str(r["kind"]), str(r["target"])))
+            py_names: list[str] = []
+            if q_low.isascii() and q_low.isalpha() and 2 <= len(q_low) <= 20:
+                pat = f"{q_low}%" if len(q_low) == 2 else f"%{q_low}%"
+                for r in uconn.execute(
+                    "SELECT name FROM name_pinyin WHERE initials LIKE ? OR pinyin LIKE ? LIMIT 6",
+                    (pat, pat),
+                ):
+                    py_names.append(str(r["name"]))
+        for a, k, t in self._builtin_aliases:
+            if a.lower() == q_low:
+                alias_targets.append((a, k, t))
+
+        items_out: list[dict[str, Any]] = []
+        totals: dict[str, int] = {}
+
+        with self.db.catalog_db() as cconn:
+            if "film" in kinds:
+                film_lim = 14 if kinds == ["film"] else 10
+                seen_ids: set[int] = set()
+                film_hits: list[dict[str, Any]] = []
+                all_films = cconn.execute("SELECT * FROM catalog_items ORDER BY release_date DESC, id DESC").fetchall()
+                alias_kw = [t.lower() for _, _, t in alias_targets] + [p.lower() for p in py_names]
+
+                for tier in (1, 2, 3):
+                    for r in all_films:
+                        iid = int(r["id"])
+                        if iid in seen_ids:
+                            continue
+                        num_u = str(r["number"] or "").upper()
+                        num_c = num_u.replace("-", "")
+                        title_l = norm_query(str(r["title"] or "")).lower()
+                        actors_l = norm_query(str(r["actors_json"] or "")).lower()
+                        series_l = norm_query(str(r["series"] or "")).lower()
+                        studio_l = norm_query(str(r["studio"] or "")).lower()
+                        tags_l = norm_query(str(r["tags_json"] or "")).lower()
+                        hit = False
+                        if tier == 1:
+                            hit = (bool(compact) and num_c.startswith(compact)) or title_l.startswith(q_low)
+                        elif tier == 2:
+                            hit = (bool(compact) and compact in num_c) or (q_low in title_l) or (q_low in actors_l)
+                        else:
+                            hit = (
+                                q_low in series_l
+                                or q_low in studio_l
+                                or q_low in tags_l
+                                or any(ak in f"{title_l} {actors_l} {tags_l} {series_l}" for ak in alias_kw)
+                            )
+                        if hit:
+                            seen_ids.add(iid)
+                            urls = sign_fn(iid) if sign_fn else {}
+                            film_hits.append({
+                                "id": iid,
+                                "canonical_key": str(r["canonical_key"]),
+                                "number": str(r["number"] or r["canonical_key"]),
+                                "title": str(r["title"] or ""),
+                                "release": str(r["release_date"] or ""),
+                                "poster": urls.get("thumb_sm", "") if r["poster_path"] else "",
+                                "tier": tier,
+                                "type": "film",
+                            })
+                            if len(film_hits) >= film_lim:
+                                break
+                    if len(film_hits) >= film_lim:
+                        break
+                totals["film"] = len(film_hits)
+                items_out.extend(film_hits)
+
+            # Entity suggestions
+            for ekind in [k for k in kinds if k != "film"]:
+                ent_counts: Counter[str] = Counter()
+                if ekind == "actor":
+                    for r in cconn.execute("SELECT actors_json FROM catalog_items"):
+                        for a in json.loads(r["actors_json"] or "[]"):
+                            ent_counts[str(a)] += 1
+                elif ekind == "tag":
+                    for r in cconn.execute("SELECT tags_json FROM catalog_items"):
+                        for t in json.loads(r["tags_json"] or "[]"):
+                            ent_counts[str(t)] += 1
+                else:
+                    for r in cconn.execute(f"SELECT {ekind} AS v FROM catalog_items WHERE {ekind} != ''"):
+                        ent_counts[str(r["v"])] += 1
+
+                alias_for_kind = {t: a for a, k, t in alias_targets if k == ekind}
+                matched_ent = []
+                for nm, cnt in sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+                    nml = norm_query(nm).lower()
+                    if q_low in nml or nm in alias_for_kind or any(p.lower() == nml for p in py_names):
+                        entry: dict[str, Any] = {
+                            "id": stable_facet_id(ekind, nm),
+                            "name": nm,
+                            "count": int(cnt),
+                            "type": ekind,
+                        }
+                        if nm in alias_for_kind:
+                            entry["via_alias"] = alias_for_kind[nm]
+                        matched_ent.append(entry)
+                totals[ekind] = len(matched_ent)
+                items_out.extend(matched_ent[:per_n])
+
+        return {
+            "items": items_out,
+            "q": raw,
+            "types": kinds,
+            "supported": ["film", "actor", "director", "tag", "series", "studio"],
+            "totals": totals,
+            "q_pinyin": py_names[:3],
+            "q_norm": q_norm,
+        }
+
+    def list_search_history(self, *, limit: int = 20, user_id: int = 1) -> dict[str, Any]:
+        lim = max(1, min(60, int(limit or 20)))
+        with self.db.user_db() as uconn:
+            total = int(uconn.execute("SELECT COUNT(*) FROM search_history WHERE user_id = ?", (user_id,)).fetchone()[0])
+            rows = uconn.execute(
+                "SELECT q, hits, used_at FROM search_history WHERE user_id = ? ORDER BY used_at DESC LIMIT ?",
+                (user_id, lim),
+            ).fetchall()
+        return {
+            "items": [{"q": str(r["q"]), "hits": int(r["hits"]), "usedAt": str(r["used_at"])} for r in rows],
+            "total": total,
+        }
+
+    def add_search_history(self, q: str, *, user_id: int = 1) -> dict[str, Any]:
+        text = re.sub(r"\s+", " ", (q or "").strip())[:60]
+        if not text:
+            raise ValueError("搜索词不能为空")
+        norm = text.lower()
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO search_history(user_id, norm, q, hits, created_at, used_at) VALUES(?,?,?,1,?,?) "
+                "ON CONFLICT(user_id, norm) DO UPDATE SET q=excluded.q, hits=search_history.hits+1, used_at=excluded.used_at",
+                (user_id, norm, text, now, now),
+            )
+            uconn.execute(
+                "DELETE FROM search_history WHERE user_id = ? AND norm NOT IN "
+                "(SELECT norm FROM search_history WHERE user_id = ? ORDER BY used_at DESC LIMIT ?)",
+                (user_id, user_id, SEARCH_HISTORY_KEEP),
+            )
+            total = int(uconn.execute("SELECT COUNT(*) FROM search_history WHERE user_id = ?", (user_id,)).fetchone()[0])
+        return {"ok": True, "total": total}
+
+    def delete_search_history(self, q: str = "", *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            if q.strip():
+                norm = re.sub(r"\s+", " ", q.strip()).lower()
+                uconn.execute("DELETE FROM search_history WHERE user_id = ? AND norm = ?", (user_id, norm))
+            else:
+                uconn.execute("DELETE FROM search_history WHERE user_id = ?", (user_id,))
+            total = int(uconn.execute("SELECT COUNT(*) FROM search_history WHERE user_id = ?", (user_id,)).fetchone()[0])
+        return {"ok": True, "total": total}
+
+    def record_search_miss(self, raw: str, hits: int, *, user_id: int = 1) -> None:
+        q = norm_query(raw).strip().lower()
+        if len(q) < 2 or hits > 2 or looks_like_number(raw) or looks_like_number(q):
+            return
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO search_miss(user_id, q, raw, hits, times, first_at, last_at) VALUES(?,?,?,?,1,?,?) "
+                "ON CONFLICT(user_id, q) DO UPDATE SET hits=excluded.hits, times=search_miss.times+1, last_at=excluded.last_at",
+                (user_id, q, raw.strip()[:60], int(hits), now, now),
+            )
+            uconn.execute(
+                "DELETE FROM search_miss WHERE user_id = ? AND q NOT IN "
+                "(SELECT q FROM search_miss WHERE user_id = ? ORDER BY last_at DESC LIMIT ?)",
+                (user_id, user_id, _MISS_KEEP),
+            )
+
+    def list_search_misses(self, *, limit: int = 40, todo: bool = False, user_id: int = 1) -> dict[str, Any]:
+        lim = max(1, min(100, int(limit or 40)))
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT q, raw, hits, times, last_at FROM search_miss WHERE user_id = ? ORDER BY last_at DESC LIMIT ?",
+                (user_id, lim * 2),
+            ).fetchall()
+            user_aliases = {str(r["alias"]).lower() for r in uconn.execute("SELECT alias FROM search_alias WHERE user_id = ?", (user_id,))}
+        items = []
+        for r in rows:
+            if looks_like_number(str(r["raw"])) or looks_like_number(str(r["q"])):
+                continue
+            handled = str(r["q"]).lower() in user_aliases
+            if todo and handled:
+                continue
+            items.append({
+                "q": str(r["q"]),
+                "raw": str(r["raw"]),
+                "hits": int(r["hits"]),
+                "times": int(r["times"]),
+                "last_at": str(r["last_at"]),
+                "candidates": [],
+                "handled": handled,
+            })
+            if len(items) >= lim:
+                break
+        return {"items": items, "total": len(items)}
+
+    def delete_search_misses(self, q: str = "", *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            if q.strip():
+                uconn.execute("DELETE FROM search_miss WHERE user_id = ? AND q = ?", (user_id, q.strip().lower()))
+            else:
+                uconn.execute("DELETE FROM search_miss WHERE user_id = ?", (user_id,))
+            left = int(uconn.execute("SELECT COUNT(*) FROM search_miss WHERE user_id = ?", (user_id,)).fetchone()[0])
+        return {"ok": True, "total": left}
+
+    def _entity_counts(self) -> dict[tuple[str, str], int]:
+        counts: Counter[tuple[str, str]] = Counter()
+        with self.db.catalog_db() as cconn:
+            for r in cconn.execute("SELECT actors_json, tags_json, series FROM catalog_items"):
+                for a in json.loads(r["actors_json"] or "[]"):
+                    counts[("actor", str(a))] += 1
+                for t in json.loads(r["tags_json"] or "[]"):
+                    counts[("tag", str(t))] += 1
+                if r["series"]:
+                    counts[("series", str(r["series"]))] += 1
+        return dict(counts)
+
+    def list_search_aliases(self, *, target: str = "", source: str = "", user_id: int = 1) -> dict[str, Any]:
+        ecounts = self._entity_counts()
+        merged: dict[tuple[str, str, str], str] = {}
+        for a, k, t in self._builtin_aliases:
+            merged[(a, k, t)] = "builtin"
+        with self.db.user_db() as uconn:
+            u_rows = uconn.execute("SELECT alias, kind, target FROM search_alias WHERE user_id = ?", (user_id,)).fetchall()
+            variants_n = int(uconn.execute("SELECT COUNT(*) FROM name_variant WHERE user_id = ?", (user_id,)).fetchone()[0])
+        for r in u_rows:
+            merged[(str(r["alias"]), str(r["kind"]), str(r["target"]))] = "user"
+
+        items = []
+        builtin_n = 0
+        user_n = 0
+        for (a, k, t), src in merged.items():
+            if src == "user":
+                user_n += 1
+            else:
+                builtin_n += 1
+            if target and t != target:
+                continue
+            if source and src != source:
+                continue
+            items.append({"alias": a, "kind": k, "target": t, "source": src, "films": ecounts.get((k, t), 0)})
+        items.sort(key=lambda x: (-x["films"], x["alias"]))
+        return {"items": items, "total": len(items), "variants": variants_n, "builtin_total": builtin_n, "user_total": user_n}
+
+    def add_search_aliases(self, body: dict[str, Any], *, user_id: int = 1) -> dict[str, Any]:
+        alias = str(body.get("alias") or "").strip()[:40]
+        if not alias:
+            raise ValueError("alias 不能为空")
+        raw_targets = body.get("targets")
+        pairs: list[tuple[str, str]] = []
+        if isinstance(raw_targets, list) and raw_targets:
+            def_kind = str(body.get("kind") or "tag").strip()
+            for item in raw_targets:
+                if isinstance(item, dict):
+                    pairs.append((str(item.get("kind") or def_kind).strip(), str(item.get("target") or "").strip()[:80]))
+                else:
+                    pairs.append((def_kind, str(item).strip()[:80]))
+        else:
+            pairs.append((str(body.get("kind") or "tag").strip(), str(body.get("target") or "").strip()[:80]))
+
+        pairs = [(k, t) for k, t in pairs if k in ("tag", "series", "actor") and t]
+        if not pairs:
+            raise ValueError("必须提供至少一个合法的目标（tag/series/actor）")
+
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            for k, t in pairs:
+                uconn.execute(
+                    "INSERT OR IGNORE INTO search_alias(user_id, alias, kind, target, created_at) VALUES(?,?,?,?,?)",
+                    (user_id, alias, k, t, now),
+                )
+        return {"ok": True, "alias": alias, "targets": [{"kind": k, "target": t} for k, t in pairs], "count": len(pairs)}
+
+    def delete_search_aliases(self, alias: str, target: str = "", *, user_id: int = 1) -> dict[str, Any]:
+        a = (alias or "").strip()
+        if not a:
+            raise ValueError("alias 必填")
+        with self.db.user_db() as uconn:
+            if target.strip():
+                cur = uconn.execute(
+                    "DELETE FROM search_alias WHERE user_id = ? AND alias = ? AND target = ?",
+                    (user_id, a, target.strip()),
+                )
+            else:
+                cur = uconn.execute("DELETE FROM search_alias WHERE user_id = ? AND alias = ?", (user_id, a))
+        builtin_active = any(ba == a and (not target.strip() or bt == target.strip()) for ba, _, bt in self._builtin_aliases)
+        return {"ok": True, "removed": cur.rowcount, "builtin_still_active": builtin_active}
+
+    def expand_search(self, q: str, *, user_id: int = 1) -> dict[str, Any]:
+        raw = (q or "").strip()
+        if not raw:
+            return {"q": "", "matched": [], "missing": [], "total": 0}
+        qn = norm_query(raw)
+        ql = qn.lower()
+        ecounts = self._entity_counts()
+        matched = [
+            {"kind": k, "target": t, "films": cnt}
+            for (k, t), cnt in sorted(ecounts.items(), key=lambda kv: -kv[1])
+            if k in ("tag", "series") and ql in norm_query(t).lower()
+        ][:6]
+        return {"q": raw, "q_norm": qn, "matched": matched, "missing": [], "total": 0}
+
+    def check_names(self, items: list[dict[str, Any]], *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.catalog_db() as cconn:
+            native_actors = {str(r[0]) for r in cconn.execute("SELECT canonical_name FROM actors")}
+            native_series = {str(r[0]) for r in cconn.execute("SELECT DISTINCT series FROM catalog_items WHERE series != ''")}
+            native_studios = {str(r[0]) for r in cconn.execute("SELECT DISTINCT studio FROM catalog_items WHERE studio != ''")}
+            native_tags: set[str] = set()
+            for r in cconn.execute("SELECT tags_json FROM catalog_items"):
+                native_tags.update(str(t) for t in json.loads(r["tags_json"] or "[]"))
+        with self.db.user_db() as uconn:
+            self_set = {(str(r["kind"]), str(r["name"])) for r in uconn.execute("SELECT kind, name FROM self_facets WHERE user_id = ?", (user_id,))}
+
+        out = []
+        for it in (items or [])[:60]:
+            k = str(it.get("kind") or "").strip().lower()
+            nm = str(it.get("name") or "").strip()
+            if k == "actor":
+                ex = nm in native_actors
+            elif k == "studio":
+                ex = nm in native_studios
+            elif k == "series":
+                ex = nm in native_series or ("series", nm) in self_set
+            elif k == "tag":
+                ex = nm in native_tags or ("tag", nm) in self_set
+            else:
+                ex = True
+            out.append({"kind": k, "name": nm, "exists": ex})
+        return {"items": out}
+
+    # ==================================================================
+    # 2. Complete Watch Stats Engine (`STATS_VERSION = 2`, 14+ Reports)
+    # ==================================================================
+
+    def summary_stats(self, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            favs = int(uconn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (user_id,)).fetchone()[0])
+            hist = int(uconn.execute("SELECT COUNT(*) FROM history WHERE user_id = ?", (user_id,)).fetchone()[0])
+            fin = int(uconn.execute("SELECT COUNT(*) FROM history WHERE user_id = ? AND finished = 1", (user_id,)).fetchone()[0])
+        with self.db.catalog_db() as cconn:
+            lib_n = int(cconn.execute("SELECT COUNT(*) FROM catalog_items").fetchone()[0])
+        return {"favorites": favs, "history": hist, "finished": fin, "library_items": lib_n}
+
+    def add_play_sample(
+        self,
+        canonical_key: str,
+        *,
+        position: float,
+        duration: float,
+        src: str = "app",
+        local_date: str = "",
+        local_hour: int = -1,
+        at: str = "",
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        pos = max(0.0, float(position))
+        dur = max(0.0, float(duration))
+        now_local = dt.datetime.now()
+        ldate = _clean_date(local_date) or (_clean_date(at[:10]) if at else None) or now_local.date().isoformat()
+        lhour = int(local_hour) if (0 <= int(local_hour) <= 23) else now_local.hour
+        at_iso = (at or "").strip() or utc_now_iso()
+        trusted = 1 if (dur > 0 and pos >= 0) else 0
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(
+                "INSERT INTO play_progress(user_id, canonical_key, at, local_date, local_hour, position, duration, src, trusted) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (user_id, canonical_key, at_iso, ldate, lhour, pos, dur, (src or "app")[:16], trusted),
+            )
+            sid = int(cur.lastrowid)
+            total = int(uconn.execute("SELECT COUNT(*) FROM play_progress WHERE user_id = ?", (user_id,)).fetchone()[0])
+        return {"ok": True, "id": sid, "samples": total, "local_date": ldate, "local_hour": lhour}
+
+    def rebuild_stats(self, *, user_id: int = 1) -> dict[str, Any]:
+        """Exact legacy rebuild_stats(): <0.5s dup, >1800s jump, <=0 rewind, 0.95 finish, 20-bucket heat."""
+        cutoff = (dt.date.today() - dt.timedelta(days=STATS_KEEP_DAYS)).isoformat()
+        with self.db.catalog_db() as cconn:
+            known_cks = {str(r[0]) for r in cconn.execute("SELECT canonical_key FROM catalog_items")}
+
+        quality = {"samples": 0, "dropped": 0, "unknown": 0, "dup": 0, "jump": 0, "rewind": 0}
+        daily_acc: dict[tuple[str, str, str], dict[str, Any]] = {}
+        hour_acc: dict[tuple[str, int, str], list[float]] = {}
+        heat_acc: dict[tuple[str, str, int, str], float] = defaultdict(float)
+        prev_pos: dict[tuple[str, str, str], float] = {}
+
+        with self.db.user_db() as uconn:
+            uconn.execute("DELETE FROM play_progress WHERE user_id = ? AND local_date < ?", (user_id, cutoff))
+            rows = uconn.execute(
+                "SELECT id, canonical_key, at, local_date, local_hour, position, duration, src, trusted "
+                "FROM play_progress WHERE user_id = ? ORDER BY canonical_key, local_date, at, id",
+                (user_id,),
+            ).fetchall()
+            max_id = max((int(r["id"]) for r in rows), default=0)
+
+            for r in rows:
+                quality["samples"] += 1
+                day = str(r["local_date"] or "")
+                dur = float(r["duration"] or 0)
+                if not int(r["trusted"] or 0) or dur <= 0 or not day:
+                    quality["dropped"] += 1
+                    continue
+                ck = str(r["canonical_key"])
+                if known_cks and ck not in known_cks:
+                    quality["unknown"] += 1
+                    continue
+                scope = "test" if str(r["src"] or "").lower() == "test" else "real"
+                pos = min(max(float(r["position"] or 0), 0.0), dur)
+                k = (ck, day, scope)
+                if k not in prev_pos:
+                    secs = 0.0
+                    prev_pos[k] = pos
+                else:
+                    delta = pos - prev_pos[k]
+                    prev_pos[k] = pos
+                    if abs(delta) < 0.5:
+                        quality["dup"] += 1
+                        continue
+                    if delta > STATS_JUMP_SECS:
+                        quality["jump"] += 1
+                        secs = 0.0
+                    elif delta <= 0:
+                        quality["rewind"] += 1
+                        secs = 0.0
+                    else:
+                        secs = delta
+
+                slot = daily_acc.setdefault(
+                    (day, ck, scope),
+                    {"secs": 0.0, "samples": 0, "max_pos": 0.0, "dur": dur},
+                )
+                slot["secs"] += secs
+                slot["samples"] += 1
+                slot["max_pos"] = max(slot["max_pos"], pos)
+                slot["dur"] = max(slot["dur"], dur)
+
+                lh = int(r["local_hour"]) if r["local_hour"] is not None else -1
+                hk = (day, lh, scope)
+                hslot = hour_acc.setdefault(hk, [0.0, 0.0])
+                hslot[0] += secs
+                hslot[1] += 1
+
+                if secs > 0 and dur > 0:
+                    bkt = min(STATS_HEAT_BUCKETS - 1, max(0, int((pos / dur) * STATS_HEAT_BUCKETS)))
+                    heat_acc[(day, ck, bkt, scope)] += secs
+                    heat_acc[(day, "ALL", bkt, scope)] += secs
+
+            uconn.execute("DELETE FROM stats_daily WHERE user_id = ?", (user_id,))
+            uconn.executemany(
+                "INSERT INTO stats_daily(user_id, date, canonical_key, scope, secs, samples, max_pos, duration, finished, version) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (
+                        user_id, day, ck, scope, v["secs"], v["samples"], v["max_pos"], v["dur"],
+                        1 if (v["dur"] > 0 and v["max_pos"] >= v["dur"] * FINISH_RATIO) else 0,
+                        STATS_VERSION,
+                    )
+                    for (day, ck, scope), v in daily_acc.items()
+                ],
+            )
+            uconn.execute("DELETE FROM stats_hour WHERE user_id = ?", (user_id,))
+            uconn.executemany(
+                "INSERT INTO stats_hour(user_id, local_date, local_hour, scope, secs, samples, version) VALUES(?,?,?,?,?,?,?)",
+                [(user_id, day, lh, scope, val[0], int(val[1]), STATS_VERSION) for (day, lh, scope), val in hour_acc.items()],
+            )
+            uconn.execute("DELETE FROM stats_heat WHERE user_id = ?", (user_id,))
+            uconn.executemany(
+                "INSERT INTO stats_heat(user_id, local_date, canonical_key, bucket, scope, secs, version) VALUES(?,?,?,?,?,?,?)",
+                [(user_id, day, ck, bkt, scope, secs, STATS_VERSION) for (day, ck, bkt, scope), secs in heat_acc.items()],
+            )
+            for mk, mv in (("version", str(STATS_VERSION)), ("last_id", str(max_id)), ("quality", json.dumps(quality))):
+                uconn.execute(
+                    "INSERT OR REPLACE INTO stats_meta(user_id, key, value) VALUES(?,?,?)",
+                    (user_id, mk, mv),
+                )
+        return quality
+
+    def ensure_stats(self, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            meta = {str(r["key"]): str(r["value"]) for r in uconn.execute("SELECT key, value FROM stats_meta WHERE user_id = ?", (user_id,))}
+            max_id = int(uconn.execute("SELECT COALESCE(MAX(id), 0) FROM play_progress WHERE user_id = ?", (user_id,)).fetchone()[0])
+        if meta.get("version") != str(STATS_VERSION) or meta.get("last_id") != str(max_id):
+            return self.rebuild_stats(user_id=user_id)
+        try:
+            return json.loads(meta.get("quality") or "{}")
+        except Exception:
+            return {}
+
+    def _scope_where(self, scope: str, col: str = "scope") -> tuple[str, list[Any]]:
+        sc = scope if scope in ("real", "test", "all") else "real"
+        if sc == "all":
+            return "1=1", []
+        return f"{col} = ?", [sc]
+
+    def _date_where(self, date_from: str | None, date_to: str | None, col: str = "date") -> tuple[str, list[Any]]:
+        clauses = ["1=1"]
+        params: list[Any] = []
+        if date_from:
+            clauses.append(f"{col} >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append(f"{col} <= ?")
+            params.append(date_to)
+        return " AND ".join(clauses), params
+
+    def stats_overview(self, *, date_from: str = "", date_to: str = "", scope: str = "real", user_id: int = 1) -> dict[str, Any]:
+        qmeta = self.ensure_stats(user_id=user_id)
+        f, t = _date_range(date_from, date_to)
+        sc = scope if scope in ("real", "test", "all") else "real"
+        sw, sp = self._scope_where(sc)
+        dw, dp = self._date_where(f, t)
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                f"SELECT date, canonical_key, secs, samples, finished FROM stats_daily WHERE user_id = ? AND {sw} AND {dw}",
+                (user_id, *sp, *dp),
+            ).fetchall()
+            avail = uconn.execute(
+                f"SELECT MIN(date) AS a, MAX(date) AS b FROM stats_daily WHERE user_id = ? AND {sw}",
+                (user_id, *sp),
+            ).fetchone()
+            real_s = int(uconn.execute("SELECT COALESCE(SUM(samples),0) FROM stats_daily WHERE user_id = ? AND scope = 'real'", (user_id,)).fetchone()[0])
+            test_s = int(uconn.execute("SELECT COALESCE(SUM(samples),0) FROM stats_daily WHERE user_id = ? AND scope = 'test'", (user_id,)).fetchone()[0])
+
+        films = {str(r["canonical_key"]) for r in rows}
+        finished = {str(r["canonical_key"]) for r in rows if int(r["finished"]) == 1}
+        total_secs = sum(float(r["secs"] or 0) for r in rows)
+        day_secs: dict[str, float] = defaultdict(float)
+        for r in rows:
+            day_secs[str(r["date"])] += float(r["secs"] or 0)
+        active_days = sorted(d for d, s in day_secs.items() if s > 0)
+        cur_streak, long_streak = _longest_streak(active_days)
+        full_real = not f and not t and sc == "real"
+        data = {
+            "films": len(films),
+            "seconds": int(round(total_secs)),
+            "hours": round(total_secs / 3600.0, 1),
+            "days": len(active_days),
+            "streak": cur_streak,
+            "longest_streak": long_streak,
+            "finished": len(finished),
+            "from": f,
+            "to": t,
+            "available_from": avail["a"] if avail else None,
+            "available_to": avail["b"] if avail else None,
+            "samples": int(qmeta.get("samples", 0)) if full_real else sum(int(r["samples"] or 0) for r in rows),
+            "scope_samples": {"real": real_s, "test": test_s},
+            "suspicious": (int(qmeta.get("jump", 0)) + int(qmeta.get("rewind", 0))) if full_real else -1,
+            "dropped": (int(qmeta.get("dropped", 0)) + int(qmeta.get("unknown", 0))) if full_real else -1,
+        }
+        return _stats_env(len(films) > 0, _stats_confidence(len(films), len(active_days)), data, reason="暂无观影采样数据", date_from=f, date_to=t, scope=sc)
+
+    def stats_trend(self, *, weeks: int = 12, date_from: str = "", date_to: str = "", scope: str = "real", user_id: int = 1) -> dict[str, Any]:
+        self.ensure_stats(user_id=user_id)
+        wk = max(4, min(53, int(weeks or 12)))
+        f, t = _date_range(date_from, date_to)
+        sc = scope if scope in ("real", "test", "all") else "real"
+        sw, sp = self._scope_where(sc)
+        dw, dp = self._date_where(f, t)
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                f"SELECT date, canonical_key, secs, finished FROM stats_daily WHERE user_id = ? AND {sw} AND {dw}",
+                (user_id, *sp, *dp),
+            ).fetchall()
+        by_wk: dict[dt.date, dict[str, Any]] = {}
+        all_films: set[str] = set()
+        for r in rows:
+            d = dt.date.fromisoformat(str(r["date"]))
+            mon = d - dt.timedelta(days=d.weekday())
+            slot = by_wk.setdefault(mon, {"films": set(), "fin": set(), "secs": 0.0})
+            slot["films"].add(str(r["canonical_key"]))
+            all_films.add(str(r["canonical_key"]))
+            if int(r["finished"]):
+                slot["fin"].add(str(r["canonical_key"]))
+            slot["secs"] += float(r["secs"] or 0)
+
+        today = dt.date.today()
+        last_mon = today - dt.timedelta(days=today.weekday())
+        first_mon = last_mon - dt.timedelta(weeks=wk - 1)
+        out_weeks = []
+        cur = first_mon
+        while cur <= last_mon:
+            slot = by_wk.get(cur) or {"films": set(), "fin": set(), "secs": 0.0}
+            iso = cur.isocalendar()
+            n_f = len(slot["films"])
+            n_fin = len(slot["fin"])
+            secs = float(slot["secs"])
+            out_weeks.append({
+                "week": f"{iso.year}-W{iso.week:02d}",
+                "from": cur.isoformat(),
+                "to": (cur + dt.timedelta(days=6)).isoformat(),
+                "films": n_f,
+                "finished": n_fin,
+                "rate": round(n_fin / n_f, 3) if n_f else 0.0,
+                "seconds": int(round(secs)),
+                "hours": round(secs / 3600.0, 1),
+            })
+            cur += dt.timedelta(days=7)
+        return _stats_env(
+            len(all_films) > 0,
+            _stats_confidence(len(all_films), len(by_wk)),
+            {"weeks": out_weeks, "weeks_count": len(out_weeks), "films": len(all_films)},
+            reason="暂无周度趋势数据",
+            date_from=f,
+            date_to=t,
+            scope=sc,
+        )
+
+    def stats_when(self, *, date_from: str = "", date_to: str = "", scope: str = "real", user_id: int = 1) -> dict[str, Any]:
+        self.ensure_stats(user_id=user_id)
+        f, t = _date_range(date_from, date_to)
+        sc = scope if scope in ("real", "test", "all") else "real"
+        sw, sp = self._scope_where(sc)
+        dw, dp = self._date_where(f, t, col="local_date")
+        hours = [0.0] * 24
+        hours_samples = [0] * 24
+        weekdays = [0.0] * 7
+        weekday_samples = [0] * 7
+        unknown = 0
+        with self.db.user_db() as uconn:
+            for r in uconn.execute(
+                f"SELECT local_date, local_hour, secs, samples FROM stats_hour WHERE user_id = ? AND {sw} AND {dw}",
+                (user_id, *sp, *dp),
+            ):
+                lh = int(r["local_hour"])
+                secs = float(r["secs"] or 0)
+                smp = int(r["samples"] or 0)
+                if 0 <= lh <= 23:
+                    hours[lh] += secs
+                    hours_samples[lh] += smp
+                else:
+                    unknown += smp
+                try:
+                    wd = dt.date.fromisoformat(str(r["local_date"])).weekday()
+                    weekdays[wd] += secs
+                    weekday_samples[wd] += smp
+                except ValueError:
+                    pass
+        h_int = [int(round(x)) for x in hours]
+        w_int = [int(round(x)) for x in weekdays]
+        total = sum(h_int)
+        nz_h = sum(1 for x in h_int if x > 0)
+        conf = "full" if (total >= 3600 and nz_h >= 6) else ("sparse" if total > 0 else "estimate")
+        data = {
+            "hours": h_int,
+            "hours_samples": hours_samples,
+            "weekdays": w_int,
+            "weekday_samples": weekday_samples,
+            "peak_hour": h_int.index(max(h_int)) if max(h_int) > 0 else -1,
+            "peak_weekday": w_int.index(max(w_int)) if max(w_int) > 0 else -1,
+            "unknown_samples": unknown,
+        }
+        return _stats_env(total >= 60, conf, data, reason="观看时长不足 1 分钟", date_from=f, date_to=t, scope=sc)
+
+    def stats_heat(self, *, canonical_key: str = "ALL", mid: int | None = None, date_from: str = "", date_to: str = "", scope: str = "real", user_id: int = 1) -> dict[str, Any]:
+        self.ensure_stats(user_id=user_id)
+        f, t = _date_range(date_from, date_to)
+        sc = scope if scope in ("real", "test", "all") else "real"
+        sw, sp = self._scope_where(sc)
+        dw, dp = self._date_where(f, t, col="local_date")
+        secs = [0.0] * STATS_HEAT_BUCKETS
+        with self.db.user_db() as uconn:
+            for r in uconn.execute(
+                f"SELECT bucket, SUM(secs) AS s FROM stats_heat WHERE user_id = ? AND canonical_key = ? AND {sw} AND {dw} GROUP BY bucket",
+                (user_id, canonical_key or "ALL", *sp, *dp),
+            ):
+                b = int(r["bucket"])
+                if 0 <= b < STATS_HEAT_BUCKETS:
+                    secs[b] = float(r["s"] or 0)
+        s_int = [int(round(x)) for x in secs]
+        peak = max(s_int) if s_int else 0
+        total = sum(s_int)
+        buckets = [round(x / peak, 3) if peak > 0 else 0.0 for x in s_int]
+        data = {
+            "mid": mid,
+            "canonical_key": canonical_key or "ALL",
+            "buckets": buckets,
+            "secs": s_int,
+            "total_secs": total,
+            "peak_bucket": s_int.index(peak) if peak > 0 else -1,
+            "bucket_pct": 5.0,
+        }
+        return _stats_env(total >= 60, "full" if total >= 900 else "sparse", data, reason="热力图采样不足", date_from=f, date_to=t, scope=sc)
+
+    def stats_calendar(self, *, days: int = 371, scope: str = "real", user_id: int = 1) -> dict[str, Any]:
+        self.ensure_stats(user_id=user_id)
+        span = max(31, min(731, int(days or 371)))
+        sc = scope if scope in ("real", "test", "all") else "real"
+        sw, sp = self._scope_where(sc)
+        today = dt.date.today()
+        start = (today - dt.timedelta(days=span - 1)).isoformat()
+        end = today.isoformat()
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                f"SELECT date, SUM(secs) AS s, COUNT(DISTINCT canonical_key) AS f FROM stats_daily "
+                f"WHERE user_id = ? AND {sw} AND date >= ? AND date <= ? GROUP BY date HAVING SUM(secs) > 0 ORDER BY date ASC",
+                (user_id, *sp, start, end),
+            ).fetchall()
+        day_list = [{"d": str(r["date"]), "s": int(round(float(r["s"]))), "f": int(r["f"])} for r in rows]
+        best = max(day_list, key=lambda x: x["s"]) if day_list else None
+        _, max_streak = _longest_streak([x["d"] for x in day_list])
+        max_f = max((x["f"] for x in day_list), default=0)
+        data = {"days": day_list, "from": start, "to": end, "window": span, "active_days": len(day_list), "best": best, "max_streak": max_streak}
+        return _stats_env(bool(day_list), _stats_confidence(max_f, len(day_list)), data, reason="区间内无活跃观影记录", date_from=start, date_to=end, scope=sc)
+
+    def stats_top(
+        self,
+        *,
+        kind: str = "actor",
+        limit: int = 10,
+        date_from: str = "",
+        date_to: str = "",
+        scope: str = "real",
+        ignore_hidden: bool = False,
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        if kind not in ("actor", "tag", "studio"):
+            raise ValueError("kind 仅支持 actor / tag / studio")
+        self.ensure_stats(user_id=user_id)
+        lim = max(1, min(50, int(limit or 10)))
+        f, t = _date_range(date_from, date_to)
+        sc = scope if scope in ("real", "test", "all") else "real"
+        sw, sp = self._scope_where(sc)
+        dw, dp = self._date_where(f, t)
+        with self.db.user_db() as uconn:
+            film_secs = {
+                str(r["canonical_key"]): float(r["s"] or 0)
+                for r in uconn.execute(
+                    f"SELECT canonical_key, SUM(secs) AS s FROM stats_daily WHERE user_id = ? AND {sw} AND {dw} GROUP BY canonical_key",
+                    (user_id, *sp, *dp),
+                )
+            }
+            hidden_tags = (
+                set()
+                if (ignore_hidden or kind != "tag")
+                else {str(r[0]) for r in uconn.execute("SELECT facet_key FROM facet_hidden WHERE user_id = ? AND kind = 'tag'", (user_id,))}
+            )
+        ent_secs: dict[str, float] = defaultdict(float)
+        ent_films: dict[str, set[str]] = defaultdict(set)
+        if film_secs:
+            cks = list(film_secs.keys())
+            with self.db.catalog_db() as cconn:
+                for i in range(0, len(cks), 500):
+                    chunk = cks[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for r in cconn.execute(
+                        f"SELECT canonical_key, actors_json, tags_json, studio FROM catalog_items WHERE canonical_key IN ({ph})",
+                        tuple(chunk),
+                    ):
+                        ck = str(r["canonical_key"])
+                        s = film_secs.get(ck, 0.0)
+                        if kind == "actor":
+                            vals = json.loads(r["actors_json"] or "[]")
+                        elif kind == "tag":
+                            vals = [x for x in json.loads(r["tags_json"] or "[]") if str(x) not in hidden_tags]
+                        else:
+                            vals = [r["studio"]] if r["studio"] else []
+                        for v in vals:
+                            vs = str(v).strip()
+                            if vs:
+                                ent_secs[vs] += s
+                                ent_films[vs].add(ck)
+        ranked = sorted(ent_secs.items(), key=lambda kv: (-kv[1], -len(ent_films[kv[0]]), kv[0]))[:lim]
+        items = [
+            {
+                "name": nm,
+                "id": stable_facet_id(kind, nm),
+                "films": len(ent_films[nm]),
+                "seconds": int(round(sec)),
+                "hours": round(sec / 3600.0, 1),
+            }
+            for nm, sec in ranked
+        ]
+        return _stats_env(
+            bool(items),
+            _stats_confidence(len(film_secs), len(film_secs)),
+            {"kind": kind, "items": items, "films": len(film_secs), "hidden_tags": len(hidden_tags)},
+            reason="暂无排行数据",
+            date_from=f,
+            date_to=t,
+            scope=sc,
+        )
+
+    def stats_annual(self, *, year: int = 0, scope: str = "real", user_id: int = 1) -> dict[str, Any]:
+        yr = int(year or dt.date.today().year)
+        if yr < 2000 or yr > 2100:
+            raise ValueError("年份需在 2000–2100 之间")
+        self.ensure_stats(user_id=user_id)
+        start, end = f"{yr}-01-01", f"{yr}-12-31"
+        sc = scope if scope in ("real", "test", "all") else "real"
+        sw, sp = self._scope_where(sc)
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                f"SELECT date, canonical_key, secs, finished FROM stats_daily WHERE user_id = ? AND {sw} AND date >= ? AND date <= ?",
+                (user_id, *sp, start, end),
+            ).fetchall()
+            hrows = uconn.execute(
+                f"SELECT local_hour, SUM(secs) AS s FROM stats_hour WHERE user_id = ? AND {sw} AND local_date >= ? AND local_date <= ? GROUP BY local_hour",
+                (user_id, *sp, start, end),
+            ).fetchall()
+        months = [0.0] * 12
+        hour_secs = [0] * 24
+        for hr in hrows:
+            lh = int(hr["local_hour"])
+            if 0 <= lh <= 23:
+                hour_secs[lh] = int(round(float(hr["s"] or 0)))
+        day_secs: dict[str, float] = defaultdict(float)
+        day_films: dict[str, set[str]] = defaultdict(set)
+        fin_days: set[str] = set()
+        film_secs: dict[str, float] = defaultdict(float)
+        film_days: dict[str, set[str]] = defaultdict(set)
+        for r in rows:
+            d = str(r["date"])
+            ck = str(r["canonical_key"])
+            s = float(r["secs"] or 0)
+            m_idx = int(d[5:7]) - 1
+            if 0 <= m_idx < 12:
+                months[m_idx] += s
+            day_secs[d] += s
+            day_films[d].add(ck)
+            if int(r["finished"]):
+                fin_days.add(d)
+            film_secs[ck] += s
+            film_days[ck].add(d)
+        active = sorted(d for d, s in day_secs.items() if s > 0)
+        _, max_streak = _longest_streak(active)
+        best = max(({"d": d, "s": int(round(day_secs[d])), "f": len(day_films[d])} for d in active), key=lambda x: x["s"], default=None)
+
+        top_cks = [ck for ck, _ in sorted(film_secs.items(), key=lambda kv: (-kv[1], -len(film_days[kv[0]])))[:8]]
+        top_films = []
+        if top_cks:
+            with self.db.catalog_db() as cconn:
+                ph = ",".join("?" * len(top_cks))
+                by_ck = {str(r["canonical_key"]): dict(r) for r in cconn.execute(f"SELECT id, canonical_key, number, title FROM catalog_items WHERE canonical_key IN ({ph})", tuple(top_cks))}
+            for ck in top_cks:
+                m = by_ck.get(ck) or {}
+                top_films.append({"id": int(m.get("id") or 0), "number": str(m.get("number") or ck), "title": str(m.get("title") or ""), "seconds": int(round(film_secs[ck]))})
+
+        top_actors = self.stats_top(kind="actor", limit=5, date_from=start, date_to=end, scope=sc, user_id=user_id)["data"]["items"]
+        top_tags = self.stats_top(kind="tag", limit=5, date_from=start, date_to=end, scope=sc, ignore_hidden=True, user_id=user_id)["data"]["items"]
+        tot_s = sum(months)
+        data = {
+            "year": yr,
+            "films": len(film_secs),
+            "seconds": int(round(tot_s)),
+            "hours": round(tot_s / 3600.0, 1),
+            "days": len(active),
+            "finished_days": len(fin_days),
+            "months": [int(round(x)) for x in months],
+            "hour_secs": hour_secs,
+            "best": best,
+            "max_streak": max_streak,
+            "from": start,
+            "to": end,
+            "top_films": top_films,
+            "top_actors": top_actors,
+            "top_tags": top_tags,
+        }
+        return _stats_env(len(film_secs) > 0, _stats_confidence(len(film_secs), len(active)), data, reason=f"{yr} 年暂无观影数据", date_from=start, date_to=end, scope=sc)
+
+    def stats_purge(self, *, date_from: str = "", date_to: str = "", scope: str = "test", user_id: int = 1) -> dict[str, Any]:
+        sc = scope if scope in ("test", "real", "all") else "test"
+        f, t = _date_range(date_from, date_to)
+        if sc in ("real", "all") and (not f or not t):
+            raise ValueError("清理真实观影统计必须显式指定起止日期 from 与 to")
+        clauses = ["user_id = ?"]
+        params: list[Any] = [user_id]
+        if sc == "test":
+            clauses.append("LOWER(src) = 'test'")
+        elif sc == "real":
+            clauses.append("LOWER(src) != 'test'")
+        if f:
+            clauses.append("local_date >= ?")
+            params.append(f)
+        if t:
+            clauses.append("local_date <= ?")
+            params.append(t)
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(f"DELETE FROM play_progress WHERE {' AND '.join(clauses)}", tuple(params))
+            removed = cur.rowcount
+        quality = self.rebuild_stats(user_id=user_id)
+        return {"ok": True, "removed": removed, "version": STATS_VERSION, "data": quality}
+
+    def stats_testdata(self, *, films: int = 6, days: int = 28, user_id: int = 1) -> dict[str, Any]:
+        n_films = max(1, min(20, int(films or 6)))
+        n_days = max(1, min(180, int(days or 28)))
+        with self.db.catalog_db() as cconn:
+            cks = [str(r[0]) for r in cconn.execute("SELECT canonical_key FROM catalog_items ORDER BY RANDOM() LIMIT ?", (n_films,))]
+        if not cks:
+            raise RuntimeError("片库为空，无法生成测试统计样本")
+        with self.db.user_db() as uconn:
+            removed = uconn.execute("DELETE FROM play_progress WHERE user_id = ? AND LOWER(src) = 'test'", (user_id,)).rowcount
+            samples_added = 0
+            today = dt.date.today()
+            for idx, ck in enumerate(cks):
+                day = (today - dt.timedelta(days=(idx * max(1, n_days // max(1, len(cks)))) % n_days)).isoformat()
+                dur = 3600.0
+                for step in range(6):
+                    pos = step * 500.0 + 30.0
+                    at_iso = f"{day}T{(20 + (idx % 3)):02d}:{step * 8:02d}:00Z"
+                    uconn.execute(
+                        "INSERT INTO play_progress(user_id, canonical_key, at, local_date, local_hour, position, duration, src, trusted) "
+                        "VALUES(?,?,?,?,?,?,?,'test',1)",
+                        (user_id, ck, at_iso, day, 20 + (idx % 3), pos, dur),
+                    )
+                    samples_added += 1
+        quality = self.rebuild_stats(user_id=user_id)
+        return {"ok": True, "films": len(cks), "samples": samples_added, "removed": removed, "version": STATS_VERSION, "data": quality}
+
+    def stats_tag_hygiene(self, *, limit: int = 12, user_id: int = 1) -> dict[str, Any]:
+        lim = max(1, min(50, int(limit or 12)))
+        with self.db.user_db() as uconn:
+            hidden = {str(r[0]) for r in uconn.execute("SELECT facet_key FROM facet_hidden WHERE user_id = ? AND kind = 'tag'", (user_id,))}
+        tag_cnt: Counter[str] = Counter()
+        studios: set[str] = set()
+        total_films = 0
+        with self.db.catalog_db() as cconn:
+            for r in cconn.execute("SELECT tags_json, studio FROM catalog_items"):
+                total_films += 1
+                if r["studio"]:
+                    studios.add(str(r["studio"]).strip())
+                for t in json.loads(r["tags_json"] or "[]"):
+                    ts = str(t).strip()
+                    if ts and ts not in hidden:
+                        tag_cnt[ts] += 1
+        denom = max(1, total_films)
+        out = []
+        for nm, cnt in tag_cnt.items():
+            cov = cnt / float(denom)
+            reason = ""
+            if cnt >= 50 and cov >= 0.30:
+                reason = "near_all"
+            elif nm in studios:
+                reason = "studio_name"
+            elif _BRAND_TAG_RE.match(nm) or (_ASCII_BRAND_RE.match(nm) and not _LOWER4_RE.search(nm)):
+                reason = "brand_like"
+            if reason:
+                out.append({"id": stable_facet_id("tag", nm), "name": nm, "films": cnt, "coverage": round(cov, 3), "reason": reason})
+        out.sort(key=lambda x: (-x["coverage"], -x["films"], x["name"]))
+        return {"ok": True, "version": STATS_VERSION, "data": {"items": out[:lim], "hidden": len(hidden)}}
+
+    def _film_agg(self, date_from: str | None, date_to: str | None, scope: str, user_id: int) -> dict[str, dict[str, Any]]:
+        self.ensure_stats(user_id=user_id)
+        sw, sp = self._scope_where(scope)
+        dw, dp = self._date_where(date_from, date_to)
+        out: dict[str, dict[str, Any]] = {}
+        with self.db.user_db() as uconn:
+            for r in uconn.execute(
+                f"SELECT date, canonical_key, secs, max_pos, duration, finished FROM stats_daily "
+                f"WHERE user_id = ? AND {sw} AND {dw} ORDER BY date ASC",
+                (user_id, *sp, *dp),
+            ):
+                ck = str(r["canonical_key"])
+                dur = float(r["duration"] or 0)
+                ratio = min(1.0, float(r["max_pos"] or 0) / dur) if dur > 0 else 0.0
+                slot = out.setdefault(ck, {"secs": 0.0, "max_ratio": 0.0, "last_day": "", "day_ratios": []})
+                slot["secs"] += float(r["secs"] or 0)
+                slot["max_ratio"] = max(slot["max_ratio"], ratio)
+                slot["last_day"] = max(slot["last_day"], str(r["date"]))
+                slot["day_ratios"].append(ratio)
+        return out
+
+    def stats_dropoff(self, *, kind: str = "actor", limit: int = 10, date_from: str = "", date_to: str = "", scope: str = "real", user_id: int = 1) -> dict[str, Any]:
+        if kind not in ("actor", "tag"):
+            raise ValueError("kind 仅支持 actor / tag")
+        lim = max(1, min(50, int(limit or 10)))
+        f, t = _date_range(date_from, date_to)
+        sc = scope if scope in ("real", "test", "all") else "real"
+        agg = self._film_agg(f, t, sc, user_id)
+        cutoff = (dt.date.today() - dt.timedelta(days=STATS_DROP_DAYS)).isoformat()
+        opened = {ck: v for ck, v in agg.items() if v["secs"] >= STATS_OPEN_SECS}
+        dropped = {ck for ck, v in opened.items() if v["last_day"] <= cutoff and v["max_ratio"] < FINISH_RATIO}
+        min_sample = 2 if sc == "test" else 5
+        ent_open: Counter[str] = Counter()
+        ent_drop: Counter[str] = Counter()
+        if opened:
+            cks = list(opened.keys())
+            with self.db.catalog_db() as cconn:
+                for i in range(0, len(cks), 500):
+                    chunk = cks[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    col = "actors_json" if kind == "actor" else "tags_json"
+                    for r in cconn.execute(f"SELECT canonical_key, {col} AS j FROM catalog_items WHERE canonical_key IN ({ph})", tuple(chunk)):
+                        ck = str(r["canonical_key"])
+                        for v in json.loads(r["j"] or "[]"):
+                            vs = str(v).strip()
+                            if vs:
+                                ent_open[vs] += 1
+                                if ck in dropped:
+                                    ent_drop[vs] += 1
+        items = [
+            {"name": nm, "id": stable_facet_id(kind, nm), "opened": op, "dropped": ent_drop[nm], "rate": round(ent_drop[nm] / op, 3)}
+            for nm, op in ent_open.items()
+            if op >= min_sample
+        ]
+        items.sort(key=lambda x: (-x["rate"], -x["opened"], x["name"]))
+        conf = "full" if len(opened) >= 10 else ("sparse" if opened else "estimate")
+        return _stats_env(bool(opened), conf, {"kind": kind, "items": items[:lim], "opened": len(opened), "dropped": len(dropped), "cutoff": cutoff, "min_sample": min_sample}, date_from=f, date_to=t, scope=sc)
+
+    def stats_dropcurve(self, *, date_from: str = "", date_to: str = "", scope: str = "real", user_id: int = 1) -> dict[str, Any]:
+        f, t = _date_range(date_from, date_to)
+        sc = scope if scope in ("real", "test", "all") else "real"
+        agg = self._film_agg(f, t, sc, user_id)
+        opened = {ck: v for ck, v in agg.items() if v["secs"] >= STATS_OPEN_SECS}
+        buckets = [0] * 10
+        for v in opened.values():
+            idx = min(9, max(0, int(v["max_ratio"] * 10)))
+            buckets[idx] += 1
+        tot = len(opened)
+        reached = [round(sum(buckets[i:]) / tot, 3) if tot else 0.0 for i in range(10)]
+        avg_rt = 0
+        if opened:
+            cks = list(opened.keys())
+            with self.db.catalog_db() as cconn:
+                ph = ",".join("?" * len(cks[:500]))
+                rts = [int(r[0]) for r in cconn.execute(f"SELECT runtime_sec FROM catalog_items WHERE runtime_sec > 0 AND canonical_key IN ({ph})", tuple(cks[:500]))]
+            if rts:
+                avg_rt = int(round(sum(rts) / len(rts)))
+        return _stats_env(tot > 0, "full" if tot >= 10 else ("sparse" if tot else "estimate"), {"buckets": buckets, "reached": reached, "films": tot, "avg_runtime_secs": avg_rt}, date_from=f, date_to=t, scope=sc)
+
+    def stats_idle(self, *, days: int = 30, user_id: int = 1) -> dict[str, Any]:
+        d_n = max(1, min(3650, int(days or 30)))
+        agg = self._film_agg(None, None, "real", user_id)
+        watched_cks = set(agg.keys())
+        cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=d_n)).isoformat().replace("+00:00", "Z")
+        with self.db.user_db() as uconn:
+            favs = [(str(r["canonical_key"]), str(r["created_at"])) for r in uconn.execute("SELECT canonical_key, created_at FROM favorites WHERE user_id = ?", (user_id,))]
+        idle_pairs = [(ck, cat) for ck, cat in favs if cat <= cutoff and ck not in watched_cks]
+        all_fav_cks = [ck for ck, _ in favs]
+        meta: dict[str, dict[str, Any]] = {}
+        watched_actors: set[str] = set()
+        cold_actor_cnt: Counter[str] = Counter()
+        cold_studio_cnt: Counter[str] = Counter()
+        with self.db.catalog_db() as cconn:
+            if watched_cks:
+                wl = list(watched_cks)[:500]
+                ph = ",".join("?" * len(wl))
+                for r in cconn.execute(f"SELECT actors_json FROM catalog_items WHERE canonical_key IN ({ph})", tuple(wl)):
+                    watched_actors.update(str(a) for a in json.loads(r["actors_json"] or "[]"))
+            if all_fav_cks:
+                for i in range(0, len(all_fav_cks), 500):
+                    chunk = all_fav_cks[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for r in cconn.execute(f"SELECT id, canonical_key, number, title, actors_json, studio FROM catalog_items WHERE canonical_key IN ({ph})", tuple(chunk)):
+                        ck = str(r["canonical_key"])
+                        meta[ck] = dict(r)
+                        if ck not in watched_cks:
+                            if r["studio"]:
+                                cold_studio_cnt[str(r["studio"])] += 1
+                            for a in json.loads(r["actors_json"] or "[]"):
+                                if str(a) not in watched_actors:
+                                    cold_actor_cnt[str(a)] += 1
+        items = [
+            {"id": int((meta.get(ck) or {}).get("id") or 0), "canonical_key": ck, "number": str((meta.get(ck) or {}).get("number") or ck), "title": str((meta.get(ck) or {}).get("title") or ""), "fav_at": cat}
+            for ck, cat in idle_pairs[:50]
+        ]
+        cold_actors = [{"id": stable_facet_id("actor", a), "name": a, "films": c} for a, c in cold_actor_cnt.most_common(10)]
+        cold_studios = [{"name": s, "films": c} for s, c in cold_studio_cnt.most_common(10)]
+        return _stats_env(bool(favs), "full" if len(favs) >= 10 else "sparse", {"items": items, "total": len(idle_pairs), "days": d_n, "cold_actors": cold_actors, "cold_studios": cold_studios}, include_range=False)
+
+    def stats_funnel(self, *, days: int = 90, user_id: int = 1) -> dict[str, Any]:
+        d_n = max(1, min(3650, int(days or 90)))
+        agg = self._film_agg(None, None, "real", user_id)
+        cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=d_n)).isoformat().replace("+00:00", "Z")
+        with self.db.user_db() as uconn:
+            fav_cks = [str(r[0]) for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ? AND created_at >= ?", (user_id, cutoff))]
+        tot = len(fav_cks)
+        opened = [ck for ck in fav_cks if (agg.get(ck) or {}).get("secs", 0.0) >= STATS_OPEN_SECS]
+        finished = [ck for ck in opened if (agg.get(ck) or {}).get("max_ratio", 0.0) >= FINISH_RATIO]
+        data = {
+            "favorited": tot,
+            "opened": len(opened),
+            "finished": len(finished),
+            "open_rate": round(len(opened) / tot, 3) if tot else 0.0,
+            "finish_rate": round(len(finished) / len(opened), 3) if opened else 0.0,
+            "overall": round(len(finished) / tot, 3) if tot else 0.0,
+            "days": d_n,
+            "cutoff": cutoff,
+        }
+        return _stats_env(tot > 0, "full" if tot >= 10 else "sparse", data, include_range=False)
+
+    def stats_conflict(self, *, date_from: str = "", date_to: str = "", scope: str = "real", user_id: int = 1) -> dict[str, Any]:
+        f, t = _date_range(date_from, date_to)
+        sc = scope if scope in ("real", "test", "all") else "real"
+        agg = self._film_agg(f, t, sc, user_id)
+        opened = {ck: v for ck, v in agg.items() if v["secs"] >= STATS_OPEN_SECS}
+        with self.db.user_db() as uconn:
+            ratings = {str(r["canonical_key"]): int(r["score"]) for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,))}
+        meta: dict[str, dict[str, Any]] = {}
+        if opened:
+            cks = list(opened.keys())[:500]
+            with self.db.catalog_db() as cconn:
+                ph = ",".join("?" * len(cks))
+                for r in cconn.execute(f"SELECT id, canonical_key, number, title, scores_json FROM catalog_items WHERE canonical_key IN ({ph})", tuple(cks)):
+                    meta[str(r["canonical_key"])] = dict(r)
+        high_low = []
+        repeats = []
+        diffs = []
+        for ck, v in opened.items():
+            m = meta.get(ck) or {}
+            sc_my = ratings.get(ck, 0)
+            if sc_my >= 4 and v["max_ratio"] < 0.3:
+                high_low.append({"id": int(m.get("id") or 0), "score": sc_my, "ratio": round(v["max_ratio"], 3), "secs": int(round(v["secs"])), "number": str(m.get("number") or ck), "title": str(m.get("title") or "")})
+            dr = v["day_ratios"]
+            rep_n = sum(1 for i in range(1, len(dr)) if dr[i - 1] >= FINISH_RATIO and dr[i] < 0.2)
+            if sc_my == 0 and rep_n >= 2:
+                repeats.append({"id": int(m.get("id") or 0), "replays": rep_n, "secs": int(round(v["secs"])), "number": str(m.get("number") or ck), "title": str(m.get("title") or "")})
+            if sc_my > 0 and m:
+                up = _best_score_of(str(m.get("scores_json") or "{}"))
+                if up > 0:
+                    diffs.append(sc_my - up)
+        high_low.sort(key=lambda x: (x["ratio"], -x["score"]))
+        repeats.sort(key=lambda x: (-x["replays"], -x["secs"]))
+        n_d = len(diffs)
+        vs_up = {
+            "count": n_d,
+            "mean_diff": round(sum(diffs) / n_d, 2) if n_d else 0.0,
+            "harsh": round(sum(1 for d in diffs if d < 0) / n_d, 3) if n_d else 0.0,
+            "gap": round(sum(1 for d in diffs if abs(d) > 1.0) / n_d, 3) if n_d else 0.0,
+        }
+        return _stats_env(bool(opened), "full" if len(opened) >= 10 else "sparse", {"high_low": high_low[:8], "repeats": repeats[:8], "vs_upstream": vs_up, "opened": len(opened)}, date_from=f, date_to=t, scope=sc)
+
+    # ==================================================================
+    # 3. Tier List Engine (`TIER_VERSION = 1`)
+    # ==================================================================
+
+    @staticmethod
+    def _auto_tier_title(filters: dict[str, Any], true_counts: dict[int, int]) -> str:
+        rated_total = sum(true_counts.get(s, 0) for s in (1, 2, 3, 4, 5))
+        if rated_total == 0:
+            return "还没打星的座次表"
+        kinds = filters.get("kinds") or ["film"]
+        noun = TIER_KIND_CN.get(kinds[0], "作品") if len(kinds) == 1 else "混搭"
+        if filters.get("favorite_only"):
+            noun = f"私藏{noun}"
+        df = str(filters.get("date_from") or "")
+        dt_s = str(filters.get("date_to") or "")
+        rd = int(filters.get("rated_days") or 0)
+        if df and len(df) >= 10 and df[5:] == "01-01":
+            yr = df[:4]
+            window = "今年" if yr == str(dt.date.today().year) else f"{yr} 年"
+        elif df and dt_s and df[:7] == dt_s[:7]:
+            window = f"{int(df[5:7])} 月"
+        elif df or dt_s:
+            window = "这段时间"
+        elif rd > 0:
+            window = f"近 {rd} 天"
+        else:
+            window = "历代"
+        c5 = true_counts.get(5, 0)
+        c1 = true_counts.get(1, 0)
+        if c5 / rated_total >= 0.5:
+            verdict = "神仙打架"
+        elif c1 / rated_total >= 0.5:
+            verdict = "塌房现场"
+        elif c5 and c1:
+            verdict = "两极分化"
+        elif c5:
+            verdict = "一片好评"
+        elif c1:
+            verdict = "全军覆没"
+        else:
+            verdict = "都还行"
+        return f"{window}的{noun}：{verdict}"
+
+    def tier_generate(
+        self,
+        body: dict[str, Any],
+        *,
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        kinds = [k for k in (body.get("kinds") or ["film"]) if k in TIER_KINDS] or ["film"]
+        sc_min = max(1, min(5, int(body.get("score_min") or 1)))
+        sc_max = max(sc_min, min(5, int(body.get("score_max") or 5)))
+        lim = max(1, min(60, int(body.get("limit_per_tier") or 20)))
+        rated_days = max(0, min(3650, int(body.get("rated_days") or 0)))
+        fav_only = bool(body.get("favorite_only"))
+        include_unrated = bool(body.get("include_unrated"))
+        cutoff_rated = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=rated_days)).isoformat().replace("+00:00", "Z") if rated_days > 0 else ""
+
+        groups: dict[int, list[dict[str, Any]]] = {s: [] for s, _ in TIER_SLOTS}
+        if include_unrated:
+            groups[0] = []
+
+        with self.db.user_db() as uconn:
+            favs = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,))}
+            film_ratings = {
+                str(r["canonical_key"]): (int(r["score"]), str(r["updated_at"]))
+                for r in uconn.execute("SELECT canonical_key, score, updated_at FROM user_ratings WHERE user_id = ?", (user_id,))
+            }
+            facet_ratings = [
+                dict(r)
+                for r in uconn.execute("SELECT kind, facet_key, stars, updated_at FROM facet_rating WHERE user_id = ?", (user_id,))
+            ]
+
+        if "film" in kinds:
+            with self.db.catalog_db() as cconn:
+                for r in cconn.execute("SELECT id, canonical_key, number, title, poster_path, release_date FROM catalog_items ORDER BY id DESC"):
+                    ck = str(r["canonical_key"])
+                    if fav_only and ck not in favs:
+                        continue
+                    rel = str(r["release_date"] or "")
+                    if body.get("date_from") and rel and rel < str(body["date_from"]):
+                        continue
+                    if body.get("date_to") and rel and rel > str(body["date_to"]):
+                        continue
+                    rating_info = film_ratings.get(ck)
+                    if rating_info:
+                        sc, rat_at = rating_info
+                        if sc < sc_min or sc > sc_max:
+                            continue
+                        if cutoff_rated and rat_at < cutoff_rated:
+                            continue
+                        groups[sc].append({
+                            "id": int(r["id"]),
+                            "kind": "film",
+                            "name": str(r["title"] or r["number"] or ck),
+                            "number": str(r["number"] or ck),
+                            "image": sign_fn(int(r["id"])).get("thumb_sm", "") if (sign_fn and r["poster_path"]) else "",
+                            "score": sc,
+                            "rated_at": rat_at,
+                        })
+                    elif include_unrated and len(groups[0]) < 900:
+                        groups[0].append({
+                            "id": int(r["id"]),
+                            "kind": "film",
+                            "name": str(r["title"] or r["number"] or ck),
+                            "number": str(r["number"] or ck),
+                            "image": sign_fn(int(r["id"])).get("thumb_sm", "") if (sign_fn and r["poster_path"]) else "",
+                            "score": 0,
+                            "rated_at": "",
+                        })
+
+        for fr in facet_ratings:
+            fk = str(fr["kind"])
+            if fk not in kinds:
+                continue
+            sc = int(fr["stars"])
+            rat_at = str(fr["updated_at"])
+            if sc < sc_min or sc > sc_max:
+                continue
+            if cutoff_rated and rat_at < cutoff_rated:
+                continue
+            groups[sc].append({
+                "id": stable_facet_id(fk, str(fr["facet_key"])),
+                "kind": fk,
+                "name": str(fr["facet_key"]),
+                "number": "",
+                "image": "",
+                "score": sc,
+                "rated_at": rat_at,
+            })
+
+        tiers_out = []
+        true_counts: dict[int, int] = {}
+        thumbs: list[str] = []
+        slots = list(TIER_SLOTS) + ([(0, "未评分")] if include_unrated else [])
+        for sc, label in slots:
+            arr = sorted(groups.get(sc, []), key=lambda x: (x["rated_at"], x["name"], x["number"]), reverse=True)
+            true_counts[sc] = len(arr)
+            shown = arr[:lim]
+            for it in shown:
+                if it["image"] and it["image"] not in thumbs and len(thumbs) < 3:
+                    thumbs.append(it["image"])
+            tiers_out.append({"score": sc, "title": label, "items": shown, "more": max(0, len(arr) - lim)})
+
+        total = sum(true_counts.values())
+        title = str(body.get("title") or "").strip()[:40] or self._auto_tier_title({**body, "kinds": kinds}, true_counts)
+        summary = " · ".join(f"{label} {true_counts.get(sc, 0)}" for sc, label in TIER_SLOTS if true_counts.get(sc, 0)) or "暂无评分"
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(
+                "INSERT INTO tier_snapshot(user_id, filters, payload, summary, title, thumbs, created_at, picked) VALUES(?,?,?,?,?,?,?,0)",
+                (user_id, json.dumps(body, ensure_ascii=False), json.dumps({"tiers": tiers_out, "total": total}, ensure_ascii=False), summary, title, json.dumps(thumbs), now),
+            )
+            sid = int(cur.lastrowid)
+        return {
+            "ok": True,
+            "version": TIER_VERSION,
+            "data": {"id": sid, "created_at": now, "tiers": tiers_out, "total": total, "summary": summary, "title": title, "thumbs": thumbs, "picked": False},
+        }
+
+    def _row_to_tier(self, r: Any) -> dict[str, Any]:
+        pl = json.loads(r["payload"] or "{}")
+        return {
+            "id": int(r["id"]),
+            "created_at": str(r["created_at"]),
+            "tiers": pl.get("tiers") or [],
+            "total": int(pl.get("total") or 0),
+            "summary": str(r["summary"]),
+            "title": str(r["title"]),
+            "thumbs": json.loads(r["thumbs"] or "[]"),
+            "picked": bool(r["picked"]),
+        }
+
+    def tier_current(self, *, user_id: int = 1, sign_fn: Callable[[int], dict[str, Any]] | None = None) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            row = uconn.execute("SELECT * FROM tier_snapshot WHERE user_id = ? AND picked = 1 ORDER BY id DESC LIMIT 1", (user_id,)).fetchone()
+            if not row:
+                row = uconn.execute("SELECT * FROM tier_snapshot WHERE user_id = ? ORDER BY id DESC LIMIT 1", (user_id,)).fetchone()
+        if row:
+            data = self._row_to_tier(row)
+            return {"ok": data["total"] > 0, "version": TIER_VERSION, "data": data}
+        gen = self.tier_generate({"kinds": ["film"]}, user_id=user_id, sign_fn=sign_fn)
+        if gen["data"]["total"] == 0:
+            return {"ok": False, "version": TIER_VERSION, "data": gen["data"], "reason": "还没给片子打过星，先打几部再来"}
+        return gen
+
+    def tier_snapshots(self, *, limit: int = 20, offset: int = 0, user_id: int = 1) -> dict[str, Any]:
+        lim = max(1, min(100, int(limit or 20)))
+        off = max(0, int(offset or 0))
+        with self.db.user_db() as uconn:
+            total = int(uconn.execute("SELECT COUNT(*) FROM tier_snapshot WHERE user_id = ?", (user_id,)).fetchone()[0])
+            rows = uconn.execute(
+                "SELECT id, created_at, summary, title, payload, thumbs, picked FROM tier_snapshot "
+                "WHERE user_id = ? ORDER BY picked DESC, id DESC LIMIT ? OFFSET ?",
+                (user_id, lim, off),
+            ).fetchall()
+        items = [
+            {
+                "id": int(r["id"]),
+                "created_at": str(r["created_at"]),
+                "summary": str(r["summary"]),
+                "title": str(r["title"]),
+                "total": int(json.loads(r["payload"] or "{}").get("total") or 0),
+                "thumbs": json.loads(r["thumbs"] or "[]"),
+                "picked": bool(r["picked"]),
+            }
+            for r in rows
+        ]
+        return {"ok": True, "version": TIER_VERSION, "data": {"items": items, "total": total}}
+
+    def tier_snapshot_detail(self, sid: int, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            row = uconn.execute("SELECT * FROM tier_snapshot WHERE id = ? AND user_id = ?", (sid, user_id)).fetchone()
+        if not row:
+            raise FileNotFoundError(f"天梯快照 #{sid} 不存在")
+        return {"ok": True, "version": TIER_VERSION, "data": self._row_to_tier(row)}
+
+    def tier_snapshot_delete(self, sid: int, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            cur = uconn.execute("DELETE FROM tier_snapshot WHERE id = ? AND user_id = ?", (sid, user_id))
+        return {"ok": True, "version": TIER_VERSION, "data": {"removed": cur.rowcount}}
+
+    def tier_pick(self, sid: int, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            ex = uconn.execute("SELECT 1 FROM tier_snapshot WHERE id = ? AND user_id = ?", (sid, user_id)).fetchone()
+            if not ex:
+                raise FileNotFoundError(f"天梯快照 #{sid} 不存在")
+            uconn.execute("UPDATE tier_snapshot SET picked = 0 WHERE user_id = ?", (user_id,))
+            uconn.execute("UPDATE tier_snapshot SET picked = 1 WHERE id = ? AND user_id = ?", (sid, user_id))
+        return {"ok": True, "version": TIER_VERSION, "data": {"id": sid}}
+
+    # ==================================================================
+    # 4. Storage Analysis (6 Kinds + stale-play), Cast Tokens, Crash & Manifest
+    # ==================================================================
+
+    @staticmethod
+    def _dir_stats(path: Path) -> tuple[int, int]:
+        if path.is_file():
+            return path.stat().st_size, 1
+        if not path.is_dir():
+            return 0, 0
+        total = 0
+        cnt = 0
+        for p in path.rglob("*"):
+            if p.is_file():
+                try:
+                    total += p.stat().st_size
+                    cnt += 1
+                except OSError:
+                    pass
+        return total, cnt
+
+    def _storage_budgets(self) -> dict[str, int]:
+        defaults = {"play": 2048, "img": 512, "frames": 2048, "backup": 512, "photos": 0, "db": 0}
+        with self.db.user_db() as uconn:
+            row = uconn.execute("SELECT value_json FROM app_settings WHERE key = 'storage_budgets'").fetchone()
+        if row:
+            try:
+                saved = json.loads(row["value_json"] or "{}")
+                for k in ("play", "img", "frames", "backup"):
+                    if k in saved:
+                        defaults[k] = int(saved[k])
+            except Exception:
+                pass
+        return defaults
+
+    def storage_report(self) -> dict[str, Any]:
+        budgets = self._storage_budgets()
+        specs = [
+            ("play", "播片块缓存", self.assets_dir / "play_cache", True, "网盘 4MB 对齐落盘块缓存，可安全清理"),
+            ("img", "缩略图缓存", self.assets_dir / "thumbs", True, "多级 WebP 缩略图派生缓存，清理后按需再生"),
+            ("frames", "截帧与雪碧图", self.assets_dir / "frames", True, "亮点截帧与进度条预览图缓存"),
+            ("backup", "热备快照", self.backups_dir, True, "SQLite 热备与导入前回滚快照"),
+            ("photos", "自传封面与写真", self.assets_dir / "photos", False, "用户手动上传的封面与演员写真（受保护不可误清）"),
+            ("db", "核心数据库", self.db.db_dir, False, "catalog.db 与 user.db 核心数据（受保护不可误清）"),
+        ]
+        kinds = []
+        tot_b = 0
+        tot_f = 0
+        for key, label, path, cleanable, desc in specs:
+            used_b, files_n = self._dir_stats(path)
+            tot_b += used_b
+            tot_f += files_n
+            b_mb = budgets.get(key, 0)
+            if b_mb <= 0:
+                status = "ok"
+            elif used_b > b_mb * 1048576:
+                status = "over"
+            elif used_b >= b_mb * 1048576 * 0.85:
+                status = "near"
+            else:
+                status = "ok"
+            kinds.append({
+                "key": key,
+                "label": label,
+                "used_mb": round(used_b / 1048576.0, 2),
+                "files": files_n,
+                "budget_mb": b_mb,
+                "status": status,
+                "cleanable": cleanable,
+                "desc": desc,
+            })
+        try:
+            free_mb = round(shutil.disk_usage(self.assets_dir).free / 1048576.0, 1)
+        except OSError:
+            free_mb = 0.0
+        return {
+            "ok": True,
+            "kinds": kinds,
+            "total_mb": round(tot_b / 1048576.0, 2),
+            "total_files": tot_f,
+            "stale_play_mb": 0.0,
+            "stale_play_dirs": [],
+            "free_mb": free_mb,
+        }
+
+    def update_storage_budget(self, key: str, mb: int) -> dict[str, Any]:
+        if key in ("db", "photos"):
+            raise PermissionError(f"{key} 为受保护数据目录，不支持设置自动淘汰上限")
+        if key not in ("play", "img", "frames", "backup"):
+            raise ValueError(f"未知存储类别：{key}")
+        if mb < 0 or mb > 204800:
+            raise ValueError("上限需在 0–204800 MB 之间")
+        budgets = self._storage_budgets()
+        budgets[key] = int(mb)
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR REPLACE INTO app_settings(key, value_json, is_secret, updated_at) VALUES('storage_budgets', ?, 0, ?)",
+                (json.dumps(budgets), utc_now_iso()),
+            )
+        if key == "play" and self.play_cache is not None and mb > 0:
+            self.play_cache.max_bytes = mb * 1048576
+            self.play_cache.prune()
+        return {"ok": True, "key": key, "mb": int(mb), "settings": budgets, "report": self.storage_report()}
+
+    def clean_storage(self, key: str, *, age_days: int | None = None) -> dict[str, Any]:
+        if key in ("db", "photos"):
+            raise PermissionError(f"{key} 为受保护数据目录，拒绝清理")
+        if key not in ("play", "img", "frames", "backup", "stale-play"):
+            raise ValueError(f"未知存储类别：{key}")
+        if age_days is not None and key != "play":
+            raise PermissionError(f"{key} 不支持自定义按天清理参数")
+        target_map = {
+            "play": self.assets_dir / "play_cache",
+            "img": self.assets_dir / "thumbs",
+            "frames": self.assets_dir / "frames",
+            "backup": self.backups_dir,
+            "stale-play": self.assets_dir / "play_cache" / "_stale",
+        }
+        root = target_map[key]
+        freed_b = 0
+        removed = 0
+        cutoff_ts = (time.time() - age_days * 86400) if (age_days is not None and age_days > 0) else None
+        if root.is_dir():
+            for p in list(root.rglob("*")):
+                if not p.is_file():
+                    continue
+                try:
+                    st = p.stat()
+                    if cutoff_ts is not None and st.st_mtime >= cutoff_ts:
+                        continue
+                    p.unlink(missing_ok=True)
+                    freed_b += st.st_size
+                    removed += 1
+                except OSError:
+                    pass
+        return {
+            "ok": True,
+            "key": key,
+            "freed_mb": round(freed_b / 1048576.0, 2),
+            "files": removed,
+            "removed": removed,
+            "mode": "age" if cutoff_ts else "all",
+            "report": self.storage_report(),
+        }
+
+    # --- Cast Tokens & Validation ---
+
+    def create_cast_token(self, *, hours: int = 12, user_id: int = 1, base_url: str = "") -> dict[str, Any]:
+        ttl_h = max(1, min(72, int(hours or 12)))
+        now_dt = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        exp_iso = (now_dt + dt.timedelta(hours=ttl_h)).isoformat().replace("+00:00", "Z")
+        tok = secrets.token_hex(16)
+        with self.db.user_db() as uconn:
+            uconn.execute("DELETE FROM cast_tokens WHERE expires_at < ?", (now_iso,))
+            uconn.execute(
+                "INSERT INTO cast_tokens(token, user_id, canonical_key, created_at, expires_at) VALUES(?, ?, '*', ?, ?)",
+                (tok, user_id, now_iso, exp_iso),
+            )
+        return {"token": tok, "created_at": now_iso, "expires_at": exp_iso, "ttl_hours": ttl_h, "base": base_url}
+
+    def list_cast_tokens(self, *, user_id: int = 1) -> list[dict[str, Any]]:
+        now_iso = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute("DELETE FROM cast_tokens WHERE expires_at < ?", (now_iso,))
+            rows = uconn.execute(
+                "SELECT token, created_at, expires_at FROM cast_tokens WHERE user_id = ? ORDER BY created_at DESC",
+                (user_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_cast_token(self, token: str, *, user_id: int = 1) -> int:
+        with self.db.user_db() as uconn:
+            cur = uconn.execute("DELETE FROM cast_tokens WHERE token = ? AND user_id = ?", (token, user_id))
+            return cur.rowcount
+
+    def validate_cast_token(self, token: str) -> bool:
+        if not re.match(r"^[0-9a-f]{32}$", token or ""):
+            return False
+        now_iso = utc_now_iso()
+        with self.db.user_db() as uconn:
+            row = uconn.execute("SELECT 1 FROM cast_tokens WHERE token = ? AND expires_at >= ?", (token, now_iso)).fetchone()
+        return bool(row)
+
+    def record_crash_report(self, text: str) -> dict[str, Any]:
+        payload = (text or "")[:20000]
+        log_dir = self.assets_dir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "crash-reports.log"
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n===== {utc_now_iso()} =====\n{payload}\n")
+        return {"ok": True, "bytes": len(payload)}
+
+    def get_update_manifest(self) -> dict[str, Any]:
+        """Read-only version check manifest (NEVER runs host self-upgrade scripts or touches docker.sock)."""
+        custom = os.environ.get("AVERA_UPDATE_MANIFEST", "").strip()
+        if custom and Path(custom).is_file():
+            return json.loads(Path(custom).read_text(encoding="utf-8"))
+        return {
+            "server": {"version": VERSION, "channel": "private-milestone"},
+            "client": {"version": VERSION, "min_server": "0.3.0-m3", "notes": "请通过 Docker 镜像或 Release 包更新。"},
+            "checked_at": utc_now_iso(),
+        }

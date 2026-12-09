@@ -14,10 +14,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from server.api.v1.router import get_ctx, require_user
 from server.auth import AuthPrincipal
+from server.compat.m35_compat import mount_m35_compat_routes, resolve_ck_by_id
 from server.config import FINISH_RATIO, VERSION
 from server.context import AppContext
 from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
+from server.domains.query_builder import BadFilterError
 from server.providers.base import compute_marks
 
 
@@ -96,9 +98,13 @@ def _fetch_cards_by_cks(cconn: sqlite3.Connection, cks: list[str], ctx: AppConte
 
 
 def _resolve_item_row(conn: sqlite3.Connection, item_id: int) -> sqlite3.Row | None:
+    """Resolve item by exact catalog_items.id first; fall back to legacy_metadata_id ONLY if absent (fixes dual-ID collision)."""
     row = conn.execute("SELECT * FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
     if row is None:
-        row = conn.execute("SELECT * FROM catalog_items WHERE legacy_metadata_id = ?", (item_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM catalog_items WHERE legacy_metadata_id = ? ORDER BY id ASC LIMIT 1",
+            (item_id,),
+        ).fetchone()
     return row
 
 
@@ -136,9 +142,11 @@ def build_compat_router() -> APIRouter:
 
     @router.get("/home")
     def compat_home(
+        request: Request,
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        qp = dict(request.query_params)
         with ctx.db.catalog_db() as cconn:
             latest = cconn.execute("SELECT * FROM catalog_items ORDER BY updated_at DESC, id DESC LIMIT 12").fetchall()
             latest_marks = _marks_map_for_ids(cconn, [int(r["id"]) for r in latest])
@@ -169,8 +177,26 @@ def build_compat_router() -> APIRouter:
 
         cards = [_item_card(r, ctx, marks=latest_marks.get(int(r["id"]), [])) for r in latest]
 
-        # Wire real daily recommendations (date-fixed seed, watched exclusion, taste + explore_ratio)
-        daily_recs = ctx.search_curate.build_daily_recommendations(user_id=principal.user_id, limit=12)
+        # Verified daily banners + real daily recommendations (respecting saved preset & explore_ratio)
+        dcfg = ctx.discovery.get_daily_config(user_id=principal.user_id)
+        banners_res = ctx.discovery.build_banners(limit=12, user_id=principal.user_id, sign_fn=lambda iid: ctx.sign_media_urls(iid))
+        banners = banners_res["items"]
+        banner_cks = {str(b["canonical_key"]) for b in banners}
+
+        hero_pool = ctx.discovery.build_hero_free_pool(
+            qp,
+            exclude_cks=banner_cks,
+            limit=6,
+            user_id=principal.user_id,
+            sign_fn=lambda iid: ctx.sign_media_urls(iid),
+        )
+
+        daily_recs = ctx.search_curate.build_daily_recommendations(
+            user_id=principal.user_id,
+            limit=12,
+            preset=dcfg["preset"],
+            explore_ratio=dcfg["explore_ratio"],
+        )
         daily_cards: list[dict[str, Any]] = []
         if daily_recs:
             rec_cks = [str(x["canonical_key"]) for x in daily_recs]
@@ -187,64 +213,36 @@ def build_compat_router() -> APIRouter:
                     })
 
         return {
-            "hero": cards[:5],
+            "hero": hero_pool or cards[:5],
+            "continue": cw_items,
             "continue_watching": cw_items,
+            "banners": banners,
+            "recommend": daily_cards or cards,
             "daily": daily_cards or cards,
             "libraries": libs,
+            "home_date": banners_res["day"],
             "generated_at": utc_now_iso(),
         }
 
     @router.get("/browse")
     def compat_browse(
-        q: str = "",
-        sort: str = "recent",
-        order: str = "desc",
-        qmode: str = "and",
-        limit: int = Query(default=40, ge=1, le=120),
-        offset: int = Query(default=0, ge=0),
+        request: Request,
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        q_norm = norm_query(q)
-        where = ["1=1"]
-        params: list[Any] = []
-        if q_norm:
-            where.append(
-                "(avera_rel(m.number, ?) IS NOT NULL OR avera_rel(m.title, ?) IS NOT NULL "
-                "OR avera_rel(m.actors_json, ?) IS NOT NULL OR avera_rel(m.tags_json, ?) IS NOT NULL "
-                "OR avera_rel(m.series, ?) IS NOT NULL)"
+        qp = dict(request.query_params)
+        try:
+            res = ctx.query_builder.query_items(
+                qp,
+                user_id=principal.user_id,
+                sign_fn=lambda iid: ctx.sign_media_urls(iid),
+                card_style="compat",
             )
-            params.extend([q_norm] * 5)
-
-        sort_map = {
-            "recent": "m.updated_at",
-            "release": "m.release_date",
-            "runtime": "m.runtime_sec",
-            "number": "m.number",
-        }
-        col = sort_map.get(sort.lower(), "m.updated_at")
-        direction = "ASC" if order.lower() == "asc" else "DESC"
-        clause = " AND ".join(where)
-
-        with ctx.db.catalog_db() as cconn:
-            total = int(cconn.execute(f"SELECT COUNT(*) FROM catalog_items m WHERE {clause}", tuple(params)).fetchone()[0])
-            rows = cconn.execute(
-                f"SELECT m.* FROM catalog_items m WHERE {clause} ORDER BY {col} {direction}, m.id DESC LIMIT ? OFFSET ?",
-                (*params, limit, offset),
-            ).fetchall()
-            marks_map = _marks_map_for_ids(cconn, [int(r["id"]) for r in rows])
-
-        items = [_item_card(r, ctx, marks=marks_map.get(int(r["id"]), [])) for r in rows]
-        return {
-            "items": items,
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-            "sort": sort,
-            "order": direction.lower(),
-            "qmode": qmode,
-            "q_norm": q_norm if q else "",
-        }
+        except BadFilterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if qp.get("q") and qp.get("qmode", "and").lower() != "or":
+            ctx.search_stats_tier.record_search_miss(str(qp["q"]), int(res["total"]), user_id=principal.user_id)
+        return res
 
     @router.get("/item/{item_id}")
     def compat_item(
@@ -288,6 +286,30 @@ def build_compat_router() -> APIRouter:
         data["position"] = round(float(hist["position"]), 1) if hist else 0
         data["duration"] = round(float(hist["duration"]), 1) if hist else 0
         data["finished"] = bool(hist["finished"]) if hist else False
+        # M3.5 full item enrichment: stills, comments, ratings, collections, watch_later, meta_override
+        stills = [str(u) for u in json.loads(row["extrafanart_json"] or "[]") if u][:12]
+        data["stills"] = stills
+        data["still_ratios"] = [0.0] * len(stills)
+        comments = ctx.media_exp.list_item_comments(ck, user_id=principal.user_id)
+        mine_comments = [c for c in comments if c.get("mine")]
+        data["comments"] = comments
+        data["my_comment"] = mine_comments[0]["body"] if mine_comments else ""
+        data["my_comment_count"] = len(mine_comments)
+        data["my_rating"] = ctx.discovery.get_rating(ck, user_id=principal.user_id)["score"]
+        data["collection_ids"] = ctx.discovery.get_item_collections(ck, user_id=principal.user_id)["ids"]
+        with ctx.db.user_db() as uconn:
+            data["watch_later"] = bool(
+                uconn.execute("SELECT 1 FROM watch_later WHERE user_id = ? AND canonical_key = ?", (principal.user_id, ck)).fetchone()
+            )
+            data["still_likes"] = [
+                str(r["url"])
+                for r in uconn.execute(
+                    "SELECT url FROM still_likes WHERE user_id = ? AND canonical_key = ? ORDER BY created_at DESC",
+                    (principal.user_id, ck),
+                )
+            ]
+        ov = ctx.query_builder.load_overrides_map([ck], user_id=principal.user_id).get(ck)
+        ctx.query_builder.apply_overrides_to_card(data, ov)
         return data
 
     @router.get("/favorites")
@@ -360,6 +382,8 @@ def build_compat_router() -> APIRouter:
         ck = row["canonical_key"] if row else f"LEGACY-ID-{item_id}"
         with ctx.db.user_db() as uconn:
             uconn.execute("DELETE FROM favorites WHERE user_id = ? AND canonical_key = ?", (principal.user_id, ck))
+            # Inherited legacy rule: removing favorite cascades out of static collections
+            uconn.execute("DELETE FROM collection_items WHERE user_id = ? AND canonical_key = ?", (principal.user_id, ck))
             total = int(uconn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (principal.user_id,)).fetchone()[0])
         return {"ok": True, "favorite": False, "total": total}
 
@@ -443,6 +467,17 @@ def build_compat_router() -> APIRouter:
                 "SELECT position, duration, finished, client_ts FROM history WHERE user_id = ? AND canonical_key = ?",
                 (principal.user_id, ck),
             ).fetchone()
+        # Append play_progress sample for watch-stats engine compatibility
+        if dur > 0:
+            ctx.search_stats_tier.add_play_sample(
+                ck,
+                position=pos,
+                duration=dur,
+                src="legacy",
+                local_date=str(body.get("local_date") or ""),
+                local_hour=int(body.get("local_hour") if body.get("local_hour") is not None else -1),
+                user_id=principal.user_id,
+            )
         return {
             "ok": True,
             "position": h["position"],
@@ -552,5 +587,8 @@ def build_compat_router() -> APIRouter:
             "series": rank(counts["series"]),
             "studios": rank(counts["studios"]),
         }
+
+    # Mount full M3.5a / M3.5b / M3.5c `/api/user/*` compat routes
+    mount_m35_compat_routes(router)
 
     return router

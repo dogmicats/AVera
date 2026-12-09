@@ -940,6 +940,86 @@ CREATE TABLE IF NOT EXISTS organize_ledger (
 CREATE INDEX IF NOT EXISTS idx_organize_ledger_batch ON organize_ledger(batch_id, id DESC);
 """
 
+USER_SCHEMA_V3 = """
+ALTER TABLE meta_override ADD COLUMN wide TEXT NOT NULL DEFAULT '';
+ALTER TABLE cover_override ADD COLUMN wide TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS self_facets (
+    user_id    INTEGER NOT NULL DEFAULT 1,
+    kind       TEXT NOT NULL, -- series | tag
+    name       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(user_id, kind, name)
+);
+
+CREATE TABLE IF NOT EXISTS banner_ok (
+    canonical_key TEXT PRIMARY KEY,
+    url           TEXT NOT NULL DEFAULT '',
+    ratio         REAL NOT NULL DEFAULT 0,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS img_dims (
+    url        TEXT PRIMARY KEY,
+    w          INTEGER NOT NULL DEFAULT 0,
+    h          INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS name_pinyin (
+    kind     TEXT NOT NULL,
+    name     TEXT NOT NULL,
+    initials TEXT NOT NULL DEFAULT '',
+    pinyin   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(kind, name)
+);
+
+CREATE TABLE IF NOT EXISTS subtitle_queue (
+    canonical_key   TEXT PRIMARY KEY,
+    state           TEXT NOT NULL DEFAULT 'queued', -- queued | matched | confirmed | failed | skipped
+    lang            TEXT NOT NULL DEFAULT 'chs',
+    candidates_json TEXT NOT NULL DEFAULT '[]',
+    chosen_json     TEXT NOT NULL DEFAULT '{}',
+    source          TEXT NOT NULL DEFAULT '',
+    version         TEXT NOT NULL DEFAULT '',
+    note            TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS subtitle_auto_tasks (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    state        TEXT NOT NULL DEFAULT 'queued', -- queued | running | done | cancelled | failed
+    scope        TEXT NOT NULL DEFAULT '',
+    total        INTEGER NOT NULL DEFAULT 0,
+    done         INTEGER NOT NULL DEFAULT 0,
+    ok_count     INTEGER NOT NULL DEFAULT 0,
+    results_json TEXT NOT NULL DEFAULT '[]',
+    note         TEXT NOT NULL DEFAULT '',
+    error        TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    finished_at  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS qr_login_sessions (
+    code             TEXT PRIMARY KEY,
+    state            TEXT NOT NULL DEFAULT 'pending', -- pending | approved | consumed | expired
+    device_name      TEXT NOT NULL DEFAULT 'Mobile App',
+    approved_user_id INTEGER NOT NULL DEFAULT 0,
+    bearer_token     TEXT NOT NULL DEFAULT '',
+    csrf_token       TEXT NOT NULL DEFAULT '',
+    created_at       TEXT NOT NULL,
+    expires_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id    INTEGER PRIMARY KEY,
+    prefs_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
@@ -948,4 +1028,5 @@ CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
+    (3, "M3.5 self_facets, banner_ok, img_dims, name_pinyin, subtitle workbench queue/tasks, QR login, user preferences", USER_SCHEMA_V3),
 ]

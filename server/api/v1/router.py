@@ -540,6 +540,7 @@ def build_v1_router() -> APIRouter:
 
     @router.get("/catalog/items")
     def list_catalog_items(
+        request: Request,
         q: str = "",
         library_key: str = "",
         actor: str = "",
@@ -551,55 +552,49 @@ def build_v1_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        where = ["1=1"]
-        params: list[Any] = []
-        q_norm = norm_query(q)
-        if q_norm:
-            where.append(
-                "(avera_rel(ci.canonical_key, ?) IS NOT NULL "
-                "OR avera_rel(ci.number, ?) IS NOT NULL "
-                "OR avera_rel(ci.title, ?) IS NOT NULL "
-                "OR avera_rel(ci.actors_json, ?) IS NOT NULL "
-                "OR avera_rel(ci.tags_json, ?) IS NOT NULL "
-                "OR avera_rel(ci.studio, ?) IS NOT NULL "
-                "OR avera_rel(ci.series, ?) IS NOT NULL)"
-            )
-            params.extend([q_norm] * 7)
+        # Delegate unified filtering & sorting to M3.5 UnifiedQueryBuilder (preserves full M1 contract)
+        qp = dict(request.query_params)
+        qp["q"] = q
         if library_key:
-            where.append("EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id = ci.id AND cs.library_key = ?)")
-            params.append(library_key)
+            qp["library_key"] = library_key
         if actor:
-            where.append("ci.actors_json LIKE ?")
-            params.append(f"%{actor}%")
+            qp["actor"] = actor
         if tag:
-            where.append("ci.tags_json LIKE ?")
-            params.append(f"%{tag}%")
+            qp["tag"] = tag
         if online_only:
-            where.append("EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id = ci.id AND cs.is_online = 1)")
+            qp["online_only"] = "1"
         if non_standard is not None:
-            where.append("ci.is_non_standard = ?")
-            params.append(1 if non_standard else 0)
+            qp["non_standard"] = "1" if non_standard else "0"
+        qp["limit"] = str(limit)
+        qp["offset"] = str(offset)
 
-        clause = " AND ".join(where)
-        with ctx.db.catalog_db() as cconn:
-            total = int(
-                cconn.execute(f"SELECT COUNT(*) FROM catalog_items ci WHERE {clause}", tuple(params)).fetchone()[0]
-            )
-            rows = cconn.execute(
-                f"SELECT ci.* FROM catalog_items ci WHERE {clause} ORDER BY ci.updated_at DESC, ci.id DESC LIMIT ? OFFSET ?",
-                (*params, limit, offset),
-            ).fetchall()
-            item_ids = [int(r["id"]) for r in rows]
-            sources_by_item: dict[int, list[dict[str, Any]]] = {}
-            if item_ids:
-                ph = ",".join("?" * len(item_ids))
+        qres = ctx.query_builder.query_items(
+            qp,
+            user_id=principal.user_id,
+            sign_fn=lambda iid: ctx.sign_media_urls(iid),
+            card_style="v1",
+        )
+        base_items = qres["items"]
+        item_ids = [int(x["id"]) for x in base_items]
+        cks = [str(x["canonical_key"]) for x in base_items]
+        sources_by_item: dict[int, list[dict[str, Any]]] = {}
+        locks_by_id: dict[int, list[str]] = {}
+        poster_by_id: dict[int, bool] = {}
+        if item_ids:
+            ph = ",".join("?" * len(item_ids))
+            with ctx.db.catalog_db() as cconn:
                 for s in cconn.execute(
                     f"SELECT * FROM catalog_sources WHERE item_id IN ({ph}) ORDER BY is_online DESC, id ASC",
                     tuple(item_ids),
                 ):
                     sources_by_item.setdefault(int(s["item_id"]), []).append(dict(s))
+                for r in cconn.execute(
+                    f"SELECT id, locked_fields_json, poster_path, fanart_path FROM catalog_items WHERE id IN ({ph})",
+                    tuple(item_ids),
+                ):
+                    locks_by_id[int(r["id"])] = json.loads(r["locked_fields_json"] or "[]")
+                    poster_by_id[int(r["id"])] = bool(r["poster_path"] or r["fanart_path"])
 
-        cks = [r["canonical_key"] for r in rows]
         favs: set[str] = set()
         hist_map: dict[str, dict[str, Any]] = {}
         if cks:
@@ -619,52 +614,26 @@ def build_v1_router() -> APIRouter:
                     hist_map[h["canonical_key"]] = dict(h)
 
         items = []
-        for r in rows:
-            iid = int(r["id"])
-            ck = r["canonical_key"]
+        for it in base_items:
+            iid = int(it["id"])
+            ck = str(it["canonical_key"])
             srcs = sources_by_item.get(iid, [])
             is_online = any(int(s["is_online"]) == 1 for s in srcs) if srcs else False
             all_vtags = sorted({t for s in srcs for t in json.loads(s["version_tags_json"] or "[]")})
-            has_ext_sub = any(bool(s["has_external_sub"]) for s in srcs)
-            marks = compute_marks(all_vtags, has_external_sub=has_ext_sub)
-            scores_dict = json.loads(r["scores_json"] or "{}")
-            primary_score = 0.0
-            for skey in ("javdb", "r18dev", "javbus", "emby", "nfo", "avg"):
-                try:
-                    sv = float(scores_dict.get(skey) or 0)
-                except (TypeError, ValueError):
-                    sv = 0.0
-                if sv > 0:
-                    primary_score = round(sv, 2)
-                    break
             urls = ctx.sign_media_urls(iid, int(srcs[0]["id"]) if srcs else None)
             items.append({
-                "id": iid,
-                "canonical_key": ck,
-                "number": r["number"],
-                "title": r["title"],
-                "original_title": r["original_title"],
-                "actors": json.loads(r["actors_json"] or "[]"),
-                "tags": json.loads(r["tags_json"] or "[]"),
-                "studio": r["studio"],
-                "series": r["series"],
-                "release_date": r["release_date"],
-                "runtime_sec": int(r["runtime_sec"] or 0),
-                "score": primary_score,
-                "scores": scores_dict,
-                "marks": marks,
-                "locked_fields": json.loads(r["locked_fields_json"] or "[]"),
-                "is_non_standard": bool(r["is_non_standard"]),
+                **it,
+                "locked_fields": locks_by_id.get(iid, []),
                 "is_online": is_online,
                 "version_tags": all_vtags,
                 "source_count": len(srcs),
                 "favorite": ck in favs,
                 "history": hist_map.get(ck),
-                "has_poster": bool(r["poster_path"] or r["fanart_path"]),
+                "has_poster": poster_by_id.get(iid, False) or bool(it.get("poster_is_custom")),
                 "urls": urls,
             })
 
-        return {"items": items, "total": total, "limit": limit, "offset": offset, "q_norm": q_norm}
+        return {"items": items, "total": int(qres["total"]), "limit": limit, "offset": offset, "q_norm": qres["q_norm"]}
 
     @router.get("/catalog/items/{canonical_key}")
     def get_catalog_item(

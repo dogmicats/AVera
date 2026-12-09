@@ -153,12 +153,37 @@ class AuthService:
             raise HTTPException(status_code=401, detail="Invalid username or password")
 
         self.clear_login_failures(ip)
+        sess = self.create_session(
+            user_id=int(user["id"]),
+            role=str(user["role"]),
+            device_name=device_name,
+            device_type=device_type,
+            ip=ip,
+            user_agent=user_agent,
+        )
+        return {
+            "session_id": sess["session_id"],
+            "csrf_token": sess["csrf_token"],
+            "user": {"id": int(user["id"]), "username": user["username"], "role": user["role"]},
+            "expires_at": sess["expires_at"],
+        }
+
+    def create_session(
+        self,
+        *,
+        user_id: int,
+        role: str,
+        device_name: str = "AVera Client",
+        device_type: str = "mobile",
+        ip: str = "",
+        user_agent: str = "",
+    ) -> dict[str, Any]:
+        """Mint a persistent device session bound to an existing authenticated user."""
         session_id = secrets.token_urlsafe(32)
         csrf_token = secrets.token_urlsafe(24)
         now_dt = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
         now_iso = now_dt.isoformat().replace("+00:00", "Z")
         exp_iso = (now_dt + dt.timedelta(days=SESSION_TTL_DAYS)).isoformat().replace("+00:00", "Z")
-
         with self.db.user_db() as conn:
             conn.execute(
                 "INSERT INTO device_sessions(session_id, user_id, role, device_name, device_type, "
@@ -166,8 +191,8 @@ class AuthService:
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,'')",
                 (
                     session_id,
-                    int(user["id"]),
-                    user["role"],
+                    int(user_id),
+                    role,
                     device_name[:80],
                     device_type[:24],
                     csrf_token,
@@ -180,8 +205,8 @@ class AuthService:
             )
         return {
             "session_id": session_id,
+            "bearer_token": session_id,
             "csrf_token": csrf_token,
-            "user": {"id": int(user["id"]), "username": user["username"], "role": user["role"]},
             "expires_at": exp_iso,
         }
 

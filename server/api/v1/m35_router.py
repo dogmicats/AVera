@@ -1,0 +1,901 @@
+"""M3.5 Unified `/api/v1/*` Thin Router — mounts all `server/domains/` services & M4 dependencies."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse
+
+from server.api.v1.router import client_ip_of, get_ctx, require_admin, require_user
+from server.auth import AuthPrincipal
+from server.context import AppContext
+from server.domains.query_builder import BadFilterError
+
+
+def _sign_fn(ctx: AppContext):
+    return lambda iid: ctx.sign_media_urls(iid)
+
+
+def _sign_play_fn(ctx: AppContext):
+    return lambda sid: ctx.sign_media_urls(0, source_id=sid)
+
+
+def build_m35_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1", tags=["m35-domains"])
+
+    # --- M4 Strong Dependencies: Cloud User Preferences & Mobile QR Short-Code Login ---
+
+    @router.get("/user/preferences")
+    def v1_get_preferences(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.prefs_qr.get_preferences(user_id=principal.user_id)
+
+    @router.put("/user/preferences")
+    async def v1_put_preferences(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.prefs_qr.update_preferences(body if isinstance(body, dict) else {}, user_id=principal.user_id)
+
+    @router.post("/auth/qr/create")
+    async def v1_qr_create(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        dev = str(body.get("device_name") or "Mobile App") if isinstance(body, dict) else "Mobile App"
+        return ctx.prefs_qr.create_qr_session(device_name=dev)
+
+    @router.post("/auth/qr/approve")
+    async def v1_qr_approve(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        code = str((body or {}).get("code") or "")
+        try:
+            return ctx.prefs_qr.approve_qr_session(
+                code,
+                user_id=principal.user_id,
+                role=principal.role,
+                ip=client_ip_of(request),
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/auth/qr/poll")
+    def v1_qr_poll(code: str = Query(default=""), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.prefs_qr.poll_qr_session(code)
+
+    # --- M3.5a: Unified Query, Top-20 Facet Suggestions, Facets, Virtual Facets, Actors, Relations, Curation ---
+
+    @router.get("/facets/top")
+    def v1_top_facets(
+        kind: str = Query(default="tag"),
+        q: str = Query(default=""),
+        limit: int = Query(default=20, ge=1, le=60),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            items = ctx.query_builder.top_facet_suggestions(kind, q=q, limit=limit, user_id=principal.user_id)
+            return {"ok": True, "kind": kind, "items": items}
+        except BadFilterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/facets/series/by-tags")
+    def v1_series_by_tags(
+        tags: str = Query(default=""),
+        limit: int = Query(default=40, ge=1, le=80),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.discovery.series_by_tags(tags, limit=limit, sign_fn=_sign_fn(ctx))
+
+    @router.get("/facets/{kind}")
+    def v1_list_facets(
+        kind: str,
+        sort_by: str = "count",
+        order: str = "desc",
+        search: str = "",
+        favorite: str = "",
+        include_hidden: bool = False,
+        rating: str = "",
+        offset: int = 0,
+        limit: int = 40,
+        seed: int = 0,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        fav_flag = True if favorite.lower() in ("1", "true") else (False if favorite.lower() in ("0", "false") else None)
+        try:
+            return ctx.discovery.list_facets(
+                kind,
+                sort_by=sort_by,
+                order=order,
+                search=search,
+                favorite=fav_flag,
+                include_hidden=include_hidden,
+                rating=rating,
+                offset=offset,
+                limit=limit,
+                seed=seed,
+                user_id=principal.user_id,
+                sign_fn=_sign_fn(ctx),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/facets/{kind}/{facet_id}/media")
+    def v1_facet_media(
+        kind: str,
+        facet_id: int,
+        request: Request,
+        name: str = "",
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.discovery.get_facet_media(
+            kind,
+            facet_id,
+            name=name,
+            params=dict(request.query_params),
+            user_id=principal.user_id,
+            sign_fn=_sign_fn(ctx),
+        )
+
+    @router.get("/facets/{kind}/{facet_id}/tags")
+    def v1_facet_co_tags(
+        kind: str,
+        facet_id: int,
+        name: str = "",
+        limit: int = 16,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.discovery.get_facet_co_tags(kind, facet_id, name=name, limit=limit, user_id=principal.user_id)
+
+    @router.post("/facets/{kind}/{facet_id}/favorite")
+    async def v1_facet_favorite(
+        kind: str,
+        facet_id: int,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        fav = str(body.get("favorite", True)).lower() not in ("0", "false", "no")
+        return ctx.discovery.set_facet_favorite(kind, facet_id, fav, name=str(body.get("name") or ""), user_id=principal.user_id)
+
+    @router.post("/facets/{kind}/{facet_id}/rating")
+    async def v1_facet_rating(
+        kind: str,
+        facet_id: int,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.discovery.set_facet_rating(kind, facet_id, int(body.get("stars") or 0), name=str(body.get("name") or ""), user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/facets/{kind}/{facet_id}/hide")
+    async def v1_facet_hide(
+        kind: str,
+        facet_id: int,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        hid = str(body.get("hidden", True)).lower() not in ("0", "false", "no")
+        return ctx.discovery.set_facet_hidden(kind, facet_id, hid, name=str(body.get("name") or ""), user_id=principal.user_id)
+
+    @router.get("/virtual-facets")
+    def v1_virtual_facets(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {"ok": True, "data": ctx.discovery.list_virtual_facets(user_id=principal.user_id, sign_fn=_sign_fn(ctx))}
+
+    @router.post("/virtual-facets/create")
+    async def v1_virtual_facet_create(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return {"ok": True, "data": ctx.discovery.create_virtual_facet(str(body.get("kind") or ""), str(body.get("name") or ""), user_id=principal.user_id)}
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/virtual-facets/rename")
+    async def v1_virtual_facet_rename(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return {"ok": True, "data": ctx.discovery.rename_virtual_facet(str(body.get("kind") or ""), str(body.get("from") or ""), str(body.get("to") or ""), user_id=principal.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/virtual-facets/delete")
+    async def v1_virtual_facet_delete(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return {"ok": True, "data": ctx.discovery.delete_virtual_facet(str(body.get("kind") or ""), str(body.get("name") or ""), user_id=principal.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Actors ---
+
+    @router.get("/actors")
+    def v1_list_actors(
+        offset: int = 0,
+        limit: int = 30,
+        sort_by: str = "count",
+        order: str = "desc",
+        search: str = "",
+        gender: str = "",
+        favorite: bool = False,
+        rating: str = "",
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.discovery.list_actors(
+            offset=offset, limit=limit, sort_by=sort_by, order=order, search=search,
+            gender=gender, favorite=favorite, rating=rating, user_id=principal.user_id, sign_fn=_sign_fn(ctx),
+        )
+
+    @router.get("/actors/lookup")
+    def v1_actor_lookup(name: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.lookup_actor(name)
+
+    @router.get("/actors/{actor_id}")
+    def v1_actor_detail(actor_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.discovery.get_actor_detail(actor_id, user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/actors/{actor_id}/favorite")
+    async def v1_actor_fav(actor_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        fav = str(body.get("favorite", True)).lower() not in ("0", "false", "no")
+        return ctx.discovery.set_actor_favorite(actor_id, fav, user_id=principal.user_id)
+
+    @router.get("/actors/{actor_id}/stills")
+    def v1_actor_stills(actor_id: int, limit: int = 12, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_actor_stills(actor_id, limit=limit)
+
+    @router.get("/actors/{actor_id}/series")
+    def v1_actor_series(actor_id: int, limit: int = 24, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_actor_series(actor_id, limit=limit, sign_fn=_sign_fn(ctx))
+
+    @router.get("/actors/{actor_id}/co-actors")
+    def v1_actor_co(actor_id: int, limit: int = 24, offset: int = 0, search: str = "", gender: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_actor_co_actors(actor_id, limit=limit, offset=offset, search=search, gender=gender)
+
+    @router.get("/actors/{actor_id}/gallery")
+    def v1_actor_gallery(actor_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.list_actor_gallery(actor_id, user_id=principal.user_id)
+
+    @router.post("/actors/{actor_id}/gallery")
+    async def v1_actor_gallery_add(actor_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.discovery.add_actor_gallery_url(actor_id, str(body.get("url") or ""), user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/actors/{actor_id}/gallery/upload")
+    async def v1_actor_gallery_upload(actor_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.discovery.upload_actor_gallery_photo(actor_id, str(body.get("data") or ""), str(body.get("ext") or ""), user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/actors/{actor_id}/gallery")
+    def v1_actor_gallery_del(actor_id: int, url: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.delete_actor_gallery_url(actor_id, url, user_id=principal.user_id)
+
+    # --- Item Relations, Collections, Watch Later, Ratings, Daily & Banners ---
+
+    @router.get("/catalog/items/{canonical_key}/similar")
+    def v1_item_similar(canonical_key: str, limit: int = 12, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_item_similar(canonical_key, limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/catalog/items/{canonical_key}/siblings")
+    def v1_item_siblings(canonical_key: str, limit: int = 40, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_item_siblings(canonical_key, limit=limit, sign_fn=_sign_fn(ctx))
+
+    @router.get("/catalog/items/{canonical_key}/facets")
+    def v1_item_facets(canonical_key: str, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.discovery.get_item_facets(canonical_key, sign_fn=_sign_fn(ctx))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/catalog/items/{canonical_key}/cast")
+    def v1_item_cast(canonical_key: str, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_item_cast(canonical_key)
+
+    @router.get("/collections")
+    def v1_list_collections(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.list_collections(user_id=principal.user_id)
+
+    @router.post("/collections")
+    async def v1_create_collection(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.discovery.create_collection(str(body.get("name") or ""), user_id=principal.user_id)
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.put("/collections/{cid}")
+    async def v1_rename_collection(cid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.discovery.rename_collection(cid, str(body.get("name") or ""), user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/collections/{cid}")
+    def v1_delete_collection(cid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.delete_collection(cid, user_id=principal.user_id)
+
+    @router.get("/collections/of/{canonical_key}")
+    def v1_item_collections(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_item_collections(canonical_key, user_id=principal.user_id)
+
+    @router.put("/collections/of/{canonical_key}")
+    async def v1_set_item_collections(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.discovery.set_item_collections(canonical_key, list(body.get("ids") or []), user_id=principal.user_id)
+
+    @router.get("/watch-later")
+    def v1_watch_later(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.list_watch_later(user_id=principal.user_id)
+
+    @router.post("/watch-later/{canonical_key}")
+    def v1_add_watch_later(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.add_watch_later(canonical_key, user_id=principal.user_id)
+
+    @router.delete("/watch-later/{canonical_key}")
+    def v1_del_watch_later(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.remove_watch_later(canonical_key, user_id=principal.user_id)
+
+    @router.get("/ratings")
+    def v1_list_ratings(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.list_ratings(user_id=principal.user_id)
+
+    @router.get("/ratings/{canonical_key}")
+    def v1_get_rating(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_rating(canonical_key, user_id=principal.user_id)
+
+    @router.put("/ratings/{canonical_key}")
+    async def v1_put_rating(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.discovery.set_rating(canonical_key, int(body.get("score") or 0), user_id=principal.user_id)
+
+    @router.delete("/ratings/{canonical_key}")
+    def v1_del_rating(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.set_rating(canonical_key, 0, user_id=principal.user_id)
+
+    @router.get("/daily")
+    def v1_get_daily(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_daily_config(user_id=principal.user_id)
+
+    @router.put("/daily")
+    @router.post("/daily")
+    async def v1_set_daily(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.discovery.set_daily_config(
+                preset=body.get("preset"),
+                explore_ratio=body.get("explore_ratio"),
+                user_id=principal.user_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/banners")
+    def v1_banners(limit: int = 12, day: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.build_banners(limit=limit, day=day, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    # --- M3.5b: Highlights, Preview, Annotations, Comments, Stills, Covers, Streams & Subtitle Workbench ---
+
+    @router.get("/highlights/picks")
+    def v1_picks(limit: int = 200, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.list_picks(limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/highlights/{canonical_key}")
+    def v1_highlights(canonical_key: str, n: int = 6, seed: int | None = None, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.get_highlights(canonical_key, n=n, seed=seed, user_id=principal.user_id)
+
+    @router.post("/highlights/{canonical_key}/snap")
+    async def v1_snap(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.media_exp.snap_highlight(canonical_key, t_sec=float(body.get("t") or 0), user_id=principal.user_id)
+
+    @router.put("/highlights/{canonical_key}/snap/{ms}")
+    async def v1_snap_still(canonical_key: str, ms: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.media_exp.set_snap_still(canonical_key, ms, body.get("still") is True, user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.delete("/highlights/{canonical_key}/snap/{ms}")
+    def v1_snap_del(canonical_key: str, ms: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.delete_snap(canonical_key, ms, user_id=principal.user_id)
+
+    @router.get("/preview/settings")
+    def v1_preview_settings(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.get_preview_settings()
+
+    @router.post("/preview/settings")
+    async def v1_preview_settings_set(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.update_preview_settings(await request.json())
+
+    @router.post("/preview/purge")
+    def v1_preview_purge(what: str = "sprite", _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.purge_preview_cache(what=what)
+
+    @router.get("/preview/{canonical_key}")
+    def v1_preview(canonical_key: str, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.get_preview_meta(canonical_key)
+
+    @router.get("/comments/mine")
+    def v1_my_comments(limit: int = 200, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.list_my_comments(limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.post("/comments/{canonical_key}")
+    async def v1_add_comment(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.media_exp.add_comment(canonical_key, str(body.get("body") or ""), user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.put("/comments/{canonical_key}/{cid}")
+    async def v1_put_comment(canonical_key: str, cid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.media_exp.update_comment(canonical_key, cid, str(body.get("body") or ""), user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/comments/{canonical_key}/{cid}")
+    def v1_del_comment(canonical_key: str, cid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.delete_comment(canonical_key, cid, user_id=principal.user_id)
+
+    @router.get("/annotations")
+    def v1_all_annotations(limit: int = 300, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.list_all_annotations(limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/annotations/{canonical_key}")
+    def v1_item_annotations(canonical_key: str, file: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.list_annotations(canonical_key, file_key=file, user_id=principal.user_id)
+
+    @router.post("/annotations/{canonical_key}")
+    async def v1_add_annotation(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.media_exp.add_annotation(
+                canonical_key,
+                body=str(body.get("body") or ""),
+                t_sec=float(body.get("t") or 0),
+                file_key=str(body.get("file_key") or ""),
+                user_id=principal.user_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/annotations/{canonical_key}/{aid}")
+    def v1_del_annotation(canonical_key: str, aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.delete_annotation(canonical_key, aid, user_id=principal.user_id)
+
+    @router.get("/stills")
+    def v1_stills(scope: str = "all", id: int = 0, name: str = "", limit: int = 10, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.get_stills_gacha(scope=scope, scope_id=id, scope_name=name, limit=limit, user_id=principal.user_id)
+
+    @router.get("/stills/liked")
+    def v1_liked_stills(limit: int = 200, offset: int = 0, order: str = "recent", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.list_liked_stills(limit=limit, offset=offset, order=order, user_id=principal.user_id)
+
+    @router.post("/stills/like")
+    async def v1_like_still(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        ck = str(body.get("canonical_key") or "")
+        if not ck and body.get("id"):
+            with ctx.db.catalog_db() as cconn:
+                r = cconn.execute("SELECT canonical_key FROM catalog_items WHERE id = ?", (int(body["id"]),)).fetchone()
+                ck = str(r["canonical_key"]) if r else ""
+        if not ck:
+            raise HTTPException(status_code=400, detail="canonical_key 或 id 必填")
+        liked = str(body.get("liked", True)).lower() not in ("0", "false", "no")
+        try:
+            return ctx.media_exp.set_still_like(ck, str(body.get("url") or ""), ratio=float(body.get("ratio") or 0), liked=liked, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/cover/{canonical_key}")
+    async def v1_upload_cover(canonical_key: str, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return {"ok": True, "data": ctx.media_exp.upload_item_cover(canonical_key, str(body.get("data") or ""), str(body.get("ext") or ""), user_id=_admin.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/cover/{canonical_key}")
+    def v1_delete_cover(canonical_key: str, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {"ok": True, "data": ctx.media_exp.delete_item_cover(canonical_key, user_id=_admin.user_id)}
+
+    @router.post("/cover/{canonical_key}/gif")
+    async def v1_cover_gif(canonical_key: str, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            return {"ok": True, "data": ctx.media_exp.build_item_cover_gif(canonical_key, count=int(body.get("count") or 6), duration=int(body.get("duration") or 700), width=int(body.get("width") or 320), user_id=_admin.user_id)}
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/cover-any/{kind}/{key:path}")
+    def v1_get_cover_any(kind: str, key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return {"ok": True, "data": ctx.media_exp.get_cover_any(kind, key, user_id=principal.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/cover-any/{kind}/{key:path}")
+    async def v1_post_cover_any(kind: str, key: str, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return {"ok": True, "data": ctx.media_exp.upload_cover_any(kind, key, str(body.get("data") or ""), str(body.get("ext") or ""), user_id=_admin.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/cover-any/{kind}/{key:path}")
+    def v1_del_cover_any(kind: str, key: str, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return {"ok": True, "data": ctx.media_exp.delete_cover_any(kind, key, user_id=_admin.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/streams/{canonical_key}")
+    def v1_streams(canonical_key: str, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.list_streams(canonical_key, sign_play_fn=_sign_play_fn(ctx))
+
+    @router.get("/stream-choice/{canonical_key}")
+    def v1_get_stream_choice(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.get_stream_choice(canonical_key, user_id=principal.user_id)
+
+    @router.put("/stream-choice/{canonical_key}")
+    async def v1_put_stream_choice(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.media_exp.set_stream_choice(canonical_key, str(body.get("file_key") or ""), user_id=principal.user_id)
+
+    @router.get("/playcache")
+    def v1_playcache(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.get_playcache_status()
+
+    @router.post("/playcache/settings")
+    async def v1_playcache_settings(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.media_exp.update_playcache_settings(int(body.get("remote_mb") or 0))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/playcache/clear")
+    def v1_playcache_clear(_admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.clear_playcache()
+
+    # --- M3.5b Subtitle Workbench (merged into SubtitlePlotService) ---
+
+    @router.get("/subtitles/providers")
+    def v1_sub_providers(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.list_providers()
+
+    @router.get("/subtitles/search")
+    def v1_sub_search(q: str = "", canonical_key: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.search_online(query=q, canonical_key=canonical_key)
+
+    @router.post("/subtitles/score")
+    async def v1_sub_score(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.subtitles.score_candidates(list(body.get("items") or []), canonical_key=str(body.get("canonical_key") or ""))
+
+    @router.post("/subtitles/save")
+    async def v1_sub_save(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.subtitles.save_online_subtitle(
+                canonical_key=str(body.get("canonical_key") or ""),
+                provider=str(body.get("provider") or ""),
+                ref=str(body.get("ref") or ""),
+                lang=str(body.get("lang") or ""),
+                name=str(body.get("name") or ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/subtitles/health")
+    def v1_sub_health(limit: int = 500, offset: int = 0, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.health_scan(limit=limit, offset=offset)
+
+    @router.get("/subtitles/queue")
+    def v1_sub_queue(state: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.queue_list(state=state)
+
+    @router.post("/subtitles/queue/add")
+    async def v1_sub_queue_add(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.subtitles.queue_add(list(body.get("canonical_keys") or []), lang=str(body.get("lang") or "chs"))
+
+    @router.get("/subtitles/javzimu/status")
+    def v1_javzimu_status(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.javzimu_provider().status()
+
+    # --- M3.5c: Search Intelligence, 14-Report Watch Stats, Tier Lists, Storage, Cast & Radar Poll ---
+
+    @router.get("/suggest")
+    def v1_suggest(q: str = "", types: str = "film", per: int = 6, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        tlist = [t.strip() for t in types.split(",") if t.strip()]
+        return ctx.search_stats_tier.suggest(q, types=tlist, per=per, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/search/history")
+    def v1_shist_get(limit: int = 20, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.list_search_history(limit=limit, user_id=principal.user_id)
+
+    @router.post("/search/history")
+    async def v1_shist_add(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_stats_tier.add_search_history(str(body.get("q") or ""), user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.delete("/search/history")
+    def v1_shist_del(q: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.delete_search_history(q=q, user_id=principal.user_id)
+
+    @router.get("/search/aliases")
+    def v1_aliases_get(target: str = "", source: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.list_search_aliases(target=target, source=source, user_id=principal.user_id)
+
+    @router.post("/search/aliases")
+    async def v1_aliases_add(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_stats_tier.add_search_aliases(body, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.delete("/search/aliases")
+    def v1_aliases_del(alias: str = "", target: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.search_stats_tier.delete_search_aliases(alias, target=target, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/search/reindex")
+    def v1_reindex_status(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.reindex_status()
+
+    @router.post("/search/reindex")
+    def v1_reindex_run(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.reindex_pinyin(user_id=principal.user_id)
+
+    @router.post("/names/check")
+    async def v1_names_check(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return {"ok": True, "data": ctx.search_stats_tier.check_names(list(body.get("items") or []), user_id=principal.user_id)}
+
+    @router.get("/stats")
+    def v1_stats(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.summary_stats(user_id=principal.user_id)
+
+    @router.post("/stats/sample")
+    async def v1_stats_sample(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        ck = str(body.get("canonical_key") or "").strip()
+        if not ck:
+            raise HTTPException(status_code=422, detail="canonical_key 必填")
+        return ctx.search_stats_tier.add_play_sample(
+            ck,
+            position=float(body.get("position") or 0),
+            duration=float(body.get("duration") or 0),
+            src=str(body.get("src") or "app"),
+            local_date=str(body.get("local_date") or ""),
+            local_hour=int(body.get("local_hour") if body.get("local_hour") is not None else -1),
+            at=str(body.get("at") or ""),
+            user_id=principal.user_id,
+        )
+
+    @router.get("/stats/overview")
+    def v1_stats_overview(from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_overview(date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/trend")
+    def v1_stats_trend(weeks: int = 12, from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_trend(weeks=weeks, date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/when")
+    def v1_stats_when(from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_when(date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/heat")
+    def v1_stats_heat(canonical_key: str = "ALL", from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_heat(canonical_key=canonical_key, date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/calendar")
+    def v1_stats_calendar(days: int = 371, scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_calendar(days=days, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/annual")
+    def v1_stats_annual(year: int = 0, scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.search_stats_tier.stats_annual(year=year, scope=scope, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/stats/top")
+    def v1_stats_top(kind: str = "actor", limit: int = 10, from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.search_stats_tier.stats_top(kind=kind, limit=limit, date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/stats/tag-hygiene")
+    def v1_stats_tag_hygiene(limit: int = 12, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_tag_hygiene(limit=limit, user_id=principal.user_id)
+
+    @router.get("/stats/dropoff")
+    def v1_stats_dropoff(kind: str = "actor", limit: int = 10, from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.search_stats_tier.stats_dropoff(kind=kind, limit=limit, date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/stats/dropcurve")
+    def v1_stats_dropcurve(from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_dropcurve(date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/idle")
+    def v1_stats_idle(days: int = 30, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_idle(days=days, user_id=principal.user_id)
+
+    @router.get("/stats/funnel")
+    def v1_stats_funnel(days: int = 90, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_funnel(days=days, user_id=principal.user_id)
+
+    @router.get("/stats/conflict")
+    def v1_stats_conflict(from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_conflict(date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    @router.post("/stats/rebuild")
+    def v1_stats_rebuild(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {"ok": True, "version": 2, "data": ctx.search_stats_tier.rebuild_stats(user_id=principal.user_id)}
+
+    @router.post("/stats/purge")
+    async def v1_stats_purge(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_stats_tier.stats_purge(date_from=str(body.get("from") or ""), date_to=str(body.get("to") or ""), scope=str(body.get("scope") or "test"), user_id=_admin.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/stats/testdata")
+    async def v1_stats_testdata(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_stats_tier.stats_testdata(films=int(body.get("films") or 6), days=int(body.get("days") or 28), user_id=_admin.user_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    # --- Tier Lists ---
+
+    @router.post("/tier/generate")
+    async def v1_tier_gen(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.tier_generate(await request.json(), user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/tier/current")
+    def v1_tier_cur(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.tier_current(user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/tier/snapshots")
+    def v1_tier_snaps(limit: int = 20, offset: int = 0, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.tier_snapshots(limit=limit, offset=offset, user_id=principal.user_id)
+
+    @router.get("/tier/snapshots/{sid}")
+    def v1_tier_snap_detail(sid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.search_stats_tier.tier_snapshot_detail(sid, user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.delete("/tier/snapshots/{sid}")
+    def v1_tier_snap_del(sid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.tier_snapshot_delete(sid, user_id=principal.user_id)
+
+    @router.post("/tier/pick")
+    async def v1_tier_pick(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_stats_tier.tier_pick(int(body.get("id") or 0), user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # --- Storage, Cast Tokens, Crash, Update Manifest, Radar Poll ---
+
+    @router.get("/storage")
+    def v1_storage(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.storage_report()
+
+    @router.put("/storage")
+    async def v1_storage_put(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_stats_tier.update_storage_budget(str(body.get("key") or ""), int(body.get("mb")))
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/storage/clean")
+    async def v1_storage_clean(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        age = body.get("age_days")
+        age_int = int(age) if (age is not None and str(age).strip() != "" and int(age) >= 0) else None
+        try:
+            return ctx.search_stats_tier.clean_storage(str(body.get("key") or ""), age_days=age_int)
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/cast/tokens")
+    def v1_cast_tokens(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {"ok": True, "data": {"items": ctx.search_stats_tier.list_cast_tokens(user_id=principal.user_id)}}
+
+    @router.post("/cast/tokens")
+    async def v1_cast_token_create(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        base = f"{request.url.scheme}://{request.headers.get('host', '127.0.0.1:8780')}"
+        return {"ok": True, "data": ctx.search_stats_tier.create_cast_token(hours=int((body or {}).get("hours") or 12), user_id=principal.user_id, base_url=base)}
+
+    @router.delete("/cast/tokens/{token}")
+    def v1_cast_token_del(token: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {"ok": True, "data": {"removed": ctx.search_stats_tier.delete_cast_token(token, user_id=principal.user_id)}}
+
+    @router.post("/crash")
+    async def v1_crash(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.search_stats_tier.record_crash_report(str(body.get("text") or ""))
+
+    @router.get("/update/manifest")
+    def v1_update_manifest(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.get_update_manifest()
+
+    @router.post("/radar/poll")
+    def v1_radar_poll(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_curate.poll_followed_actors(pool_service=ctx.pool, user_id=principal.user_id)
+
+    return router

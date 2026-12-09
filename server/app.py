@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from server.api.v1.m2_router import build_m2_router
 from server.api.v1.m3_router import build_m3_router
+from server.api.v1.m35_router import build_m35_router
 from server.api.v1.router import build_v1_router
 from server.compat.router import build_compat_router
 from server.config import REPO_ROOT, VERSION, AveraSettings
@@ -68,6 +69,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     app.include_router(build_v1_router())
     app.include_router(build_m2_router())
     app.include_router(build_m3_router())
+    app.include_router(build_m35_router())
     app.include_router(build_mcp_router())
     app.include_router(build_compat_router())
 

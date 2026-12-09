@@ -1,0 +1,1310 @@
+"""M3.5 Thin `/api/user/*` Compatibility Router for Legacy HarmonyOS (`amane-hap`) & Desktop Clients.
+
+All logic delegates directly to `server/domains/*` & `server/ai/subtitles.py` (zero duplicate business logic).
+Security invariants enforced:
+  - NEVER opens URL `?token=` auth.
+  - Streams return short-lived HMAC signed AVera playback URLs.
+  - Only explicit read-only `CAST_PATHS` accept `?ct=<32hex>` cast tokens for DLNA/external players.
+"""
+
+from __future__ import annotations
+
+import mimetypes
+import re
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, RedirectResponse
+
+from server.api.v1.router import get_ctx, require_admin, require_user
+from server.auth import AuthPrincipal
+from server.config import VERSION
+from server.context import AppContext
+from server.db.connection import utc_now_iso
+from server.domains.query_builder import BadFilterError
+from server.media.cloud_guard import is_library_cloud_mount
+from server.media.streaming import direct_play_response
+
+
+def _sign_fn(ctx: AppContext):
+    return lambda iid: ctx.sign_media_urls(iid)
+
+
+def _sign_play_fn(ctx: AppContext):
+    return lambda sid: ctx.sign_media_urls(0, source_id=sid)
+
+
+def resolve_ck_by_id(ctx: AppContext, item_id: int) -> tuple[int, str]:
+    """Resolve item_id -> (canonical catalog_items.id, canonical_key) safely without dual-ID collision.
+
+    Exact `catalog_items.id` match always takes priority; `legacy_metadata_id` fallback is used
+    ONLY when no row has `id == item_id`, preventing newly created items from colliding with migrated IDs.
+    """
+    with ctx.db.catalog_db() as cconn:
+        row = cconn.execute("SELECT id, canonical_key FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
+        if row is None:
+            row = cconn.execute(
+                "SELECT id, canonical_key FROM catalog_items WHERE legacy_metadata_id = ? ORDER BY id ASC LIMIT 1",
+                (item_id,),
+            ).fetchone()
+    if row is None:
+        return item_id, f"LEGACY-ID-{item_id}"
+    return int(row["id"]), str(row["canonical_key"])
+
+
+def require_user_or_cast(request: Request, ctx: AppContext = Depends(get_ctx)) -> AuthPrincipal:
+    """Allow standard auth OR valid `?ct=<32hex>` cast token on read-only cast-safe GET/HEAD paths."""
+    ct = request.query_params.get("ct", "").strip()
+    if ct and request.method.upper() in ("GET", "HEAD") and ctx.search_stats_tier.validate_cast_token(ct):
+        return AuthPrincipal(user_id=1, username="cast", role="viewer", auth_mode="cast", scope="read")
+    return ctx.auth.authenticate_request(request, enforce_csrf=False)
+
+
+def mount_m35_compat_routes(router: APIRouter) -> None:
+    """Attach all M3.5a / M3.5b / M3.5c `/api/user/*` compat routes onto the `/api/user` APIRouter."""
+
+    # ==================================================================
+    # High-Priority Public Endpoints (`ping`, `upstream`, `extensions`, `daily`, `banners`, `shorts`)
+    # ==================================================================
+
+    @router.get("/ping")
+    def compat_ping() -> dict[str, Any]:
+        """Unauthenticated LAN/WAN connectivity probe required by HarmonyOS `amane-hap` Store.ets."""
+        return {"ok": True, "version": VERSION, "time": utc_now_iso(), "engine": "avera"}
+
+    @router.get("/upstream")
+    def compat_upstream(_user: AuthPrincipal = Depends(require_user)) -> dict[str, Any]:
+        """Healthy standalone compat stub (AVera has zero dependency on legacy :8000 upstream)."""
+        return {
+            "base": "avera.local",
+            "data_dir": "",
+            "config": True,
+            "reachable": True,
+            "version": VERSION,
+            "caps": {"trailer": False, "actor_alias": True, "mosaic": True, "resources": True},
+            "degraded": [],
+            "checked_at": utc_now_iso(),
+        }
+
+    @router.get("/extensions")
+    def compat_extensions(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        loaded = [p["plugin_id"] for p in ctx.plugins.list_plugins() if p.get("enabled")]
+        builtin_ext = ["actors", "collections", "facets", "highlights", "ratings", "stills", "subtitles", "watch_later"]
+        return {"items": list(dict.fromkeys(builtin_ext + loaded)), "version": VERSION}
+
+    @router.get("/daily")
+    def compat_daily_get(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        cfg = ctx.discovery.get_daily_config(user_id=principal.user_id)
+        return {**cfg, "profile": {"seeds": 0, "actors": 0, "tags": 0}}
+
+    @router.put("/daily")
+    @router.post("/daily")
+    async def compat_daily_set(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.discovery.set_daily_config(
+                preset=body.get("preset"),
+                explore_ratio=body.get("explore_ratio"),
+                user_id=principal.user_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/banners")
+    def compat_banners(
+        limit: int = Query(default=12, ge=1, le=24),
+        day: str = "",
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.discovery.build_banners(limit=limit, day=day, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/recommend")
+    def compat_recommend(
+        limit: int = Query(default=20, ge=1, le=60),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        recs = ctx.search_curate.build_daily_recommendations(limit=limit, user_id=principal.user_id)
+        return {"items": recs}
+
+    @router.get("/shorts")
+    def compat_shorts(
+        limit: int = Query(default=20, ge=1, le=60),
+        dur: int = Query(default=10000, ge=3000, le=30000),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        feed = ctx.shorts.build_feed(limit=limit, user_id=principal.user_id)
+        items = []
+        for it in feed.get("items") or []:
+            iid = int(it.get("id") or 0)
+            items.append({
+                "meta_id": iid,
+                "canonical_key": it.get("canonical_key", ""),
+                "file_id": int(it.get("source_id") or 0),
+                "start": int(it.get("start_ms") or 0),
+                "dur": dur,
+                "cover": ctx.sign_media_urls(iid).get("thumb_md", "") if iid else "",
+                "score": 0.8,
+                "skin": 0.0,
+                "scored": 1,
+                "pref": 0.5,
+                "number": it.get("number", ""),
+                "title": it.get("title", ""),
+                "runtime": int(it.get("runtime_sec") or 0),
+                "poster": ctx.sign_media_urls(iid).get("thumb_md", "") if iid else "",
+                "actor": (it.get("actors") or [""])[0],
+                "actor_img": "",
+                "actor_id": 0,
+            })
+        return {"ok": True, "items": items, "pending": 0, "scan_version": 2}
+
+    # ==================================================================
+    # M3.5a: History Delete, Item Relations, Meta Override, Facets, Virtual Facets, Actors, Curation
+    # ==================================================================
+
+    @router.delete("/history/{item_id}")
+    def compat_history_del(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.discovery.delete_history(ck, user_id=principal.user_id)
+
+    @router.get("/item/{item_id}/similar")
+    def compat_item_similar(item_id: int, limit: int = 12, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.discovery.get_item_similar(ck, limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/item/{item_id}/siblings")
+    def compat_item_siblings(item_id: int, limit: int = 40, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.discovery.get_item_siblings(ck, limit=limit, sign_fn=_sign_fn(ctx))
+
+    @router.get("/item/{item_id}/facets")
+    def compat_item_facets(item_id: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        try:
+            return ctx.discovery.get_item_facets(ck, sign_fn=_sign_fn(ctx))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/item/{item_id}/cast")
+    def compat_item_cast(item_id: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.discovery.get_item_cast(ck)
+
+    @router.post("/meta_override/clear")
+    async def compat_meta_clear(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return {"ok": True, "data": ctx.discovery.clear_meta_overrides(confirm=bool((body or {}).get("confirm")), user_id=_admin.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/meta_override/{item_id}")
+    def compat_meta_get(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        res = ctx.discovery.get_meta_override(ck, user_id=principal.user_id)
+        return {"ok": True, "data": {"id": cid, "fields": res["fields"], "cover": res["cover"]}}
+
+    @router.put("/meta_override/{item_id}")
+    async def compat_meta_put(item_id: int, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        res = ctx.discovery.put_meta_override(ck, await request.json(), user_id=_admin.user_id)
+        return {"ok": True, "data": {"id": cid, "fields": res["fields"], "cover": res["cover"]}}
+
+    @router.delete("/meta_override/{item_id}")
+    def compat_meta_del(item_id: int, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return {"ok": True, "data": ctx.discovery.delete_meta_override(ck, user_id=_admin.user_id)}
+
+    # --- Facets & Virtual Facets ---
+
+    @router.get("/facets/series/by-tags")
+    def compat_series_by_tags(tags: str = "", limit: int = 40, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.series_by_tags(tags, limit=limit, sign_fn=_sign_fn(ctx))
+
+    @router.get("/facets/studio/{fid}/logo")
+    def compat_studio_logo_meta(fid: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        nm = ctx.discovery.resolve_facet_name("studio", fid)
+        return {"id": fid, "name": nm, "url": f"/api/user/studio-logo/{fid}"}
+
+    @router.get("/studio-logo/{fid}")
+    def compat_studio_logo_bin(fid: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        for ext in (".png", ".jpg", ".gif", ".svg"):
+            p = ctx.discovery.photos_dir / f"studio-{fid}{ext}"
+            if p.is_file():
+                mt = mimetypes.guess_type(str(p))[0] or "image/png"
+                return FileResponse(p, media_type=mt, headers={"Cache-Control": "public, max-age=604800"})
+        raise HTTPException(status_code=404, detail="Studio logo not cached")
+
+    @router.get("/facets/{kind}")
+    def compat_facets(
+        kind: str,
+        sort_by: str = "count",
+        order: str = "desc",
+        search: str = "",
+        favorite: str = "",
+        include_hidden: bool = False,
+        rating: str = "",
+        offset: int = 0,
+        limit: int = 40,
+        seed: int = 0,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        fav_flag = True if favorite.lower() in ("1", "true") else (False if favorite.lower() in ("0", "false") else None)
+        try:
+            return ctx.discovery.list_facets(
+                kind, sort_by=sort_by, order=order, search=search, favorite=fav_flag,
+                include_hidden=include_hidden, rating=rating, offset=offset, limit=limit, seed=seed,
+                user_id=principal.user_id, sign_fn=_sign_fn(ctx),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/facets/{kind}/{fid}/media")
+    def compat_facet_media(kind: str, fid: int, request: Request, name: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_facet_media(kind, fid, name=name, params=dict(request.query_params), user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/facets/{kind}/{fid}/tags")
+    def compat_facet_tags(kind: str, fid: int, name: str = "", limit: int = 16, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_facet_co_tags(kind, fid, name=name, limit=limit, user_id=principal.user_id)
+
+    @router.post("/facets/{kind}/{fid}/favorite")
+    async def compat_facet_fav(kind: str, fid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        fav = str(body.get("favorite", True)).lower() not in ("0", "false", "no")
+        return ctx.discovery.set_facet_favorite(kind, fid, fav, name=str(body.get("name") or ""), user_id=principal.user_id)
+
+    @router.post("/facets/{kind}/{fid}/rating")
+    async def compat_facet_rating(kind: str, fid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.discovery.set_facet_rating(kind, fid, int(body.get("stars") or 0), name=str(body.get("name") or ""), user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/facets/{kind}/{fid}/hide")
+    async def compat_facet_hide(kind: str, fid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        hid = str(body.get("hidden", True)).lower() not in ("0", "false", "no")
+        return ctx.discovery.set_facet_hidden(kind, fid, hid, name=str(body.get("name") or ""), user_id=principal.user_id)
+
+    @router.get("/virtual_facets")
+    def compat_vf_list(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {"ok": True, "data": ctx.discovery.list_virtual_facets(user_id=principal.user_id, sign_fn=_sign_fn(ctx))}
+
+    @router.post("/virtual_facets/create")
+    async def compat_vf_create(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return {"ok": True, "data": ctx.discovery.create_virtual_facet(str(body.get("kind") or ""), str(body.get("name") or ""), user_id=principal.user_id)}
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/virtual_facets/rename")
+    async def compat_vf_rename(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return {"ok": True, "data": ctx.discovery.rename_virtual_facet(str(body.get("kind") or ""), str(body.get("from") or ""), str(body.get("to") or ""), user_id=principal.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/virtual_facets/delete")
+    async def compat_vf_delete(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return {"ok": True, "data": ctx.discovery.delete_virtual_facet(str(body.get("kind") or ""), str(body.get("name") or ""), user_id=principal.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Actors & Cast Finder ---
+
+    @router.get("/actors")
+    def compat_actors(
+        offset: int = 0, limit: int = 30, sort_by: str = "count", order: str = "desc",
+        search: str = "", gender: str = "", favorite: bool = False, rating: str = "",
+        principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.discovery.list_actors(
+            offset=offset, limit=limit, sort_by=sort_by, order=order, search=search,
+            gender=gender, favorite=favorite, rating=rating, user_id=principal.user_id, sign_fn=_sign_fn(ctx),
+        )
+
+    @router.get("/actors/lookup")
+    def compat_actor_lookup(name: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.lookup_actor(name)
+
+    @router.get("/actors/{aid}")
+    def compat_actor_detail(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.discovery.get_actor_detail(aid, user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/actors/{aid}/favorite")
+    async def compat_actor_fav(aid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        fav = str(body.get("favorite", True)).lower() not in ("0", "false", "no")
+        return ctx.discovery.set_actor_favorite(aid, fav, user_id=principal.user_id)
+
+    @router.get("/actors/{aid}/media")
+    def compat_actor_media(aid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        qp = dict(request.query_params)
+        qp["actor_id"] = ",".join(filter(None, [str(aid), qp.get("co_actor_id", "")]))
+        qp.setdefault("sort_by", "release")
+        qp.setdefault("limit", "24")
+        return ctx.query_builder.query_items(qp, user_id=principal.user_id, sign_fn=_sign_fn(ctx), card_style="compat")
+
+    @router.get("/actors/{aid}/stills")
+    def compat_actor_stills(aid: int, limit: int = 12, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_actor_stills(aid, limit=limit)
+
+    @router.get("/actors/{aid}/series")
+    def compat_actor_series(aid: int, limit: int = 24, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_actor_series(aid, limit=limit, sign_fn=_sign_fn(ctx))
+
+    @router.get("/actors/{aid}/co-actors")
+    def compat_actor_co(aid: int, limit: int = 24, offset: int = 0, search: str = "", gender: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.get_actor_co_actors(aid, limit=limit, offset=offset, search=search, gender=gender)
+
+    @router.get("/actors/{aid}/gallery")
+    def compat_actor_gallery(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.list_actor_gallery(aid, user_id=principal.user_id)
+
+    @router.post("/actors/{aid}/gallery")
+    async def compat_actor_gallery_add(aid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.discovery.add_actor_gallery_url(aid, str(body.get("url") or ""), user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/actors/{aid}/gallery/upload")
+    async def compat_actor_gallery_upload(aid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.discovery.upload_actor_gallery_photo(aid, str(body.get("data") or ""), str(body.get("ext") or ""), user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/actors/{aid}/gallery/fetch")
+    def compat_actor_gallery_fetch(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        items = ctx.discovery.list_actor_gallery(aid, user_id=principal.user_id)["items"]
+        return {"ok": True, "added": 0, "total": len(items), "items": items, "source": "local", "note": "可通过上传或写真采集外挂容器补充更多演员写真。"}
+
+    @router.delete("/actors/{aid}/gallery")
+    def compat_actor_gallery_del(aid: int, url: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.delete_actor_gallery_url(aid, url, user_id=principal.user_id)
+
+    @router.get("/cast/find")
+    def compat_cast_find(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        qp = dict(request.query_params)
+        qp.setdefault("sort_by", "release")
+        qp.setdefault("limit", "30")
+        try:
+            return ctx.query_builder.query_items(qp, user_id=principal.user_id, sign_fn=_sign_fn(ctx), card_style="compat")
+        except BadFilterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Static Collections, Watch Later, Ratings ---
+
+    @router.get("/collections")
+    def compat_colls(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.list_collections(user_id=principal.user_id)
+
+    @router.post("/collections")
+    async def compat_coll_create(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.discovery.create_collection(str(body.get("name") or ""), user_id=principal.user_id)
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.put("/collections/{cid}")
+    async def compat_coll_rename(cid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.discovery.rename_collection(cid, str(body.get("name") or ""), user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/collections/{cid}")
+    def compat_coll_del(cid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.delete_collection(cid, user_id=principal.user_id)
+
+    @router.get("/collections/of/{item_id}")
+    def compat_coll_of(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.discovery.get_item_collections(ck, user_id=principal.user_id)
+
+    @router.put("/collections/of/{item_id}")
+    async def compat_coll_of_set(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        body = await request.json()
+        return ctx.discovery.set_item_collections(ck, list(body.get("ids") or []), user_id=principal.user_id)
+
+    @router.get("/watch_later")
+    def compat_wl_list(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.list_watch_later(user_id=principal.user_id)
+
+    @router.post("/watch_later/{item_id}")
+    def compat_wl_add(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        res = ctx.discovery.add_watch_later(ck, user_id=principal.user_id)
+        return {**res, "id": cid}
+
+    @router.delete("/watch_later/{item_id}")
+    def compat_wl_del(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        res = ctx.discovery.remove_watch_later(ck, user_id=principal.user_id)
+        return {**res, "id": cid}
+
+    @router.get("/ratings")
+    def compat_ratings_list(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.list_ratings(user_id=principal.user_id)
+
+    @router.get("/ratings/{item_id}")
+    def compat_rating_get(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.discovery.get_rating(ck, user_id=principal.user_id)
+
+    @router.put("/ratings/{item_id}")
+    async def compat_rating_put(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        body = await request.json()
+        return ctx.discovery.set_rating(ck, int(body.get("score") or 0), user_id=principal.user_id)
+
+    @router.delete("/ratings/{item_id}")
+    def compat_rating_del(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.discovery.set_rating(ck, 0, user_id=principal.user_id)
+
+    # ==================================================================
+    # M3.5b: Highlights, Preview, TempCover, Annotations, Comments, Stills, Covers, Streams & Subtitles
+    # ==================================================================
+
+    @router.get("/photo/{filename}")
+    @router.head("/photo/{filename}", include_in_schema=False)
+    def compat_photo(filename: str, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        p = ctx.media_exp.resolve_photo_path(filename)
+        if not p:
+            raise HTTPException(status_code=404, detail="Photo not found")
+        mt = mimetypes.guess_type(str(p))[0] or "image/jpeg"
+        return FileResponse(p, media_type=mt, headers={"Cache-Control": "public, max-age=604800"})
+
+    @router.get("/tempcover/{item_id}.jpg")
+    def compat_tempcover(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> Response:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        p = ctx.media_exp.get_temp_cover_path(ck, user_id=principal.user_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Temp cover not ready")
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
+
+    @router.get("/highlights/picks")
+    def compat_hl_picks(limit: int = 200, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.list_picks(limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/highlights/pick/{file_id}/{ms}.jpg")
+    def compat_hl_pick_img(file_id: int, ms: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> Response:
+        p = ctx.media_exp.picks_dir / str(file_id) / f"{ms}.jpg"
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="Pick frame not found")
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+
+    @router.get("/highlights/{file_id}/{ms}.jpg")
+    def compat_hl_frame_img(file_id: int, ms: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> Response:
+        p = ctx.media_exp.frames_dir / str(file_id) / f"{ms}.jpg"
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="Highlight frame not found")
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+
+    @router.get("/highlights/{item_id}")
+    def compat_hl_get(item_id: int, n: int = 6, seed: int | None = None, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.media_exp.get_highlights(ck, n=n, seed=seed, user_id=principal.user_id)
+
+    @router.post("/highlights/{item_id}/snap")
+    async def compat_hl_snap(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        body = await request.json()
+        return ctx.media_exp.snap_highlight(ck, t_sec=float(body.get("t") or 0), user_id=principal.user_id)
+
+    @router.put("/highlights/{item_id}/snap/{ms}")
+    async def compat_hl_snap_put(item_id: int, ms: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        body = await request.json()
+        try:
+            return ctx.media_exp.set_snap_still(ck, ms, body.get("still") is True, user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.delete("/highlights/{item_id}/snap/{ms}")
+    def compat_hl_snap_del(item_id: int, ms: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.media_exp.delete_snap(ck, ms, user_id=principal.user_id)
+
+    @router.get("/preview/settings")
+    def compat_prev_settings(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.get_preview_settings()
+
+    @router.post("/preview/settings")
+    async def compat_prev_settings_set(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.update_preview_settings(await request.json())
+
+    @router.post("/preview/purge")
+    def compat_prev_purge(what: str = "sprite", _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.purge_preview_cache(what=what)
+
+    @router.get("/preview/{file_id}/sprite.jpg")
+    def compat_prev_sprite(file_id: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> Response:
+        p = ctx.media_exp.preview_dir / str(file_id) / "sprite.jpg"
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="Sprite not generated")
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+    @router.get("/preview/{item_id}")
+    def compat_prev_meta(item_id: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.media_exp.get_preview_meta(ck)
+
+    # --- Comments & Annotations ---
+
+    @router.get("/mycomments")
+    def compat_mycomments(limit: int = 200, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.list_my_comments(limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.post("/item/{item_id}/comment")
+    async def compat_comment_add(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        body = await request.json()
+        try:
+            return ctx.media_exp.add_comment(ck, str(body.get("body") or ""), user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.put("/item/{item_id}/comment/{cid}")
+    async def compat_comment_put(item_id: int, cid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        body = await request.json()
+        try:
+            return ctx.media_exp.update_comment(ck, cid, str(body.get("body") or ""), user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/item/{item_id}/comment/{cid}")
+    def compat_comment_del_one(item_id: int, cid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.media_exp.delete_comment(ck, cid, user_id=principal.user_id)
+
+    @router.delete("/item/{item_id}/comment")
+    def compat_comment_del_all(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.media_exp.delete_comment(ck, None, user_id=principal.user_id)
+
+    @router.get("/annotations")
+    def compat_ann_all(limit: int = 300, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.list_all_annotations(limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/annotations/{item_id}")
+    def compat_ann_item(item_id: int, file: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.media_exp.list_annotations(ck, file_key=file, user_id=principal.user_id)
+
+    @router.post("/annotations/{item_id}")
+    async def compat_ann_add(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        body = await request.json()
+        try:
+            return ctx.media_exp.add_annotation(ck, body=str(body.get("body") or ""), t_sec=float(body.get("t") or 0), file_key=str(body.get("file_key") or ""), user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/annotations/{item_id}/{aid}")
+    def compat_ann_del(item_id: int, aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.media_exp.delete_annotation(ck, aid, user_id=principal.user_id)
+
+    # --- Stills & Covers ---
+
+    @router.get("/stills")
+    def compat_stills(scope: str = "all", id: int = 0, limit: int = 10, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        scope_name = ctx.discovery.resolve_facet_name(scope, id) if (id > 0 and scope in ("tag", "series", "studio", "publisher", "director")) else ""
+        return ctx.media_exp.get_stills_gacha(scope=scope, scope_id=id, scope_name=scope_name, limit=limit, user_id=principal.user_id)
+
+    @router.get("/stills/liked")
+    def compat_stills_liked(limit: int = 200, offset: int = 0, order: str = "recent", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.list_liked_stills(limit=limit, offset=offset, order=order, user_id=principal.user_id)
+
+    @router.post("/stills/like")
+    async def compat_stills_like(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        iid = int(body.get("id") or 0)
+        if iid <= 0:
+            raise HTTPException(status_code=400, detail="id 必须为正整数")
+        _, ck = resolve_ck_by_id(ctx, iid)
+        liked = str(body.get("liked", True)).lower() not in ("0", "false", "no")
+        try:
+            return ctx.media_exp.set_still_like(ck, str(body.get("url") or ""), ratio=float(body.get("ratio") or 0), liked=liked, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/cover/{item_id}")
+    async def compat_cover_up(item_id: int, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        body = await request.json()
+        try:
+            res = ctx.media_exp.upload_item_cover(ck, str(body.get("data") or ""), str(body.get("ext") or ""), user_id=_admin.user_id)
+            return {"ok": True, "data": {"id": cid, "url": res["url"], "wide": res["wide"]}}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/cover/{item_id}")
+    def compat_cover_del(item_id: int, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        ctx.media_exp.delete_item_cover(ck, user_id=_admin.user_id)
+        return {"ok": True, "data": {"id": cid, "cover": ""}}
+
+    @router.post("/cover/{item_id}/gif")
+    async def compat_cover_gif(item_id: int, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            return {"ok": True, "data": ctx.media_exp.build_item_cover_gif(ck, count=int(body.get("count") or 6), duration=int(body.get("duration") or 700), width=int(body.get("width") or 320), user_id=_admin.user_id)}
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/facet-gif/{kind}/{key:path}")
+    async def compat_facet_gif(kind: str, key: str, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            return {"ok": True, "data": ctx.media_exp.build_facet_cover_gif(kind, unquote(key), count=int(body.get("count") or 6), duration=int(body.get("duration") or 900), width=int(body.get("width") or 320), user_id=_admin.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/cover-any/{kind}/{key:path}")
+    def compat_cover_any_get(kind: str, key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return {"ok": True, "data": ctx.media_exp.get_cover_any(kind, unquote(key), user_id=principal.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/cover-any/{kind}/{key:path}")
+    async def compat_cover_any_post(kind: str, key: str, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return {"ok": True, "data": ctx.media_exp.upload_cover_any(kind, unquote(key), str(body.get("data") or ""), str(body.get("ext") or ""), user_id=_admin.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/cover-any/{kind}/{key:path}")
+    def compat_cover_any_del(kind: str, key: str, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return {"ok": True, "data": ctx.media_exp.delete_cover_any(kind, unquote(key), user_id=_admin.user_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Streams, Play (HMAC / Cast Token), Stream Choice & PlayCache ---
+
+    @router.get("/streams/{source}/{item_id}")
+    def compat_streams(source: str, item_id: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.media_exp.list_streams(ck, source_label=source, sign_play_fn=_sign_play_fn(ctx))
+
+    @router.get("/play/{source}/{item_id}")
+    @router.head("/play/{source}/{item_id}", include_in_schema=False)
+    def compat_play(
+        source: str,
+        item_id: int,
+        request: Request,
+        key: str = "",
+        _user: AuthPrincipal = Depends(require_user_or_cast),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        cid, _ck = resolve_ck_by_id(ctx, item_id)
+        sid = int(key[1:]) if (key.startswith("f") and key[1:].isdigit()) else 0
+        with ctx.db.catalog_db() as cconn:
+            if sid > 0:
+                src = cconn.execute("SELECT * FROM catalog_sources WHERE id = ?", (sid,)).fetchone()
+            else:
+                src = cconn.execute(
+                    "SELECT * FROM catalog_sources WHERE item_id = ? AND is_online = 1 ORDER BY is_strm ASC, file_size DESC LIMIT 1",
+                    (cid,),
+                ).fetchone()
+        if not src:
+            raise HTTPException(status_code=404, detail="Media source not found")
+        if int(src["is_strm"]) == 1 and str(src["stream_ref"] or "").startswith(("http://", "https://")):
+            return RedirectResponse(url=str(src["stream_ref"]), status_code=302)
+        fp = ctx.resolve_local_media_path(str(src["file_path"]))
+        is_cloud = is_library_cloud_mount(ctx.db, str(src["library_key"] or ""))
+        return direct_play_response(fp, request, cloud_cache=ctx.play_cache if is_cloud else None)
+
+    @router.get("/stream-choice")
+    def compat_sc_get(item_id: int = Query(default=0), principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        if item_id <= 0:
+            raise HTTPException(status_code=422, detail="item_id 必填")
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        res = ctx.media_exp.get_stream_choice(ck, user_id=principal.user_id)
+        return {"item_id": cid, "file_key": res["file_key"], "updated_at": res["updated_at"]}
+
+    @router.put("/stream-choice")
+    async def compat_sc_put(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        iid = int((body or {}).get("item_id") or 0)
+        if iid <= 0:
+            raise HTTPException(status_code=422, detail="item_id 必填")
+        cid, ck = resolve_ck_by_id(ctx, iid)
+        res = ctx.media_exp.set_stream_choice(ck, str(body.get("file_key") or ""), user_id=principal.user_id)
+        return {"ok": True, "item_id": cid, "file_key": res["file_key"]}
+
+    @router.get("/playcache")
+    def compat_pc_get(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.get_playcache_status()
+
+    @router.post("/playcache/settings")
+    async def compat_pc_set(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.media_exp.update_playcache_settings(int(body.get("remote_mb") or 0))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/playcache/clear")
+    def compat_pc_clear(_admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.clear_playcache()
+
+    # --- Online Subtitle Workbench Compat (29 routes delegating to SubtitlePlotService) ---
+
+    @router.get("/subtitles/providers")
+    def compat_sub_providers(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.list_providers()
+
+    @router.get("/subtitles/search")
+    def compat_sub_search(q: str = "", item_id: int = 0, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        ck = resolve_ck_by_id(ctx, item_id)[1] if item_id > 0 else ""
+        return ctx.subtitles.search_online(query=q, canonical_key=ck)
+
+    @router.post("/subtitles/score")
+    async def compat_sub_score(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        iid = int(body.get("item_id") or 0)
+        ck = resolve_ck_by_id(ctx, iid)[1] if iid > 0 else ""
+        return ctx.subtitles.score_candidates(list(body.get("items") or []), canonical_key=ck)
+
+    @router.get("/subtitles/captcha")
+    def compat_sub_captcha_get(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.subtitles.javzimu_provider().fetch_captcha()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @router.post("/subtitles/captcha")
+    async def compat_sub_captcha_post(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.subtitles.javzimu_provider().verify_captcha(str(body.get("captchaId") or ""), str(body.get("answer") or ""))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @router.get("/subtitles/javzimu/status")
+    def compat_sub_javzimu_status(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.javzimu_provider().status()
+
+    @router.post("/subtitles/save")
+    async def compat_sub_save(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        iid = int(body.get("item_id") or 0)
+        if iid <= 0:
+            raise HTTPException(status_code=422, detail="item_id 必填")
+        _, ck = resolve_ck_by_id(ctx, iid)
+        try:
+            return ctx.subtitles.save_online_subtitle(
+                canonical_key=ck,
+                provider=str(body.get("provider") or ""),
+                ref=str(body.get("ref") or ""),
+                lang=str(body.get("lang") or ""),
+                name=str(body.get("name") or ""),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/subtitles/auto")
+    async def compat_sub_auto(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        ids = list(body.get("item_ids") or [])
+        if body.get("item_id"):
+            ids.append(int(body["item_id"]))
+        cks = [resolve_ck_by_id(ctx, int(i))[1] for i in ids]
+        return ctx.subtitles.auto_create_task(cks, min_score=int(body.get("min_score") or 60), lang=str(body.get("lang") or "chs"))
+
+    @router.get("/subtitles/auto/tasks")
+    def compat_sub_auto_tasks(limit: int = 50, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.auto_list_tasks(limit=limit)
+
+    @router.get("/subtitles/auto/task")
+    def compat_sub_auto_task(id: int = Query(default=0), _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.subtitles.auto_get_task(id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/subtitles/auto/task/cancel")
+    async def compat_sub_auto_cancel(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.subtitles.auto_cancel_task(int(body.get("task_id") or 0))
+
+    @router.get("/subtitles/owned")
+    def compat_sub_owned(item_id: int = Query(default=0), _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        if item_id <= 0:
+            raise HTTPException(status_code=422, detail="item_id 必填")
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        res = ctx.subtitles.list_owned(ck)
+        return {**res, "item_id": cid}
+
+    @router.delete("/subtitles/owned")
+    def compat_sub_owned_del(item_id: int = Query(default=0), name: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        try:
+            return ctx.subtitles.delete_owned(ck, name)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @router.get("/subtitles/health")
+    def compat_sub_health(limit: int = 500, offset: int = 0, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.health_scan(limit=limit, offset=offset)
+
+    @router.get("/subtitles/queue")
+    def compat_sub_q(state: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.queue_list(state=state)
+
+    @router.post("/subtitles/queue/add")
+    async def compat_sub_q_add(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        cks = [resolve_ck_by_id(ctx, int(i))[1] for i in (body.get("ids") or [])]
+        return ctx.subtitles.queue_add(cks, lang=str(body.get("lang") or "chs"))
+
+    @router.post("/subtitles/queue/set")
+    async def compat_sub_q_set(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        _, ck = resolve_ck_by_id(ctx, int(body.get("metadata_id") or 0))
+        try:
+            return ctx.subtitles.queue_set(ck, str(body.get("action") or ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/subtitles/queue/clear-dead")
+    async def compat_sub_q_clear(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        return ctx.subtitles.queue_clear_dead(body.get("states"))
+
+    @router.post("/subtitles/queue/match")
+    async def compat_sub_q_match(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        _, ck = resolve_ck_by_id(ctx, int(body.get("metadata_id") or 0))
+        return ctx.subtitles.queue_match(ck, list(body.get("items") or []))
+
+    @router.post("/subtitles/queue/confirm")
+    async def compat_sub_q_confirm(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        _, ck = resolve_ck_by_id(ctx, int(body.get("metadata_id") or 0))
+        return ctx.subtitles.queue_confirm(ck, chosen=body.get("chosen"), version=str(body.get("version") or ""))
+
+    @router.get("/subtitles/versions")
+    def compat_sub_vers(item_id: int = 0, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        ck = resolve_ck_by_id(ctx, item_id)[1] if item_id > 0 else ""
+        return ctx.subtitles.list_versions(canonical_key=ck)
+
+    @router.get("/subtitles/local")
+    def compat_sub_local(item_id: int = 0, name: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        try:
+            return ctx.subtitles.load_local_subtitle_to_cache(ck, name)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/subtitles/import")
+    async def compat_sub_import(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        iid = int(body.get("item_id") or 0)
+        ck = resolve_ck_by_id(ctx, iid)[1] if iid > 0 else ""
+        try:
+            return ctx.subtitles.import_subtitle_base64(content_b64=str(body.get("content") or ""), filename=str(body.get("filename") or "subtitle.srt"), canonical_key=ck)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/subtitles/url")
+    async def compat_sub_url(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        iid = int(body.get("item_id") or 0)
+        ck = resolve_ck_by_id(ctx, iid)[1] if iid > 0 else ""
+        try:
+            return ctx.subtitles.import_subtitle_url(url=str(body.get("url") or ""), canonical_key=ck)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @router.get("/subtitles/choice")
+    def compat_sub_choice_get(item_id: int = 0, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        res = ctx.subtitles.get_choice(ck, user_id=principal.user_id)
+        return {**res, "item_id": cid} if res else {}
+
+    @router.put("/subtitles/choice")
+    async def compat_sub_choice_put(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        _, ck = resolve_ck_by_id(ctx, int(body.get("item_id") or 0))
+        return ctx.subtitles.set_choice(ck, str(body.get("subtitle_id") or ""), user_id=principal.user_id)
+
+    @router.get("/subtitles")
+    def compat_sub_list(item_id: int = 0, principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.subtitles.list_item_subtitles(ck, user_id=principal.user_id)
+
+    @router.get("/subtitle/{sid}")
+    @router.head("/subtitle/{sid}", include_in_schema=False)
+    def compat_sub_get(sid: str, format: str = "", _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        try:
+            text, mt = ctx.subtitles.get_subtitle_content(sid, fmt=format)
+            return Response(
+                content=text.encode("utf-8"),
+                media_type=mt,
+                headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # ==================================================================
+    # M3.5c: Search Intelligence, 14-Report Watch Stats, Tier Lists, Storage, Cast & Ops
+    # ==================================================================
+
+    @router.get("/suggest")
+    def compat_suggest(q: str = "", types: str = "film", per: int = 6, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        tlist = [t.strip() for t in types.split(",") if t.strip()]
+        return ctx.search_stats_tier.suggest(q, types=tlist, per=per, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/search/history")
+    def compat_sh_get(limit: int = 20, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.list_search_history(limit=limit, user_id=principal.user_id)
+
+    @router.post("/search/history")
+    async def compat_sh_add(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_stats_tier.add_search_history(str(body.get("q") or ""), user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.delete("/search/history")
+    def compat_sh_del(q: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.delete_search_history(q=q, user_id=principal.user_id)
+
+    @router.get("/search/reindex")
+    def compat_reindex_get(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.reindex_status()
+
+    @router.post("/search/reindex")
+    def compat_reindex_post(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.reindex_pinyin(user_id=principal.user_id)
+
+    @router.get("/search/misses")
+    def compat_misses_get(limit: int = 40, todo: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.list_search_misses(limit=limit, todo=todo in ("1", "true"), user_id=principal.user_id)
+
+    @router.delete("/search/misses")
+    def compat_misses_del(q: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.delete_search_misses(q=q, user_id=principal.user_id)
+
+    @router.get("/search/aliases")
+    def compat_aliases_get(target: str = "", source: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.list_search_aliases(target=target, source=source, user_id=principal.user_id)
+
+    @router.post("/search/aliases")
+    async def compat_aliases_post(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.search_stats_tier.add_search_aliases(await request.json(), user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.delete("/search/aliases")
+    def compat_aliases_del(alias: str = "", target: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.search_stats_tier.delete_search_aliases(alias, target=target, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/search/expand")
+    def compat_expand(q: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.expand_search(q, user_id=principal.user_id)
+
+    @router.post("/names/check")
+    async def compat_names_check(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return {"ok": True, "data": ctx.search_stats_tier.check_names(list(body.get("items") or []), user_id=principal.user_id)}
+
+    # --- Watch Stats (18 routes) ---
+
+    @router.get("/stats")
+    def compat_stats(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.summary_stats(user_id=principal.user_id)
+
+    @router.post("/stats/sample")
+    async def compat_stats_sample(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            mid = int(body.get("metadata_id"))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="metadata_id 必填")
+        _, ck = resolve_ck_by_id(ctx, mid)
+        return ctx.search_stats_tier.add_play_sample(
+            ck,
+            position=float(body.get("position") or 0),
+            duration=float(body.get("duration") or 0),
+            src=str(body.get("src") or "app"),
+            local_date=str(body.get("local_date") or ""),
+            local_hour=int(body.get("local_hour") if body.get("local_hour") is not None else -1),
+            at=str(body.get("at") or ""),
+            user_id=principal.user_id,
+        )
+
+    @router.get("/stats/overview")
+    def compat_st_overview(from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_overview(date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/trend")
+    def compat_st_trend(weeks: int = 12, from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_trend(weeks=weeks, date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/when")
+    def compat_st_when(from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_when(date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/heat")
+    def compat_st_heat(mid: int = 0, from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        ck = resolve_ck_by_id(ctx, mid)[1] if mid > 0 else "ALL"
+        return ctx.search_stats_tier.stats_heat(canonical_key=ck, mid=mid if mid > 0 else None, date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/calendar")
+    def compat_st_cal(days: int = 371, scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_calendar(days=days, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/annual")
+    def compat_st_annual(year: int = 0, scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.search_stats_tier.stats_annual(year=year, scope=scope, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/stats/top")
+    def compat_st_top(kind: str = "actor", limit: int = 10, from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.search_stats_tier.stats_top(kind=kind, limit=limit, date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/stats/rebuild")
+    def compat_st_rebuild(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {"ok": True, "version": 2, "data": ctx.search_stats_tier.rebuild_stats(user_id=principal.user_id)}
+
+    @router.post("/stats/purge")
+    async def compat_st_purge(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_stats_tier.stats_purge(date_from=str(body.get("from") or ""), date_to=str(body.get("to") or ""), scope=str(body.get("scope") or "test"), user_id=_admin.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/stats/testdata")
+    async def compat_st_testdata(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_stats_tier.stats_testdata(films=int(body.get("films") or 6), days=int(body.get("days") or 28), user_id=_admin.user_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.get("/stats/tag-hygiene")
+    def compat_st_th(limit: int = 12, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_tag_hygiene(limit=limit, user_id=principal.user_id)
+
+    @router.get("/stats/dropoff")
+    def compat_st_drop(kind: str = "actor", limit: int = 10, from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.search_stats_tier.stats_dropoff(kind=kind, limit=limit, date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/stats/dropcurve")
+    def compat_st_dc(from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_dropcurve(date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    @router.get("/stats/idle")
+    def compat_st_idle(days: int = 30, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_idle(days=days, user_id=principal.user_id)
+
+    @router.get("/stats/funnel")
+    def compat_st_funnel(days: int = 90, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_funnel(days=days, user_id=principal.user_id)
+
+    @router.get("/stats/conflict")
+    def compat_st_conflict(from_: str = Query(default="", alias="from"), to: str = "", scope: str = "real", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.stats_conflict(date_from=from_, date_to=to, scope=scope, user_id=principal.user_id)
+
+    # --- Tier, Storage, Cast, Crash & Update Manifest ---
+
+    @router.post("/tier/generate")
+    async def compat_tier_gen(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.tier_generate(await request.json(), user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/tier/current")
+    def compat_tier_cur(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.tier_current(user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+
+    @router.get("/tier/snapshots")
+    def compat_tier_snaps(limit: int = 20, offset: int = 0, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.tier_snapshots(limit=limit, offset=offset, user_id=principal.user_id)
+
+    @router.get("/tier/snapshots/{sid}")
+    def compat_tier_snap_one(sid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.search_stats_tier.tier_snapshot_detail(sid, user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.delete("/tier/snapshots/{sid}")
+    def compat_tier_snap_del(sid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.tier_snapshot_delete(sid, user_id=principal.user_id)
+
+    @router.post("/tier/pick")
+    async def compat_tier_pick(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_stats_tier.tier_pick(int(body.get("id") or 0), user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/storage")
+    def compat_storage(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.storage_report()
+
+    @router.put("/storage")
+    async def compat_storage_put(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_stats_tier.update_storage_budget(str(body.get("key") or ""), int(body.get("mb")))
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/storage/clean")
+    async def compat_storage_clean(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        age = body.get("age_days")
+        age_int = int(age) if (age is not None and str(age).strip() != "" and int(age) >= 0) else None
+        try:
+            return ctx.search_stats_tier.clean_storage(str(body.get("key") or ""), age_days=age_int)
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/cast/token")
+    def compat_cast_toks(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {"ok": True, "data": {"items": ctx.search_stats_tier.list_cast_tokens(user_id=principal.user_id)}}
+
+    @router.post("/cast/token")
+    async def compat_cast_tok_create(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        base = f"{request.url.scheme}://{request.headers.get('host', '127.0.0.1:8780')}"
+        return {"ok": True, "data": ctx.search_stats_tier.create_cast_token(hours=int((body or {}).get("hours") or 12), user_id=principal.user_id, base_url=base)}
+
+    @router.delete("/cast/token/{token}")
+    def compat_cast_tok_del(token: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {"ok": True, "data": {"removed": ctx.search_stats_tier.delete_cast_token(token, user_id=principal.user_id)}}
+
+    @router.post("/cast/link")
+    async def compat_cast_link(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        mid = int((body or {}).get("mid") or 0)
+        if mid <= 0:
+            raise HTTPException(status_code=422, detail="mid 必填")
+        cid, ck = resolve_ck_by_id(ctx, mid)
+        with ctx.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT number, title FROM catalog_items WHERE id = ?", (cid,)).fetchone()
+        source = str(body.get("source") or "avera.local")[:32]
+        key = str(body.get("key") or "")[:64]
+        base = f"{request.url.scheme}://{request.headers.get('host', '127.0.0.1:8780')}"
+        existing = ctx.search_stats_tier.list_cast_tokens(user_id=principal.user_id)
+        if existing:
+            tok_info = existing[0]
+        else:
+            tok_info = ctx.search_stats_tier.create_cast_token(hours=int(body.get("hours") or 12), user_id=principal.user_id, base_url=base)
+        tok = tok_info["token"]
+        k_q = f"&key={key}" if key else ""
+        return {
+            "ok": True,
+            "data": {
+                "mid": cid,
+                "number": str(row["number"]) if row else ck,
+                "title": str(row["title"]) if row else "",
+                "source": source,
+                "key": key,
+                "token": tok,
+                "expires_at": tok_info["expires_at"],
+                "base": base,
+                "url": f"{base}/api/user/play/{source}/{cid}?ct={tok}{k_q}",
+                "cover_url": f"{base}/api/user/cast/cover/{cid}?ct={tok}",
+                "subtitles_url": f"{base}/api/user/subtitles?item_id={cid}&ct={tok}",
+                "subtitle_url_tpl": f"{base}/api/user/subtitle/{{sid}}?format=vtt&ct={tok}",
+                "hint": "投屏链接使用有时效的只读令牌，可随时在设备与投屏页吊销。",
+            },
+        }
+
+    @router.get("/cast/cover/{item_id}")
+    def compat_cast_cover(item_id: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        cid, _ = resolve_ck_by_id(ctx, item_id)
+        with ctx.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE id = ?", (cid,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Item not found")
+        raw = str(row["poster_path"] or row["fanart_path"] or "")
+        if not raw:
+            raise HTTPException(status_code=404, detail="No cover image")
+        p = ctx.resolve_local_media_path(raw)
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="Cover file not found")
+        rendered = ctx.thumbs.get_or_create(p, tier="thumb_md")
+        return FileResponse(rendered.path, media_type=rendered.media_type, headers={"Cache-Control": "public, max-age=604800"})
+
+    @router.post("/crash")
+    async def compat_crash(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.search_stats_tier.record_crash_report(str((body or {}).get("text") or ""))
+
+    @router.get("/update/manifest")
+    def compat_update_manifest(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.get_update_manifest()
