@@ -77,12 +77,26 @@ def _discover_legacy_paths(
     extra_user_db: Path | None = None,
     extra_trans_db: Path | None = None,
     legacy_user_dir: Path | None = None,
+    legacy_resources_dir: Path | None = None,
 ) -> dict[str, Path | None]:
-    def find_first(candidates: list[Path]) -> Path | None:
+    def find_first(candidates: list[Path | None]) -> Path | None:
         for p in candidates:
             if p and p.exists():
                 return p
         return None
+
+    def find_first_nonempty_dir(candidates: list[Path | None]) -> Path | None:
+        first_existing: Path | None = None
+        for p in candidates:
+            if p and p.is_dir():
+                if first_existing is None:
+                    first_existing = p
+                try:
+                    if any(p.iterdir()):
+                        return p
+                except OSError:
+                    continue
+        return first_existing
 
     # Allow user to pass either a folder or direct .db file cleanly
     amane_base = legacy_dir.parent if legacy_dir.is_file() else legacy_dir
@@ -126,7 +140,12 @@ def _discover_legacy_paths(
         "amane_db": amane_db,
         "user_db": user_db,
         "translations_db": trans_db,
-        "resources_dir": find_first([amane_base / "resources", user_base / "resources"]),
+        "resources_dir": find_first_nonempty_dir([
+            legacy_resources_dir,
+            amane_base / "resources",
+            amane_base.parent / "amane-resources",
+            user_base / "resources",
+        ]),
         "subtitles_dir": find_first([
             user_base / "subtitles",
             user_base / "data" / "subtitles",
@@ -179,6 +198,7 @@ class LegacyMigrationEngine:
         legacy_dir: Path,
         *,
         legacy_user_dir: Path | None = None,
+        legacy_resources_dir: Path | None = None,
         user_db_path: Path | None = None,
         translations_db_path: Path | None = None,
     ) -> dict[str, Any]:
@@ -188,6 +208,7 @@ class LegacyMigrationEngine:
             user_db_path,
             translations_db_path,
             legacy_user_dir=legacy_user_dir,
+            legacy_resources_dir=legacy_resources_dir,
         )
         table_counts: dict[str, int] = {}
         catalog_count = 0
@@ -253,6 +274,7 @@ class LegacyMigrationEngine:
         legacy_dir: Path,
         *,
         legacy_user_dir: Path | None = None,
+        legacy_resources_dir: Path | None = None,
         user_db_path: Path | None = None,
         translations_db_path: Path | None = None,
         incremental: bool = False,
@@ -265,6 +287,7 @@ class LegacyMigrationEngine:
             user_db_path,
             translations_db_path,
             legacy_user_dir=legacy_user_dir,
+            legacy_resources_dir=legacy_resources_dir,
         )
         now = utc_now_iso()
         reconciliation: dict[str, dict[str, int]] = {}
@@ -1125,6 +1148,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="AVera Lossless Legacy Amane Migration Tool (v3)")
     parser.add_argument("--legacy-dir", required=True, help="Path to read-only legacy AMANE_DATA directory (amane/data)")
     parser.add_argument("--legacy-user-dir", default="", help="Optional path to read-only legacy amane-user DATA_DIR (amane-user/data)")
+    parser.add_argument("--legacy-resources-dir", default="", help="Optional path to external read-only legacy amane resources dir (e.g. amane-resources)")
     parser.add_argument("--user-db", default="", help="Optional explicit path to legacy user.db")
     parser.add_argument("--translations-db", default="", help="Optional explicit path to legacy translations.db")
     parser.add_argument("--dry-run", action="store_true", help="Step 1: Non-destructive preflight report")
@@ -1140,6 +1164,11 @@ def main() -> int:
     engine = LegacyMigrationEngine(db, settings.assets_dir)
 
     legacy_user_p = Path(args.legacy_user_dir) if args.legacy_user_dir else None
+    legacy_res_p = (
+        Path(args.legacy_resources_dir)
+        if args.legacy_resources_dir
+        else (Path(settings.legacy_resources_dir) if settings.legacy_resources_dir else None)
+    )
     user_db_p = Path(args.user_db) if args.user_db else None
     trans_db_p = Path(args.translations_db) if args.translations_db else None
 
@@ -1147,6 +1176,7 @@ def main() -> int:
         res = engine.migrate(
             Path(args.legacy_dir),
             legacy_user_dir=legacy_user_p,
+            legacy_resources_dir=legacy_res_p,
             user_db_path=user_db_p,
             translations_db_path=trans_db_p,
             incremental=args.incremental,
@@ -1156,6 +1186,7 @@ def main() -> int:
         res = engine.dry_run(
             Path(args.legacy_dir),
             legacy_user_dir=legacy_user_p,
+            legacy_resources_dir=legacy_res_p,
             user_db_path=user_db_p,
             translations_db_path=trans_db_p,
         )

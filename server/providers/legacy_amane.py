@@ -7,7 +7,9 @@ legacy amane-user/core/db.py so live upstream WAL checkpoints never cause 500s.
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,32 +22,85 @@ from server.media.cloud_guard import looks_like_cloud_mount
 from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
 
 
+def _copy_legacy_sqlite_snapshot(db_path: Path, snap_dir: Path) -> Path:
+    """Copy a legacy SQLite DB + sibling -wal/-shm into a writable temp dir (zero writes to :ro source)."""
+    dst_db = snap_dir / db_path.name
+    shutil.copy2(db_path, dst_db)
+    for suffix in ("-wal", "-shm"):
+        sidecar = db_path.parent / f"{db_path.name}{suffix}"
+        if sidecar.is_file():
+            try:
+                shutil.copy2(sidecar, snap_dir / sidecar.name)
+            except OSError:
+                pass
+    return dst_db
+
+
 @contextmanager
 def open_legacy_ro(db_path: Path) -> Iterator[sqlite3.Connection]:
-    """Open legacy SQLite DB strictly read-only with WAL retry -> immutable fallback."""
+    """Open legacy SQLite DB strictly read-only, resilient to :ro mounts & active WAL mode.
+
+    Strategy:
+      1. If a sibling `-wal` exists OR opening `file:...?mode=ro` fails (e.g., `:ro` mount
+         without `-shm` on a WAL-mode `user.db`), copy db + `-wal`/`-shm` into a private
+         writable temp snapshot directory so SQLite replays `-wal` completely with zero writes
+         to the `:ro` mount and zero `unable to open database file` / `immutable=1` staleness.
+      2. If temp snapshot copy fails (e.g. disk full), fall back cleanly to `mode=ro&immutable=1`.
+    """
+    p = Path(db_path).resolve()
     conn: sqlite3.Connection | None = None
-    for attempt in range(2):
+    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+
+    has_wal = (p.parent / f"{p.name}-wal").is_file()
+    if not has_wal:
+        uri_ro = f"{p.as_uri()}?mode=ro"
+        for attempt in range(2):
+            try:
+                conn = sqlite3.connect(uri_ro, uri=True, timeout=10)
+                conn.row_factory = sqlite3.Row
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                break
+            except sqlite3.DatabaseError:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                if attempt == 0:
+                    time.sleep(0.05)
+
+    if conn is None:
+        # WAL-safe temp snapshot copy: handles both active -wal and :ro mounts missing -shm!
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+            tmp_ctx = tempfile.TemporaryDirectory(prefix="avera_legacy_snap_")
+            snap_db = _copy_legacy_sqlite_snapshot(p, Path(tmp_ctx.name))
+            conn = sqlite3.connect(str(snap_db), timeout=10)
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-            break
-        except sqlite3.DatabaseError:
+        except Exception:
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
                 conn = None
-            if attempt == 0:
-                time.sleep(0.05)
+            if tmp_ctx is not None:
+                tmp_ctx.cleanup()
+                tmp_ctx = None
+
     if conn is None:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=10)
+        conn = sqlite3.connect(f"{p.as_uri()}?mode=ro&immutable=1", uri=True, timeout=10)
         conn.row_factory = sqlite3.Row
+
     try:
         yield conn
     finally:
-        conn.close()
+        try:
+            conn.close()
+        finally:
+            if tmp_ctx is not None:
+                tmp_ctx.cleanup()
 
 
 def _json_list(raw: Any) -> list[str]:

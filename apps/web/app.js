@@ -196,6 +196,7 @@
       $("btn-toggle-add-lib").classList.remove("hidden");
       document.querySelectorAll('.tab[data-admin="1"]').forEach((t) => t.classList.remove("hidden"));
       switchTab("migration");
+      loadMigrationAutoDetect();
       loadProxies();
       loadBackupPanel();
     }
@@ -311,15 +312,46 @@
     loadCatalog();
   });
 
+  let migAutoReady = false;
+
+  async function loadMigrationAutoDetect() {
+    try {
+      const det = await api("/migration/auto-detect");
+      migAutoReady = !!det.ready;
+      const banner = $("mig-auto-banner");
+      const details = $("mig-path-details");
+      const summary = $("mig-path-summary");
+      if (det.ready) {
+        if (banner) {
+          banner.textContent = `✓ ${det.hint}`;
+          banner.classList.remove("hidden", "error");
+        }
+        if (details) details.open = false;
+        if (summary) summary.textContent = "已自动识别旧版挂载目录（如需手动覆盖路径点此展开）";
+        if (det.legacy_dir && !$("mig-legacy-dir").value) $("mig-legacy-dir").value = det.legacy_dir;
+        if (det.legacy_user_dir && !$("mig-legacy-user-dir").value) $("mig-legacy-user-dir").value = det.legacy_user_dir;
+        if (det.legacy_resources_dir && $("mig-legacy-res-dir") && !$("mig-legacy-res-dir").value) {
+          $("mig-legacy-res-dir").value = det.legacy_resources_dir;
+        }
+      } else {
+        if (banner) banner.classList.add("hidden");
+        if (details) details.open = true;
+      }
+    } catch {
+      migAutoReady = false;
+    }
+  }
+
   async function runMigration(endpoint) {
     const legacyDir = $("mig-legacy-dir").value.trim();
-    if (!legacyDir) {
-      showNotice("mig-inline-msg", "请先填写「① 旧版 Amane 主库数据目录（amane/data）」，再点击检查。", true);
+    if (!legacyDir && !migAutoReady) {
+      showNotice("mig-inline-msg", "请先填写「① 旧版 Amane 主库数据目录」，再点击检查。", true);
       return;
     }
     const body = {
       legacy_dir: legacyDir,
       legacy_user_dir: $("mig-legacy-user-dir").value.trim(),
+      legacy_resources_dir: $("mig-legacy-res-dir") ? $("mig-legacy-res-dir").value.trim() : "",
       translations_db_path: $("mig-trans-db").value.trim(),
       link_mode: $("mig-link-mode").value,
     };
@@ -351,6 +383,8 @@
             lines.push(`✓ 发现 ${TABLE_LABELS[tbl] || tbl}：${cnt} 条`);
           }
         }
+        const resFiles = res.disk_assets && res.disk_assets.resources_dir ? res.disk_assets.resources_dir.files : 0;
+        if (resFiles > 0) lines.push(`✓ 发现缩略图与剧照资源：${resFiles} 份`);
         const subFiles = res.disk_assets && res.disk_assets.subtitles_dir ? res.disk_assets.subtitles_dir.files : 0;
         if (subFiles > 0) lines.push(`✓ 发现外挂字幕文件：${subFiles} 份`);
         if (!lines.length) {

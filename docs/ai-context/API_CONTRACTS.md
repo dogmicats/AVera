@@ -35,6 +35,7 @@
   - `GET /api/v1/discover`（免登录最小脱敏，仅返回 `{ service: "AVera", server_id, server_name, version, port, sandbox_mode, setup_required }` 及显式 `advertise_url` / 管理员勾选共享时的 `wan_url`；关闭发现时返回 `404`）；
   - `UDP 8781` 广播应答（接受纯文本 `AVERA_DISCOVER_V1` 或 `{"magic":"AVERA_DISCOVER_V1","nonce":"..."}`）+ 标准 mDNS `_avera._tcp.local.`；
   - `GET/PUT /api/v1/network/discovery`（管理员热配置 `enabled`/`server_name`/`advertise_url`/`wan_url`/`share_wan_url` 并免重启生效）。
+- **旧版搬家免手填自动识别**：`GET /api/v1/migration/auto-detect`（管理员，自动探测已挂载的旧主库/观影库/独立 `amane-resources` 目录），`POST /api/v1/migration/{dry-run,run,incremental}` 均支持空 `legacy_dir` 自动使用已挂载目录与可选 `legacy_resources_dir`。
 
 ## 4. 旧版过渡兼容层（`/api/user/*`）
 - 覆盖 `amane-hap` 133+ 公开端点（含免登录 `GET /api/user/ping`、`?ct=` 只读投屏、`suggest()` 真实 `actors.id`/`gender`/`image`/`alias`、`libraries[].count`、`image_token: ""`、`reason_kind`、按库分栏 `rows`、`shorts` 秒级 `start`/`dur`、`/trailer/{id}` & `/trailers` 及 AI 薄转发）。

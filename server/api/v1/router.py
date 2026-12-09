@@ -196,8 +196,9 @@ class MetaOverridePayload(BaseModel):
 
 
 class MigrationPayload(BaseModel):
-    legacy_dir: str
+    legacy_dir: str = ""
     legacy_user_dir: str = ""
+    legacy_resources_dir: str = ""
     user_db_path: str = ""
     translations_db_path: str = ""
     link_mode: str = "copy"
@@ -280,6 +281,7 @@ def build_v1_router() -> APIRouter:
                 "decoupled": ctx.settings.db_dir.resolve() != ctx.settings.assets_dir.resolve(),
                 "default_legacy_dir": ctx.settings.legacy_amane_dir,
                 "default_legacy_user_dir": ctx.settings.legacy_user_dir,
+                "default_legacy_resources_dir": ctx.settings.legacy_resources_dir,
             },
         }
 
@@ -1409,24 +1411,145 @@ def build_v1_router() -> APIRouter:
 
     # --- Lossless Legacy Amane Migration Wizard API (Admin) ---
 
-    def _resolve_mig_paths(payload: MigrationPayload) -> tuple[Path, Path | None, Path | None, Path | None]:
-        legacy_p = Path(payload.legacy_dir.strip())
-        if not payload.legacy_dir.strip() or not legacy_p.exists():
-            raise HTTPException(
-                status_code=400,
-                detail="找不到旧版 Amane 主库目录（AMANE_DATA），请检查路径是否存在并可读。",
+    def _detect_default_legacy_mounts(ctx: AppContext) -> dict[str, Any]:
+        from server.db.migrate_v3 import _dir_stats, _discover_legacy_paths
+
+        def _pick_dir(configured: str, fallbacks: tuple[str, ...]) -> Path | None:
+            cands: list[Path] = []
+            if (configured or "").strip():
+                cands.append(Path(configured.strip()))
+            for fb in fallbacks:
+                p = Path(fb)
+                if p not in cands:
+                    cands.append(p)
+            first_existing: Path | None = None
+            for p in cands:
+                if p.is_dir():
+                    if first_existing is None:
+                        first_existing = p
+                    try:
+                        if any(p.iterdir()):
+                            return p
+                    except OSError:
+                        continue
+            return first_existing
+
+        in_docker = Path("/.dockerenv").exists() or Path("/legacy").is_dir()
+        amane_p = _pick_dir(ctx.settings.legacy_amane_dir, ("/legacy/amane-data",))
+        user_p = _pick_dir(ctx.settings.legacy_user_dir, ("/legacy/amane-user-data",))
+        res_p = _pick_dir(ctx.settings.legacy_resources_dir, ("/legacy/amane-resources",))
+
+        discovered = (
+            _discover_legacy_paths(amane_p, legacy_user_dir=user_p, legacy_resources_dir=res_p)
+            if amane_p is not None
+            else {
+                "amane_db": None,
+                "user_db": None,
+                "translations_db": None,
+                "resources_dir": res_p,
+                "subtitles_dir": None,
+                "photos_dir": None,
+                "highlights_dir": None,
+            }
+        )
+        res_files, _ = _dir_stats(discovered.get("resources_dir"))
+        sub_files, _ = _dir_stats(discovered.get("subtitles_dir"))
+        photo_files, _ = _dir_stats(discovered.get("photos_dir"))
+        ready = bool(discovered.get("amane_db") or discovered.get("user_db"))
+
+        parts: list[str] = []
+        if discovered.get("amane_db"):
+            parts.append("主片库")
+        if discovered.get("user_db"):
+            parts.append("观影记忆库")
+        if discovered.get("translations_db"):
+            parts.append("翻译缓存")
+        if res_files > 0:
+            parts.append(f"缩略图/剧照资源 {res_files} 份")
+        if sub_files > 0:
+            parts.append(f"外挂字幕 {sub_files} 份")
+        if photo_files > 0:
+            parts.append(f"演员写真 {photo_files} 份")
+
+        if ready:
+            src_label = "容器已挂载的旧版数据" if in_docker else "已配置的旧版数据目录"
+            hint = f"已自动识别{src_label}（{' · '.join(parts)}），无需手填映射路径，直接点下方「① 先检查旧数据」即可。"
+            if res_files == 0 and in_docker:
+                hint += "（未检测到外部缩略图资源目录，如需一并搬运旧缩略图可在编排文件额外只读挂载 amane-resources）"
+        else:
+            hint = (
+                "暂未在默认挂载目录发现旧版数据，请展开下方手动填写路径，或在容器编排文件中挂载旧版数据目录。"
+                if in_docker
+                else "请填写旧版 Amane 数据目录后点击检查。"
             )
-        legacy_user_p: Path | None = None
-        if payload.legacy_user_dir.strip():
-            legacy_user_p = Path(payload.legacy_user_dir.strip())
-            if not legacy_user_p.exists():
+
+        return {
+            "ok": True,
+            "in_docker": in_docker,
+            "ready": ready,
+            "legacy_dir": str(amane_p) if amane_p else "",
+            "legacy_user_dir": str(user_p) if user_p else "",
+            "legacy_resources_dir": str(discovered.get("resources_dir")) if discovered.get("resources_dir") else (str(res_p) if res_p else ""),
+            "found": {
+                "amane_db": bool(discovered.get("amane_db")),
+                "user_db": bool(discovered.get("user_db")),
+                "translations_db": bool(discovered.get("translations_db")),
+                "resources_files": res_files,
+                "subtitles_files": sub_files,
+                "photos_files": photo_files,
+            },
+            "hint": hint,
+        }
+
+    @router.get("/migration/auto-detect")
+    def migration_auto_detect(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return _detect_default_legacy_mounts(ctx)
+
+    def _resolve_mig_paths(
+        payload: MigrationPayload,
+        ctx: AppContext,
+    ) -> tuple[Path, Path | None, Path | None, Path | None, Path | None]:
+        auto = _detect_default_legacy_mounts(ctx)
+        raw_legacy = payload.legacy_dir.strip() or auto["legacy_dir"]
+        legacy_p = Path(raw_legacy) if raw_legacy else Path("")
+        if not raw_legacy or not legacy_p.exists():
+            if auto["ready"] and payload.legacy_dir.strip():
                 raise HTTPException(
                     status_code=400,
-                    detail="找不到旧版 amane-user 观影数据目录（DATA_DIR），请检查路径是否存在并可读。",
+                    detail="当前路径在容器内不可见；系统已自动识别挂载好的旧版目录，请直接留空使用自动识别结果（无需手填宿主机路径）。",
                 )
+            raise HTTPException(
+                status_code=400,
+                detail="找不到旧版 Amane 主库目录，请检查目录是否已挂载或路径是否可读。",
+            )
+        legacy_user_p: Path | None = None
+        raw_user = payload.legacy_user_dir.strip() or auto["legacy_user_dir"]
+        if raw_user:
+            cand_user = Path(raw_user)
+            if payload.legacy_user_dir.strip() and not cand_user.exists():
+                raise HTTPException(
+                    status_code=400,
+                    detail="找不到旧版 amane-user 观影数据目录，请检查目录是否已挂载或直接留空使用自动识别。",
+                )
+            if cand_user.exists():
+                legacy_user_p = cand_user
+        legacy_res_p: Path | None = None
+        raw_res = payload.legacy_resources_dir.strip() or auto["legacy_resources_dir"]
+        if raw_res:
+            cand_res = Path(raw_res)
+            if payload.legacy_resources_dir.strip() and not cand_res.exists():
+                raise HTTPException(
+                    status_code=400,
+                    detail="找不到旧版缩略图与截图资源目录（amane-resources），请检查路径是否存在并可读。",
+                )
+            if cand_res.is_dir():
+                legacy_res_p = cand_res
         user_db_p = Path(payload.user_db_path.strip()) if payload.user_db_path.strip() else None
         trans_db_p = Path(payload.translations_db_path.strip()) if payload.translations_db_path.strip() else None
-        return legacy_p, legacy_user_p, user_db_p, trans_db_p
+        return legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p
 
     @router.post("/migration/dry-run")
     def migration_dry_run(
@@ -1434,10 +1557,11 @@ def build_v1_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        legacy_p, legacy_user_p, user_db_p, trans_db_p = _resolve_mig_paths(payload)
+        legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
         return ctx.migration.dry_run(
             legacy_p,
             legacy_user_dir=legacy_user_p,
+            legacy_resources_dir=legacy_res_p,
             user_db_path=user_db_p,
             translations_db_path=trans_db_p,
         )
@@ -1448,10 +1572,11 @@ def build_v1_router() -> APIRouter:
         admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        legacy_p, legacy_user_p, user_db_p, trans_db_p = _resolve_mig_paths(payload)
+        legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
         return ctx.migration.migrate(
             legacy_p,
             legacy_user_dir=legacy_user_p,
+            legacy_resources_dir=legacy_res_p,
             user_db_path=user_db_p,
             translations_db_path=trans_db_p,
             incremental=False,
@@ -1465,10 +1590,11 @@ def build_v1_router() -> APIRouter:
         admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        legacy_p, legacy_user_p, user_db_p, trans_db_p = _resolve_mig_paths(payload)
+        legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
         return ctx.migration.migrate(
             legacy_p,
             legacy_user_dir=legacy_user_p,
+            legacy_resources_dir=legacy_res_p,
             user_db_path=user_db_p,
             translations_db_path=trans_db_p,
             incremental=True,

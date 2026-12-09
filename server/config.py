@@ -227,6 +227,7 @@ class AveraSettings:
     wan_url: str = ""
     legacy_amane_dir: str = ""
     legacy_user_dir: str = ""
+    legacy_resources_dir: str = ""
 
     def ensure_dirs(self) -> None:
         self.db_dir.mkdir(parents=True, exist_ok=True)
@@ -332,4 +333,5 @@ class AveraSettings:
             legacy_amane_dir=os.environ.get("AVERA_LEGACY_AMANE_DATA_DIR")
             or os.environ.get("AVERA_LEGACY_AMANE_DIR", ""),
             legacy_user_dir=os.environ.get("AVERA_LEGACY_USER_DATA_DIR", ""),
+            legacy_resources_dir=os.environ.get("AVERA_LEGACY_RESOURCES_DIR", ""),
         )

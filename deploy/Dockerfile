@@ -18,7 +18,7 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-COPY pyproject.toml VERSION /app/
+COPY pyproject.toml VERSION AGENTS.md /app/
 COPY server /app/server
 COPY packages /app/packages
 COPY apps/web /app/apps/web

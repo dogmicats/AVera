@@ -3,9 +3,15 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-09 22:44
+## [0.3.5-m3.5.1] - 2026-12-09 23:21
 
-> 影响前序版本：① 服务端新增零配置局域网自动发现三通道（`UDP 8781` `AVERA_DISCOVER_V1` 广播应答 + 标准 mDNS `_avera._tcp.local.` + 免登录最小脱敏 `GET /api/v1/discover`，支持 `AVERA_DISCOVERY_ENABLED=0` 一键关闭、永久 `server_id` 与 `AVERA_ADVERTISE_URL`/可选 `wan_url`），Docker 镜像与 Compose 模板同步放行 `8781/udp`；② `user.db` 自动升级至 v5（升级前自动触发强制热快照备份），新增新片飞轮持久化表（v4）与订阅池分池策略表（v5：`pool_channels`）；③ 插件宿主新增 4 项原子能力并接入 `CaretakerService` 调度；④ MCP 工具面扩至 17 项，全部既有 `/api/v1/*` 与 `/api/user/*` 契约 100% 向后兼容。
+> 影响前序版本：① 修复 `deploy/Dockerfile` 在全平台因 `setuptools` flat-layout 多顶层目录与缺失 `AGENTS.md` 导致构建必败的 P0 阻断；② 旧版迁移支持独立缩略图资源目录挂载（`AVERA_LEGACY_RESOURCES_DIR` / `legacy_resources_dir`）、`:ro` 挂载下 WAL 模式 `user.db` 自动临时快照副本安全读取（完整回放 `-wal`，根治缺 `-shm` 报错与 `immutable=1` 时序脆弱点），以及 `GET /api/v1/migration/auto-detect` 免手填容器路径自动识别（检测到挂载卷后前端默认折叠路径输入框，空请求体直接干跑/迁移）；③ 同步包含局域网自动发现（`UDP 8781` + mDNS + `/api/v1/discover`）、新片飞轮、订阅池分池自动推送/批量决策、增强插件宿主与 MCP 17 项工具，向后 100% 兼容既有契约。
+
+### Fixed (真实 NAS Docker 部署与迁移 4 项实锤问题修复)
+- **修复 `Dockerfile` 全平台构建阻断 (`pyproject.toml`, `deploy/Dockerfile`)**：补充 `[tool.setuptools.packages.find] include = ["server*"]` 并 `COPY pyproject.toml VERSION AGENTS.md /app/`，实测隔离目录 `pip wheel --no-deps` 成功打出 `avera_server-0.3.5-py3-none-any.whl`。
+- **修复 `:ro` 挂载下 WAL 模式 `user.db` 读取脆弱点 (`server/providers/legacy_amane.py`)**：升级 `open_legacy_ro()`——检测到同目录 `-wal` 或普通 `:ro` 打开失败时，自动将 `.db` + `-wal`/`-shm` 只读复制至临时可写快照目录并完整回放 WAL（零写入旧目录、退出即自动清理临时快照），彻底根治无 `-shm` 报错与 `immutable=1` 漏读最新事务。
+- **补齐独立 `amane-resources` 缩略图目录迁移 (`server/db/migrate_v3.py`, `server/config.py`, `deploy/compose.dev-sandbox.yml`, `deploy/.env.example`)**：新增 `AVERA_LEGACY_RESOURCES_DIR` 与 `:ro` 挂载 `/legacy/amane-resources:ro`，空目录时优雅回退至 `amane/data/resources` 或同级 `../amane-resources`。
+- **优化 Docker 迁移向导免手填映射路径 (`server/api/v1/router.py`, `apps/web/{index.html,app.js}`)**：新增 `GET /api/v1/migration/auto-detect` 并允许 `MigrationPayload.legacy_dir` 留空自动采用已挂载目录；Web 控制台识别到已挂载旧数据后直接展示绿牌摘要并默认折叠路径输入框，无需用户手输容器映射路径。
 
 ### Added (Emby 级零配置局域网自动发现 · DESIGN_CLIENTS_PARITY.md §4.3.1)
 - **局域网发现服务 (`server/network/discovery.py`)**：

@@ -28,6 +28,7 @@ services:
       - AVERA_COOKIE_SECURE=${AVERA_COOKIE_SECURE:-0}
       - AVERA_LEGACY_AMANE_DATA_DIR=/legacy/amane-data
       - AVERA_LEGACY_USER_DATA_DIR=/legacy/amane-user-data
+      - AVERA_LEGACY_RESOURCES_DIR=/legacy/amane-resources
     volumes:
       # Hot SSD volume for SQLite WAL databases
       - ${AVERA_HOT_DB_VOL:-./sandbox-data/db}:/data/db
@@ -40,3 +41,5 @@ services:
       - ${AVERA_LEGACY_AMANE_DATA_DIR:-./sandbox-empty/amane-data}:/legacy/amane-data:ro
       # Corresponds to legacy amane-user DATA_DIR (<old>/amane-user/data: user.db + photos/ + subtitles/)
       - ${AVERA_LEGACY_USER_DATA_DIR:-./sandbox-empty/amane-user-data}:/legacy/amane-user-data:ro
+      # Optional: external legacy amane-resources dir (thumbnails/stills when stored outside amane/data)
+      - ${AVERA_LEGACY_RESOURCES_DIR:-./sandbox-empty/amane-resources}:/legacy/amane-resources:ro

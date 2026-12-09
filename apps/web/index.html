@@ -99,19 +99,30 @@
         </ol>
 
         <div class="step-box">
-          <div class="step-fields">
-            <label class="field-full">
-              <span class="label-strong">① 旧版 Amane 主库数据目录（对应旧配置里的 <code>amane/data</code> / <code>AMANE_DATA</code>）</span>
-              <input id="mig-legacy-dir" type="text" placeholder="容器部署填 /legacy/amane-data；桌面版通常为 %LOCALAPPDATA%\Amane" />
-              <span class="field-hint">里面放着旧片库主数据（<code>amane.db</code>）和封面剧照缓存（<code>resources/</code>），对应旧部署挂载的 <code>/amane-data</code>。</span>
-            </label>
+          <div id="mig-auto-banner" class="inline-notice hidden" style="margin-bottom: 12px;"></div>
 
-            <label class="field-full">
-              <span class="label-strong">② 旧版 <code>amane-user</code> 观影数据目录（对应旧配置里的 <code>amane-user/data</code> / <code>DATA_DIR</code>）</span>
-              <input id="mig-legacy-user-dir" type="text" placeholder="容器部署填 /legacy/amane-user-data；若已和主库放在一起可留空" />
-              <span class="field-hint">里面放着你的收藏、评分、播放进度、片单（<code>user.db</code>）以及外挂字幕、演员写真和高光缓存，对应旧 <code>amane-user</code> 挂载的 <code>/data</code>。</span>
-            </label>
-          </div>
+          <details id="mig-path-details" class="adv-box" open>
+            <summary id="mig-path-summary">旧版数据目录（如容器已自动挂载，可留空直接使用）</summary>
+            <div class="step-fields" style="margin-top: 10px;">
+              <label class="field-full">
+                <span class="label-strong">① 旧版 Amane 主库数据目录（<code>amane/data</code>）</span>
+                <input id="mig-legacy-dir" type="text" placeholder="已挂载容器时可留空自动识别；本机部署填实际文件夹路径" />
+                <span class="field-hint">包含旧片库主数据（<code>amane.db</code>），若容器编排已挂载则无需手填。</span>
+              </label>
+
+              <label class="field-full">
+                <span class="label-strong">② 旧版 <code>amane-user</code> 观影数据目录（可选）</span>
+                <input id="mig-legacy-user-dir" type="text" placeholder="已挂载容器或与主库同目录时可留空自动识别" />
+                <span class="field-hint">包含收藏、评分、播放进度、片单（<code>user.db</code>）及外挂字幕、演员写真。</span>
+              </label>
+
+              <label class="field-full">
+                <span class="label-strong">③ 独立缩略图与截图资源目录（可选，如 <code>amane-resources</code>）</span>
+                <input id="mig-legacy-res-dir" type="text" placeholder="资源在 amane/data 外单独存放时填写，已挂载可留空自动识别" />
+                <span class="field-hint">若旧版封面/缩略图资源单独放在独立文件夹，挂载或填写此处即可一并无损迁移。</span>
+              </label>
+            </div>
+          </details>
 
           <details class="adv-box">
             <summary>高级选项（可选填独立翻译缓存，或切换硬链接搬运）</summary>

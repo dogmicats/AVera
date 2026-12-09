@@ -1718,6 +1718,29 @@
         }
       }
     },
+    "/api/v1/migration/auto-detect": {
+      "get": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Migration Auto Detect",
+        "operationId": "migration_auto_detect_api_v1_migration_auto_detect_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Migration Auto Detect Api V1 Migration Auto Detect Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/migration/dry-run": {
       "post": {
         "tags": [
@@ -22251,11 +22274,17 @@
         "properties": {
           "legacy_dir": {
             "type": "string",
-            "title": "Legacy Dir"
+            "title": "Legacy Dir",
+            "default": ""
           },
           "legacy_user_dir": {
             "type": "string",
             "title": "Legacy User Dir",
+            "default": ""
+          },
+          "legacy_resources_dir": {
+            "type": "string",
+            "title": "Legacy Resources Dir",
             "default": ""
           },
           "user_db_path": {
@@ -22275,9 +22304,6 @@
           }
         },
         "type": "object",
-        "required": [
-          "legacy_dir"
-        ],
         "title": "MigrationPayload"
       },
       "MomentItemPayload": {

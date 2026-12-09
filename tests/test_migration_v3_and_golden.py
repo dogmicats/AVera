@@ -340,3 +340,124 @@ def test_two_directory_real_legacy_layout(tmp_path: Path) -> None:
     assert d["translations_ok"] == 1
     assert d["disk_assets"]["subtitles_dir"]["files"] == 1
 
+
+def test_pyproject_dockerfile_flat_layout_builds_cleanly(tmp_path: Path) -> None:
+    """Ensure pyproject.toml restricts setuptools to server* and Dockerfile copies all build metadata."""
+    import importlib.util
+    import shutil
+    import subprocess
+    import sys
+    import tomllib
+
+    pyproj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    find_cfg = ((pyproj.get("tool") or {}).get("setuptools") or {}).get("packages", {}).get("find") or {}
+    assert find_cfg.get("include") == ["server*"], f"Missing server* package filter: {find_cfg}"
+
+    dockerfile_txt = (REPO_ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+    readme_file = str((pyproj.get("project") or {}).get("readme") or "")
+    if readme_file:
+        assert readme_file in dockerfile_txt, f"Dockerfile must COPY {readme_file} referenced by pyproject.toml"
+
+    if importlib.util.find_spec("setuptools") is not None:
+        stage = tmp_path / "docker_app"
+        stage.mkdir()
+        for fname in ("pyproject.toml", "VERSION", "AGENTS.md"):
+            shutil.copy2(REPO_ROOT / fname, stage / fname)
+        for drel in ("server", "packages", "apps/web", "apps/userscript", "plugins-examples"):
+            shutil.copytree(REPO_ROOT / drel, stage / drel, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import os; os.chdir(r'" + str(stage) + "'); "
+                    "from setuptools.config.pyprojecttoml import apply_configuration; "
+                    "from setuptools import Distribution; "
+                    "dist = Distribution(); "
+                    "apply_configuration(dist, 'pyproject.toml'); "
+                    "pkgs = sorted(dist.packages or []); "
+                    "assert pkgs and all(p == 'server' or p.startswith('server.') for p in pkgs), pkgs; "
+                    "print('OK', len(pkgs))"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        assert proc.returncode == 0, f"setuptools flat-layout build failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_legacy_wal_snapshot_and_external_resources_dir_migration(tmp_path: Path) -> None:
+    """Verify WAL-mode user.db with uncheckpointed -wal reads cleanly via snapshot copy & external amane-resources migrates."""
+    from server.providers.legacy_amane import open_legacy_ro
+
+    src = _build_synthetic_legacy_dir(tmp_path / "all")
+    amane_data = tmp_path / "nas" / "amane" / "data"
+    user_data = tmp_path / "nas" / "amane-user" / "data"
+    ext_resources = tmp_path / "nas" / "amane-resources"
+    amane_data.mkdir(parents=True)
+    user_data.mkdir(parents=True)
+    (ext_resources / "thumbs").mkdir(parents=True)
+    (ext_resources / "thumbs" / "101_cover.jpg").write_bytes(b"\xff\xd8\xff\xe0dummy-jpeg")
+    (ext_resources / "thumbs" / "102_still.jpg").write_bytes(b"\xff\xd8\xff\xe0dummy-still")
+
+    (src / "amane.db").replace(amane_data / "amane.db")
+    (src / "user.db").replace(user_data / "user.db")
+
+    # Put user.db into WAL mode and leave an uncheckpointed transaction in user.db-wal!
+    wconn = sqlite3.connect(str(user_data / "user.db"))
+    wconn.execute("PRAGMA journal_mode=WAL")
+    wconn.execute("PRAGMA wal_autocheckpoint=0")
+    wconn.execute("INSERT OR REPLACE INTO favorites VALUES (888, '2026-12-09T23:00:00Z')")
+    wconn.commit()
+    assert (user_data / "user.db-wal").is_file()
+    # Keep reader holding WAL so it stays uncheckpointed while open_legacy_ro reads via temp snapshot
+    rhold = sqlite3.connect(str(user_data / "user.db"))
+    rhold.execute("SELECT COUNT(*) FROM favorites").fetchone()
+    try:
+        with open_legacy_ro(user_data / "user.db") as ro:
+            fav_ids = {int(r[0]) for r in ro.execute("SELECT metadata_id FROM favorites").fetchall()}
+            assert 888 in fav_ids, "Temp snapshot reader must replay uncheckpointed -wal transactions!"
+
+        cfg = AveraSettings(
+            db_dir=tmp_path / "db",
+            assets_dir=tmp_path / "assets",
+            signing_secret="ext-res-secret",
+            admin_password_init="AdminPass123!",
+            legacy_amane_dir=str(amane_data),
+            legacy_user_dir=str(user_data),
+            legacy_resources_dir=str(ext_resources),
+        )
+        app = create_app(cfg)
+        with TestClient(app) as client:
+            tok = client.post("/api/v1/auth/login", json={"username": "admin", "password": "AdminPass123!"}).json()["bearer_token"]
+            hdr = {"Authorization": f"Bearer {tok}"}
+
+            # Auto-detect endpoint recognizes all 3 mounted dirs with zero manual path input!
+            auto = client.get("/api/v1/migration/auto-detect", headers=hdr)
+            assert auto.status_code == 200, auto.text
+            ad = auto.json()
+            assert ad["ready"] is True
+            assert ad["found"]["amane_db"] is True
+            assert ad["found"]["user_db"] is True
+            assert ad["found"]["resources_files"] == 2
+
+            # Dry-run works with EMPTY payload (zero manual container path typing!)
+            dry = client.post("/api/v1/migration/dry-run", json={}, headers=hdr)
+            assert dry.status_code == 200, dry.text
+            d = dry.json()
+            assert d["disk_assets"]["resources_dir"]["found"] is True
+            assert d["disk_assets"]["resources_dir"]["files"] == 2
+            assert d["user_tables"]["favorites"] == 3  # includes uncheckpointed WAL row 888!
+
+            # Apply also works with EMPTY payload and migrates external amane-resources files
+            run = client.post("/api/v1/migration/run", json={}, headers=hdr)
+            assert run.status_code == 200, run.text
+            assert run.json()["files"]["resources"]["migrated_files"] == 2
+            assert (tmp_path / "assets" / "resources" / "thumbs" / "101_cover.jpg").is_file()
+    finally:
+        rhold.close()
+        wconn.close()
+
+
