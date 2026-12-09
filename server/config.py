@@ -196,6 +196,7 @@ class AveraSettings:
     trailers_enabled: bool = TRAILERS_ENABLED_DEFAULT
     backup_retention: int = 14
     thumb_cache_max_mb: int = 2048
+    play_cache_max_mb: int = 2048
     watchdog_interval_sec: float = 60.0
     ml_base_url: str = ""
     ml_model: str = "ViT-B-32"
@@ -206,7 +207,7 @@ class AveraSettings:
     def ensure_dirs(self) -> None:
         self.db_dir.mkdir(parents=True, exist_ok=True)
         self.assets_dir.mkdir(parents=True, exist_ok=True)
-        for sub in ("thumbs", "posters", "stills", "subtitles", "actors", "backups", "resources", "logs"):
+        for sub in ("thumbs", "posters", "stills", "subtitles", "actors", "backups", "resources", "logs", "play-cache"):
             (self.assets_dir / sub).mkdir(parents=True, exist_ok=True)
 
     @property
@@ -232,6 +233,10 @@ class AveraSettings:
     @property
     def resources_dir(self) -> Path:
         return self.assets_dir / "resources"
+
+    @property
+    def play_cache_dir(self) -> Path:
+        return self.assets_dir / "play-cache"
 
     @classmethod
     def from_env(cls) -> "AveraSettings":
@@ -264,6 +269,7 @@ class AveraSettings:
             trailers_enabled=os.environ.get("AVERA_TRAILERS_ENABLED", "0").lower() in ("1", "true", "yes"),
             backup_retention=max(1, int(os.environ.get("AVERA_BACKUP_RETENTION", "14"))),
             thumb_cache_max_mb=max(64, int(os.environ.get("AVERA_THUMB_CACHE_MAX_MB", "2048"))),
+            play_cache_max_mb=max(64, int(os.environ.get("AVERA_PLAY_CACHE_MAX_MB", "2048"))),
             watchdog_interval_sec=max(0.1, float(os.environ.get("AVERA_WATCHDOG_INTERVAL_SEC", "60"))),
             ml_base_url=os.environ.get("AVERA_ML_BASE_URL", "").strip(),
             ml_model=os.environ.get("AVERA_ML_MODEL", "ViT-B-32").strip() or "ViT-B-32",

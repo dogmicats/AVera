@@ -16,6 +16,7 @@ from typing import Any, Iterator
 from server.config import PathMapper
 from server.db.canonical import normalize_number, parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.media.cloud_guard import looks_like_cloud_mount
 from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
 
 
@@ -190,8 +191,13 @@ class LegacyAmaneProvider:
                 if not target_key:
                     target_key = f"lib-{lid}"
 
+                is_cloud = lib_provider == "strm" or looks_like_cloud_mount(lname, mapped_root or raw_root)
                 cfg_payload = json.dumps(
-                    {"migrated_from_legacy_library_id": lid, "legacy_root_path": raw_root},
+                    {
+                        "migrated_from_legacy_library_id": lid,
+                        "legacy_root_path": raw_root,
+                        "is_cloud_mount": is_cloud,
+                    },
                     ensure_ascii=False,
                 )
                 cconn.execute(

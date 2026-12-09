@@ -18,6 +18,7 @@ from typing import Any
 
 from server.ai.llm_core import LLMCore, LLMFuseTrippedError
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.media.cloud_guard import get_cloud_mount_scope
 
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
@@ -233,16 +234,17 @@ class SubtitlePlotService:
                     (cnt, cnt, tn),
                 )
 
-    def discover_subtitles(self, canonical_key: str) -> list[dict[str, Any]]:
-        """Non-recursive 3-tier discovery: (1) local sidecar (os.scandir), (2) AVera cached, (3) embedded probe hint."""
+    def discover_subtitles(self, canonical_key: str, *, include_cloud: bool = False) -> list[dict[str, Any]]:
+        """Non-recursive 3-tier discovery: (1) local sidecar (os.scandir, skips cloud mounts unless manual), (2) AVera cached."""
         found: list[dict[str, Any]] = []
         seen: set[str] = set()
+        cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
 
         with self.db.catalog_db() as cconn:
             row = cconn.execute("SELECT id FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
             srcs = (
                 cconn.execute(
-                    "SELECT id, file_path, is_online, is_strm, version_tags_json FROM catalog_sources WHERE item_id = ?",
+                    "SELECT id, library_key, file_path, is_online, is_strm, version_tags_json FROM catalog_sources WHERE item_id = ?",
                     (row["id"],),
                 ).fetchall()
                 if row
@@ -251,9 +253,11 @@ class SubtitlePlotService:
 
         hardsub = any("中字" in json.loads(s["version_tags_json"] or "[]") for s in srcs)
 
-        # Tier 1: Local sidecar via non-recursive os.scandir (CD2 FUSE safe!)
+        # Tier 1: Local sidecar via non-recursive os.scandir (skips .strm AND cloud mounts by default to prevent QPS spikes!)
         for s in srcs:
             if not s["is_online"] or s["is_strm"] or not s["file_path"]:
+                continue
+            if not include_cloud and str(s["library_key"] or "") in cloud_keys:
                 continue
             vp = Path(s["file_path"])
             if not vp.parent.is_dir():
@@ -380,18 +384,21 @@ class SubtitlePlotService:
                     sha = hashlib.sha256(txt.encode("utf-8")).hexdigest()
                     return cues, sha, bool(s.get("analysis_only"))
 
-        # Tier 2: Try MKV/MP4 embedded soft sub extraction
+        # Tier 2: Try MKV/MP4 embedded soft sub extraction (STRICTLY FORBIDDEN on .strm and cloud mounts — prevents multi-GB 115 downloads!)
+        cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
         with self.db.catalog_db() as cconn:
             row = cconn.execute("SELECT id FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
             srcs = (
                 cconn.execute(
-                    "SELECT file_path FROM catalog_sources WHERE item_id = ? AND is_online = 1 AND is_strm = 0",
+                    "SELECT library_key, file_path FROM catalog_sources WHERE item_id = ? AND is_online = 1 AND is_strm = 0",
                     (row["id"],),
                 ).fetchall()
                 if row
                 else []
             )
         for s in srcs:
+            if str(s["library_key"] or "") in cloud_keys:
+                continue
             txt = self.extract_embedded_subtitle(Path(s["file_path"]))
             if txt:
                 cues = parse_subtitle_cues(txt)

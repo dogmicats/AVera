@@ -882,6 +882,25 @@
         label.textContent = `${lib.name} · ${PROVIDER_CN[lib.provider] || lib.provider}`;
         chip.appendChild(label);
         if (currentRole === "admin") {
+          const cloudBtn = document.createElement("button");
+          cloudBtn.className = "glass-btn";
+          cloudBtn.textContent = lib.is_cloud_mount ? "☁ 网盘防风控: 开" : "💾 本地盘";
+          cloudBtn.title = "开启网盘防风控：禁止后台扫字幕/抽内嵌字幕/读网盘原图，播片自动走 4MiB 块缓存防 seek 风控";
+          cloudBtn.addEventListener("click", async () => {
+            try {
+              const nextVal = !lib.is_cloud_mount;
+              await api(`/libraries/${encodeURIComponent(lib.library_key)}`, {
+                method: "PUT",
+                body: JSON.stringify({ is_cloud_mount: nextVal }),
+              });
+              setStatus("lib-msg", `✓ 已将「${lib.name}」设为${nextVal ? "网盘挂载防风控模式（4MiB 块缓存 + 后台零拉流）" : "本地物理盘模式"}。`, false);
+              await loadLibraries();
+            } catch (err) {
+              setStatus("lib-msg", err.message, true);
+            }
+          });
+          chip.appendChild(cloudBtn);
+
           const scanBtn = document.createElement("button");
           scanBtn.className = "glass-btn";
           scanBtn.textContent = "立即扫描";

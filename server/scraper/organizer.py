@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.media.cloud_guard import is_library_cloud_mount
 from server.providers.base import canonical_source_path
 from server.providers.fs_probe import PathState, probe_path
 
@@ -502,6 +503,8 @@ class FileOrganizerService:
         block_reasons: list[str] = []
         if lib_dict["provider"] != "local":
             block_reasons.append(f"媒体库类型为 {lib_dict['provider']}（仅本地 local 库允许文件整理，严禁操作 .strm/远端库）。")
+        if is_library_cloud_mount(self.db, library_key):
+            block_reasons.append("该媒体库已标记为「网盘挂载防风控模式（CD2/Rclone）」，禁止批量整理搬迁以防触发网盘风控。")
         root = Path(policy["target_root"] or lib_dict["root_path"])
         writable, w_err = _is_writable_dir(root)
         if not writable:

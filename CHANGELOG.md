@@ -3,9 +3,9 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.0-m3] - 2026-12-09 18:50
+## [0.3.0-m3] - 2026-12-09 18:59
 
-> 影响前序版本：① `user.db` 自动由 v1 升级至 v2（升级前自动触发 M1 强制热快照保护），新增片库自治管家、SLA 看门狗、本地文件规范整理台账、智能/片段片单、磁力/ED2K 嗅探与插件注册表；② 修复无结果刮削分诊文案误判（只要有健康源完成正常检索未命中即准确归为「主流数据库暂未收录」，不再误报为「全部源被风控拦截」，且未学习前后缀规则时不再误提示「已记录前缀」）；③ `sanitize_diagnostics()` 加固对带连字符 `sk-...` 密钥与 `token=/password=` 键值对的脱敏，并对管家故障人话说明字段同步脱敏；④ `/api/v1/auth/tokens` 兼容 `read`/`curate`/`admin` 与 `mcp:read`/`mcp:curate`/`mcp:admin` 双口径作用域并在原生 MCP 端点严格执行三档 RBAC 与高危操作两阶段 Dry-Run 门禁；⑤ 红队收口：FastAPI `lifespan` 接入真后台 SLA 看门狗循环与去重 `on_caretaker_alert` 真实 `httpx.post` Webhook 推送；彻底废除 `vision.py` 随机 `hash()` 假向量，接入可选外挂多模态 ML 容器（Immich ML / OpenAI-compatible `/v1/embeddings`）并确保无 ML 降级时无关空壳片 0 分零误召回；插件卡片按 `config_schema` 动态生成配置表单并补齐 `local_delete` / `favorite_ingest` 外部插件样板；补齐主动按需磁力嗅探 `sniff_for_item()` 与油猴多页温和翻页导入及详情页直达 AVera。
+> 影响前序版本：① `user.db` 自动由 v1 升级至 v2（升级前自动触发 M1 强制热快照保护），新增片库自治管家、SLA 看门狗、本地文件规范整理台账、智能/片段片单、磁力/ED2K 嗅探与插件注册表；② 修复无结果刮削分诊文案误判（只要有健康源完成正常检索未命中即准确归为「主流数据库暂未收录」，不再误报为「全部源被风控拦截」，且未学习前后缀规则时不再误提示「已记录前缀」）；③ `sanitize_diagnostics()` 加固对带连字符 `sk-...` 密钥与 `token=/password=` 键值对的脱敏，并对管家故障人话说明字段同步脱敏；④ `/api/v1/auth/tokens` 兼容 `read`/`curate`/`admin` 与 `mcp:read`/`mcp:curate`/`mcp:admin` 双口径作用域并在原生 MCP 端点严格执行三档 RBAC 与高危操作两阶段 Dry-Run 门禁；⑤ 红队收口：FastAPI `lifespan` 接入真后台 SLA 看门狗循环与去重 `on_caretaker_alert` 真实 `httpx.post` Webhook 推送；彻底废除 `vision.py` 随机 `hash()` 假向量，接入可选外挂多模态 ML 容器（Immich ML / OpenAI-compatible `/v1/embeddings`）并确保无 ML 降级时无关空壳片 0 分零误召回；插件卡片按 `config_schema` 动态生成配置表单并补齐 `local_delete` / `favorite_ingest` 外部插件样板；补齐主动按需磁力嗅探 `sniff_for_item()` 与油猴多页温和翻页导入及详情页直达 AVera；⑥ 网盘挂载与播片全链路防风控加固（继承旧仓 CD2/115 经验）：新增媒体库级 `is_cloud_mount` 自动识别与一键切换，网盘库彻底禁用后台 `ffmpeg` 内嵌字幕提取/原图预热/批量目录整理与高频字幕扫描，`.strm` 播片直走 302 重定向，CD2/Rclone 网盘播片自动经由 4 MiB 对齐单飞落盘块缓存（`CloudBlockCache`，带 LRU 上限自动清理与头部 `moov` 保护）吸收高频 Range seek，非 MP4 封装流限制探测上限并自动取消同一影片旧拖拽流。
 
 ### Added (M3 · 全场景 AI 体验、文件整理、自治管家与开放生态)
 - **Full-Scenario AI Experience (`server/ai/`)**:

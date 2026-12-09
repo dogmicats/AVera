@@ -11,6 +11,7 @@ from server.ai.palette import PaletteService
 from server.ai.subtitles import SubtitlePlotService
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.media.cloud_guard import get_cloud_mount_scope
 from server.scraper.engine import sanitize_diagnostics
 from server.scraper.quality import QualityVersionManager
 from server.scraper.rule_packs import RulePackManager
@@ -234,17 +235,20 @@ class CaretakerService:
         stats: dict[str, Any] = {}
 
         if job_id == "subtitle_backfill":
+            cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
             with self.db.catalog_db() as cconn:
                 cks = [r["canonical_key"] for r in cconn.execute("SELECT canonical_key FROM catalog_items LIMIT 100").fetchall()]
             found_n = 0
             for ck in cks:
-                subs = self.subtitles.discover_subtitles(ck)
+                # Strictly skips cloud_mount libraries (`include_cloud=False`) to prevent CD2/115 QPS spikes
+                subs = self.subtitles.discover_subtitles(ck, include_cloud=False)
                 if subs:
                     found_n += 1
                     details.append({"canonical_key": ck, "subtitles": len(subs)})
             affected = found_n
-            summary = f"巡检 {len(cks)} 部影片，已关联可用字幕 {found_n} 部"
-            stats = {"checked": len(cks), "with_subtitles": found_n}
+            cloud_note = f"（已自动跳过 {len(cloud_keys)} 个网盘挂载库防触发风控）" if cloud_keys else ""
+            summary = f"巡检 {len(cks)} 部影片，已关联可用字幕 {found_n} 部{cloud_note}"
+            stats = {"checked": len(cks), "with_subtitles": found_n, "skipped_cloud_libraries": len(cloud_keys)}
 
         elif job_id == "metadata_enrich":
             cands = self.translator.scan_candidates(limit=50)

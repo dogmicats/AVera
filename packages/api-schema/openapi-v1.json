@@ -639,6 +639,60 @@
         }
       }
     },
+    "/api/v1/libraries/{library_key}": {
+      "put": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Update Library",
+        "operationId": "update_library_api_v1_libraries__library_key__put",
+        "parameters": [
+          {
+            "name": "library_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Library Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LibraryUpdatePayload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Library Api V1 Libraries  Library Key  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/libraries/{library_key}/scan": {
       "post": {
         "tags": [
@@ -6207,6 +6261,17 @@
             "title": "Writeback Enabled",
             "default": false
           },
+          "is_cloud_mount": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Cloud Mount"
+          },
           "config": {
             "additionalProperties": true,
             "type": "object",
@@ -6220,6 +6285,45 @@
           "provider"
         ],
         "title": "LibraryCreatePayload"
+      },
+      "LibraryUpdatePayload": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "is_cloud_mount": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Is Cloud Mount"
+          },
+          "read_only": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read Only"
+          }
+        },
+        "type": "object",
+        "title": "LibraryUpdatePayload"
       },
       "LoginPayload": {
         "properties": {

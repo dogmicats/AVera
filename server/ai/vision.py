@@ -25,6 +25,7 @@ from server.ai.palette import PaletteService, classify_palette_mood
 from server.config import ProxyRouter, mask_secret
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.text_norm import norm_query
+from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 
 # 14 curated preset Visual Channels (DESIGN_AI_EXPERIENCE.md §5.3)
 PRESET_VISUAL_CHANNELS: list[dict[str, Any]] = [
@@ -267,6 +268,10 @@ class VisionIntelligenceService:
 
         raw_bytes: bytes | None = None
         if not still_ref.startswith(("http://", "https://")):
+            _ckeys, cloud_roots = get_cloud_mount_scope(self.db)
+            if is_path_on_cloud_mount(still_ref, cloud_roots):
+                # Anti-ban guard: NEVER pull raw still files directly from a CD2/Rclone cloud mount during warmup
+                return []
             p = Path(still_ref)
             if p.is_file():
                 try:

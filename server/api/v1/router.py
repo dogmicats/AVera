@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from server.auth import AuthPrincipal
@@ -20,6 +20,7 @@ from server.context import AppContext
 from server.db.canonical import normalize_number
 from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
+from server.media.cloud_guard import is_library_cloud_mount, looks_like_cloud_mount
 from server.media.streaming import direct_play_response, web_remux_response
 from server.media.thumbs import THUMB_ASSET_VERSION
 from server.providers.base import canonical_source_path, compute_marks
@@ -98,7 +99,14 @@ class LibraryCreatePayload(BaseModel):
     root_path: str = ""
     read_only: bool = True
     writeback_enabled: bool = False
+    is_cloud_mount: bool | None = None
     config: dict[str, Any] = Field(default_factory=dict)
+
+
+class LibraryUpdatePayload(BaseModel):
+    name: str | None = None
+    is_cloud_mount: bool | None = None
+    read_only: bool | None = None
 
 
 class CheckBatchPayload(BaseModel):
@@ -417,6 +425,11 @@ def build_v1_router() -> APIRouter:
             if "api_key" in cfg and cfg["api_key"]:
                 cfg["api_key"] = "****"
             d["config"] = cfg
+            d["is_cloud_mount"] = bool(
+                cfg.get("is_cloud_mount")
+                if "is_cloud_mount" in cfg
+                else (d["provider"] == "strm" or looks_like_cloud_mount(d["name"], d["root_path"]))
+            )
             out.append(d)
         return {"items": out}
 
@@ -434,6 +447,13 @@ def build_v1_router() -> APIRouter:
             if payload.provider in ("local", "strm")
             else payload.root_path
         )
+        cfg_data = dict(payload.config or {})
+        if payload.is_cloud_mount is not None:
+            cfg_data["is_cloud_mount"] = bool(payload.is_cloud_mount)
+        elif "is_cloud_mount" not in cfg_data:
+            cfg_data["is_cloud_mount"] = (
+                payload.provider == "strm" or looks_like_cloud_mount(payload.name, root_path_val)
+            )
         with ctx.db.catalog_db() as conn:
             conn.execute(
                 "INSERT INTO libraries(library_key, name, provider, root_path, read_only, writeback_enabled, config_json, created_at, updated_at) "
@@ -448,12 +468,35 @@ def build_v1_router() -> APIRouter:
                     root_path_val,
                     1 if payload.read_only else 0,
                     1 if payload.writeback_enabled else 0,
-                    json.dumps(payload.config, ensure_ascii=False),
+                    json.dumps(cfg_data, ensure_ascii=False),
                     now,
                     now,
                 ),
             )
-        return {"ok": True, "library_key": payload.library_key}
+        return {"ok": True, "library_key": payload.library_key, "is_cloud_mount": bool(cfg_data["is_cloud_mount"])}
+
+    @router.put("/libraries/{library_key}")
+    def update_library(
+        library_key: str,
+        payload: LibraryUpdatePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with ctx.db.catalog_db() as conn:
+            row = conn.execute("SELECT * FROM libraries WHERE library_key = ?", (library_key,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Library not found")
+            cfg = json.loads(row["config_json"] or "{}")
+            if payload.is_cloud_mount is not None:
+                cfg["is_cloud_mount"] = bool(payload.is_cloud_mount)
+            new_name = payload.name.strip() if payload.name else row["name"]
+            new_ro = (1 if payload.read_only else 0) if payload.read_only is not None else int(row["read_only"])
+            conn.execute(
+                "UPDATE libraries SET name=?, read_only=?, config_json=?, updated_at=? WHERE library_key=?",
+                (new_name, new_ro, json.dumps(cfg, ensure_ascii=False), now, library_key),
+            )
+        return {"ok": True, "library_key": library_key, "is_cloud_mount": bool(cfg.get("is_cloud_mount", False))}
 
     @router.post("/libraries/{library_key}/scan")
     def scan_library(
@@ -975,10 +1018,22 @@ def build_v1_router() -> APIRouter:
             raise HTTPException(status_code=404, detail="Media source not found")
         if int(src["is_online"]) == 0:
             raise HTTPException(status_code=404, detail="Media source is currently offline (cold drive unmounted)")
+        # .strm virtual cloud sources: direct 302 redirect to stream_ref (zero server proxying / zero ban risk)
+        if int(src["is_strm"]) == 1 and str(src["stream_ref"] or "").startswith(("http://", "https://")):
+            return RedirectResponse(url=str(src["stream_ref"]), status_code=302)
         file_path = ctx.resolve_local_media_path(src["file_path"])
+        is_cloud = is_library_cloud_mount(ctx.db, str(src["library_key"] or ""))
+        cloud_cache = ctx.play_cache if is_cloud else None
         if mode == "remux":
-            return web_remux_response(file_path, request, start_sec=start)
-        return direct_play_response(file_path, request)
+            return web_remux_response(
+                file_path,
+                request,
+                start_sec=start,
+                source_id=source_id,
+                is_cloud_mount=is_cloud,
+                cloud_cache=cloud_cache,
+            )
+        return direct_play_response(file_path, request, cloud_cache=cloud_cache)
 
     @router.get("/media/thumb/{item_id}")
     def get_thumbnail(

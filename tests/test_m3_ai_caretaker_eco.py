@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -1067,5 +1068,112 @@ def test_p1_active_sniffer_and_userscript_enhancements(tmp_path: Path) -> None:
         # 3. Userscript includes multi-page gentle importer & direct film detail deep-link!
         us = client.get("/userscript/avera-companion.user.js").text
         assert "温和翻页导入多页" in us and "findNextPageUrl" in us and "/#/?q=" in us
+
+
+def test_cloud_mount_anti_ban_warmup_and_4m_block_cache_playback(tmp_path: Path, monkeypatch) -> None:
+    from server.media.streaming import build_remux_command
+
+    app = _make_app(tmp_path)
+    cloud_root = tmp_path / "cd2_115_mount"
+    film_dir = cloud_root / "MIDE-776"
+    film_dir.mkdir(parents=True, exist_ok=True)
+    # Create a 6 MB synthetic MP4 file on simulated CD2 cloud mount + sidecar subtitle + poster
+    vid_bytes = bytes((i % 251) for i in range(6 * 1024 * 1024))
+    vid = film_dir / "MIDE-776.mp4"
+    vid.write_bytes(vid_bytes)
+    (film_dir / "MIDE-776.srt").write_text("1\n00:00:01,000 --> 00:00:03,000\n网盘外挂字幕\n", encoding="utf-8")
+    poster = film_dir / "poster.jpg"
+    Image.new("RGB", (200, 300), (20, 180, 120)).save(poster)
+
+    with TestClient(app) as client:
+        hdrs = _setup_admin(client)
+
+        # 1. Auto-detects cloud mount by name/path ('115 网盘挂载')
+        lr = client.post(
+            "/api/v1/libraries",
+            headers=hdrs,
+            json={"library_key": "cd2-115", "name": "115 网盘挂载", "provider": "local", "root_path": str(cloud_root)},
+        )
+        assert lr.status_code == 200 and lr.json()["is_cloud_mount"] is True
+
+        now = utc_now_iso()
+        with app.state.ctx.db.catalog_db() as cconn:
+            cur = cconn.execute(
+                "INSERT INTO catalog_items(canonical_key, number, title, poster_path, extrafanart_json, created_at, updated_at) "
+                "VALUES('MIDE-776','MIDE-776','MIDE-776',?,?,?,?)",
+                (str(poster), json.dumps([str(poster)]), now, now),
+            )
+            item_id = int(cur.lastrowid)
+            scur = cconn.execute(
+                "INSERT INTO catalog_sources(item_id, library_key, provider, external_id, file_path, file_size, is_online, is_strm, created_at, updated_at) "
+                "VALUES(?, 'cd2-115', 'local', ?, ?, ?, 1, 0, ?, ?)",
+                (item_id, str(vid), str(vid), len(vid_bytes), now, now),
+            )
+            src_id = int(scur.lastrowid)
+            scur_strm = cconn.execute(
+                "INSERT INTO catalog_sources(item_id, library_key, provider, external_id, file_path, stream_ref, is_online, is_strm, created_at, updated_at) "
+                "VALUES(?, 'cd2-115', 'strm', '/strm/MIDE-776.strm', '/strm/MIDE-776.strm', 'https://cdn.example.invalid/mide776.mp4', 1, 1, ?, ?)",
+                (item_id, now, now),
+            )
+            strm_id = int(scur_strm.lastrowid)
+
+        # 2. Subtitles: skips cloud mount scandir by default AND NEVER invokes ffmpeg embedded extraction!
+        called_ffmpeg = {"n": 0}
+        monkeypatch.setattr(
+            app.state.ctx.subtitles,
+            "extract_embedded_subtitle",
+            lambda _p: (called_ffmpeg.__setitem__("n", called_ffmpeg["n"] + 1) or ""),
+        )
+        assert app.state.ctx.subtitles.discover_subtitles("MIDE-776", include_cloud=False) == []
+        cues, _sha, _ao = app.state.ctx.subtitles.load_cues("MIDE-776")
+        assert cues == [] and called_ffmpeg["n"] == 0
+
+        # 3. Palette warmup NEVER reads poster.jpg from cloud mount (falls back cleanly to default palette)
+        pal = app.state.ctx.palettes.get_or_extract("MIDE-776", force=True)
+        assert pal["dominant"] == "#D95382"
+
+        # 4. Vision ML client NEVER reads still bytes from cloud mount
+        assert app.state.ctx.vision.embed_image_via_ml(str(poster)) == []
+
+        # 5. Caretaker subtitle_backfill skips cloud library cleanly
+        ct = client.post("/api/v1/caretaker/jobs/subtitle_backfill/run", headers=hdrs).json()
+        assert ct["stats"]["skipped_cloud_libraries"] >= 1
+
+        # 6. Organizer refuses bulk moves on cloud-mount library
+        client.put("/api/v1/organizer/policies/cd2-115", headers=hdrs, json={"enabled": True})
+        pv = client.post("/api/v1/organizer/preview", headers=hdrs, json={"library_key": "cd2-115"}).json()
+        assert pv["can_execute"] is False and any("网盘挂载" in r for r in pv["block_reasons"])
+
+        # 7. Playback 4 MiB CloudBlockCache: 5 scattered Range requests inside block 0 -> ONLY 1 upstream read!
+        app.state.ctx.play_cache.upstream_reads = 0
+        app.state.ctx.play_cache.cache_hits = 0
+        ranges = [
+            (0, 65535),
+            (65536, 131071),
+            (262144, 327679),
+            (0, 1023),
+            (500000, 600000),
+        ]
+        for s_pos, e_pos in ranges:
+            resp = client.get(
+                f"/api/v1/media/play/{src_id}?mode=direct",
+                headers={**hdrs, "Range": f"bytes={s_pos}-{e_pos}"},
+            )
+            assert resp.status_code == 206
+            assert resp.headers.get("X-AVera-Play-Cache") == "cloud-4m-block"
+            assert resp.content == vid_bytes[s_pos : e_pos + 1]
+        assert app.state.ctx.play_cache.upstream_reads == 1
+        assert app.state.ctx.play_cache.cache_hits == 4
+
+        # 8. .strm playback returns direct 302 redirect (zero server proxying)
+        r_strm = client.get(f"/api/v1/media/play/{strm_id}?mode=direct", headers=hdrs, follow_redirects=False)
+        assert r_strm.status_code == 302
+        assert r_strm.headers["location"] == "https://cdn.example.invalid/mide776.mp4"
+
+        # 9. Cloud remux caps ffmpeg probe size to 2s / 4MB
+        if shutil.which("ffmpeg"):
+            cmd = build_remux_command(vid, is_cloud_mount=True)
+            assert "-analyzeduration" in cmd and "-probesize" in cmd
+
 
 

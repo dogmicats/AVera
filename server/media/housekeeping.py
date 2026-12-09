@@ -16,11 +16,13 @@ class HousekeepingService:
         thumbs: ThumbnailPipeline,
         logs_dir: Path,
         max_log_bytes: int = 10 * 1024 * 1024,
+        play_cache: Any | None = None,
     ) -> None:
         self.db = db
         self.thumbs = thumbs
         self.logs_dir = Path(logs_dir)
         self.max_log_bytes = max_log_bytes
+        self.play_cache = play_cache
 
     def truncate_logs(self) -> int:
         truncated = 0
@@ -40,11 +42,13 @@ class HousekeepingService:
     def run_all(self) -> dict[str, Any]:
         stale_versions_purged = self.thumbs.purge_stale_versions()
         thumb_res = self.thumbs.enforce_lru_quota()
+        play_res = self.play_cache.prune() if self.play_cache is not None else {"evicted": 0, "total_bytes": 0}
         logs_trimmed = self.truncate_logs()
         wal_res = self.db.checkpoint_all()
         return {
             "ok": True,
             "thumbs": {**thumb_res, "stale_versions_purged": stale_versions_purged},
+            "play_cache": play_res,
             "logs_trimmed": logs_trimmed,
             "wal_checkpoint": wal_res,
         }

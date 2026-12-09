@@ -30,6 +30,7 @@ from server.ingest.sniffer import ResourceSnifferService
 from server.mcp.server import AveraMCPServer
 from server.media.housekeeping import HousekeepingService
 from server.media.signing import MediaSigner
+from server.media.streaming import CloudBlockCache
 from server.media.thumbs import THUMB_ASSET_VERSION, ThumbnailPipeline
 from server.plugins.manager import PluginManager
 from server.providers.emby_jellyfin import EmbyJellyfinProvider
@@ -63,7 +64,13 @@ class AppContext:
         self.reload_proxy_config()
 
         self.thumbs = ThumbnailPipeline(settings.thumbs_dir, max_cache_mb=settings.thumb_cache_max_mb)
-        self.housekeeping = HousekeepingService(self.db, self.thumbs, settings.assets_dir / "logs")
+        self.play_cache = CloudBlockCache(settings.play_cache_dir, max_cache_mb=settings.play_cache_max_mb)
+        self.housekeeping = HousekeepingService(
+            self.db,
+            self.thumbs,
+            settings.assets_dir / "logs",
+            play_cache=self.play_cache,
+        )
         self.backup = BackupManager(self.db, settings.backups_dir, retention=settings.backup_retention)
         self.migration = LegacyMigrationEngine(self.db, settings.assets_dir, self.path_mapper)
 

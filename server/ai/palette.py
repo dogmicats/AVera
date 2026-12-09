@@ -9,6 +9,7 @@ from typing import Any
 from PIL import Image
 
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 
 DEFAULT_PALETTE: dict[str, str] = {
     "dominant": "#D95382",
@@ -194,8 +195,12 @@ class PaletteService:
                 (canonical_key,),
             ).fetchone()
         if it:
+            _cloud_keys, cloud_roots = get_cloud_mount_scope(self.db)
             for raw in (it["poster_path"], it["fanart_path"]):
                 if raw and not str(raw).startswith(("http://", "https://")):
+                    # Anti-ban guard: NEVER pull raw poster/fanart bytes directly from a cloud FUSE mount during warmup
+                    if is_path_on_cloud_mount(str(raw), cloud_roots):
+                        continue
                     p = Path(str(raw))
                     if p.is_file():
                         img_paths.append(p)
