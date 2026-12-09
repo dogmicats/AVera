@@ -127,13 +127,20 @@ class AppContext:
             pool=self.pool,
         )
         self.sniffer = ResourceSnifferService(self.db, proxy_router=self.proxy_router)
+        self.pool.sniffer = self.sniffer
         self.plugins = PluginManager(
             self.db,
             settings.plugins_dir,
             examples_dir=REPO_ROOT / "plugins-examples",
+            pool=self.pool,
+            caretaker=self.caretaker,
+            proxy_router=self.proxy_router,
+            sniffer=self.sniffer,
         )
-        self.plugins.reload_all()
+        self.caretaker.plugin_manager = self.plugins
+        self.pool.event_emitter = self.plugins.emit_event
         self.caretaker.event_emitter = self.plugins.emit_event
+        self.plugins.reload_all()
         self.ingest_pipeline = AutoIngestPipeline(
             self.db,
             local_provider=self.local_provider,

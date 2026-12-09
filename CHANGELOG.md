@@ -3,9 +3,18 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-09 22:24
+## [0.3.5-m3.5.1] - 2026-12-09 22:29
 
-> 影响前序版本：① `user.db` 自动由 v3 升级至 v4（升级前自动触发强制热快照备份），新增持久化新片飞轮队列 `ingest_pipeline_jobs`、每日成果台账 `ingest_flywheel_daily` 与目录 `mtime` 差量表 `library_dir_mtimes`；② `LocalDirProvider.scan_library()` 区分有 NFO 秒吸收（`tier0_status='complete'`）与无 NFO 裸视频（`tier0_status='pending_scrape'`），`POST /api/v1/libraries/{library_key}/scan` 扫出新片后同步排入后台异步飞轮（无阻塞、重启可续跑），`GET /api/v1/caretaker/digest` 增补 `flywheel_today` 与 `flywheel_queue` 字段，向后 100% 兼容既有 `/api/v1/*` 与 `/api/user/*` 契约；③ 本批次同步包含 M3.5.1 全量代码审计 9 P0 + 11 P1 + 4 P2 整改封板。
+> 影响前序版本：① `user.db` 自动升级至 v5（升级前自动触发强制热快照备份），新增新片飞轮持久化表（v4：`ingest_pipeline_jobs`/`ingest_flywheel_daily`/`library_dir_mtimes`）与订阅池分池策略表（v5：`pool_channels`）；② 订阅池现同时支持 5 大内置频道与任意自定义子池（如 `custom:<slug>` / `ltx_cracked`），按池支持 `manual_review`（默认）与 `auto_push`（自动转 `wanted` 并触发 `on_wanted`）并新增批量多选决策 `/api/v1/pool/items/batch-decide`；③ 插件宿主新增 `ingest_pool` / `register_schedule` / `get_http_client` / `get_resources` 4 项原子能力并接入 `CaretakerService` 调度与看门狗；④ MCP 工具面扩至 17 项（新增 4 项自然语言造插件工具，`write_plugin_draft` 受 `AVERA_MCP_ALLOW_PLUGIN_WRITE=1` 默认关闭保护），全部既有 `/api/v1/*` 与 `/api/user/*` 契约 100% 向后兼容。
+
+### Added (订阅池分池自动推送/批量决策 + 插件宿主增强 + MCP AI 自然语言造插件)
+- **订阅池分池策略与批量决策 (`server/ingest/pool.py`, `server/api/v1/m3_router.py`, `server/db/schema.py`)**：
+  - 新增 `pool_channels` 表与 `GET/PUT /api/v1/pool/channels`（及 `PUT /api/v1/pool/channels/{channel}`），支持 5 个内置频道及任意自定义子池（如 `custom:<slug>`、`ltx_cracked`），每池独立配置 `dispatch_mode`（`manual_review` 默认人工筛选 | `auto_push` 自动转 `wanted` 并触发 `on_wanted`）及 `auto_push_filters`（`blocked_keywords`、`skip_compilations`、`max_per_run`、`require_links`）。
+  - 新增 `POST /api/v1/pool/items/batch-decide`（支持批量 `want | tombstone | defer` 与可选 `trigger_action` 触发插件动作，逐条返回执行与推送回执，危险动作保持管理员校验）。
+- **增强 `PluginHostAPI` (`server/plugins/manager.py`, `server/caretaker/service.py`, `server/context.py`)**：
+  - 向插件开放 `api.ingest_pool`（入池 + 多番号拆分/库存对账/墓碑去重/按池 `auto_push`）、`api.register_schedule`（直挂 `CaretakerService` 调度与 SLA 看门狗且防覆盖内置任务）、`api.get_http_client`（复用 `ProxyRouter` 四通道分流代理）、`api.get_resources`（读取已嗅探优选磁力/ED2K），并内置隔离沙盒干跑引擎 `sandbox_test_plugin`。
+- **MCP 4 项自然语言造插件工具 (`server/mcp/server.py`, `server/config.py`)**：
+  - 新增 `get_plugin_sdk_spec`（`read`，下发六槽位 Schema、`PluginHostAPI` 全部签名、`format: "password"` 安全铁律与 `sources+actions` 完整样板）、`write_plugin_draft`（`admin`，强制 `AVERA_MCP_ALLOW_PLUGIN_WRITE=1` 默认关闭保护 + 严格 slug/路径穿越与主仓防写护栏 + `format: "password"` 校验 + `dry_run=true` 两段确认）、`test_plugin_sandbox`（`admin`，隔离校验与回调干跑并回传完整栈）与 `reload_plugins`（`admin`，热重载上线）；新增集成测试 `tests/test_pool_channels_and_mcp_plugins.py` 并重导 `packages/api-schema/openapi-v1.json`。
 
 ### Added (新片入库全自动飞轮 · DESIGN_CARETAKER_ECOSYSTEM.md §1.5)
 - **统一异步编排器 (`server/ingest/pipeline.py`)**：新增持久化状态机与后台单飞工作线程 `AutoIngestPipeline`（重启自动恢复中断任务），四棒各自支持 `immediate | night_only | off` 独立配置（落 `app_settings`，暴露 `GET/PUT /api/v1/ingest/pipeline/config` 与 `GET /api/v1/ingest/pipeline/status`）：

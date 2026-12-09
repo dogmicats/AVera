@@ -2,18 +2,34 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import re
 import sys
+import traceback
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+
+import httpx
 
 from server.db.connection import DatabaseManager, utc_now_iso
 
 VALID_SLOTS = ("sources", "scrapers", "enrichers", "actions", "automations", "themes_widgets")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+_JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{1,62}$")
+_BUILTIN_JOB_IDS = {
+    "subtitle_backfill",
+    "metadata_enrich",
+    "cover_polish",
+    "actor_dedupe",
+    "quality_scan",
+    "ai_warmup",
+    "file_organizer",
+}
 
 
 class PluginManifestError(ValueError):
@@ -53,13 +69,47 @@ def validate_plugin_manifest(data: Any) -> dict[str, Any]:
 class PluginManager:
     """Scans `/plugins` (and optional examples), loads plugins in strict fault boundaries, and hot-reloads cleanly."""
 
-    def __init__(self, db: DatabaseManager, plugins_dir: Path, *, examples_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        plugins_dir: Path,
+        *,
+        examples_dir: Path | None = None,
+        pool: Any | None = None,
+        caretaker: Any | None = None,
+        proxy_router: Any | None = None,
+        sniffer: Any | None = None,
+    ) -> None:
         self.db = db
         self.plugins_dir = Path(plugins_dir)
         self.examples_dir = Path(examples_dir) if examples_dir else None
+        self.pool = pool
+        self.caretaker = caretaker
+        self.proxy_router = proxy_router
+        self.sniffer = sniffer
         self._loaded_modules: dict[str, Any] = {}
         self._action_handlers: dict[str, dict[str, Any]] = {}
         self._event_hooks: dict[str, list[tuple[str, Any]]] = {}
+        self._schedule_handlers: dict[str, dict[str, Any]] = {}
+
+    def _make_http_client(
+        self,
+        channel: str = "scraper_proxy",
+        *,
+        target_url: str = "",
+        timeout: float = 15.0,
+        headers: dict[str, str] | None = None,
+    ) -> httpx.Client:
+        kw: dict[str, Any] = {
+            "timeout": max(1.0, min(120.0, float(timeout or 15.0))),
+            "follow_redirects": True,
+            "headers": {"User-Agent": "AVera-Plugin/1.0", **(headers or {})},
+        }
+        if self.proxy_router is not None:
+            _eff_ch, px = self.proxy_router.resolve(target_url or "https://example.com", channel=channel)
+            if px:
+                kw["proxy"] = px
+        return httpx.Client(**kw)
 
     def _host_api(self, plugin_id: str, config: dict[str, Any]) -> SimpleNamespace:
         def register_action(action_id: str, fn: Any) -> None:
@@ -72,6 +122,89 @@ class PluginManager:
         def on_event(event_name: str, fn: Any) -> None:
             self._event_hooks.setdefault(event_name, []).append((plugin_id, fn))
 
+        def ingest_pool(
+            items: list[dict[str, Any]],
+            *,
+            channel: str = "",
+            blocked_keywords: list[str] | None = None,
+            user_id: int = 1,
+        ) -> dict[str, Any]:
+            if self.pool is None:
+                raise RuntimeError("SubscriptionPoolService 未挂载到 PluginManager")
+            eff_channel = (channel or "").strip() or f"custom:{plugin_id}"
+            entries = list(items or [])
+            if self.sniffer is not None:
+                for it in entries:
+                    links = it.get("links") or []
+                    ck = str(it.get("number") or it.get("canonical_key") or "").strip()
+                    if ck and links:
+                        try:
+                            self.sniffer.ingest_links_for_item(ck, links, source_plugin=eff_channel)
+                        except Exception:
+                            pass
+            return self.pool.ingest_items(
+                entries,
+                source_channel=eff_channel,
+                blocked_keywords=blocked_keywords,
+                user_id=user_id,
+            )
+
+        def register_schedule(
+            job_id: str,
+            fn: Any,
+            *,
+            sla_minutes: int = 1440,
+            schedule_mode: str = "night_only",
+            name: str = "",
+            description: str = "",
+            fix_hint: str = "",
+        ) -> dict[str, Any]:
+            jid = (job_id or "").strip().lower()
+            if not _JOB_ID_RE.match(jid):
+                raise ValueError(f"非法定时任务 ID：{job_id!r}")
+            if jid in _BUILTIN_JOB_IDS:
+                raise ValueError(f"定时任务 ID {jid!r} 与内置管家任务冲突，请改用插件专属前缀")
+            mode = (schedule_mode or "night_only").strip().lower()
+            if mode not in ("immediate", "night_only", "manual"):
+                mode = "night_only"
+            sla = max(5, min(43200, int(sla_minutes or 1440)))
+            entry = {
+                "plugin_id": plugin_id,
+                "job_id": jid,
+                "fn": fn,
+                "sla_minutes": sla,
+                "schedule_mode": mode,
+                "name": (name or f"插件[{plugin_id}] · {jid}")[:80],
+                "description": (description or f"由插件 {plugin_id} 注册的定时任务")[:240],
+                "fix_hint": (fix_hint or f"检查插件 {plugin_id} 配置或在管家面板重试。")[:200],
+            }
+            self._schedule_handlers[jid] = entry
+            if self.caretaker is not None:
+                self.caretaker.register_plugin_job(
+                    job_id=jid,
+                    plugin_id=plugin_id,
+                    name=entry["name"],
+                    description=entry["description"],
+                    sla_minutes=sla,
+                    schedule_mode=mode,
+                    fix_hint=entry["fix_hint"],
+                )
+            return {"ok": True, "job_id": jid, "schedule_mode": mode, "sla_minutes": sla}
+
+        def get_http_client(
+            channel: str = "scraper_proxy",
+            *,
+            target_url: str = "",
+            timeout: float = 15.0,
+            headers: dict[str, str] | None = None,
+        ) -> httpx.Client:
+            return self._make_http_client(channel=channel, target_url=target_url, timeout=timeout, headers=headers)
+
+        def get_resources(canonical_key: str, *, limit: int = 20) -> list[dict[str, Any]]:
+            if self.sniffer is None:
+                return []
+            return self.sniffer.list_resources(canonical_key, limit=max(1, min(100, int(limit or 20))))
+
         return SimpleNamespace(
             plugin_id=plugin_id,
             config=dict(config),
@@ -79,6 +212,10 @@ class PluginManager:
             now_iso=utc_now_iso,
             register_action=register_action,
             on_event=on_event,
+            ingest_pool=ingest_pool,
+            register_schedule=register_schedule,
+            get_http_client=get_http_client,
+            get_resources=get_resources,
         )
 
     def _discover_dirs(self) -> list[tuple[str, Path]]:
@@ -99,6 +236,7 @@ class PluginManager:
         self._loaded_modules.clear()
         self._action_handlers.clear()
         self._event_hooks.clear()
+        self._schedule_handlers.clear()
 
         now = utc_now_iso()
         loaded_n = 0
@@ -181,7 +319,177 @@ class PluginManager:
                     ),
                 )
 
-        return {"ok": True, "loaded": loaded_n, "disabled": disabled_n, "failed": failed_n}
+        return {
+            "ok": True,
+            "loaded": loaded_n,
+            "disabled": disabled_n,
+            "failed": failed_n,
+            "registered_actions": sorted(self._action_handlers.keys()),
+            "registered_schedules": sorted(self._schedule_handlers.keys()),
+        }
+
+    def list_schedules(self) -> list[dict[str, Any]]:
+        return [
+            {k: v for k, v in entry.items() if k != "fn"}
+            for entry in self._schedule_handlers.values()
+        ]
+
+    def has_schedule(self, job_id: str) -> bool:
+        return job_id in self._schedule_handlers
+
+    def run_schedule(self, job_id: str) -> dict[str, Any]:
+        entry = self._schedule_handlers.get(job_id)
+        if not entry:
+            raise FileNotFoundError(f"插件定时任务 {job_id} 未注册或未加载")
+        res = entry["fn"]()
+        if isinstance(res, dict):
+            return res
+        return {"ok": True, "summary": str(res or f"插件任务 {job_id} 执行完成"), "affected": 0}
+
+    def sandbox_test_plugin(
+        self,
+        plugin_dir: Path,
+        *,
+        action_id: str = "",
+        action_payload: dict[str, Any] | None = None,
+        schedule_job_id: str = "",
+        config_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Validate manifest, import plugin in an isolated sandbox & optionally dry-run an action/schedule callback."""
+        pdir = Path(plugin_dir).resolve()
+        manifest_file = pdir / "manifest.json"
+        if not manifest_file.is_file():
+            return {"ok": False, "stage": "manifest", "error": f"未找到 manifest.json：{manifest_file}"}
+        try:
+            raw_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+            manifest = validate_plugin_manifest(raw_data)
+        except Exception as exc:
+            return {"ok": False, "stage": "manifest", "error": f"{type(exc).__name__}: {exc}"}
+
+        entry_file = (pdir / manifest["entry"]).resolve()
+        if pdir not in entry_file.parents and entry_file != pdir:
+            return {"ok": False, "stage": "entry", "error": "入口路径越出插件目录"}
+        if not entry_file.is_file():
+            return {"ok": False, "stage": "entry", "error": f"入口文件不存在：{manifest['entry']}"}
+
+        pid = manifest["id"]
+        sandbox_actions: dict[str, Any] = {}
+        sandbox_hooks: dict[str, list[Any]] = {}
+        sandbox_schedules: dict[str, dict[str, Any]] = {}
+        sandbox_ingest_calls: list[dict[str, Any]] = []
+
+        def _sb_register_action(aid: str, fn: Any) -> None:
+            sandbox_actions[aid] = fn
+
+        def _sb_on_event(ev: str, fn: Any) -> None:
+            sandbox_hooks.setdefault(ev, []).append(fn)
+
+        def _sb_register_schedule(
+            jid: str,
+            fn: Any,
+            *,
+            sla_minutes: int = 1440,
+            schedule_mode: str = "night_only",
+            name: str = "",
+            description: str = "",
+            fix_hint: str = "",
+        ) -> dict[str, Any]:
+            j = (jid or "").strip().lower()
+            if not _JOB_ID_RE.match(j) or j in _BUILTIN_JOB_IDS:
+                raise ValueError(f"非法或冲突的定时任务 ID：{jid!r}")
+            sandbox_schedules[j] = {
+                "job_id": j,
+                "fn": fn,
+                "sla_minutes": int(sla_minutes or 1440),
+                "schedule_mode": schedule_mode,
+                "name": name or j,
+            }
+            return {"ok": True, "sandbox": True, "job_id": j}
+
+        def _sb_ingest_pool(
+            items: list[dict[str, Any]],
+            *,
+            channel: str = "",
+            blocked_keywords: list[str] | None = None,
+            user_id: int = 1,
+        ) -> dict[str, Any]:
+            eff_ch = (channel or "").strip() or f"custom:{pid}"
+            rec = {"channel": eff_ch, "count": len(list(items or [])), "items_preview": list(items or [])[:5]}
+            sandbox_ingest_calls.append(rec)
+            return {
+                "ok": True,
+                "sandbox_dry_run": True,
+                "source_channel": eff_ch,
+                "inserted_new": len(list(items or [])),
+                "auto_pushed": 0,
+            }
+
+        def _sb_get_resources(canonical_key: str, *, limit: int = 20) -> list[dict[str, Any]]:
+            if self.sniffer is None:
+                return []
+            return self.sniffer.list_resources(canonical_key, limit=limit)
+
+        sb_api = SimpleNamespace(
+            plugin_id=pid,
+            config=dict(config_override or {}),
+            db=self.db,
+            now_iso=utc_now_iso,
+            register_action=_sb_register_action,
+            on_event=_sb_on_event,
+            ingest_pool=_sb_ingest_pool,
+            register_schedule=_sb_register_schedule,
+            get_http_client=lambda channel="scraper_proxy", **kw: self._make_http_client(channel=channel, **kw),
+            get_resources=_sb_get_resources,
+        )
+
+        mod_name = f"avera_plugin_sandbox_{pid.replace('-', '_')}_{uuid.uuid4().hex[:8]}"
+        buf = io.StringIO()
+        callback_output: Any = None
+        try:
+            spec = importlib.util.spec_from_file_location(mod_name, str(entry_file))
+            if spec is None or spec.loader is None:
+                raise RuntimeError("无法创建沙盒模块加载器")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            with contextlib.redirect_stdout(buf):
+                spec.loader.exec_module(mod)
+                setup_fn = getattr(mod, "setup", None) or getattr(mod, "install", None)
+                if callable(setup_fn):
+                    setup_fn(sb_api)
+                if action_id:
+                    fn = sandbox_actions.get(action_id)
+                    if not callable(fn):
+                        raise KeyError(f"插件未注册动作 {action_id!r}（已注册：{sorted(sandbox_actions.keys())}）")
+                    callback_output = fn(dict(action_payload or {}))
+                elif schedule_job_id:
+                    s_entry = sandbox_schedules.get(schedule_job_id.strip().lower())
+                    if not s_entry or not callable(s_entry.get("fn")):
+                        raise KeyError(
+                            f"插件未注册定时任务 {schedule_job_id!r}（已注册：{sorted(sandbox_schedules.keys())}）"
+                        )
+                    callback_output = s_entry["fn"]()
+            return {
+                "ok": True,
+                "plugin_id": pid,
+                "manifest": manifest,
+                "registered_actions": sorted(sandbox_actions.keys()),
+                "registered_events": sorted(sandbox_hooks.keys()),
+                "registered_schedules": sorted(sandbox_schedules.keys()),
+                "sandbox_ingest_calls": sandbox_ingest_calls,
+                "callback_output": callback_output,
+                "stdout": buf.getvalue()[:4000],
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "plugin_id": pid,
+                "stage": "runtime",
+                "error": f"{type(exc).__name__}: {exc}",
+                "traceback": traceback.format_exc()[-4000:],
+                "stdout": buf.getvalue()[:4000],
+            }
+        finally:
+            sys.modules.pop(mod_name, None)
 
     def list_plugins(self) -> list[dict[str, Any]]:
         with self.db.user_db() as uconn:

@@ -104,6 +104,7 @@ class CaretakerService:
         search_curate: Any | None = None,
         pool: Any | None = None,
         ingest_pipeline: Any | None = None,
+        plugin_manager: Any | None = None,
     ) -> None:
         self.db = db
         self.rules = rules
@@ -117,7 +118,35 @@ class CaretakerService:
         self.search_curate = search_curate
         self.pool = pool
         self.ingest_pipeline = ingest_pipeline
+        self.plugin_manager = plugin_manager
         self._seed_jobs()
+
+    def register_plugin_job(
+        self,
+        *,
+        job_id: str,
+        plugin_id: str,
+        name: str,
+        description: str,
+        sla_minutes: int,
+        schedule_mode: str,
+        fix_hint: str,
+    ) -> None:
+        """Register or update a plugin-owned scheduled job in caretaker_jobs (never overwrites built-in jobs)."""
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            ex = uconn.execute("SELECT category FROM caretaker_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if ex and str(ex["category"]) == "builtin":
+                raise ValueError(f"不能覆盖内置自治管家任务：{job_id}")
+            uconn.execute(
+                "INSERT INTO caretaker_jobs("
+                "job_id, name, category, description, enabled, schedule_mode, sla_minutes, "
+                "state, consecutive_failures, fix_hint, updated_at"
+                ") VALUES(?, ?, 'plugin', ?, 1, ?, ?, 'healthy', 0, ?, ?) "
+                "ON CONFLICT(job_id) DO UPDATE SET name=excluded.name, description=excluded.description, "
+                "sla_minutes=excluded.sla_minutes, fix_hint=excluded.fix_hint, updated_at=excluded.updated_at",
+                (job_id, name or f"{plugin_id}:{job_id}", description, schedule_mode, int(sla_minutes), fix_hint, now),
+            )
 
     def _seed_jobs(self) -> None:
         now = utc_now_iso()
@@ -643,6 +672,23 @@ class CaretakerService:
                     summary = f"已干跑预检 {len(enabled_libs)} 个已授权库：待规范整理 {ready_total} 部，冲突跳过 {conflicts_total} 部（需人工确认后执行）"
                     stats = {"enabled_libraries": len(enabled_libs), "ready_files": ready_total, "conflicts": conflicts_total}
 
+        elif self.plugin_manager is not None and self.plugin_manager.has_schedule(job_id):
+            try:
+                pres = self.plugin_manager.run_schedule(job_id)
+                affected = int(pres.get("affected") or pres.get("inserted_new") or 0)
+                summary = str(pres.get("summary") or f"插件任务 {job_id} 执行完成（处理 {affected} 项）")
+                stats = {k: v for k, v in pres.items() if k not in ("summary", "details")}
+                if isinstance(pres.get("details"), list):
+                    details = pres["details"][:20]
+            except Exception as exc:
+                self.record_heartbeat(
+                    job_id=job_id,
+                    status="failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                    summary=f"插件定时任务 {job_id} 运行异常",
+                )
+                return {"ok": False, "job_id": job_id, "error": f"{type(exc).__name__}: {exc}"}
+
         else:
             raise FileNotFoundError(f"不支持立即运行未知任务：{job_id}")
 
@@ -902,7 +948,7 @@ class CaretakerService:
         with self.db.user_db() as uconn:
             rows = uconn.execute(
                 "SELECT job_id, schedule_mode, sla_minutes, last_run_at "
-                "FROM caretaker_jobs WHERE category = 'builtin' AND enabled = 1 ORDER BY job_id ASC"
+                "FROM caretaker_jobs WHERE category IN ('builtin', 'plugin') AND enabled = 1 ORDER BY job_id ASC"
             ).fetchall()
 
         for r in rows:

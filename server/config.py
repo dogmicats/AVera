@@ -214,6 +214,7 @@ class AveraSettings:
     ml_base_url: str = ""
     ml_model: str = "ViT-B-32"
     ml_api_key: str = ""
+    mcp_allow_plugin_write: bool = False
     legacy_amane_dir: str = ""
     legacy_user_dir: str = ""
 
@@ -304,6 +305,8 @@ class AveraSettings:
             ml_base_url=os.environ.get("AVERA_ML_BASE_URL", "").strip(),
             ml_model=os.environ.get("AVERA_ML_MODEL", "ViT-B-32").strip() or "ViT-B-32",
             ml_api_key=os.environ.get("AVERA_ML_API_KEY", "").strip(),
+            mcp_allow_plugin_write=os.environ.get("AVERA_MCP_ALLOW_PLUGIN_WRITE", "0").lower()
+            in ("1", "true", "yes"),
             legacy_amane_dir=os.environ.get("AVERA_LEGACY_AMANE_DATA_DIR")
             or os.environ.get("AVERA_LEGACY_AMANE_DIR", ""),
             legacy_user_dir=os.environ.get("AVERA_LEGACY_USER_DATA_DIR", ""),

@@ -13,7 +13,7 @@
 | `server/config.py` | 冷热目录解耦、冻结常量、`cors_allowed_origins`、`trusted_proxies`、`PathMapper`、四通道 `ProxyRouter`、密钥掩码 |
 | `server/context.py` | `AppContext` 装配、统一 `public_image_url()`、`sign_media_urls()`、`sign_trailer_urls()` 与每日定时热备/保洁 |
 | `server/auth.py` | Session Cookie + 精确 Netloc CSRF/Origin、禁 `?token=`、IP 5 错 429（含过期清零）、范围令牌最小权限（`mcp:read`/`userscript`）、会话安全列表与吊销 |
-| `server/db/schema.py` & `connection.py` | 物理双库 `catalog.db` / `user.db`（WAL + `busy_timeout=10000` + 启动 `PRAGMA quick_check`）、`user.db` v4（含新片飞轮队列/每日成果台账/目录 `mtime` 表）与升级前强制热快照保护 |
+| `server/db/schema.py` & `connection.py` | 物理双库 `catalog.db` / `user.db`（WAL + `busy_timeout=10000` + 启动 `PRAGMA quick_check`）、`user.db` v5（含新片飞轮队列/每日成果台账/目录 `mtime` 表与订阅池分池策略表 `pool_channels`）与升级前强制热快照保护 |
 | `server/db/canonical.py` & `text_norm.py` | `canonical_key` / 多版本 / 分片解析（`-C` 永不误判 `CD3`）、四字典 CJK 归一与 `avera_rel` |
 | `server/db/backup.py` | SQLite 在线热备、三类快照留存上限清理、11 类用户资产表全量可携带导入/选择性 `replace`/非破坏回滚 |
 | `server/db/migrate_v3.py` | 旧版 Amane 三步无痛迁移引擎（含多库转正、`translations.db` 兼容与旧分面 ID 反查真实名称） |
@@ -21,10 +21,10 @@
 | `server/media/{signing,image_proxy,cloud_guard,thumbs,streaming,housekeeping}.py` | 分桶 HMAC 签名（图片 24h/6h 桶、视频 12h/1h 桶）、SSRF 防护+防盗链图片代理（`/media/asset` `/media/proxy` `/img`）、4 MiB `CloudBlockCache` 网盘防风控、三级 WebP 缩略图与 Direct Play/Remux |
 | `server/scraper/{engine,adapters,normalizer,cropper,rule_packs,affix_learner,circuit_breaker,field_registry,triage,translator,trailers,quality,organizer}.py` | M2/M3 17 源三级刮削、YuNet v3 真人脸裁图、异常收件箱、前后缀自学习、同卷 `.avera_recycle/` 智能洗版、默认关闭的刮削后本地文件整理、预告片代理与 `legacy_v1` 缓存兼容补译 |
 | `server/ai/{llm_core,palette,subtitles,subtitle_providers,shorts,vision,search_and_curate}.py` | 7 道保险丝 LLM 底座（`thinking` 400 自动剥离、按去重影片计配额、多 Profile）、OKLCH 动态氛围色卡、融合双源在线字幕工作台（迅雷+JavZimu，SSRF 防护/硬字幕 `analysis_only`/异步可取消）与剧情章节/轻小说、刷一刷（秒/毫秒统一+过滤网盘）、视觉频道/衣橱/反差盲盒/异步回填/相似剧照、三维搜片（`drop_chips`/推荐词）/真每日推荐/智能与片段片单/多源演员雷达与主动巡检 |
-| `server/caretaker/service.py` | 片库自治管家（7 大内置真执行任务含字幕补全/元数据补齐补译/封面 v3 精修/异名演员无损归并/洗版/AI 预热含历史剧情章节回填/整理 + 夜间演员雷达巡检 + 4 态 SLA 看门狗与去重 Webhook 告警 + 融合今日新片飞轮战报） |
-| `server/ingest/{pipeline,pool,sniffer}.py` | 新片入库全自动四棒飞轮（持久化重启可续队列、每棒独立策略、本地物理库 10 分钟 `mtime` 差量发现与网盘防风控精准 `/notify`）、5 通道订阅池、滑卡审片、永久墓碑台账、磁力/ED2K 嗅探与 Wanted RSS |
-| `server/plugins/manager.py` & `plugins-examples/` | 六槽位插件引擎（故障隔离/热重载/Schema 配置表单）+ 4 款开箱示例插件 |
-| `server/mcp/{server,router}.py` | 原生 AVera MCP Server（Streamable HTTP + stdio，13 工具三档 RBAC + Cookie CSRF + 高危 Dry-Run 门禁） |
+| `server/caretaker/service.py` | 片库自治管家（7 大内置真执行任务 + 插件注册定时任务统一调度与 SLA 告警 + 夜间演员雷达巡检 + 4 态看门狗与去重 Webhook 告警 + 融合今日新片飞轮战报） |
+| `server/ingest/{pipeline,pool,sniffer}.py` | 新片入库全自动四棒飞轮（持久化重启可续队列、每棒独立策略、本地物理库 10 分钟 `mtime` 差量发现与网盘防风控精准 `/notify`）、5 内置+自定义子池订阅池（每池独立 `manual_review`/`auto_push` 过滤策略与批量多选 `batch-decide` 回执）、滑卡审片、永久墓碑台账、磁力/ED2K 嗅探与 Wanted RSS |
+| `server/plugins/manager.py` & `plugins-examples/` | 六槽位插件引擎（故障隔离/热重载/Schema 配置表单/隔离沙盒干跑 + 增强 `PluginHostAPI`：`ingest_pool`/`register_schedule`/`get_http_client`/`get_resources`）+ 4 款开箱示例插件 |
+| `server/mcp/{server,router}.py` | 原生 AVera MCP Server（Streamable HTTP + stdio，17 工具三档 RBAC + Cookie CSRF + 高危 Dry-Run 门禁 + 4 项自然语言插件共创工具受 `AVERA_MCP_ALLOW_PLUGIN_WRITE=1` 保护） |
 | `server/domains/{query_builder,discovery,media_experience,search_stats_tier,preferences_qr}.py` | M3.5/M3.5.1 统一领域层（跨库筛选与版本戳缓存/`cover_override > poster_path > temp_cover`、分面/虚拟分面/演员/合集/横幅、亮点/雪碧图/批注/剧照/封面/签名流、搜索联想真演员 ID/14 报表统计/五档天梯/6 类存储/投屏/日志轮转、云端 8 主题偏好与移动端扫码短码登录） |
 | `server/api/v1/{router,m2_router,m3_router,m35_router}.py` | 完整无缺口的 `/api/v1/*` 正式契约超集 |
 | `server/compat/{router,m35_compat}.py` | 覆盖 `amane-hap` 133+ 公开端点与桌面端 AI/预告片兼容的 `/api/user/*` 薄兼容层（支持 HMAC `?exp=&sig=`、`?ct=` 只读投屏与双 ID 防冲突） |

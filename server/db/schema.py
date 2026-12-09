@@ -1062,6 +1062,18 @@ CREATE TABLE IF NOT EXISTS library_dir_mtimes (
 );
 """
 
+USER_SCHEMA_V5 = """
+CREATE TABLE IF NOT EXISTS pool_channels (
+    channel                TEXT PRIMARY KEY,
+    name                   TEXT NOT NULL DEFAULT '',
+    enabled                INTEGER NOT NULL DEFAULT 1,
+    dispatch_mode          TEXT NOT NULL DEFAULT 'manual_review', -- manual_review | auto_push
+    poll_interval_minutes  INTEGER NOT NULL DEFAULT 360,
+    auto_push_filters_json TEXT NOT NULL DEFAULT '{}',
+    updated_at             TEXT NOT NULL
+);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
@@ -1072,4 +1084,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
     (3, "M3.5 self_facets, banner_ok, img_dims, name_pinyin, subtitle workbench queue/tasks, QR login, user preferences", USER_SCHEMA_V3),
     (4, "Auto-Ingest Flywheel persistent pipeline queue, daily digest ledger & dir mtime cache", USER_SCHEMA_V4),
+    (5, "Subscription Pool per-channel dispatch_mode & auto_push_filters config", USER_SCHEMA_V5),
 ]

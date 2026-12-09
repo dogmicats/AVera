@@ -27,6 +27,10 @@
   - `GET/PUT /api/v1/ingest/pipeline/config`（四棒 `stage1_scrape`/`stage2_warmup`/`stage3_subtitle`/`stage4_ai` 独立 `immediate | night_only | off`、夜间时间窗、`auto_scan_enabled`/`auto_scan_interval_sec`、`subtitle_min_score`）与 `GET /api/v1/ingest/pipeline/status`（运行态、各状态队列计数、今日统计与最近任务）；
   - `POST /api/v1/libraries/{library_key}/notify`（`admin` 或 `api`/`curate` 范围令牌，支持 `subpath` 精准单目录增量发现与防路径穿越，专为网盘挂载/下载器 Webhook 设计；支持可选 `sync=true`）；
   - `GET /api/v1/caretaker/digest` 增补 `flywheel_today`（`new_ingested`/`auto_scraped`/`auto_subtitled`/`auto_chapters`/`auto_translated`/`auto_organized`/`pool_fulfilled`/`upgrade_candidates`/`triage_routed`/`open_triage_count`）与 `flywheel_queue`。
+- **订阅池分池策略、批量决策与 MCP 插件共创（`DESIGN_CARETAKER_ECOSYSTEM.md §2/§5.2/§6.2`）**：
+  - `GET/PUT /api/v1/pool/channels` 与 `PUT /api/v1/pool/channels/{channel}`：管理 5 内置频道与自定义子池（`custom:<slug>` / `<slug>`）的 `dispatch_mode`（`manual_review` | `auto_push`）与 `auto_push_filters`（`blocked_keywords`、`skip_compilations`、`max_per_run`、`require_links`）；
+  - `POST /api/v1/pool/items/batch-decide`：多选批量执行 `want | tombstone | defer` 及可选 `trigger_action` 插件动作，逐条返回回执；
+  - `POST /mcp` 工具面扩至 17 项：新增 `get_plugin_sdk_spec`（`read`）、`write_plugin_draft`（`admin`，受 `AVERA_MCP_ALLOW_PLUGIN_WRITE=1` 默认关闭与 `dry_run=true` 两段确认 + `format:"password"` 校验保护）、`test_plugin_sandbox`（`admin`）与 `reload_plugins`（`admin`）。
 
 ## 4. 旧版过渡兼容层（`/api/user/*`）
 - 覆盖 `amane-hap` 133+ 公开端点（含免登录 `GET /api/user/ping`、`?ct=` 只读投屏、`suggest()` 真实 `actors.id`/`gender`/`image`/`alias`、`libraries[].count`、`image_token: ""`、`reason_kind`、按库分栏 `rows`、`shorts` 秒级 `start`/`dur`、`/trailer/{id}` & `/trailers` 及 AI 薄转发）。

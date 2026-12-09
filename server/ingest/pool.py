@@ -26,6 +26,78 @@ _MULTI_NUM_PATTERNS: list[re.Pattern[str]] = [
 
 POOL_CHANNELS = ("actor_radar", "userscript_import", "rss_forum", "quality_upgrade", "manual_mcp")
 
+BUILTIN_CHANNEL_META: dict[str, dict[str, Any]] = {
+    "actor_radar": {
+        "name": "演员追更雷达",
+        "dispatch_mode": "manual_review",
+        "poll_interval_minutes": 720,
+    },
+    "userscript_import": {
+        "name": "油猴想看与片单导入",
+        "dispatch_mode": "manual_review",
+        "poll_interval_minutes": 0,
+    },
+    "rss_forum": {
+        "name": "RSS 与论坛推荐流",
+        "dispatch_mode": "manual_review",
+        "poll_interval_minutes": 360,
+    },
+    "quality_upgrade": {
+        "name": "洗版与破解升级源",
+        "dispatch_mode": "manual_review",
+        "poll_interval_minutes": 720,
+    },
+    "manual_mcp": {
+        "name": "手动录入与 MCP 推送",
+        "dispatch_mode": "manual_review",
+        "poll_interval_minutes": 0,
+    },
+}
+
+VALID_DISPATCH_MODES = ("manual_review", "auto_push")
+_CUSTOM_CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{1,62}$")
+_COMPILATION_RE = re.compile(
+    r"(合集|总集|総集|精选|精選|ベスト|\bBEST\b|\bBOX\b|4時間|8時間|12時間|4小时|8小时|完全版|大全集|オムニバス|総集編)",
+    re.I,
+)
+_LINK_HINT_RE = re.compile(r"(magnet:\?xt=urn:btih:|ed2k://\|file\|)", re.I)
+
+DEFAULT_AUTO_PUSH_FILTERS: dict[str, Any] = {
+    "blocked_keywords": [],
+    "skip_compilations": True,
+    "max_per_run": 10,
+    "require_links": False,
+}
+
+
+def normalize_channel_slug(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    if s in POOL_CHANNELS:
+        return s
+    if _CUSTOM_CHANNEL_RE.match(s):
+        return s
+    return "manual_mcp"
+
+
+def normalize_auto_push_filters(raw: Any) -> dict[str, Any]:
+    out = {
+        "blocked_keywords": list(DEFAULT_AUTO_PUSH_FILTERS["blocked_keywords"]),
+        "skip_compilations": bool(DEFAULT_AUTO_PUSH_FILTERS["skip_compilations"]),
+        "max_per_run": int(DEFAULT_AUTO_PUSH_FILTERS["max_per_run"]),
+        "require_links": bool(DEFAULT_AUTO_PUSH_FILTERS["require_links"]),
+    }
+    if not isinstance(raw, dict):
+        return out
+    if "blocked_keywords" in raw and isinstance(raw["blocked_keywords"], list):
+        out["blocked_keywords"] = [str(x).strip() for x in raw["blocked_keywords"] if str(x).strip()][:100]
+    if "skip_compilations" in raw and raw["skip_compilations"] is not None:
+        out["skip_compilations"] = bool(raw["skip_compilations"])
+    if "max_per_run" in raw and raw["max_per_run"] is not None:
+        out["max_per_run"] = max(1, min(200, int(raw["max_per_run"])))
+    if "require_links" in raw and raw["require_links"] is not None:
+        out["require_links"] = bool(raw["require_links"])
+    return out
+
 
 def extract_all_numbers(text: str) -> list[str]:
     """Extract all distinct canonical movie numbers in text appearance order from a multi-movie post."""
@@ -46,8 +118,164 @@ def extract_all_numbers(text: str) -> list[str]:
 
 
 class SubscriptionPoolService:
-    def __init__(self, db: DatabaseManager) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        *,
+        event_emitter: Any | None = None,
+        sniffer: Any | None = None,
+    ) -> None:
         self.db = db
+        self.event_emitter = event_emitter
+        self.sniffer = sniffer
+        self._seed_builtin_channels()
+
+    def _seed_builtin_channels(self) -> None:
+        now = utc_now_iso()
+        default_filters = json.dumps(DEFAULT_AUTO_PUSH_FILTERS, ensure_ascii=False)
+        with self.db.user_db() as uconn:
+            for ch, meta in BUILTIN_CHANNEL_META.items():
+                uconn.execute(
+                    "INSERT OR IGNORE INTO pool_channels("
+                    "channel, name, enabled, dispatch_mode, poll_interval_minutes, auto_push_filters_json, updated_at"
+                    ") VALUES(?, ?, 1, ?, ?, ?, ?)",
+                    (ch, meta["name"], meta["dispatch_mode"], int(meta["poll_interval_minutes"]), default_filters, now),
+                )
+
+    def get_channel_config(self, channel: str, *, auto_create: bool = True) -> dict[str, Any]:
+        slug = normalize_channel_slug(channel)
+        with self.db.user_db() as uconn:
+            row = uconn.execute("SELECT * FROM pool_channels WHERE channel = ?", (slug,)).fetchone()
+            if not row and auto_create:
+                now = utc_now_iso()
+                meta = BUILTIN_CHANNEL_META.get(slug) or {
+                    "name": slug,
+                    "dispatch_mode": "manual_review",
+                    "poll_interval_minutes": 360,
+                }
+                uconn.execute(
+                    "INSERT OR IGNORE INTO pool_channels("
+                    "channel, name, enabled, dispatch_mode, poll_interval_minutes, auto_push_filters_json, updated_at"
+                    ") VALUES(?, ?, 1, ?, ?, ?, ?)",
+                    (
+                        slug,
+                        meta["name"],
+                        meta["dispatch_mode"],
+                        int(meta["poll_interval_minutes"]),
+                        json.dumps(DEFAULT_AUTO_PUSH_FILTERS, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                row = uconn.execute("SELECT * FROM pool_channels WHERE channel = ?", (slug,)).fetchone()
+        if not row:
+            return {
+                "channel": slug,
+                "name": slug,
+                "is_builtin": slug in POOL_CHANNELS,
+                "enabled": True,
+                "dispatch_mode": "manual_review",
+                "poll_interval_minutes": 360,
+                "auto_push_filters": dict(DEFAULT_AUTO_PUSH_FILTERS),
+                "updated_at": "",
+            }
+        return {
+            "channel": str(row["channel"]),
+            "name": str(row["name"] or row["channel"]),
+            "is_builtin": str(row["channel"]) in POOL_CHANNELS,
+            "enabled": bool(row["enabled"]),
+            "dispatch_mode": str(row["dispatch_mode"] or "manual_review"),
+            "poll_interval_minutes": int(row["poll_interval_minutes"] or 0),
+            "auto_push_filters": normalize_auto_push_filters(json.loads(row["auto_push_filters_json"] or "{}")),
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
+    def list_channels(self, *, user_id: int = 1) -> dict[str, Any]:
+        self._seed_builtin_channels()
+        with self.db.user_db() as uconn:
+            # Ensure any custom channels that already have items also appear
+            item_channels = [
+                str(r[0])
+                for r in uconn.execute(
+                    "SELECT DISTINCT channel FROM subscription_pool_items WHERE user_id = ?",
+                    (user_id,),
+                ).fetchall()
+            ]
+            for ch in item_channels:
+                slug = normalize_channel_slug(ch)
+                uconn.execute(
+                    "INSERT OR IGNORE INTO pool_channels("
+                    "channel, name, enabled, dispatch_mode, poll_interval_minutes, auto_push_filters_json, updated_at"
+                    ") VALUES(?, ?, 1, 'manual_review', 360, ?, ?)",
+                    (slug, slug, json.dumps(DEFAULT_AUTO_PUSH_FILTERS, ensure_ascii=False), utc_now_iso()),
+                )
+            rows = uconn.execute("SELECT * FROM pool_channels ORDER BY channel ASC").fetchall()
+            counts_by_ch: dict[str, dict[str, int]] = {}
+            for r in uconn.execute(
+                "SELECT channel, decision, COUNT(*) AS n FROM subscription_pool_items WHERE user_id = ? GROUP BY channel, decision",
+                (user_id,),
+            ).fetchall():
+                counts_by_ch.setdefault(str(r["channel"]), {})[str(r["decision"])] = int(r["n"])
+
+        order_idx = {ch: i for i, ch in enumerate(POOL_CHANNELS)}
+        channels = []
+        for r in rows:
+            slug = str(r["channel"])
+            c_map = counts_by_ch.get(slug, {})
+            channels.append({
+                "channel": slug,
+                "name": str(r["name"] or slug),
+                "is_builtin": slug in POOL_CHANNELS,
+                "enabled": bool(r["enabled"]),
+                "dispatch_mode": str(r["dispatch_mode"] or "manual_review"),
+                "poll_interval_minutes": int(r["poll_interval_minutes"] or 0),
+                "auto_push_filters": normalize_auto_push_filters(json.loads(r["auto_push_filters_json"] or "{}")),
+                "counts": c_map,
+                "pending_count": int(c_map.get("new", 0)) + int(c_map.get("upgrade_available", 0)),
+                "wanted_count": int(c_map.get("wanted", 0)),
+                "updated_at": str(r["updated_at"] or ""),
+            })
+        channels.sort(key=lambda x: (0 if x["is_builtin"] else 1, order_idx.get(x["channel"], 999), x["channel"]))
+        return {"ok": True, "channels": channels, "total": len(channels)}
+
+    def update_channel_config(self, channel: str, patch: dict[str, Any]) -> dict[str, Any]:
+        raw = (channel or "").strip().lower()
+        if not raw or (raw not in POOL_CHANNELS and not _CUSTOM_CHANNEL_RE.match(raw)):
+            raise ValueError(f"非法订阅池标识：{channel!r}（仅允许小写字母、数字、冒号、连字符与下划线）")
+        cur = self.get_channel_config(raw, auto_create=True)
+        name = str(patch["name"]).strip()[:80] if patch.get("name") is not None else cur["name"]
+        enabled = bool(patch["enabled"]) if patch.get("enabled") is not None else cur["enabled"]
+        dispatch_mode = str(patch["dispatch_mode"]).strip().lower() if patch.get("dispatch_mode") is not None else cur["dispatch_mode"]
+        if dispatch_mode not in VALID_DISPATCH_MODES:
+            raise ValueError(f"dispatch_mode 仅支持 {', '.join(VALID_DISPATCH_MODES)}")
+        poll_iv = (
+            max(0, min(10080, int(patch["poll_interval_minutes"])))
+            if patch.get("poll_interval_minutes") is not None
+            else cur["poll_interval_minutes"]
+        )
+        filters = cur["auto_push_filters"]
+        if patch.get("auto_push_filters") is not None:
+            merged_f = {**filters, **(patch["auto_push_filters"] if isinstance(patch["auto_push_filters"], dict) else {})}
+            filters = normalize_auto_push_filters(merged_f)
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO pool_channels("
+                "channel, name, enabled, dispatch_mode, poll_interval_minutes, auto_push_filters_json, updated_at"
+                ") VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(channel) DO UPDATE SET name=excluded.name, enabled=excluded.enabled, "
+                "dispatch_mode=excluded.dispatch_mode, poll_interval_minutes=excluded.poll_interval_minutes, "
+                "auto_push_filters_json=excluded.auto_push_filters_json, updated_at=excluded.updated_at",
+                (
+                    raw,
+                    name or raw,
+                    1 if enabled else 0,
+                    dispatch_mode,
+                    poll_iv,
+                    json.dumps(filters, ensure_ascii=False),
+                    now,
+                ),
+            )
+        return self.get_channel_config(raw, auto_create=False)
 
     def _inventory_snapshot(self) -> dict[str, dict[str, Any]]:
         """Map canonical_key -> best owned quality score & label from catalog.db."""
@@ -104,15 +332,43 @@ class SubscriptionPoolService:
         blocked_keywords: list[str] | None = None,
         user_id: int = 1,
     ) -> dict[str, Any]:
-        """Ingest one or many candidates with multi-number splitting, keyword filtering, tombstone & inventory check."""
-        channel = source_channel if source_channel in POOL_CHANNELS else "manual_mcp"
-        blocks = [b.strip().lower() for b in (blocked_keywords or []) if b.strip()]
+        """Ingest one or many candidates with multi-number splitting, per-channel filters, tombstone & auto_push."""
+        channel = normalize_channel_slug(source_channel)
+        ch_cfg = self.get_channel_config(channel, auto_create=True)
+        if not ch_cfg["enabled"]:
+            return {
+                "ok": True,
+                "source_channel": channel,
+                "dispatch_mode": ch_cfg["dispatch_mode"],
+                "skipped_channel_disabled": True,
+                "inserted_new": 0,
+                "upgrade_available": 0,
+                "auto_pushed": 0,
+                "auto_pushed_keys": [],
+                "skipped_owned": 0,
+                "skipped_tombstone": 0,
+                "skipped_filtered": 0,
+                "results": [],
+            }
+
+        filters = ch_cfg["auto_push_filters"]
+        dispatch_mode = ch_cfg["dispatch_mode"]
+        ch_blocks = [str(b).strip().lower() for b in (filters.get("blocked_keywords") or []) if str(b).strip()]
+        call_blocks = [b.strip().lower() for b in (blocked_keywords or []) if b.strip()]
+        blocks = list(dict.fromkeys(ch_blocks + call_blocks))
+        skip_compilations = bool(filters.get("skip_compilations", True))
+        max_per_run = max(1, int(filters.get("max_per_run") or 10))
+        require_links = bool(filters.get("require_links", False))
+
         inv = self._inventory_snapshot()
         with self.db.user_db() as uconn:
             tombstones = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger").fetchall()}
+            sniffed_cks = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM sniff_resources").fetchall()}
 
         inserted = 0
         upgrades = 0
+        auto_pushed = 0
+        auto_pushed_events: list[dict[str, Any]] = []
         skipped_owned = 0
         skipped_tombstone = 0
         skipped_filtered = 0
@@ -124,8 +380,9 @@ class SubscriptionPoolService:
                 title = str(entry.get("title") or "").strip()
                 body = str(entry.get("body") or "").strip()
                 note_txt = str(entry.get("ingest_note") or "").strip() or body
-                combined_low = f"{title} {body} {note_txt}".lower()
-                # Title + body joint keyword blocklist
+                combined_txt = f"{title} {body} {note_txt}"
+                combined_low = combined_txt.lower()
+                # Title + body joint keyword blocklist (channel + call-level)
                 if any(b in combined_low for b in blocks):
                     skipped_filtered += 1
                     continue
@@ -138,12 +395,15 @@ class SubscriptionPoolService:
 
                 inc_tags = list(entry.get("version_tags") or [])
                 inc_size = int(entry.get("file_size") or 0)
+                entry_links = [str(x).strip() for x in (entry.get("links") or []) if str(x).strip()]
+                has_inline_links = bool(entry_links) or bool(_LINK_HINT_RE.search(combined_txt))
+                is_compilation = bool(_COMPILATION_RE.search(combined_txt))
                 meta_extra = {
                     "poster_url": str(entry.get("poster_url") or ""),
                     "score": float(entry.get("score") or 0),
                     "version_tags": inc_tags,
                     "file_size": inc_size,
-                    "links": list(entry.get("links") or []),
+                    "links": entry_links,
                 }
 
                 for ck in numbers:
@@ -162,6 +422,29 @@ class SubscriptionPoolService:
                         upgrades += 1
                     else:
                         inserted += 1
+
+                    # Per-channel auto_push evaluation with safety filters
+                    auto_push_reason = ""
+                    promoted_auto = False
+                    if dispatch_mode == "auto_push" and pool_state in ("new", "upgrade_available"):
+                        if skip_compilations and is_compilation:
+                            auto_push_reason = "filtered_compilation"
+                        elif require_links and not (has_inline_links or ck in sniffed_cks):
+                            auto_push_reason = "missing_required_links"
+                        elif auto_pushed >= max_per_run:
+                            auto_push_reason = "max_per_run_reached"
+                        else:
+                            pool_state = "wanted"
+                            promoted_auto = True
+                            auto_pushed += 1
+                            auto_pushed_events.append({
+                                "canonical_key": ck,
+                                "channel": channel,
+                                "auto_push": True,
+                                "title": title or ck,
+                                "ingest_note": note_txt[:400],
+                                "links": entry_links,
+                            })
 
                     payload = {**meta_extra, "title": title or ck, "compare": cmp_info}
                     uconn.execute(
@@ -183,13 +466,29 @@ class SubscriptionPoolService:
                             now,
                         ),
                     )
-                    results.append({"canonical_key": ck, "status": pool_state, "compare": cmp_info})
+                    item_res: dict[str, Any] = {"canonical_key": ck, "status": pool_state, "compare": cmp_info}
+                    if promoted_auto:
+                        item_res["auto_pushed"] = True
+                    elif auto_push_reason:
+                        item_res["auto_push_skipped"] = auto_push_reason
+                    results.append(item_res)
+
+        # Emit on_wanted lifecycle event AFTER commit so downstream plugins (e.g. 115 offline) see persisted state!
+        if auto_pushed_events and callable(self.event_emitter):
+            for ev in auto_pushed_events:
+                try:
+                    self.event_emitter("on_wanted", ev)
+                except Exception:
+                    pass
 
         return {
             "ok": True,
             "source_channel": channel,
+            "dispatch_mode": dispatch_mode,
             "inserted_new": inserted,
             "upgrade_available": upgrades,
+            "auto_pushed": auto_pushed,
+            "auto_pushed_keys": [e["canonical_key"] for e in auto_pushed_events],
             "skipped_owned": skipped_owned,
             "skipped_tombstone": skipped_tombstone,
             "skipped_filtered": skipped_filtered,
@@ -280,6 +579,107 @@ class SubscriptionPoolService:
                     (user_id, ck, reason, row["channel"], now),
                 )
         return {"ok": True, "id": item_id, "canonical_key": ck, "decision": decision}
+
+    def batch_decide(
+        self,
+        item_ids: list[int],
+        decision: str,
+        *,
+        reason: str = "user_batch",
+        trigger_action: str = "",
+        user_id: int = 1,
+        action_runner: Any | None = None,
+    ) -> dict[str, Any]:
+        """Batch multi-select triage decision with per-item downstream action push receipts (DESIGN_CARETAKER_ECOSYSTEM.md §2.2)."""
+        if decision not in ("want", "tombstone", "defer"):
+            raise ValueError("decision 仅支持 want / tombstone / defer")
+        uniq_ids: list[int] = []
+        for raw_id in (item_ids or [])[:200]:
+            try:
+                iid = int(raw_id)
+                if iid > 0 and iid not in uniq_ids:
+                    uniq_ids.append(iid)
+            except (TypeError, ValueError):
+                continue
+        if not uniq_ids:
+            raise ValueError("item_ids 不能为空")
+
+        receipts: list[dict[str, Any]] = []
+        succeeded = 0
+        failed = 0
+        act_spec = (trigger_action or "").strip()
+
+        for iid in uniq_ids:
+            try:
+                with self.db.user_db() as uconn:
+                    row = uconn.execute(
+                        "SELECT id, canonical_key, channel, ingest_note, meta_json "
+                        "FROM subscription_pool_items WHERE id = ? AND user_id = ?",
+                        (iid, user_id),
+                    ).fetchone()
+                if not row:
+                    failed += 1
+                    receipts.append({"item_id": iid, "ok": False, "error": f"订阅池条目 #{iid} 不存在"})
+                    continue
+
+                res = self.decide(iid, decision, reason=reason, user_id=user_id)
+                ck = str(res["canonical_key"])
+                meta = json.loads(row["meta_json"] or "{}")
+                rec: dict[str, Any] = {
+                    "item_id": iid,
+                    "canonical_key": ck,
+                    "channel": str(row["channel"]),
+                    "decision": decision,
+                    "ok": True,
+                }
+                if decision == "want":
+                    if callable(self.event_emitter):
+                        try:
+                            self.event_emitter(
+                                "on_wanted",
+                                {
+                                    "canonical_key": ck,
+                                    "channel": str(row["channel"]),
+                                    "batch": True,
+                                    "ingest_note": str(row["ingest_note"] or ""),
+                                    "links": list(meta.get("links") or []),
+                                },
+                            )
+                        except Exception:
+                            pass
+                    if act_spec and callable(action_runner):
+                        act_payload = {
+                            "canonical_key": ck,
+                            "item_id": iid,
+                            "channel": str(row["channel"]),
+                            "title": str(meta.get("title") or ck),
+                            "ingest_note": str(row["ingest_note"] or ""),
+                            "links": list(meta.get("links") or []),
+                        }
+                        try:
+                            act_out = action_runner(act_spec, act_payload)
+                            rec["action_triggered"] = act_spec
+                            rec["action_result"] = act_out
+                            if isinstance(act_out, dict) and act_out.get("ok") is False:
+                                rec["action_error"] = str(act_out.get("error") or "plugin_action_failed")
+                        except Exception as exc:
+                            rec["action_triggered"] = act_spec
+                            rec["action_error"] = f"{type(exc).__name__}: {exc}"
+                succeeded += 1
+                receipts.append(rec)
+            except Exception as exc:
+                failed += 1
+                receipts.append({"item_id": iid, "ok": False, "error": str(exc)})
+
+        return {
+            "ok": True,
+            "decision": decision,
+            "requested": len(uniq_ids),
+            "succeeded": succeeded,
+            "failed": failed,
+            "trigger_action": act_spec,
+            "receipts": receipts,
+        }
 
     def list_tombstones(self, limit: int = 100) -> list[dict[str, Any]]:
         with self.db.user_db() as uconn:

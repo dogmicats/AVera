@@ -603,7 +603,7 @@ def test_plugins_fault_isolation_mcp_rbac_and_userscript(tmp_path: Path) -> None
         t_curate = client.post("/api/v1/auth/tokens", headers=hdrs, json={"name": "mcp-curate", "scope": "curate"}).json()["token"]
         t_admin = client.post("/api/v1/auth/tokens", headers=hdrs, json={"name": "mcp-admin", "scope": "admin"}).json()["token"]
 
-        # Read token: initialize + tools/list (only 8 read tools) + search_smart succeeds + trigger_caretaker_job denied!
+        # Read token: initialize + tools/list (only 9 read tools including get_plugin_sdk_spec) + search_smart succeeds + trigger_caretaker_job denied!
         m_init = client.post(
             "/mcp",
             headers={"Authorization": f"Bearer {t_read}"},
@@ -616,7 +616,7 @@ def test_plugins_fault_isolation_mcp_rbac_and_userscript(tmp_path: Path) -> None
             headers={"Authorization": f"Bearer {t_read}"},
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ).json()
-        assert len(m_list_read["result"]["tools"]) == 8
+        assert len(m_list_read["result"]["tools"]) == 9
 
         m_deny = client.post(
             "/mcp",

@@ -102,6 +102,22 @@ class PoolDecisionPayload(BaseModel):
     reason: str = "user_skipped"
 
 
+class PoolChannelUpdatePayload(BaseModel):
+    channel: str = ""
+    name: str | None = None
+    enabled: bool | None = None
+    dispatch_mode: str | None = None  # manual_review | auto_push
+    poll_interval_minutes: int | None = None
+    auto_push_filters: dict[str, Any] | None = None
+
+
+class PoolBatchDecidePayload(BaseModel):
+    item_ids: list[int] = Field(default_factory=list)
+    decision: str  # want | tombstone | defer
+    reason: str = "user_batch"
+    trigger_action: str = ""
+
+
 class SniffIngestPayload(BaseModel):
     canonical_key: str
     raw_text: str = ""
@@ -702,6 +718,44 @@ def build_m3_router() -> APIRouter:
 
     # --- 7. Multi-Source Subscription Pool, Tombstone Ledger & Magnet/ED2K Sniffer ---
 
+    @router.get("/pool/channels")
+    def pool_list_channels(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.pool.list_channels(user_id=principal.user_id)
+
+    @router.put("/pool/channels")
+    def pool_update_channel_body(
+        payload: PoolChannelUpdatePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            ch = ctx.pool.update_channel_config(
+                payload.channel,
+                {k: v for k, v in payload.model_dump().items() if k != "channel" and v is not None},
+            )
+            return {"ok": True, "channel": ch}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.put("/pool/channels/{channel}")
+    def pool_update_channel_path(
+        channel: str,
+        payload: PoolChannelUpdatePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            ch = ctx.pool.update_channel_config(
+                channel,
+                {k: v for k, v in payload.model_dump().items() if k != "channel" and v is not None},
+            )
+            return {"ok": True, "channel": ch}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @router.get("/pool/items")
     def pool_list(
         source_channel: str = "",
@@ -720,19 +774,56 @@ def build_m3_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        res = ctx.pool.ingest_items(
-            payload.items,
-            source_channel=payload.source_channel,
-            blocked_keywords=payload.blocked_keywords,
-            user_id=principal.user_id,
-        )
-        # Also sniff any magnet/ed2k links carried from userscript/forum items!
+        # Pre-sniff any magnet/ed2k links carried by incoming items so channel `require_links` filter sees them!
         for it in payload.items:
             links = it.get("links") or []
             ck = str(it.get("number") or it.get("canonical_key") or "")
             if ck and links:
                 ctx.sniffer.ingest_links_for_item(ck, links, source_plugin=payload.source_channel)
-        return res
+        return ctx.pool.ingest_items(
+            payload.items,
+            source_channel=payload.source_channel,
+            blocked_keywords=payload.blocked_keywords,
+            user_id=principal.user_id,
+        )
+
+    @router.post("/pool/items/batch-decide")
+    def pool_batch_decide(
+        payload: PoolBatchDecidePayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        act_spec = (payload.trigger_action or "").strip()
+        if act_spec:
+            pid_part = act_spec.split(":", 1)[0] if ":" in act_spec else act_spec
+            if pid_part in ("local_delete",) and principal.role != "admin":
+                raise HTTPException(status_code=403, detail="危险插件动作需要管理员权限")
+
+        def _run_action(spec: str, act_payload: dict[str, Any]) -> dict[str, Any]:
+            if ":" in spec:
+                pid, aid = spec.split(":", 1)
+                return ctx.plugins.invoke_action(pid.strip(), aid.strip(), act_payload)
+            # Allow matching by unique action_id across loaded plugins
+            matches = [
+                (v["plugin_id"], v["action_id"])
+                for v in ctx.plugins._action_handlers.values()
+                if v["action_id"] == spec or f"{v['plugin_id']}:{v['action_id']}" == spec
+            ]
+            if not matches:
+                raise FileNotFoundError(f"插件动作 {spec} 未加载或不存在")
+            return ctx.plugins.invoke_action(matches[0][0], matches[0][1], act_payload)
+
+        try:
+            return ctx.pool.batch_decide(
+                payload.item_ids,
+                payload.decision,
+                reason=payload.reason,
+                trigger_action=act_spec,
+                user_id=principal.user_id,
+                action_runner=_run_action if act_spec else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/pool/items/{item_id}/decide")
     def pool_decide(
