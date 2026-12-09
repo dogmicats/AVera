@@ -62,11 +62,12 @@ export const PluginsAndMcpPanel: React.FC = () => {
   const { data: sessions = [], refetch: refetchSessions } = useQuery({ queryKey: ['v1-sessions'], queryFn: fetchAuthSessions });
 
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
+  const [expandedPluginId, setExpandedPluginId] = useState('');
   const [tokName, setTokName] = useState('Tampermonkey 伴侣');
   const [tokScope, setTokScope] = useState<'userscript' | 'mcp:read' | 'mcp:curate' | 'mcp:admin'>('userscript');
   const [mintedToken, setMintedToken] = useState('');
 
-  const plugins = pluginsRes?.items ?? [];
+  const plugins = Array.isArray(pluginsRes?.items) ? pluginsRes.items : [];
 
   const getDraft = (p: PluginDescriptor) => drafts[p.id] ?? p.config ?? {};
   const patchDraft = (pid: string, key: string, val: unknown, base: Record<string, unknown>) => {
@@ -117,21 +118,32 @@ export const PluginsAndMcpPanel: React.FC = () => {
                     {p.description ? <p className="text-xs text-[var(--text-dim)] mt-1">{p.description}</p> : null}
                     {p.error ? <p className="text-xs text-[var(--danger)] mt-1">故障隔离：{p.error}</p> : null}
                   </div>
-                  <GlassCapsule
-                    size="sm"
-                    active={p.enabled}
-                    onClick={async () => {
-                      await updatePluginConfig(p.id, { enabled: !p.enabled, config: cfg });
-                      pushToast(`${p.name} 已${p.enabled ? '禁用' : '启用'}`, 'accent');
-                      await refetchPlugins();
-                    }}
-                  >
-                    {p.enabled ? '已启用' : '已禁用'}
-                  </GlassCapsule>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {Object.keys(props).length > 0 ? (
+                      <GlassCapsule
+                        size="sm"
+                        active={expandedPluginId === p.id}
+                        onClick={() => setExpandedPluginId((cur) => (cur === p.id ? '' : p.id))}
+                      >
+                        {expandedPluginId === p.id ? '收起配置' : '配置'}
+                      </GlassCapsule>
+                    ) : null}
+                    <GlassCapsule
+                      size="sm"
+                      active={p.enabled}
+                      onClick={async () => {
+                        await updatePluginConfig(p.id, { enabled: !p.enabled, config: cfg });
+                        pushToast(`${p.name} 已${p.enabled ? '禁用' : '启用'}`, 'accent');
+                        await refetchPlugins();
+                      }}
+                    >
+                      {p.enabled ? '已启用' : '已禁用'}
+                    </GlassCapsule>
+                  </div>
                 </div>
 
-                {/* Schema 自动渲染表单 */}
-                {Object.keys(props).length > 0 ? (
+                {/* Schema 自动渲染表单（渐进披露：点「配置」才展开，平时零表单噪音） */}
+                {Object.keys(props).length > 0 && expandedPluginId === p.id ? (
                   <div className="space-y-2 pt-2 border-t border-[var(--stroke)] text-xs">
                     {Object.entries(props).map(([k, spec]) => {
                       const val = cfg[k] ?? spec.default ?? '';

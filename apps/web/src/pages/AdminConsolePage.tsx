@@ -1,114 +1,111 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
+  AlertTriangle,
+  ArrowRight,
   ArrowRightLeft,
+  CheckCircle2,
+  ClipboardCopy,
   Cpu,
-  FolderSync,
   HardDrive,
   Inbox,
+  PauseCircle,
   Play,
+  PlayCircle,
   Plus,
-  Puzzle,
+  RefreshCw,
   Server,
+  ShieldCheck,
   Sparkles,
   Subtitles,
+  Trash2,
+  Users,
   Zap,
 } from 'lucide-react';
 import {
+  activateLlmProfile,
+  deleteLlmProfile,
+  fetchCaretakerDigest,
+  fetchIncidentDiagnostics,
+  fetchLlmProfiles,
+  fetchQualityRedundant,
+  fetchTranslatePlan,
+  fetchTriageInbox,
+  fetchV1Libraries,
+  fetchV1LlmConfig,
+  fetchV1LlmUsage,
+  fixTriageItem,
+  markTriageNonStandard,
+  mergeCaretakerActors,
+  resetV1LlmBreaker,
+  runCaretakerJob,
+  runTranslateBackfill,
+  saveV1LlmConfig,
+  testV1LlmConfig,
+  toggleV1LlmPause,
+  updateCaretakerJob,
+  upsertLlmProfile,
+} from '@/api/averaV1';
+import {
   addSearchAlias,
-  fetchAnalyzedFilms,
   fetchSearchAliases,
-  fetchSubtitleAutoTasks,
   fetchSubtitleHealth,
   fetchVisionEngineStatus,
   startChaptersBackfill,
-  stopChaptersBackfill,
   toggleVisionEngine,
   triggerAutoSubtitle,
   triggerVisionBackfill,
 } from '@/api/client';
 import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
-import { CaretakerPanel, MigrationWizardPanel } from '@/components/admin/MigrationAndCaretakerPanels';
+import { MigrationWizardPanel } from '@/components/admin/MigrationAndCaretakerPanels';
 import {
-  LibrariesAndNetworkPanel,
-  QualityOrganizerPanel,
-  ScraperTriagePanel,
+  AdvancedFold,
+  LibraryAndCleanupTab,
+  NetworkAndScraperAdvanced,
 } from '@/components/admin/ScraperQualityOrganizerPanels';
-import {
-  BackupAndStoragePanel,
-  LlmDualPoolPanel,
-  PluginsAndMcpPanel,
-} from '@/components/admin/PluginsMcpBackupPanels';
+import { BackupAndStoragePanel, PluginsAndMcpPanel } from '@/components/admin/PluginsMcpBackupPanels';
 
-type AdminTab =
-  | 'caretaker'
-  | 'migration'
-  | 'libraries'
-  | 'scraper'
-  | 'quality'
-  | 'plugins'
-  | 'llm'
-  | 'subtitles'
-  | 'backup';
+type AdminTab = 'overview' | 'library' | 'ai' | 'system';
 
-const ADMIN_TABS: Array<{ key: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { key: 'caretaker', label: '自治管家', icon: Activity },
-  { key: 'migration', label: '旧版迁移向导', icon: ArrowRightLeft },
-  { key: 'libraries', label: '片库与网络', icon: Server },
-  { key: 'scraper', label: '刮削与异常收件箱', icon: Inbox },
-  { key: 'quality', label: '洗版与本地整理', icon: FolderSync },
-  { key: 'plugins', label: '插件 / MCP / 会话', icon: Puzzle },
-  { key: 'llm', label: 'LLM 分池与补译', icon: Cpu },
-  { key: 'subtitles', label: '字幕与视觉引擎', icon: Subtitles },
-  { key: 'backup', label: '存储与备份还原', icon: HardDrive },
+const TAB_ALIASES: Record<string, AdminTab> = {
+  overview: 'overview',
+  caretaker: 'overview',
+  migration: 'system',
+  library: 'library',
+  libraries: 'library',
+  quality: 'library',
+  scraper: 'library',
+  ai: 'ai',
+  llm: 'ai',
+  subtitles: 'ai',
+  system: 'system',
+  plugins: 'system',
+  backup: 'system',
+};
+
+const WORKBENCH_TABS: Array<{ key: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { key: 'overview', label: '总览与待办', icon: Activity },
+  { key: 'library', label: '片库与清理', icon: HardDrive },
+  { key: 'ai', label: 'AI 与字幕', icon: Sparkles },
+  { key: 'system', label: '系统与安全', icon: ShieldCheck },
 ];
 
 export const AdminConsolePage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { capabilities, openConnectModal, pushToast } = useApp();
+  const { capabilities, openConnectModal } = useApp();
 
-  const initialTab = (searchParams.get('tab') as AdminTab) || 'caretaker';
-  const [tab, setTab] = useState<AdminTab>(ADMIN_TABS.some((t) => t.key === initialTab) ? initialTab : 'caretaker');
+  const resolveTab = (raw: string | null): AdminTab => (raw && TAB_ALIASES[raw]) || 'overview';
+  const [tab, setTab] = useState<AdminTab>(() => resolveTab(searchParams.get('tab')));
+  const [migrationDrawerOpen, setMigrationDrawerOpen] = useState(false);
 
   useEffect(() => {
-    const t = searchParams.get('tab') as AdminTab | null;
-    if (t && ADMIN_TABS.some((x) => x.key === t) && t !== tab) {
-      setTab(t);
-    }
+    const next = resolveTab(searchParams.get('tab'));
+    if (next !== tab) setTab(next);
   }, [searchParams, tab]);
-
-  const { data: vision, refetch: refetchVision } = useQuery({
-    queryKey: ['vision-engine'],
-    queryFn: fetchVisionEngineStatus,
-    enabled: tab === 'subtitles',
-  });
-  const { data: subHealth } = useQuery({
-    queryKey: ['sub-health'],
-    queryFn: fetchSubtitleHealth,
-    enabled: tab === 'subtitles',
-  });
-  const { data: subTasks = [], refetch: refetchSubTasks } = useQuery({
-    queryKey: ['sub-tasks'],
-    queryFn: fetchSubtitleAutoTasks,
-    enabled: tab === 'subtitles',
-  });
-  const { data: analyzed = [] } = useQuery({
-    queryKey: ['analyzed-films'],
-    queryFn: () => fetchAnalyzedFilms('', 12),
-    enabled: tab === 'subtitles',
-  });
-  const { data: aliases = [], refetch: refetchAliases } = useQuery({
-    queryKey: ['search-aliases'],
-    queryFn: fetchSearchAliases,
-    enabled: tab === 'subtitles',
-  });
-
-  const [aliasFrom, setAliasFrom] = useState('');
-  const [aliasTo, setAliasTo] = useState('');
 
   const switchTab = (next: AdminTab) => {
     setTab(next);
@@ -118,184 +115,599 @@ export const AdminConsolePage: React.FC = () => {
   if (capabilities && capabilities.role !== 'admin') {
     return (
       <div className="glass-card p-10 text-center space-y-3 my-8">
-        <div className="text-lg font-bold text-white">管理员工作台需要管理员权限</div>
+        <div className="text-lg font-bold text-white">管理工作台仅限管理员访问</div>
         <p className="text-xs text-[var(--text-dim)]">
-          当前账号为普通观影权限（viewer），可正常观影、收藏、评分与搜索；如需配置片库、刮削、洗版或插件请切换管理员登录。
+          当前账号为普通观影权限；如需接入片库、洗版清理或配置扩展，请切换管理员账号。
         </p>
         <div className="pt-2">
-          <PrimaryCta size="sm" onClick={openConnectModal}>
-            切换管理员账号
-          </PrimaryCta>
+          <PrimaryCta size="sm" onClick={openConnectModal}>切换管理员账号</PrimaryCta>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 max-w-6xl mx-auto">
       <AmbientBackdrop />
 
+      {/* 极简顶部标题区 */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-white tracking-tight">AVera 全能管理工作台</h1>
+          <h1 className="text-2xl font-bold text-white tracking-tight">管理工作台</h1>
           <p className="text-xs text-[var(--text-faint)] mt-0.5">
-            自治管家 · 旧版三步迁移 · 多源片库与 SMB 直通 · 刮削异常分诊 · 洗版与整理 · Schema 插件与 MCP · 分池 LLM 账本
+            默认后台静默自治 · 只在需要你拍板时出现待办 · 专家配置默认折叠不打扰
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <GlassCapsule size="sm" onClick={() => setMigrationDrawerOpen(true)}>
+            <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--ink)]" /> 旧版 Amane 搬家
+          </GlassCapsule>
           <GlassCapsule size="sm" onClick={openConnectModal}>
-            <Server className="w-3.5 h-3.5" /> 连接与会话
+            <Server className="w-3.5 h-3.5" /> 连接设置
           </GlassCapsule>
           <GlassCapsule size="sm" onClick={() => navigate('/radar')}>
-            订阅池与雷达 →
+            订阅池 →
           </GlassCapsule>
         </div>
       </div>
 
-      {/* 工作台顶栏导航胶囊 */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-3xl glass-bar edge-light-subtle edge-light">
-        {ADMIN_TABS.map(({ key, label, icon: Icon }) => (
+      {/* 4 大心智主分区（彻底告别 9 个底层子系统大杂烩） */}
+      <div className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-full glass-bar edge-light-subtle edge-light w-fit">
+        {WORKBENCH_TABS.map(({ key, label, icon: Icon }) => (
           <GlassCapsule key={key} size="sm" active={tab === key} onClick={() => switchTab(key)}>
             <Icon className="w-3.5 h-3.5" /> {label}
           </GlassCapsule>
         ))}
       </div>
 
-      {tab === 'caretaker' ? <CaretakerPanel /> : null}
-      {tab === 'migration' ? <MigrationWizardPanel /> : null}
-      {tab === 'libraries' ? <LibrariesAndNetworkPanel /> : null}
-      {tab === 'scraper' ? <ScraperTriagePanel /> : null}
-      {tab === 'quality' ? <QualityOrganizerPanel /> : null}
-      {tab === 'plugins' ? <PluginsAndMcpPanel /> : null}
-      {tab === 'llm' ? <LlmDualPoolPanel /> : null}
-      {tab === 'backup' ? <BackupAndStoragePanel /> : null}
+      {tab === 'overview' ? (
+        <OverviewTab
+          onGoLibrary={() => switchTab('library')}
+          onOpenMigration={() => setMigrationDrawerOpen(true)}
+        />
+      ) : null}
+      {tab === 'library' ? <LibraryAndCleanupTab /> : null}
+      {tab === 'ai' ? <AiAndSubtitlesTab /> : null}
+      {tab === 'system' ? <SystemAndSecurityTab /> : null}
 
-      {tab === 'subtitles' ? (
-        <div className="space-y-6">
-          {/* 在线字幕工作台 */}
-          <div className="glass-card p-6 space-y-4">
-            <SectionHeader
-              title="在线字幕自动化工作台（迅雷 + JavZimu 双源融合）"
-              subtitle={`覆盖 ${subHealth?.with_sub ?? 0} / ${subHealth?.total ?? 0} 部 · 缺字幕 ${subHealth?.missing ?? 0} 部`}
-              action={
-                <PrimaryCta
-                  size="sm"
-                  onClick={async () => {
-                    await triggerAutoSubtitle();
-                    pushToast('已提交缺失字幕批量自动检索任务', 'accent');
-                    await refetchSubTasks();
-                  }}
-                >
-                  <Zap className="w-3.5 h-3.5" /> 批量补全缺失字幕
-                </PrimaryCta>
-              }
-            />
-            {subTasks.length > 0 ? (
-              <div className="space-y-2">
-                {subTasks.slice(0, 6).map((t) => (
-                  <div key={t.id} className="px-4 py-2.5 rounded-xl bg-white/[0.04] flex items-center justify-between text-xs">
-                    <span className="font-mono text-[var(--ink)]">{t.id}</span>
-                    <span className="text-[var(--text-dim)]">
-                      状态：{t.status} · 完成 {t.done ?? 0}/{t.total ?? 0} · 命中 {t.matched ?? 0}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="text-xs text-[var(--text-dim)]">暂无进行中的字幕批处理任务。</div>
-            )}
-          </div>
-
-          {/* 视觉向量引擎与 AI 剧情批量拆解 */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            <div className="glass-card p-6 space-y-4">
-              <SectionHeader
-                title="视觉向量索引与剧照拆解引擎"
-                subtitle={`已索引影片 ${vision?.indexed_movies ?? 0} 部 · 剧照 ${vision?.indexed_stills ?? 0} 张`}
-              />
-              <div className="flex flex-wrap gap-2">
-                <PrimaryCta
-                  size="sm"
-                  onClick={async () => {
-                    await toggleVisionEngine(!vision?.enabled);
-                    pushToast(vision?.enabled ? '已暂停视觉引擎' : '已启用视觉引擎', 'accent');
-                    await refetchVision();
-                  }}
-                >
-                  {vision?.enabled ? '暂停视觉引擎' : '启用视觉引擎'}
-                </PrimaryCta>
-                <GlassCapsule
-                  size="sm"
-                  onClick={async () => {
-                    await triggerVisionBackfill(Boolean(vision?.backfilling));
-                    pushToast(vision?.backfilling ? '已停止视觉回填' : '已启动剧照视觉向量回填', 'accent');
-                    await refetchVision();
-                  }}
-                >
-                  <Sparkles className="w-3.5 h-3.5" /> {vision?.backfilling ? '停止回填' : '启动剧照回填'}
-                </GlassCapsule>
-              </div>
+      {/* 旧版 Amane 三步迁移向导抽屉弹窗（需要时一键呼出，用完收起不占日常视野） */}
+      {migrationDrawerOpen ? (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+          onClick={() => setMigrationDrawerOpen(false)}
+        >
+          <div
+            className="w-full max-w-4xl max-h-[86vh] overflow-y-auto rounded-3xl glass-bar edge-light p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="text-base font-bold text-white">旧版 Amane 无痛搬家向导</div>
+              <GlassCapsule size="sm" onClick={() => setMigrationDrawerOpen(false)}>关闭</GlassCapsule>
             </div>
-
-            <div className="glass-card p-6 space-y-4">
-              <SectionHeader
-                title="AI 剧情章节批量拆解"
-                badge={`已拆解 ${analyzed.length}+ 部`}
-                subtitle="按字幕自动拆解剧情幕、高潮点与视觉轻小说底稿"
-              />
-              <div className="flex flex-wrap gap-2">
-                <PrimaryCta
-                  size="sm"
-                  onClick={async () => {
-                    const r = await startChaptersBackfill(20);
-                    pushToast(r.message || '已启动 20 部后台剧情拆解', 'accent');
-                  }}
-                >
-                  <Play className="w-3.5 h-3.5 fill-current" /> 后台拆解 20 部
-                </PrimaryCta>
-                <GlassCapsule
-                  size="sm"
-                  onClick={async () => {
-                    await stopChaptersBackfill();
-                    pushToast('已请求停止章节回填', 'info');
-                  }}
-                >
-                  停止回填
-                </GlassCapsule>
-              </div>
-            </div>
-          </div>
-
-          {/* 自定义搜索别名字典（继承旧仓 AliasPage） */}
-          <div className="glass-card p-6 space-y-4">
-            <SectionHeader title="自定义搜索别名字典" subtitle="与内置日汉/简繁/拼音四字典协同生效，毫秒扩展检索命中" />
-            <div className="flex flex-wrap gap-2 text-xs">
-              <input value={aliasFrom} onChange={(e) => setAliasFrom(e.target.value)} placeholder="别名（如：职场）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white w-48" />
-              <input value={aliasTo} onChange={(e) => setAliasTo(e.target.value)} placeholder="映射目标（如：办公室）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white w-48" />
-              <PrimaryCta
-                size="sm"
-                onClick={async () => {
-                  if (!aliasFrom.trim() || !aliasTo.trim()) return;
-                  await addSearchAlias(aliasFrom.trim(), aliasTo.trim());
-                  setAliasFrom('');
-                  setAliasTo('');
-                  pushToast('搜索别名已添加', 'accent');
-                  await refetchAliases();
-                }}
-              >
-                <Plus className="w-3.5 h-3.5" /> 添加别名
-              </PrimaryCta>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {aliases.slice(0, 40).map((a, idx) => (
-                <span key={`${a.alias}-${idx}`} className="px-2.5 py-1 rounded-full bg-white/[0.05] border border-[var(--stroke)] text-[11px] text-[var(--text-dim)]">
-                  <strong className="text-white">{a.alias}</strong> → {a.target}
-                </span>
-              ))}
-            </div>
+            <MigrationWizardPanel />
           </div>
         </div>
       ) : null}
+    </div>
+  );
+};
+
+/* =========================================================================
+ * Tab 1: 总览与待办（一眼看健康 + 有待办才出现行动卡 + 简洁后台自治开关）
+ * ========================================================================= */
+const OverviewTab: React.FC<{ onGoLibrary: () => void; onOpenMigration: () => void }> = ({
+  onGoLibrary,
+  onOpenMigration,
+}) => {
+  const qc = useQueryClient();
+  const { pushToast } = useApp();
+  const [runningJob, setRunningJob] = useState('');
+  const [diagModal, setDiagModal] = useState<{ title: string; json: string } | null>(null);
+  const [fixDrafts, setFixDrafts] = useState<Record<number, string>>({});
+
+  const { data: digest, refetch, isLoading } = useQuery({ queryKey: ['v1-caretaker-digest'], queryFn: fetchCaretakerDigest });
+  const { data: inbox, refetch: refetchInbox } = useQuery({ queryKey: ['v1-triage-inbox'], queryFn: () => fetchTriageInbox('open') });
+  const { data: redundant } = useQuery({ queryKey: ['v1-quality-red'], queryFn: fetchQualityRedundant });
+  const { data: libs = [] } = useQuery({ queryKey: ['v1-libs'], queryFn: fetchV1Libraries });
+
+  const jobs = Array.isArray(digest?.jobs) ? digest.jobs : [];
+  const incidents = Array.isArray(digest?.open_incidents) ? digest.open_incidents : [];
+  const inboxItems = Array.isArray(inbox?.items) ? inbox.items : [];
+  const dupGroups = redundant?.duplicate_groups ?? 0;
+  const todoCount = incidents.length + inboxItems.length + (dupGroups > 0 ? 1 : 0);
+
+  const handleRun = async (jobId: string, name: string) => {
+    setRunningJob(jobId);
+    try {
+      const res = await runCaretakerJob(jobId);
+      pushToast(`「${name}」已完成：${String(res.summary || '成功')}`, 'accent');
+      await refetch();
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : `执行失败`, 'danger');
+    } finally {
+      setRunningJob('');
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* 顶部健康战报卡 */}
+      <div className="glass-card p-6 flex flex-wrap items-center justify-between gap-4 border-[var(--stroke-hi)]">
+        <div className="space-y-1.5">
+          <div className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--ink)]">
+            <span className={`w-2 h-2 rounded-full ${incidents.length > 0 ? 'bg-[var(--danger)]' : 'bg-emerald-400'}`} />
+            片库自治管家
+          </div>
+          <div className="text-lg font-bold text-white">
+            {isLoading ? '正在汇总片库健康状态…' : digest?.headline || '一切运转平稳，后台自动维护中'}
+          </div>
+          <div className="text-xs text-[var(--text-dim)]">
+            {todoCount === 0
+              ? '当前无待你拍板的事项，放心看片即可'
+              : `有 ${todoCount} 类待办建议处理（下方一键直达）`}
+          </div>
+        </div>
+        <GlassCapsule size="sm" onClick={() => void refetch()}>
+          <RefreshCw className="w-3.5 h-3.5" /> 刷新状态
+        </GlassCapsule>
+      </div>
+
+      {/* 首次空片库引导：直接推荐旧版 Amane 搬家 */}
+      {libs.length === 0 ? (
+        <div className="glass-card p-5 border-[rgba(var(--ink-rgb),0.4)] bg-[rgba(var(--accent-rgb),0.08)] flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="text-sm font-bold text-white">刚开始使用 AVera？</div>
+            <div className="text-xs text-[var(--text-dim)]">
+              可一键从旧版 Amane 无痛迁入全部片库、收藏、观看进度与字幕，或直接接入新的本地/网盘目录。
+            </div>
+          </div>
+          <div className="flex gap-2">
+            <PrimaryCta size="sm" onClick={onOpenMigration}>
+              <ArrowRightLeft className="w-3.5 h-3.5" /> 三步搬家向导
+            </PrimaryCta>
+            <GlassCapsule size="sm" onClick={onGoLibrary}>接入新片库</GlassCapsule>
+          </div>
+        </div>
+      ) : null}
+
+      {/* 行动待办卡（洗版 / 异常纠偏 / 管家告警） */}
+      {dupGroups > 0 ? (
+        <div className="glass-card p-5 border-amber-400/30 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="text-sm font-bold text-amber-200">
+              发现 {dupGroups} 组同号重复低配版，预计可释放 {(redundant?.reclaimable_gb ?? 0).toFixed(2)} GB
+            </div>
+            <div className="text-xs text-[var(--text-dim)]">
+              系统已自动比对清晰度、破解与中字，移入同卷回收站后随时可还原。
+            </div>
+          </div>
+          <PrimaryCta size="sm" onClick={onGoLibrary}>
+            前往洗版对比 <ArrowRight className="w-3.5 h-3.5" />
+          </PrimaryCta>
+        </div>
+      ) : null}
+
+      {inboxItems.length > 0 ? (
+        <div className="glass-card p-6 space-y-3 border-amber-400/30">
+          <SectionHeader
+            title="待确认番号的文件"
+            badge={`${inboxItems.length} 条`}
+            subtitle="修正一次后系统自动记住规则，同类文件名以后不再打扰"
+          />
+          {inboxItems.slice(0, 5).map((it) => (
+            <div key={it.id} className="p-3.5 rounded-2xl bg-black/30 border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="min-w-0 flex-1">
+                <div className="font-mono text-white truncate">{it.file_path}</div>
+                {it.fix_hint ? <div className="text-[11px] text-[var(--text-dim)] mt-0.5">{it.fix_hint}</div> : null}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <input
+                  value={fixDrafts[it.id] ?? it.guessed_number ?? ''}
+                  onChange={(e) => setFixDrafts((p) => ({ ...p, [it.id]: e.target.value }))}
+                  placeholder="正确番号"
+                  className="px-3 py-1.5 rounded-xl bg-white/[0.07] border border-[var(--stroke)] text-white w-36"
+                />
+                <PrimaryCta
+                  size="sm"
+                  onClick={async () => {
+                    const num = (fixDrafts[it.id] ?? it.guessed_number ?? '').trim();
+                    if (!num) return;
+                    await fixTriageItem(it.id, num, true);
+                    pushToast(`已纠正为 ${num} 并重刮`, 'accent');
+                    await refetchInbox();
+                  }}
+                >
+                  <Inbox className="w-3 h-3" /> 纠偏
+                </PrimaryCta>
+                <GlassCapsule
+                  size="sm"
+                  onClick={async () => {
+                    await markTriageNonStandard(it.id, it.file_path.split(/[\\/]/).pop() || '非标影片');
+                    await refetchInbox();
+                  }}
+                >
+                  非标
+                </GlassCapsule>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {incidents.length > 0 ? (
+        <div className="glass-card p-6 space-y-3 border-[rgba(255,90,90,0.35)]">
+          <SectionHeader title="需要关注的异常" badge={`${incidents.length} 条`} />
+          {incidents.map((inc) => (
+            <div key={inc.id} className="p-4 rounded-2xl bg-[rgba(255,90,90,0.08)] border border-[rgba(255,90,90,0.28)] space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-bold text-white flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-[var(--danger)]" /> {inc.title}
+                </div>
+                <div className="flex gap-1.5">
+                  <GlassCapsule size="sm" onClick={() => void handleRun(inc.job_id, inc.title)}>立即重试</GlassCapsule>
+                  <GlassCapsule
+                    size="sm"
+                    onClick={async () => {
+                      const d = await fetchIncidentDiagnostics(inc.id);
+                      setDiagModal({ title: inc.title, json: JSON.stringify(d, null, 2) });
+                    }}
+                  >
+                    <ClipboardCopy className="w-3 h-3" /> 诊断交接
+                  </GlassCapsule>
+                </div>
+              </div>
+              <div className="text-[var(--text-dim)]">
+                原因：{inc.reason || '任务超时'} · 建议：<span className="text-[var(--ink)]">{inc.fix_hint || '重试或检查网络'}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {/* 7 项后台自治开关（极简清晰列表） */}
+      <section className="glass-card p-6 space-y-3">
+        <SectionHeader title="后台自动维护" subtitle="开启后在夜间闲时静默运行，也可随时点右侧手动触发一次" />
+        <div className="divide-y divide-[var(--stroke)]">
+          {jobs.map((j) => {
+            const on = Boolean(j.enabled);
+            return (
+              <div key={j.job_id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${on ? 'bg-emerald-400' : 'bg-zinc-500'}`} />
+                    <span className="text-sm font-semibold text-white">{j.name}</span>
+                  </div>
+                  <div className="text-xs text-[var(--text-faint)] mt-0.5 truncate">
+                    {j.last_summary || '待首次运行'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <GlassCapsule
+                    size="sm"
+                    active={on}
+                    onClick={async () => {
+                      await updateCaretakerJob(j.job_id, { enabled: !on });
+                      pushToast(`「${j.name}」已${on ? '关闭' : '开启'}`, 'accent');
+                      void qc.invalidateQueries({ queryKey: ['v1-caretaker-digest'] });
+                    }}
+                  >
+                    {on ? '自动开' : '已暂停'}
+                  </GlassCapsule>
+                  <GlassCapsule
+                    size="sm"
+                    disabled={runningJob === j.job_id}
+                    onClick={() => void handleRun(j.job_id, j.name)}
+                  >
+                    <Play className="w-3 h-3 fill-current" /> {runningJob === j.job_id ? '运行中' : '运行'}
+                  </GlassCapsule>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {diagModal ? (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setDiagModal(null)}>
+          <div className="w-full max-w-2xl rounded-3xl glass-bar edge-light p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-bold text-white">脱敏诊断交接包 · {diagModal.title}</div>
+              <GlassCapsule size="sm" onClick={() => { void navigator.clipboard?.writeText(diagModal.json); pushToast('已复制脱敏诊断包', 'accent'); }}>
+                <ClipboardCopy className="w-3.5 h-3.5" /> 复制
+              </GlassCapsule>
+            </div>
+            <pre className="p-4 rounded-xl bg-black/50 text-[11px] text-[var(--text-dim)] max-h-[50vh] overflow-auto">{diagModal.json}</pre>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+};
+
+/* =========================================================================
+ * Tab 2: AI 与字幕（大白话能力卡片 + 预算总览，模型配置与别名收进弹窗/折叠）
+ * ========================================================================= */
+const AiAndSubtitlesTab: React.FC = () => {
+  const { pushToast } = useApp();
+  const { data: cfg, refetch: refetchCfg } = useQuery({ queryKey: ['v1-llm-cfg'], queryFn: fetchV1LlmConfig });
+  const { data: usage, refetch: refetchUsage } = useQuery({ queryKey: ['v1-llm-usage'], queryFn: fetchV1LlmUsage });
+  const { data: profiles = [], refetch: refetchProfiles } = useQuery({ queryKey: ['v1-llm-profiles'], queryFn: fetchLlmProfiles });
+  const { data: transPlan, refetch: refetchTrans } = useQuery({ queryKey: ['v1-trans-plan'], queryFn: fetchTranslatePlan });
+  const { data: subHealth } = useQuery({ queryKey: ['sub-health'], queryFn: fetchSubtitleHealth });
+  const { data: vision, refetch: refetchVision } = useQuery({ queryKey: ['vision-engine'], queryFn: fetchVisionEngineStatus });
+  const { data: aliases = [], refetch: refetchAliases } = useQuery({ queryKey: ['search-aliases'], queryFn: fetchSearchAliases });
+
+  const [configOpen, setConfigOpen] = useState(false);
+  const [baseUrl, setBaseUrl] = useState('');
+  const [model, setModel] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [profName, setProfName] = useState('');
+  const [testMsg, setTestMsg] = useState('');
+  const [aliasFrom, setAliasFrom] = useState('');
+  const [aliasTo, setAliasTo] = useState('');
+
+  useEffect(() => {
+    if (cfg) {
+      setBaseUrl(String(cfg.base_url || ''));
+      setModel(String(cfg.model || ''));
+    }
+  }, [cfg]);
+
+  const lightPool = (usage?.today_light_pool || {}) as Record<string, number>;
+  const backPool = (usage?.today_backfill_pool || {}) as Record<string, number>;
+  const paused = Boolean(usage?.paused);
+
+  return (
+    <div className="space-y-6">
+      {/* 顶部 AI 模型状态与今日费用总览 */}
+      <div className="glass-card p-6 flex flex-wrap items-center justify-between gap-4 border-[var(--stroke-hi)]">
+        <div className="space-y-1">
+          <div className="text-xs text-[var(--ink)] font-semibold flex items-center gap-1.5">
+            <Cpu className="w-3.5 h-3.5" /> 当前模型：{model || '未配置（点击右侧填入 Key 即可开启）'}
+          </div>
+          <div className="text-sm text-white">
+            今日开销 <strong className="tabular-nums">¥{((lightPool.cost ?? 0) + (backPool.cost ?? 0)).toFixed(4)}</strong>
+            <span className="text-xs text-[var(--text-dim)] ml-2">
+              （搜索交互 {(lightPool.tokens ?? 0).toLocaleString()} tok · 后台回填 {(backPool.tokens ?? 0).toLocaleString()} tok）
+            </span>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <GlassCapsule
+            size="sm"
+            active={paused}
+            onClick={async () => {
+              await toggleV1LlmPause(!paused);
+              pushToast(paused ? '已恢复 AI 能力' : '已暂停 AI 调用', 'accent');
+              await refetchUsage();
+            }}
+          >
+            {paused ? <PlayCircle className="w-3.5 h-3.5" /> : <PauseCircle className="w-3.5 h-3.5" />}
+            {paused ? '已暂停' : '运行中'}
+          </GlassCapsule>
+          <PrimaryCta size="sm" onClick={() => setConfigOpen((v) => !v)}>
+            {configOpen ? '收起模型设置' : '配置 / 切换模型'}
+          </PrimaryCta>
+        </div>
+      </div>
+
+      {/* 按需展开的模型与多 Profile 配置区 */}
+      {configOpen ? (
+        <div className="glass-card p-6 space-y-4 text-xs border-[var(--stroke-hi)]">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[var(--text-dim)] mb-1">接口地址（OpenAI 兼容）</label>
+              <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+            </div>
+            <div>
+              <label className="block text-[var(--text-dim)] mb-1">模型名</label>
+              <input value={model} onChange={(e) => setModel(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+            </div>
+            <div>
+              <label className="block text-[var(--text-dim)] mb-1">API Key（只写不回显）</label>
+              <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="留空保持已存密钥" className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <PrimaryCta
+              size="sm"
+              onClick={async () => {
+                await saveV1LlmConfig({ base_url: baseUrl.trim(), model: model.trim(), ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}) });
+                setApiKey('');
+                pushToast('模型配置已保存', 'accent');
+                await refetchCfg();
+              }}
+            >
+              保存配置
+            </PrimaryCta>
+            <GlassCapsule
+              size="sm"
+              onClick={async () => {
+                setTestMsg('测通中…');
+                try {
+                  const r = await testV1LlmConfig({ base_url: baseUrl.trim(), model: model.trim(), ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}) });
+                  setTestMsg(r.ok ? `连通成功 (${String(r.latency_ms ?? 0)}ms)` : `失败：${String(r.error || '检查 Key')}`);
+                } catch (e) {
+                  setTestMsg(e instanceof Error ? e.message : '测试失败');
+                }
+              }}
+            >
+              测试连通
+            </GlassCapsule>
+            <GlassCapsule size="sm" onClick={async () => { await resetV1LlmBreaker(); pushToast('已复位熔断器', 'accent'); await refetchUsage(); }}>
+              复位熔断
+            </GlassCapsule>
+            {testMsg ? <span className="text-[var(--ink)]">{testMsg}</span> : null}
+          </div>
+
+          <div className="pt-3 border-t border-[var(--stroke)] space-y-2">
+            <div className="flex gap-2">
+              <input value={profName} onChange={(e) => setProfName(e.target.value)} placeholder="另存为方案名（如 DeepSeek / 本地 Ollama）" className="flex-1 px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+              <GlassCapsule
+                size="sm"
+                onClick={async () => {
+                  if (!profName.trim()) return;
+                  await upsertLlmProfile({ name: profName.trim(), base_url: baseUrl.trim(), model: model.trim(), ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}) });
+                  setProfName('');
+                  await refetchProfiles();
+                }}
+              >
+                <Plus className="w-3 h-3" /> 存为方案
+              </GlassCapsule>
+            </div>
+            {profiles.length > 0 ? (
+              <div className="flex flex-wrap gap-2">
+                {profiles.map((p, i) => {
+                  const name = String(p.name || `方案-${i}`);
+                  return (
+                    <div key={name} className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/[0.05] border border-[var(--stroke)]">
+                      <button type="button" onClick={async () => { await activateLlmProfile(name); pushToast(`已切至「${name}」`, 'accent'); await refetchCfg(); }} className="text-white hover:text-[var(--ink)] cursor-pointer">
+                        {name}
+                      </button>
+                      <button type="button" onClick={async () => { await deleteLlmProfile(name); await refetchProfiles(); }} className="text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer">
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* 三大核心能力卡片 */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="glass-card p-5 flex flex-col justify-between gap-4">
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2 text-sm font-bold text-white">
+              <Subtitles className="w-4 h-4 text-[var(--ink)]" /> 中文字幕自动补全
+            </div>
+            <p className="text-xs text-[var(--text-dim)] leading-relaxed">
+              当前已覆盖 {subHealth?.with_sub ?? 0} / {subHealth?.total ?? 0} 部，缺失 {subHealth?.missing ?? 0} 部。
+            </p>
+          </div>
+          <PrimaryCta
+            size="sm"
+            onClick={async () => {
+              await triggerAutoSubtitle();
+              pushToast('已提交后台自动补全缺失字幕', 'accent');
+            }}
+          >
+            <Zap className="w-3.5 h-3.5" /> 一键补全缺失字幕
+          </PrimaryCta>
+        </div>
+
+        <div className="glass-card p-5 flex flex-col justify-between gap-4">
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2 text-sm font-bold text-white">
+              <Sparkles className="w-4 h-4 text-[var(--ink)]" /> 剧情拆解与中文补译
+            </div>
+            <p className="text-xs text-[var(--text-dim)] leading-relaxed">
+              待补译影片 {String(transPlan?.total ?? 0)} 部；自动复用历史翻译缓存不重复计费。
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <GlassCapsule size="sm" onClick={async () => { await startChaptersBackfill(20); pushToast('已启动 20 部后台剧情拆解', 'accent'); }}>
+              拆解 20 部
+            </GlassCapsule>
+            <GlassCapsule size="sm" onClick={async () => { await runTranslateBackfill(10, true); pushToast('已启动 10 部补译', 'accent'); await refetchTrans(); }}>
+              补译 10 部
+            </GlassCapsule>
+          </div>
+        </div>
+
+        <div className="glass-card p-5 flex flex-col justify-between gap-4">
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2 text-sm font-bold text-white">
+              <CheckCircle2 className="w-4 h-4 text-[var(--ink)]" /> 剧照视觉理解引擎
+            </div>
+            <p className="text-xs text-[var(--text-dim)] leading-relaxed">
+              已索引 {vision?.indexed_movies ?? 0} 部影片 · {vision?.indexed_stills ?? 0} 张剧照（驱动视觉频道与以图找图）。
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <GlassCapsule size="sm" active={Boolean(vision?.enabled)} onClick={async () => { await toggleVisionEngine(!vision?.enabled); await refetchVision(); }}>
+              {vision?.enabled ? '已启用' : '启用引擎'}
+            </GlassCapsule>
+            <GlassCapsule size="sm" onClick={async () => { await triggerVisionBackfill(Boolean(vision?.backfilling)); pushToast(vision?.backfilling ? '已停止索引' : '已启动后台索引', 'accent'); await refetchVision(); }}>
+              {vision?.backfilling ? '停止索引' : '增量索引'}
+            </GlassCapsule>
+          </div>
+        </div>
+      </div>
+
+      {/* 底部折叠：自定义搜索别名 */}
+      <AdvancedFold title="高级：自定义搜索别名字典" subtitle="把你的习惯叫法映射到片库标签或演员名" badge={`${aliases.length} 条`}>
+        <div className="flex flex-wrap gap-2 text-xs">
+          <input value={aliasFrom} onChange={(e) => setAliasFrom(e.target.value)} placeholder="你的叫法（如：职场）" className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white w-44" />
+          <input value={aliasTo} onChange={(e) => setAliasTo(e.target.value)} placeholder="对应标签（如：办公室）" className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white w-44" />
+          <PrimaryCta
+            size="sm"
+            onClick={async () => {
+              if (!aliasFrom.trim() || !aliasTo.trim()) return;
+              await addSearchAlias(aliasFrom.trim(), aliasTo.trim());
+              setAliasFrom('');
+              setAliasTo('');
+              pushToast('搜索别名已添加', 'accent');
+              await refetchAliases();
+            }}
+          >
+            添加别名
+          </PrimaryCta>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {aliases.slice(0, 30).map((a, idx) => (
+            <span key={`${a.alias}-${idx}`} className="px-2.5 py-1 rounded-full bg-white/[0.05] text-[11px] text-[var(--text-dim)]">
+              <strong className="text-white">{a.alias}</strong> → {a.target}
+            </span>
+          ))}
+        </div>
+      </AdvancedFold>
+    </div>
+  );
+};
+
+/* =========================================================================
+ * Tab 3: 系统与安全（插件扩展 + 会话与令牌 + 备份空间 + 折叠专家项）
+ * ========================================================================= */
+const SystemAndSecurityTab: React.FC = () => {
+  const { pushToast } = useApp();
+  const [mergeSrc, setMergeSrc] = useState('');
+  const [mergeDst, setMergeDst] = useState('');
+
+  return (
+    <div className="space-y-6">
+      <PluginsAndMcpPanel />
+      <BackupAndStoragePanel />
+
+      <AdvancedFold title="高级：四通道网络代理与刮削源测试" subtitle="局域网强制直连；仅需配置代理或排查单个刮削源时展开">
+        <NetworkAndScraperAdvanced />
+      </AdvancedFold>
+
+      <AdvancedFold title="高级：异名演员无损归并" subtitle="将曾用名/艺名变更的演员作品、收藏与关系合并到同一规范名下">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <input value={mergeSrc} onChange={(e) => setMergeSrc(e.target.value)} placeholder="旧艺名（源）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white w-48" />
+          <span className="text-[var(--text-faint)]">→</span>
+          <input value={mergeDst} onChange={(e) => setMergeDst(e.target.value)} placeholder="主艺名（目标）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white w-48" />
+          <PrimaryCta
+            size="sm"
+            disabled={!mergeSrc.trim() || !mergeDst.trim()}
+            onClick={async () => {
+              try {
+                const res = await mergeCaretakerActors(mergeSrc.trim(), mergeDst.trim());
+                pushToast(`归并完成：更新 ${String(res.updated_items ?? 0)} 部作品`, 'accent');
+                setMergeSrc('');
+                setMergeDst('');
+              } catch (e) {
+                pushToast(e instanceof Error ? e.message : '归并失败', 'danger');
+              }
+            }}
+          >
+            <Users className="w-3.5 h-3.5" /> 执行归并
+          </PrimaryCta>
+        </div>
+      </AdvancedFold>
     </div>
   );
 };

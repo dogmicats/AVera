@@ -793,6 +793,16 @@ export interface LocalUserPrefs {
   hoverScrub: boolean;
   defaultExternalPlayer: 'mpv' | 'potplayer' | 'iina';
   subStyle: SubtitleStylePrefs;
+  shortcuts: {
+    search: string;
+    bossKey: string;
+    toggleRail: string;
+    quickLook: string;
+    favorite: string;
+    watchLater: string;
+    tagModal: string;
+    shortcutsHelp: string;
+  };
 }
 
 export interface LightboxImage {

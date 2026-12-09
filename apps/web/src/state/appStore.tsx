@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { applyThemeToDom, DEFAULT_THEME_KEY, getPaletteByKey, type ThemePalette } from '@/design/palettes';
+import { DEFAULT_SHORTCUTS } from '@/design/shortcuts';
 import { isTauriRuntime, transport, TransportError, type TransportConfig } from '@/adapters/transport';
 import { desktopBridge, type NativeMpvInfo } from '@/adapters/desktop';
 import { refreshNativeMpvInfo } from '@/adapters/player';
@@ -35,6 +36,7 @@ const DEFAULT_PREFS: LocalUserPrefs = {
     bottomOffset: 10,
     color: '#FFFFFF',
   },
+  shortcuts: { ...DEFAULT_SHORTCUTS },
 };
 
 export interface ToastItem {
@@ -168,6 +170,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...DEFAULT_PREFS,
           ...parsed,
           subStyle: { ...DEFAULT_PREFS.subStyle, ...(parsed.subStyle || {}) },
+          shortcuts: { ...DEFAULT_SHORTCUTS, ...(parsed.shortcuts || {}) },
         };
       }
     } catch {
@@ -182,6 +185,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ...prev,
         ...patch,
         subStyle: patch.subStyle ? { ...prev.subStyle, ...patch.subStyle } : prev.subStyle,
+        shortcuts: patch.shortcuts ? { ...prev.shortcuts, ...patch.shortcuts } : prev.shortcuts,
       };
       try {
         localStorage.setItem(USER_PREFS_KEY, JSON.stringify(next));

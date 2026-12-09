@@ -337,18 +337,56 @@ export async function deleteAffixRule(id: number): Promise<void> {
 }
 
 // --- 6. Smart Quality Wash-Up & Recycle Bin ---
+export interface QualitySourceEntry {
+  source_id: number;
+  library_key?: string;
+  file_path: string;
+  file_size: number;
+  disc_part?: string;
+  marks?: string[];
+  quality_score?: number;
+  quality_label?: string;
+  is_strm?: boolean;
+}
+
+export interface QualityRedundantGroup {
+  canonical_key: string;
+  number?: string;
+  title?: string;
+  keep_best?: QualitySourceEntry;
+  redundant: QualitySourceEntry[];
+  reclaimable_bytes?: number;
+}
+
 export async function fetchQualityRedundant(): Promise<{
   duplicate_groups: number;
   reclaimable_gb: number;
-  groups: Array<{
-    canonical_key: string;
-    number?: string;
-    title?: string;
-    keep?: Record<string, unknown>;
-    candidates: Array<Record<string, unknown>>;
-  }>;
+  reclaimable_bytes?: number;
+  groups: QualityRedundantGroup[];
 }> {
-  return transport.request('/api/v1/quality/redundant');
+  const raw = await transport.request<Record<string, unknown>>('/api/v1/quality/redundant');
+  const rawGroups = Array.isArray(raw.groups) ? (raw.groups as Array<Record<string, unknown>>) : [];
+  const groups: QualityRedundantGroup[] = rawGroups.map((g) => {
+    const red = Array.isArray(g.redundant)
+      ? (g.redundant as QualitySourceEntry[])
+      : Array.isArray(g.candidates)
+        ? (g.candidates as QualitySourceEntry[])
+        : [];
+    return {
+      canonical_key: String(g.canonical_key || ''),
+      number: typeof g.number === 'string' ? g.number : String(g.canonical_key || ''),
+      title: typeof g.title === 'string' ? g.title : '',
+      keep_best: (g.keep_best ?? g.keep) as QualitySourceEntry | undefined,
+      redundant: red,
+      reclaimable_bytes: Number(g.reclaimable_bytes ?? 0),
+    };
+  });
+  return {
+    duplicate_groups: Number(raw.duplicate_groups ?? groups.length),
+    reclaimable_gb: Number(raw.reclaimable_gb ?? 0),
+    reclaimable_bytes: Number(raw.reclaimable_bytes ?? 0),
+    groups,
+  };
 }
 
 export async function recycleRedundantSource(sourceId: number, reason = 'smart_washup'): Promise<Record<string, unknown>> {

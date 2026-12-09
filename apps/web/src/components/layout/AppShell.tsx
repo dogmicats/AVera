@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Bookmark,
@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { THEME_PALETTES } from '@/design/palettes';
+import { DEFAULT_SHORTCUTS, eventMatchesShortcut, formatShortcutLabel } from '@/design/shortcuts';
 import { isTauriRuntime } from '@/adapters/transport';
 import { desktopBridge } from '@/adapters/desktop';
 import { useApp } from '@/state/appStore';
@@ -85,21 +86,41 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   } = useApp();
 
   const [paletteMenuOpen, setPaletteMenuOpen] = useState(false);
+  const paletteMenuRef = useRef<HTMLDivElement | null>(null);
   const [pinnedTop, setPinnedTop] = useState(false);
   const isDesktop = isTauriRuntime();
   const brandLogoSrc = isDesktop ? './app-icon.png' : './logo.png';
+  const sc = prefs.shortcuts || DEFAULT_SHORTCUTS;
 
-  // 全局桌面效率快捷键总线（Stash + Eagle + Infuse/IINA）
+  // 主题菜单点界面任意空白处立即自动收起（绕开 header backdrop-filter 对 fixed 定位层的截断）
+  useEffect(() => {
+    if (!paletteMenuOpen) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (paletteMenuRef.current && !paletteMenuRef.current.contains(ev.target as Node)) {
+        setPaletteMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [paletteMenuOpen]);
+
+  // 全局桌面效率快捷键总线（全部读取用户本机自定义 prefs.shortcuts，默认 Ctrl+F 搜索）
   useEffect(() => {
     const onKeyDown = async (e: KeyboardEvent) => {
-      // Ctrl/Cmd + K -> 三维智能搜索
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      // 正在录制自定义快捷键时由 ShortcutsModal 独占捕获
+      if (document.body.dataset.recordingShortcut === '1') return;
+
+      // 全局三维智能搜索（默认 Ctrl/Cmd + F，兼容用户自定义组合键）
+      if (eventMatchesShortcut(e, sc.search)) {
         e.preventDefault();
         setSearchOpen((v) => !v);
         return;
       }
-      // F9 或 Ctrl+Shift+B -> 全局老板键 Boss Key
-      if (e.key === 'F9' || ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'b')) {
+      // 全局老板键（默认 F9，同时保留 Ctrl+Shift+B 备用）
+      if (
+        eventMatchesShortcut(e, sc.bossKey) ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'b')
+      ) {
         e.preventDefault();
         toggleBossMode();
         return;
@@ -136,30 +157,29 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       }
 
       // Eagle 空格键 QuickLook（在任意影片卡片悬停时）
-      if (e.key === ' ' && hoveredItem && !location.pathname.startsWith('/play/')) {
+      if (eventMatchesShortcut(e, sc.quickLook) && hoveredItem && !location.pathname.startsWith('/play/')) {
         e.preventDefault();
         openQuickLook(hoveredItem, hoveredList);
         return;
       }
 
       // Eagle Tab 键无干扰画布（折叠/展开侧栏）
-      if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey) {
+      if (eventMatchesShortcut(e, sc.toggleRail)) {
         e.preventDefault();
         toggleRail();
         return;
       }
 
-      // ? 打开快捷键提示
-      if (e.key === '?' || (e.shiftKey && e.key === '/')) {
+      // ? 打开快捷键指南与自定义
+      if (eventMatchesShortcut(e, sc.shortcutsHelp)) {
         e.preventDefault();
         setShortcutsOpen((v) => !v);
         return;
       }
 
-      // Stash 悬停卡片快捷键整理：F 收藏 / L 稍后再看 / 1-5 快速打分 / T 打标归类
+      // 悬停卡片快捷键整理：收藏 / 稍后再看 / 1-5 快速打分 / 归类清单
       if (hoveredItem && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        const lower = e.key.toLowerCase();
-        if (lower === 'f') {
+        if (eventMatchesShortcut(e, sc.favorite)) {
           e.preventDefault();
           const next = !hoveredItem.favorite;
           try {
@@ -169,7 +189,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           } catch {
             pushToast('收藏操作失败', 'danger');
           }
-        } else if (lower === 'l') {
+        } else if (eventMatchesShortcut(e, sc.watchLater)) {
           e.preventDefault();
           const next = !hoveredItem.watch_later;
           try {
@@ -179,9 +199,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           } catch {
             pushToast('稍后再看操作失败', 'danger');
           }
-        } else if (['1', '2', '3', '4', '5'].includes(lower)) {
+        } else if (['1', '2', '3', '4', '5'].includes(e.key)) {
           e.preventDefault();
-          const score = Number(lower);
+          const score = Number(e.key);
           try {
             await setMyRating(hoveredItem.id, score);
             pushToast(`${hoveredItem.number} 已打分 ${'★'.repeat(score)}`, 'accent');
@@ -189,7 +209,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           } catch {
             pushToast('打分失败', 'danger');
           }
-        } else if (lower === 't') {
+        } else if (eventMatchesShortcut(e, sc.tagModal)) {
           e.preventDefault();
           openTagModal(hoveredItem);
         }
@@ -210,6 +230,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     pushToast,
     qc,
     quickLookItem,
+    sc,
     setSearchOpen,
     setShortcutsOpen,
     stepQuickLook,
@@ -373,7 +394,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 <span className="truncate">大白话搜全库 · 影片 / 剧照画风 / 剧情桥段…</span>
               </span>
               <kbd className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/10 text-white/80 border border-white/15 shrink-0">
-                Ctrl K
+                {formatShortcutLabel(sc.search)}
               </kbd>
             </button>
 
@@ -406,8 +427,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 </span>
               </button>
 
-              {/* 8 套宝石色系即时切换 */}
-              <div className="relative">
+              {/* 8 套宝石色系即时切换（点界面任意空白处自动收起） */}
+              <div ref={paletteMenuRef} className="relative">
                 <GlassIconButton
                   round
                   active={paletteMenuOpen}
@@ -417,9 +438,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                   <Palette className="w-4 h-4" />
                 </GlassIconButton>
                 {paletteMenuOpen ? (
-                  <>
-                    <div className="fixed inset-0 z-30" onClick={() => setPaletteMenuOpen(false)} />
-                    <div className="absolute right-0 mt-2 w-72 p-3.5 rounded-2xl glass-bar edge-light z-40 space-y-3">
+                  <div className="absolute right-0 mt-2 w-72 p-3.5 rounded-2xl glass-bar edge-light z-50 space-y-3 shadow-2xl">
                       <div>
                         <div className="text-xs font-semibold text-[var(--text-primary)] mb-2 px-1">
                           暗夜液态玻璃 · 8 套宝石色系
@@ -515,20 +534,19 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                         </div>
                       </div>
                     </div>
-                  </>
                 ) : null}
               </div>
 
               {/* 老板键（纯静音暂停 + 最小化/黑屏，无假伪装界面） */}
-              <GlassIconButton round title="老板键：瞬间静音暂停并最小化/黑屏 (F9 / Ctrl+Shift+B)" onClick={toggleBossMode}>
+              <GlassIconButton round title={`老板键：瞬间静音暂停并最小化/黑屏 (${formatShortcutLabel(sc.bossKey)})`} onClick={toggleBossMode}>
                 <EyeOff className="w-4 h-4" />
               </GlassIconButton>
 
-              {/* 快捷键指南 */}
+              {/* 快捷键指南与自定义 */}
               <GlassIconButton
                 round
                 className="hidden sm:inline-flex"
-                title="桌面快捷键指南 (?)"
+                title={`快捷键设置与指南 (${formatShortcutLabel(sc.shortcutsHelp)})`}
                 onClick={() => setShortcutsOpen(true)}
               >
                 <Keyboard className="w-4 h-4" />

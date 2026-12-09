@@ -26,6 +26,13 @@ import { isTauriRuntime, transport, type ConnectionMode } from '@/adapters/trans
 import { formatMs } from '@/adapters/player';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
 import {
+  DEFAULT_SHORTCUTS,
+  formatShortcutLabel,
+  recordShortcutFromEvent,
+  SHORTCUT_META,
+  type ShortcutAction,
+} from '@/design/shortcuts';
+import {
   createCollection,
   fetchChapters,
   fetchCollections,
@@ -959,48 +966,145 @@ const ConnectServerModal: React.FC = () => {
 };
 
 /* =========================================================================
- * 桌面效率快捷键速查弹窗 (?)
+ * 桌面效率快捷键设置与速查弹窗 (? / 顶栏键盘按钮)
+ * 支持点击任意一行实时录制自定义快捷键（自动保存至本机偏好 + 一键恢复默认）
  * ========================================================================= */
 const ShortcutsModal: React.FC = () => {
-  const { shortcutsOpen, setShortcutsOpen } = useApp();
+  const { shortcutsOpen, setShortcutsOpen, prefs, updatePrefs, pushToast } = useApp();
+  const [recording, setRecording] = useState<ShortcutAction | null>(null);
+
+  useEffect(() => {
+    if (recording) {
+      document.body.dataset.recordingShortcut = '1';
+    } else {
+      delete document.body.dataset.recordingShortcut;
+    }
+    return () => {
+      delete document.body.dataset.recordingShortcut;
+    };
+  }, [recording]);
+
+  useEffect(() => {
+    if (!shortcutsOpen) {
+      setRecording(null);
+      return;
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (recording) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === 'Escape') {
+          setRecording(null);
+          return;
+        }
+        const combo = recordShortcutFromEvent(e);
+        if (!combo) return;
+        const cur = prefs.shortcuts || DEFAULT_SHORTCUTS;
+        const conflict = (Object.entries(cur) as Array<[ShortcutAction, string]>).find(
+          ([act, val]) => act !== recording && val.toUpperCase() === combo.toUpperCase(),
+        );
+        updatePrefs({ shortcuts: { ...cur, [recording]: combo } });
+        if (conflict) {
+          const meta = SHORTCUT_META.find((m) => m.action === conflict[0]);
+          pushToast(`已设为 ${formatShortcutLabel(combo)}（注意与「${meta?.label || conflict[0]}」键位相同）`, 'info');
+        } else {
+          pushToast(`快捷键已更新为 ${formatShortcutLabel(combo)}`, 'accent');
+        }
+        setRecording(null);
+        return;
+      }
+      if (e.key === 'Escape') setShortcutsOpen(false);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [shortcutsOpen, recording, prefs.shortcuts, updatePrefs, pushToast, setShortcutsOpen]);
+
   if (!shortcutsOpen) return null;
 
-  const rows = [
-    ['Ctrl / Cmd + K', '全局三维智能搜索（影片 / 剧照 / 桥段）'],
-    ['Space', '悬停影片卡按空格弹出 Eagle QuickLook（←/→ 连翻）'],
-    ['Tab', '一键收起 / 展开左侧玻璃导轨，进入无干扰画布'],
-    ['Alt + 1 / 2 / 3 / 4', '媒体库切换 瀑布流 / 等高行 / 海报墙 / 列表'],
-    ['F / L', '悬停影片卡快捷 收藏 / 加入稍后再看'],
+  const sc = prefs.shortcuts || DEFAULT_SHORTCUTS;
+  const fixedRows = [
+    ['Alt + 1 / 2 / 3 / 4', '片库切换 瀑布流 / 等高行 / 海报墙 / 列表'],
     ['1 – 5', '悬停影片卡直接打 1–5 星评分'],
-    ['T', '悬停影片卡快捷归类到自创清单'],
-    ['F9 / Ctrl+Shift+B', '全局老板键：瞬间静音暂停并最小化（桌面）/ 黑屏（Web）'],
-    ['Y / N / S（订阅池）', '极速滑卡审片：Y 想看 / N 忽略入墓碑 / S 跳过'],
-    ['S（播放页）', '播放中一键截当前高清帧加入亮点'],
+    ['Y / N / S（订阅池）', '极速滑卡审片：Y 想看 / N 永久忽略 / S 跳过'],
+    ['S（播放页）', '播放中一键截高清帧加入亮点墙'],
   ];
 
   return (
     <div
       className="fixed inset-0 z-50 bg-black/72 backdrop-blur-sm flex items-center justify-center p-4"
-      onClick={() => setShortcutsOpen(false)}
+      onClick={() => {
+        setRecording(null);
+        setShortcutsOpen(false);
+      }}
     >
       <div
-        className="w-full max-w-lg rounded-3xl glass-bar edge-light p-6 space-y-4"
+        className="w-full max-w-xl max-h-[85vh] overflow-y-auto rounded-3xl glass-bar edge-light p-6 space-y-5"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 text-base font-bold text-white">
-            <Keyboard className="w-5 h-5 text-[var(--ink)]" /> 桌面端效率快捷键
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2 text-base font-bold text-white">
+              <Keyboard className="w-5 h-5 text-[var(--ink)]" /> 快捷键设置与指南
+            </div>
+            <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
+              点击右侧键位胶囊后直接按下新按键即可自定义（本机生效，默认 Ctrl F 搜索）
+            </div>
           </div>
-          <button type="button" onClick={() => setShortcutsOpen(false)} className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer">
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <GlassCapsule
+              size="sm"
+              onClick={() => {
+                setRecording(null);
+                updatePrefs({ shortcuts: { ...DEFAULT_SHORTCUTS } });
+                pushToast('已恢复默认快捷键（Ctrl F 搜索 / F9 老板键）', 'accent');
+              }}
+            >
+              恢复默认
+            </GlassCapsule>
+            <button
+              type="button"
+              onClick={() => {
+                setRecording(null);
+                setShortcutsOpen(false);
+              }}
+              className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
+
         <div className="divide-y divide-[var(--stroke)]">
-          {rows.map(([k, desc]) => (
-            <div key={k} className="py-2.5 flex items-center justify-between gap-4 text-xs">
-              <kbd className="px-2.5 py-1 rounded-lg bg-white/10 text-[var(--ink)] border border-white/15 font-mono shrink-0">
-                {k}
-              </kbd>
+          {SHORTCUT_META.map((item) => {
+            const isRec = recording === item.action;
+            return (
+              <div key={item.action} className="py-2.5 flex items-center justify-between gap-4 text-xs">
+                <div className="min-w-0">
+                  <div className="font-semibold text-white">{item.label}</div>
+                  <div className="text-[11px] text-[var(--text-faint)]">{item.desc}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRecording(isRec ? null : item.action)}
+                  className={[
+                    'px-3 py-1.5 rounded-xl font-mono text-xs shrink-0 transition-all cursor-pointer border',
+                    isRec
+                      ? 'bg-[var(--accent)] text-[var(--on-accent)] border-white/40 animate-pulse'
+                      : 'bg-white/10 text-[var(--ink)] border-white/15 hover:border-[var(--ink)]',
+                  ].join(' ')}
+                >
+                  {isRec ? '请按下新按键… (Esc取消)' : formatShortcutLabel(sc[item.action])}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="pt-3 border-t border-[var(--stroke)] space-y-1.5">
+          <div className="text-[11px] font-semibold text-[var(--text-faint)]">内置固定快捷操作</div>
+          {fixedRows.map(([k, desc]) => (
+            <div key={k} className="py-1 flex items-center justify-between gap-4 text-[11px]">
+              <kbd className="px-2 py-0.5 rounded bg-white/[0.06] text-white/80 font-mono shrink-0">{k}</kbd>
               <span className="text-[var(--text-dim)] text-right">{desc}</span>
             </div>
           ))}
