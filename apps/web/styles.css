@@ -913,6 +913,87 @@ input:focus, .glass-select:focus {
   color: var(--accent-ink);
 }
 
+.toggle-chip {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.toggle-chip input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.digest-card {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 18%, var(--bg-raised)), var(--bg-raised));
+  border: 1px solid var(--stroke-hi);
+  border-radius: 16px;
+  padding: 18px 20px;
+  margin-bottom: 14px;
+}
+
+.digest-headline {
+  margin-top: 6px;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--text-primary);
+}
+
+.swipe-deck {
+  margin-top: 10px;
+  min-height: 170px;
+  padding: 16px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--bg-root) 72%, transparent);
+  border: 1px solid var(--stroke-hi);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.blindbox-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.blindbox-card {
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--stroke);
+  background: var(--bg-root);
+  transition: transform 320ms ease;
+}
+
+.blindbox-card.flipped {
+  transform: rotateY(180deg);
+}
+
+.blindbox-card img {
+  width: 100%;
+  aspect-ratio: 3 / 2;
+  object-fit: cover;
+  display: block;
+}
+
+.blindbox-card.flipped img,
+.blindbox-card.flipped .blindbox-cap {
+  transform: rotateY(180deg);
+}
+
+.blindbox-cap {
+  padding: 6px 8px;
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .hidden {
   display: none !important;
 }

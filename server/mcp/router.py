@@ -1,0 +1,61 @@
+"""Streamable HTTP FastAPI router for AVera Native MCP Server (`POST /mcp`)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+
+from server.api.v1.router import get_ctx
+from server.context import AppContext
+
+
+def build_mcp_router() -> APIRouter:
+    router = APIRouter(tags=["mcp"])
+
+    @router.post("/mcp")
+    async def mcp_endpoint(request: Request, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        # Authenticate via Authorization: Bearer <scoped_token_or_session_token> or session cookie
+        auth_hdr = request.headers.get("authorization") or ""
+        scope = ""
+        principal = None
+        if auth_hdr.lower().startswith("bearer "):
+            principal = ctx.auth.resolve_bearer(auth_hdr[7:].strip())
+        else:
+            cookie_tok = request.cookies.get("avera_session") or ""
+            if cookie_tok:
+                principal = ctx.auth.resolve_cookie_session(cookie_tok)
+
+        if principal:
+            if principal.auth_mode == "scoped_token":
+                sc = (principal.scope or "").strip()
+                if sc in ("mcp:read", "read"):
+                    scope = "read"
+                elif sc in ("mcp:curate", "curate", "userscript"):
+                    scope = "curate"
+                elif sc in ("mcp:admin", "admin", "api"):
+                    scope = "admin"
+            else:
+                scope = "admin" if principal.role == "admin" else "read"
+
+        if not scope:
+            raise HTTPException(
+                status_code=401,
+                detail="MCP 认证失败：请提供有效的 AVera 作用域令牌（read / curate / admin）。",
+            )
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="MCP 请求体必须为 JSON-RPC 2.0 对象")
+        return ctx.mcp.handle_jsonrpc(payload, scope=scope)
+
+    @router.get("/mcp/info")
+    def mcp_info(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "endpoint": "/mcp",
+            "protocol": "MCP JSON-RPC 2.0 (Streamable HTTP + stdio `python -m server.mcp`)",
+            "scopes": ["read", "curate", "admin"],
+            "tools_count": len(ctx.mcp.allowed_tools("admin")),
+        }
+
+    return router

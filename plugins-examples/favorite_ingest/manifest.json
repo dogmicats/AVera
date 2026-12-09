@@ -1,0 +1,42 @@
+{
+  "id": "favorite_ingest",
+  "name": "收藏自动入库队列（外部插件示例）",
+  "version": "1.0.0",
+  "slot": "automations",
+  "description": "承接旧版私有 favorite_ingest 习惯：收藏网盘或外部影片时自动加入服务端待搬运队列，供宿主机脚本轮询下载入库。",
+  "author": "AVera Community",
+  "entry": "plugin.py",
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "auto_on_favorite": {
+        "type": "boolean",
+        "title": "收藏影片时自动加入入库队列",
+        "default": true
+      },
+      "target_library_key": {
+        "type": "string",
+        "title": "目标本地媒体库标识（留空则记录待分配）",
+        "default": ""
+      },
+      "default_note": {
+        "type": "string",
+        "title": "默认入队备注",
+        "default": "收藏自动入库"
+      }
+    }
+  },
+  "actions": [
+    {
+      "id": "enqueue",
+      "label": "📥 加入收藏入库队列",
+      "placement": "detail"
+    },
+    {
+      "id": "list_queue",
+      "label": "📋 查看入库队列",
+      "placement": "plugin"
+    }
+  ],
+  "hooks": ["on_favorite"]
+}

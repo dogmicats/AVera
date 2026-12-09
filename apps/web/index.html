@@ -56,6 +56,10 @@
         <button class="tab" data-tab="libraries">片库与接入</button>
         <button class="tab" data-tab="scraper" data-admin="1">刮削与纠偏</button>
         <button class="tab" data-tab="quality" data-admin="1">洗版与补译</button>
+        <button class="tab" data-tab="caretaker" data-admin="1">自治管家</button>
+        <button class="tab" data-tab="pool">订阅池与滑卡</button>
+        <button class="tab" data-tab="ai">AI 策展</button>
+        <button class="tab" data-tab="ecosystem" data-admin="1">插件与 MCP</button>
         <button class="tab" data-tab="network" data-admin="1">网络与路径</button>
         <button class="tab" data-tab="backup" data-admin="1">备份与清理</button>
       </nav>
@@ -524,6 +528,209 @@
             <div id="hk-msg" class="status-msg" style="margin-top: 6px;"></div>
           </div>
           <button id="btn-hk-run" class="glass-btn">立即清理一次</button>
+        </div>
+      </section>
+
+      <!-- Tab 7: Library Caretaker & SLA Watchdog (M3) -->
+      <section id="tab-caretaker" class="panel card avera-edge-light hidden">
+        <div class="section-head">
+          <div>
+            <h2>片库自治管家与 SLA 看门狗</h2>
+            <p class="dim">告别红字焦虑墙：只看清爽成果简报与存疑待办，内置 7 项服务（含可选本地文件规范整理）与外部脚本心跳均受超时看门狗守护。</p>
+          </div>
+          <button id="btn-ct-refresh" class="glass-btn">刷新简报</button>
+        </div>
+
+        <div id="ct-digest-card" class="digest-card">
+          <div class="label-strong">管家成果战报</div>
+          <div id="ct-headline" class="digest-headline">加载中…</div>
+          <div id="ct-stats" class="stat-grid"></div>
+        </div>
+        <div id="ct-msg" class="inline-notice hidden"></div>
+
+        <div class="sub-block">
+          <div class="sub-title">① 自治服务与外部心跳任务（独立开关 · 自由设定时机）</div>
+          <div id="ct-jobs-grid" class="channel-grid"></div>
+        </div>
+
+        <div class="sub-block">
+          <div class="sub-title">② 待确认故障与 SLA 告警（支持一键复制脱敏诊断包交由 MCP AI 排查）</div>
+          <div id="ct-incidents-list" class="triage-list"></div>
+        </div>
+
+        <div class="sub-block">
+          <div class="sub-title">③ 本地文件规范整理与重命名（安全总闸默认关闭 · 强制先干跑预览 · 支持按批次一键撤销）</div>
+          <div class="channel-card">
+            <div class="form-row">
+              <label>选择本地媒体库
+                <select id="org-lib-select" class="glass-select"></select>
+              </label>
+              <label>命名目录预设
+                <select id="org-preset-select" class="glass-select">
+                  <option value="flat_number">扁平番号目录（推荐默认：{number}/{number}{version_suffix}{disc_part}）</option>
+                  <option value="actor_hierarchy">演员分层目录（{actor_dir}/{number}/{number}{version_suffix}{disc_part}）</option>
+                  <option value="custom">自定义模板</option>
+                </select>
+              </label>
+              <label>物理落地模式
+                <select id="org-mode-select" class="glass-select">
+                  <option value="move">默认移动（同盘毫秒原子 / 跨盘校验防丢）</option>
+                  <option value="hardlink">PT 保种硬链接（仅同盘，跨盘拒绝降级）</option>
+                  <option value="copy">复制留底（copy）</option>
+                  <option value="symlink">软链接（symlink）</option>
+                </select>
+              </label>
+            </div>
+            <div class="row-actions tight" style="margin-top: 8px;">
+              <label class="toggle-chip"><input id="org-enabled" type="checkbox" /> 显式开启此库本地写入整理</label>
+              <label class="toggle-chip"><input id="org-write-nfo" type="checkbox" /> 同步写回 .nfo</label>
+              <label class="toggle-chip"><input id="org-write-img" type="checkbox" /> 同步写回封面图</label>
+              <button id="btn-org-save" class="glass-btn">保存整理策略</button>
+              <button id="btn-org-preview" class="btn-primary avera-cta-primary">干跑预览（不改动文件）</button>
+              <button id="btn-org-execute" class="glass-btn hidden">确认执行整理</button>
+            </div>
+            <div id="org-msg" class="inline-notice hidden"></div>
+            <div id="org-preview-list" class="triage-list" style="margin-top: 10px;"></div>
+            <div class="sub-title" style="margin-top: 12px;">已执行整理批次台账（可一键完整撤销回滚）</div>
+            <div id="org-ledger-list" class="triage-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 8: Multi-Source Subscription Pool & Swipe Triage Deck (M3) -->
+      <section id="tab-pool" class="panel card avera-edge-light hidden">
+        <div class="section-head">
+          <div>
+            <h2>分来源订阅池与极速滑卡审片</h2>
+            <p class="dim">与正式片库物理分离绝不污染库存，入池即与现有片库自动比对版本，支持一键导入多番号帖与永久墓碑去重。</p>
+          </div>
+          <div class="row-actions tight">
+            <a href="./api/v1/ingest/wanted.xml" target="_blank" class="glass-btn" style="text-decoration:none;">📡 Wanted RSS</a>
+            <button id="btn-pool-refresh" class="glass-btn">刷新池子</button>
+          </div>
+        </div>
+
+        <div class="live-scrape-bar">
+          <input id="pool-quick-input" type="text" placeholder="粘贴包含单个或多个番号的推荐帖 / 磁力 / ED2K（如：强推 SONE-300 与 IPZZ-320 破解版）" />
+          <select id="pool-quick-channel" class="glass-select" style="width:170px;">
+            <option value="manual_mcp">手动 / 推荐帖</option>
+            <option value="rss_forum">论坛 / RSS 流</option>
+            <option value="quality_upgrade">破解 / 洗版源</option>
+            <option value="actor_radar">演员追更雷达</option>
+          </select>
+          <button id="btn-pool-ingest" class="btn-primary avera-cta-primary">+ 自动拆号入池</button>
+        </div>
+        <div id="pool-msg" class="inline-notice hidden"></div>
+
+        <div class="channel-grid">
+          <div class="channel-card">
+            <div class="label-strong">① 极速滑卡审片台（快捷键 Y 想看 · N 进墓碑 · S 暂缓）</div>
+            <div id="swipe-deck-box" class="swipe-deck"></div>
+          </div>
+          <div class="channel-card">
+            <div class="label-strong">② 订阅池候选与库存版本对比</div>
+            <div id="pool-stats" class="chip-list"></div>
+            <div id="pool-list" class="triage-list"></div>
+          </div>
+        </div>
+
+        <details class="adv-box" style="margin-top: 14px;">
+          <summary>永久墓碑台账（已跳过/忽略的番号永不再推，可随时恢复）</summary>
+          <div id="tombstone-list" class="chip-list"></div>
+        </details>
+      </section>
+
+      <!-- Tab 9: Full-Scenario AI Curation & 3D Smart Search (M3) -->
+      <section id="tab-ai" class="panel card avera-edge-light hidden">
+        <div class="section-head">
+          <div>
+            <h2>全场景 AI 策展、三维搜片与视觉频道</h2>
+            <p class="dim">融合结构化条件、剧情字幕与视觉氛围的 RRF 三维检索；支持预设视觉频道、反差翻卡盲盒、动态智能片单与演员追更雷达。</p>
+          </div>
+          <button id="btn-ai-refresh" class="glass-btn">刷新策展</button>
+        </div>
+
+        <div class="live-scrape-bar">
+          <input id="ai-search-input" type="search" placeholder="自然语言三维搜片（例：2023年后 暖光 人妻 未看过 / 中字 破解 三上）" />
+          <button id="btn-ai-search" class="btn-primary avera-cta-primary">✨ 三维检索</button>
+        </div>
+        <div id="ai-search-meta" class="dim" style="font-size: 12px; margin-bottom: 10px;"></div>
+        <div id="ai-search-results" class="triage-list"></div>
+
+        <div class="sub-block">
+          <div class="sub-title">① 视觉频道画廊（点击即刻零重算召回）</div>
+          <div id="ai-channels-bar" class="chip-list"></div>
+          <div id="ai-channel-results" class="triage-list"></div>
+        </div>
+
+        <div class="channel-grid">
+          <div class="channel-card">
+            <div class="channel-head">
+              <div>
+                <div class="label-strong">② 反差翻卡盲盒（SFW 封面 ↔ 剧照 3D 翻转）</div>
+                <div class="field-hint">同宽高比锁槽位，一键切换反差面</div>
+              </div>
+              <button id="btn-blindbox-flip" class="glass-btn">✨ 反差翻牌</button>
+            </div>
+            <div id="ai-blindbox-grid" class="blindbox-grid"></div>
+          </div>
+
+          <div class="channel-card">
+            <div class="label-strong">③ 双维口味画像与多源演员追更雷达</div>
+            <div id="ai-taste-box" class="chip-list"></div>
+            <div class="row-actions tight">
+              <input id="radar-follow-input" type="text" placeholder="关注演员（如 三上悠亚 / 葵司）" style="flex:1;" />
+              <button id="btn-radar-follow" class="glass-btn">+ 关注雷达</button>
+            </div>
+            <div id="radar-box" class="triage-list" style="margin-top: 8px;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 10: 6-Slot Plugins, Native MCP Server & Browser Companion (M3) -->
+      <section id="tab-ecosystem" class="panel card avera-edge-light hidden">
+        <div class="section-head">
+          <div>
+            <h2>六槽位插件中心、原生 MCP 与油猴伴侣</h2>
+            <p class="dim">主仓保持纯净 MIT 轻量；个人扩展（如一眼过评分、通知流）通过外部插件热加载，外部 AI 助手通过原生 MCP 安全直连。</p>
+          </div>
+          <div class="row-actions tight">
+            <a href="./userscript/avera-companion.user.js" target="_blank" class="glass-btn" style="text-decoration:none;">🐵 安装油猴伴侣脚本</a>
+            <button id="btn-plugins-reload" class="btn-primary avera-cta-primary">🔄 热重载插件</button>
+          </div>
+        </div>
+        <div id="eco-msg" class="inline-notice hidden"></div>
+
+        <div class="sub-block">
+          <div class="sub-title">① 已发现的六槽位插件（错误隔离 · 开关与配置热生效）</div>
+          <div id="plugins-list" class="channel-grid"></div>
+        </div>
+
+        <div class="channel-grid" style="margin-top: 16px;">
+          <div class="channel-card">
+            <div class="label-strong">② 签发原生 MCP / 油猴作用域令牌</div>
+            <div class="field-hint">按最小权限签发 read（只读）/ curate（策展与油猴）/ admin（调优，高危操作强制 Dry-Run 二段确认）。</div>
+            <div class="form-grid" style="margin-top: 10px;">
+              <label>令牌名称 <input id="mcp-tok-name" type="text" value="Claude / 油猴伴侣" /></label>
+              <label>权限作用域
+                <select id="mcp-tok-scope" class="glass-select">
+                  <option value="read">read（只读查询与诊断）</option>
+                  <option value="curate" selected>curate（油猴伴侣 / 订阅池 / 触发管家）</option>
+                  <option value="admin">admin（规则调优，强制 Dry-Run 确认）</option>
+                </select>
+              </label>
+            </div>
+            <div class="row-actions tight">
+              <button id="btn-mcp-issue" class="btn-primary avera-cta-primary">生成一次性令牌</button>
+            </div>
+            <pre id="mcp-token-out" class="output-box hidden"></pre>
+          </div>
+
+          <div class="channel-card">
+            <div class="label-strong">③ Claude Desktop / Cursor / Antigravity MCP 接入示例</div>
+            <div class="field-hint">原生端点 <code>POST /mcp</code>（JSON-RPC 2.0 Streamable HTTP）与本地 <code>python -m server.mcp</code> 均已就绪。</div>
+            <pre id="mcp-snippet" class="output-box"></pre>
+          </div>
         </div>
       </section>
     </div>

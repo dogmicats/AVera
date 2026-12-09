@@ -7,8 +7,15 @@ from pathlib import Path
 from typing import Any
 
 from server.ai.llm_core import LLMCore
+from server.ai.palette import PaletteService
+from server.ai.search_and_curate import SearchAndCurateService
+from server.ai.shorts import ShortsWaveEngine
+from server.ai.subtitles import SubtitlePlotService
+from server.ai.vision import VisionIntelligenceService
 from server.auth import AuthService
+from server.caretaker.service import CaretakerService
 from server.config import (
+    REPO_ROOT,
     AveraSettings,
     PathMapper,
     PathMappingRule,
@@ -18,13 +25,18 @@ from server.config import (
 from server.db.backup import BackupManager
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.migrate_v3 import LegacyMigrationEngine
+from server.ingest.pool import SubscriptionPoolService
+from server.ingest.sniffer import ResourceSnifferService
+from server.mcp.server import AveraMCPServer
 from server.media.housekeeping import HousekeepingService
 from server.media.signing import MediaSigner
 from server.media.thumbs import THUMB_ASSET_VERSION, ThumbnailPipeline
+from server.plugins.manager import PluginManager
 from server.providers.emby_jellyfin import EmbyJellyfinProvider
 from server.providers.legacy_amane import LegacyAmaneProvider
 from server.providers.local_dir import LocalDirProvider
 from server.scraper.engine import ScraperEngine
+from server.scraper.organizer import FileOrganizerService
 from server.scraper.quality import QualityVersionManager
 from server.scraper.rule_packs import RulePackManager
 from server.scraper.trailers import TrailerProxyService
@@ -72,6 +84,41 @@ class AppContext:
         self.translator = MetadataTranslator(self.db, self.llm)
         self.trailers = TrailerProxyService(self.db, self.proxy_router, enabled=settings.trailers_enabled)
         self.quality = QualityVersionManager(self.db, settings.assets_dir)
+
+        # M3 Full-Scenario AI Experience, Library Caretaker, Subscription Pool, 6-Slot Plugins & Native MCP
+        self.palettes = PaletteService(self.db)
+        self.subtitles = SubtitlePlotService(self.db, self.llm, settings.subtitles_dir)
+        self.shorts = ShortsWaveEngine(self.db, self.subtitles, self.palettes)
+        self.vision = VisionIntelligenceService(
+            self.db,
+            self.palettes,
+            proxy_router=self.proxy_router,
+            default_ml_base_url=settings.ml_base_url,
+            default_ml_model=settings.ml_model,
+            default_ml_api_key=settings.ml_api_key,
+        )
+        self.search_curate = SearchAndCurateService(self.db, self.palettes, self.vision, self.rule_packs)
+        self.organizer = FileOrganizerService(self.db)
+        self.caretaker = CaretakerService(
+            self.db,
+            self.rule_packs,
+            self.quality,
+            self.translator,
+            self.palettes,
+            self.subtitles,
+            self.vision,
+            organizer=self.organizer,
+        )
+        self.pool = SubscriptionPoolService(self.db)
+        self.sniffer = ResourceSnifferService(self.db, proxy_router=self.proxy_router)
+        self.plugins = PluginManager(
+            self.db,
+            settings.plugins_dir,
+            examples_dir=REPO_ROOT / "plugins-examples",
+        )
+        self.plugins.reload_all()
+        self.caretaker.event_emitter = self.plugins.emit_event
+        self.mcp = AveraMCPServer(self)
 
     def reload_path_mappings(self) -> None:
         with self.db.catalog_db() as conn:

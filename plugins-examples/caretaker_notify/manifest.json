@@ -1,0 +1,32 @@
+{
+  "id": "caretaker_notify",
+  "name": "自治管家告警通知（真实 Webhook）",
+  "version": "1.1.0",
+  "slot": "automations",
+  "description": "当自治管家超时/故障告警或订阅池触发事件时，通过 HTTP POST 将脱敏摘要推送至自定义 Webhook / 企业微信 / 飞书 / Telegram / Bark。",
+  "author": "AVera Community",
+  "entry": "plugin.py",
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "webhook_url": {
+        "type": "string",
+        "title": "通知 Webhook 地址（留空仅记录日志，填写真实 URL 即发 HTTP POST）",
+        "default": ""
+      },
+      "auth_header": {
+        "type": "string",
+        "format": "password",
+        "title": "可选 Authorization 请求头（只写）",
+        "default": ""
+      },
+      "timeout_sec": {
+        "type": "integer",
+        "title": "请求超时时间（秒）",
+        "default": 8
+      }
+    }
+  },
+  "actions": [],
+  "hooks": ["on_caretaker_alert", "on_wanted", "on_scrape_done"]
+}

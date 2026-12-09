@@ -782,6 +782,164 @@ CREATE TABLE IF NOT EXISTS recycle_bin_records (
 );
 """
 
+USER_SCHEMA_V2 = """
+CREATE TABLE IF NOT EXISTS caretaker_jobs (
+    job_id               TEXT PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    category             TEXT NOT NULL DEFAULT 'builtin', -- builtin | external
+    description          TEXT NOT NULL DEFAULT '',
+    enabled              INTEGER NOT NULL DEFAULT 1,
+    schedule_mode        TEXT NOT NULL DEFAULT 'night_only', -- immediate | night_only | manual
+    sla_minutes          INTEGER NOT NULL DEFAULT 1440,
+    state                TEXT NOT NULL DEFAULT 'healthy', -- healthy | degraded | needs_attention | stalled
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_run_at          TEXT NOT NULL DEFAULT '',
+    last_ok_at           TEXT NOT NULL DEFAULT '',
+    last_summary         TEXT NOT NULL DEFAULT '',
+    last_error           TEXT NOT NULL DEFAULT '',
+    fix_hint             TEXT NOT NULL DEFAULT '',
+    stats_json           TEXT NOT NULL DEFAULT '{}',
+    webhook_notified_at  TEXT NOT NULL DEFAULT '',
+    updated_at           TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS caretaker_runs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id       TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'ok', -- ok | partial | failed
+    summary      TEXT NOT NULL DEFAULT '',
+    affected_n   INTEGER NOT NULL DEFAULT 0,
+    details_json TEXT NOT NULL DEFAULT '[]',
+    started_at   TEXT NOT NULL,
+    finished_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_caretaker_runs_job ON caretaker_runs(job_id, finished_at DESC);
+
+CREATE TABLE IF NOT EXISTS caretaker_incidents (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id            TEXT NOT NULL,
+    severity          TEXT NOT NULL DEFAULT 'needs_attention', -- degraded | needs_attention | stalled
+    title             TEXT NOT NULL,
+    reason_human      TEXT NOT NULL DEFAULT '',
+    impact_scope      TEXT NOT NULL DEFAULT '',
+    actionable_fixes  TEXT NOT NULL DEFAULT '[]',
+    diagnostics_json  TEXT NOT NULL DEFAULT '{}',
+    status            TEXT NOT NULL DEFAULT 'open', -- open | resolved
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_caretaker_incidents_status ON caretaker_incidents(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS smart_collections (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL DEFAULT 1,
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    rules_json  TEXT NOT NULL DEFAULT '{}',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS moment_playlists (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL DEFAULT 1,
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS moment_playlist_items (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    playlist_id   INTEGER NOT NULL REFERENCES moment_playlists(id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    label         TEXT NOT NULL DEFAULT '',
+    start_ms      INTEGER NOT NULL DEFAULT 0,
+    end_ms        INTEGER NOT NULL DEFAULT 0,
+    quote_text    TEXT NOT NULL DEFAULT '',
+    sort_order    INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sniff_resources (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_key TEXT NOT NULL,
+    protocol      TEXT NOT NULL DEFAULT 'magnet', -- magnet | ed2k
+    title         TEXT NOT NULL DEFAULT '',
+    uri           TEXT NOT NULL,
+    file_size     INTEGER NOT NULL DEFAULT 0,
+    badges_json   TEXT NOT NULL DEFAULT '[]',
+    quality_score INTEGER NOT NULL DEFAULT 0,
+    source_plugin TEXT NOT NULL DEFAULT 'builtin',
+    published_at  TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    UNIQUE(canonical_key, uri)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sniff_ck ON sniff_resources(canonical_key, quality_score DESC);
+
+CREATE TABLE IF NOT EXISTS plugin_registry (
+    plugin_id     TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    version       TEXT NOT NULL DEFAULT '0.1.0',
+    slot          TEXT NOT NULL, -- sources | scrapers | enrichers | actions | automations | themes_widgets
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    source_type   TEXT NOT NULL DEFAULT 'local', -- local | builtin_example | repo
+    source_path   TEXT NOT NULL DEFAULT '',
+    manifest_json TEXT NOT NULL DEFAULT '{}',
+    config_json   TEXT NOT NULL DEFAULT '{}',
+    status        TEXT NOT NULL DEFAULT 'loaded', -- loaded | disabled | error
+    last_error    TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shorts_feedback (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    heat_level    INTEGER NOT NULL DEFAULT 2,
+    action        TEXT NOT NULL, -- skip_fast | complete | like | jump_full
+    watch_ms      INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS organize_policies (
+    library_key        TEXT PRIMARY KEY,
+    enabled            INTEGER NOT NULL DEFAULT 0, -- Master safety switch: strictly OFF by default
+    preset             TEXT NOT NULL DEFAULT 'flat_number', -- flat_number | actor_hierarchy | custom
+    template           TEXT NOT NULL DEFAULT '{number}/{number}{version_suffix}{disc_part}',
+    mode               TEXT NOT NULL DEFAULT 'move', -- move | hardlink | copy | symlink
+    conflict_policy    TEXT NOT NULL DEFAULT 'skip', -- skip | dedupe_suffix | quality_compare
+    write_nfo          INTEGER NOT NULL DEFAULT 0,
+    write_images       INTEGER NOT NULL DEFAULT 0,
+    auto_on_tier0      INTEGER NOT NULL DEFAULT 0,
+    cleanup_empty_dirs INTEGER NOT NULL DEFAULT 1,
+    target_root        TEXT NOT NULL DEFAULT '',
+    updated_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS organize_ledger (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id           TEXT NOT NULL,
+    library_key        TEXT NOT NULL,
+    canonical_key      TEXT NOT NULL,
+    source_id          INTEGER NOT NULL DEFAULT 0,
+    src_path           TEXT NOT NULL,
+    dst_path           TEXT NOT NULL,
+    sidecars_json      TEXT NOT NULL DEFAULT '[]', -- [{src, dst}]
+    created_files_json TEXT NOT NULL DEFAULT '[]', -- [path] (e.g. generated .nfo / poster.jpg)
+    mode               TEXT NOT NULL DEFAULT 'move',
+    status             TEXT NOT NULL DEFAULT 'applied', -- applied | rolled_back | failed
+    error              TEXT NOT NULL DEFAULT '',
+    executed_at        TEXT NOT NULL,
+    rolled_back_at     TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_organize_ledger_batch ON organize_ledger(batch_id, id DESC);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
@@ -789,4 +947,5 @@ CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
 
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
+    (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
 ]

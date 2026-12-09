@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "avera-server"
-version = "0.2.0"
+version = "0.3.0"
 description = "AVera unified private media management and AI curation brain"
 readme = "AGENTS.md"
 license = { text = "MIT" }

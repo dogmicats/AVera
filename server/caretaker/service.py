@@ -1,0 +1,643 @@
+"""Library Caretaker: 6 Built-In Autonomous Services, 4-State SLA Watchdog, Digest Card & External Heartbeat."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from pathlib import Path
+from typing import Any
+
+from server.ai.palette import PaletteService
+from server.ai.subtitles import SubtitlePlotService
+from server.ai.vision import VisionIntelligenceService
+from server.db.connection import DatabaseManager, utc_now_iso
+from server.scraper.engine import sanitize_diagnostics
+from server.scraper.quality import QualityVersionManager
+from server.scraper.rule_packs import RulePackManager
+from server.scraper.translator import MetadataTranslator
+
+BUILTIN_CARETAKER_JOBS: list[dict[str, Any]] = [
+    {
+        "job_id": "subtitle_backfill",
+        "name": "字幕自动补全",
+        "description": "巡检本地同目录外挂字幕与缓存字幕，自动区分硬字幕分析模式，不改动原盘文件。",
+        "schedule_mode": "night_only",
+        "sla_minutes": 1440,
+        "fix_hint": "检查媒体目录只读权限或上传对应外挂字幕。",
+    },
+    {
+        "job_id": "metadata_enrich",
+        "name": "元数据闲时丰满与补译",
+        "description": "清点完整度账本中的 Tier 1/2 缺口与待补译日文标题，遵守每日预算天花板。",
+        "schedule_mode": "night_only",
+        "sla_minutes": 1440,
+        "fix_hint": "在「网络与路径」测通刮削代理，或在「洗版与补译」检查 AI 预算与密钥。",
+    },
+    {
+        "job_id": "cover_polish",
+        "name": "视觉封面精修",
+        "description": "检出缺失本地竖版裁图或占位图的影片并保护所有已加锁封面不被覆盖。",
+        "schedule_mode": "manual",
+        "sla_minutes": 2880,
+        "fix_hint": "检查本地原图是否存在，或使用「立即刮削」重新拉取高清封面。",
+    },
+    {
+        "job_id": "actor_dedupe",
+        "name": "演员实体无损归并",
+        "description": "按最新规则包别名表扫描疑似简繁/日文分裂的同人异名演员，生成可逆合并预览。",
+        "schedule_mode": "manual",
+        "sla_minutes": 2880,
+        "fix_hint": "在管家次级页面一键审批合并即可，过程完全可逆。",
+    },
+    {
+        "job_id": "quality_scan",
+        "name": "库内洗版与冗余评估",
+        "description": "自动识别同片低画质旧版并估算可释放空间（仅扫描评估，删旧版强制二次确认）。",
+        "schedule_mode": "night_only",
+        "sla_minutes": 1440,
+        "fix_hint": "前往「洗版与补译」确认后移入同卷原子回收站，或一键导出待删清单。",
+    },
+    {
+        "job_id": "ai_warmup",
+        "name": "AI 体验资产预热",
+        "description": "按克制策略为新入库影片预提取 OKLCH 动态氛围色卡与剧照视觉特征。",
+        "schedule_mode": "immediate",
+        "sla_minutes": 1440,
+        "fix_hint": "检查本地封面文件可读性，按需手动触发一次预热。",
+        "default_enabled": True,
+    },
+    {
+        "job_id": "file_organizer",
+        "name": "本地文件规范整理（可选）",
+        "description": "按媒体库命名模板执行刮削后目录移动/硬链、伴生字幕联动搬迁与 NFO/图片写回（默认关闭，强制干跑预览并支持一键撤销）。",
+        "schedule_mode": "manual",
+        "sla_minutes": 2880,
+        "fix_hint": "在下方「本地文件规范整理」中先开启目标库总闸并执行干跑预览。",
+        "default_enabled": False,
+    },
+]
+
+
+def _parse_iso(ts: str) -> dt.datetime | None:
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+class CaretakerService:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        rules: RulePackManager,
+        quality: QualityVersionManager,
+        translator: MetadataTranslator,
+        palettes: PaletteService,
+        subtitles: SubtitlePlotService,
+        vision: VisionIntelligenceService,
+        organizer: Any | None = None,
+        event_emitter: Any | None = None,
+    ) -> None:
+        self.db = db
+        self.rules = rules
+        self.quality = quality
+        self.translator = translator
+        self.palettes = palettes
+        self.subtitles = subtitles
+        self.vision = vision
+        self.organizer = organizer
+        self.event_emitter = event_emitter
+        self._seed_jobs()
+
+    def _seed_jobs(self) -> None:
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            for j in BUILTIN_CARETAKER_JOBS:
+                uconn.execute(
+                    "INSERT OR IGNORE INTO caretaker_jobs("
+                    "job_id, name, category, description, enabled, schedule_mode, sla_minutes, "
+                    "state, consecutive_failures, fix_hint, updated_at"
+                    ") VALUES(?,?, 'builtin', ?, ?, ?, ?, 'healthy', 0, ?, ?)",
+                    (
+                        j["job_id"],
+                        j["name"],
+                        j["description"],
+                        1 if j.get("default_enabled", True) else 0,
+                        j["schedule_mode"],
+                        j["sla_minutes"],
+                        j["fix_hint"],
+                        now,
+                    ),
+                )
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        self.evaluate_sla_watchdog()
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT * FROM caretaker_jobs ORDER BY CASE category WHEN 'builtin' THEN 0 ELSE 1 END, job_id ASC"
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["enabled"] = bool(d["enabled"])
+            d["stats"] = json.loads(d.pop("stats_json", "{}") or "{}")
+            out.append(d)
+        return out
+
+    def update_job_config(
+        self,
+        job_id: str,
+        *,
+        enabled: bool | None = None,
+        schedule_mode: str | None = None,
+        sla_minutes: int | None = None,
+    ) -> dict[str, Any]:
+        updates: list[str] = []
+        params: list[Any] = []
+        if enabled is not None:
+            updates.append("enabled = ?")
+            params.append(1 if enabled else 0)
+        if schedule_mode is not None:
+            if schedule_mode not in ("immediate", "night_only", "manual"):
+                raise ValueError("schedule_mode 仅支持 immediate / night_only / manual")
+            updates.append("schedule_mode = ?")
+            params.append(schedule_mode)
+        if sla_minutes is not None:
+            updates.append("sla_minutes = ?")
+            params.append(max(1, int(sla_minutes)))
+        if not updates:
+            return {"ok": True, "job_id": job_id}
+        updates.append("updated_at = ?")
+        params.extend([utc_now_iso(), job_id])
+        with self.db.user_db() as uconn:
+            cur = uconn.execute(f"UPDATE caretaker_jobs SET {', '.join(updates)} WHERE job_id = ?", tuple(params))
+            if cur.rowcount == 0:
+                raise FileNotFoundError(f"自治任务 {job_id} 不存在")
+        return {"ok": True, "job_id": job_id}
+
+    def scan_actor_dedupe_candidates(self) -> list[dict[str, Any]]:
+        amap = self.rules.actor_alias_map()
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute("SELECT id, canonical_name, aliases_json FROM actors ORDER BY id ASC").fetchall()
+        by_target: dict[str, list[str]] = {}
+        for r in rows:
+            nm = str(r["canonical_name"])
+            target = amap.get(nm.lower(), nm)
+            by_target.setdefault(target, []).append(nm)
+        return [
+            {"target": target, "duplicates": [n for n in names if n != target], "total_variants": len(names)}
+            for target, names in by_target.items()
+            if len(names) > 1
+        ]
+
+    def merge_actor_duplicates(self, source_name: str, target_name: str) -> dict[str, Any]:
+        """Reversible lossless actor merge updating catalog_items.actors_json & aliases_json."""
+        src = source_name.strip()
+        dst = target_name.strip()
+        if not src or not dst or src == dst:
+            raise ValueError("源演员名与目标演员名无效")
+        now = utc_now_iso()
+        updated_films = 0
+        with self.db.catalog_db() as cconn:
+            films = cconn.execute(
+                "SELECT id, actors_json FROM catalog_items WHERE actors_json LIKE ?",
+                (f'%"{src}"%',),
+            ).fetchall()
+            for f in films:
+                acts = json.loads(f["actors_json"] or "[]")
+                new_acts = list(dict.fromkeys(dst if a == src else a for a in acts))
+                if new_acts != acts:
+                    cconn.execute(
+                        "UPDATE catalog_items SET actors_json = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(new_acts, ensure_ascii=False), now, f["id"]),
+                    )
+                    updated_films += 1
+            cconn.execute("INSERT OR IGNORE INTO actors(canonical_name, updated_at) VALUES(?,?)", (dst, now))
+            trow = cconn.execute("SELECT id, aliases_json FROM actors WHERE canonical_name = ?", (dst,)).fetchone()
+            if trow:
+                aliases = set(json.loads(trow["aliases_json"] or "[]"))
+                aliases.add(src)
+                cconn.execute(
+                    "UPDATE actors SET aliases_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(sorted(aliases), ensure_ascii=False), now, trow["id"]),
+                )
+            cconn.execute("DELETE FROM actors WHERE canonical_name = ?", (src,))
+        return {"ok": True, "merged": src, "into": dst, "updated_films": updated_films}
+
+    def run_job(self, job_id: str) -> dict[str, Any]:
+        started = utc_now_iso()
+        affected = 0
+        details: list[dict[str, Any]] = []
+        summary = ""
+        stats: dict[str, Any] = {}
+
+        if job_id == "subtitle_backfill":
+            with self.db.catalog_db() as cconn:
+                cks = [r["canonical_key"] for r in cconn.execute("SELECT canonical_key FROM catalog_items LIMIT 100").fetchall()]
+            found_n = 0
+            for ck in cks:
+                subs = self.subtitles.discover_subtitles(ck)
+                if subs:
+                    found_n += 1
+                    details.append({"canonical_key": ck, "subtitles": len(subs)})
+            affected = found_n
+            summary = f"巡检 {len(cks)} 部影片，已关联可用字幕 {found_n} 部"
+            stats = {"checked": len(cks), "with_subtitles": found_n}
+
+        elif job_id == "metadata_enrich":
+            cands = self.translator.scan_candidates(limit=50)
+            with self.db.catalog_db() as cconn:
+                pending_t1 = int(
+                    cconn.execute("SELECT COUNT(*) FROM item_completeness WHERE tier1_json LIKE '%pending_enrich%'").fetchone()[0]
+                )
+            affected = len(cands) + pending_t1
+            summary = f"发现 {pending_t1} 部待补元数据缺口 · {len(cands)} 部待补译日文项"
+            stats = {"pending_enrich": pending_t1, "pending_translate": len(cands)}
+            details = cands[:10]
+
+        elif job_id == "cover_polish":
+            with self.db.catalog_db() as cconn:
+                rows = cconn.execute(
+                    "SELECT canonical_key, poster_path, locked_fields_json FROM catalog_items ORDER BY id DESC LIMIT 100"
+                ).fetchall()
+            local_ok = 0
+            needs_polish = 0
+            for r in rows:
+                p = str(r["poster_path"] or "")
+                if p and not p.startswith(("http://", "https://")) and Path(p).is_file():
+                    local_ok += 1
+                else:
+                    needs_polish += 1
+                    details.append({"canonical_key": r["canonical_key"], "status": "missing_local_crop"})
+            affected = local_ok
+            summary = f"已就绪高清本地竖版海报 {local_ok} 张，待补本地精修 {needs_polish} 张"
+            stats = {"local_ok": local_ok, "needs_polish": needs_polish}
+
+        elif job_id == "actor_dedupe":
+            cands = self.scan_actor_dedupe_candidates()
+            affected = len(cands)
+            summary = f"扫描演员库：发现 {len(cands)} 组可一键归并的异名演员" if cands else "演员实体整洁，暂未发现分裂异名"
+            stats = {"candidate_groups": len(cands)}
+            details = cands[:10]
+
+        elif job_id == "quality_scan":
+            scan = self.quality.scan_redundant_versions()
+            affected = int(scan["duplicate_groups"])
+            summary = (
+                f"发现 {scan['duplicate_groups']} 组冗余旧版，可安全释放 {scan['reclaimable_gb']} GB"
+                if scan["duplicate_groups"]
+                else "片库版本整洁，暂无冗余旧版"
+            )
+            stats = {"duplicate_groups": scan["duplicate_groups"], "reclaimable_gb": scan["reclaimable_gb"]}
+            details = [{"canonical_key": g["canonical_key"], "reclaimable_bytes": g["reclaimable_bytes"]} for g in scan["groups"][:10]]
+
+        elif job_id == "ai_warmup":
+            w_pal = self.palettes.warm_missing(limit=40)
+            with self.db.catalog_db() as cconn:
+                cks = [r["canonical_key"] for r in cconn.execute("SELECT canonical_key FROM catalog_items ORDER BY id DESC LIMIT 40").fetchall()]
+            stills_n = 0
+            for ck in cks:
+                res = self.vision.index_item_stills(ck)
+                stills_n += int(res.get("indexed") or 0)
+            affected = int(w_pal["warmed"]) + stills_n
+            summary = f"预热 {w_pal['warmed']} 部动态氛围色卡 · 索引 {stills_n} 张剧照视觉特征"
+            stats = {"palettes_warmed": w_pal["warmed"], "stills_indexed": stills_n}
+
+        elif job_id == "file_organizer":
+            if not self.organizer:
+                summary = "本地文件整理服务未初始化"
+            else:
+                enabled_libs = [p for p in self.organizer.list_policies() if p["enabled"] and p["eligible"]]
+                if not enabled_libs:
+                    summary = "暂无开启本地整理的媒体库（严格遵循默认只读托管安全总闸）"
+                    stats = {"enabled_libraries": 0, "ready_files": 0}
+                else:
+                    ready_total = 0
+                    conflicts_total = 0
+                    for pol in enabled_libs:
+                        prev = self.organizer.preview_batch(pol["library_key"], limit=100)
+                        ready_total += int(prev["summary"]["ready"])
+                        conflicts_total += int(prev["summary"]["conflict"])
+                        details.append({
+                            "library_key": pol["library_key"],
+                            "ready": prev["summary"]["ready"],
+                            "conflicts": prev["summary"]["conflict"],
+                            "can_execute": prev["can_execute"],
+                        })
+                    affected = ready_total
+                    summary = f"已干跑预检 {len(enabled_libs)} 个已授权库：待规范整理 {ready_total} 部，冲突跳过 {conflicts_total} 部（需人工确认后执行）"
+                    stats = {"enabled_libraries": len(enabled_libs), "ready_files": ready_total, "conflicts": conflicts_total}
+
+        else:
+            raise FileNotFoundError(f"不支持立即运行未知任务：{job_id}")
+
+        finished = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO caretaker_runs(job_id, status, summary, affected_n, details_json, started_at, finished_at) "
+                "VALUES(?, 'ok', ?, ?, ?, ?, ?)",
+                (job_id, summary, affected, json.dumps(details, ensure_ascii=False), started, finished),
+            )
+            uconn.execute(
+                "UPDATE caretaker_jobs SET state='healthy', consecutive_failures=0, last_run_at=?, last_ok_at=?, "
+                "last_summary=?, last_error='', stats_json=?, webhook_notified_at='', updated_at=? WHERE job_id = ?",
+                (finished, finished, summary, json.dumps(stats, ensure_ascii=False), finished, job_id),
+            )
+            uconn.execute(
+                "UPDATE caretaker_incidents SET status='resolved', updated_at=? WHERE job_id=? AND status='open'",
+                (finished, job_id),
+            )
+
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "summary": summary,
+            "affected_n": affected,
+            "stats": stats,
+            "details": details[:10],
+            "finished_at": finished,
+        }
+
+    def record_external_heartbeat(
+        self,
+        *,
+        job_id: str,
+        name: str = "",
+        status: str = "ok",
+        summary: str = "",
+        sla_minutes: int = 360,
+        fix_hint: str = "",
+        error: str = "",
+    ) -> dict[str, Any]:
+        """External script workshop heartbeat intake (DESIGN_CARETAKER_ECOSYSTEM.md §5.3)."""
+        jid = job_id.strip()
+        if not jid:
+            raise ValueError("job_id 不能为空")
+        now = utc_now_iso()
+        ok_like = status.lower() in ("ok", "healthy", "success")
+        state = "healthy" if ok_like else ("degraded" if status.lower() == "degraded" else "needs_attention")
+
+        with self.db.user_db() as uconn:
+            ex = uconn.execute("SELECT consecutive_failures FROM caretaker_jobs WHERE job_id = ?", (jid,)).fetchone()
+            fails = 0 if ok_like else (int(ex["consecutive_failures"]) + 1 if ex else 1)
+            if fails >= 3 and not ok_like:
+                state = "stalled"
+            uconn.execute(
+                "INSERT INTO caretaker_jobs("
+                "job_id, name, category, description, enabled, schedule_mode, sla_minutes, "
+                "state, consecutive_failures, last_run_at, last_ok_at, last_summary, last_error, fix_hint, updated_at"
+                ") VALUES(?, ?, 'external', '外部接入脚本心跳任务', 1, 'immediate', ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(job_id) DO UPDATE SET "
+                "name=CASE WHEN excluded.name != '' THEN excluded.name ELSE caretaker_jobs.name END, "
+                "sla_minutes=excluded.sla_minutes, state=excluded.state, "
+                "consecutive_failures=excluded.consecutive_failures, last_run_at=excluded.last_run_at, "
+                "last_ok_at=CASE WHEN excluded.last_ok_at != '' THEN excluded.last_ok_at ELSE caretaker_jobs.last_ok_at END, "
+                "last_summary=excluded.last_summary, last_error=excluded.last_error, "
+                "fix_hint=CASE WHEN excluded.fix_hint != '' THEN excluded.fix_hint ELSE caretaker_jobs.fix_hint END, "
+                "updated_at=excluded.updated_at",
+                (
+                    jid,
+                    name or jid,
+                    max(1, int(sla_minutes)),
+                    state,
+                    fails,
+                    now,
+                    now if ok_like else "",
+                    summary or ("运行正常" if ok_like else "外部任务上报异常"),
+                    error if not ok_like else "",
+                    fix_hint or "检查外部脚本日志与网络出口配置。",
+                    now,
+                ),
+            )
+            uconn.execute(
+                "INSERT INTO caretaker_runs(job_id, status, summary, affected_n, details_json, started_at, finished_at) "
+                "VALUES(?, ?, ?, 0, '[]', ?, ?)",
+                (jid, "ok" if ok_like else "failed", summary or error, now, now),
+            )
+            pending_alert: dict[str, Any] | None = None
+            if ok_like:
+                uconn.execute(
+                    "UPDATE caretaker_jobs SET webhook_notified_at='' WHERE job_id=?",
+                    (jid,),
+                )
+                uconn.execute(
+                    "UPDATE caretaker_incidents SET status='resolved', updated_at=? WHERE job_id=? AND status='open'",
+                    (now, jid),
+                )
+            else:
+                inc_id = self._upsert_incident(
+                    uconn,
+                    job_id=jid,
+                    severity=state,
+                    title=f"外部任务「{name or jid}」异常（连续失败 {fails} 次）",
+                    reason_human=error or summary or "外部脚本上报执行失败",
+                    impact_scope="仅影响该外部自动化链路，不影响 AVera 核心片库与播片。",
+                    fix_hint=fix_hint or "检查外部脚本凭据或通过 MCP 交由 AI 排查。",
+                    diagnostics={"job_id": jid, "status": status, "error": error, "consecutive_failures": fails},
+                )
+                if self._should_notify(uconn, jid, dt.datetime.now(dt.timezone.utc)):
+                    uconn.execute(
+                        "UPDATE caretaker_jobs SET webhook_notified_at=? WHERE job_id=?",
+                        (now, jid),
+                    )
+                    pending_alert = {
+                        "incident_id": inc_id,
+                        "job_id": jid,
+                        "job_name": name or jid,
+                        "severity": state,
+                        "title": sanitize_diagnostics(f"外部任务「{name or jid}」异常（连续失败 {fails} 次）"),
+                        "reason_human": sanitize_diagnostics(error or summary or "外部脚本上报执行失败"),
+                        "fix_hint": fix_hint or "检查外部脚本凭据或通过 MCP 交由 AI 排查。",
+                        "occurred_at": now,
+                    }
+
+        if pending_alert and callable(self.event_emitter):
+            self.event_emitter("on_caretaker_alert", pending_alert)
+
+        return {"ok": True, "job_id": jid, "state": state, "recorded_at": now}
+
+    def _should_notify(self, uconn, job_id: str, ref: dt.datetime, *, cooldown_minutes: int = 60) -> bool:
+        """Deduplicate outgoing alerts per job within cooldown_minutes (reset upon healthy recovery)."""
+        row = uconn.execute(
+            "SELECT webhook_notified_at FROM caretaker_jobs WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        if not row or not row["webhook_notified_at"]:
+            return True
+        prev = _parse_iso(row["webhook_notified_at"])
+        if prev is None:
+            return True
+        return (ref - prev).total_seconds() >= cooldown_minutes * 60
+
+    def _upsert_incident(
+        self,
+        uconn,
+        *,
+        job_id: str,
+        severity: str,
+        title: str,
+        reason_human: str,
+        impact_scope: str,
+        fix_hint: str,
+        diagnostics: dict[str, Any],
+    ) -> int:
+        now = utc_now_iso()
+        safe_diag = sanitize_diagnostics(diagnostics)
+        fixes = [
+            {"action": "fix_hint", "label": fix_hint},
+            {"action": "mcp_handoff", "label": "复制脱敏诊断包 / 通过 MCP 交给 AI 排查"},
+        ]
+        existing = uconn.execute(
+            "SELECT id FROM caretaker_incidents WHERE job_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        if existing:
+            uconn.execute(
+                "UPDATE caretaker_incidents SET severity=?, title=?, reason_human=?, diagnostics_json=?, updated_at=? WHERE id=?",
+                (severity, title, reason_human, json.dumps(safe_diag, ensure_ascii=False), now, existing["id"]),
+            )
+            return int(existing["id"])
+        cur = uconn.execute(
+            "INSERT INTO caretaker_incidents(job_id, severity, title, reason_human, impact_scope, actionable_fixes, diagnostics_json, status, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,'open',?,?)",
+            (
+                job_id,
+                severity,
+                title,
+                reason_human,
+                impact_scope,
+                json.dumps(fixes, ensure_ascii=False),
+                json.dumps(safe_diag, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        return int(cur.lastrowid)
+
+    def evaluate_sla_watchdog(self, *, now_dt: dt.datetime | None = None) -> list[dict[str, Any]]:
+        """Check all enabled jobs against their SLA window, escalate stalled jobs & emit deduplicated alerts."""
+        ref = now_dt or dt.datetime.now(dt.timezone.utc)
+        ref_iso = ref.isoformat().replace("+00:00", "Z")
+        escalated: list[dict[str, Any]] = []
+        alerts_to_emit: list[dict[str, Any]] = []
+        with self.db.user_db() as uconn:
+            jobs = uconn.execute(
+                "SELECT * FROM caretaker_jobs WHERE enabled = 1 AND schedule_mode != 'manual'"
+            ).fetchall()
+            for j in jobs:
+                last_ok = _parse_iso(j["last_ok_at"])
+                if last_ok is None:
+                    continue
+                age_min = (ref - last_ok).total_seconds() / 60.0
+                sla = int(j["sla_minutes"] or 1440)
+                if age_min > sla:
+                    uconn.execute(
+                        "UPDATE caretaker_jobs SET state='stalled', updated_at=? WHERE job_id=?",
+                        (ref_iso, j["job_id"]),
+                    )
+                    title = f"任务「{j['name']}」已超时未报心跳（超过 SLA {sla} 分钟）"
+                    reason = f"上次成功时间为 {j['last_ok_at']}，已滞后约 {int(age_min)} 分钟。"
+                    inc_id = self._upsert_incident(
+                        uconn,
+                        job_id=j["job_id"],
+                        severity="stalled",
+                        title=title,
+                        reason_human=reason,
+                        impact_scope="该项后台维护已停滞，请检查调度进程或网络出口。",
+                        fix_hint=j["fix_hint"] or "手动触发运行一次或通过 MCP 排查。",
+                        diagnostics={"job_id": j["job_id"], "last_ok_at": j["last_ok_at"], "age_minutes": round(age_min, 1), "sla_minutes": sla},
+                    )
+                    notified = False
+                    if self._should_notify(uconn, j["job_id"], ref):
+                        uconn.execute(
+                            "UPDATE caretaker_jobs SET webhook_notified_at=? WHERE job_id=?",
+                            (ref_iso, j["job_id"]),
+                        )
+                        notified = True
+                        alerts_to_emit.append({
+                            "incident_id": inc_id,
+                            "job_id": j["job_id"],
+                            "job_name": j["name"],
+                            "severity": "stalled",
+                            "title": sanitize_diagnostics(title),
+                            "reason_human": sanitize_diagnostics(reason),
+                            "fix_hint": j["fix_hint"] or "手动触发运行一次或通过 MCP 排查。",
+                            "age_minutes": round(age_min, 1),
+                            "sla_minutes": sla,
+                            "occurred_at": ref_iso,
+                        })
+                    escalated.append({
+                        "job_id": j["job_id"],
+                        "incident_id": inc_id,
+                        "age_minutes": round(age_min, 1),
+                        "alert_emitted": notified,
+                    })
+
+        if alerts_to_emit and callable(self.event_emitter):
+            for payload in alerts_to_emit:
+                self.event_emitter("on_caretaker_alert", payload)
+        return escalated
+
+    def get_sanitized_incident(self, incident_id: int) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            row = uconn.execute("SELECT * FROM caretaker_incidents WHERE id = ?", (incident_id,)).fetchone()
+        if not row:
+            raise FileNotFoundError(f"故障记录 #{incident_id} 不存在")
+        return {
+            "bundle_format": "avera.caretaker.incident.v1",
+            "generated_at": utc_now_iso(),
+            "incident_id": int(row["id"]),
+            "job_id": row["job_id"],
+            "severity": row["severity"],
+            "title": sanitize_diagnostics(row["title"]),
+            "reason_human": sanitize_diagnostics(row["reason_human"]),
+            "impact_scope": sanitize_diagnostics(row["impact_scope"]),
+            "actionable_fixes": sanitize_diagnostics(json.loads(row["actionable_fixes"] or "[]")),
+            "diagnostics": sanitize_diagnostics(json.loads(row["diagnostics_json"] or "{}")),
+            "mcp_hint": "可直接发给连接了 AVera MCP 的 AI 助手，执行诊断与配置自愈。",
+        }
+
+    def get_digest(self) -> dict[str, Any]:
+        """Calm Caretaker Digest Card + detail runs + open incidents (DESIGN_CARETAKER_ECOSYSTEM.md §1.3)."""
+        jobs = self.list_jobs()
+        with self.db.user_db() as uconn:
+            runs = [
+                dict(r)
+                for r in uconn.execute("SELECT * FROM caretaker_runs ORDER BY id DESC LIMIT 12").fetchall()
+            ]
+            incidents = [
+                dict(r)
+                for r in uconn.execute(
+                    "SELECT * FROM caretaker_incidents WHERE status = 'open' ORDER BY id DESC LIMIT 20"
+                ).fetchall()
+            ]
+        for inc in incidents:
+            inc["actionable_fixes"] = json.loads(inc.pop("actionable_fixes", "[]") or "[]")
+            inc["diagnostics"] = json.loads(inc.pop("diagnostics_json", "{}") or "{}")
+
+        with self.db.catalog_db() as cconn:
+            open_triage = int(
+                cconn.execute("SELECT COUNT(*) FROM scrape_triage_inbox WHERE status IN ('red', 'yellow')").fetchone()[0]
+            )
+
+        highlights = [j["last_summary"] for j in jobs if j["last_summary"] and j["state"] == "healthy"][:3]
+        attention_n = len(incidents) + open_triage
+        if highlights:
+            headline = f"最近自治成果：{' · '.join(highlights)}"
+        else:
+            headline = "片库自治管家已就位，点下方任意服务即可立即巡检或按夜间时间窗自动守护。"
+        if attention_n > 0:
+            headline += f"；另有 {attention_n} 项存疑待你确认 ›"
+
+        return {
+            "ok": True,
+            "headline": headline,
+            "healthy_jobs": sum(1 for j in jobs if j["state"] == "healthy"),
+            "total_jobs": len(jobs),
+            "open_incidents_count": len(incidents),
+            "open_triage_count": open_triage,
+            "jobs": jobs,
+            "recent_runs": runs,
+            "open_incidents": incidents,
+        }

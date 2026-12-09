@@ -352,17 +352,23 @@ class ScraperEngine:
             ck, use_cache=use_cache, only_sources=only_sources
         )
         if not records:
-            blocked_any = any("403" in e or "429" in e or "Cloudflare" in e or "熔断" in e for e in errors.values())
-            reason_code = "SOURCES_BLOCKED" if blocked_any else "ALL_SOURCES_MISS"
-            reason_human = (
-                f"所有可用数据源均被风控拦截或处于熔断冷却，暂未查到 {ck}。"
-                if blocked_any
-                else f"所有数据源均未查到番号 {ck}（可能番号拼写有误或属于冷门非标作品）。"
-            )
+            healthy_miss_sources = [sid for sid, err in errors.items() if err == "未命中该番号"]
+            blocked_sources = [
+                sid for sid, err in errors.items()
+                if any(k in err for k in ("403", "429", "Cloudflare", "熔断", "network error", "timed out"))
+            ]
+            # Only classify as SOURCES_BLOCKED when NO healthy source completed a normal lookup
+            if blocked_sources and not healthy_miss_sources:
+                reason_code = "SOURCES_BLOCKED"
+                reason_human = f"全部可用数据源均被风控拦截或处于熔断冷却，暂未查到 {ck}。"
+            else:
+                reason_code = "ALL_SOURCES_MISS"
+                checked_note = f"（已正常查询 {len(healthy_miss_sources)} 个活源均无此片）" if healthy_miss_sources else ""
+                reason_human = f"线上数据源未收录番号 {ck}{checked_note}，可能为片商跳号、拼写有误或冷门非标作品。"
             fixes = [
-                {"action": "manual_number", "label": "修改番号或粘贴站点链接重新识别"},
-                {"action": "test_proxy", "label": "检查并测通海外代理出口"},
+                {"action": "manual_number", "label": "核对并修改正确番号重新识别"},
                 {"action": "mark_non_standard", "label": "标记为无番号 / 私藏内容"},
+                {"action": "test_proxy", "label": "检查并测通海外代理出口"},
             ]
             res_triage = self._record_triage(
                 file_path=file_path or ck,
@@ -617,7 +623,8 @@ def sanitize_diagnostics(obj: Any) -> Any:
     if isinstance(obj, str):
         import re
         s = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9_\-.=]{12,}", r"\1<REDACTED>", obj)
-        s = re.sub(r"\bsk-[A-Za-z0-9]{16,}\b", "<REDACTED>", s)
+        s = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "<REDACTED>", s)
+        s = re.sub(r"(?i)\b(token|api_key|apikey|password|passwd|secret|cookie)\s*[:=]\s*[^\s,;\"']+", r"\1=<REDACTED>", s)
         s = re.sub(r"://([^:@/\s]+):([^@/\s]+)@", r"://\1:<REDACTED>@", s)
         return s
     return obj

@@ -52,6 +52,20 @@ CHECKS: list[tuple[str, str, bool, str, list[str]]] = [
     ("m2_recycle_bin", "full", True, "/api/v1/quality/recycle-bin", ["items", "total"]),
     ("m2_llm_usage", "core", True, "/api/v1/llm/usage", ["paused", "today_light_pool", "today_backfill_pool"]),
     ("m2_translate_plan", "full", True, "/api/v1/translate/plan", ["candidates", "total"]),
+    ("m3_caretaker_digest", "core", True, "/api/v1/caretaker/digest", ["ok", "headline", "jobs", "open_incidents"]),
+    ("m3_pool_items", "core", True, "/api/v1/pool/items", ["ok", "items", "total", "counts"]),
+    ("m3_pool_tombstones", "full", True, "/api/v1/pool/tombstones", ["ok", "items", "total"]),
+    ("m3_visual_channels", "core", True, "/api/v1/ai/visual-channels", ["ok", "items"]),
+    ("m3_contrast_blindbox", "full", True, "/api/v1/ai/contrast-blindbox", ["ok", "items"]),
+    ("m3_ai_taste", "full", True, "/api/v1/ai/taste", ["ok", "plot_axis", "visual_axis"]),
+    ("m3_search_smart", "core", True, "/api/v1/search/smart?q=%E4%B8%89%E4%B8%8A", ["ok", "films", "total"]),
+    ("m3_actor_radar", "full", True, "/api/v1/radar", ["ok", "follows", "regular_items", "folded_compilations"]),
+    ("m3_shorts_feed", "core", True, "/api/v1/shorts/feed", ["ok", "show_heat_ui", "items"]),
+    ("m3_plugins", "core", True, "/api/v1/plugins", ["ok", "items", "summary"]),
+    ("m3_mcp_info", "core", False, "/mcp/info", ["ok", "endpoint", "scopes", "tools_count"]),
+    ("m3_userscript", "full", False, "/userscript/avera-companion.user.js", []),
+    ("m3_organizer_policies", "core", True, "/api/v1/organizer/policies", ["ok", "items"]),
+    ("m3_organizer_ledger", "full", True, "/api/v1/organizer/ledger", ["ok", "items"]),
 ]
 
 

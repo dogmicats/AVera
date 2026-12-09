@@ -1,0 +1,27 @@
+{
+  "id": "ok_rating",
+  "name": "一眼过 / OK 快捷评分（外部插件示例）",
+  "version": "1.0.0",
+  "slot": "actions",
+  "description": "承接旧版私有 ok_films 习惯：一键把影片标为「OK 过关」并同步五星评分，零侵入核心代码。",
+  "author": "AVera Community",
+  "entry": "plugin.py",
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "default_stars": {
+        "type": "integer",
+        "title": "标记 OK 时同步星级（1-5）",
+        "default": 4
+      }
+    }
+  },
+  "actions": [
+    {
+      "id": "mark_ok",
+      "label": "👍 标为 OK 过关",
+      "placement": "detail"
+    }
+  ],
+  "hooks": []
+}

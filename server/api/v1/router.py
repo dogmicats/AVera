@@ -182,8 +182,13 @@ def build_v1_router() -> APIRouter:
                 "split_proxy_channels": 4,
                 "web_remux": True,
                 "legacy_migration_v3": True,
+                "caretaker_sla_watchdog": True,
+                "subscription_pool": True,
+                "mcp_server": True,
+                "ai_experience": True,
                 "sandbox_mode": ctx.settings.sandbox_mode,
             },
+            "plugins": ctx.plugins.capabilities_summary(),
             "storage": {
                 "db_dir": str(ctx.settings.db_dir),
                 "assets_dir": str(ctx.settings.assets_dir),

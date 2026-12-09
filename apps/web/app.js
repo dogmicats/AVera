@@ -151,6 +151,14 @@
       loadScraperPanel();
     } else if (target === "quality" && currentRole === "admin") {
       loadQualityPanel();
+    } else if (target === "caretaker" && currentRole === "admin") {
+      loadCaretakerPanel();
+    } else if (target === "pool") {
+      loadPoolPanel();
+    } else if (target === "ai") {
+      loadAiPanel();
+    } else if (target === "ecosystem" && currentRole === "admin") {
+      loadEcosystemPanel();
     }
   }
 
@@ -237,6 +245,15 @@
       const me = await api("/auth/me");
       csrfToken = me.csrf_token || "";
       showSignedIn(me);
+      const hashMatch = (window.location.hash || "").match(/[?&]q=([^&]+)/);
+      if (hashMatch) {
+        const qVal = decodeURIComponent(hashMatch[1]);
+        if (qVal && $("cat-search")) {
+          switchTab("libraries");
+          $("cat-search").value = qVal;
+          loadCatalog();
+        }
+      }
     } catch {
       showAuth(false);
     }
@@ -1324,11 +1341,13 @@
               body: JSON.stringify({ manual_number: val, learn_affix: chk.checked }),
             });
             const learnedN = (fres.learned_rules || []).length;
+            const learnMsg = learnedN ? `，并自动记住 ${learnedN} 条广告前后缀规则` : "";
+            const failDetail = fres.reason_human || `线上源暂未收录 ${val}（请核对番号是否存在，或先标为无番号私藏）`;
             showNotice(
               "triage-msg",
               fres.ok
-                ? `✓ 已纠偏入库（${val}）${learnedN ? `，并自动记住 ${learnedN} 条广告前后缀规则` : ""}。`
-                : `已记录前缀但线上源暂未查到 ${val}，可检查代理或先标为私藏。`,
+                ? `✓ 已纠偏入库（${val}）${learnMsg}。`
+                : `${learnedN ? `已记住 ${learnedN} 条前后缀，但` : ""}${failDetail}`,
               !fres.ok
             );
             loadScraperPanel();
@@ -1755,6 +1774,755 @@
       showNotice("qual-msg", "✓ 已导出待清理旧版清单（可在只读盘宿主机或 NAS 文件管理器对照清理）。", false);
     } catch (err) {
       showNotice("qual-msg", err.message, true);
+    }
+  });
+
+  // --- Tab 7: Library Caretaker & SLA Watchdog (M3) ---
+
+  async function loadCaretakerPanel() {
+    try {
+      const res = await api("/caretaker/digest");
+      $("ct-headline").textContent = res.headline || "自治管家就绪";
+      renderStatCards($("ct-stats"), [
+        { label: "健康任务", value: `${res.healthy_jobs} / ${res.total_jobs}` },
+        { label: "SLA 告警", value: `${res.open_incidents_count} 项` },
+        { label: "刮削待确认", value: `${res.open_triage_count} 项` },
+      ]);
+
+      const grid = $("ct-jobs-grid");
+      grid.textContent = "";
+      for (const j of res.jobs || []) {
+        const card = document.createElement("div");
+        card.className = "channel-card";
+        const hd = document.createElement("div");
+        hd.className = "channel-head";
+        const ttl = document.createElement("div");
+        ttl.innerHTML = `<div class="label-strong">${j.name}</div><div class="field-hint">${j.description || ""}</div>`;
+        const pill = document.createElement("span");
+        pill.className = "safe-pill";
+        pill.textContent = j.state === "healthy" ? "✓ 健康" : j.state === "stalled" ? "⚠ 超时停滞" : "⚡ 待关注";
+        hd.appendChild(ttl);
+        hd.appendChild(pill);
+        card.appendChild(hd);
+
+        const sum = document.createElement("div");
+        sum.className = "dim";
+        sum.style.fontSize = "12px";
+        sum.textContent = j.last_summary || "尚未运行过（点下方按钮可立即巡检一次）";
+        card.appendChild(sum);
+
+        const row = document.createElement("div");
+        row.className = "row-actions tight";
+        const sched = document.createElement("select");
+        sched.className = "glass-select";
+        sched.style.width = "135px";
+        for (const [val, label] of [["night_only", "仅夜间闲时"], ["immediate", "新入库即运行"], ["manual", "手动触发"]]) {
+          const o = document.createElement("option");
+          o.value = val;
+          o.textContent = label;
+          if (j.schedule_mode === val) o.selected = true;
+          sched.appendChild(o);
+        }
+        sched.addEventListener("change", async () => {
+          await api(`/caretaker/jobs/${encodeURIComponent(j.job_id)}`, {
+            method: "PUT",
+            body: JSON.stringify({ schedule_mode: sched.value }),
+          });
+          showNotice("ct-msg", `✓ 已将「${j.name}」时机设为 ${sched.options[sched.selectedIndex].textContent}。`, false);
+        });
+        row.appendChild(sched);
+
+        if (j.category === "builtin") {
+          const runBtn = document.createElement("button");
+          runBtn.className = "glass-btn";
+          runBtn.textContent = "▶ 立即巡检";
+          runBtn.addEventListener("click", async () => {
+            runBtn.textContent = "巡检中…";
+            try {
+              const r = await api(`/caretaker/jobs/${encodeURIComponent(j.job_id)}/run`, { method: "POST" });
+              showNotice("ct-msg", `✓ ${j.name}：${r.summary}`, false);
+              loadCaretakerPanel();
+            } catch (err) {
+              showNotice("ct-msg", err.message, true);
+              runBtn.textContent = "▶ 立即巡检";
+            }
+          });
+          row.appendChild(runBtn);
+        }
+        card.appendChild(row);
+        grid.appendChild(card);
+      }
+
+      const incWrap = $("ct-incidents-list");
+      incWrap.textContent = "";
+      const incs = res.open_incidents || [];
+      if (!incs.length) {
+        const em = document.createElement("div");
+        em.className = "empty-state";
+        em.textContent = "✓ 全部内置自治任务与外部脚本心跳均在 SLA 周期内正常运行，暂无故障告警。";
+        incWrap.appendChild(em);
+      }
+      for (const inc of incs) {
+        const box = document.createElement("div");
+        box.className = "triage-item";
+        const hd = document.createElement("div");
+        hd.className = "triage-head";
+        hd.innerHTML = `<strong>${inc.title}</strong><span class="safe-pill">${inc.severity}</span>`;
+        const desc = document.createElement("div");
+        desc.className = "dim";
+        desc.textContent = `${inc.reason_human} ｜ ${inc.impact_scope}`;
+        const actRow = document.createElement("div");
+        actRow.className = "row-actions tight";
+        const mcpBtn = document.createElement("button");
+        mcpBtn.className = "btn-primary avera-cta-primary";
+        mcpBtn.textContent = "复制脱敏诊断包 / 交由 MCP AI 排查";
+        mcpBtn.addEventListener("click", async () => {
+          const bundle = await api(`/caretaker/incidents/${inc.id}/diagnostics`);
+          try {
+            await navigator.clipboard.writeText(JSON.stringify(bundle, null, 2));
+            showNotice("ct-msg", "✓ 脱敏诊断包已复制（不含密钥/Cookie），可直接粘贴给连接了 AVera MCP 的 AI 助手。", false);
+          } catch {
+            showNotice("ct-msg", `脱敏诊断包已就绪（incident #${inc.id}）。`, false);
+          }
+        });
+        actRow.appendChild(mcpBtn);
+        box.appendChild(hd);
+        box.appendChild(desc);
+        box.appendChild(actRow);
+        incWrap.appendChild(box);
+      }
+      await loadOrganizerPanel();
+    } catch {}
+  }
+
+  let cachedOrganizerPolicies = [];
+
+  function syncOrgFormFromSelected() {
+    const key = $("org-lib-select")?.value || "";
+    const pol = cachedOrganizerPolicies.find((p) => p.library_key === key);
+    if (!pol) return;
+    $("org-preset-select").value = pol.preset || "flat_number";
+    $("org-mode-select").value = pol.mode || "move";
+    $("org-enabled").checked = !!pol.enabled;
+    $("org-write-nfo").checked = !!pol.write_nfo;
+    $("org-write-img").checked = !!pol.write_images;
+    $("btn-org-execute").classList.add("hidden");
+  }
+
+  async function loadOrganizerPanel() {
+    if (!$("org-lib-select")) return;
+    try {
+      const [pRes, lRes] = await Promise.all([api("/organizer/policies"), api("/organizer/ledger")]);
+      cachedOrganizerPolicies = pRes.items || [];
+      const sel = $("org-lib-select");
+      const prev = sel.value;
+      sel.textContent = "";
+      for (const pol of cachedOrganizerPolicies) {
+        const o = document.createElement("option");
+        o.value = pol.library_key;
+        const badge = pol.eligible ? (pol.enabled ? "已开启整理" : "默认只读关闭") : `${pol.provider}（不支持整理）`;
+        o.textContent = `${pol.library_name} — ${badge}`;
+        sel.appendChild(o);
+      }
+      if (prev && cachedOrganizerPolicies.some((p) => p.library_key === prev)) sel.value = prev;
+      syncOrgFormFromSelected();
+
+      const led = $("org-ledger-list");
+      led.textContent = "";
+      const batches = lRes.items || [];
+      if (!batches.length) {
+        const em = document.createElement("div");
+        em.className = "empty-state";
+        em.textContent = "暂无已执行整理批次（所有本地整理均需先干跑预览并确认才会执行）。";
+        led.appendChild(em);
+      }
+      for (const b of batches) {
+        const row = document.createElement("div");
+        row.className = "triage-item";
+        const hd = document.createElement("div");
+        hd.className = "triage-head";
+        hd.innerHTML = `<strong>批次 ${b.batch_id}</strong><span class="safe-pill">${b.mode} · 成功 ${b.applied_n} / 已撤销 ${b.rolled_back_n}</span>`;
+        row.appendChild(hd);
+        if (b.applied_n > 0) {
+          const act = document.createElement("div");
+          act.className = "row-actions tight";
+          const rb = document.createElement("button");
+          rb.className = "glass-btn";
+          rb.textContent = "↶ 一键撤销整批搬迁";
+          rb.addEventListener("click", async () => {
+            try {
+              const r = await api(`/organizer/batches/${encodeURIComponent(b.batch_id)}/rollback`, { method: "POST" });
+              showNotice("org-msg", `✓ 已撤销批次 ${b.batch_id}，还原 ${r.restored} 部影片路径与数据库记录。`, false);
+              loadOrganizerPanel();
+            } catch (err) {
+              showNotice("org-msg", err.message, true);
+            }
+          });
+          act.appendChild(rb);
+          row.appendChild(act);
+        }
+        led.appendChild(row);
+      }
+    } catch {}
+  }
+
+  $("org-lib-select")?.addEventListener("change", syncOrgFormFromSelected);
+
+  $("btn-org-save")?.addEventListener("click", async () => {
+    const key = $("org-lib-select").value;
+    if (!key) return;
+    try {
+      await api(`/organizer/policies/${encodeURIComponent(key)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: $("org-enabled").checked,
+          preset: $("org-preset-select").value,
+          mode: $("org-mode-select").value,
+          write_nfo: $("org-write-nfo").checked,
+          write_images: $("org-write-img").checked,
+        }),
+      });
+      showNotice("org-msg", "✓ 已保存媒体库整理策略（执行前仍须先干跑预览）。", false);
+      await loadOrganizerPanel();
+    } catch (err) {
+      showNotice("org-msg", err.message, true);
+    }
+  });
+
+  $("btn-org-preview")?.addEventListener("click", async () => {
+    const key = $("org-lib-select").value;
+    if (!key) return;
+    try {
+      const res = await api("/organizer/preview", {
+        method: "POST",
+        body: JSON.stringify({ library_key: key, limit: 100 }),
+      });
+      const sum = res.summary || {};
+      const warn = (res.block_reasons || []).length ? `（拦截提示：${res.block_reasons.join("；")}）` : "";
+      showNotice(
+        "org-msg",
+        `干跑预览完成：待整理 ${sum.ready || 0} 部 · 伴生字幕 ${sum.sidecars || 0} 条 · 已规范免搬 ${sum.already_organized || 0} 部 · 冲突跳过 ${sum.conflict || 0} 部${warn}`,
+        !res.can_execute,
+      );
+      if (res.can_execute && (sum.ready || 0) > 0) {
+        $("btn-org-execute").classList.remove("hidden");
+      } else {
+        $("btn-org-execute").classList.add("hidden");
+      }
+      const list = $("org-preview-list");
+      list.textContent = "";
+      for (const it of (res.items || []).slice(0, 12)) {
+        const box = document.createElement("div");
+        box.className = "triage-item";
+        box.innerHTML = `<div class="triage-head"><strong>${it.canonical_key}</strong><span class="safe-pill">${it.action} · 伴生 ${(it.sidecars || []).length}</span></div>` +
+          `<div class="dim" style="font-size:12px;">原：${it.src_path || "无"}<br/>新：${it.dst_path || it.reason}</div>`;
+        list.appendChild(box);
+      }
+    } catch (err) {
+      showNotice("org-msg", err.message, true);
+    }
+  });
+
+  $("btn-org-execute")?.addEventListener("click", async () => {
+    const key = $("org-lib-select").value;
+    if (!key) return;
+    try {
+      const res = await api("/organizer/execute", {
+        method: "POST",
+        body: JSON.stringify({ library_key: key, limit: 100 }),
+      });
+      showNotice(
+        "org-msg",
+        `✓ 批次 ${res.batch_id} 整理完成：移动/落地 ${res.executed} 部、伴生字幕 ${res.sidecars_moved} 条、清理空壳目录 ${res.cleaned_dirs} 个（可随时在下方一键撤销）。`,
+        false,
+      );
+      $("btn-org-execute").classList.add("hidden");
+      await loadOrganizerPanel();
+    } catch (err) {
+      showNotice("org-msg", err.message, true);
+    }
+  });
+
+  $("btn-ct-refresh").addEventListener("click", loadCaretakerPanel);
+
+  // --- Tab 8: Subscription Pool & Swipe Triage Deck (M3) ---
+
+  let currentSwipeItem = null;
+
+  async function decideSwipe(itemId, decision) {
+    try {
+      await api(`/pool/items/${itemId}/decide`, {
+        method: "POST",
+        body: JSON.stringify({ decision }),
+      });
+      const lbl = decision === "want" ? "已加入想看清单" : decision === "tombstone" ? "已写入永久墓碑不再推送" : "已暂缓";
+      showNotice("pool-msg", `✓ ${lbl}。`, false);
+      loadPoolPanel();
+    } catch (err) {
+      showNotice("pool-msg", err.message, true);
+    }
+  }
+
+  async function loadPoolPanel() {
+    try {
+      const [pRes, tRes] = await Promise.all([api("/pool/items?limit=60"), api("/pool/tombstones")]);
+      const items = pRes.items || [];
+      const counts = pRes.counts_by_state || {};
+
+      const statsEl = $("pool-stats");
+      statsEl.textContent = "";
+      for (const [k, cn] of [["new", "新片候选"], ["upgrade_available", "可洗版升级"], ["wanted", "已想看"], ["fulfilled", "已入库转正"]]) {
+        const ch = document.createElement("span");
+        ch.className = "chip";
+        ch.textContent = `${cn}：${counts[k] || 0}`;
+        statsEl.appendChild(ch);
+      }
+
+      // Swipe Deck top candidate (new or upgrade_available)
+      const deckWrap = $("swipe-deck-box");
+      deckWrap.textContent = "";
+      const swipeQueue = items.filter((x) => x.state === "new" || x.state === "upgrade_available");
+      currentSwipeItem = swipeQueue[0] || null;
+      if (!currentSwipeItem) {
+        const em = document.createElement("div");
+        em.className = "dim";
+        em.textContent = "✓ 当前没有待滑卡审阅的新片或洗版候选——可在上方粘贴推荐帖或用油猴一键导入。";
+        deckWrap.appendChild(em);
+      } else {
+        const it = currentSwipeItem;
+        const cmp = (it.payload && it.payload.compare) || null;
+        const top = document.createElement("div");
+        top.className = "triage-head";
+        top.innerHTML = `<strong style="font-size:16px;">${it.canonical_key}</strong><span class="safe-pill">${it.state === "upgrade_available" ? "⚡ 可洗版升级" : "新片候选"} · ${it.source_channel}</span>`;
+        const ttl = document.createElement("div");
+        ttl.textContent = it.title || it.canonical_key;
+        deckWrap.appendChild(top);
+        deckWrap.appendChild(ttl);
+        if (cmp && cmp.current_label) {
+          const bar = document.createElement("div");
+          bar.className = "inline-notice";
+          bar.style.margin = "4px 0";
+          bar.textContent = `版本对比：本地「${cmp.current_label}」 → 池中新版本「${cmp.incoming_label}」`;
+          deckWrap.appendChild(bar);
+        }
+        if (it.ingest_note) {
+          const note = document.createElement("div");
+          note.className = "dim";
+          note.style.fontSize = "12px";
+          note.textContent = `来源评注：${it.ingest_note}`;
+          deckWrap.appendChild(note);
+        }
+        const btns = document.createElement("div");
+        btns.className = "row-actions tight";
+        const bY = document.createElement("button");
+        bY.className = "btn-primary avera-cta-primary";
+        bY.textContent = "👍 要 (Y · 想看/洗版)";
+        bY.addEventListener("click", () => decideSwipe(it.id, "want"));
+        const bN = document.createElement("button");
+        bN.className = "glass-btn";
+        bN.textContent = "✕ 不要 (N · 进墓碑)";
+        bN.addEventListener("click", () => decideSwipe(it.id, "tombstone"));
+        const bS = document.createElement("button");
+        bS.className = "glass-btn";
+        bS.textContent = "⏸ 暂缓 (S)";
+        bS.addEventListener("click", () => decideSwipe(it.id, "defer"));
+        const bSniff = document.createElement("button");
+        bSniff.className = "glass-btn";
+        bSniff.textContent = "🔍 主动嗅探磁力";
+        bSniff.addEventListener("click", async () => {
+          bSniff.textContent = "嗅探中…";
+          try {
+            const sr = await api(`/ingest/sniff/${encodeURIComponent(it.canonical_key)}/active`, { method: "POST" });
+            showNotice(
+              "pool-msg",
+              sr.skipped_unreleased
+                ? `ℹ ${it.canonical_key} 尚未发售，已按防空跑策略跳过嗅探。`
+                : `✓ 已为 ${it.canonical_key} 主动嗅探完成，保存可用资源 ${sr.saved || 0} 条。`,
+              false,
+            );
+          } catch (err) {
+            showNotice("pool-msg", err.message, true);
+          } finally {
+            bSniff.textContent = "🔍 主动嗅探磁力";
+          }
+        });
+        btns.appendChild(bY);
+        btns.appendChild(bN);
+        btns.appendChild(bS);
+        btns.appendChild(bSniff);
+        deckWrap.appendChild(btns);
+      }
+
+      const listWrap = $("pool-list");
+      listWrap.textContent = "";
+      for (const it of items.slice(0, 12)) {
+        const row = document.createElement("div");
+        row.className = "triage-head";
+        row.style.padding = "6px 0";
+        row.style.borderBottom = "1px solid var(--stroke)";
+        const left = document.createElement("span");
+        left.textContent = `${it.canonical_key} · ${(it.title || "").slice(0, 26)}`;
+        const right = document.createElement("span");
+        right.className = "safe-pill";
+        right.textContent = it.state;
+        row.appendChild(left);
+        row.appendChild(right);
+        listWrap.appendChild(row);
+      }
+      if (!items.length) {
+        const em = document.createElement("div");
+        em.className = "dim";
+        em.textContent = "订阅池暂时为空。";
+        listWrap.appendChild(em);
+      }
+
+      const tWrap = $("tombstone-list");
+      tWrap.textContent = "";
+      for (const tb of tRes.items || []) {
+        const ch = document.createElement("span");
+        ch.className = "chip clickable";
+        ch.textContent = `${tb.canonical_key}（点此恢复）`;
+        ch.addEventListener("click", async () => {
+          await api(`/pool/tombstones/${encodeURIComponent(tb.canonical_key)}/restore`, { method: "POST" });
+          showNotice("pool-msg", `✓ 已从墓碑恢复 ${tb.canonical_key}。`, false);
+          loadPoolPanel();
+        });
+        tWrap.appendChild(ch);
+      }
+      if (!(tRes.items || []).length) {
+        const em = document.createElement("span");
+        em.className = "dim";
+        em.textContent = "墓碑台账为空。";
+        tWrap.appendChild(em);
+      }
+    } catch {}
+  }
+
+  $("btn-pool-refresh").addEventListener("click", loadPoolPanel);
+  $("btn-pool-ingest").addEventListener("click", async () => {
+    const raw = $("pool-quick-input").value.trim();
+    if (!raw) {
+      showNotice("pool-msg", "请粘贴包含番号的文本、推荐帖或磁力/ED2K 链接。", true);
+      return;
+    }
+    try {
+      const res = await api("/pool/import-batch", {
+        method: "POST",
+        body: JSON.stringify({
+          source_channel: $("pool-quick-channel").value,
+          items: [{ title: raw.slice(0, 80), body: raw }],
+        }),
+      });
+      showNotice(
+        "pool-msg",
+        `✓ 自动拆号完成：新增候选 ${res.inserted_new} · 可洗版 ${res.upgrade_available} · 跳过已有 ${res.skipped_owned} · 命中墓碑 ${res.skipped_tombstone}。`,
+        false
+      );
+      $("pool-quick-input").value = "";
+      loadPoolPanel();
+    } catch (err) {
+      showNotice("pool-msg", err.message, true);
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    const poolPanel = $("tab-pool");
+    if (!poolPanel || poolPanel.classList.contains("hidden") || !currentSwipeItem) return;
+    if (["INPUT", "TEXTAREA", "SELECT"].includes((document.activeElement || {}).tagName)) return;
+    const k = e.key.toLowerCase();
+    if (k === "y") decideSwipe(currentSwipeItem.id, "want");
+    else if (k === "n") decideSwipe(currentSwipeItem.id, "tombstone");
+    else if (k === "s") decideSwipe(currentSwipeItem.id, "defer");
+  });
+
+  // --- Tab 9: Full-Scenario AI Curation & 3D Smart Search (M3) ---
+
+  let blindboxFlipped = false;
+
+  async function runSmartSearch() {
+    const q = $("ai-search-input").value.trim();
+    const wrap = $("ai-search-results");
+    wrap.textContent = "";
+    try {
+      const res = await api(`/search/smart?q=${encodeURIComponent(q)}&limit=12`);
+      const qp = res.query || {};
+      $("ai-search-meta").textContent = `命中 ${res.total} 部 ｜ 解析条件：年份≥${qp.min_year || "不限"} · 氛围=${qp.mood || "不限"} · 标记=${(qp.required_marks || []).join("/") || "不限"}`;
+      for (const it of res.films || []) {
+        const box = document.createElement("div");
+        box.className = "triage-item";
+        box.style.cursor = "pointer";
+        box.addEventListener("click", () => openFilmDetail(it.canonical_key));
+        const hd = document.createElement("div");
+        hd.className = "triage-head";
+        hd.innerHTML = `<strong>${formatDisplayTitle(it, titleTemplate)}</strong><span class="safe-pill">${it.mood} · RRF ${it.rrf_score}</span>`;
+        box.appendChild(hd);
+        if (it.matched_chapter) {
+          const ch = document.createElement("div");
+          ch.className = "dim";
+          ch.textContent = `命中剧情章节：${it.matched_chapter.title}（${Math.round((it.matched_chapter.jump_ms || 0) / 1000)}s）`;
+          box.appendChild(ch);
+        }
+        wrap.appendChild(box);
+      }
+      if (!(res.films || []).length) {
+        const em = document.createElement("div");
+        em.className = "dim";
+        em.textContent = "未匹配到符合全部条件的影片，请放宽条件重试。";
+        wrap.appendChild(em);
+      }
+    } catch {}
+  }
+
+  async function loadAiPanel() {
+    try {
+      const [chRes, bbRes, tRes, rRes] = await Promise.all([
+        api("/ai/visual-channels"),
+        api("/ai/contrast-blindbox?limit=8"),
+        api("/ai/taste"),
+        api("/radar"),
+      ]);
+
+      const chBar = $("ai-channels-bar");
+      chBar.textContent = "";
+      for (const ch of (chRes.items || []).slice(0, 14)) {
+        const pill = document.createElement("span");
+        pill.className = "chip clickable";
+        pill.textContent = ch.name;
+        pill.addEventListener("click", async () => {
+          const qres = await api(`/ai/visual-channels/query?q=${encodeURIComponent(ch.name)}&limit=8`);
+          const resWrap = $("ai-channel-results");
+          resWrap.textContent = "";
+          for (const it of qres.items || []) {
+            const d = document.createElement("div");
+            d.className = "triage-head";
+            d.style.cursor = "pointer";
+            d.addEventListener("click", () => openFilmDetail(it.canonical_key));
+            d.innerHTML = `<span>${it.canonical_key} · ${(it.title || "").slice(0, 32)}</span><span class="safe-pill">${ch.name} · 匹配 ${it.match_score}</span>`;
+            resWrap.appendChild(d);
+          }
+          if (!(qres.items || []).length) {
+            resWrap.textContent = `「${ch.name}」频道暂未匹配到库内影片。`;
+          }
+        });
+        chBar.appendChild(pill);
+      }
+
+      const bbGrid = $("ai-blindbox-grid");
+      bbGrid.textContent = "";
+      for (const p of bbRes.items || []) {
+        const card = document.createElement("div");
+        card.className = `blindbox-card${blindboxFlipped ? " flipped" : ""}`;
+        card.dataset.front = p.front.url || "";
+        card.dataset.back = p.back.url || p.front.url || "";
+        const img = document.createElement("img");
+        img.src = blindboxFlipped ? card.dataset.back : card.dataset.front;
+        img.alt = p.canonical_key;
+        img.loading = "lazy";
+        const cap = document.createElement("div");
+        cap.className = "blindbox-cap";
+        cap.textContent = `${p.canonical_key} · ${p.actor || "反差卡"}`;
+        card.appendChild(img);
+        card.appendChild(cap);
+        card.addEventListener("click", () => openFilmDetail(p.canonical_key));
+        bbGrid.appendChild(card);
+      }
+
+      const tasteWrap = $("ai-taste-box");
+      tasteWrap.textContent = "";
+      for (const a of ((tRes.visual_axis && tRes.visual_axis.top_actors) || []).slice(0, 5)) {
+        const ch = document.createElement("span");
+        ch.className = "chip";
+        ch.textContent = `偏爱演员：${a.name}`;
+        tasteWrap.appendChild(ch);
+      }
+      for (const m of ((tRes.visual_axis && tRes.visual_axis.top_moods) || []).slice(0, 3)) {
+        const ch = document.createElement("span");
+        ch.className = "chip";
+        ch.textContent = `偏好氛围：${m.mood}`;
+        tasteWrap.appendChild(ch);
+      }
+
+      const radarWrap = $("radar-box");
+      radarWrap.textContent = "";
+      const flw = rRes.follows || [];
+      const flwRow = document.createElement("div");
+      flwRow.className = "dim";
+      flwRow.style.fontSize = "12px";
+      flwRow.textContent = flw.length
+        ? `已关注雷达演员（${flw.length} 位）：${flw.join(" / ")} ｜ 已自动折叠合集噪音 ${rRes.folded_count || 0} 部`
+        : "尚未关注雷达演员，可在上方输入演员名开始追更。";
+      radarWrap.appendChild(flwRow);
+    } catch {}
+  }
+
+  $("btn-ai-refresh").addEventListener("click", loadAiPanel);
+  $("btn-ai-search").addEventListener("click", runSmartSearch);
+  $("btn-blindbox-flip").addEventListener("click", () => {
+    blindboxFlipped = !blindboxFlipped;
+    document.querySelectorAll("#ai-blindbox-grid .blindbox-card").forEach((card) => {
+      card.classList.toggle("flipped", blindboxFlipped);
+      const img = card.querySelector("img");
+      if (img) img.src = blindboxFlipped ? card.dataset.back : card.dataset.front;
+    });
+  });
+  $("btn-radar-follow").addEventListener("click", async () => {
+    const nm = $("radar-follow-input").value.trim();
+    if (!nm) return;
+    await api("/radar/follows", { method: "POST", body: JSON.stringify({ actor_key: nm }) });
+    $("radar-follow-input").value = "";
+    loadAiPanel();
+  });
+
+  // --- Tab 10: 6-Slot Plugins & Native MCP Server (M3) ---
+
+  async function loadEcosystemPanel() {
+    try {
+      const pRes = await api("/plugins");
+      const wrap = $("plugins-list");
+      wrap.textContent = "";
+      for (const p of pRes.items || []) {
+        const card = document.createElement("div");
+        card.className = "channel-card";
+        const hd = document.createElement("div");
+        hd.className = "channel-head";
+        hd.innerHTML = `<div><div class="label-strong">${p.name}</div><div class="field-hint">插槽：${p.slot} · v${p.version} · ${p.source_type}</div></div><span class="safe-pill">${p.status === "loaded" ? "✓ 已加载" : p.status}</span>`;
+        const desc = document.createElement("div");
+        desc.className = "dim";
+        desc.style.fontSize = "12px";
+        desc.textContent = p.last_error ? `错误隔离：${p.last_error}` : (p.manifest && p.manifest.description) || "";
+
+        // Dynamic config_schema form rendering (P0-3)
+        const schemaProps = (p.manifest && p.manifest.config_schema && p.manifest.config_schema.properties) || {};
+        const propKeys = Object.keys(schemaProps);
+        const cfgInputs = {};
+        const cfgForm = document.createElement("div");
+        cfgForm.className = "plugin-config-form";
+        cfgForm.style.marginTop = "10px";
+        cfgForm.style.display = propKeys.length ? "grid" : "none";
+        cfgForm.style.gap = "8px";
+        for (const key of propKeys) {
+          const spec = schemaProps[key] || {};
+          const curVal = p.config && p.config[key] !== undefined ? p.config[key] : spec.default;
+          const label = document.createElement("label");
+          label.style.fontSize = "12px";
+          if (spec.type === "boolean") {
+            label.className = "toggle-chip";
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.checked = !!curVal;
+            cfgInputs[key] = { el: cb, type: "boolean" };
+            label.appendChild(cb);
+            label.appendChild(document.createTextNode(spec.title || key));
+          } else if (Array.isArray(spec.enum) && spec.enum.length) {
+            label.textContent = spec.title || key;
+            const sel = document.createElement("select");
+            sel.className = "glass-select";
+            for (const opt of spec.enum) {
+              const o = document.createElement("option");
+              o.value = String(opt);
+              o.textContent = String(opt);
+              if (String(curVal) === String(opt)) o.selected = true;
+              sel.appendChild(o);
+            }
+            cfgInputs[key] = { el: sel, type: "string" };
+            label.appendChild(sel);
+          } else {
+            label.textContent = spec.title || key;
+            const inp = document.createElement("input");
+            inp.type = spec.format === "password" ? "password" : (spec.type === "integer" || spec.type === "number") ? "number" : "text";
+            inp.value = curVal !== undefined && curVal !== null ? String(curVal) : "";
+            if (spec.format === "password" && p.config && p.config[`_has_${key}`]) {
+              inp.placeholder = "已保存密钥（留空保持不变）";
+            }
+            cfgInputs[key] = { el: inp, type: spec.type || "string" };
+            label.appendChild(inp);
+          }
+          cfgForm.appendChild(label);
+        }
+
+        const row = document.createElement("div");
+        row.className = "row-actions tight";
+        const toggleBtn = document.createElement("button");
+        toggleBtn.className = "glass-btn";
+        toggleBtn.textContent = p.enabled ? "停用插件" : "启用插件";
+        toggleBtn.addEventListener("click", async () => {
+          await api(`/plugins/${encodeURIComponent(p.plugin_id)}`, {
+            method: "PUT",
+            body: JSON.stringify({ enabled: !p.enabled }),
+          });
+          showNotice("eco-msg", `✓ 已${p.enabled ? "停用" : "启用"}插件「${p.name}」并完成热重载。`, false);
+          loadEcosystemPanel();
+        });
+        row.appendChild(toggleBtn);
+        if (propKeys.length) {
+          const saveCfgBtn = document.createElement("button");
+          saveCfgBtn.className = "btn-primary avera-cta-primary";
+          saveCfgBtn.textContent = "保存插件配置";
+          saveCfgBtn.addEventListener("click", async () => {
+            const nextCfg = {};
+            for (const [k, meta] of Object.entries(cfgInputs)) {
+              if (meta.type === "boolean") nextCfg[k] = !!meta.el.checked;
+              else if (meta.type === "integer") nextCfg[k] = parseInt(meta.el.value || "0", 10);
+              else if (meta.type === "number") nextCfg[k] = parseFloat(meta.el.value || "0");
+              else nextCfg[k] = meta.el.value.trim();
+            }
+            try {
+              await api(`/plugins/${encodeURIComponent(p.plugin_id)}`, {
+                method: "PUT",
+                body: JSON.stringify({ config: nextCfg }),
+              });
+              showNotice("eco-msg", `✓ 已保存插件「${p.name}」配置并热重载生效。`, false);
+              loadEcosystemPanel();
+            } catch (err) {
+              showNotice("eco-msg", err.message, true);
+            }
+          });
+          row.appendChild(saveCfgBtn);
+        }
+        card.appendChild(hd);
+        card.appendChild(desc);
+        if (propKeys.length) card.appendChild(cfgForm);
+        card.appendChild(row);
+        wrap.appendChild(card);
+      }
+
+      const origin = window.location.origin;
+      $("mcp-snippet").textContent = JSON.stringify(
+        {
+          mcpServers: {
+            avera: {
+              url: `${origin}/mcp`,
+              headers: { Authorization: "Bearer <在此填入上方生成的作用域令牌>" },
+            },
+          },
+        },
+        null,
+        2
+      );
+    } catch {}
+  }
+
+  $("btn-plugins-reload").addEventListener("click", async () => {
+    const res = await api("/plugins/reload", { method: "POST" });
+    showNotice("eco-msg", `✓ 插件热重载完成：已加载 ${res.loaded} · 已停用 ${res.disabled} · 错误隔离 ${res.failed}。`, false);
+    loadEcosystemPanel();
+  });
+
+  $("btn-mcp-issue").addEventListener("click", async () => {
+    try {
+      const res = await api("/auth/tokens", {
+        method: "POST",
+        body: JSON.stringify({
+          name: $("mcp-tok-name").value.trim() || "AVera Client",
+          scope: $("mcp-tok-scope").value,
+        }),
+      });
+      const out = $("mcp-token-out");
+      out.classList.remove("hidden");
+      out.textContent = `权限作用域：${res.scope}\n一次性明文令牌（请立即复制，刷新后不再显示）：\n${res.token}`;
+      showNotice("eco-msg", `✓ 已签发 ${res.scope} 作用域令牌，可用于油猴伴侣或 MCP 客户端连接。`, false);
+    } catch (err) {
+      showNotice("eco-msg", err.message, true);
     }
   });
 

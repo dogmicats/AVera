@@ -196,6 +196,10 @@ class AveraSettings:
     trailers_enabled: bool = TRAILERS_ENABLED_DEFAULT
     backup_retention: int = 14
     thumb_cache_max_mb: int = 2048
+    watchdog_interval_sec: float = 60.0
+    ml_base_url: str = ""
+    ml_model: str = "ViT-B-32"
+    ml_api_key: str = ""
     legacy_amane_dir: str = ""
     legacy_user_dir: str = ""
 
@@ -260,6 +264,10 @@ class AveraSettings:
             trailers_enabled=os.environ.get("AVERA_TRAILERS_ENABLED", "0").lower() in ("1", "true", "yes"),
             backup_retention=max(1, int(os.environ.get("AVERA_BACKUP_RETENTION", "14"))),
             thumb_cache_max_mb=max(64, int(os.environ.get("AVERA_THUMB_CACHE_MAX_MB", "2048"))),
+            watchdog_interval_sec=max(0.1, float(os.environ.get("AVERA_WATCHDOG_INTERVAL_SEC", "60"))),
+            ml_base_url=os.environ.get("AVERA_ML_BASE_URL", "").strip(),
+            ml_model=os.environ.get("AVERA_ML_MODEL", "ViT-B-32").strip() or "ViT-B-32",
+            ml_api_key=os.environ.get("AVERA_ML_API_KEY", "").strip(),
             legacy_amane_dir=os.environ.get("AVERA_LEGACY_AMANE_DATA_DIR")
             or os.environ.get("AVERA_LEGACY_AMANE_DIR", ""),
             legacy_user_dir=os.environ.get("AVERA_LEGACY_USER_DATA_DIR", ""),

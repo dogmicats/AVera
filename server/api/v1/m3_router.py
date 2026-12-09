@@ -1,0 +1,721 @@
+"""M3 FastAPI router: Full-Scenario AI, Caretaker & SLA Watchdog, Subscription Pool, Sniffer & 6-Slot Plugins."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+from server.api.v1.router import get_ctx, require_admin, require_user
+from server.auth import AuthPrincipal
+from server.context import AppContext
+
+
+class StoryRequest(BaseModel):
+    style: str = "cinematic"
+    regenerate: bool = False
+
+
+class ShortsFeedbackPayload(BaseModel):
+    canonical_key: str
+    action: str
+    heat_level: int = 2
+    watch_ms: int = 0
+
+
+class VisualChannelCreatePayload(BaseModel):
+    name: str = Field(min_length=1)
+    prompt: str = Field(min_length=1)
+
+
+class MLVisionConfigPayload(BaseModel):
+    ml_base_url: str | None = None
+    protocol: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+
+
+class SmartCollectionPayload(BaseModel):
+    name: str = Field(min_length=1)
+    description: str = ""
+    rules: dict[str, Any] = Field(default_factory=dict)
+
+
+class MomentPlaylistPayload(BaseModel):
+    name: str = Field(min_length=1)
+    description: str = ""
+
+
+class MomentItemPayload(BaseModel):
+    canonical_key: str
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    label: str = ""
+    quote_text: str = ""
+
+
+class RadarFollowPayload(BaseModel):
+    actor_key: str = Field(min_length=1)
+
+
+class RadarCandidatePayload(BaseModel):
+    actor_key: str
+    canonical_key: str
+    title: str
+    release_date: str = ""
+    runtime_sec: int = 0
+    actors: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+
+
+class CaretakerJobConfigPayload(BaseModel):
+    enabled: bool | None = None
+    schedule_mode: str | None = None
+    sla_minutes: int | None = None
+
+
+class CaretakerHeartbeatPayload(BaseModel):
+    job_id: str = Field(min_length=1)
+    name: str = ""
+    status: str = "ok"
+    summary: str = ""
+    sla_minutes: int = 360
+    fix_hint: str = ""
+    error: str = ""
+
+
+class ActorMergePayload(BaseModel):
+    source_name: str = Field(min_length=1)
+    target_name: str = Field(min_length=1)
+
+
+class PoolImportPayload(BaseModel):
+    source_channel: str = "manual_mcp"
+    blocked_keywords: list[str] = Field(default_factory=list)
+    items: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PoolDecisionPayload(BaseModel):
+    decision: str  # want | tombstone | defer
+    reason: str = "user_skipped"
+
+
+class SniffIngestPayload(BaseModel):
+    canonical_key: str
+    raw_text: str = ""
+    links: list[str] = Field(default_factory=list)
+    release_date: str = ""
+
+
+class PluginUpdatePayload(BaseModel):
+    enabled: bool | None = None
+    config: dict[str, Any] | None = None
+
+
+class PluginActionPayload(BaseModel):
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class OrganizerPolicyPayload(BaseModel):
+    enabled: bool | None = None
+    preset: str | None = None
+    template: str | None = None
+    mode: str | None = None
+    conflict_policy: str | None = None
+    write_nfo: bool | None = None
+    write_images: bool | None = None
+    auto_on_tier0: bool | None = None
+    cleanup_empty_dirs: bool | None = None
+    target_root: str | None = None
+
+
+class OrganizerBatchPayload(BaseModel):
+    library_key: str = Field(min_length=1)
+    canonical_keys: list[str] = Field(default_factory=list)
+    limit: int = Field(default=200, ge=1, le=1000)
+
+
+def build_m3_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1", tags=["v1-m3-ai-caretaker-eco"])
+
+    # --- 1. Dynamic Ambient Glass (OKLCH Palette) ---
+
+    @router.get("/ai/palette/{canonical_key}")
+    def ai_get_palette(
+        canonical_key: str,
+        force: bool = Query(default=False),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.palettes.get_or_extract(canonical_key, force=force)
+
+    @router.post("/ai/palette/warm")
+    def ai_warm_palettes(
+        limit: int = Query(default=40, ge=1, le=200),
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.palettes.warm_missing(limit=limit)
+
+    # --- 2. 3-Tier Subtitles, Line-Number Chapters & Visual Light-Novel Story Mode ---
+
+    @router.get("/ai/subtitles/{canonical_key}")
+    def ai_list_subtitles(
+        canonical_key: str,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        items = ctx.subtitles.discover_subtitles(canonical_key)
+        return {"ok": True, "canonical_key": canonical_key, "items": items}
+
+    @router.post("/ai/subtitles/{canonical_key}/upload")
+    async def ai_upload_subtitle(
+        canonical_key: str,
+        file: UploadFile = File(...),
+        analysis_only: bool = Query(default=False),
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        raw = await file.read()
+        try:
+            return ctx.subtitles.save_uploaded_subtitle(
+                canonical_key, file.filename or f"{canonical_key}.srt", raw, analysis_only=analysis_only
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/ai/chapters/{canonical_key}/analyze")
+    def ai_analyze_chapters(
+        canonical_key: str,
+        force: bool = Query(default=False),
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.subtitles.analyze_chapters(canonical_key, force=force)
+
+    @router.get("/ai/chapters/{canonical_key}")
+    def ai_get_chapters(
+        canonical_key: str,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        res = ctx.subtitles.get_chapters(canonical_key)
+        return {"ok": True, "available": res is not None, "data": res}
+
+    @router.post("/ai/story/{canonical_key}")
+    def ai_story_mode(
+        canonical_key: str,
+        payload: StoryRequest,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.subtitles.get_or_generate_story(
+            canonical_key, style=payload.style, regenerate=payload.regenerate
+        )
+
+    # --- 3. Shorts (刷一刷) Invisible 4-Tier Wave Warming & Inline Cues ---
+
+    @router.get("/shorts/feed")
+    def shorts_feed(
+        limit: int = Query(default=10, ge=1, le=30),
+        pace: str = Query(default="balanced"),
+        seed: int = Query(default=0),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.shorts.build_feed(limit=limit, pace=pace, seed=seed, user_id=principal.user_id)
+
+    @router.post("/shorts/feedback")
+    def shorts_feedback(
+        payload: ShortsFeedbackPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.shorts.record_feedback(
+                payload.canonical_key,
+                payload.action,
+                heat_level=payload.heat_level,
+                watch_ms=payload.watch_ms,
+                user_id=principal.user_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- 4. Vision Channels, Living Actor Universe & Contrast Blindbox ---
+
+    @router.get("/ai/visual-channels")
+    def list_visual_channels(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, "items": ctx.vision.list_visual_channels()}
+
+    @router.post("/ai/visual-channels")
+    def create_visual_channel(
+        payload: VisualChannelCreatePayload,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.vision.create_custom_channel(payload.name, payload.prompt)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/ai/visual-channels/query")
+    def query_visual_channel(
+        q: str = Query(..., min_length=1),
+        limit: int = Query(default=24, ge=1, le=60),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.vision.query_visual_channel(q, limit=limit)
+
+    @router.get("/ai/ml/config")
+    def get_ml_vision_config(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, **ctx.vision.get_ml_config(include_secret=False)}
+
+    @router.put("/ai/ml/config")
+    def save_ml_vision_config(
+        payload: MLVisionConfigPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            **ctx.vision.save_ml_config(
+                ml_base_url=payload.ml_base_url,
+                protocol=payload.protocol,
+                model=payload.model,
+                api_key=payload.api_key,
+            ),
+        }
+
+    @router.get("/actors/{actor_name}/universe")
+    def get_actor_universe(
+        actor_name: str,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.vision.actor_universe(actor_name)
+
+    @router.get("/ai/contrast-blindbox")
+    def contrast_blindbox(
+        limit: int = Query(default=12, ge=1, le=40),
+        actor: str = Query(default=""),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.vision.build_contrast_blindbox(limit=limit, actor=actor)
+
+    # --- 5. 3D Hybrid Search, Taste, Smart/Moment Playlists & Actor Radar ---
+
+    @router.get("/search/smart")
+    def search_smart(
+        q: str = Query(default=""),
+        limit: int = Query(default=30, ge=1, le=100),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.search_3d(q, limit=limit, user_id=principal.user_id)
+
+    @router.get("/ai/taste")
+    def ai_taste_profile(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.build_taste_profile(user_id=principal.user_id)
+
+    @router.get("/collections/smart")
+    def list_smart_collections(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, "items": ctx.search_curate.list_smart_collections(user_id=principal.user_id)}
+
+    @router.post("/collections/smart")
+    def create_smart_collection(
+        payload: SmartCollectionPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.create_smart_collection(
+            payload.name, payload.rules, description=payload.description, user_id=principal.user_id
+        )
+
+    @router.get("/collections/moments")
+    def list_moment_playlists(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, "items": ctx.search_curate.list_moment_playlists(user_id=principal.user_id)}
+
+    @router.post("/collections/moments")
+    def create_moment_playlist(
+        payload: MomentPlaylistPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.create_moment_playlist(
+            payload.name, payload.description, user_id=principal.user_id
+        )
+
+    @router.post("/collections/moments/{playlist_id}/items")
+    def add_moment_playlist_item(
+        playlist_id: int,
+        payload: MomentItemPayload,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.add_moment_item(
+            playlist_id,
+            payload.canonical_key,
+            payload.start_ms,
+            payload.end_ms,
+            label=payload.label,
+            quote_text=payload.quote_text,
+        )
+
+    @router.get("/radar")
+    def get_actor_radar(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.get_radar_feed(user_id=principal.user_id)
+
+    @router.post("/radar/follows")
+    def follow_actor_radar(
+        payload: RadarFollowPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.follow_actor(payload.actor_key, user_id=principal.user_id)
+
+    @router.delete("/radar/follows/{actor_key}")
+    def unfollow_actor_radar(
+        actor_key: str,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.unfollow_actor(actor_key, user_id=principal.user_id)
+
+    @router.post("/radar/candidates")
+    def ingest_radar_candidate(
+        payload: RadarCandidatePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.ingest_radar_candidate(
+            payload.actor_key,
+            payload.canonical_key,
+            payload.title,
+            release_date=payload.release_date,
+            runtime_sec=payload.runtime_sec,
+            actors=payload.actors,
+            tags=payload.tags,
+        )
+
+    # --- 6. Library Caretaker & SLA Watchdog ---
+
+    @router.get("/caretaker/digest")
+    def caretaker_digest(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.caretaker.get_digest()
+
+    @router.put("/caretaker/jobs/{job_id}")
+    def caretaker_update_job(
+        job_id: str,
+        payload: CaretakerJobConfigPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.caretaker.update_job_config(
+                job_id,
+                enabled=payload.enabled,
+                schedule_mode=payload.schedule_mode,
+                sla_minutes=payload.sla_minutes,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/caretaker/jobs/{job_id}/run")
+    def caretaker_run_job(
+        job_id: str,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.caretaker.run_job(job_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/caretaker/heartbeat")
+    def caretaker_heartbeat(
+        payload: CaretakerHeartbeatPayload,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.caretaker.record_external_heartbeat(
+            job_id=payload.job_id,
+            name=payload.name,
+            status=payload.status,
+            summary=payload.summary,
+            sla_minutes=payload.sla_minutes,
+            fix_hint=payload.fix_hint,
+            error=payload.error,
+        )
+
+    @router.get("/caretaker/incidents/{incident_id}/diagnostics")
+    def caretaker_incident_diagnostics(
+        incident_id: int,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.caretaker.get_sanitized_incident(incident_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/caretaker/actors/merge")
+    def caretaker_merge_actors(
+        payload: ActorMergePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.caretaker.merge_actor_duplicates(payload.source_name, payload.target_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- 7. Multi-Source Subscription Pool, Tombstone Ledger & Magnet/ED2K Sniffer ---
+
+    @router.get("/pool/items")
+    def pool_list(
+        source_channel: str = "",
+        state: str = "",
+        limit: int = Query(default=80, ge=1, le=200),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.pool.list_pool(
+            source_channel=source_channel, state=state, limit=limit, user_id=principal.user_id
+        )
+
+    @router.post("/pool/import-batch")
+    def pool_import_batch(
+        payload: PoolImportPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        res = ctx.pool.ingest_items(
+            payload.items,
+            source_channel=payload.source_channel,
+            blocked_keywords=payload.blocked_keywords,
+            user_id=principal.user_id,
+        )
+        # Also sniff any magnet/ed2k links carried from userscript/forum items!
+        for it in payload.items:
+            links = it.get("links") or []
+            ck = str(it.get("number") or it.get("canonical_key") or "")
+            if ck and links:
+                ctx.sniffer.ingest_links_for_item(ck, links, source_plugin=payload.source_channel)
+        return res
+
+    @router.post("/pool/items/{item_id}/decide")
+    def pool_decide(
+        item_id: int,
+        payload: PoolDecisionPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            res = ctx.pool.decide(item_id, payload.decision, reason=payload.reason, user_id=principal.user_id)
+            if payload.decision == "want":
+                ctx.plugins.emit_event("on_wanted", {"canonical_key": res["canonical_key"]})
+            return res
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/pool/tombstones")
+    def pool_tombstones(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        items = ctx.pool.list_tombstones()
+        return {"ok": True, "items": items, "total": len(items)}
+
+    @router.post("/pool/tombstones/{canonical_key}/restore")
+    def pool_restore_tombstone(
+        canonical_key: str,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.pool.restore_tombstone(canonical_key)
+
+    @router.post("/ingest/sniff")
+    def sniff_ingest(
+        payload: SniffIngestPayload,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.sniffer.ingest_links_for_item(
+            payload.canonical_key,
+            payload.links or payload.raw_text,
+            release_date=payload.release_date,
+        )
+
+    @router.post("/ingest/sniff/{canonical_key}/active")
+    def sniff_active(
+        canonical_key: str,
+        release_date: str = Query(default=""),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.sniffer.sniff_for_item(canonical_key, release_date=release_date)
+
+    @router.get("/ingest/sniff/{canonical_key}")
+    def sniff_list(
+        canonical_key: str,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        items = ctx.sniffer.list_resources(canonical_key)
+        return {"ok": True, "canonical_key": canonical_key, "items": items}
+
+    @router.get("/ingest/wanted.xml")
+    def wanted_rss(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        base = str(request.base_url).rstrip("/")
+        xml = ctx.sniffer.build_wanted_rss(base_url=base, user_id=principal.user_id)
+        return Response(content=xml.encode("utf-8"), media_type="application/rss+xml; charset=utf-8")
+
+    # --- 8. Six-Slot Plugin Ecosystem ---
+
+    @router.get("/plugins")
+    def plugins_list(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        items = ctx.plugins.list_plugins()
+        return {"ok": True, "items": items, "summary": ctx.plugins.capabilities_summary()}
+
+    @router.post("/plugins/reload")
+    def plugins_reload(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.plugins.reload_all()
+
+    @router.put("/plugins/{plugin_id}")
+    def plugins_update(
+        plugin_id: str,
+        payload: PluginUpdatePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.plugins.update_plugin(plugin_id, enabled=payload.enabled, config=payload.config)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/plugins/{plugin_id}/actions/{action_id}")
+    def plugins_invoke_action(
+        plugin_id: str,
+        action_id: str,
+        body: PluginActionPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            data = {**body.payload, "user_id": principal.user_id}
+            return ctx.plugins.invoke_action(plugin_id, action_id, data)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # --- 9. Post-Scrape Local File Organizer, Dry-Run Preview & Batch Rollback (DESIGN_DATA_SCRAPER.md §12) ---
+
+    @router.get("/organizer/policies")
+    def organizer_list_policies(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, "items": ctx.organizer.list_policies()}
+
+    @router.put("/organizer/policies/{library_key}")
+    def organizer_update_policy(
+        library_key: str,
+        payload: OrganizerPolicyPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            pol = ctx.organizer.update_policy(library_key, payload.model_dump())
+            return {"ok": True, "policy": pol}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/organizer/preview")
+    def organizer_preview(
+        payload: OrganizerBatchPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            res = ctx.organizer.preview_batch(
+                payload.library_key,
+                canonical_keys=payload.canonical_keys or None,
+                limit=payload.limit,
+            )
+            res.pop("_raw_items", None)
+            return res
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/organizer/execute")
+    def organizer_execute(
+        payload: OrganizerBatchPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.organizer.execute_batch(
+                payload.library_key,
+                canonical_keys=payload.canonical_keys or None,
+                limit=payload.limit,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @router.get("/organizer/ledger")
+    def organizer_ledger(
+        limit: int = Query(default=20, ge=1, le=100),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, "items": ctx.organizer.list_batches(limit=limit)}
+
+    @router.post("/organizer/batches/{batch_id}/rollback")
+    def organizer_rollback(
+        batch_id: str,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.organizer.rollback_batch(batch_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return router

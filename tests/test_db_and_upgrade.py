@@ -62,21 +62,23 @@ def test_dual_db_wal_user_id_and_pre_upgrade_rollback(tmp_path: Path) -> None:
             (utc_now_iso(),),
         )
 
-    # Simulate a broken v2 schema migration -> MUST snapshot first and auto-rollback cleanly!
+    # Simulate a broken next-version schema migration -> MUST snapshot first and auto-rollback cleanly!
+    cur_ver = int(vers["user_version"])
+    next_ver = cur_ver + 1
     broken_migrations = list(USER_MIGRATIONS) + [
-        (2, "broken v2", "DELETE FROM favorites; INVALID SQL STATEMENT HERE;")
+        (next_ver, f"broken v{next_ver}", "DELETE FROM favorites; INVALID SQL STATEMENT HERE;")
     ]
     with pytest.raises(SchemaUpgradeError):
         db.init_and_migrate(user_migrations=broken_migrations)
 
     # Verify pre-upgrade snapshot was created and original data survived untouched
-    pre_snaps = list((tmp_path / "backups").glob("pre_upgrade_user_v1_*.db"))
+    pre_snaps = list((tmp_path / "backups").glob(f"pre_upgrade_user_v{cur_ver}_*.db"))
     assert len(pre_snaps) == 1
     with db.user_db() as conn:
         row = conn.execute("SELECT canonical_key FROM favorites WHERE canonical_key = 'SSIS-406'").fetchone()
         assert row is not None
         ver = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-        assert ver == 1
+        assert ver == cur_ver
 
 
 def test_hot_backup_portable_export_import_and_rollback(tmp_path: Path) -> None:

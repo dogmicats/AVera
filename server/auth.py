@@ -324,8 +324,16 @@ class AuthService:
             )
             return cur.rowcount > 0
 
+    def resolve_bearer(self, raw: str) -> AuthPrincipal | None:
+        return self._resolve_bearer(raw)
+
+    def resolve_cookie_session(self, raw: str) -> AuthPrincipal | None:
+        return self._resolve_session(raw, auth_mode="cookie")
+
     def create_scoped_token(self, user_id: int, name: str, scope: str) -> dict[str, Any]:
-        if scope not in ("userscript", "mcp:read", "mcp:curate", "mcp:admin", "api"):
+        scope_map = {"read": "mcp:read", "curate": "mcp:curate", "admin": "mcp:admin"}
+        norm_scope = scope_map.get(scope.strip(), scope.strip())
+        if norm_scope not in ("userscript", "mcp:read", "mcp:curate", "mcp:admin", "api"):
             raise ValueError("Unsupported token scope")
         token_id = secrets.token_hex(8)
         raw_token = f"avr_{secrets.token_urlsafe(32)}"
@@ -334,7 +342,7 @@ class AuthService:
             conn.execute(
                 "INSERT INTO scoped_tokens(token_id, user_id, name, scope, token_hash, created_at) "
                 "VALUES(?,?,?,?,?,?)",
-                (token_id, user_id, name.strip() or scope, scope, hash_token(raw_token), now_iso),
+                (token_id, user_id, name.strip() or norm_scope, norm_scope, hash_token(raw_token), now_iso),
             )
         # Raw token is shown ONLY once upon creation
-        return {"token_id": token_id, "name": name, "scope": scope, "token": raw_token, "created_at": now_iso}
+        return {"token_id": token_id, "name": name, "scope": norm_scope, "token": raw_token, "created_at": now_iso}

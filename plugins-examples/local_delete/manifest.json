@@ -1,0 +1,42 @@
+{
+  "id": "local_delete",
+  "name": "单源副本安全清理（外部插件示例）",
+  "version": "1.0.0",
+  "slot": "actions",
+  "description": "承接旧版私有 local_delete 习惯：对同片多副本的单个本地文件执行两段式预览与安全清理（严格白名单根目录、默认进同卷回收站、绝不静默误删整库）。",
+  "author": "AVera Community",
+  "entry": "plugin.py",
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "writable_roots": {
+        "type": "string",
+        "title": "允许清理的本地根目录白名单（逗号分隔，留空默认禁止一切删除）",
+        "default": ""
+      },
+      "use_recycle_bin": {
+        "type": "boolean",
+        "title": "优先移入同盘 .avera_recycle 回收站（关闭则硬删）",
+        "default": true
+      },
+      "allow_folder_delete": {
+        "type": "boolean",
+        "title": "允许连带清理同番号空壳目录",
+        "default": false
+      }
+    }
+  },
+  "actions": [
+    {
+      "id": "preview_delete",
+      "label": "🔍 预览单源清理边界",
+      "placement": "detail"
+    },
+    {
+      "id": "delete_source",
+      "label": "🗑 安全清理指定副本",
+      "placement": "detail"
+    }
+  ],
+  "hooks": []
+}
