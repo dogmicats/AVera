@@ -6,14 +6,16 @@ import {
   Bookmark,
   Cast,
   Clock,
+  Flame,
   FolderHeart,
   Heart,
   History,
   Image as ImageIcon,
+  Info,
   MessageSquare,
   Palette,
+  Play,
   Plus,
-  RefreshCw,
   Sparkles,
   Tag,
   Trash2,
@@ -21,7 +23,7 @@ import {
   Users,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
-import { formatMs } from '@/adapters/player';
+import { formatMs, formatTime } from '@/adapters/player';
 import {
   createCollection,
   deleteCollection,
@@ -34,9 +36,7 @@ import {
   fetchStatsCalendar,
   fetchStatsOverview,
   fetchTaste,
-  fetchTierCurrent,
   fetchWatchLater,
-  regenerateTier,
   setDailyPreset,
 } from '@/api/client';
 import {
@@ -48,13 +48,16 @@ import {
   fetchMomentPlaylists,
   fetchMyComments,
   fetchSmartCollections,
-  fetchStatsReport,
+  fetchUpdateManifest,
   revokeCastToken,
 } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
 import { AppearancePrefsPanel } from '@/components/settings/AppearancePrefsPanel';
+import { StatsAndReportView } from '@/components/mine/StatsAndReportView';
+import { TierListView } from '@/components/mine/TierListView';
+import { LIKED_SHORTS_META_KEY, type LikedShortRecord } from '@/pages/ShortsPage';
 
 type MineTab =
   | 'favorites'
@@ -69,17 +72,6 @@ type MineTab =
 
 type FavSubTab = 'movies' | 'stills' | 'actors' | 'tag' | 'series' | 'director';
 
-const STATS_REPORTS: Array<{ key: 'annual' | 'trend' | 'when' | 'top' | 'funnel' | 'dropoff' | 'tag-hygiene' | 'conflict'; label: string }> = [
-  { key: 'annual', label: '年度观影报告' },
-  { key: 'trend', label: '观影趋势' },
-  { key: 'when', label: '活跃时段' },
-  { key: 'top', label: '最爱榜单' },
-  { key: 'funnel', label: '转化漏斗' },
-  { key: 'dropoff', label: '完播与弃看' },
-  { key: 'tag-hygiene', label: '标签卫生' },
-  { key: 'conflict', label: '评分分歧' },
-];
-
 export const MinePage: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -87,15 +79,25 @@ export const MinePage: React.FC = () => {
   const { pushToast, openLightbox } = useApp();
 
   const [tab, setTab] = useState<MineTab>(() => (searchParams.get('tab') as MineTab) || 'favorites');
+  React.useEffect(() => {
+    const qTab = searchParams.get('tab') as MineTab | null;
+    if (qTab && qTab !== tab) setTab(qTab);
+  }, [searchParams]);
   const [favSub, setFavSub] = useState<FavSubTab>('movies');
-  const [statsKind, setStatsKind] = useState<'annual' | 'trend' | 'when' | 'top' | 'funnel' | 'dropoff' | 'tag-hygiene' | 'conflict'>('annual');
+  const [likedShorts, setLikedShorts] = useState<LikedShortRecord[]>(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(LIKED_SHORTS_META_KEY) || '[]');
+      return Array.isArray(raw) ? (raw as LikedShortRecord[]) : [];
+    } catch {
+      return [];
+    }
+  });
 
   const [newColName, setNewColName] = useState('');
   const [smartName, setSmartName] = useState('');
   const [smartMinRating, setSmartMinRating] = useState(4);
   const [smartMark, setSmartMark] = useState('中字');
   const [momentName, setMomentName] = useState('');
-  const [tierRefreshing, setTierRefreshing] = useState(false);
 
   const { data: favorites = [] } = useQuery({ queryKey: ['favorites'], queryFn: fetchFavorites });
   const { data: likedStills = [] } = useQuery({
@@ -145,17 +147,16 @@ export const MinePage: React.FC = () => {
   });
 
   const { data: taste } = useQuery({ queryKey: ['taste'], queryFn: fetchTaste });
-  const { data: tierRes, refetch: refetchTier } = useQuery({ queryKey: ['tier-current'], queryFn: fetchTierCurrent });
   const { data: stats } = useQuery({ queryKey: ['stats-overview'], queryFn: fetchStatsOverview });
   const { data: calendar = [] } = useQuery({ queryKey: ['stats-calendar'], queryFn: fetchStatsCalendar });
-  const { data: deepStats } = useQuery({
-    queryKey: ['v1-stats-deep', statsKind],
-    queryFn: () => fetchStatsReport(statsKind, statsKind === 'top' || statsKind === 'dropoff' ? 'kind=actor' : ''),
-    enabled: tab === 'stats' && !transport.isDemoMode(),
-  });
   const { data: castTokens = [], refetch: refetchCast } = useQuery({
     queryKey: ['v1-cast-tokens'],
     queryFn: fetchCastTokens,
+    enabled: tab === 'appearance' && !transport.isDemoMode(),
+  });
+  const { data: updateManifest, refetch: refetchUpdate, isFetching: checkingUpdate } = useQuery({
+    queryKey: ['v1-update-manifest'],
+    queryFn: fetchUpdateManifest,
     enabled: tab === 'appearance' && !transport.isDemoMode(),
   });
 
@@ -203,7 +204,7 @@ export const MinePage: React.FC = () => {
           <FolderHeart className="w-3.5 h-3.5" /> 片单与片段精选
         </GlassCapsule>
         <GlassCapsule size="sm" active={tab === 'assets'} onClick={() => switchTab('assets')}>
-          <Bookmark className="w-3.5 h-3.5" /> 亮点 / 截帧 / 影评墙
+          <Bookmark className="w-3.5 h-3.5" /> 亮点 / 截帧 / 影评 / 赞过刷一刷
         </GlassCapsule>
         <GlassCapsule size="sm" active={tab === 'taste'} onClick={() => switchTab('taste')}>
           <Sparkles className="w-3.5 h-3.5" /> 双维口味
@@ -525,6 +526,69 @@ export const MinePage: React.FC = () => {
           </div>
 
           <div className="glass-card p-6 space-y-4">
+            <SectionHeader title="赞过的刷一刷" badge={`${likedShorts.length} 条`} subtitle="在刷一刷点心收藏的精彩片段，点击直接空降正片对应秒数" />
+            {likedShorts.length === 0 ? (
+              <div className="text-xs text-[var(--text-dim)]">还没有赞过的刷一刷片段，去左侧「刷一刷」点心即可沉淀于此。</div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+                {likedShorts.map((ls) => (
+                  <div
+                    key={`${ls.meta_id}-${ls.start}`}
+                    className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex items-center gap-3 text-xs"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/play/${ls.meta_id}?t=${Math.floor(ls.start)}`)}
+                      className="relative w-24 aspect-video rounded-xl overflow-hidden bg-black/50 shrink-0 cursor-pointer group"
+                    >
+                      {ls.poster ? (
+                        <img src={transport.resolveMediaUrl(ls.poster)} alt={ls.number} className="w-full h-full object-cover" />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center"><Flame className="w-4 h-4 text-[var(--ink)]" /></div>
+                      )}
+                      <span className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                        <Play className="w-4 h-4 fill-white text-white" />
+                      </span>
+                    </button>
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-bold text-[var(--ink)]">{ls.number}</span>
+                        <span className="text-[10px] text-[var(--text-faint)] tabular-nums">{formatTime(ls.start)} 起</span>
+                      </div>
+                      <div className="text-white/90 truncate">{ls.title}</div>
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/play/${ls.meta_id}?t=${Math.floor(ls.start)}`)}
+                          className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                        >
+                          空降播正片
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = likedShorts.filter((x) => x.meta_id !== ls.meta_id);
+                            setLikedShorts(next);
+                            try {
+                              localStorage.setItem(LIKED_SHORTS_META_KEY, JSON.stringify(next));
+                              localStorage.setItem('amane.web.shorts.liked', JSON.stringify(next.map((x) => x.meta_id)));
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                          className="text-[11px] text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                        >
+                          移出
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="glass-card p-6 space-y-4">
             <SectionHeader title="我的影评" badge={`${myComments.length} 条`} />
             {myComments.length === 0 ? (
               <div className="text-xs text-[var(--text-dim)]">暂无个人影评。</div>
@@ -616,126 +680,13 @@ export const MinePage: React.FC = () => {
         </div>
       ) : null}
 
-      {/* 6. 从夯到拉天梯榜 */}
-      {tab === 'tier' ? (
-        <div className="space-y-4">
-          <SectionHeader
-            title="从夯到拉 · 个人座次天梯榜"
-            subtitle="按历史打星与观影深度自动排座，点击海报直达影片详情"
-            action={
-              <GlassCapsule
-                size="sm"
-                edgeLight
-                disabled={tierRefreshing}
-                onClick={async () => {
-                  setTierRefreshing(true);
-                  try {
-                    await regenerateTier();
-                    await refetchTier();
-                    pushToast('已重新生成最新座次天梯榜', 'accent');
-                  } finally {
-                    setTierRefreshing(false);
-                  }
-                }}
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${tierRefreshing ? 'animate-spin' : ''}`} /> 重新排座
-              </GlassCapsule>
-            }
-          />
-          {!tierRes?.data?.rows?.length ? (
-            <EmptyGlassState
-              icon={<Trophy className="w-6 h-6" />}
-              title="还没有生成座次榜"
-              desc={tierRes?.reason || '给几部影片打星后，点右上角「重新排座」即可生成你的专属天梯'}
-            />
-          ) : (
-            <div className="space-y-3">
-              {tierRes.data.rows.map((row) => (
-                <div key={row.key} className="glass-card overflow-hidden flex flex-col sm:flex-row">
-                  <div
-                    className="sm:w-28 px-4 py-4 flex sm:flex-col items-center justify-center text-center font-bold shrink-0"
-                    style={{ backgroundColor: row.color ? `${row.color}33` : 'var(--soft)' }}
-                  >
-                    <span className="text-lg text-white">{row.key}</span>
-                    <span className="text-[11px] text-white/80 ml-2 sm:ml-0">{row.label}</span>
-                  </div>
-                  <div className="flex-1 p-3 flex flex-wrap gap-2.5 items-center min-h-[96px]">
-                    {row.items.length === 0 ? (
-                      <span className="text-xs text-[var(--text-faint)] px-2">暂无条目</span>
-                    ) : (
-                      row.items.map((entry) => (
-                        <button
-                          key={entry.id}
-                          type="button"
-                          onClick={() => navigate(`/item/${entry.id}`)}
-                          className="group w-20 text-left cursor-pointer"
-                        >
-                          <div className="aspect-[116/164] rounded-lg overflow-hidden border border-[var(--stroke)] group-hover:border-[var(--ink)] bg-black/50">
-                            {entry.poster ? (
-                              <img src={transport.resolveMediaUrl(entry.poster)} alt={entry.number || entry.name} className="w-full h-full object-cover" />
-                            ) : null}
-                          </div>
-                          <div className="text-[10px] font-semibold text-white/90 truncate mt-1 tabular-nums">
-                            {entry.number || entry.name}
-                          </div>
-                        </button>
-                      ))
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : null}
+      {/* 6. 从夯到拉天梯榜（条件生成 + 历史快照 + 设为展示/删除） */}
+      {tab === 'tier' ? <TierListView /> : null}
 
-      {/* 7. 14 项统计报表 & 年度观影报告 */}
-      {tab === 'stats' ? (
-        <div className="space-y-6">
-          <div className="glass-card p-6 space-y-4">
-            <SectionHeader title="年度观影热力日历" subtitle="近一年每日观影频次，颜色随当前 8 套宝石主题联动" />
-            <div className="overflow-x-auto pb-2">
-              <div className="grid grid-rows-7 grid-flow-col gap-1 w-max">
-                {calendar.map((d) => {
-                  const alpha = d.count === 0 ? 0.06 : d.count === 1 ? 0.28 : d.count === 2 ? 0.52 : d.count === 3 ? 0.76 : 1;
-                  return (
-                    <div
-                      key={d.date}
-                      title={`${d.date} · ${d.count} 次观看`}
-                      className="w-3 h-3 rounded-[3px]"
-                      style={{
-                        backgroundColor: d.count === 0 ? 'rgba(255,255,255,0.06)' : `rgba(var(--accent-rgb), ${alpha})`,
-                      }}
-                    />
-                  );
-                })}
-              </div>
-            </div>
-          </div>
+      {/* 7. 14 项统计报表 & 可视化年度观影报告 */}
+      {tab === 'stats' ? <StatsAndReportView calendar={calendar} /> : null}
 
-          <div className="glass-card p-6 space-y-4">
-            <SectionHeader title="14 项深度统计与年度观影报告" subtitle="由 AVera 统一统计引擎实时计算，与鸿蒙/移动端完全同源" />
-            <div className="flex flex-wrap gap-1.5">
-              {STATS_REPORTS.map((r) => (
-                <GlassCapsule key={r.key} size="sm" active={statsKind === r.key} onClick={() => setStatsKind(r.key)}>
-                  {r.label}
-                </GlassCapsule>
-              ))}
-            </div>
-            <div className="p-4 rounded-2xl bg-black/35 border border-[var(--stroke)] text-xs text-[var(--text-dim)] overflow-auto max-h-96">
-              {deepStats ? (
-                <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed">
-                  {JSON.stringify((deepStats as Record<string, unknown>).data ?? deepStats, null, 2)}
-                </pre>
-              ) : (
-                <div>正在加载统计报表…</div>
-              )}
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {/* 8. 外观、卡片展示标题模板 & 投屏口令管理 */}
+      {/* 8. 外观、卡片展示标题模板、投屏口令 & 版本更新 */}
       {tab === 'appearance' ? (
         <div className="space-y-6">
           <AppearancePrefsPanel />
@@ -744,7 +695,7 @@ export const MinePage: React.FC = () => {
             <SectionHeader
               title="投屏临时口令管理（Cast Tokens）"
               badge={`${castTokens.length} 条`}
-              subtitle="局域网 DLNA / 外部设备临时直链口令，可随时一键吊销"
+              subtitle="局域网 DLNA / 外部设备临时直链口令，在任意影片详情页可一键生成，此处可随时吊销"
             />
             {castTokens.length === 0 ? (
               <div className="text-xs text-[var(--text-dim)]">当前无生效中的临时投屏口令。</div>
@@ -754,7 +705,7 @@ export const MinePage: React.FC = () => {
                   <div key={String(ct.token || idx)} className="px-4 py-2.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between text-xs">
                     <span className="font-mono text-white/90">
                       <Cast className="w-3.5 h-3.5 inline mr-1.5 text-[var(--ink)]" />
-                      {String(ct.token || '').slice(0, 12)}… · {String(ct.canonical_key || '')}
+                      {String(ct.token || '').slice(0, 12)}… · 过期时间 {String(ct.expires_at || '').slice(0, 16).replace('T', ' ')}
                     </span>
                     <GlassCapsule
                       size="sm"
@@ -770,6 +721,36 @@ export const MinePage: React.FC = () => {
                 ))}
               </div>
             )}
+          </section>
+
+          <section className="glass-card p-6 space-y-3">
+            <SectionHeader
+              title="关于 AVera 与版本更新"
+              subtitle="查看当前服务端与客户端版本状态及升级指引"
+              action={
+                <GlassCapsule size="sm" disabled={checkingUpdate} onClick={() => void refetchUpdate()}>
+                  <Info className="w-3.5 h-3.5" /> {checkingUpdate ? '检查中…' : '检查版本'}
+                </GlassCapsule>
+              }
+            />
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="p-3.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)]">
+                <div className="text-[var(--text-dim)]">服务端版本</div>
+                <div className="text-sm font-bold text-white mt-1 font-mono">
+                  v{String((updateManifest?.server as Record<string, unknown> | undefined)?.version || '0.4.0')}
+                </div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)]">
+                <div className="text-[var(--text-dim)]">桌面 / Web 版本</div>
+                <div className="text-sm font-bold text-[var(--ink)] mt-1 font-mono">v0.4.0-m4</div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)]">
+                <div className="text-[var(--text-dim)]">通道与更新说明</div>
+                <div className="text-[11px] text-white/85 mt-1">
+                  {String((updateManifest?.client as Record<string, unknown> | undefined)?.notes || '通过 Docker 镜像或 GitHub Releases 升级')}
+                </div>
+              </div>
+            </div>
           </section>
         </div>
       ) : null}

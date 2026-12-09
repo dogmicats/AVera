@@ -681,7 +681,7 @@ const SystemAndSecurityTab: React.FC = () => {
       <PluginsAndMcpPanel />
       <BackupAndStoragePanel />
 
-      <AdvancedFold title="高级：四通道网络代理与刮削源测试" subtitle="局域网强制直连；仅需配置代理或排查单个刮削源时展开">
+      <AdvancedFold title="高级：局域网自动发现、网络代理与刮削源测试" subtitle="热配置 UDP 8781 零配置发现、四通道代理或单号试刮；默认正常时无需调整">
         <NetworkAndScraperAdvanced />
       </AdvancedFold>
 

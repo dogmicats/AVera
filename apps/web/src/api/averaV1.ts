@@ -765,15 +765,30 @@ export async function fetchStatsReport(
 }
 
 export async function fetchCastTokens(): Promise<Array<Record<string, unknown>>> {
-  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>('/api/v1/cast/tokens');
-  return Array.isArray(res.items) ? res.items : [];
+  const res = await transport.request<{
+    items?: Array<Record<string, unknown>>;
+    data?: { items?: Array<Record<string, unknown>> };
+  }>('/api/v1/cast/tokens');
+  const list = res.data?.items ?? res.items;
+  return Array.isArray(list) ? list : [];
 }
 
-export async function createCastLink(canonicalKey: string, sourceId?: number): Promise<Record<string, unknown>> {
-  return transport.request('/api/v1/cast/link', {
+export async function createCastToken(hours = 12): Promise<{
+  token: string;
+  created_at?: string;
+  expires_at?: string;
+  ttl_hours?: number;
+  base?: string;
+}> {
+  const res = await transport.request<{
+    ok?: boolean;
+    data?: { token: string; created_at?: string; expires_at?: string; ttl_hours?: number; base?: string };
+    token?: string;
+  }>('/api/v1/cast/tokens', {
     method: 'POST',
-    body: JSON.stringify({ canonical_key: canonicalKey, source_id: sourceId ?? null, ttl_sec: 3600 }),
+    body: JSON.stringify({ hours }),
   });
+  return res.data || { token: res.token || '' };
 }
 
 export async function revokeCastToken(token: string): Promise<void> {
@@ -853,4 +868,195 @@ export async function fetchItemFacetsV1(canonicalKey: string): Promise<Record<st
 export async function fetchItemSiblingsV1(canonicalKey: string): Promise<Array<Record<string, unknown>>> {
   const res = await transport.request<{ items?: Array<Record<string, unknown>> }>(`/api/v1/catalog/items/${encodeURIComponent(canonicalKey)}/siblings`);
   return Array.isArray(res.items) ? res.items : [];
+}
+
+// --- 14. LAN Discovery Admin Hot-Config (`GET/PUT /api/v1/network/discovery`) ---
+export interface LanDiscoveryAdminStatus {
+  enabled: boolean;
+  server_id: string;
+  server_name: string;
+  advertise_url: string;
+  wan_url: string;
+  share_wan_url: boolean;
+  udp_port?: number;
+  mdns_active?: boolean;
+  udp_active?: boolean;
+  local_ipv4s?: string[];
+}
+
+export async function fetchLanDiscoveryConfig(): Promise<LanDiscoveryAdminStatus> {
+  return transport.request<LanDiscoveryAdminStatus>('/api/v1/network/discovery');
+}
+
+export async function updateLanDiscoveryConfig(patch: Partial<LanDiscoveryAdminStatus>): Promise<LanDiscoveryAdminStatus> {
+  return transport.request<LanDiscoveryAdminStatus>('/api/v1/network/discovery', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+// --- 15. Auto-Ingest 4-Stage Flywheel (`GET/PUT /api/v1/ingest/pipeline/*`) ---
+export interface IngestPipelineConfig {
+  stage1_scrape: 'immediate' | 'night_only' | 'off' | string;
+  stage2_warmup: 'immediate' | 'night_only' | 'off' | string;
+  stage3_subtitle: 'immediate' | 'night_only' | 'off' | string;
+  stage4_ai: 'immediate' | 'night_only' | 'off' | string;
+  night_start_hour?: number;
+  night_end_hour?: number;
+  auto_scan_enabled?: boolean;
+  auto_scan_interval_sec?: number;
+  subtitle_min_score?: number;
+}
+
+export async function fetchIngestPipelineConfig(): Promise<IngestPipelineConfig> {
+  const res = await transport.request<{ ok?: boolean; config?: IngestPipelineConfig }>('/api/v1/ingest/pipeline/config');
+  return res.config || {
+    stage1_scrape: 'immediate',
+    stage2_warmup: 'night_only',
+    stage3_subtitle: 'night_only',
+    stage4_ai: 'off',
+  };
+}
+
+export async function updateIngestPipelineConfig(patch: Partial<IngestPipelineConfig>): Promise<IngestPipelineConfig> {
+  const res = await transport.request<{ ok?: boolean; config?: IngestPipelineConfig }>('/api/v1/ingest/pipeline/config', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+  return res.config || (patch as IngestPipelineConfig);
+}
+
+export async function fetchIngestPipelineStatus(limit = 20): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/ingest/pipeline/status?limit=${limit}`);
+}
+
+// --- 16. Pool Channels (`auto_push` / `manual_review`) & Batch Decide ---
+export interface PoolChannelConfig {
+  channel: string;
+  name?: string;
+  enabled: boolean;
+  dispatch_mode: 'manual_review' | 'auto_push' | string;
+  poll_interval_minutes?: number;
+  auto_push_filters?: {
+    blocked_keywords?: string[];
+    skip_compilations?: boolean;
+    max_per_run?: number;
+    require_links?: boolean;
+  };
+}
+
+export async function fetchPoolChannels(): Promise<PoolChannelConfig[]> {
+  const res = await transport.request<{ items?: PoolChannelConfig[]; channels?: PoolChannelConfig[] }>('/api/v1/pool/channels');
+  const list = res.items ?? res.channels;
+  return Array.isArray(list) ? list : [];
+}
+
+export async function updatePoolChannel(channel: string, patch: Partial<PoolChannelConfig>): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/pool/channels/${encodeURIComponent(channel)}`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function batchDecidePoolItems(payload: {
+  item_ids: number[];
+  decision: 'want' | 'tombstone' | 'defer';
+  reason?: string;
+  trigger_action?: string;
+}): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/pool/items/batch-decide', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+// --- 17. Full Tier List v1 (Current + Generate + Snapshots + Pick + Delete) ---
+export interface TierSlotV1 {
+  score: number;
+  title: string;
+  items: Array<{
+    id: number;
+    kind: string;
+    name: string;
+    number?: string;
+    image?: string;
+    score?: number;
+  }>;
+  more?: number;
+}
+
+export interface TierSnapshotV1 {
+  id: number;
+  created_at: string;
+  title: string;
+  summary: string;
+  total: number;
+  thumbs: string[];
+  picked: boolean;
+  tiers?: TierSlotV1[];
+}
+
+export async function fetchTierCurrentV1(): Promise<{ ok: boolean; reason?: string; data?: TierSnapshotV1 }> {
+  return transport.request('/api/v1/tier/current');
+}
+
+export async function generateTierV1(filters: {
+  kinds?: string[];
+  favorite_only?: boolean;
+  include_unrated?: boolean;
+  rated_days?: number;
+  limit_per_tier?: number;
+  title?: string;
+}): Promise<{ ok: boolean; data?: TierSnapshotV1 }> {
+  return transport.request('/api/v1/tier/generate', {
+    method: 'POST',
+    body: JSON.stringify(filters),
+  });
+}
+
+export async function fetchTierSnapshotsV1(limit = 20): Promise<TierSnapshotV1[]> {
+  const res = await transport.request<{ data?: { items?: TierSnapshotV1[] }; items?: TierSnapshotV1[] }>(
+    `/api/v1/tier/snapshots?limit=${limit}`,
+  );
+  const list = res.data?.items ?? res.items;
+  return Array.isArray(list) ? list : [];
+}
+
+export async function pickTierSnapshotV1(id: number): Promise<void> {
+  await transport.request('/api/v1/tier/pick', {
+    method: 'POST',
+    body: JSON.stringify({ id }),
+  });
+}
+
+export async function deleteTierSnapshotV1(id: number): Promise<void> {
+  await transport.request(`/api/v1/tier/snapshots/${id}`, { method: 'DELETE' });
+}
+
+// --- 18. Actor Stills & AI Analyzed Films ---
+export async function fetchActorStillsV1(actorId: number, limit = 24): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>(
+    `/api/v1/actors/${actorId}/stills?limit=${limit}`,
+  );
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchAnalyzedFilmsV1(params: {
+  limit?: number;
+  offset?: number;
+  q?: string;
+  story_only?: boolean;
+} = {}): Promise<{ items: Array<Record<string, unknown>>; total: number }> {
+  const sp = new URLSearchParams();
+  sp.set('limit', String(params.limit ?? 40));
+  sp.set('offset', String(params.offset ?? 0));
+  if (params.q?.trim()) sp.set('q', params.q.trim());
+  if (params.story_only) sp.set('story_only', '1');
+  const res = await transport.request<{ items?: Array<Record<string, unknown>>; total?: number }>(
+    `/api/v1/ai/chapters?${sp.toString()}`,
+  );
+  return {
+    items: Array.isArray(res.items) ? res.items : [],
+    total: Number(res.total ?? (res.items?.length || 0)),
+  };
 }

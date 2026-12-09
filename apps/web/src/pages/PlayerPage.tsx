@@ -353,6 +353,8 @@ export const PlayerPage: React.FC = () => {
     navigate(-1);
   };
 
+  const seekStep = prefs.seekStep || 10;
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -361,12 +363,12 @@ export const PlayerPage: React.FC = () => {
         togglePlay();
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        seekTo(currentTime + 10);
-        flashHud('+10s');
+        seekTo(currentTime + seekStep);
+        flashHud(`+${seekStep}s`);
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        seekTo(currentTime - 10);
-        flashHud('-10s');
+        seekTo(currentTime - seekStep);
+        flashHud(`-${seekStep}s`);
       } else if (e.key.toLowerCase() === 'm') {
         setMuted((v) => !v);
       } else if (e.key.toLowerCase() === 's') {
@@ -378,7 +380,7 @@ export const PlayerPage: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [currentTime, navigate]);
+  }, [currentTime, navigate, seekStep]);
 
   const activeChapter = useMemo(() => {
     const ms = currentTime * 1000;
@@ -764,8 +766,8 @@ export const PlayerPage: React.FC = () => {
               ))}
             </div>
 
-            {/* 时间偏移 & 字号 */}
-            <div className="p-2.5 rounded-xl bg-white/[0.03] border border-[var(--stroke)] space-y-2 text-[11px]">
+            {/* 时间偏移 & 字幕全套样式 & 快进步长（与鸿蒙 SubStyle / PlayerSettings 对齐） */}
+            <div className="p-2.5 rounded-xl bg-white/[0.03] border border-[var(--stroke)] space-y-2.5 text-[11px]">
               <div className="flex items-center justify-between">
                 <span className="text-[var(--text-dim)]">时间偏移</span>
                 <div className="flex items-center gap-1">
@@ -776,9 +778,14 @@ export const PlayerPage: React.FC = () => {
                   >
                     -0.5s
                   </button>
-                  <span className="w-11 text-center text-[var(--ink)] tabular-nums">
+                  <button
+                    type="button"
+                    title="点击归零"
+                    onClick={() => setSubOffset(0)}
+                    className="w-11 text-center text-[var(--ink)] tabular-nums hover:underline cursor-pointer"
+                  >
                     {subOffset > 0 ? `+${subOffset}s` : `${subOffset}s`}
-                  </span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setSubOffset((o) => Number((o + 0.5).toFixed(1)))}
@@ -801,6 +808,69 @@ export const PlayerPage: React.FC = () => {
                       }`}
                     >
                       {sz}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--text-dim)]">字幕字色</span>
+                <div className="flex items-center gap-1.5">
+                  {[
+                    { c: '#FFFFFF', lbl: '纯白' },
+                    { c: '#F6CD84', lbl: '暖金' },
+                    { c: '#78E2D7', lbl: '青碧' },
+                    { c: '#FF9EBF', lbl: '樱粉' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.c}
+                      type="button"
+                      title={opt.lbl}
+                      onClick={() => updatePrefs({ subStyle: { ...prefs.subStyle, color: opt.c } })}
+                      className={`w-4 h-4 rounded-full border cursor-pointer ${
+                        prefs.subStyle.color === opt.c ? 'border-white scale-110 ring-2 ring-[var(--ink)]' : 'border-white/30'
+                      }`}
+                      style={{ backgroundColor: opt.c }}
+                    />
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--text-dim)]">底色透明</span>
+                <div className="flex items-center gap-1">
+                  {[
+                    { v: 0, lbl: '无底' },
+                    { v: 0.45, lbl: '半透' },
+                    { v: 0.78, lbl: '深底' },
+                  ].map((bg) => (
+                    <button
+                      key={bg.lbl}
+                      type="button"
+                      onClick={() => updatePrefs({ subStyle: { ...prefs.subStyle, bgOpacity: bg.v } })}
+                      className={`px-1.5 py-0.5 rounded cursor-pointer ${
+                        Math.abs(prefs.subStyle.bgOpacity - bg.v) < 0.05 ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-white/10 text-white/70'
+                      }`}
+                    >
+                      {bg.lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-between pt-1.5 border-t border-white/10">
+                <span className="text-[var(--text-dim)]">左右键步长</span>
+                <div className="flex items-center gap-1">
+                  {[5, 10, 15, 30].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => {
+                        updatePrefs({ seekStep: sec });
+                        flashHud(`快进步长 ${sec}s`);
+                      }}
+                      className={`px-1.5 py-0.5 rounded cursor-pointer tabular-nums ${
+                        seekStep === sec ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-white/10 text-white/70'
+                      }`}
+                    >
+                      {sec}s
                     </button>
                   ))}
                 </div>

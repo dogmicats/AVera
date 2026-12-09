@@ -30,6 +30,7 @@ const DEFAULT_PREFS: LocalUserPrefs = {
   ambientGlow: true,
   hoverScrub: true,
   defaultExternalPlayer: 'mpv',
+  seekStep: 10,
   subStyle: {
     fontSize: 20,
     bgOpacity: 0.55,

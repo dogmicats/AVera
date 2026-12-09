@@ -40,6 +40,22 @@ export interface NativeMpvLoadParams {
   vo?: string;
 }
 
+export interface DiscoveredServer {
+  service: string;
+  server_id: string;
+  server_name: string;
+  version: string;
+  port: number;
+  url: string;
+  sender_ip: string;
+  advertise_url?: string | null;
+  wan_url?: string | null;
+  sandbox_mode?: boolean;
+  setup_required?: boolean;
+  via: 'udp' | 'http-subnet' | 'http-direct' | string;
+  latency_ms: number;
+}
+
 export interface DesktopWindowBridge {
   isDesktop: boolean;
   minimize: () => Promise<void>;
@@ -58,6 +74,7 @@ export interface DesktopWindowBridge {
   mpvStop: () => Promise<void>;
   openExternalPlayer: (player: 'mpv' | 'potplayer' | 'iina' | 'system', target: string) => Promise<boolean>;
   checkLocalPathExists: (localPath: string) => Promise<boolean>;
+  lanDiscover: (forceSubnet?: boolean, timeoutMs?: number) => Promise<DiscoveredServer[]>;
 }
 
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T | null> {
@@ -160,5 +177,12 @@ export const desktopBridge: DesktopWindowBridge = {
     if (!localPath) return false;
     const res = await tauriInvoke<boolean>('avera_check_local_path', { path: localPath });
     return Boolean(res);
+  },
+  async lanDiscover(forceSubnet = false, timeoutMs = 1100) {
+    const res = await tauriInvoke<DiscoveredServer[]>('avera_lan_discover', {
+      forceSubnet,
+      timeoutMs,
+    });
+    return Array.isArray(res) ? res : [];
   },
 };

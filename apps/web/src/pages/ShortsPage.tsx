@@ -16,6 +16,17 @@ import { fetchShorts } from '@/api/client';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, GlassIconButton } from '@/components/ui/GlassKit';
 
 const LIKED_KEY = 'amane.web.shorts.liked';
+export const LIKED_SHORTS_META_KEY = 'avera.web.shorts.liked.v2';
+
+export interface LikedShortRecord {
+  meta_id: number;
+  number: string;
+  title: string;
+  poster?: string;
+  start: number;
+  dur: number;
+  liked_at: string;
+}
 
 export const ShortsPage: React.FC = () => {
   const navigate = useNavigate();
@@ -75,9 +86,24 @@ export const ShortsPage: React.FC = () => {
 
   const toggleLike = (mid: number) => {
     setLikedIds((prev) => {
-      const next = prev.includes(mid) ? prev.filter((x) => x !== mid) : [...prev, mid];
+      const removing = prev.includes(mid);
+      const next = removing ? prev.filter((x) => x !== mid) : [...prev, mid];
       try {
         localStorage.setItem(LIKED_KEY, JSON.stringify(next));
+        const rawMeta = JSON.parse(localStorage.getItem(LIKED_SHORTS_META_KEY) || '[]') as LikedShortRecord[];
+        const filtered = Array.isArray(rawMeta) ? rawMeta.filter((r) => r.meta_id !== mid) : [];
+        if (!removing && current && current.meta_id === mid) {
+          filtered.unshift({
+            meta_id: mid,
+            number: current.number,
+            title: current.title,
+            poster: current.thumb || current.poster,
+            start: current.start,
+            dur: current.dur,
+            liked_at: new Date().toISOString(),
+          });
+        }
+        localStorage.setItem(LIKED_SHORTS_META_KEY, JSON.stringify(filtered.slice(0, 120)));
       } catch {
         // ignore
       }

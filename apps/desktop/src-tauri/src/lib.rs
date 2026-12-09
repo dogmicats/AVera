@@ -4,8 +4,10 @@
 //! - Frameless Window Controls, Always-On-Top Mini Window & Pure Mute+Minimize Boss Key
 //! - LAN SMB Direct-Play Probe & External Player Escape Hatch
 
+mod discovery;
 mod mpv_engine;
 
+use discovery::{discover_lan_servers, DiscoveredServer};
 use mpv_engine::{MpvController, MpvLoadPayload, MpvLoadResult, NativeMpvInfo, NativeMpvState};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -171,6 +173,18 @@ fn avera_open_external(player: String, target: String) -> bool {
     }
 }
 
+#[tauri::command]
+async fn avera_lan_discover(
+    force_subnet: Option<bool>,
+    timeout_ms: Option<u64>,
+) -> Vec<DiscoveredServer> {
+    let subnet = force_subnet.unwrap_or(false);
+    let budget = timeout_ms.unwrap_or(1100);
+    tauri::async_runtime::spawn_blocking(move || discover_lan_servers(subnet, budget))
+        .await
+        .unwrap_or_default()
+}
+
 fn collect_mpv_search_dirs(app: &tauri::App) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(res_dir) = app.path().resource_dir() {
@@ -227,6 +241,7 @@ pub fn run() {
             avera_mpv_state,
             avera_check_local_path,
             avera_open_external,
+            avera_lan_discover,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AVera Desktop application");

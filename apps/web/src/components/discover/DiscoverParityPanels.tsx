@@ -2,12 +2,14 @@ import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
+  BookOpen,
   Clock,
   Flame,
   FolderPlus,
   Hash,
   Heart,
   Plus,
+  Search,
   SkipForward,
   Sparkles,
   Trash2,
@@ -24,6 +26,7 @@ import {
 import {
   createVirtualFacet,
   deleteVirtualFacet,
+  fetchAnalyzedFilmsV1,
   fetchSeriesByTags,
   fetchTopFacetSuggestions,
   fetchVirtualFacets,
@@ -40,9 +43,10 @@ const LETTERS = ['ALL', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split(''), '#'];
 export const PrefixDictPanel: React.FC = () => {
   const navigate = useNavigate();
   const [letter, setLetter] = useState('ALL');
+  const [prefixQ, setPrefixQ] = useState('');
   const { data: browse } = useQuery({
     queryKey: ['prefix-dict-source'],
-    queryFn: () => fetchBrowse({ limit: 200, offset: 0, sort: 'recent' }),
+    queryFn: () => fetchBrowse({ limit: 500, offset: 0, sort: 'recent' }),
   });
 
   const prefixGroups = useMemo(() => {
@@ -62,6 +66,7 @@ export const PrefixDictPanel: React.FC = () => {
   }, [browse]);
 
   const filtered = prefixGroups.filter((g) => {
+    if (prefixQ.trim() && !g.prefix.includes(prefixQ.trim().toUpperCase())) return false;
     if (letter === 'ALL') return true;
     if (letter === '#') return !/^[A-Z]/.test(g.prefix);
     return g.prefix.startsWith(letter);
@@ -72,7 +77,31 @@ export const PrefixDictPanel: React.FC = () => {
       <SectionHeader
         title="番号前缀与厂牌字母字典"
         badge={`${prefixGroups.length} 个前缀`}
-        subtitle="按字母快速定位厂牌番号系列，点击直达对应片库视图"
+        subtitle="按字母或直接输入前缀定位厂牌系列，支持直达全库筛选"
+        action={
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (prefixQ.trim()) navigate(`/library?q=${encodeURIComponent(`${prefixQ.trim().toUpperCase()}-`)}`);
+            }}
+            className="flex items-center gap-1.5"
+          >
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                value={prefixQ}
+                onChange={(e) => setPrefixQ(e.target.value)}
+                placeholder="搜或直达前缀（如 SSIS）"
+                className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-48"
+              />
+            </div>
+            {prefixQ.trim() ? (
+              <GlassCapsule size="sm" type="submit">
+                直达全库
+              </GlassCapsule>
+            ) : null}
+          </form>
+        }
       />
       <div className="flex flex-wrap gap-1">
         {LETTERS.map((ch) => (
@@ -371,6 +400,104 @@ export const VirtualFacetsPanel: React.FC = () => {
               </button>
             </div>
           ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* =========================================================================
+ * 5. 已用 AI 拆解的影片总览（对照鸿蒙 v3.0.1.0 AnalyzedFilmsPage）
+ * ========================================================================= */
+export const AnalyzedFilmsPanel: React.FC = () => {
+  const navigate = useNavigate();
+  const [q, setQ] = useState('');
+  const [storyOnly, setStoryOnly] = useState(false);
+
+  const { data, isLoading } = useQuery({
+    queryKey: ['v1-analyzed-films', q, storyOnly],
+    queryFn: () => fetchAnalyzedFilmsV1({ limit: 48, offset: 0, q, story_only: storyOnly }),
+    enabled: !transport.isDemoMode(),
+  });
+
+  const items = data?.items ?? [];
+
+  return (
+    <div className="space-y-4">
+      <SectionHeader
+        title="已用 AI 拆解的影片"
+        badge={`${data?.total ?? items.length} 部`}
+        subtitle="支持按番号/片名/剧情摘要搜索，点「视觉小说」直达图文故事模式"
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder="搜番号、标题或剧情…"
+                className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-48"
+              />
+            </div>
+            <GlassCapsule size="sm" active={storyOnly} onClick={() => setStoryOnly((v) => !v)}>
+              <BookOpen className="w-3.5 h-3.5" /> 仅看已有轻小说
+            </GlassCapsule>
+          </div>
+        }
+      />
+
+      {isLoading ? (
+        <div className="py-10 text-center text-xs text-[var(--text-dim)]">正在加载已拆解影片…</div>
+      ) : items.length === 0 ? (
+        <EmptyGlassState
+          icon={<Sparkles className="w-6 h-6" />}
+          title="暂无匹配的已拆解影片"
+          desc="在影片详情页点击「AI 拆解章节」或在管理台开启自动拆解后，影片会自动汇聚于此。"
+        />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {items.map((it, idx) => {
+            const mid = Number(it.metadata_id || it.item_id || it.id || 0);
+            const poster = String(it.fanart || it.poster || it.thumb || '');
+            return (
+              <div
+                key={`${mid}-${idx}`}
+                onClick={() => mid && navigate(`/item/${mid}`)}
+                className="glass-card p-3.5 flex gap-3.5 cursor-pointer hover:border-[var(--ink)] transition-colors"
+              >
+                <div className="w-24 aspect-[116/164] rounded-xl overflow-hidden bg-black/50 shrink-0">
+                  {poster ? <img src={transport.resolveMediaUrl(poster)} alt="" className="w-full h-full object-cover" /> : null}
+                </div>
+                <div className="min-w-0 flex-1 flex flex-col justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-mono font-bold text-[var(--ink)]">{String(it.number || it.canonical_key || '')}</span>
+                      <span className="text-[10px] text-[var(--text-faint)] tabular-nums">
+                        {Number(it.chapter_count || 0)} 幕
+                      </span>
+                    </div>
+                    <div className="text-xs font-semibold text-white line-clamp-2">{String(it.title || '')}</div>
+                    {it.summary ? (
+                      <p className="text-[11px] text-[var(--text-dim)] line-clamp-2 leading-relaxed">{String(it.summary)}</p>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center justify-end gap-1.5">
+                    {mid > 0 ? (
+                      <GlassCapsule
+                        size="sm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          navigate(`/story/${mid}`);
+                        }}
+                      >
+                        <BookOpen className="w-3 h-3 text-[var(--ink)]" /> 视觉小说
+                      </GlassCapsule>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

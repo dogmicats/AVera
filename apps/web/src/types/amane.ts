@@ -34,6 +34,7 @@ export interface MediaItem {
   fanart_ratio?: number;
   reason_kind?: string;
   reason_text?: string;
+  reason?: string;
   versions?: number;
   source_count?: number;
   is_online?: boolean;
@@ -785,13 +786,14 @@ export interface SubtitleStylePrefs {
   fontSize: number; // 14..32 px
   bgOpacity: number; // 0 | 0.45 | 0.78
   bottomOffset: number; // 6..26 %
-  color: '#FFFFFF' | '#F2C14E';
+  color: string;
 }
 
 export interface LocalUserPrefs {
   ambientGlow: boolean;
   hoverScrub: boolean;
   defaultExternalPlayer: 'mpv' | 'potplayer' | 'iina';
+  seekStep?: number;
   subStyle: SubtitleStylePrefs;
   shortcuts: {
     search: string;

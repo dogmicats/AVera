@@ -14,15 +14,18 @@ import {
   Play,
   Plus,
   QrCode,
+  Radar,
   RefreshCw,
   Search,
   Server,
   ShieldCheck,
   Sparkles,
   Star,
+  Wifi,
   X,
 } from 'lucide-react';
 import { isTauriRuntime, transport, type ConnectionMode } from '@/adapters/transport';
+import type { DiscoveredServer } from '@/adapters/desktop';
 import { formatMs } from '@/adapters/player';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
 import {
@@ -705,16 +708,59 @@ const ConnectServerModal: React.FC = () => {
   const [mode, setMode] = useState<ConnectionMode>(transportCfg.mode);
   const [serverBase, setServerBase] = useState(transportCfg.serverBase);
   const [wanBase, setWanBase] = useState(transportCfg.wanBase);
+  const [serverId, setServerId] = useState(transportCfg.serverId || '');
+  const [lanServers, setLanServers] = useState<DiscoveredServer[]>([]);
+  const [scanningLan, setScanningLan] = useState(false);
+  const [lanScannedOnce, setLanScannedOnce] = useState(false);
 
   const [qrCode, setQrCode] = useState('');
   const [qrStatus, setQrStatus] = useState<'idle' | 'pending' | 'approved' | 'expired' | 'error'>('idle');
   const [qrMsg, setQrMsg] = useState('');
 
+  const runLanScan = async (forceSubnet = false) => {
+    setScanningLan(true);
+    try {
+      const found = await transport.discoverLanServers(forceSubnet);
+      setLanServers(found);
+      setLanScannedOnce(true);
+    } catch {
+      setLanScannedOnce(true);
+    } finally {
+      setScanningLan(false);
+    }
+  };
+
   useEffect(() => {
     setMode(transportCfg.mode);
     setServerBase(transportCfg.serverBase);
     setWanBase(transportCfg.wanBase);
-  }, [transportCfg, connectModalOpen]);
+    setServerId(transportCfg.serverId || '');
+    if (connectModalOpen && (isDesktop || transportCfg.mode === 'direct')) {
+      void runLanScan(false);
+    }
+  }, [transportCfg, connectModalOpen, isDesktop]);
+
+  const applyDiscoveredServer = async (srv: DiscoveredServer, switchToPassword = true) => {
+    // 严格遵守红线：点选局域网服务绝不覆写用户已手动填写的 WAN 地址
+    const nextWan = wanBase.trim() || srv.wan_url || '';
+    setMode('direct');
+    setServerBase(srv.url);
+    setServerId(srv.server_id);
+    if (!wanBase.trim() && srv.wan_url) setWanBase(srv.wan_url);
+    transport.setConfig({
+      mode: 'direct',
+      serverBase: srv.url,
+      wanBase: nextWan,
+      serverId: srv.server_id,
+    });
+    await connectServer({
+      mode: 'direct',
+      serverBase: srv.url,
+      wanBase: nextWan,
+      serverId: srv.server_id,
+    });
+    if (switchToPassword) setAuthTab('password');
+  };
 
   const startQrSession = async () => {
     setQrStatus('pending');
@@ -764,9 +810,10 @@ const ConnectServerModal: React.FC = () => {
         mode: 'direct',
         serverBase: serverBase.trim() || 'http://127.0.0.1:8780',
         wanBase: wanBase.trim(),
+        serverId: serverId || undefined,
       });
     } else {
-      transport.setConfig({ mode: 'proxy', serverBase: '.', wanBase: '' });
+      transport.setConfig({ mode: 'proxy', serverBase: '.', wanBase: '', serverId: '' });
     }
     if (setupRequired) {
       await setupInitialAdmin(username.trim(), password);
@@ -824,12 +871,68 @@ const ConnectServerModal: React.FC = () => {
             </GlassCapsule>
           ) : null}
           <GlassCapsule size="sm" active={authTab === 'network'} onClick={() => setAuthTab('network')}>
-            <Server className="w-3.5 h-3.5" /> 服务地址（LAN/WAN）
+            <Radar className="w-3.5 h-3.5" /> 局域网嗅探与地址
           </GlassCapsule>
         </div>
 
         {authTab === 'password' ? (
           <form onSubmit={(e) => void handlePasswordSubmit(e)} className="space-y-3 text-xs">
+            {/* 桌面端 / 直连模式：顶部展示自动嗅探到的局域网服务器，点选即连 */}
+            {(isDesktop || mode === 'direct') && (lanServers.length > 0 || scanningLan) ? (
+              <div className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[var(--ink)] flex items-center gap-1.5">
+                    <Wifi className={`w-3.5 h-3.5 ${scanningLan ? 'animate-pulse' : ''}`} />
+                    {scanningLan ? '正在自动嗅探局域网 AVera 服务器…' : `已发现 ${lanServers.length} 台局域网服务器（点选切换）`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void runLanScan(false)}
+                    disabled={scanningLan}
+                    className="text-[11px] text-[var(--text-dim)] hover:text-white cursor-pointer disabled:opacity-40"
+                  >
+                    刷新
+                  </button>
+                </div>
+                {lanServers.length > 0 ? (
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
+                    {lanServers.map((srv) => {
+                      const active = serverBase.replace(/\/+$/, '') === srv.url.replace(/\/+$/, '');
+                      return (
+                        <button
+                          key={srv.server_id}
+                          type="button"
+                          onClick={() => void applyDiscoveredServer(srv, true)}
+                          className={[
+                            'w-full px-3 py-2 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors cursor-pointer',
+                            active
+                              ? 'bg-[rgba(var(--accent-rgb),0.18)] border-[rgba(var(--ink-rgb),0.55)]'
+                              : 'bg-black/25 border-white/10 hover:bg-white/[0.07]',
+                          ].join(' ')}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-semibold text-white truncate">{srv.server_name}</span>
+                              {srv.version ? <span className="text-[10px] text-[var(--text-faint)]">v{srv.version}</span> : null}
+                              {srv.sandbox_mode ? (
+                                <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 text-[10px]">沙盒</span>
+                              ) : null}
+                            </div>
+                            <div className="text-[10px] text-[var(--text-dim)] font-mono truncate">{srv.url}</div>
+                          </div>
+                          <div className="shrink-0 text-right">
+                            <span className="text-[10px] text-emerald-300 tabular-nums">{srv.latency_ms}ms</span>
+                            <div className="text-[9px] text-[var(--text-faint)]">
+                              {srv.via === 'udp' ? 'UDP 广播' : srv.via === 'http-subnet' ? '网段探测' : '直连'}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             <div>
               <label className="block text-[var(--text-dim)] mb-1">用户名</label>
               <input
@@ -919,6 +1022,72 @@ const ConnectServerModal: React.FC = () => {
             </div>
             {mode === 'direct' ? (
               <>
+                {/* 零配置局域网服务器嗅探区 */}
+                <div className="p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-white flex items-center gap-1.5">
+                      <Radar className={`w-4 h-4 text-[var(--ink)] ${scanningLan ? 'animate-spin' : ''}`} />
+                      局域网服务器嗅探
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <GlassCapsule size="sm" disabled={scanningLan} onClick={() => void runLanScan(false)}>
+                        <RefreshCw className={`w-3 h-3 ${scanningLan ? 'animate-spin' : ''}`} />
+                        {scanningLan ? '嗅探中…' : '快速嗅探'}
+                      </GlassCapsule>
+                      {isDesktop ? (
+                        <GlassCapsule size="sm" disabled={scanningLan} onClick={() => void runLanScan(true)}>
+                          深度扫 /24 网段
+                        </GlassCapsule>
+                      ) : null}
+                    </div>
+                  </div>
+                  {lanServers.length === 0 ? (
+                    <div className="text-[11px] text-[var(--text-faint)]">
+                      {scanningLan
+                        ? '正在并发发送 UDP 8781 广播与网段探测…'
+                        : lanScannedOnce
+                          ? '未扫到局域网服务（如 Docker bridge 未映射 UDP 8781，可点「深度扫 /24 网段」或在下方手填地址）。'
+                          : '点击「快速嗅探」自动发现同一局域网中的 AVera 服务器，零手输点选即连。'}
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                      {lanServers.map((srv) => {
+                        const active = serverBase.replace(/\/+$/, '') === srv.url.replace(/\/+$/, '');
+                        return (
+                          <button
+                            key={srv.server_id}
+                            type="button"
+                            onClick={() => void applyDiscoveredServer(srv, false)}
+                            className={[
+                              'w-full px-3 py-2.5 rounded-xl border text-left flex items-center justify-between gap-2 cursor-pointer transition-colors',
+                              active
+                                ? 'bg-[rgba(var(--accent-rgb),0.18)] border-[rgba(var(--ink-rgb),0.55)]'
+                                : 'bg-black/25 border-white/10 hover:bg-white/[0.08]',
+                            ].join(' ')}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-bold text-white">{srv.server_name}</span>
+                                {srv.version ? <span className="text-[10px] text-[var(--ink)]">v{srv.version}</span> : null}
+                                {srv.sandbox_mode ? <span className="px-1.5 rounded bg-amber-500/20 text-amber-300 text-[10px]">沙盒</span> : null}
+                                {srv.setup_required ? <span className="px-1.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px]">待初始化</span> : null}
+                                {srv.wan_url ? <span className="px-1.5 rounded bg-sky-500/20 text-sky-300 text-[10px]">含公网地址</span> : null}
+                              </div>
+                              <div className="text-[11px] font-mono text-[var(--text-dim)] truncate mt-0.5">{srv.url}</div>
+                            </div>
+                            <div className="shrink-0 text-right">
+                              <div className="text-[11px] font-semibold text-emerald-300 tabular-nums">{srv.latency_ms}ms</div>
+                              <div className="text-[10px] text-[var(--text-faint)]">
+                                {srv.via === 'udp' ? 'UDP 8781' : srv.via === 'http-subnet' ? '/24 兜底' : 'HTTP'}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
                 <div>
                   <label className="block text-[var(--text-dim)] mb-1">局域网直连地址（LAN，在家优先毫秒直连）</label>
                   <input
@@ -929,7 +1098,7 @@ const ConnectServerModal: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="block text-[var(--text-dim)] mb-1">公网反代/域名备用地址（WAN，出门自动无感切换）</label>
+                  <label className="block text-[var(--text-dim)] mb-1">公网反代/域名备用地址（WAN，出门自动无感切换；选局域网时不会被覆盖）</label>
                   <input
                     value={wanBase}
                     onChange={(e) => setWanBase(e.target.value)}
@@ -952,6 +1121,7 @@ const ConnectServerModal: React.FC = () => {
                     mode,
                     serverBase: mode === 'proxy' ? '.' : serverBase.trim() || 'http://127.0.0.1:8780',
                     wanBase: mode === 'proxy' ? '' : wanBase.trim(),
+                    serverId: mode === 'proxy' ? '' : serverId,
                   })
                 }
               >

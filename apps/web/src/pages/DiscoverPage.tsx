@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AnalyzedFilmsPanel,
   PrefixDictPanel,
   SeriesByTagsPanel,
   SwipeDiscoveryPanel,
@@ -60,10 +61,15 @@ export const DiscoverPage: React.FC = () => {
 
   const initialTab = (searchParams.get('tab') as DiscoverTab) || 'plot';
   const [tab, setTab] = useState<DiscoverTab>(initialTab);
+  React.useEffect(() => {
+    const qTab = searchParams.get('tab') as DiscoverTab | null;
+    if (qTab && qTab !== tab) setTab(qTab);
+  }, [searchParams]);
   const [facetKind, setFacetKind] = useState<'tag' | 'series' | 'studio' | 'director'>('tag');
   const [facetQ, setFacetQ] = useState('');
 
   const [activePlotTagId, setActivePlotTagId] = useState<number>(() => Number(searchParams.get('tag') || 0));
+  const [plotSubView, setPlotSubView] = useState<'tags' | 'analyzed'>('tags');
   const [activeChannelId, setActiveChannelId] = useState<number>(0);
   const [gachaSeed, setGachaSeed] = useState(0);
   const [similarModal, setSimilarModal] = useState<{ source: StillItem; items: StillItem[]; loading: boolean } | null>(null);
@@ -172,10 +178,22 @@ export const DiscoverPage: React.FC = () => {
         </div>
       </div>
 
-      {/* 1. AI 剧情桥段墙 */}
+      {/* 1. AI 剧情桥段墙 + 已拆解影片（v3.0.1.0 AnalyzedFilmsPage 对齐） */}
       {tab === 'plot' ? (
         <div className="space-y-6">
-          {activePlotTagId > 0 && plotTagDetail ? (
+          {activePlotTagId === 0 ? (
+            <div className="flex items-center gap-2">
+              <GlassCapsule size="sm" active={plotSubView === 'tags'} onClick={() => setPlotSubView('tags')}>
+                <Sparkles className="w-3.5 h-3.5" /> 剧情桥段标签墙
+              </GlassCapsule>
+              <GlassCapsule size="sm" active={plotSubView === 'analyzed'} onClick={() => setPlotSubView('analyzed')}>
+                <Layers className="w-3.5 h-3.5" /> 已用 AI 拆解的影片
+              </GlassCapsule>
+            </div>
+          ) : null}
+          {activePlotTagId === 0 && plotSubView === 'analyzed' ? (
+            <AnalyzedFilmsPanel />
+          ) : activePlotTagId > 0 && plotTagDetail ? (
             <div className="space-y-6">
               <div className="flex items-center gap-3">
                 <GlassCapsule size="sm" onClick={() => setActivePlotTagId(0)}>

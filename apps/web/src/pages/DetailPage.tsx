@@ -4,7 +4,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   BookOpen,
+  Cast,
   Clock,
+  Copy,
   Download,
   Edit3,
   ExternalLink,
@@ -36,6 +38,8 @@ import {
 } from '@/adapters/player';
 import {
   clearCustomCover,
+  createCastToken,
+  fetchItemFacetsV1,
   fetchItemSiblingsV1,
   recomputeItemMetadata,
   runPluginAction,
@@ -83,7 +87,7 @@ export const DetailPage: React.FC = () => {
   const metaId = Number(id || 0);
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { openTagModal, openLightbox, pushToast, capabilities } = useApp();
+  const { openTagModal, openLightbox, pushToast, capabilities, cloudPrefs } = useApp();
 
   const [tab, setTab] = useState<DetailTab>('overview');
   const [commentText, setCommentText] = useState('');
@@ -91,6 +95,8 @@ export const DetailPage: React.FC = () => {
   const [rescrapeLoading, setRescrapeLoading] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [subModalOpen, setSubModalOpen] = useState(false);
+  const [castModal, setCastModal] = useState<{ url: string; expiresAt?: string; token: string } | null>(null);
+  const [castLoading, setCastLoading] = useState(false);
 
   const { data: detail, isLoading } = useQuery({
     queryKey: ['item', metaId],
@@ -135,6 +141,28 @@ export const DetailPage: React.FC = () => {
     queryFn: () => fetchItemSiblingsV1(canonicalKey),
     enabled: Boolean(canonicalKey) && !transport.isDemoMode(),
   });
+
+  const { data: itemFacets } = useQuery({
+    queryKey: ['item-facets', canonicalKey],
+    queryFn: () => fetchItemFacetsV1(canonicalKey),
+    enabled: Boolean(canonicalKey) && !transport.isDemoMode(),
+  });
+
+  const handleCreateCastLink = async () => {
+    if (!detail || transport.isDemoMode()) return;
+    setCastLoading(true);
+    try {
+      const res = await createCastToken(12);
+      const base = (res.base || transport.getRuntimeMeta().activeBase || window.location.origin).replace(/\/+$/, '');
+      const keyParam = streams[0]?.key ? `&key=${encodeURIComponent(streams[0].key)}` : '';
+      const playUrl = `${base}/api/user/play/${detail.id}?ct=${encodeURIComponent(res.token)}${keyParam}`;
+      setCastModal({ url: playUrl, expiresAt: res.expires_at, token: res.token });
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '生成投屏直链失败', 'danger');
+    } finally {
+      setCastLoading(false);
+    }
+  };
 
   if (isLoading && !detail) {
     return (
@@ -377,6 +405,12 @@ export const DetailPage: React.FC = () => {
               <GlassCapsule size="md" onClick={() => openTagModal(detail)}>
                 <FolderPlus className="w-4 h-4" /> 清单
               </GlassCapsule>
+
+              {!transport.isDemoMode() ? (
+                <GlassCapsule size="md" disabled={castLoading} onClick={() => void handleCreateCastLink()}>
+                  <Cast className="w-4 h-4 text-[var(--ink)]" /> {castLoading ? '生成中…' : '投屏直链'}
+                </GlassCapsule>
+              ) : null}
             </div>
 
             <div className="flex flex-wrap items-center gap-4 pt-1 text-xs">
@@ -548,9 +582,64 @@ export const DetailPage: React.FC = () => {
                     </button>
                   </div>
                 ) : null}
+                {detail.director ? (
+                  <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
+                    <span className="text-[var(--text-faint)]">导演</span>
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/library?facetKind=director&facetName=${encodeURIComponent(detail.director || '')}`)}
+                      className="text-white hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      {detail.director}
+                    </button>
+                  </div>
+                ) : null}
               </div>
             </div>
           </div>
+
+          {/* 同系列 / 同片商 / 同导演 关联入口块（对照鸿蒙 ItemFacetBlocks） */}
+          {itemFacets && (itemFacets.series || itemFacets.studio || itemFacets.director) ? (
+            <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {([
+                ['series', '同系列合集', itemFacets.series],
+                ['studio', '同片商作品', itemFacets.studio],
+                ['director', '同导演作品', itemFacets.director],
+              ] as const)
+                .filter(([, , blk]) => Boolean(blk && typeof blk === 'object' && (blk as { name?: string }).name))
+                .map(([fk, label, rawBlk]) => {
+                  const blk = rawBlk as { name: string; count?: number; posters?: string[] };
+                  return (
+                    <button
+                      key={fk}
+                      type="button"
+                      onClick={() => navigate(`/library?facetKind=${fk}&facetName=${encodeURIComponent(blk.name)}`)}
+                      className="glass-card p-4 text-left flex items-center justify-between gap-3 hover:border-[var(--ink)] cursor-pointer transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[11px] text-[var(--text-faint)]">{label}</div>
+                        <div className="text-sm font-bold text-white truncate mt-0.5">{blk.name}</div>
+                        <div className="text-[11px] text-[var(--ink)] tabular-nums mt-0.5">
+                          库内 {blk.count ?? 0} 部 →
+                        </div>
+                      </div>
+                      {Array.isArray(blk.posters) && blk.posters.length > 0 ? (
+                        <div className="flex -space-x-2 shrink-0">
+                          {blk.posters.slice(0, 3).map((p, i) => (
+                            <img
+                              key={`${p}-${i}`}
+                              src={transport.resolveMediaUrl(p)}
+                              alt=""
+                              className="w-8 h-11 rounded object-cover border border-black/70"
+                            />
+                          ))}
+                        </div>
+                      ) : null}
+                    </button>
+                  );
+                })}
+            </section>
+          ) : null}
 
           {/* 预告片入口严格随 capabilities.trailersEnabled 默认隐藏 */}
           {capabilities?.trailersEnabled && detail.trailers && detail.trailers.length > 0 ? (
@@ -711,8 +800,13 @@ export const DetailPage: React.FC = () => {
           ) : null}
 
           <section>
-            <SectionHeader title="官方与自截剧照" badge={`${detail.stills?.length || 0} 张`} subtitle="点击任意剧照放大查看（支持 ←/→ 切换）" />
-            <div className="columns-2 sm:columns-3 lg:columns-4 gap-3.5 space-y-3.5">
+            <SectionHeader title="官方与自截剧照" badge={`${detail.stills?.length || 0} 张`} subtitle="点击任意剧照放大查看（支持 ←/→ 切换，列数联动你的剧照偏好）" />
+            <div
+              className="gap-3.5 space-y-3.5"
+              style={{
+                columnCount: Math.max(1, Math.min(4, Number(cloudPrefs.still_columns || 3))),
+              }}
+            >
               {(detail.stills || []).map((url, idx) => (
                 <div
                   key={`${url}-${idx}`}
@@ -879,6 +973,52 @@ export const DetailPage: React.FC = () => {
           number={detail.number}
           onClose={() => setSubModalOpen(false)}
         />
+      ) : null}
+
+      {/* 临时投屏直链弹窗（对照鸿蒙 CastSheet） */}
+      {castModal ? (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+          onClick={() => setCastModal(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg rounded-3xl glass-bar edge-light p-6 space-y-4 shadow-2xl text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <Cast className="w-4 h-4 text-[var(--ink)]" /> 临时投屏直链（{detail.number}）
+                </h3>
+                <p className="text-[11px] text-[var(--text-dim)] mt-0.5">
+                  仅读权限临时直链，粘贴到电视 / Infuse / PotPlayer / DLNA 即可播放；可在「我的 → 外观与口令」随时吊销。
+                </p>
+              </div>
+              <button type="button" onClick={() => setCastModal(null)} className="p-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-3 rounded-2xl bg-black/40 border border-[var(--stroke)] font-mono text-[11px] text-[var(--ink)] break-all select-all">
+              {castModal.url}
+            </div>
+            <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-faint)]">
+              <span>有效期至：{castModal.expiresAt ? castModal.expiresAt.slice(0, 16).replace('T', ' ') : '12 小时后'}</span>
+              <PrimaryCta
+                size="sm"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(castModal.url);
+                    pushToast('投屏直链已复制到剪贴板', 'accent');
+                  } catch {
+                    pushToast('请手动选中上方链接复制', 'info');
+                  }
+                }}
+              >
+                <Copy className="w-3.5 h-3.5" /> 复制直链
+              </PrimaryCta>
+            </div>
+          </div>
+        </div>
       ) : null}
     </div>
   );

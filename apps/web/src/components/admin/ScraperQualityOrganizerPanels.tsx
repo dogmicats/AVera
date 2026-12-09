@@ -25,6 +25,8 @@ import {
   deletePathMapping,
   executeOrganizer,
   fetchAffixRules,
+  fetchIngestPipelineConfig,
+  fetchLanDiscoveryConfig,
   fetchOrganizerLedger,
   fetchPathMappings,
   fetchProxies,
@@ -45,6 +47,9 @@ import {
   saveProxies,
   scanV1Library,
   testProxyChannel,
+  updateIngestPipelineConfig,
+  updateLanDiscoveryConfig,
+  type IngestPipelineConfig,
 } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
@@ -104,6 +109,7 @@ export const LibraryAndCleanupTab: React.FC = () => {
   const { data: redundant, refetch: refetchRed } = useQuery({ queryKey: ['v1-quality-red'], queryFn: fetchQualityRedundant });
   const { data: bin, refetch: refetchBin } = useQuery({ queryKey: ['v1-recycle-bin'], queryFn: fetchRecycleBin });
   const { data: ledger = [], refetch: refetchLedger } = useQuery({ queryKey: ['v1-org-ledger'], queryFn: fetchOrganizerLedger });
+  const { data: pipelineCfg, refetch: refetchPipeline } = useQuery({ queryKey: ['v1-ingest-pipeline-cfg'], queryFn: fetchIngestPipelineConfig });
   const { data: mappings = [], refetch: refetchMap } = useQuery({ queryKey: ['v1-path-maps'], queryFn: fetchPathMappings });
   const { data: affixes = [], refetch: refetchAffix } = useQuery({ queryKey: ['v1-affixes'], queryFn: fetchAffixRules });
   const { data: inbox, refetch: refetchInbox } = useQuery({ queryKey: ['v1-triage-inbox'], queryFn: () => fetchTriageInbox('open') });
@@ -498,6 +504,71 @@ export const LibraryAndCleanupTab: React.FC = () => {
         ) : null}
       </AdvancedFold>
 
+      {/* 3.5 新片入库全自动四棒飞轮 */}
+      <AdvancedFold
+        title="新片入库全自动飞轮（四棒自动化）"
+        subtitle="新片入库后自动串行执行「刮削 → 预热 → 找字幕 → AI 拆解」，各阶段可独立设立即、夜间或关闭"
+        badge={pipelineCfg?.auto_scan_enabled ? '自动巡检中' : '按需触发'}
+      >
+        <div className="space-y-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            {([
+              ['stage1_scrape', '第 1 棒 · 刮削元数据'],
+              ['stage2_warmup', '第 2 棒 · 封面与缓存预热'],
+              ['stage3_subtitle', '第 3 棒 · 自动找字幕'],
+              ['stage4_ai', '第 4 棒 · AI 剧情拆解'],
+            ] as Array<[keyof IngestPipelineConfig, string]>).map(([field, label]) => {
+              const val = String(pipelineCfg?.[field] || 'off');
+              return (
+                <div key={field} className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] space-y-2">
+                  <div className="font-semibold text-white">{label}</div>
+                  <div className="flex gap-1">
+                    {([
+                      ['immediate', '立即'],
+                      ['night_only', '夜间'],
+                      ['off', '关闭'],
+                    ] as const).map(([modeKey, modeLbl]) => (
+                      <button
+                        key={modeKey}
+                        type="button"
+                        onClick={async () => {
+                          await updateIngestPipelineConfig({ [field]: modeKey });
+                          pushToast(`${label}已切换为「${modeLbl}」`, 'accent');
+                          await refetchPipeline();
+                        }}
+                        className={[
+                          'flex-1 py-1 rounded-lg text-[11px] cursor-pointer transition-colors',
+                          val === modeKey
+                            ? 'bg-[var(--accent)] text-[var(--on-accent)] font-semibold'
+                            : 'bg-white/[0.06] text-[var(--text-dim)] hover:text-white',
+                        ].join(' ')}
+                      >
+                        {modeLbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-[var(--text-faint)]">
+            <span>夜间静默窗口：{pipelineCfg?.night_start_hour ?? 2}:00 – {pipelineCfg?.night_end_hour ?? 7}:00</span>
+            <GlassCapsule
+              size="sm"
+              active={Boolean(pipelineCfg?.auto_scan_enabled)}
+              onClick={async () => {
+                const next = !pipelineCfg?.auto_scan_enabled;
+                await updateIngestPipelineConfig({ auto_scan_enabled: next });
+                pushToast(next ? '已开启定时增量扫描' : '已暂停定时增量扫描', 'accent');
+                await refetchPipeline();
+              }}
+            >
+              {pipelineCfg?.auto_scan_enabled ? '定时扫描：已开启' : '定时扫描：已关闭'}
+            </GlassCapsule>
+          </div>
+        </div>
+      </AdvancedFold>
+
       {/* 4. 底部折叠专家区：桌面 SMB 映射 + 异常分诊 + 文件名清洗规则 */}
       <AdvancedFold
         title="高级：桌面 SMB 局域网直通、异常分诊与清洗规则"
@@ -615,6 +686,21 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
   const { pushToast } = useApp();
   const { data: proxies, refetch: refetchProxies } = useQuery({ queryKey: ['v1-proxies'], queryFn: fetchProxies });
   const { data: health, refetch: refetchHealth } = useQuery({ queryKey: ['v1-scraper-health'], queryFn: fetchScraperSourcesHealth });
+  const { data: lanCfg, refetch: refetchLanCfg } = useQuery({ queryKey: ['v1-lan-discovery-cfg'], queryFn: fetchLanDiscoveryConfig });
+
+  const [lanName, setLanName] = useState('');
+  const [lanAdvUrl, setLanAdvUrl] = useState('');
+  const [lanWanUrl, setLanWanUrl] = useState('');
+  const [lanShareWan, setLanShareWan] = useState(false);
+
+  useEffect(() => {
+    if (lanCfg) {
+      setLanName(lanCfg.server_name || '');
+      setLanAdvUrl(lanCfg.advertise_url || '');
+      setLanWanUrl(lanCfg.wan_url || '');
+      setLanShareWan(Boolean(lanCfg.share_wan_url));
+    }
+  }, [lanCfg]);
 
   const [scraperProxy, setScraperProxy] = useState('');
   const [aiProxy, setAiProxy] = useState('');
@@ -674,6 +760,76 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
             测通刮削通道
           </GlassCapsule>
           {proxyTestMsg ? <span className="text-[var(--ink)]">{proxyTestMsg}</span> : null}
+        </div>
+      </div>
+
+      <div className="pt-3 border-t border-[var(--stroke)] space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="font-semibold text-white">局域网自动发现（Emby 级零配置嗅探）</span>
+            <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
+              UDP {lanCfg?.udp_port ?? 8781} 广播 + mDNS `_avera._tcp.local.` · 永久 ID：
+              <span className="font-mono text-[var(--ink)]">{lanCfg?.server_id || '—'}</span>
+            </div>
+          </div>
+          <GlassCapsule
+            size="sm"
+            active={lanCfg?.enabled !== false}
+            onClick={async () => {
+              const next = !(lanCfg?.enabled !== false);
+              await updateLanDiscoveryConfig({ enabled: next });
+              pushToast(next ? '已开启局域网自动发现（免重启生效）' : '已关闭局域网自动发现', 'accent');
+              await refetchLanCfg();
+            }}
+          >
+            {lanCfg?.enabled !== false ? '广播发现：开启中' : '广播发现：已关闭'}
+          </GlassCapsule>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+          <input
+            value={lanName}
+            onChange={(e) => setLanName(e.target.value)}
+            placeholder="服务器显示名（如：客厅 NAS）"
+            className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+          />
+          <input
+            value={lanAdvUrl}
+            onChange={(e) => setLanAdvUrl(e.target.value)}
+            placeholder="显式宣告 LAN 地址（Docker bridge 可填）"
+            className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+          />
+          <input
+            value={lanWanUrl}
+            onChange={(e) => setLanWanUrl(e.target.value)}
+            placeholder="可选共享公网地址（https://…）"
+            className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label className="inline-flex items-center gap-2 text-[11px] text-[var(--text-dim)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={lanShareWan}
+              onChange={(e) => setLanShareWan(e.target.checked)}
+              className="accent-[var(--accent)]"
+            />
+            允许发现回包附带公网地址（绝不覆写客户端已手填的 WAN）
+          </label>
+          <PrimaryCta
+            size="sm"
+            onClick={async () => {
+              await updateLanDiscoveryConfig({
+                server_name: lanName.trim() || undefined,
+                advertise_url: lanAdvUrl.trim(),
+                wan_url: lanWanUrl.trim(),
+                share_wan_url: lanShareWan,
+              });
+              pushToast('局域网发现配置已热更新', 'accent');
+              await refetchLanCfg();
+            }}
+          >
+            保存发现配置
+          </PrimaryCta>
         </div>
       </div>
 

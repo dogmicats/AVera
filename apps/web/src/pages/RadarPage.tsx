@@ -19,11 +19,14 @@ import {
 import { transport } from '@/adapters/transport';
 import { fetchRadar, setRadarItemState, toggleRadarFollow, triggerRadarSync } from '@/api/client';
 import {
+  batchDecidePoolItems,
   decidePoolItem,
+  fetchPoolChannels,
   fetchPoolItems,
   fetchPoolTombstones,
   restoreTombstone,
   sniffLinksForItem,
+  updatePoolChannel,
   type PoolItem,
 } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
@@ -62,6 +65,8 @@ export const RadarPage: React.FC = () => {
   const [channel, setChannel] = useState('');
   const [stateFilter, setStateFilter] = useState('');
   const [swipeIdx, setSwipeIdx] = useState(0);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [sniffedMap, setSniffedMap] = useState<Record<string, Array<{ uri: string; kind?: string; label?: string; size_text?: string }>>>({});
 
   // Actor radar state
@@ -74,6 +79,33 @@ export const RadarPage: React.FC = () => {
     queryFn: () => fetchPoolItems({ source_channel: channel || undefined, state: stateFilter || undefined, limit: 120 }),
     enabled: !transport.isDemoMode() && (mode === 'pool_wall' || mode === 'pool_swipe'),
   });
+
+  const { data: poolChannels = [], refetch: refetchChannels } = useQuery({
+    queryKey: ['v1-pool-channels'],
+    queryFn: fetchPoolChannels,
+    enabled: !transport.isDemoMode() && mode === 'pool_wall',
+  });
+
+  const toggleSelectPoolId = (id: number) =>
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+
+  const handleBatchDecide = async (decision: 'want' | 'tombstone' | 'defer') => {
+    if (selectedIds.length === 0) return;
+    setBatchBusy(true);
+    try {
+      await batchDecidePoolItems({ item_ids: selectedIds, decision });
+      pushToast(
+        `已批量处理 ${selectedIds.length} 条（${decision === 'want' ? '标为想看' : decision === 'tombstone' ? '忽略并记入墓碑' : '延后'}）`,
+        'accent',
+      );
+      setSelectedIds([]);
+      await refetchPool();
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '批量处理失败', 'danger');
+    } finally {
+      setBatchBusy(false);
+    }
+  };
 
   const { data: tombstones = [], refetch: refetchTombstones } = useQuery({
     queryKey: ['v1-pool-tombstones'],
@@ -210,6 +242,55 @@ export const RadarPage: React.FC = () => {
             </div>
           </div>
 
+          {/* 当前频道分池策略（人工审片 / 自动推送） */}
+          {channel && poolChannels.find((c) => c.channel === channel) ? (
+            (() => {
+              const chObj = poolChannels.find((c) => c.channel === channel)!;
+              const isAuto = chObj.dispatch_mode === 'auto_push';
+              return (
+                <div className="px-4 py-2.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-[var(--text-dim)]">
+                    当前来源策略：<strong className="text-white">{chObj.name || chObj.channel}</strong> ·{' '}
+                    {isAuto ? '命中优选规则自动推送' : '全部进入人工审片墙'}
+                  </span>
+                  <GlassCapsule
+                    size="sm"
+                    active={isAuto}
+                    onClick={async () => {
+                      const nextMode = isAuto ? 'manual_review' : 'auto_push';
+                      await updatePoolChannel(chObj.channel, { dispatch_mode: nextMode });
+                      pushToast(`已切换为「${nextMode === 'auto_push' ? '自动推送' : '人工审片'}」模式`, 'accent');
+                      await refetchChannels();
+                    }}
+                  >
+                    {isAuto ? '切换回人工审片' : '开启自动推送'}
+                  </GlassCapsule>
+                </div>
+              );
+            })()
+          ) : null}
+
+          {/* 多选批量审片条（batch-decide） */}
+          {selectedIds.length > 0 ? (
+            <div className="px-4 py-2.5 rounded-2xl bg-[rgba(var(--accent-rgb),0.16)] border border-[rgba(var(--ink-rgb),0.45)] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-white">已勾选 {selectedIds.length} 条订阅项</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <PrimaryCta size="sm" disabled={batchBusy} onClick={() => void handleBatchDecide('want')}>
+                  批量标想看
+                </PrimaryCta>
+                <GlassCapsule size="sm" disabled={batchBusy} onClick={() => void handleBatchDecide('tombstone')}>
+                  批量忽略入墓碑
+                </GlassCapsule>
+                <GlassCapsule size="sm" disabled={batchBusy} onClick={() => void handleBatchDecide('defer')}>
+                  批量延后
+                </GlassCapsule>
+                <GlassCapsule size="sm" onClick={() => setSelectedIds([])}>
+                  取消勾选
+                </GlassCapsule>
+              </div>
+            </div>
+          ) : null}
+
           {!poolLoading && poolItems.length === 0 ? (
             <EmptyGlassState
               icon={<Layers className="w-6 h-6" />}
@@ -230,6 +311,13 @@ export const RadarPage: React.FC = () => {
                     <div className="space-y-2">
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.includes(it.id)}
+                            onChange={() => toggleSelectPoolId(it.id)}
+                            className="accent-[var(--accent)] cursor-pointer"
+                            title="勾选参与批量审片"
+                          />
                           <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-[var(--soft)] text-[var(--ink)] tabular-nums">
                             {it.number || it.canonical_key}
                           </span>

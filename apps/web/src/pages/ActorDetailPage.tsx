@@ -1,16 +1,19 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
+  Calendar,
   ExternalLink,
   Heart,
+  Image as ImageIcon,
   Radar,
   RefreshCw,
   Shirt,
   Sparkles,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
+import { fetchActorStillsV1 } from '@/api/averaV1';
 import {
   fetchActorCoActors,
   fetchActorContrastBox,
@@ -36,10 +39,11 @@ export const ActorDetailPage: React.FC = () => {
   const actorId = Number(id || 0);
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast } = useApp();
+  const { pushToast, openLightbox } = useApp();
 
   const [flippedIds, setFlippedIds] = useState<Record<string, boolean>>({});
   const [refreshSeed, setRefreshSeed] = useState(0);
+  const [stillsSeed, setStillsSeed] = useState(0);
 
   const { data: actor, isLoading } = useQuery({
     queryKey: ['actor', actorId],
@@ -76,6 +80,32 @@ export const ActorDetailPage: React.FC = () => {
     queryFn: () => fetchActorCoActors(actorId),
     enabled: actorId > 0,
   });
+
+  const { data: actorStills = [], isFetching: stillsLoading } = useQuery({
+    queryKey: ['actor-stills', actorId, stillsSeed],
+    queryFn: () => fetchActorStillsV1(actorId, 16),
+    enabled: actorId > 0 && !transport.isDemoMode(),
+  });
+
+  // 生涯年份/年龄出品分布曲线
+  const careerBars = useMemo(() => {
+    const birthYear = actor?.birthday ? Number(String(actor.birthday).slice(0, 4)) : 0;
+    const byYear = new Map<number, number>();
+    for (const m of media) {
+      const y = Number(String(m.release || m.release_date || '').slice(0, 4));
+      if (y >= 1995 && y <= 2035) {
+        byYear.set(y, (byYear.get(y) || 0) + 1);
+      }
+    }
+    const entries = [...byYear.entries()].sort((a, b) => a[0] - b[0]);
+    const maxCnt = Math.max(1, ...entries.map((e) => e[1]));
+    return entries.map(([year, count]) => ({
+      year,
+      count,
+      age: birthYear >= 1960 && year >= birthYear ? year - birthYear : null,
+      pct: Math.max(14, Math.round((count / maxCnt) * 100)),
+    }));
+  }, [media, actor?.birthday]);
 
   const toggleFlip = (pairId: string) =>
     setFlippedIds((prev) => ({ ...prev, [pairId]: !prev[pairId] }));
@@ -259,6 +289,97 @@ export const ActorDetailPage: React.FC = () => {
                 <span className="text-[11px] text-[var(--text-dim)] tabular-nums">{w.count}</span>
               </GlassCapsule>
             ))}
+          </div>
+        </section>
+      ) : null}
+
+      {/* 2.5 生涯出品年份与年龄曲线 */}
+      {careerBars.length >= 2 ? (
+        <section className="glass-card p-5 space-y-3">
+          <SectionHeader
+            title="生涯出品曲线"
+            badge={`${careerBars[0].year} – ${careerBars[careerBars.length - 1].year}`}
+            subtitle="按发行年份统计库内作品密度（含当年出演年龄标注）"
+          />
+          <div className="flex items-end gap-2.5 overflow-x-auto pb-1 h-32 pt-3">
+            {careerBars.map((b) => (
+              <button
+                key={b.year}
+                type="button"
+                onClick={() => navigate(`/library?q=${encodeURIComponent(`${actor?.name || ''} ${b.year}`)}`)}
+                title={`${b.year} 年${b.age ? `（${b.age} 岁）` : ''} · ${b.count} 部作品`}
+                className="flex flex-col items-center gap-1 h-full justify-end min-w-[38px] group cursor-pointer"
+              >
+                <span className="text-[10px] text-[var(--ink)] tabular-nums">{b.count}</span>
+                <div
+                  className="w-6 rounded-t-lg transition-all group-hover:brightness-125"
+                  style={{
+                    height: `${b.pct}%`,
+                    background: 'linear-gradient(180deg, var(--accent-2), var(--accent))',
+                  }}
+                />
+                <span className="text-[10px] text-[var(--text-dim)] tabular-nums">{b.year}</span>
+                {b.age ? <span className="text-[9px] text-[var(--text-faint)] tabular-nums">{b.age}岁</span> : null}
+              </button>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      {/* 2.8 演员剧照换批墙 */}
+      {actorStills.length > 0 ? (
+        <section>
+          <SectionHeader
+            title="精选剧照墙"
+            badge={`${actorStills.length} 张`}
+            subtitle="点击放大查看高清原图，支持换一批探索更多作品瞬间"
+            action={
+              <GlassCapsule size="sm" onClick={() => setStillsSeed((s) => s + 1)}>
+                <RefreshCw className={`w-3.5 h-3.5 ${stillsLoading ? 'animate-spin' : ''}`} /> 换一批剧照
+              </GlassCapsule>
+            }
+          />
+          <div className="columns-2 sm:columns-3 md:columns-4 gap-3 space-y-3">
+            {actorStills.map((st, idx) => {
+              const url = String(st.url || st.image || '');
+              const mid = Number(st.metadata_id || st.item_id || 0);
+              return (
+                <div
+                  key={`${url}-${idx}`}
+                  onClick={() =>
+                    openLightbox(
+                      actorStills.map((x) => ({
+                        url: String(x.url || x.image || ''),
+                        title: String(x.number || actor?.name || ''),
+                        subtitle: String(x.title || ''),
+                        metadataId: Number(x.metadata_id || x.item_id || 0) || undefined,
+                      })),
+                      idx,
+                    )
+                  }
+                  className="break-inside-avoid glass-card overflow-hidden cursor-zoom-in group"
+                >
+                  <img src={transport.resolveMediaUrl(url)} alt="" className="w-full block group-hover:scale-[1.02] transition-transform" />
+                  {st.number ? (
+                    <div className="px-2.5 py-1.5 flex items-center justify-between text-[11px]">
+                      <span className="font-mono font-bold text-[var(--ink)]">{String(st.number)}</span>
+                      {mid > 0 ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(`/item/${mid}`);
+                          }}
+                          className="text-[var(--text-dim)] hover:text-white cursor-pointer"
+                        >
+                          详情 →
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
         </section>
       ) : null}

@@ -1,5 +1,5 @@
 import type { AuthUser, ClientConfig, ServerCapabilities } from '@/types/amane';
-import { desktopBridge, KEYRING_ACCOUNT_TOKEN, KEYRING_SERVICE } from './desktop';
+import { desktopBridge, KEYRING_ACCOUNT_TOKEN, KEYRING_SERVICE, type DiscoveredServer } from './desktop';
 
 export type ConnectionMode = 'proxy' | 'direct' | 'demo';
 
@@ -9,6 +9,8 @@ export interface TransportConfig {
   serverBase: string;
   /** 可选公网反代/域名备用地址（LAN / WAN 双线自动并行测通） */
   wanBase: string;
+  /** 记住的永久服务端 server_id，用于路由器重启换 IP 时 1 秒后台自愈找回 */
+  serverId?: string;
   /** 兼容旧字段别名，统一指向 serverBase */
   userBase: string;
   /** Desktop Bearer Token（仅内存 + 系统钥匙串，严禁写入 localStorage） */
@@ -41,6 +43,7 @@ function defaultConfig(): TransportConfig {
     mode: desktop ? 'direct' : 'proxy',
     serverBase: base,
     wanBase: '',
+    serverId: '',
     userBase: base,
     token: '',
     csrfToken: '',
@@ -77,6 +80,7 @@ class TransportAdapterImpl {
           base.userBase = parsed.userBase;
         }
         if (typeof parsed.wanBase === 'string') base.wanBase = parsed.wanBase;
+        if (typeof parsed.serverId === 'string') base.serverId = parsed.serverId;
         if (typeof parsed.rememberSession === 'boolean') base.rememberSession = parsed.rememberSession;
       }
     } catch {
@@ -99,7 +103,60 @@ class TransportAdapterImpl {
     return this.cfg.token;
   }
 
-  /** LAN / WAN 双线并行测通：在家秒切内网直连，出门自动切公网 */
+  /** 局域网零配置自动发现（Desktop 走原生 UDP 8781 + /24 并发兜底；Web 探测同源与本机端口） */
+  async discoverLanServers(forceSubnet = false): Promise<DiscoveredServer[]> {
+    if (isTauriRuntime()) {
+      return desktopBridge.lanDiscover(forceSubnet, forceSubnet ? 1200 : 1000);
+    }
+    const candidates = ['.', 'http://127.0.0.1:8780'];
+    const found: DiscoveredServer[] = [];
+    const seen = new Set<string>();
+    await Promise.all(
+      candidates.map(async (base) => {
+        const t0 = performance.now();
+        const ctrl = new AbortController();
+        const tm = window.setTimeout(() => ctrl.abort(), 1400);
+        try {
+          const url = base === '.' ? './api/v1/discover' : `${base}/api/v1/discover`;
+          const r = await fetch(url, { signal: ctrl.signal });
+          if (!r.ok) return;
+          const d = (await r.json()) as Record<string, unknown>;
+          if (d.service !== 'AVera') return;
+          const sid = String(d.server_id || base);
+          if (seen.has(sid)) return;
+          seen.add(sid);
+          const resolvedUrl =
+            base === '.'
+              ? typeof window !== 'undefined'
+                ? window.location.origin
+                : '.'
+              : String(d.advertise_url || base);
+          found.push({
+            service: 'AVera',
+            server_id: sid,
+            server_name: String(d.server_name || 'AVera Server'),
+            version: String(d.version || ''),
+            port: Number(d.port || 8780),
+            url: resolvedUrl,
+            sender_ip: base === '.' ? 'same-origin' : '127.0.0.1',
+            advertise_url: typeof d.advertise_url === 'string' ? d.advertise_url : null,
+            wan_url: typeof d.wan_url === 'string' ? d.wan_url : null,
+            sandbox_mode: Boolean(d.sandbox_mode),
+            setup_required: Boolean(d.setup_required),
+            via: 'http-direct',
+            latency_ms: Math.round(performance.now() - t0),
+          });
+        } catch {
+          // ignore unreachable candidate
+        } finally {
+          window.clearTimeout(tm);
+        }
+      }),
+    );
+    return found.sort((a, b) => a.latency_ms - b.latency_ms);
+  }
+
+  /** LAN / WAN 双线并行测通 + 换 IP 自动按 server_id 自愈找回 */
   async probeBestRoute(): Promise<string> {
     if (this.cfg.mode === 'proxy') {
       this.activeBase = '.';
@@ -108,14 +165,9 @@ class TransportAdapterImpl {
     }
     const lan = this.normalizeBase(this.cfg.serverBase);
     const wan = this.cfg.wanBase ? this.normalizeBase(this.cfg.wanBase) : '';
-    if (!wan || wan === lan) {
-      this.activeBase = lan;
-      this.activeRoute = lan === '.' ? 'same-origin' : 'lan';
-      return lan;
-    }
     const check = async (base: string, kind: 'lan' | 'wan'): Promise<{ base: string; kind: 'lan' | 'wan' }> => {
       const ctrl = new AbortController();
-      const t = window.setTimeout(() => ctrl.abort(), 2200);
+      const t = window.setTimeout(() => ctrl.abort(), 2000);
       try {
         const r = await fetch(`${base}/api/v1/health`, { signal: ctrl.signal });
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -124,6 +176,31 @@ class TransportAdapterImpl {
         window.clearTimeout(t);
       }
     };
+
+    // 尝试探测已保存的 LAN（和可选 WAN）
+    if (!wan || wan === lan) {
+      try {
+        await check(lan, 'lan');
+        this.activeBase = lan;
+        this.activeRoute = lan === '.' ? 'same-origin' : 'lan';
+        return lan;
+      } catch {
+        // LAN 直连失败且记住过 server_id：后台 1 秒按同一 server_id 找回新 IP 无感续连
+        if (this.cfg.serverId && isTauriRuntime()) {
+          const peers = await this.discoverLanServers(false);
+          const matched = peers.find((p) => p.server_id === this.cfg.serverId);
+          if (matched && matched.url && this.normalizeBase(matched.url) !== lan) {
+            this.setConfig({ serverBase: matched.url, serverId: matched.server_id });
+            this.activeBase = this.normalizeBase(matched.url);
+            this.activeRoute = 'lan';
+            return this.activeBase;
+          }
+        }
+        this.activeBase = lan;
+        this.activeRoute = 'lan';
+        return lan;
+      }
+    }
     try {
       // 优先给 LAN 150ms 先发优势，失败则秒切 WAN
       const winner = await Promise.any([
@@ -139,6 +216,17 @@ class TransportAdapterImpl {
       this.notify();
       return winner.base;
     } catch {
+      // 双线均不通且桌面端记住过 server_id 时，尝试局域网自愈（绝不覆写 wanBase）
+      if (this.cfg.serverId && isTauriRuntime()) {
+        const peers = await this.discoverLanServers(false);
+        const matched = peers.find((p) => p.server_id === this.cfg.serverId);
+        if (matched && matched.url) {
+          this.setConfig({ serverBase: matched.url, serverId: matched.server_id });
+          this.activeBase = this.normalizeBase(matched.url);
+          this.activeRoute = 'lan';
+          return this.activeBase;
+        }
+      }
       this.activeBase = lan;
       this.activeRoute = 'lan';
       return lan;
@@ -191,6 +279,7 @@ class TransportAdapterImpl {
         mode: this.cfg.mode,
         serverBase: this.cfg.serverBase,
         wanBase: this.cfg.wanBase,
+        serverId: this.cfg.serverId || '',
         rememberSession: this.cfg.rememberSession,
       };
       localStorage.setItem(CFG_KEY, JSON.stringify(safeMeta));

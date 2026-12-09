@@ -51,7 +51,7 @@ const AGE_BANDS: Array<{ key: string; label: string; min?: number; max?: number 
   { key: '36+', label: '36+ 岁', min: 36, max: 90 },
 ];
 
-function useGridCols(layout: LayoutMode): number {
+function useGridCols(layout: LayoutMode, densityPref: number): number {
   const [w, setW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1280));
   useEffect(() => {
     const onResize = () => setW(window.innerWidth);
@@ -60,16 +60,17 @@ function useGridCols(layout: LayoutMode): number {
   }, []);
   if (layout === 'list') return 1;
   if (layout === 'justified') {
-    if (w >= 1280) return 4;
+    if (w >= 1280) return densityPref <= 2 ? 3 : 4;
     if (w >= 1024) return 3;
     if (w >= 640) return 2;
     return 1;
   }
-  // grid
-  if (w >= 1280) return 6;
-  if (w >= 1024) return 5;
-  if (w >= 768) return 4;
-  if (w >= 640) return 3;
+  // grid：消费云端偏好 grid_columns (2=大图疏朗 / 3=标准 / 4=紧凑高密)
+  const delta = densityPref <= 2 ? -2 : densityPref === 3 ? -1 : 0;
+  if (w >= 1280) return Math.max(3, 6 + delta);
+  if (w >= 1024) return Math.max(3, 5 + delta);
+  if (w >= 768) return Math.max(2, 4 + delta);
+  if (w >= 640) return Math.max(2, 3 + Math.min(0, delta));
   return 2;
 }
 
@@ -77,7 +78,7 @@ export const LibraryPage: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { savedViews, addSavedView, openQuickLook, pushToast } = useApp();
+  const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs } = useApp();
 
   const [q, setQ] = useState(() => searchParams.get('q') || '');
   const [libraryIds, setLibraryIds] = useState<number[]>(() => {
@@ -228,8 +229,8 @@ export const LibraryPage: React.FC = () => {
   );
   const total = data?.pages?.[0]?.total ?? items.length;
 
-  // TanStack Virtual 万级列表窗口行虚拟化
-  const cols = useGridCols(layout);
+  // TanStack Virtual 万级列表窗口行虚拟化（联动云端 grid_columns 列数偏好）
+  const cols = useGridCols(layout, Number(cloudPrefs.grid_columns || 4));
   const rowCount = layout === 'masonry' ? 0 : Math.ceil(items.length / Math.max(1, cols));
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
