@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from server.auth import AuthPrincipal
-from server.config import DEFAULT_PORT, FINISH_RATIO, VERSION, ProxyChannelsConfig
+from server.config import DEFAULT_PORT, FINISH_RATIO, MDNS_SERVICE_TYPE, VERSION, ProxyChannelsConfig
 from server.context import AppContext
 from server.db.canonical import normalize_number
 from server.db.connection import utc_now_iso
@@ -120,6 +120,14 @@ class ProxyUpdatePayload(BaseModel):
 class ProxyTestPayload(BaseModel):
     channel: str = "local_direct"
     target_url: str
+
+
+class LanDiscoveryUpdatePayload(BaseModel):
+    enabled: bool | None = None
+    server_name: str | None = None
+    advertise_url: str | None = None
+    wan_url: str | None = None
+    share_wan_url: bool | None = None
 
 
 class PathMappingPayload(BaseModel):
@@ -236,6 +244,13 @@ def build_v1_router() -> APIRouter:
             "time": utc_now_iso(),
         }
 
+    @router.get("/discover")
+    def lan_discover_public(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        """Zero-login minimal LAN discovery probe (DESIGN_CLIENTS_PARITY.md §4.3.1 — zero private info)."""
+        if not ctx.lan_discovery.get_config()["enabled"]:
+            raise HTTPException(status_code=404, detail="LAN discovery is disabled")
+        return ctx.lan_discovery.build_public_payload()
+
     @router.get("/capabilities")
     def capabilities(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         return {
@@ -245,6 +260,11 @@ def build_v1_router() -> APIRouter:
                 "trailers": {"enabled": ctx.settings.trailers_enabled},
                 "dual_db": True,
                 "split_proxy_channels": 4,
+                "lan_discovery": {
+                    "enabled": ctx.lan_discovery.get_config()["enabled"],
+                    "udp_port": ctx.settings.discovery_udp_port,
+                    "mdns_service": MDNS_SERVICE_TYPE,
+                },
                 "web_remux": True,
                 "legacy_migration_v3": True,
                 "caretaker_sla_watchdog": True,
@@ -423,6 +443,25 @@ def build_v1_router() -> APIRouter:
                 "error": str(exc),
                 "action_hint": "Check proxy host/port or local firewall rules for this channel.",
             }
+
+    @router.get("/network/discovery")
+    def get_lan_discovery_config(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.lan_discovery.get_admin_status()
+
+    @router.put("/network/discovery")
+    def update_lan_discovery_config(
+        payload: LanDiscoveryUpdatePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        patch = {k: v for k, v in payload.model_dump().items() if v is not None}
+        try:
+            return ctx.lan_discovery.update_config(patch)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- Cross-Environment Path Mappings ---
 

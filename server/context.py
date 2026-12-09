@@ -39,6 +39,7 @@ from server.media.housekeeping import HousekeepingService
 from server.media.signing import MediaSigner
 from server.media.streaming import CloudBlockCache
 from server.media.thumbs import THUMB_ASSET_VERSION, ThumbnailPipeline
+from server.network.discovery import LanDiscoveryService
 from server.plugins.manager import PluginManager
 from server.providers.emby_jellyfin import EmbyJellyfinProvider
 from server.providers.legacy_amane import LegacyAmaneProvider
@@ -179,6 +180,7 @@ class AppContext:
             play_cache=self.play_cache,
         )
         self.prefs_qr = PreferencesAndQRService(self.db, self.auth)
+        self.lan_discovery = LanDiscoveryService(self.db, self.settings, self.auth)
 
         # Wire unified zero-header bucket-signed public_image_url across all services (P0-3)
         for svc in (

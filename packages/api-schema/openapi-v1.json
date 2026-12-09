@@ -29,6 +29,30 @@
         }
       }
     },
+    "/api/v1/discover": {
+      "get": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Lan Discover Public",
+        "description": "Zero-login minimal LAN discovery probe (DESIGN_CLIENTS_PARITY.md §4.3.1 — zero private info).",
+        "operationId": "lan_discover_public_api_v1_discover_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Lan Discover Public Api V1 Discover Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/capabilities": {
       "get": {
         "tags": [
@@ -450,6 +474,70 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Test Proxy Channel Api V1 Network Proxies Test Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/network/discovery": {
+      "get": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Get Lan Discovery Config",
+        "operationId": "get_lan_discovery_config_api_v1_network_discovery_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Lan Discovery Config Api V1 Network Discovery Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Update Lan Discovery Config",
+        "operationId": "update_lan_discovery_config_api_v1_network_discovery_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LanDiscoveryUpdatePayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Update Lan Discovery Config Api V1 Network Discovery Put"
                 }
               }
             }
@@ -21883,6 +21971,67 @@
         },
         "type": "object",
         "title": "LLMTestPayload"
+      },
+      "LanDiscoveryUpdatePayload": {
+        "properties": {
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "server_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Server Name"
+          },
+          "advertise_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Advertise Url"
+          },
+          "wan_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wan Url"
+          },
+          "share_wan_url": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Share Wan Url"
+          }
+        },
+        "type": "object",
+        "title": "LanDiscoveryUpdatePayload"
       },
       "LibraryCreatePayload": {
         "properties": {

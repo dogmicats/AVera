@@ -12,6 +12,9 @@ from typing import Any
 
 # Frozen invariants (checked by tools/check_frozen.py)
 DEFAULT_PORT = 8780
+DISCOVERY_UDP_PORT = 8781
+DISCOVERY_MAGIC = "AVERA_DISCOVER_V1"
+MDNS_SERVICE_TYPE = "_avera._tcp.local."
 SQLITE_BUSY_TIMEOUT_MS = 10000
 TRAILERS_ENABLED_DEFAULT = False
 FINISH_RATIO = 0.95
@@ -215,6 +218,13 @@ class AveraSettings:
     ml_model: str = "ViT-B-32"
     ml_api_key: str = ""
     mcp_allow_plugin_write: bool = False
+    discovery_enabled: bool = True
+    discovery_udp_port: int = DISCOVERY_UDP_PORT
+    discovery_mdns_enabled: bool = True
+    discovery_share_wan: bool = False
+    server_name: str = ""
+    advertise_url: str = ""
+    wan_url: str = ""
     legacy_amane_dir: str = ""
     legacy_user_dir: str = ""
 
@@ -307,6 +317,18 @@ class AveraSettings:
             ml_api_key=os.environ.get("AVERA_ML_API_KEY", "").strip(),
             mcp_allow_plugin_write=os.environ.get("AVERA_MCP_ALLOW_PLUGIN_WRITE", "0").lower()
             in ("1", "true", "yes"),
+            discovery_enabled=os.environ.get("AVERA_DISCOVERY_ENABLED", "1").lower()
+            not in ("0", "false", "no", "off"),
+            discovery_udp_port=max(
+                0, min(65535, int(os.environ.get("AVERA_DISCOVERY_UDP_PORT", str(DISCOVERY_UDP_PORT)) or DISCOVERY_UDP_PORT))
+            ),
+            discovery_mdns_enabled=os.environ.get("AVERA_DISCOVERY_MDNS", "1").lower()
+            not in ("0", "false", "no", "off"),
+            discovery_share_wan=os.environ.get("AVERA_DISCOVERY_SHARE_WAN", "0").lower()
+            in ("1", "true", "yes"),
+            server_name=os.environ.get("AVERA_SERVER_NAME", "").strip(),
+            advertise_url=os.environ.get("AVERA_ADVERTISE_URL", "").strip().rstrip("/"),
+            wan_url=os.environ.get("AVERA_WAN_URL", "").strip().rstrip("/"),
             legacy_amane_dir=os.environ.get("AVERA_LEGACY_AMANE_DATA_DIR")
             or os.environ.get("AVERA_LEGACY_AMANE_DIR", ""),
             legacy_user_dir=os.environ.get("AVERA_LEGACY_USER_DATA_DIR", ""),

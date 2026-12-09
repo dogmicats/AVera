@@ -31,6 +31,10 @@
   - `GET/PUT /api/v1/pool/channels` 与 `PUT /api/v1/pool/channels/{channel}`：管理 5 内置频道与自定义子池（`custom:<slug>` / `<slug>`）的 `dispatch_mode`（`manual_review` | `auto_push`）与 `auto_push_filters`（`blocked_keywords`、`skip_compilations`、`max_per_run`、`require_links`）；
   - `POST /api/v1/pool/items/batch-decide`：多选批量执行 `want | tombstone | defer` 及可选 `trigger_action` 插件动作，逐条返回回执；
   - `POST /mcp` 工具面扩至 17 项：新增 `get_plugin_sdk_spec`（`read`）、`write_plugin_draft`（`admin`，受 `AVERA_MCP_ALLOW_PLUGIN_WRITE=1` 默认关闭与 `dry_run=true` 两段确认 + `format:"password"` 校验保护）、`test_plugin_sandbox`（`admin`）与 `reload_plugins`（`admin`）。
+- **零配置局域网自动发现（`DESIGN_CLIENTS_PARITY.md §4.3.1`）**：
+  - `GET /api/v1/discover`（免登录最小脱敏，仅返回 `{ service: "AVera", server_id, server_name, version, port, sandbox_mode, setup_required }` 及显式 `advertise_url` / 管理员勾选共享时的 `wan_url`；关闭发现时返回 `404`）；
+  - `UDP 8781` 广播应答（接受纯文本 `AVERA_DISCOVER_V1` 或 `{"magic":"AVERA_DISCOVER_V1","nonce":"..."}`）+ 标准 mDNS `_avera._tcp.local.`；
+  - `GET/PUT /api/v1/network/discovery`（管理员热配置 `enabled`/`server_name`/`advertise_url`/`wan_url`/`share_wan_url` 并免重启生效）。
 
 ## 4. 旧版过渡兼容层（`/api/user/*`）
 - 覆盖 `amane-hap` 133+ 公开端点（含免登录 `GET /api/user/ping`、`?ct=` 只读投屏、`suggest()` 真实 `actors.id`/`gender`/`image`/`alias`、`libraries[].count`、`image_token: ""`、`reason_kind`、按库分栏 `rows`、`shorts` 秒级 `start`/`dur`、`/trailer/{id}` & `/trailers` 及 AI 薄转发）。

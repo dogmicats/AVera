@@ -19,6 +19,7 @@
 | `server/db/migrate_v3.py` | 旧版 Amane 三步无痛迁移引擎（含多库转正、`translations.db` 兼容与旧分面 ID 反查真实名称） |
 | `server/providers/{fs_probe,base,local_dir,emby_jellyfin,legacy_amane}.py` | FUSE 断挂精判（`ENOTCONN(503)` vs `ENOENT(404)`）、统一 `compute_marks()`、目录 `scandir` 缓存防网盘风控与远程 Emby 封面/302 流回放 |
 | `server/media/{signing,image_proxy,cloud_guard,thumbs,streaming,housekeeping}.py` | 分桶 HMAC 签名（图片 24h/6h 桶、视频 12h/1h 桶）、SSRF 防护+防盗链图片代理（`/media/asset` `/media/proxy` `/img`）、4 MiB `CloudBlockCache` 网盘防风控、三级 WebP 缩略图与 Direct Play/Remux |
+| `server/network/discovery.py` | Emby 级零配置局域网自动发现（永久 `server_id`、`UDP 8781` `AVERA_DISCOVER_V1` 广播应答、标准 mDNS `_avera._tcp.local.`、免登录最小脱敏载荷与一键总闸） |
 | `server/scraper/{engine,adapters,normalizer,cropper,rule_packs,affix_learner,circuit_breaker,field_registry,triage,translator,trailers,quality,organizer}.py` | M2/M3 17 源三级刮削、YuNet v3 真人脸裁图、异常收件箱、前后缀自学习、同卷 `.avera_recycle/` 智能洗版、默认关闭的刮削后本地文件整理、预告片代理与 `legacy_v1` 缓存兼容补译 |
 | `server/ai/{llm_core,palette,subtitles,subtitle_providers,shorts,vision,search_and_curate}.py` | 7 道保险丝 LLM 底座（`thinking` 400 自动剥离、按去重影片计配额、多 Profile）、OKLCH 动态氛围色卡、融合双源在线字幕工作台（迅雷+JavZimu，SSRF 防护/硬字幕 `analysis_only`/异步可取消）与剧情章节/轻小说、刷一刷（秒/毫秒统一+过滤网盘）、视觉频道/衣橱/反差盲盒/异步回填/相似剧照、三维搜片（`drop_chips`/推荐词）/真每日推荐/智能与片段片单/多源演员雷达与主动巡检 |
 | `server/caretaker/service.py` | 片库自治管家（7 大内置真执行任务 + 插件注册定时任务统一调度与 SLA 告警 + 夜间演员雷达巡检 + 4 态看门狗与去重 Webhook 告警 + 融合今日新片飞轮战报） |

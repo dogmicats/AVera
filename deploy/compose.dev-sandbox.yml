@@ -11,9 +11,14 @@ services:
     restart: unless-stopped
     ports:
       - "${AVERA_PORT:-8780}:8780"
+      - "${AVERA_DISCOVERY_UDP_PORT:-8781}:8781/udp"
     environment:
       - AVERA_HOST=0.0.0.0
       - AVERA_PORT=8780
+      - AVERA_DISCOVERY_ENABLED=${AVERA_DISCOVERY_ENABLED:-1}
+      - AVERA_DISCOVERY_UDP_PORT=8781
+      - AVERA_ADVERTISE_URL=${AVERA_ADVERTISE_URL:-}
+      - AVERA_SERVER_NAME=${AVERA_SERVER_NAME:-}
       - AVERA_DB_DIR=/data/db
       - AVERA_ASSETS_DIR=/data/assets
       - AVERA_SANDBOX_MODE=1

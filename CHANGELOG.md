@@ -3,9 +3,15 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-09 22:29
+## [0.3.5-m3.5.1] - 2026-12-09 22:44
 
-> 影响前序版本：① `user.db` 自动升级至 v5（升级前自动触发强制热快照备份），新增新片飞轮持久化表（v4：`ingest_pipeline_jobs`/`ingest_flywheel_daily`/`library_dir_mtimes`）与订阅池分池策略表（v5：`pool_channels`）；② 订阅池现同时支持 5 大内置频道与任意自定义子池（如 `custom:<slug>` / `ltx_cracked`），按池支持 `manual_review`（默认）与 `auto_push`（自动转 `wanted` 并触发 `on_wanted`）并新增批量多选决策 `/api/v1/pool/items/batch-decide`；③ 插件宿主新增 `ingest_pool` / `register_schedule` / `get_http_client` / `get_resources` 4 项原子能力并接入 `CaretakerService` 调度与看门狗；④ MCP 工具面扩至 17 项（新增 4 项自然语言造插件工具，`write_plugin_draft` 受 `AVERA_MCP_ALLOW_PLUGIN_WRITE=1` 默认关闭保护），全部既有 `/api/v1/*` 与 `/api/user/*` 契约 100% 向后兼容。
+> 影响前序版本：① 服务端新增零配置局域网自动发现三通道（`UDP 8781` `AVERA_DISCOVER_V1` 广播应答 + 标准 mDNS `_avera._tcp.local.` + 免登录最小脱敏 `GET /api/v1/discover`，支持 `AVERA_DISCOVERY_ENABLED=0` 一键关闭、永久 `server_id` 与 `AVERA_ADVERTISE_URL`/可选 `wan_url`），Docker 镜像与 Compose 模板同步放行 `8781/udp`；② `user.db` 自动升级至 v5（升级前自动触发强制热快照备份），新增新片飞轮持久化表（v4）与订阅池分池策略表（v5：`pool_channels`）；③ 插件宿主新增 4 项原子能力并接入 `CaretakerService` 调度；④ MCP 工具面扩至 17 项，全部既有 `/api/v1/*` 与 `/api/user/*` 契约 100% 向后兼容。
+
+### Added (Emby 级零配置局域网自动发现 · DESIGN_CLIENTS_PARITY.md §4.3.1)
+- **局域网发现服务 (`server/network/discovery.py`)**：
+  - 持久化永久 `server_id`（双写 `db_dir/.server_id` 与 `app_settings`），跨重启与 NAS 换 IP 恒定不变，支撑客户端按 `server_id` 去重与断连 1 秒自愈找回新 IP。
+  - **三通道并举**：① `UDP 8781` 广播应答器（同时兼容纯文本 `AVERA_DISCOVER_V1` 与带 `nonce` 的 JSON 探测，Windows `WinError 10054` 免疫、防超长噪声包）；② 标准 mDNS / Bonjour（`_avera._tcp.local.`，优先 `zeroconf` 并内置零依赖纯 Python RFC 6762 组播应答 + 退场 TTL=0 广播）；③ 免登录最小脱敏 `GET /api/v1/discover`（严格仅返回 `service`/`server_id`/`server_name`/`version`/`port`/`sandbox_mode`/`setup_required` 及显式配置的 `advertise_url`/管理员勾选共享时的 `wan_url`，零泄露任何片库/片名/用户名）。
+  - **管理配置与容器模板 (`server/api/v1/router.py`, `server/config.py`, `deploy/*`)**：新增管理员 `GET/PUT /api/v1/network/discovery` 支持免重启热启停与参数修改，支持 `AVERA_DISCOVERY_ENABLED=0` 一键彻底关闭；同步更新 `deploy/Dockerfile`、`deploy/compose.standalone.yml`、`deploy/compose.dev-sandbox.yml`、`deploy/.env.example` 映射 `8781/udp`；新增集成测试 `tests/test_lan_discovery.py` 并重导 `packages/api-schema/openapi-v1.json`。
 
 ### Added (订阅池分池自动推送/批量决策 + 插件宿主增强 + MCP AI 自然语言造插件)
 - **订阅池分池策略与批量决策 (`server/ingest/pool.py`, `server/api/v1/m3_router.py`, `server/db/schema.py`)**：

@@ -51,11 +51,13 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                     continue
 
         ctx.ingest_pipeline.start_worker()
+        ctx.lan_discovery.start()
         task = asyncio.create_task(_watchdog_loop(), name="avera-sla-watchdog")
         try:
             yield
         finally:
             stop_evt.set()
+            ctx.lan_discovery.stop()
             ctx.ingest_pipeline.stop_worker()
             task.cancel()
             try:
