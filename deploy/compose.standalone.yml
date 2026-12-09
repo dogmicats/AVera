@@ -12,6 +12,7 @@ services:
       - AVERA_PORT=8780
       - AVERA_DB_DIR=/data/db
       - AVERA_ASSETS_DIR=/data/assets
+      - AVERA_PLUGINS_DIR=/plugins
       - AVERA_COOKIE_SECURE=${AVERA_COOKIE_SECURE:-0}
     volumes:
       # SSD recommended for catalog.db & user.db
@@ -22,3 +23,15 @@ services:
       - ${AVERA_PLUGINS_VOL:-./plugins}:/plugins:ro
       # Media mounts (read-only by default to protect original files)
       - ${AVERA_MEDIA_LOCAL_DIR:-./media}:/media:ro
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+
+  # Optional: Automatic container image updates via Watchtower (uncomment to enable;
+  # AVera itself NEVER mounts docker.sock or runs host self-upgrade scripts).
+  # watchtower:
+  #   image: containrrr/watchtower:latest
+  #   container_name: avera-watchtower
+  #   restart: unless-stopped
+  #   command: --label-enable --cleanup --schedule "0 0 4 * * *"
+  #   volumes:
+  #     - /var/run/docker.sock:/var/run/docker.sock:ro

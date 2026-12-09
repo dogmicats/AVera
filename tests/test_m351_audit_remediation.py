@@ -264,7 +264,32 @@ def test_p0_8_9_and_p1_all_remediations(tmp_path: Path) -> None:
     assert client.get("/api/v1/ai/plot-tags", headers=hdr).json()["ok"] is True
     assert client.get("/api/v1/ai/plot-tags/职场/scenes", headers=hdr).json()["ok"] is True
     assert client.get("/api/v1/ai/vision/status", headers=hdr).json()["ok"] is True
-    assert client.post("/api/v1/ai/stills/similar", json={"canonical_key": "SSIS-501"}, headers=hdr).json()["ok"] is True
+    # Vision backfill must call real index_item_stills with zero errors
+    bf = client.post("/api/v1/ai/vision/backfill", json={"limit": 10}, headers=hdr).json()
+    assert bf["ok"] is True
+    for _ in range(40):
+        vst = client.get("/api/v1/ai/vision/status", headers=hdr).json()
+        if not vst["backfill"]["running"]:
+            break
+        time.sleep(0.05)
+    assert vst["backfill"]["errors"] == 0 and vst["backfill"]["done"] >= 1 and vst["backfill"]["indexed"] >= 1
+
+    # find_similar_stills decodes binary float32 vectors via unpack_embedding()
+    from server.ai.vision import pack_embedding
+
+    _seed_media_item(ctx, tmp_path, ck="SSIS-502")
+    with ctx.db.user_db() as uconn:
+        uconn.execute(
+            "INSERT OR REPLACE INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) VALUES(?,?,?,?,?)",
+            ("SSIS-501", "https://example.com/s501.jpg", "ViT-B-32", pack_embedding([1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0]), "2026-12-09T00:00:00Z"),
+        )
+        uconn.execute(
+            "INSERT OR REPLACE INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) VALUES(?,?,?,?,?)",
+            ("SSIS-502", "https://example.com/s502.jpg", "ViT-B-32", pack_embedding([0.98, 0.02, 0.0, 0.0, 0.48, 0.0, 0.0, 0.0]), "2026-12-09T00:00:00Z"),
+        )
+    sim_res = client.post("/api/v1/ai/stills/similar", json={"canonical_key": "SSIS-501"}, headers=hdr).json()
+    assert sim_res["ok"] is True and len(sim_res["items"]) >= 1
+    assert sim_res["items"][0]["mode"] == "embedding" and sim_res["items"][0]["canonical_key"] == "SSIS-502" and sim_res["items"][0]["score"] > 0.95
     assert client.get("/api/v1/ai/chapters", headers=hdr).json()["ok"] is True
     assert client.post("/api/v1/llm/profiles", json={"name": "deepseek", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"}, headers=hdr).json()["ok"] is True
     assert client.post("/api/v1/llm/profiles/deepseek/activate", headers=hdr).json()["active"] == "deepseek"
@@ -291,7 +316,7 @@ def test_p0_8_9_and_p1_all_remediations(tmp_path: Path) -> None:
     assert mres["ok"] is True and mres["migrated_item_actors"] >= 1
     with ctx.db.catalog_db() as cconn:
         dst_aid = int(cconn.execute("SELECT id FROM actors WHERE canonical_name = '三上悠亚'").fetchone()[0])
-        assert cconn.execute("SELECT COUNT(*) FROM item_actors WHERE actor_id = ?", (dst_aid,)).fetchone()[0] == 1
+        assert cconn.execute("SELECT COUNT(*) FROM item_actors WHERE actor_id = ?", (dst_aid,)).fetchone()[0] == 2
     with ctx.db.user_db() as uconn:
         assert uconn.execute("SELECT 1 FROM actor_favorites WHERE actor_key = '三上悠亚'").fetchone() is not None
 

@@ -73,8 +73,8 @@ flowchart TD
 
 ```text
 AVera/                            # 100% 纯净 MIT 单轨开源仓 (dogmicats/AVera)
-├── AGENTS.md                     # 跨角色协作宪章与 8 条黄金红线
-├── docs/                         # 总策划权威蓝图（愿景 / 数据刮削 / 管家生态 / AI 体验 / 五端契约）
+├── AGENTS.md                     # 跨角色协作宪章与 9 条黄金红线
+├── docs/                         # 总策划 7 份权威蓝图（愿景 / 数据刮削 / 管家生态 / AI 体验 / 五端契约 / 工程治理 / 全端 UI 规范）
 ├── packages/
 │   ├── design-tokens/            # 唯一视觉真相 tokens.json → 自动生成 CSS / ArkTS / Dart
 │   └── api-schema/               # OpenAPI v1 契约 + Golden 回归样本 + 插件/MCP Schema
@@ -102,16 +102,18 @@ AVera/                            # 100% 纯净 MIT 单轨开源仓 (dogmicats/A
 
 ---
 
-## 4. 旧仓纯净资产继承边界（先读旧源码，绝不盲目重造轮子，绝不污染新仓）
+## 4. 旧仓纯净资产继承边界（源码直迁原地重构，严禁抛弃源码照文字重写）
 
-> **强制前置规范**：开发与前端在迁移或重构任何旧仓已有模块前，必须先通读旧仓（`amane-harmony`）对应源码与开发文档，在充分理解已验证细节的基础上再优化，严禁凭策划文档凭空重写导致功能丢失或体验走样。
+> **铁律（Copy-First, Refactor-In-Place）**：**重构的目的是拆解优化旧项目里的屎山代码，绝不是把跑通的源代码全部抛弃、只看总结出来的文字说明再从零重写一遍！**凡同语言可承接的旧仓纯净模块（Python 服务端模块与算法、鸿蒙 ArkTS、桌面 React/TS），一律遵循**「① 原样拷入旧源码真实逻辑 → ② 先适配新边界跑通 → ③ 小步原地拆文件、清技术债、去硬编码」**三步法；跨语言端（Flutter）则必须逐页对照鸿蒙真实源码翻译，严禁对着策划文字凭空发挥。
 
-- **在保留体验基线前提下继承并允许工程级重构**：
-  1. **鸿蒙原生端 → `apps/harmony/`**：以旧仓公版 `v3.0.1` 原生端为体验与功能基线（包名切换为 `io.github.dogmicats.avera`，**严格保留已冻结的 `mpv` 播放内核、3D 蔷薇丝带图标与已验证的页面 UI/UX 手感**），同时**允许像服务端一样对代码架构、状态管理、API 适配与 Design Token 驱动进行彻底的工程化优化重构**；
-  2. **第一版完工的 `amane-desktop` → 拆入 `apps/web/` + `apps/desktop/`**：同上，保留已验证成果并按 AVera 规范重构演进；
-  3. **旧 `Theme.ets` + `EdgeLight.ets`** → 提炼为 `packages/design-tokens/tokens.json`；
-  4. **旧安卓端 `amane-android` 正式废弃不迁入**：改为在 `apps/mobile/` 以 Flutter + `media_kit(libmpv)` 彻底统一重建 Android & iOS。
-- **抽离算法、换新骨架（`server/`）**：废弃旧单文件 `logic.py` 与 `ThreadingHTTPServer`，用 `FastAPI + Uvicorn` + `catalog.db/user.db` 重建骨架，先通读旧源码后完整继承 8 块已验证核心算法（字幕 v3 与任务中心、SRT 行号拆解 + 7 道保险丝、刷一刷 4 档隐形波浪升温与内联字幕、OKLCH 4 色色卡、剧照 `sqlite-vec` 零样本拆解、多源演员雷达与合集降噪、拼音/简繁/三维融合检索、双维口味画像）以及旧 `self` 版的智能洗版与翻译补全实践经验。
+- **同语言客户端：原样直迁 + 原地拆屎山**：
+  1. **鸿蒙原生端 → `apps/harmony/`**：直接整包拷入旧仓公版 `v3.0.1` 全部源码（包名切换为 `io.github.dogmicats.avera`，**原样保留冻结 `mpv` 播放内核、3D 蔷薇丝带图标与既有 UI/UX 手感**），先跑通再原地拆分超长巨石文件、接入 Design Token 与清理审计债，**严禁建空目录按文档重写 `.ets`**；
+  2. **第一版完工的 `amane-desktop` → 整包迁入 `apps/web/` + `apps/desktop/`**：直接拷入全部 39 个已完工源码文件作为正式起点，接通 AVera API 后原地演进；
+  3. **旧 `Theme.ets` + `EdgeLight.ets`** → 提炼为 `packages/design-tokens/tokens.json`（数值 100% 源自旧源码）；
+  4. **旧安卓端 `amane-android`（独立 Kotlin 版，曾丢失大量功能）不迁入**：改由 `apps/mobile/`（Flutter + `media_kit(libmpv)`）逐页对照 `apps/harmony/` 真源码 1:1 翻译实现 Android & iOS 双端。
+- **服务端（`server/`）：只换外层框架壳，绝不扔掉已验证核心源码**：
+  - 仅替换外层 `ThreadingHTTPServer` 与单库耦合壳子为 `FastAPI + Uvicorn` + `catalog.db/user.db`；
+  - 对于旧仓 `amane-user/api/*.py`、`extensions/public/*.py`、词典数据与 8 大成熟算法（字幕 v3 与任务中心、SRT 行号拆解 + 7 道保险丝、刷一刷 4 档隐形波浪升温、OKLCH 4 色色卡、剧照 `sqlite-vec` 零样本拆解、多源演员雷达与合集降噪、拼音/简繁/三维融合检索、双维口味画像），**必须以旧源码真实函数、SQL 条件、权重公式与边界保护为直接代码底本迁入并原地拆模块重构**，严禁“看一眼旧文件总结成几句话、扔掉原代码另写一版缩水实现”。
 - **旧仓 `self` 私有能力承接与隔离原则（零丢失个人日用能力 + 主仓 100% MIT 纯净）**：
   - 上游 `sqzw-x/amane` GPL-3.0 源码、一切凭据/密钥永不入主仓；
   - 旧 `self` 版私有扩展（`pending_pick`、`favorite_ingest`、`local_delete`、`ok_rating`、`facet_merge` 等）与个人自动化链路**绝不丢弃**：
@@ -132,16 +134,34 @@ AVera/                            # 100% 纯净 MIT 单轨开源仓 (dogmicats/A
 
 ## 6. 完全体 V1.0 内部里程碑节奏（M0 → M5 → 正式首发）
 
-> 对外只发「完全体 `AVera v1.0.0`」，但对内严禁“闭门憋黑盒”，必须按以下 6 个可运行、可验收、可冻结的里程碑步步为营：
+> 对外只发「完全体 `AVera v1.0.0`」，但对内严禁“闭门憋黑盒”，必须按以下 7 个可运行、可验收、可冻结的里程碑步步为营：
 
 | 内部里程碑 | 核心交付目标 | 硬性验收门禁（不通过不进下一阶段） |
 |---|---|---|
-| **M0 · 创世建制** | 初始化 Monorepo、MIT LICENSE、根目录 `AGENTS.md`、顶层 5 份设计总纲、`packages/design-tokens` 自动生成器、`packages/api-schema` Golden 基准、版本与 `pre-push` 密钥扫描门禁、`compose.dev-sandbox.yml` | CI 绿灯、Token 三端生成跑通、零私密文件 |
+| **M0 · 创世建制** | 初始化 Monorepo、MIT LICENSE、根目录 `AGENTS.md`、顶层 7 份设计总纲与治理规范、`packages/design-tokens` 自动生成器、`packages/api-schema` Golden 基准、版本与 `pre-push` 密钥扫描门禁、`compose.dev-sandbox.yml` | CI 绿灯、Token 三端生成跑通、零私密文件 |
 | **M1 · 双库大脑、三源底座与无痛迁移** | `FastAPI + Uvicorn`、`catalog.db` & `user.db`（`canonical_key` + 多版本 + `user_id` 预留）、冷热目录解耦（`/data/db` vs `/data/assets`）与多级 WebP 缩略图管线、`LocalDir/NFO/STRM` & `EmbyJellyfin` & `LegacyAmane` Provider + 跨环境路径前缀映射、四通道精细化分流代理、安全会话（Cookie/429/CSRF/HMAC 签名 URL）、`/api/user/*` 兼容层、**全量旧版数据无痛迁移引擎（Web 向导 + `migrate_v3.py`：覆盖 30+ 用户表/手工覆盖转锁/字幕与封面文件/AI 与翻译缓存/幂等增量追平）**、自动定时热备与升级前强制快照、Web Direct Stream Remux | `:8780` 只读挂真片库 + 跑通旧版全量迁移与增量追平后，对账单零遗漏、Golden 回归与旧服一致；多源切换与升级回滚验证通过 |
 | **M2 · 自研抗脆弱刮削与治理引擎** | 番号与多版本解析器、Tier 0/1/2 可扩展分级刮削 + 字段级确定性优先级链、规则包热更机制、演员实体统一 + 标签清洗 + 人脸感知裁图、异常分诊收件箱与前后缀自学习、LLM 统一计价补译、预告片底层多源按需流式能力（默认功能开关隐藏，不作为 V1.0 必发项）、智能洗版与多版本管家 | 实测真片库（含正常片、脏命名片、多版本、冷盘、单源 403 故障注入）：单源挂掉不卡入库、产出格式高度一致、异常条目均带可执行解法 |
-| **M3 · 全场景 AI 体验、自治管家与开放生态** | 完整搬运并升级 AI 体验（字幕三级兜底 + 行号拆解 + 7 道保险丝、视觉轻小说故事模式、OKLCH 动态色卡、刷一刷隐形波浪升温、剧照 `sqlite-vec` 零样本拆解、人设衣橱、视觉频道、反差翻卡盲盒、三维融合检索、动态智能片单与片段精选、多源雷达）；落地**片库自治管家（SLA 看门狗 + 战报卡片与次级处理页 + 外部心跳）**、**分来源订阅池（物理分离+库存实时联动+滑卡审片）**、磁力/ED2K 嗅探、**六槽位插件引擎（同步把旧 `self` 私有能力以 `/plugins` 外部插件形式平滑接过来）**与**原生 MCP Server** | 自治管家能静默跑通并交成果战报卡片，故障超 SLA 必告警并可一键交由 MCP AI 诊断调优；插件热加载与旧 `self` 插件接入验收通过 |
-| **M4 · 五端全平台齐步拉齐（方案 A）** | ① `apps/harmony/` 迁入重构并补齐 M2/M3 新体验；<br>② `apps/web/` + `apps/desktop/`（Tauri 2 + `libmpv` + 钥匙串 + 老板键 + 局域网 SMB 直通 + Eagle/Stash 效率交互）全量成型；<br>③ `apps/mobile/`（**Flutter Impeller + `media_kit(libmpv)`**）完整实现离线下载/缓存、LAN-WAN 双线切换、投屏及《旧版功能全量继承基线》，完成 Android 真机验收并由 CI 产出 iOS 无签 `.ipa`；<br>④ `apps/userscript/` 油猴伴侣（含 JavDB 想看/片单零风控一键全导）上线 | **三端同页并排视觉对比验收通过** + **《旧版功能全量继承基线》逐项勾齐零遗漏**；刷一刷与正片播放在三端 `mpv` 均丝滑零闪烁；iOS 通过内测志愿者真机复核 |
-| **M5 · 压测封版与一鸣惊人首发（`v1.0.0`）** | 万级大库压测与风控压测、一键部署模板（含冷热卷分离示例）与新手 30 秒开箱实测、**老用户一键无痛迁移全流程终验（含并行期增量追平与零数据丢失核对）**、双口径文档/展示资产/Wiki 与安装指南收口、iOS 无签 `.ipa`（+ 中性客户端合规检查）/Android/Desktop/Harmony/Docker 全平台产物校验 | 用户亲自签字确认 → **一键转 `PUBLIC` 并正式发布 `AVera v1.0.0`** |
+| **M3 · 全场景 AI 体验、自治管家与开放生态** | 完整搬运并升级 AI 体验（字幕三级兜底 + 行号拆解 + 7 道保险丝、视觉轻小说故事模式、OKLCH 动态色卡、刷一刷隐形波浪升温、剧照 `sqlite-vec` 零样本拆解、人设衣橱、视觉频道、反差翻卡盲盒、三维融合检索、动态智能片单与片段精选、多源雷达）；落地**刮削后本地文件整理与重命名引擎（Organizer：默认关闭/干跑预览/伴生字幕联动/同盘原子移动与硬链/一键撤销台账）**、**片库自治管家（SLA 看门狗 + 战报卡片与次级处理页 + 外部心跳）**、**分来源订阅池（物理分离+库存实时联动+滑卡审片）**、磁力/ED2K 嗅探、**六槽位插件引擎（同步把旧 `self` 私有能力以 `/plugins` 外部插件形式平滑接过来）**与**原生 MCP Server** | 自治管家能静默跑通并交成果战报卡片，故障超 SLA 必告警并可一键交由 MCP AI 诊断调优；文件整理干跑/伴生搬迁/一键撤销验证零丢片零覆盖；插件热加载与旧 `self` 插件接入验收通过 |
+| **M3.5 · 源项目后端能力全量有机对齐（分 `M3.5a / M3.5b / M3.5c` 三批推进 · M4 强制前置）** | **以旧源码为底本有机融合（非死板照搬、严禁照文字重写缩水）**：全部业务收口在 `server/domains/` 领域服务（面向 `canonical_key`），`/api/v1/*` 与 `/api/user/*` 共用同一套 Service 薄挂载（详见下方 **§6.1 三批次拆解与取舍清单**）。包含：① M0–M3 审计 18 项前置清账；② 补齐全部旧仓成熟后端与 6 组原漏写能力（演员写真画廊/详情相似与兄弟片/通用 `cover-any` 与 GIF 封面/临时截帧封面与首页自由池/统一 `query_builder` 跨库过滤排序/全套深度统计子报表）；③ 抽象可插拔字幕 Provider（**出厂默认预装开启 `xunlei` 与 `javzimu`**）；④ 预补 M4 强依赖小接口（云端偏好与展示标题模板、高级筛选 Top-20 联想与覆盖层、128KB 图片尺寸/`banner_ok`、手机扫码登录短码端点） | **三批逐批验收 + 终极试金石**：每批过真库回归；M3.5c 收口时直接拿旧仓现役鸿蒙 `amane-hap` 指向 AVera `:8780`（流 URL 走短期 HMAC 签名，绝不倒退开 `?token=`），57 个老页面绝大部分零报错点亮运行；`tools/regress_api.py --all` 100% 绿灯，**至此服务端大脑与契约彻底冻死** |
+| **M4 · 五端全平台齐步拉齐（方案 A）** | ① `apps/harmony/` 严格按「整包直迁旧源码 + 四项工程重构（Lift & Refactor）」保真迁移全部 57 页 + 36 个 `ext/` + 桌面服务卡片 `widget/pages/Card.ets`，并融入 M2/M3 新页；<br>② `apps/web/` + `apps/desktop/` 废弃 M1–M3 临时控制台，整包继承旧 `amane-desktop`（React 19 + Vite 7 + Tauri 2）39 文件完整骨架 + 原生 `libmpv` + 钥匙串 + 老板键 + 局域网 SMB 直通 + 补齐全部 M2/M3/M3.5 新老页面；<br>③ `apps/mobile/`（**Flutter Impeller + `media_kit(libmpv)`**）完整实现离线下载/缓存、LAN-WAN 双线切换、投屏及《旧版功能全量继承基线》，完成 Android 真机验收并由 CI 产出 iOS 无签 `.ipa`；<br>④ `apps/userscript/` 油猴伴侣（含 JavDB 想看/片单零风控一键全导）上线 | **三端同页并排视觉对比验收通过** + **鸿蒙 12 页老版视觉基线保真对照通过** + **《旧版功能全量继承基线》逐项勾齐零遗漏**；刷一刷与正片播放在三端 `mpv` 均丝滑零闪烁；iOS 通过内测志愿者真机复核 |
+| **M5 · 压测封版与一鸣惊人首发（`v1.0.0`）** | 万级大库压测与风控压测、一键部署模板（含冷热卷分离、Caddy/Nginx 反代示例与可选 Watchtower 凌晨自动更新模板）与新手 30 秒开箱实测、**老用户一键无痛迁移全流程终验（含并行期增量追平与零数据丢失核对）**、双口径文档/展示资产/Wiki 与安装指南收口、**Docker 双架构（`amd64`/`arm64`）与第三方 MIT 许可证净身审计（`THIRD_PARTY_NOTICES.md`）**、iOS 无签 `.ipa`（+ 中性客户端合规检查）/Android/Desktop/Harmony/Docker 全平台产物校验 | 用户亲自签字确认 → **一键转 `PUBLIC` 并正式发布 `AVera v1.0.0`** |
+
+### 6.1 M3.5 三批次拆解、领域服务契约与有机取舍清单
+
+为防止 190+ 条旧路由一次堆进兼容层变成新屎山或沦为缩水重写，M3.5 强制遵循**「领域服务先行（`server/domains/` 面向 `canonical_key`）、`/api/v1/*` 与 `/api/user/*` 共用同一 Service 薄挂载」**，按三批次步步验收：
+
+| 子批次 | 核心任务范围（以旧源码为底本，该优化就优化） |
+|---|---|
+| **M3.5a · 前置清账 + 浏览/发现/演员/收藏底座** | ① 清零 M0–M3 全仓只读审计 18 项问题（含会话泄露/越权/LLM 签名错配/`-C` 误判 `CD3`/Dockerfile 缺件/万级库 `LIMIT` 截断/每日推荐融合/FUSE `probe_path`/备份补全）；<br>② 统一跨库过滤排序器 `server/domains/query_builder.py`（承袭 `browse_where`/`browse_sort`/`marks_extra`，同时驱动 `/api/v1/catalog/items`、`/api/user/browse` 与高级筛选 `cast/find`，并补齐 `libs` 多选、高频 Top-20 分类联想与自建分类覆盖层 `override_ids_for`）；<br>③ 分类墙/评分/隐藏/片商 Logo/自建分类/按标签找系列（`facets` + `virtual_facets`）；<br>④ 演员体系全量（列表/查找/共演/关注/写真画廊 `gallery` 上传拉取与 `/photo` 图床/`stills`/`series`/`co-actors`）；<br>⑤ 详情关联（`item/similar`、`item/siblings`、`item/facets`、`item/cast`、`meta_override` 读写清）、静态收藏夹 `collections`、`watch_later`、`ratings`、`DELETE /history/{id}`、`banners` 与首页自由候选池（`plib`/`ptag`/`pactor`/`pyear_*`/`pmin_score`/`pstate`）。 |
+| **M3.5b · 播控体验 / 视觉资产 / 字幕工作台合一** | ① `highlights`（亮点截帧墙、`preview` 进度条雪碧图 `?v=N`、`tempcover` 无海报临时截帧封面）；<br>② 时间轴批注 `annotations`、我的影评 `comments`、剧照抽卡墙与点赞 `stills`；<br>③ 封面体系（手换封面/清空、`cover-any/{kind}/{name}` 通用库·演员·分类封面、动态 `cover/gif` & `facet-gif`）与 **128KB 轻量图片尺寸探测 + `banner_ok` 标志**；<br>④ 多版本流记忆与播放缓存（`streams`/`stream-choice`/`playcache`，`/api/user/streams` 直接吐短期 HMAC 签名 URL，绝不倒退开 `?token=`）；<br>⑤ 完整在线字幕工作台（搜索/打分/队列/选择记忆/URL 导入/健康体检）**直接有机融进现有 `server/ai/subtitles.py`**，底层抽象为可插拔 `SubtitleProvider` 且**出厂默认预装并启用 `xunlei`（迅雷字幕）与 `javzimu` 两个内置源**。 |
+| **M3.5c · 检索 / 统计 / 天梯 / 偏好 / 扫码登录 + 老鸿蒙实连终验** | ① 搜索联想/历史/别名/未命中/名称检查（`suggest`、`search/*`、`names/check`）；<br>② 完整观看统计与深度行为分析（`stats/*` 含 `overview`/`trend`/`when`/`heat`/`calendar`/`annual`/`top`/`sample`/`dropoff`/`dropcurve`/`idle`/`funnel`/`tag-hygiene`/`conflict`）；<br>③ 个人天梯榜 `tier/*`、投屏令牌列表与吊销 `cast/token`、存储分析 `storage`、崩溃上报 `crash`、只读版本检查 `update/manifest`；<br>④ 演员雷达接通自治管家定时巡检；<br>⑤ **M4 强依赖小接口**：云端用户偏好 `GET/PUT /api/v1/user/preferences`（卡片展示标题模板默认 `番号+翻译标题+演员`、首页编排、探索度）与**手机扫码授权登录短码端点**（`POST /api/v1/auth/qr/create` → `approve` → `poll`）；<br>⑥ 修复 `compat/router.py` 双 ID（`catalog_items.id` vs `legacy_metadata_id`）潜在撞号问题，完成老版鸿蒙 `amane-hap` 直连 `:8780` 终极试金石验收。 |
+
+- **M3.5 明确不照搬的旧包袱（有机升级替代）**：
+  1. **不照搬 `/api/user/upgrade/*` 宿主机散装自升级脚本**：NAS 容器升级统一走「只读版本提醒 + NAS 面板一键更新镜像（启动遇库升级自动热备回滚）+ `compose.standalone.yml` 可选注释的 Watchtower 凌晨自动更新模板」，绝不将高危 `/var/run/docker.sock` 挂入 AVera 主容器；
+  2. **不照搬 `/api/user/upstream` 上游 `:8000` 强依赖**：兼容层仅返健康兼容桩；
+  3. **不将具体字幕站路由写死在核心骨架**：保留兼容路由映射，但底层走可插拔 `SubtitleProvider`（出厂预置 `xunlei` + `javzimu`）；
+  4. **预告片端点统一受 `trailers.enabled=false` 门禁控制**，V1.0 默认隐藏；
+  5. **绝不倒退放开 URL `?token=`**。
 
 ---
 

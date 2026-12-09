@@ -866,14 +866,13 @@ class VisionIntelligenceService:
                     if self._vision_bf_stop.is_set():
                         break
                     try:
-                        for idx, su in enumerate(stills):
+                        for su in stills:
                             if self._vision_bf_stop.is_set():
                                 break
-                            # Probe dimensions & index still attr/embedding (local files only unless ML configured)
                             self.probe_image_dims(su, allow_remote=False)
-                            res = self.index_still(ck, su, still_index=idx)
-                            if res.get("ok"):
-                                self._vision_bf_state["indexed"] += 1
+                        res = self.index_item_stills(ck)
+                        if res.get("ok"):
+                            self._vision_bf_state["indexed"] += int(res.get("indexed") or 0)
                     except Exception:
                         self._vision_bf_state["errors"] += 1
                     self._vision_bf_state["done"] += 1
@@ -891,7 +890,7 @@ class VisionIntelligenceService:
         canonical_key: str = "",
         limit: int = 12,
     ) -> dict[str, Any]:
-        """Find visually/palette-similar stills across the catalog (P0-9)."""
+        """Find visually/palette-similar stills across the full catalog (P0-9)."""
         lim = max(1, min(40, int(limit or 12)))
         target_vec: list[float] | None = None
         target_tags: set[str] = set()
@@ -901,15 +900,10 @@ class VisionIntelligenceService:
         def _decode_vec(blob: Any) -> list[float] | None:
             if not blob:
                 return None
-            if isinstance(blob, (bytes, bytearray)):
-                try:
-                    return [float(x) for x in json.loads(blob.decode("utf-8"))]
-                except Exception:
-                    return None
-            try:
-                return [float(x) for x in json.loads(str(blob))]
-            except Exception:
-                return None
+            if isinstance(blob, (bytes, bytearray, memoryview)):
+                vec = unpack_embedding(bytes(blob))
+                return vec if vec else None
+            return None
 
         with self.db.user_db() as uconn:
             if still_url:
@@ -938,19 +932,18 @@ class VisionIntelligenceService:
             target_mood = classify_palette_mood(pal_map.get(target_ck, "")) if pal_map.get(target_ck) else ""
 
         scored: list[tuple[float, dict[str, Any]]] = []
-        if target_vec and len(target_vec) >= 8:
+        if target_vec and len(target_vec) >= 4:
+            t_norm = l2_normalize(target_vec)
             for r in all_embs:
                 su = str(r["still_ref"] or "")
                 ck = str(r["canonical_key"] or "")
-                if not su or su == still_url:
+                if not su or su == still_url or (target_ck and ck == target_ck and not still_url):
                     continue
                 v = _decode_vec(r["vector_blob"])
-                if not v or len(v) != len(target_vec):
+                if not v or len(v) != len(t_norm):
                     continue
-                dot = sum(a * b for a, b in zip(target_vec, v))
-                na = sum(a * a for a in target_vec) ** 0.5
-                nb = sum(b * b for b in v) ** 0.5
-                sim = dot / (na * nb) if (na > 0 and nb > 0) else 0.0
+                v_norm = l2_normalize(v)
+                sim = cosine_sim(t_norm, v_norm)
                 if sim > 0.05:
                     scored.append((sim, {"canonical_key": ck, "url": self._pub_url(su), "score": round(sim, 4), "mode": "embedding"}))
 
@@ -958,7 +951,7 @@ class VisionIntelligenceService:
             with self.db.catalog_db() as cconn:
                 rows = cconn.execute(
                     "SELECT id, canonical_key, number, title, tags_json, extrafanart_json FROM catalog_items "
-                    "WHERE extrafanart_json != '[]' AND extrafanart_json != '' ORDER BY updated_at DESC LIMIT 300"
+                    "WHERE extrafanart_json != '[]' AND extrafanart_json != '' ORDER BY updated_at DESC"
                 ).fetchall()
             for r in rows:
                 ck = str(r["canonical_key"])

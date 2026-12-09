@@ -90,9 +90,20 @@
 
 ### 4.3 多端连接、离线看片、投屏与自升级基础设施
 1. **LAN / WAN 双线智能切换**：各客户端支持同时配置「局域网直连地址」与「公网反代/域名地址」，启动及网络变化时自动并行测通，在家秒切内网直连（省公网流量与延迟），出门无感切公网。
-2. **移动端离线下载与精细缓存管理**：HarmonyOS 与 Flutter（Android/iOS）均原生支持将影片连同外挂字幕、封面/章节信息缓存至本机离线观看（支持断点续传、后台队列、独立空间配额与按片/按图缓存一键清理）。
+2. **移动端离线下载与精细缓存管理**：HarmonyOS 与 Flutter（Android/iOS）均原生支持将影片连同外挂字幕、封面/章节信息缓存至本机离线观看（支持断点续传、后台队列、**仅 Wi-Fi 下载开关**、独立空间配额与按片/按图缓存一键清理）。
 3. **投屏与外部播放器接力**：完整继承旧版 `cast` 能力——支持局域网 DLNA 投屏、生成临时短期投屏直链/口令（`CastToken`），以及桌面/移动端一键唤起外部播放器（PotPlayer / IINA / Infuse / mpv）。
 4. **统一版本检查与双口径更新日志**：各端对接统一的 `releases.json` 版本清单实现静默新版本提示，并在 App 内「更新日志」页直接读取用户向 `CHANGELOG.user.md`（不暴露内部表名/接口/端口）。
+
+### 4.4 移动端播放连续性与字幕精调契约（浮窗 · 系统画中画 PiP · 后台音频 · 锁屏停播）
+承袭旧仓鸿蒙真机实测验证过的播放连续性产品规则，HarmonyOS 与 Flutter 双移动端统一遵守：
+1. **应用内悬浮小窗（In-App Float）**：仅由播放器内按钮显式触发（退出详情页**绝不**自动弹浮窗打扰浏览）；外层悬浮 `Stack` 必须透传触控（鸿蒙 `HitTestMode.Transparent`）确保外部列表照常滚动；复用原生 `Player` 实例切换至小窗 surface 时，须主动调用 `openMedia()` 防黑屏；
+2. **系统画中画（PiP）**：鸿蒙侧必须走官方 `PiPController.setAutoStartEnabled(true)` 在前台 surface 就绪后预挂（**严禁退后台后再手调 `startPiP()`**，否则触发系统 `1300013` 错误），仅按 Home 切后台时由系统拉起；
+3. **后台音频与「锁屏即停」三条产品铁律**：
+   - 鸿蒙侧须配置 `KEEP_BACKGROUND_RUNNING` + `backgroundModes: ["audioPlayback"]` 并在**退后台前于前台创建 `AVSession`**（否则退后台后音频焦点被系统收回导致无声）；
+   - **默认全关**：`player_pip_auto`（退后台自动画中画）与 `player_bg_play`（退后台继续听声）出厂均**默认关闭**，由用户在播放设置显式开启；
+   - **严格互斥**：同时开启时以 PiP 优先，PiP 预挂生效期间自动压制后台音频任务（仅 PiP 启动异常时优雅兜底）；
+   - **锁屏立刻停播**：无论后台音频或小窗是否开启，**一旦锁屏必须立即停止播放**（鸿蒙侧在后台轮询 `display.state` 兜底「先按 Home 再锁屏」路径，杜绝口袋误播社死）；
+4. **播放内字幕样式与时间微调**：全端播放页完整保留外挂字幕字号、颜色、描边、垂直位置定制，以及提前/延迟时间轴微调与一键归零（承袭旧仓 `SubStyle` / `SubtitleOps`）。
 
 ---
 
@@ -118,15 +129,54 @@
 
 ---
 
-## 6. 旧版功能全量继承基线（Legacy Feature Baseline · 严禁遗漏）
+## 6. 旧版功能全量继承基线与 M4 保真重构铁律（严禁遗漏、严禁走样）
 
-基于对旧仓 `amane-hap/pages/`（57 个页面）与 `amane-user` 全套 API/字典的源码审计，以下**已在旧版打磨验证的招牌功能**必须 100% 完整继承进 AVera（开发开工前必须先回读旧仓对应源码再重构）：
+基于对旧仓 `amane-hap/pages/`（57 页）、`ext/`（36 组件）、`widget/`（桌面服务卡片）、`amane-user/api/`（17 个路由模块）与 `amane-desktop/`（39 文件成品首版）的穷举源码审计，以下**已在旧版打磨验证的招牌功能**必须 100% 完整继承进 AVera（开发开工前必须先回读旧仓对应源码再重构）：
 
 | 类别 | 旧版源码原型 | AVera 继承要求 |
 |---|---|---|
-| **个人策展与娱乐** | `TierPage` / `TierManagePage`（天梯榜 S/A/B/C 分级）、`YearReportPage`（年度观影报告）、`MediaSwipePage` & `ActorSwipePage`（划卡选片/选演员） | 全端完整继承；天梯榜与年度报告接入 AVera 双维口味与 `canonical_key` |
-| **高频检索与索引** | `PrefixPage`（番号前缀/厂牌字母字典）、`AliasPage`（自定义搜索别名）、`amane-user/data/{jp2s,t2s,pinyin,alias}.tsv`（日文汉字转简/简繁/拼音/别名四字典） | 词典资产 100% 迁入 `server/`，毫秒检索体验绝不倒退 |
-| **个人内容沉淀墙** | `MyAnnotationsPage`（时间轴亮点批注墙）、`FramePicksPage`（高光截帧墙）、`MyCommentsPage`（我的影评）、`MyLikedShortsPage`（赞过的刷一刷） | 在「我的」与片段精选体系中完整保留全部历史入口与交互 |
-| **手工编辑与定制** | `MetaEditPage`（App 内直接手改标题/封面/演员/标签）、`SettingsHomePage`（首页模块自由开关与排序）、`OrganizePage`（存储空间大户分析与整理） | `MetaEdit` 保存后自动写入 `locked_fields` 防重刮覆盖；首页保持可自定义编排 |
-| **移动基建与数据安全** | `OfflinePage`（离线下载看片）、`CachePage`（精细缓存清理）、`SettingsConnectionPage`（LAN/WAN 双线切换）、`CastTokenPage`（投屏与临时口令）、`BackupPage`（备份还原）、`UpdatePage`/`ChangelogPage`（更新与双口径日志） | 全部纳入 M1/M4 强制验收门禁，鸿蒙与 Flutter 双移动对齐 |
+| **个人策展与娱乐** | `TierPage` / `TierManagePage`（天梯榜 S/A/B/C 分级）、`YearReportPage`（年度观影报告）、`MediaSwipePage` & `ActorSwipePage`（划卡选片/选演员）、`GachaWall`（剧照抽卡墙）、`ExploreRatio`（每日推荐多样性与探索滑杆） | 全端完整继承；天梯榜、年度报告、抽卡墙与每日推荐均对接 M3.5 补齐后的统一后端 |
+| **六类收藏与关联导航** | `FavoritesTab` 六类收藏分段（影片 / `LikedStillsView` 剧照 / `FavoriteActorsView` 演员 / `FavoriteFacetsView` 导演·标签·系列）、`SeriesByTagPage`（按标签找系列）、`ItemFacetBlocks`（详情页同片商/系列/导演关联块）、`CastFinderPage`（共演交集筛选） | 完整保留收藏六类分段与全部交叉发现链路，绝不退化成仅支持“收藏影片” |
+| **高频检索与索引** | `PrefixPage`（番号前缀/厂牌字母字典）、`AliasPage`（自定义搜索别名）、`Suggest` 联想与搜索历史、`amane-user/data/{jp2s,t2s,pinyin,alias}.tsv`（日文汉字转简/简繁/拼音/别名四字典） | 词典资产与联想/别名管理接口 100% 继承，毫秒检索体验绝不倒退 |
+| **个人内容沉淀墙** | `MyAnnotationsPage`（时间轴亮点批注墙）、`FramePicksPage`（高光截帧墙）& 进度条雪碧图预览、`MyCommentsPage`（我的影评）、`MyLikedShortsPage`（赞过的刷一刷）、静态收藏夹 `Collections` 与 `WatchLater` | 在「我的」与播控体系中完整保留全部历史入口与交互，与智能片单/片段精选并存 |
+| **手工编辑与定制** | `MetaEditPage`（App 内手改元数据）、`CoverOverride`（手换封面与清空）、`SelfFacetPage`（自建分类管理）、`SettingsHomePage`（首页模块自由开关与排序）、`OrganizePage`（存储空间分析与整理）、完整在线字幕管理工作台（`SubtitleManagerPage`） | `MetaEdit`/`CoverOverride` 保存后自动写入 `locked_fields` 防重刮覆盖；首页保持可自定义编排 |
+| **移动基建与桌面卡片** | `OfflinePage`（离线下载看片）、`CachePage`（精细缓存清理）、`SettingsConnectionPage`（LAN/WAN 双线切换）、`CastTokenPage`（投屏与令牌吊销）、`BackupPage`（备份还原）、`UpdatePage`/`ChangelogPage`（更新与双口径日志）、**鸿蒙桌面服务卡片 `widget/pages/Card.ets`** | 全部纳入 M3.5/M4 强制验收门禁，鸿蒙桌面卡片严禁在重构中遗漏 |
+
+### 6.1 M4 鸿蒙端「源码直迁 + 原地拆屎山（Copy-First, Refactor-In-Place）」保真铁律
+> **目标：重构后的 AVera 鸿蒙应用在用户眼里「看起来一模一样、手感丝毫不减」，但内部代码结构彻底脱胎换骨、零功能丢失。**  
+> **红线：重构 = 直接拷入旧源码跑通后原地手术优化，绝不是抛弃旧源码、照着策划总结文字从空目录重新敲一遍！**
+
+1. **三步原地手术顺序（严禁跳步重写）**：
+   - **Step 1（原包直拷先跑通）**：把旧仓 `v3.0.1` `amane-hap/`（全部 57 页 + 36 个 `ext/` 组件 + `widget/pages/Card.ets` + 3D 图标 + 已冻结 `mpv` 内核）直接整包迁入 `apps/harmony/`，仅换包名 `io.github.dogmicats.avera` 与连向 `:8780`，确认原样编过、跑通；
+   - **Step 2（接新底座保手感）**：原地替换 `Theme.ets` 底层接 `ThemeTokens.ets`、收口 `ApiClient` 对齐 `/api/v1/*` + `capabilities`；
+   - **Step 3（小步原地拆屎山）**：在每步可验证的前提下原地拆分超大单文件与清零旧审计债，完整保留以下已验证的**原生旗舰打磨能力与工程清单契约**：
+   - 多形态声明 `deviceTypes: ["phone", "tablet", "2in1"]` 与 `ohos.arkui.UIMaterial.state = enable`；
+   - 桌面服务卡片 `EntryFormAbility` 三件套配置（`extensionAbilities` + `metadata` + `form_config.json`，缺一则卡片静默消失）；
+   - 智能单手握持感知（`GripSense`：`DETECT_GESTURE` API 20+ / `ACTIVITY_MOTION` API 15+，不支持设备静默降级）、重力感应智能解锁全屏（`ACCELEROMETER`）、触觉反馈（`Haptics` + `VIBRATE`）、剧照/截帧保存至系统相册（`Gallery`）、共享元素转场（`Motion`）、骨架屏（`Skeleton`）与观影热力日历（`HeatCalendar`）；
+2. **严格限定 4 项工程优化重构**：
+   - **视觉源归一**：`Theme.ets` 底层接 `packages/design-tokens/generated/ThemeTokens.ets`（色值与原来 100% 一致）；
+   - **拆旧包袱、清零审计债与超大文件治理**：移除旧 `PUBLIC STUB`、双轨 `BuildConfig.ENABLE_*` 残余与临时 `HdsProbePage`；逐项清零 [DESIGN_UI_RULES.md §3.5](./DESIGN_UI_RULES.md) 记录的旧仓前端审计 P0/P1 债务，并将 **TOP 8 超大单文件**（`StatsPage` / `DetailPage` / `CastFinderPage` / `SearchPage` / `FacetPage` / `HomeTab` / `Reason` / `ShortsView`）按高内聚子组件拆分治理（严禁触碰冻结 `mpv` 与 `ImmersiveMaterial` 真机红线）；
+   - **网络层收口**：将散落手拼 HTTP 收口为强类型 `ApiClient`，逐步平滑对齐 `/api/v1/*` + `canonical_key` + `capabilities` 动态插件槽位，并沿用 `GlassKit` + `EdgeLight` 接入 AVera 新页面（自治管家战报卡、分来源订阅池与滑卡、刮削收件箱、自定义展示标题）；
+   - **12 页视觉基线像素对照**：M4 收口时，必须把旧版 `amane-hap` 的 **12 个核心老页面真机/模拟器截图**（首页、片库、详情页、播放页、刷一刷、演员墙、演员详情、收藏六类页、分类墙、搜索页、统计/天梯页、我的/设置页）与 AVera 鸿蒙端并排对比，老页面出现肉眼可见走样或丢功能一律打回。
+
+### 6.2 M4 Web & Desktop 端「原包直迁 `amane-desktop` + 原地演进」铁律
+- M1–M3 期间的 `apps/web/index.html` 仅为临时沙盒调试台；进入 M4 后，**必须原样整包拷入旧仓完工首版 `amane-desktop/`（39 个 React 19 + Vite 7 + Tailwind v4 文件，含 `AppShell`、`GlassKit`、`PosterCard`、`MiniPlayerBar`、`LightboxModal`、`GlobalOverlays`、`adapters/{desktop,player,transport}.ts` 与 11 个核心页面）作为 `apps/web/` 正式起点，绝不允许抛弃源码对着文档从零重写**；在此基础上原地接通 AVera `/api/v1/*` + Tauri 2 原生 `libmpv` + 补齐全部 M2/M3/M3.5 新老页面与可配置展示标题；
+- **显式剔除与更名**：旧 `amane-desktop` 中的老板键伪装假界面必须精简为纯「瞬间静音 + 暂停 + 最小化/黑屏」（不做假计算器/表格伪装）；Tauri 钥匙串 IPC 命令统一更名为 `avera_keyring_{get,set,delete}`。
+
+### 6.3 M4 Flutter（`apps/mobile/`）跨语言「对照真源码 1:1 翻译」铁律
+- Flutter（Dart）与鸿蒙（ArkTS）跨语言无法直接拷文件，但同样**严禁只看策划文字总结凭空发挥界面与交互**：每实现一个页面或公共组件（如详情页、播放页、刷一刷、反差盲盒、高级筛选、筛选抽屉），**必须直接打开 `apps/harmony/` 对应真源码文件逐布局、逐状态机、逐边界保护 1:1 翻译为 Dart**，确保老版经过真机血泪磨出来的细节分支一个不落。
+
+---
+
+## 7. 全平台发布构包、签名与分发矩阵（M4–M5 收口必过）
+
+| 平台 | 构建环境 | 正式发布产物 | 签名与安装路径 |
+|---|---|---|---|
+| **Server (Docker)** | GitHub Actions (`buildx`) | `ghcr.io/dogmicats/avera:latest` & `vX.Y.Z`（**强制 `linux/amd64` + `linux/arm64` 双架构**） | 内置 `ffmpeg`、`tzdata`、MIT 开源人脸模型（YuNet ONNX）；用户零构建 `docker compose up -d` 30 秒开箱 |
+| **HarmonyOS Next** | 本机 DevEco / HVigor | `AVera-vX.Y.Z-harmony.hap`（包名 `io.github.dogmicats.avera`） | 提供标准签名指引与本机调试签名分离（签证书与密码绝不入仓） |
+| **Android** | GitHub Actions (`ubuntu-latest`) | `AVera-vX.Y.Z-android-arm64.apk`（及 universal APK） | Release Keystore 仅存 GitHub Actions Encrypted Secrets，CI 自动签发直装 |
+| **iOS / iPadOS** | GitHub Actions (`macos-latest`) | `AVera-vX.Y.Z-ios-unsigned.ipa`（无签包） | 供 AltStore / SideStore / TrollStore 自签安装；壳与默认文案 100% 中性；另提供 iOS Safari PWA/Web 零门槛兜底 |
+| **Desktop（Win / macOS）** | GitHub Actions (`windows-latest` / `macos-latest`) | Win `.exe`(NSIS)/`.msi` + macOS `.dmg`（Apple Silicon + Intel） | 内置原生 `libmpv` 动态库与 Tauri 2 系统钥匙串插件，校验包内 `libmpv` 存在 |
+| **油猴伴侣** | 静态产物同步发布 | `avera-companion.user.js`（附 `@updateURL` / `@downloadURL`） | Tampermonkey / Violentmonkey 一键安装与自动静默更新 |
+
 
