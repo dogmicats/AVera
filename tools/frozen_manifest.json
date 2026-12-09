@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "description": "Machine-verified frozen manifest for AVera core invariants & player parameters (Golden Rule 4).",
+  "frozen_invariants": {
+    "package_id": "io.github.dogmicats.avera",
+    "sandbox_port": 8780,
+    "root_bg_hex": "#0B0B0F",
+    "default_theme_key": "rose",
+    "theme_count": 8,
+    "sqlite_busy_timeout_ms": 10000,
+    "default_media_readonly": true,
+    "trailers_enabled_default": false,
+    "finish_ratio": 0.95,
+    "login_max_failures": 5,
+    "login_lockout_seconds": 900
+  },
+  "player_kernels": {
+    "harmonyos": {
+      "engine": "mpv",
+      "frozen_params": {
+        "hwdec": "auto-safe",
+        "keep_open": "yes"
+      }
+    },
+    "desktop": {
+      "engine": "libmpv",
+      "frozen_params": {
+        "hwdec": "auto-safe",
+        "vo": "gpu-next"
+      }
+    },
+    "mobile_flutter": {
+      "engine": "media_kit(libmpv)",
+      "frozen_params": {
+        "hwdec": "auto-safe"
+      }
+    },
+    "web": {
+      "engine": "direct-play+ffmpeg-remux",
+      "frozen_params": {
+        "video_codec": "copy",
+        "audio_codec": "aac"
+      }
+    }
+  }
+}

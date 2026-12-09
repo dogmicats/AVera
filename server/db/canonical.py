@@ -1,0 +1,205 @@
+"""Canonical key parser, version-tag extractor, and multi-part disc detector."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# Strip common download-site ad prefixes such as "hhd800.com@", "[site.cc]", "www.xxx.com-"
+_AD_PREFIX_RE = re.compile(
+    r"^(?:(?:\[[^\]]+\]|\([^\)]+\)|【[^】]+】)\s*|(?:https?://)?(?:www\.)?[a-z0-9-]+\.[a-z]{2,6}[@_\-\s]+)+",
+    re.I,
+)
+
+# Multi-part suffixes: CD1, CD2, -A, -B, part1, disc2
+_PART_RE = re.compile(
+    r"(?:[-_\s\.]?(?:cd|disc|disk|part)[\s_-]?([1-9])|[-_]([a-dA-D]))(?=$|[-_\s\.]|\b)",
+    re.I,
+)
+
+# FC2-PPV-1234567
+_FC2_RE = re.compile(r"(?<![A-Za-z0-9])FC2[-_\s]*(?:PPV[-_\s]*)?(\d{5,8})(?!\d)", re.I)
+
+# Uncensored date/dash styles: 1PONDO 010123_001, CARIB 010123-001, HEYZO-1234, 10MUSUME, bare 010123_001 / 010123-001
+_HEYZO_RE = re.compile(r"(?<![A-Za-z0-9])HEYZO[-_\s]*(\d{3,5})(?!\d)", re.I)
+_TOKYO_HOT_RE = re.compile(r"(?<![A-Za-z0-9])(?:TOKYO[-_\s]?HOT[-_\s]*)?(n\d{4}|k\d{4})(?!\d)", re.I)
+_DATE_UNCENSORED_RE = re.compile(
+    r"(?<![A-Za-z0-9])(1PONDO|1PON|CARIB|CARIBBEANCOM|10MUSUME|PACOPACOMAMA|PACO|MURAMURA)[-_\s]*(\d{6})([-_])(\d{2,3})(?!\d)",
+    re.I,
+)
+_BARE_DATE_UNCENSORED_RE = re.compile(r"(?<![A-Za-z0-9])(\d{6})([-_])(\d{2,3})(?!\d)")
+# Amateur 3-digit prefix codes (259LUXU-1700, 200GANA-2800, 300MIUM-900, 261ARA-500) + Classic JAV code
+_STD_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(\d{3}[A-Za-z]{3,5}|T28|S2MBD|3DSVR|550ENE|[A-Za-z]{2,6})[-_\s]?(\d{2,5})(?![0-9])",
+    re.I,
+)
+_GENERIC_NON_CODE_WORDS = {
+    "CLIP", "VID", "VIDEO", "IMG", "DSC", "MOV", "MP4", "MKV", "AVI", "WMV",
+    "PART", "DISC", "DISK", "CD", "EP", "VOL", "FILE", "TEST", "DEMO", "CAM",
+    "REC", "CAP", "SAMPLE", "TRACK", "MOVIE", "UNKNOWN", "TEMP", "BACKUP",
+}
+_KEEP_2DIGIT_PREFIXES = {
+    "T28", "GIGA", "THP", "GIGP", "SPSG", "GRET", "GHKR", "GHKO", "GHKP",
+    "GHPM", "GHTK", "GINE", "GIRO", "GRED", "GSAD", "GTJ", "GVRD", "ZMAR", "TBSS", "ZEAA",
+}
+
+_VERSION_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("中字", re.compile(r"(?:[-_\s\.\[\(](?:C|CH|CHS|CHT|CN|SUB)(?=$|[-_\s\.\]\)\b])|中字|中文|字幕)", re.I)),
+    ("破解", re.compile(r"(?:[-_\s\.\[\(]UC(?=$|[-_\s\.\]\)\b])|破解|无码破解|無碼破解|cracked)", re.I)),
+    ("无码流出", re.compile(r"(?:流出|leaked|uncensored[\s_-]?leak)", re.I)),
+    ("无码", re.compile(r"(?:[-_\s\.\[\(]U(?=$|[-_\s\.\]\)\b])|无码|無碼|uncensored)", re.I)),
+    ("4K", re.compile(r"(?:\b4k\b|2160p)", re.I)),
+    ("1080P", re.compile(r"\b1080p\b", re.I)),
+    ("720P", re.compile(r"\b720p\b", re.I)),
+    ("HDR", re.compile(r"\bhdr(?:10)?\b", re.I)),
+    ("60FPS", re.compile(r"\b60fps\b", re.I)),
+]
+
+
+@dataclass
+class ParsedMediaIdentity:
+    canonical_key: str
+    number: str
+    is_non_standard: bool = False
+    disc_part: str = ""
+    version_tags: list[str] = field(default_factory=list)
+
+
+def normalize_number(raw: str) -> str:
+    """Normalize an explicit catalog number into a canonical_key."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = _AD_PREFIX_RE.sub("", s).strip()
+
+    m = _FC2_RE.search(s)
+    if m:
+        return f"FC2-PPV-{m.group(1)}"
+
+    m = _HEYZO_RE.search(s)
+    if m:
+        return f"HEYZO-{m.group(1).zfill(4)}"
+
+    m = _DATE_UNCENSORED_RE.search(s)
+    if m:
+        brand = m.group(1).upper()
+        if brand == "1PON":
+            brand = "1PONDO"
+        elif brand == "CARIBBEANCOM":
+            brand = "CARIB"
+        elif brand == "PACOPACOMAMA":
+            brand = "PACO"
+        return f"{brand}-{m.group(2)}-{m.group(4)}"
+
+    m = _BARE_DATE_UNCENSORED_RE.search(s)
+    if m:
+        return f"{m.group(1)}{m.group(2)}{m.group(3)}"
+
+    m = _TOKYO_HOT_RE.search(s)
+    if m and not re.search(r"[A-Za-z]{2,6}[-_\s]?\d{2,5}", s):
+        return m.group(1).upper()
+
+    for m in _STD_CODE_RE.finditer(s):
+        prefix = m.group(1).upper()
+        if prefix in _GENERIC_NON_CODE_WORDS:
+            continue
+        digits = m.group(2)
+        if len(digits) < 3 and prefix not in _KEEP_2DIGIT_PREFIXES:
+            digits = digits.zfill(3)
+        return f"{prefix}-{digits}"
+
+    m = _TOKYO_HOT_RE.search(s)
+    if m:
+        return m.group(1).upper()
+
+    cleaned = re.sub(r"[^A-Za-z0-9\-_]+", "-", s.upper()).strip("-")
+    return cleaned
+
+
+def extract_version_tags(text: str) -> list[str]:
+    tags: list[str] = []
+    for label, pat in _VERSION_RULES:
+        if pat.search(text):
+            tags.append(label)
+    # "破解" implies "无码" if not already tagged; keep distinct & deterministic
+    if "破解" in tags and "中字" not in tags:
+        if re.search(r"[-_\s\.\[\(]UC(?=$|[-_\s\.\]\)\b])", text, re.I):
+            tags.append("中字")
+    return sorted(set(tags))
+
+
+def extract_disc_part(stem: str) -> str:
+    m = _PART_RE.search(stem)
+    if not m:
+        return ""
+    if m.group(1):
+        return f"CD{m.group(1)}"
+    if m.group(2):
+        idx = ord(m.group(2).upper()) - ord("A") + 1
+        return f"CD{idx}"
+    return ""
+
+
+def parse_media_identity(
+    file_path: str | Path,
+    explicit_number: str = "",
+) -> ParsedMediaIdentity:
+    """Resolve canonical_key, disc_part, and version_tags from filename and optional NFO number."""
+    p = Path(str(file_path))
+    stem = p.stem
+    parent_name = p.parent.name if p.parent else ""
+    combined_for_tags = f"{parent_name} {stem}"
+    version_tags = extract_version_tags(combined_for_tags)
+    disc_part = extract_disc_part(stem)
+
+    if explicit_number and explicit_number.strip():
+        ck = normalize_number(explicit_number)
+        if ck:
+            return ParsedMediaIdentity(
+                canonical_key=ck,
+                number=ck,
+                is_non_standard=False,
+                disc_part=disc_part,
+                version_tags=version_tags,
+            )
+
+    # Try filename stem first, then parent folder name
+    for candidate in (stem, parent_name):
+        cleaned = _AD_PREFIX_RE.sub("", candidate).strip()
+        for pat in (_FC2_RE, _HEYZO_RE, _DATE_UNCENSORED_RE, _BARE_DATE_UNCENSORED_RE, _TOKYO_HOT_RE):
+            if pat.search(cleaned):
+                ck = normalize_number(cleaned)
+                if ck:
+                    return ParsedMediaIdentity(
+                        canonical_key=ck,
+                        number=ck,
+                        is_non_standard=False,
+                        disc_part=disc_part,
+                        version_tags=version_tags,
+                    )
+        for m in _STD_CODE_RE.finditer(cleaned):
+            if m.group(1).upper() in _GENERIC_NON_CODE_WORDS:
+                continue
+            ck = normalize_number(m.group(0))
+            if ck:
+                return ParsedMediaIdentity(
+                    canonical_key=ck,
+                    number=ck,
+                    is_non_standard=False,
+                    disc_part=disc_part,
+                    version_tags=version_tags,
+                )
+
+    # Non-standard fallback: stable fingerprint based on normalized filename + parent
+    fp_src = f"{parent_name.lower()}/{stem.lower()}".encode("utf-8", errors="ignore")
+    digest = hashlib.sha1(fp_src).hexdigest()[:12].upper()
+    ck = f"NONSTD-{digest}"
+    return ParsedMediaIdentity(
+        canonical_key=ck,
+        number=stem[:64],
+        is_non_standard=True,
+        disc_part=disc_part,
+        version_tags=version_tags,
+    )

@@ -1,0 +1,60 @@
+# Environment & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.local.json
+*.local.yaml
+*.local.yml
+*.pem
+*.p12
+*.jks
+*.p7b
+*.key
+*.115cookie
+qr115.png
+secrets/
+
+# Databases & runtime data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+/data/
+.avera-sandbox/
+.avera-data/
+.avera-local/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Node / Web / Desktop
+node_modules/
+apps/web/dist/
+apps/desktop/src-tauri/target/
+
+# Mobile / HarmonyOS
+apps/harmony/entry/build/
+apps/harmony/.hvigor/
+apps/harmony/.sign/
+apps/harmony/**/BuildConfig.ets
+apps/mobile/build/
+apps/mobile/.dart_tool/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

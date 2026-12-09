@@ -1,0 +1,164 @@
+"""Hot-reloadable scraper rule pack manager with strict schema validation & auto-rollback."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+from server.db.connection import DatabaseManager, utc_now_iso
+
+DEFAULT_RULES_PATH = Path(__file__).resolve().parent / "default_rules.json"
+REQUIRED_TOP_KEYS = {"schema_version", "pack_name", "version", "sources", "field_priority"}
+
+
+class RulePackValidationError(ValueError):
+    """Raised when an incoming rule pack fails schema validation."""
+
+
+def validate_rule_pack(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise RulePackValidationError("Rule pack root must be a JSON object")
+    missing = REQUIRED_TOP_KEYS - set(data.keys())
+    if missing:
+        raise RulePackValidationError(f"Rule pack missing required keys: {sorted(missing)}")
+    if int(data.get("schema_version") or 0) != 1:
+        raise RulePackValidationError(f"Unsupported rule pack schema_version: {data.get('schema_version')}")
+    if not isinstance(data.get("sources"), dict) or not data["sources"]:
+        raise RulePackValidationError("Rule pack 'sources' must be a non-empty object")
+    if not isinstance(data.get("field_priority"), dict) or not data["field_priority"]:
+        raise RulePackValidationError("Rule pack 'field_priority' must be a non-empty object")
+    for field_name, chain in data["field_priority"].items():
+        if not isinstance(chain, list) or not all(isinstance(s, str) and s.strip() for s in chain):
+            raise RulePackValidationError(f"Invalid priority chain for field {field_name!r}")
+    return data
+
+
+class RulePackManager:
+    """Manages active hot-reloadable rule pack with history & automatic rollback."""
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self.db = db
+        self._active: dict[str, Any] = self._load_or_seed()
+
+    def _load_builtin(self) -> dict[str, Any]:
+        return validate_rule_pack(json.loads(DEFAULT_RULES_PATH.read_text(encoding="utf-8")))
+
+    def _load_or_seed(self) -> dict[str, Any]:
+        builtin = self._load_builtin()
+        with self.db.catalog_db() as conn:
+            row = conn.execute(
+                "SELECT id, payload_json FROM rule_pack_versions WHERE active = 1 ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if row:
+                try:
+                    loaded = validate_rule_pack(json.loads(row["payload_json"]))
+                    # Auto-refresh official default pack if newer built-in sources were shipped
+                    if (
+                        loaded.get("pack_name") == builtin.get("pack_name")
+                        and loaded.get("version") == builtin.get("version")
+                        and len(loaded.get("sources") or {}) < len(builtin.get("sources") or {})
+                    ):
+                        raw = json.dumps(builtin, ensure_ascii=False)
+                        sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+                        conn.execute(
+                            "UPDATE rule_pack_versions SET sha256 = ?, payload_json = ?, applied_at = ? WHERE id = ?",
+                            (sha, raw, utc_now_iso(), row["id"]),
+                        )
+                        return builtin
+                    return loaded
+                except Exception:
+                    pass
+            raw = json.dumps(builtin, ensure_ascii=False)
+            sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            conn.execute(
+                "INSERT INTO rule_pack_versions(pack_name, version, sha256, payload_json, active, applied_at) "
+                "VALUES(?,?,?,?,1,?)",
+                (builtin["pack_name"], builtin["version"], sha, raw, utc_now_iso()),
+            )
+            return builtin
+
+    @property
+    def active(self) -> dict[str, Any]:
+        return self._active
+
+    def hot_reload(self, incoming_pack: dict[str, Any]) -> dict[str, Any]:
+        """Validate & activate new rule pack; on ANY failure keeps previous active pack untouched."""
+        previous = self._active
+        try:
+            validated = validate_rule_pack(incoming_pack)
+            raw = json.dumps(validated, ensure_ascii=False)
+            sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            now = utc_now_iso()
+            with self.db.catalog_db() as conn:
+                conn.execute("UPDATE rule_pack_versions SET active = 0 WHERE active = 1")
+                conn.execute(
+                    "INSERT INTO rule_pack_versions(pack_name, version, sha256, payload_json, active, applied_at) "
+                    "VALUES(?,?,?,?,1,?)",
+                    (validated["pack_name"], validated["version"], sha, raw, now),
+                )
+            self._active = validated
+            return {
+                "ok": True,
+                "pack_name": validated["pack_name"],
+                "version": validated["version"],
+                "previous_version": previous.get("version", ""),
+                "sha256": sha[:16],
+                "applied_at": now,
+            }
+        except Exception as exc:
+            self._active = previous
+            raise RulePackValidationError(
+                f"规则包校验失败，已自动保持旧版 {previous.get('version', '')} 运行：{exc}"
+            ) from exc
+
+    def rollback_previous(self) -> dict[str, Any]:
+        """Roll back to the previous rule pack version in history."""
+        with self.db.catalog_db() as conn:
+            rows = conn.execute(
+                "SELECT id, pack_name, version, payload_json FROM rule_pack_versions ORDER BY id DESC LIMIT 2"
+            ).fetchall()
+            if len(rows) < 2:
+                raise ValueError("没有可回滚的历史规则包版本")
+            prev = rows[1]
+            validated = validate_rule_pack(json.loads(prev["payload_json"]))
+            conn.execute("UPDATE rule_pack_versions SET active = 0")
+            conn.execute("UPDATE rule_pack_versions SET active = 1 WHERE id = ?", (prev["id"],))
+        self._active = validated
+        return {"ok": True, "rolled_back_to": validated["version"], "pack_name": validated["pack_name"]}
+
+    def list_history(self) -> list[dict[str, Any]]:
+        with self.db.catalog_db() as conn:
+            rows = conn.execute(
+                "SELECT id, pack_name, version, sha256, active, applied_at "
+                "FROM rule_pack_versions ORDER BY id DESC LIMIT 20"
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "pack_name": r["pack_name"],
+                "version": r["version"],
+                "sha256": r["sha256"][:16],
+                "active": bool(r["active"]),
+                "applied_at": r["applied_at"],
+            }
+            for r in rows
+        ]
+
+    def actor_alias_map(self) -> dict[str, str]:
+        """Map lowercased alias -> canonical actor name."""
+        out: dict[str, str] = {}
+        for canonical, aliases in (self._active.get("actor_aliases") or {}).items():
+            out[canonical.strip().lower()] = canonical.strip()
+            for al in aliases or []:
+                s = str(al or "").strip()
+                if s:
+                    out[s.lower()] = canonical.strip()
+        return out
+
+    def tag_noise_set(self) -> set[str]:
+        return {str(t).strip().lower() for t in (self._active.get("tag_noise") or []) if t}
+
+    def tag_synonym_map(self) -> dict[str, str]:
+        return {str(k).strip().lower(): str(v).strip() for k, v in (self._active.get("tag_synonyms") or {}).items() if k and v}

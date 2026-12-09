@@ -1,0 +1,590 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="rose">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AVera · 管理与旧版迁移向导</title>
+  <link rel="icon" type="image/png" href="./logo.png" />
+  <link rel="stylesheet" href="./tokens.css" />
+  <link rel="stylesheet" href="./web/styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+  <header class="topbar avera-edge-light">
+    <div class="brand">
+      <img class="brand-logo" src="./logo.png" alt="AVera" width="40" height="40" />
+      <div>
+        <div class="brand-title">AVera</div>
+        <div class="brand-sub" id="server-meta">正在连接服务…</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <select id="theme-picker" class="glass-select" aria-label="宝石主题">
+        <option value="rose">蔷薇 · Rose</option>
+        <option value="violet">暮紫 · Violet</option>
+        <option value="indigo">深海 · Indigo</option>
+        <option value="teal">松石 · Teal</option>
+        <option value="mint">青苔 · Mint</option>
+        <option value="amber">琥珀 · Amber</option>
+        <option value="coral">赤陶 · Coral</option>
+        <option value="graphite">月银 · Graphite</option>
+      </select>
+      <button id="btn-logout" class="glass-btn hidden">退出登录</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Auth / Setup Card -->
+    <section id="auth-section" class="card avera-edge-light">
+      <h2 id="auth-title">管理员登录</h2>
+      <p class="dim" id="auth-desc">首次启动请先设置管理员账号和密码，完成后即可接入片库或从旧版一键搬家。</p>
+      <div class="form-grid two-col">
+        <label>用户名 <input id="auth-user" type="text" value="admin" autocomplete="username" /></label>
+        <label>密码 <input id="auth-pass" type="password" placeholder="至少 6 位" autocomplete="current-password" /></label>
+      </div>
+      <div class="row-actions">
+        <button id="btn-auth-submit" class="btn-primary avera-cta-primary">登录</button>
+        <span id="auth-msg" class="status-msg"></span>
+      </div>
+    </section>
+
+    <!-- Main Console -->
+    <div id="console-root" class="hidden">
+      <div id="role-banner" class="banner hidden"></div>
+      <nav class="tabs avera-edge-light" role="tablist">
+        <button class="tab active" data-tab="migration" data-admin="1">从旧版搬家</button>
+        <button class="tab" data-tab="libraries">片库与接入</button>
+        <button class="tab" data-tab="scraper" data-admin="1">刮削与纠偏</button>
+        <button class="tab" data-tab="quality" data-admin="1">洗版与补译</button>
+        <button class="tab" data-tab="network" data-admin="1">网络与路径</button>
+        <button class="tab" data-tab="backup" data-admin="1">备份与清理</button>
+      </nav>
+
+      <!-- Tab 1: Guided 3-Step Migration Wizard -->
+      <section id="tab-migration" class="panel card avera-edge-light">
+        <div class="section-head">
+          <div>
+            <h2>从旧版 Amane 一键搬家</h2>
+            <p class="dim">把你多年积累的收藏、评分、播放进度、片单、手改标题和字幕无损搬进 AVera。<br />全程<strong>只读不改旧版任何文件</strong>，旧服随时可继续正常使用。</p>
+          </div>
+          <span class="safe-pill">🔒 旧数据 100% 只读保护</span>
+        </div>
+
+        <ol class="stepper" id="mig-stepper">
+          <li class="step active" data-step="1">
+            <span class="step-num">1</span>
+            <div>
+              <div class="step-title">检查旧数据</div>
+              <div class="step-sub">先看能搬多少东西，不写入任何数据</div>
+            </div>
+          </li>
+          <li class="step" data-step="2">
+            <span class="step-num">2</span>
+            <div>
+              <div class="step-title">一键开始迁移</div>
+              <div class="step-sub">自动搬运并核对清单，手改项自动上锁</div>
+            </div>
+          </li>
+          <li class="step" data-step="3">
+            <span class="step-num">3</span>
+            <div>
+              <div class="step-title">日后同步新记录</div>
+              <div class="step-sub">并行试用期间随时追平旧版新进度</div>
+            </div>
+          </li>
+        </ol>
+
+        <div class="step-box">
+          <div class="step-fields">
+            <label class="field-full">
+              <span class="label-strong">① 旧版 Amane 主库数据目录（对应旧配置里的 <code>amane/data</code> / <code>AMANE_DATA</code>）</span>
+              <input id="mig-legacy-dir" type="text" placeholder="容器部署填 /legacy/amane-data；桌面版通常为 %LOCALAPPDATA%\Amane" />
+              <span class="field-hint">里面放着旧片库主数据（<code>amane.db</code>）和封面剧照缓存（<code>resources/</code>），对应旧部署挂载的 <code>/amane-data</code>。</span>
+            </label>
+
+            <label class="field-full">
+              <span class="label-strong">② 旧版 <code>amane-user</code> 观影数据目录（对应旧配置里的 <code>amane-user/data</code> / <code>DATA_DIR</code>）</span>
+              <input id="mig-legacy-user-dir" type="text" placeholder="容器部署填 /legacy/amane-user-data；若已和主库放在一起可留空" />
+              <span class="field-hint">里面放着你的收藏、评分、播放进度、片单（<code>user.db</code>）以及外挂字幕、演员写真和高光缓存，对应旧 <code>amane-user</code> 挂载的 <code>/data</code>。</span>
+            </label>
+          </div>
+
+          <details class="adv-box">
+            <summary>高级选项（可选填独立翻译缓存，或切换硬链接搬运）</summary>
+            <div class="form-grid">
+              <label>翻译缓存文件路径（可选，对应 <code>translate-backfill/data/translations.db</code>）<input id="mig-trans-db" type="text" placeholder="没用过翻译回填可留空" /></label>
+              <label>字幕与图片搬运方式
+                <select id="mig-link-mode" class="glass-select">
+                  <option value="copy">复制一份（通用稳妥）</option>
+                  <option value="hardlink">硬链接（同磁盘零额外占空间）</option>
+                </select>
+              </label>
+            </div>
+          </details>
+
+          <div class="row-actions">
+            <button id="btn-mig-dry" class="btn-primary avera-cta-primary">① 先检查旧数据（只看不改）</button>
+            <button id="btn-mig-run" class="glass-btn" disabled>② 确认无误，开始迁移</button>
+            <button id="btn-mig-go-lib" class="glass-btn hidden">去片库看看迁移结果 →</button>
+          </div>
+          <div id="mig-inline-msg" class="inline-notice hidden"></div>
+        </div>
+
+        <div id="mig-result-card" class="result-card hidden">
+          <div class="result-head">
+            <h3 id="mig-result-title">检查清单</h3>
+            <span id="mig-result-badge" class="safe-pill"></span>
+          </div>
+          <div id="mig-summary" class="stat-grid"></div>
+          <ul id="mig-checklist" class="readable-list"></ul>
+          <details class="adv-box">
+            <summary>查看详细技术对账数据（排障用）</summary>
+            <pre id="mig-output" class="output-box"></pre>
+          </details>
+        </div>
+
+        <div class="sync-card">
+          <div>
+            <div class="label-strong">③ 试用期间还在旧版看片？随时同步最新记录</div>
+            <div class="dim">只会把旧版里更新的播放进度、新收藏和新评分合过来，绝不覆盖你在 AVera 里更晚的记录，可反复执行。</div>
+          </div>
+          <button id="btn-mig-inc" class="glass-btn">同步旧版最新记录</button>
+        </div>
+      </section>
+
+      <!-- Tab 2: Libraries & Catalog (Real-world adaptive form + clean catalog view) -->
+      <section id="tab-libraries" class="panel card avera-edge-light hidden">
+        <div class="section-head">
+          <div>
+            <h2>片库与片源管理</h2>
+            <p class="dim">已从旧版搬家过来的影片会自动出现在下方；这里用于额外接入本地硬盘、网盘虚拟库或现有 Emby / Jellyfin。</p>
+          </div>
+          <div class="row-actions tight">
+            <button id="btn-toggle-add-lib" class="btn-primary avera-cta-primary" data-admin-only="1">+ 接入新片源</button>
+            <button id="btn-lib-refresh" class="glass-btn">刷新片库</button>
+          </div>
+        </div>
+
+        <!-- Collapsible real-world Add Source panel -->
+        <div id="lib-admin-box" class="step-box hidden" style="margin-top: 16px;">
+          <div class="label-strong">选择你要接入哪种片源（全程默认只读，绝不改动原盘文件）</div>
+          <div class="source-pills" id="lib-provider-pills">
+            <button type="button" class="source-pill active" data-provider="local">本地硬盘 / NAS 目录</button>
+            <button type="button" class="source-pill" data-provider="strm">网盘虚拟库（.strm 零风控）</button>
+            <button type="button" class="source-pill" data-provider="emby">现有 Emby 影库</button>
+            <button type="button" class="source-pill" data-provider="jellyfin">现有 Jellyfin 影库</button>
+          </div>
+          <p id="lib-provider-hint" class="field-hint" style="margin: 8px 0 12px;"></p>
+
+          <div class="form-grid two-col">
+            <label>给这个片库起个名字
+              <input id="lib-name" type="text" placeholder="例如：NAS 本地精选" />
+            </label>
+            <label id="lib-root-wrap">
+              <span id="lib-root-label">文件夹路径（对应容器内挂载点）</span>
+              <input id="lib-root" type="text" placeholder="例如 /media" />
+            </label>
+            <label id="lib-apikey-wrap" class="hidden">
+              <span>API 密钥（在 Emby / Jellyfin 后台「API 密钥」生成）</span>
+              <input id="lib-apikey" type="password" placeholder="填入密钥（保存后只写不回显）" />
+            </label>
+            <label id="lib-user-wrap" class="hidden">
+              <span>同步哪位用户的收藏与进度（可选）</span>
+              <input id="lib-username" type="text" placeholder="例如你的 Emby 用户名，留空默认第一位用户" />
+            </label>
+          </div>
+
+          <div class="row-actions">
+            <button id="btn-lib-add" class="btn-primary avera-cta-primary">保存并添加到片库</button>
+            <button id="btn-lib-cancel" class="glass-btn">收起</button>
+            <span id="lib-msg" class="status-msg"></span>
+          </div>
+        </div>
+
+        <!-- Connected sources strip -->
+        <div id="lib-list-wrap" class="sub-block">
+          <div class="sub-title">已接入的片源</div>
+          <div id="lib-list" class="chip-list"></div>
+        </div>
+
+        <!-- Live On-Demand Scrape Bar + Catalog Search -->
+        <div class="live-scrape-bar">
+          <input id="live-scrape-input" type="text" placeholder="现场盲测：输入任意真番号立即外网刮削（如 SSIS-406 / GIGP-73 / SIRO-5000 / 010123-001）" />
+          <button id="btn-live-scrape" class="btn-primary avera-cta-primary">⚡ 立即刮削</button>
+        </div>
+        <div id="live-scrape-msg" class="inline-notice hidden"></div>
+
+        <!-- Catalog search & grid -->
+        <div class="search-bar">
+          <input id="cat-search" type="search" placeholder="搜番号、标题、演员或标签（支持简繁与日文汉字，例如：三上 / 葵司 / SSIS406）" />
+          <button id="btn-cat-search" class="glass-btn">搜索</button>
+        </div>
+        <details class="adv-box" style="margin: 0 0 12px;">
+          <summary>卡片展示标题自定义（默认：番号 · 翻译标题 · 演员）</summary>
+          <div id="title-tpl-preview" class="inline-notice" style="margin: 8px 0;"></div>
+          <div id="title-tpl-list" class="tpl-list"></div>
+          <div class="row-actions tight">
+            <button id="btn-tpl-reset" type="button" class="glass-btn">恢复默认（番号 + 翻译标题 + 演员）</button>
+          </div>
+        </details>
+        <div id="cat-filter-strip" class="chip-list hidden"></div>
+        <div id="cat-grid" class="catalog-grid"></div>
+      </section>
+
+      <!-- Tab 3: Scraper & Triage Inbox (M2) -->
+      <section id="tab-scraper" class="panel card avera-edge-light hidden">
+        <div class="section-head">
+          <div>
+            <h2>智能刮削与待处理收件箱</h2>
+            <p class="dim">单源限流或失效时自动熔断切备源，绝不卡住入库；识别不了的文件会统一放进下方收件箱并给出直接解法。</p>
+          </div>
+          <div class="row-actions tight">
+            <span id="rule-pack-pill" class="safe-pill">规则包加载中…</span>
+            <button id="btn-scraper-refresh" class="glass-btn">刷新状态</button>
+          </div>
+        </div>
+
+        <div class="sub-block">
+          <div class="sub-title">① 数据源健康状态（17 路多源路由 · 单源故障自动熔断绕过）</div>
+          <div id="source-health-grid" class="source-grid"></div>
+        </div>
+
+        <div class="sub-block">
+          <div class="sub-title">② 待处理收件箱（每条附原因、影响与 3 秒纠偏）</div>
+          <div id="triage-msg" class="inline-notice hidden"></div>
+          <div id="triage-list" class="triage-list"></div>
+        </div>
+
+        <details class="adv-box" style="margin-top: 18px;">
+          <summary>已记住的广告前后缀规则 &amp; 规则包热更新</summary>
+          <div class="sub-block">
+            <div class="sub-title">已自动学习的站点前后缀（同类文件名后续 100% 自动命中）</div>
+            <div id="affix-list" class="chip-list"></div>
+          </div>
+          <div class="row-actions tight">
+            <button id="btn-rules-rollback" class="glass-btn">回滚至上一版规则包</button>
+            <span id="rules-msg" class="status-msg"></span>
+          </div>
+        </details>
+      </section>
+
+      <!-- Tab 4: Quality Upgrade & LLM Backfill Translator (M2) -->
+      <section id="tab-quality" class="panel card avera-edge-light hidden">
+        <div class="section-head">
+          <div>
+            <h2>智能洗版与 AI 元数据补译</h2>
+            <p class="dim">自动识别同片低画质冗余版本（移入可恢复回收站，绝不静默硬删）；按需补译残留日文标题与简介，严守每日预算上限。</p>
+          </div>
+          <button id="btn-quality-refresh" class="glass-btn">重新扫描</button>
+        </div>
+
+        <div class="channel-grid">
+          <!-- Quality Upgrade Card -->
+          <div class="channel-card">
+            <div class="channel-head">
+              <div>
+                <div class="label-strong">① 库内冗余版本检查（洗版清理）</div>
+                <div class="field-hint">优先级：无码破解 &gt; 中文字幕 &gt; 4K / 高画质 · 同盘原子移入回收站，只读盘可导出待删清单</div>
+              </div>
+              <div class="row-actions tight" style="margin-top: 0;">
+                <span id="qual-reclaim-pill" class="safe-pill">扫描中…</span>
+                <button id="btn-qual-export" class="glass-btn">导出待删清单</button>
+              </div>
+            </div>
+            <div id="qual-msg" class="inline-notice hidden"></div>
+            <div id="qual-groups" class="triage-list"></div>
+
+            <div class="sub-title" style="margin-top: 14px;">可恢复回收站（随时一键还原）</div>
+            <div id="recycle-list" class="triage-list"></div>
+          </div>
+
+          <!-- LLM Translator & 7-Fuse Budget Card -->
+          <div class="channel-card">
+            <div class="channel-head">
+              <div>
+                <div class="label-strong">② AI 元数据补译与防烧钱账本</div>
+                <div class="field-hint">仅翻译假名占比超标的日文项，永久缓存不重复花钱</div>
+              </div>
+              <button id="btn-llm-pause" class="glass-btn">暂停 AI 任务</button>
+            </div>
+            <div id="llm-stats" class="stat-grid"></div>
+            <div id="tr-msg" class="inline-notice hidden"></div>
+            <div class="row-actions tight">
+              <button id="btn-tr-plan" class="glass-btn">先看有多少待补译（0 消耗）</button>
+              <button id="btn-tr-run" class="btn-primary avera-cta-primary">执行本批补译</button>
+            </div>
+            <ul id="tr-candidates" class="readable-list"></ul>
+
+            <details class="adv-box" style="margin-top: 12px;">
+              <summary>配置 AI 模型接口、每日限额与运行时间窗</summary>
+              <div class="form-grid">
+                <label>模型服务商预设
+                  <select id="llm-preset" class="glass-select">
+                    <option value="deepseek">DeepSeek 官方（推荐 · 国内直连）</option>
+                    <option value="ollama">本机 Ollama（本地免费模型）</option>
+                    <option value="litellm">本机 / 局域网 LiteLLM（沿用旧版通道）</option>
+                    <option value="siliconflow">硅基流动 SiliconFlow（国内直连）</option>
+                    <option value="openai">OpenAI 官方</option>
+                    <option value="custom">自定义 OpenAI 兼容接口</option>
+                  </select>
+                </label>
+                <label>推荐模型（可直接选，也可自定义）
+                  <select id="llm-model-select" class="glass-select"></select>
+                </label>
+                <label class="span-2">模型接口地址（选完预设自动填充，也可手动微调）
+                  <input id="llm-base-url" type="text" placeholder="https://api.deepseek.com/v1" />
+                </label>
+                <label id="llm-model-custom-wrap" class="hidden">自定义模型名称
+                  <input id="llm-model" type="text" placeholder="例如 deepseek-chat" />
+                </label>
+                <label>API 密钥（只写不回显）
+                  <input id="llm-apikey" type="password" placeholder="sk-...（本地模型可留空）" />
+                </label>
+                <label>每日批量补译上限
+                  <select id="llm-daily-items" class="glass-select">
+                    <option value="10">10 部 / 天（省流保守）</option>
+                    <option value="20" selected>20 部 / 天（默认推荐）</option>
+                    <option value="30">30 部 / 天</option>
+                    <option value="50">50 部 / 天</option>
+                    <option value="100">100 部 / 天（加速回填）</option>
+                  </select>
+                </label>
+                <label class="span-2">允许运行时间窗
+                  <select id="llm-win-preset" class="glass-select">
+                    <option value="all_day">全天 24 小时运行（云端 API 推荐）</option>
+                    <option value="night_0_8">仅夜间 00:00 – 08:00（本机模型省电）</option>
+                    <option value="weekday_plus_night">工作日全天 + 周末 00:00 – 08:00（沿用旧版策略）</option>
+                    <option value="custom">自定义起止时段</option>
+                  </select>
+                </label>
+                <label id="llm-win-start-wrap" class="hidden">开始时间
+                  <select id="llm-win-start" class="glass-select"></select>
+                </label>
+                <label id="llm-win-end-wrap" class="hidden">结束时间
+                  <select id="llm-win-end" class="glass-select"></select>
+                </label>
+              </div>
+              <div class="row-actions tight">
+                <button id="btn-llm-save" class="btn-primary avera-cta-primary">保存配置</button>
+                <button id="btn-llm-test" class="glass-btn">⚡ 连通性测试</button>
+                <button id="btn-llm-reset-breaker" class="glass-btn">重置熔断器</button>
+                <span id="llm-cfg-msg" class="status-msg"></span>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 5: Network & Path Mapping -->
+      <section id="tab-network" class="panel card avera-edge-light hidden">
+        <div class="section-head">
+          <div>
+            <h2>网络分流与跨端路径</h2>
+            <p class="dim">按用途把内网、海外站点、特定锁区站点和 AI 分开走不同出口——改一个不会把别的搞挂。</p>
+          </div>
+          <button id="btn-px-save" class="btn-primary avera-cta-primary">保存全部网络设置</button>
+        </div>
+        <div id="px-msg" class="inline-notice hidden"></div>
+
+        <div class="channel-grid">
+          <!-- Channel 1 -->
+          <div class="channel-card">
+            <div class="channel-head">
+              <div>
+                <div class="label-strong">① 局域网与本机服务</div>
+                <div class="field-hint">Emby / Jellyfin / 本机大模型 / 局域网容器</div>
+              </div>
+              <span class="safe-pill">强制直连 · 免配置</span>
+            </div>
+            <p class="dim">所有局域网 IP 与本机地址永远自动直连，绝对不会被海外代理拦截。</p>
+            <div class="row-actions tight">
+              <button type="button" class="glass-btn" data-test-channel="local_direct">测试本机连通</button>
+              <span class="status-msg" id="px-res-local_direct"></span>
+            </div>
+          </div>
+
+          <!-- Channel 2 -->
+          <div class="channel-card">
+            <div class="channel-head">
+              <div>
+                <div class="label-strong">② 海外影视站点代理</div>
+                <div class="field-hint">用于日后刮削影片资料、演员追更雷达与资源嗅探</div>
+              </div>
+            </div>
+            <label>代理地址（不需要代理可留空）
+              <input id="px-scraper" type="text" placeholder="例如 http://192.168.1.2:7890" />
+            </label>
+            <div class="row-actions tight">
+              <button type="button" class="glass-btn" data-test-channel="scraper_proxy">测试该通道</button>
+              <span class="status-msg" id="px-res-scraper_proxy"></span>
+            </div>
+          </div>
+
+          <!-- Channel 3 -->
+          <div class="channel-card">
+            <div class="channel-head">
+              <div>
+                <div class="label-strong">③ 特定锁区站点独立出口（可选）</div>
+                <div class="field-hint">例如仅针对日本站点（如 dmm.co.jp）走单独节点</div>
+              </div>
+            </div>
+            <div class="form-grid" style="margin: 8px 0 0;">
+              <label>域名 <input id="px-site-domain" type="text" list="common-site-domains" placeholder="选择或输入域名，如 dmm.co.jp" /></label>
+              <datalist id="common-site-domains">
+                <option value="dmm.co.jp"></option>
+                <option value="mgstage.com"></option>
+                <option value="giga-web.jp"></option>
+                <option value="javdb.com"></option>
+              </datalist>
+              <label>专用代理地址 <input id="px-site-proxy" type="text" placeholder="留空表示不单独分流" /></label>
+            </div>
+            <div class="row-actions tight">
+              <button type="button" class="glass-btn" data-test-channel="site_proxy">测试该出口</button>
+              <span class="status-msg" id="px-res-site_proxy"></span>
+            </div>
+          </div>
+
+          <!-- Channel 4 -->
+          <div class="channel-card">
+            <div class="channel-head">
+              <div>
+                <div class="label-strong">④ AI 大模型独立通道（可选）</div>
+                <div class="field-hint">剧情拆解与元数据补译用；国内模型或本机 Ollama 留空直连即可</div>
+              </div>
+            </div>
+            <label>AI 专用代理地址（国内直连留空）
+              <input id="px-ai" type="text" placeholder="例如 http://192.168.1.2:7890（留空直连）" />
+            </label>
+            <div class="row-actions tight">
+              <button type="button" class="glass-btn" data-test-channel="ai_proxy">测试 AI 通道</button>
+              <span class="status-msg" id="px-res-ai_proxy"></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Optional Path Mapping -->
+        <details class="adv-box" style="margin-top: 20px;">
+          <summary>跨环境路径对照表（仅当你同时接了 Emby / Jellyfin，或想让桌面端直读局域网共享盘时需要）</summary>
+          <p class="dim" style="margin: 8px 0 12px;">
+            举例：同一部片在 NAS 宿主机 / Emby 里叫 <code>/storage/影视/</code>，而在 AVera 容器里挂载为 <code>/media/</code>。配好这条对照，两边就能自动认出同一部片；单机只扫本地目录可完全不配。
+          </p>
+          <div class="form-grid two-col">
+            <label>规则名称 <input id="pm-name" type="text" placeholder="例如：NAS 本地盘对照" /></label>
+            <label>对方看到的路径（Emby / NAS 宿主机）<input id="pm-src" type="text" placeholder="例如 /storage/影视/" /></label>
+            <label>AVera 看到的路径（容器内挂载路径）<input id="pm-dst" type="text" placeholder="例如 /media/" /></label>
+            <label>桌面端局域网直读路径（可选，省服务器流量）<input id="pm-smb" type="text" placeholder="例如 //192.168.1.10/影视/" /></label>
+          </div>
+          <div class="row-actions tight">
+            <button id="btn-pm-add" class="glass-btn">添加这条对照规则</button>
+            <span id="pm-msg" class="status-msg"></span>
+          </div>
+          <div id="pm-list" class="readable-list-wrap"></div>
+        </details>
+      </section>
+
+      <!-- Tab 4: Backup, Restore & Cleanup (Real backup list + download/upload + rollback + cleanup summary) -->
+      <section id="tab-backup" class="panel card avera-edge-light hidden">
+        <h2>备份、换机还原与空间清理</h2>
+        <p class="dim">所有备份均不包含密码明文；版本升级前系统也会自动打一份保护快照，升级异常自动回退。</p>
+
+        <div class="channel-grid">
+          <!-- Block A: Hot Backups -->
+          <div class="channel-card">
+            <div class="label-strong">① 服务器自动热备（保留最近 14 份）</div>
+            <p class="dim">一键把观影记忆、片单、手改锁和设置打成安全快照留在服务器上，超出 14 份自动清最旧的。</p>
+            <div class="row-actions tight">
+              <button id="btn-bk-hot" class="btn-primary avera-cta-primary">立即热备一份</button>
+              <span id="bk-hot-msg" class="status-msg"></span>
+            </div>
+            <div class="sub-title" style="margin-top: 14px;">服务器已有热备</div>
+            <ul id="bk-list" class="readable-list"></ul>
+          </div>
+
+          <!-- Block B: Portable Export / Import / Rollback -->
+          <div class="channel-card">
+            <div class="label-strong">② 换设备可携带导出与恢复</div>
+            <p class="dim">导出为轻巧 JSON 文件存到你电脑里；换新 NAS 或重装后上传这个文件就能 100% 恢复多年观影记忆。</p>
+            <div class="row-actions tight">
+              <button id="btn-bk-download" class="btn-primary avera-cta-primary">下载观影记忆备份</button>
+              <label class="glass-btn file-btn">
+                选择备份文件恢复
+                <input id="bk-import-file" type="file" accept=".json,application/json" hidden />
+              </label>
+              <button id="btn-bk-rollback" class="glass-btn hidden">撤销上次恢复</button>
+            </div>
+            <div id="bk-port-msg" class="inline-notice hidden"></div>
+          </div>
+        </div>
+
+        <!-- Block C: Space Cleanup -->
+        <div class="sync-card">
+          <div>
+            <div class="label-strong">③ 磁盘缓存与空间整理</div>
+            <div class="dim">自动清理旧版和超限的封面缩略图、截断过大日志并整理数据库碎片，绝不动你的影片和观影记录。</div>
+            <div id="hk-msg" class="status-msg" style="margin-top: 6px;"></div>
+          </div>
+          <button id="btn-hk-run" class="glass-btn">立即清理一次</button>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Film Detail Archive & Field-Lock Modal -->
+  <div id="film-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet avera-edge-light">
+      <div class="modal-head">
+        <div>
+          <span id="det-code" class="safe-pill"></span>
+          <span id="det-score" class="item-score" style="margin-left: 8px;"></span>
+          <span id="det-lock-pill" class="safe-pill hidden" style="margin-left: 8px;"></span>
+        </div>
+        <button id="btn-det-close" class="glass-btn">关闭 ✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="detail-poster-col">
+          <img id="det-poster" class="detail-poster" alt="Poster" />
+          <div id="det-marks" class="mark-badges" style="margin-top: 10px;"></div>
+          <div id="det-sources-hit" class="dim" style="font-size: 12px; margin-top: 8px;"></div>
+        </div>
+        <div class="detail-info-col">
+          <h3 id="det-title" style="margin: 0 0 6px;"></h3>
+          <div id="det-orig-title" class="dim" style="font-size: 12px; margin-bottom: 10px;"></div>
+          <div id="det-meta-line" class="dim" style="font-size: 13px; margin-bottom: 10px;"></div>
+          <div class="sub-title" style="margin-top: 8px;">演员（点击可按统一演员卡片筛选）</div>
+          <div id="det-actors" class="chip-list"></div>
+          <div class="sub-title" style="margin-top: 8px;">清洗后标签</div>
+          <div id="det-tags" class="chip-list"></div>
+          <div id="det-plot-wrap" class="sub-block">
+            <div class="sub-title">剧情简介</div>
+            <p id="det-plot" class="dim" style="line-height: 1.6; margin: 4px 0;"></p>
+          </div>
+          <div class="sub-block">
+            <div class="sub-title">文件版本 / 分片与完整度账本</div>
+            <ul id="det-files" class="readable-list"></ul>
+            <div id="det-completeness" class="dim" style="font-size: 12px; margin-top: 6px;"></div>
+          </div>
+
+          <details class="adv-box" open style="margin-top: 12px;">
+            <summary>人工修改并加锁（改后重刮绝不覆盖）</summary>
+            <div class="form-grid" style="margin-top: 8px;">
+              <label class="span-2">自定义标题
+                <input id="det-edit-title" type="text" placeholder="修改标题后将自动上锁" />
+              </label>
+              <label class="span-2">自定义封面地址或路径（可选）
+                <input id="det-edit-cover" type="text" placeholder="留空保持当前智能裁剪封面" />
+              </label>
+            </div>
+            <div class="row-actions tight">
+              <button id="btn-det-save-lock" class="btn-primary avera-cta-primary">🔒 保存并锁定字段</button>
+              <button id="btn-det-rescrape" class="glass-btn">🔄 重新刮削此片（校验锁）</button>
+              <span id="det-msg" class="status-msg"></span>
+            </div>
+          </details>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./web/app.js"></script>
+</body>
+</html>

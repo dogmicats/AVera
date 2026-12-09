@@ -1,0 +1,501 @@
+"""M2 FastAPI router: Scraper, Rule Packs, Affix Learner, Triage Inbox, LLM Translator, Trailers, Quality Manager."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+from server.ai.llm_core import LLMConfig
+from server.api.v1.router import get_ctx, require_admin, require_user
+from server.auth import AuthPrincipal
+from server.context import AppContext
+from server.scraper.cropper import smart_crop_poster
+from server.scraper.rule_packs import RulePackValidationError
+
+
+class ScrapeRequest(BaseModel):
+    number: str
+    file_path: str = ""
+    library_key: str = ""
+    use_cache: bool = True
+    persist: bool = True
+    only_sources: list[str] | None = None
+
+
+class AffixRulePayload(BaseModel):
+    pattern: str = Field(min_length=2)
+    kind: str = "prefix"
+    sample_filename: str = ""
+
+
+class RulePackPayload(BaseModel):
+    pack: dict[str, Any]
+
+
+class TriageFixPayload(BaseModel):
+    manual_number: str = Field(min_length=2)
+    learn_affix: bool = True
+    only_sources: list[str] | None = None
+
+
+class TriageNonStdPayload(BaseModel):
+    title: str = ""
+
+
+class SmartCropPayload(BaseModel):
+    source_path: str
+
+
+class LLMConfigPayload(BaseModel):
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    temperature: float | None = None
+    disable_thinking: bool | None = None
+    daily_light_token_limit: int | None = None
+    daily_backfill_token_limit: int | None = None
+    daily_backfill_item_limit: int | None = None
+    price_in_per_m: float | None = None
+    price_out_per_m: float | None = None
+    window_start_hour: int | None = None
+    window_end_hour: int | None = None
+    window_weekday_all: bool | None = None
+
+
+class LLMTestPayload(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+
+
+LLM_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "deepseek",
+        "name": "DeepSeek 官方（推荐 · 国内直连）",
+        "base_url": "https://api.deepseek.com/v1",
+        "models": ["deepseek-chat", "deepseek-flash"],
+        "default_model": "deepseek-chat",
+        "price_in_per_m": 0.27,
+        "price_out_per_m": 1.10,
+        "disable_thinking": True,
+    },
+    {
+        "id": "ollama",
+        "name": "本机 Ollama（本地免费模型）",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "models": ["sakura-14b:latest", "qwen2.5:14b", "qwen2.5:7b"],
+        "default_model": "sakura-14b:latest",
+        "price_in_per_m": 0.0,
+        "price_out_per_m": 0.0,
+        "disable_thinking": False,
+    },
+    {
+        "id": "litellm",
+        "name": "本机 / 局域网 LiteLLM（沿用旧版通道）",
+        "base_url": "http://127.0.0.1:8000/v1",
+        "models": ["ollama/sakura-14b-v3.8:latest", "sakura-14b"],
+        "default_model": "ollama/sakura-14b-v3.8:latest",
+        "price_in_per_m": 0.0,
+        "price_out_per_m": 0.0,
+        "disable_thinking": False,
+    },
+    {
+        "id": "siliconflow",
+        "name": "硅基流动 SiliconFlow（国内直连）",
+        "base_url": "https://api.siliconflow.cn/v1",
+        "models": ["deepseek-ai/DeepSeek-V3", "Qwen/Qwen2.5-14B-Instruct"],
+        "default_model": "deepseek-ai/DeepSeek-V3",
+        "price_in_per_m": 0.28,
+        "price_out_per_m": 1.12,
+        "disable_thinking": True,
+    },
+    {
+        "id": "openai",
+        "name": "OpenAI 官方",
+        "base_url": "https://api.openai.com/v1",
+        "models": ["gpt-4o-mini", "gpt-4.1-mini"],
+        "default_model": "gpt-4o-mini",
+        "price_in_per_m": 0.15,
+        "price_out_per_m": 0.60,
+        "disable_thinking": False,
+    },
+    {
+        "id": "custom",
+        "name": "自定义 OpenAI 兼容接口",
+        "base_url": "",
+        "models": [],
+        "default_model": "",
+        "price_in_per_m": 0.0,
+        "price_out_per_m": 0.0,
+        "disable_thinking": True,
+    },
+]
+
+
+class TranslateBackfillPayload(BaseModel):
+    limit: int = Field(default=10, ge=1, le=50)
+    ignore_window: bool = False
+
+
+class RecyclePayload(BaseModel):
+    source_id: int
+    confirmed: bool = False
+    reason: str = "quality_upgrade"
+
+
+def build_m2_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1", tags=["v1-m2-scraper"])
+
+    # --- Scraper Engine, Circuit Breaker & Hot-Reload Rule Packs ---
+
+    @router.post("/scraper/run")
+    def scraper_run(
+        payload: ScrapeRequest,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.scraper.scrape_number(
+            payload.number,
+            file_path=payload.file_path,
+            library_key=payload.library_key,
+            use_cache=payload.use_cache,
+            persist=payload.persist,
+            only_sources=payload.only_sources,
+        )
+
+    @router.post("/scraper/recompute/{canonical_key}")
+    def scraper_recompute(
+        canonical_key: str,
+        persist: bool = Query(default=False),
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.scraper.recompute_from_cache(canonical_key, persist=persist)
+
+    @router.get("/scraper/sources/health")
+    def scraper_sources_health(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        src_map = ctx.rule_packs.active.get("sources") or {}
+        source_meta = [
+            {
+                "source_id": sid,
+                "label": str(cfg.get("label") or sid),
+                "tier": int(cfg.get("tier", 0)),
+                "channel": str(cfg.get("channel") or "scraper_proxy"),
+                "enabled": bool(cfg.get("enabled", True)) and bool(cfg.get("domains")),
+            }
+            for sid, cfg in src_map.items()
+        ]
+        return {
+            "rule_pack_version": ctx.rule_packs.active.get("version", ""),
+            "configured_sources": list(src_map.keys()),
+            "sources_meta": source_meta,
+            "health": ctx.scraper.breaker.snapshot_all(),
+        }
+
+    @router.post("/scraper/sources/{source_id}/reset")
+    def scraper_source_reset(
+        source_id: str,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        ctx.scraper.breaker.reset(source_id)
+        return {"ok": True, "source_id": source_id, "state": "healthy"}
+
+    @router.get("/scraper/rules")
+    def scraper_rules_get(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {
+            "active": ctx.rule_packs.active,
+            "history": ctx.rule_packs.list_history(),
+        }
+
+    @router.post("/scraper/rules/reload")
+    def scraper_rules_reload(
+        payload: RulePackPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.rule_packs.hot_reload(payload.pack)
+        except RulePackValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/scraper/rules/rollback")
+    def scraper_rules_rollback(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.rule_packs.rollback_previous()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/scraper/affixes")
+    def scraper_affixes_list(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"items": ctx.scraper.affix.list_rules()}
+
+    @router.post("/scraper/affixes")
+    def scraper_affixes_add(
+        payload: AffixRulePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            item = ctx.scraper.affix.add_rule(payload.pattern, payload.kind, payload.sample_filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "item": item}
+
+    @router.delete("/scraper/affixes/{rule_id}")
+    def scraper_affixes_delete(
+        rule_id: int,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": ctx.scraper.affix.delete_rule(rule_id)}
+
+    @router.post("/scraper/crop-poster")
+    def scraper_crop_poster(
+        payload: SmartCropPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        src = ctx.resolve_local_media_path(payload.source_path)
+        try:
+            return smart_crop_poster(src, ctx.settings.assets_dir / "posters")
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Triage Inbox (Actionable Fix Quadruple) ---
+
+    @router.get("/triage/inbox")
+    def triage_list(
+        status: str = Query(default="open"),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        items = ctx.triage.list_items(status=status)
+        return {"items": items, "total": len(items)}
+
+    @router.post("/triage/{triage_id}/fix")
+    def triage_fix(
+        triage_id: int,
+        payload: TriageFixPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.triage.fix_with_number(
+                triage_id,
+                payload.manual_number,
+                learn_affix=payload.learn_affix,
+                only_sources=payload.only_sources,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/triage/{triage_id}/non-standard")
+    def triage_non_standard(
+        triage_id: int,
+        payload: TriageNonStdPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.triage.mark_non_standard(triage_id, custom_title=payload.title)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/triage/{triage_id}/diagnostics")
+    def triage_diagnostics(
+        triage_id: int,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.triage.get_sanitized_bundle(triage_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # --- Unified LLM Core (7 Fuses) & Metadata Backfill Translator ---
+
+    @router.get("/llm/config")
+    def llm_config_get(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"config": ctx.llm.cfg.masked_dict(), "presets": LLM_PRESETS}
+
+    @router.post("/llm/test")
+    def llm_config_test(
+        payload: LLMTestPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        import time
+        import httpx
+
+        base = (payload.base_url or ctx.llm.cfg.base_url).strip().rstrip("/")
+        key = (payload.api_key or ctx.llm.cfg.api_key).strip()
+        if not base:
+            return {"ok": False, "error": "请先选择服务商预设或填写模型接口地址。"}
+        url = f"{base}/models"
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        _ch, proxy = ctx.proxy_router.resolve(url, channel="ai_proxy")
+        kwargs: dict[str, Any] = {"timeout": 8.0}
+        if proxy:
+            kwargs["proxy"] = proxy
+        t0 = time.perf_counter()
+        try:
+            with httpx.Client(**kwargs) as client:
+                resp = client.get(url, headers=headers)
+            latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            if resp.status_code in (401, 403):
+                return {"ok": False, "latency_ms": latency_ms, "error": f"密钥校验未通过（HTTP {resp.status_code}）"}
+            return {
+                "ok": resp.status_code < 500,
+                "status_code": resp.status_code,
+                "latency_ms": latency_ms,
+                "used_proxy": bool(proxy),
+            }
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            return {"ok": False, "latency_ms": latency_ms, "error": f"无法连接该接口：{exc}"}
+
+    @router.put("/llm/config")
+    def llm_config_put(
+        payload: LLMConfigPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        cur = ctx.llm.cfg
+        upd = {k: getattr(cur, k) for k in LLMConfig.__dataclass_fields__}
+        for k, v in payload.model_dump(exclude_none=True).items():
+            # Keep existing api_key if empty string submitted
+            if k == "api_key" and not str(v).strip():
+                continue
+            upd[k] = v
+        ctx.llm.save_config(LLMConfig(**upd))
+        return {"ok": True, "config": ctx.llm.cfg.masked_dict()}
+
+    @router.get("/llm/usage")
+    def llm_usage_get(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.llm.usage_summary()
+
+    @router.post("/llm/pause")
+    def llm_pause_toggle(
+        paused: bool = Query(default=True),
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        ctx.llm.set_paused(paused)
+        return {"ok": True, "paused": ctx.llm.cfg.paused}
+
+    @router.post("/llm/reset-breaker")
+    def llm_reset_breaker(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        ctx.llm.reset_breaker()
+        return {"ok": True, "circuit_tripped": False}
+
+    @router.get("/translate/plan")
+    def translate_plan(
+        limit: int = Query(default=30, ge=1, le=200),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        items = ctx.translator.scan_candidates(limit=limit)
+        return {"candidates": items, "total": len(items)}
+
+    @router.post("/translate/backfill")
+    def translate_backfill(
+        payload: TranslateBackfillPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.translator.backfill_batch(limit=payload.limit, ignore_window=payload.ignore_window)
+
+    # --- Trailer On-Demand Streaming Proxy (Hidden by default via trailers.enabled=false) ---
+
+    @router.get("/media/trailer/{canonical_key}")
+    def stream_trailer(
+        canonical_key: str,
+        request: Request,
+        i: int = Query(default=0, ge=0),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        return ctx.trailers.stream_trailer(canonical_key, i, request)
+
+    # --- Smart Quality Upgrade & Recoverable Recycle Bin ---
+
+    @router.get("/quality/redundant")
+    def quality_redundant(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.quality.scan_redundant_versions()
+
+    @router.get("/quality/redundant/export")
+    def quality_redundant_export(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        txt = ctx.quality.export_redundant_text()
+        return Response(
+            content=txt.encode("utf-8"),
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="avera-redundant-cleanup.txt"'},
+        )
+
+    @router.post("/quality/recycle")
+    def quality_recycle(
+        payload: RecyclePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.quality.move_to_recycle_bin(
+                payload.source_id, confirmed=payload.confirmed, reason=payload.reason
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/quality/recycle-bin")
+    def quality_recycle_list(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        items = ctx.quality.list_recycle_bin()
+        return {"items": items, "total": len(items)}
+
+    @router.post("/quality/recycle-bin/{recycle_id}/restore")
+    def quality_recycle_restore(
+        recycle_id: int,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.quality.restore_from_recycle_bin(recycle_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return router

@@ -1,0 +1,204 @@
+"""Dual SQLite connection manager with WAL, busy_timeout=10000, and pre-upgrade snapshot/rollback."""
+
+from __future__ import annotations
+
+import datetime as dt
+import shutil
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+from server.config import SQLITE_BUSY_TIMEOUT_MS
+from server.db.schema import CATALOG_MIGRATIONS, USER_MIGRATIONS
+from server.db.text_norm import rel_score
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _configure_connection(conn: sqlite3.Connection) -> None:
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.create_function("avera_rel", 2, rel_score)
+
+
+def sqlite_hot_copy(src_path: Path, dst_path: Path) -> Path:
+    """Create a crash-consistent snapshot using SQLite Online Backup API."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    src = sqlite3.connect(str(src_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    dst = sqlite3.connect(str(dst_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    try:
+        src.backup(dst)
+        dst.commit()
+    finally:
+        dst.close()
+        src.close()
+    return dst_path
+
+
+class SchemaUpgradeError(RuntimeError):
+    """Raised when a schema migration fails and has been rolled back."""
+
+
+class DatabaseManager:
+    """Manages physically decoupled catalog.db and user.db."""
+
+    def __init__(self, db_dir: Path, backups_dir: Path) -> None:
+        self.db_dir = Path(db_dir)
+        self.backups_dir = Path(backups_dir)
+        self.db_dir.mkdir(parents=True, exist_ok=True)
+        self.backups_dir.mkdir(parents=True, exist_ok=True)
+        self.catalog_path = self.db_dir / "catalog.db"
+        self.user_path = self.db_dir / "user.db"
+
+    @contextmanager
+    def catalog_db(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.catalog_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+        _configure_connection(conn)
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def user_db(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.user_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+        _configure_connection(conn)
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def init_and_migrate(
+        self,
+        catalog_migrations: list[tuple[int, str, str]] | None = None,
+        user_migrations: list[tuple[int, str, str]] | None = None,
+    ) -> dict[str, int]:
+        cat_ver = self._run_migrations(
+            self.catalog_path, "catalog", catalog_migrations or CATALOG_MIGRATIONS
+        )
+        usr_ver = self._run_migrations(
+            self.user_path, "user", user_migrations or USER_MIGRATIONS
+        )
+        return {"catalog_version": cat_ver, "user_version": usr_ver}
+
+    def _current_version(self, db_path: Path) -> int:
+        if not db_path.exists() or db_path.stat().st_size == 0:
+            return 0
+        conn = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+        try:
+            row = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+            ).fetchone()
+            if not row:
+                return 0
+            vrow = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+            return int(vrow[0] or 0) if vrow else 0
+        finally:
+            conn.close()
+
+    def _run_migrations(
+        self,
+        db_path: Path,
+        db_label: str,
+        migrations: list[tuple[int, str, str]],
+    ) -> int:
+        ordered = sorted(migrations, key=lambda x: x[0])
+        current = self._current_version(db_path)
+        pending = [m for m in ordered if m[0] > current]
+        if not pending:
+            return current
+
+        # Mandatory pre-upgrade hot snapshot whenever upgrading an existing database (Rule §10.3)
+        pre_snap: Path | None = None
+        if current > 0 and db_path.exists():
+            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            pre_snap = self.backups_dir / f"pre_upgrade_{db_label}_v{current}_{stamp}.db"
+            sqlite_hot_copy(db_path, pre_snap)
+
+        conn = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+        _configure_connection(conn)
+        try:
+            for ver, note, sql in pending:
+                conn.executescript(sql)
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_migrations(version, applied_at, note) VALUES(?,?,?)",
+                    (ver, utc_now_iso(), note),
+                )
+                conn.commit()
+                current = ver
+            return current
+        except Exception as exc:
+            conn.close()
+            if pre_snap and pre_snap.exists():
+                self._restore_db_file(pre_snap, db_path)
+            raise SchemaUpgradeError(
+                f"Schema migration failed for {db_label}.db at target version; "
+                f"automatically rolled back to snapshot {pre_snap.name if pre_snap else 'N/A'}. "
+                f"Cause: {exc}"
+            ) from exc
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _restore_db_file(self, snapshot_path: Path, target_path: Path) -> None:
+        # Remove stale WAL/SHM sidecars before replacing main DB file
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(target_path) + suffix)
+            if sidecar.exists():
+                sidecar.unlink(missing_ok=True)
+        shutil.copy2(snapshot_path, target_path)
+
+    def checkpoint_all(self) -> dict[str, tuple[int, int, int]]:
+        """Run PRAGMA wal_checkpoint(TRUNCATE) on both DBs for housekeeping."""
+        out: dict[str, tuple[int, int, int]] = {}
+        for label, ctx in (("catalog", self.catalog_db), ("user", self.user_db)):
+            with ctx() as conn:
+                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                out[label] = (int(row[0]), int(row[1]), int(row[2])) if row else (0, 0, 0)
+        return out
+
+    def rebuild_fts(self) -> int:
+        """Rebuild catalog_fts index from catalog_items."""
+        import json
+
+        with self.catalog_db() as conn:
+            conn.execute("DELETE FROM catalog_fts")
+            rows = conn.execute(
+                "SELECT canonical_key, number, title, plot, actors_json, tags_json, studio, series FROM catalog_items"
+            ).fetchall()
+            count = 0
+            for r in rows:
+                actors = " ".join(json.loads(r["actors_json"] or "[]"))
+                tags = " ".join(json.loads(r["tags_json"] or "[]"))
+                conn.execute(
+                    "INSERT INTO catalog_fts(canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        r["canonical_key"],
+                        r["number"],
+                        r["title"],
+                        r["plot"],
+                        actors,
+                        tags,
+                        r["studio"],
+                        r["series"],
+                    ),
+                )
+                count += 1
+        return count

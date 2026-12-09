@@ -1,0 +1,792 @@
+"""Versioned SQLite schemas for catalog.db and user.db.
+
+Key invariants:
+  - Physical separation: catalog.db (directory/scrape/sources) vs user.db (user memory/AI/auth).
+  - canonical_key is the cross-source stable business key across both DBs.
+  - All core user-state tables in user.db reserve `user_id INTEGER NOT NULL DEFAULT 1`.
+"""
+
+from __future__ import annotations
+
+CATALOG_SCHEMA_V1 = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL,
+    note       TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS libraries (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    library_key       TEXT NOT NULL UNIQUE,
+    name              TEXT NOT NULL,
+    provider          TEXT NOT NULL,  -- local | strm | emby | jellyfin | legacy_amane
+    root_path         TEXT NOT NULL DEFAULT '',
+    read_only         INTEGER NOT NULL DEFAULT 1,
+    writeback_enabled INTEGER NOT NULL DEFAULT 0,
+    config_json       TEXT NOT NULL DEFAULT '{}',
+    last_scan_at      TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS catalog_items (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_key      TEXT NOT NULL UNIQUE,
+    number             TEXT NOT NULL DEFAULT '',
+    title              TEXT NOT NULL DEFAULT '',
+    original_title     TEXT NOT NULL DEFAULT '',
+    plot               TEXT NOT NULL DEFAULT '',
+    actors_json        TEXT NOT NULL DEFAULT '[]',
+    tags_json          TEXT NOT NULL DEFAULT '[]',
+    studio             TEXT NOT NULL DEFAULT '',
+    series             TEXT NOT NULL DEFAULT '',
+    publisher          TEXT NOT NULL DEFAULT '',
+    director           TEXT NOT NULL DEFAULT '',
+    release_date       TEXT NOT NULL DEFAULT '',
+    runtime_sec        INTEGER NOT NULL DEFAULT 0,
+    content_type       TEXT NOT NULL DEFAULT '',
+    poster_path        TEXT NOT NULL DEFAULT '',
+    fanart_path        TEXT NOT NULL DEFAULT '',
+    extrafanart_json   TEXT NOT NULL DEFAULT '[]',
+    scores_json        TEXT NOT NULL DEFAULT '{}',
+    trailer_urls_json  TEXT NOT NULL DEFAULT '[]',
+    locked_fields_json TEXT NOT NULL DEFAULT '[]',
+    is_non_standard    INTEGER NOT NULL DEFAULT 0,
+    legacy_metadata_id INTEGER,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_catalog_items_number ON catalog_items(number);
+CREATE INDEX IF NOT EXISTS idx_catalog_items_release ON catalog_items(release_date DESC);
+CREATE INDEX IF NOT EXISTS idx_catalog_items_legacy_id ON catalog_items(legacy_metadata_id);
+
+CREATE TABLE IF NOT EXISTS catalog_sources (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id          INTEGER NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+    provider         TEXT NOT NULL,
+    external_id      TEXT NOT NULL DEFAULT '',
+    library_key      TEXT NOT NULL DEFAULT '',
+    file_path        TEXT NOT NULL DEFAULT '',
+    stream_ref       TEXT NOT NULL DEFAULT '',
+    is_online        INTEGER NOT NULL DEFAULT 1,
+    is_strm          INTEGER NOT NULL DEFAULT 0,
+    disc_part        TEXT NOT NULL DEFAULT '',
+    file_size        INTEGER NOT NULL DEFAULT 0,
+    duration_sec     INTEGER NOT NULL DEFAULT 0,
+    version_tags_json TEXT NOT NULL DEFAULT '[]',
+    media_info_json  TEXT NOT NULL DEFAULT '{}',
+    has_external_sub INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE(provider, library_key, file_path, external_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_catalog_sources_item ON catalog_sources(item_id);
+CREATE INDEX IF NOT EXISTS idx_catalog_sources_lib ON catalog_sources(library_key);
+
+CREATE TABLE IF NOT EXISTS item_completeness (
+    item_id       INTEGER PRIMARY KEY REFERENCES catalog_items(id) ON DELETE CASCADE,
+    tier0_status  TEXT NOT NULL DEFAULT 'ok',
+    tier1_json    TEXT NOT NULL DEFAULT '{}',
+    tier2_json    TEXT NOT NULL DEFAULT '{}',
+    next_retry_at TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scrape_raw_cache (
+    source_id     TEXT NOT NULL,
+    canonical_key TEXT NOT NULL,
+    payload_json  TEXT NOT NULL,
+    fetched_at    TEXT NOT NULL,
+    expires_at    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(source_id, canonical_key)
+);
+
+CREATE TABLE IF NOT EXISTS translation_cache (
+    src_hash        TEXT NOT NULL,
+    target_lang     TEXT NOT NULL DEFAULT 'zh-CN',
+    field_type      TEXT NOT NULL,
+    prompt_ver      TEXT NOT NULL DEFAULT 'v1',
+    translated_text TEXT NOT NULL,
+    provider        TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL,
+    PRIMARY KEY(src_hash, target_lang, field_type, prompt_ver)
+);
+
+CREATE TABLE IF NOT EXISTS actors (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_name TEXT NOT NULL UNIQUE,
+    aliases_json   TEXT NOT NULL DEFAULT '[]',
+    birthday       TEXT NOT NULL DEFAULT '',
+    gender         TEXT NOT NULL DEFAULT 'female',
+    avatar_path    TEXT NOT NULL DEFAULT '',
+    bio_json       TEXT NOT NULL DEFAULT '{}',
+    updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS item_actors (
+    item_id  INTEGER NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+    actor_id INTEGER NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+    PRIMARY KEY(item_id, actor_id)
+);
+
+CREATE TABLE IF NOT EXISTS catalog_comments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_key TEXT NOT NULL,
+    source        TEXT NOT NULL DEFAULT 'scraped',
+    body          TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_catalog_comments_ck ON catalog_comments(canonical_key);
+
+CREATE TABLE IF NOT EXISTS path_mappings (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    name               TEXT NOT NULL UNIQUE,
+    source_prefix      TEXT NOT NULL,
+    target_prefix      TEXT NOT NULL,
+    desktop_smb_prefix TEXT NOT NULL DEFAULT '',
+    priority           INTEGER NOT NULL DEFAULT 100,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts USING fts5(
+    canonical_key,
+    number,
+    title,
+    plot,
+    actors_text,
+    tags_text,
+    studio,
+    series,
+    tokenize='unicode61'
+);
+"""
+
+USER_SCHEMA_V1 = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL,
+    note       TEXT NOT NULL DEFAULT ''
+);
+
+-- Auth & device sessions (Zero ?token= query auth)
+CREATE TABLE IF NOT EXISTS users (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT NOT NULL UNIQUE,
+    role          TEXT NOT NULL DEFAULT 'admin', -- admin | viewer
+    password_hash TEXT NOT NULL,
+    salt          TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS device_sessions (
+    session_id   TEXT PRIMARY KEY,
+    user_id      INTEGER NOT NULL DEFAULT 1 REFERENCES users(id) ON DELETE CASCADE,
+    role         TEXT NOT NULL DEFAULT 'admin',
+    device_name  TEXT NOT NULL DEFAULT 'Web Browser',
+    device_type  TEXT NOT NULL DEFAULT 'web', -- web | desktop | harmony | android | ios | cli
+    csrf_token   TEXT NOT NULL,
+    ip           TEXT NOT NULL DEFAULT '',
+    user_agent   TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    expires_at   TEXT NOT NULL,
+    revoked_at   TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS scoped_tokens (
+    token_id     TEXT PRIMARY KEY,
+    user_id      INTEGER NOT NULL DEFAULT 1,
+    name         TEXT NOT NULL,
+    scope        TEXT NOT NULL, -- userscript | mcp:read | mcp:curate | mcp:admin | api
+    token_hash   TEXT NOT NULL UNIQUE,
+    created_at   TEXT NOT NULL,
+    last_used_at TEXT NOT NULL DEFAULT '',
+    revoked_at   TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS cast_tokens (
+    token         TEXT PRIMARY KEY,
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    expires_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS login_attempts (
+    ip            TEXT PRIMARY KEY,
+    fail_count    INTEGER NOT NULL DEFAULT 0,
+    locked_until  REAL NOT NULL DEFAULT 0,
+    updated_at    TEXT NOT NULL
+);
+
+-- 1. Core Watch Memory (canonical_key anchored + user_id DEFAULT 1)
+CREATE TABLE IF NOT EXISTS favorites (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY(user_id, canonical_key)
+);
+
+CREATE TABLE IF NOT EXISTS history (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    position      REAL NOT NULL DEFAULT 0,
+    duration      REAL NOT NULL DEFAULT 0,
+    played_at     TEXT NOT NULL,
+    client_ts     REAL NOT NULL DEFAULT 0,
+    finished      INTEGER NOT NULL DEFAULT 0,
+    plays         INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(user_id, canonical_key)
+);
+
+CREATE TABLE IF NOT EXISTS play_progress (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    at            TEXT NOT NULL,
+    local_date    TEXT NOT NULL,
+    local_hour    INTEGER NOT NULL DEFAULT -1,
+    position      REAL NOT NULL DEFAULT 0,
+    duration      REAL NOT NULL DEFAULT 0,
+    src           TEXT NOT NULL DEFAULT 'app',
+    trusted       INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_play_progress_ck ON play_progress(user_id, canonical_key, at);
+
+CREATE TABLE IF NOT EXISTS watch_later (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY(user_id, canonical_key)
+);
+
+CREATE TABLE IF NOT EXISTS user_ratings (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    score         INTEGER NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY(user_id, canonical_key)
+);
+
+CREATE TABLE IF NOT EXISTS user_comments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    body          TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS annotations (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    file_key      TEXT NOT NULL DEFAULT '',
+    t_ms          INTEGER NOT NULL,
+    body          TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS collections (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL DEFAULT 1,
+    name       TEXT NOT NULL,
+    kind       TEXT NOT NULL DEFAULT 'static', -- static | smart | moment
+    rule_json  TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    UNIQUE(user_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS collection_items (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    start_ms      INTEGER NOT NULL DEFAULT 0,
+    end_ms        INTEGER NOT NULL DEFAULT 0,
+    note          TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY(collection_id, canonical_key, start_ms)
+);
+
+CREATE TABLE IF NOT EXISTS stream_choice (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    file_key      TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY(user_id, canonical_key)
+);
+
+CREATE TABLE IF NOT EXISTS search_history (
+    user_id    INTEGER NOT NULL DEFAULT 1,
+    norm       TEXT NOT NULL,
+    q          TEXT NOT NULL,
+    hits       INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    used_at    TEXT NOT NULL,
+    PRIMARY KEY(user_id, norm)
+);
+
+CREATE TABLE IF NOT EXISTS search_alias (
+    user_id    INTEGER NOT NULL DEFAULT 1,
+    alias      TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    target     TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(user_id, alias, kind, target)
+);
+
+CREATE TABLE IF NOT EXISTS search_miss (
+    user_id  INTEGER NOT NULL DEFAULT 1,
+    q        TEXT NOT NULL,
+    raw      TEXT NOT NULL,
+    hits     INTEGER NOT NULL DEFAULT 0,
+    times    INTEGER NOT NULL DEFAULT 1,
+    first_at TEXT NOT NULL,
+    last_at  TEXT NOT NULL,
+    PRIMARY KEY(user_id, q)
+);
+
+CREATE TABLE IF NOT EXISTS name_variant (
+    user_id INTEGER NOT NULL DEFAULT 1,
+    alias   TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    target  TEXT NOT NULL,
+    PRIMARY KEY(user_id, alias, kind, target)
+);
+
+-- 2. Stats & Taste History
+CREATE TABLE IF NOT EXISTS stats_daily (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    date          TEXT NOT NULL,
+    canonical_key TEXT NOT NULL,
+    scope         TEXT NOT NULL DEFAULT 'real',
+    secs          REAL NOT NULL DEFAULT 0,
+    samples       INTEGER NOT NULL DEFAULT 0,
+    max_pos       REAL NOT NULL DEFAULT 0,
+    duration      REAL NOT NULL DEFAULT 0,
+    finished      INTEGER NOT NULL DEFAULT 0,
+    version       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(user_id, date, canonical_key, scope)
+);
+
+CREATE TABLE IF NOT EXISTS stats_hour (
+    user_id    INTEGER NOT NULL DEFAULT 1,
+    local_date TEXT NOT NULL,
+    local_hour INTEGER NOT NULL,
+    scope      TEXT NOT NULL DEFAULT 'real',
+    secs       REAL NOT NULL DEFAULT 0,
+    samples    INTEGER NOT NULL DEFAULT 0,
+    version    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(user_id, local_date, local_hour, scope)
+);
+
+CREATE TABLE IF NOT EXISTS stats_heat (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    local_date    TEXT NOT NULL,
+    canonical_key TEXT NOT NULL, -- 'ALL' for global total
+    bucket        INTEGER NOT NULL,
+    scope         TEXT NOT NULL DEFAULT 'real',
+    secs          REAL NOT NULL DEFAULT 0,
+    version       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(user_id, local_date, canonical_key, bucket, scope)
+);
+
+CREATE TABLE IF NOT EXISTS stats_meta (
+    user_id INTEGER NOT NULL DEFAULT 1,
+    key     TEXT NOT NULL,
+    value   TEXT NOT NULL,
+    PRIMARY KEY(user_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS tier_snapshot (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL DEFAULT 1,
+    filters    TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    summary    TEXT NOT NULL,
+    title      TEXT NOT NULL DEFAULT '',
+    thumbs     TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    picked     INTEGER NOT NULL DEFAULT 0
+);
+
+-- 3. Manual Overrides & Preferences
+CREATE TABLE IF NOT EXISTS meta_override (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    fields_json   TEXT NOT NULL DEFAULT '{}',
+    cover         TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY(user_id, canonical_key)
+);
+
+CREATE TABLE IF NOT EXISTS cover_override (
+    user_id    INTEGER NOT NULL DEFAULT 1,
+    kind       TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    url        TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(user_id, kind, key)
+);
+
+CREATE TABLE IF NOT EXISTS temp_cover (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    file_id       INTEGER NOT NULL DEFAULT 0,
+    ms            INTEGER NOT NULL DEFAULT 0,
+    ready         INTEGER NOT NULL DEFAULT 0,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY(user_id, canonical_key)
+);
+
+CREATE TABLE IF NOT EXISTS facet_hidden (
+    user_id    INTEGER NOT NULL DEFAULT 1,
+    kind       TEXT NOT NULL,
+    facet_key  TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(user_id, kind, facet_key)
+);
+
+CREATE TABLE IF NOT EXISTS facet_rating (
+    user_id    INTEGER NOT NULL DEFAULT 1,
+    kind       TEXT NOT NULL,
+    facet_key  TEXT NOT NULL,
+    stars      INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(user_id, kind, facet_key)
+);
+
+CREATE TABLE IF NOT EXISTS actor_favorites (
+    user_id    INTEGER NOT NULL DEFAULT 1,
+    actor_key  TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(user_id, actor_key)
+);
+
+CREATE TABLE IF NOT EXISTS actor_gallery (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL DEFAULT 1,
+    actor_key  TEXT NOT NULL,
+    url        TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(user_id, actor_key, url)
+);
+
+CREATE TABLE IF NOT EXISTS still_likes (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    url           TEXT NOT NULL,
+    ratio         REAL NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY(user_id, canonical_key, url)
+);
+
+CREATE TABLE IF NOT EXISTS frame_picks (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    file_id       INTEGER NOT NULL DEFAULT 0,
+    ms            INTEGER NOT NULL,
+    strong        INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY(user_id, canonical_key, file_id, ms)
+);
+
+CREATE TABLE IF NOT EXISTS highlight_scores (
+    canonical_key TEXT PRIMARY KEY,
+    scores_json   TEXT NOT NULL DEFAULT '{}',
+    updated_at    TEXT NOT NULL
+);
+
+-- 4. Subtitle Assets & Choice Memory
+CREATE TABLE IF NOT EXISTS subtitle_choice (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    subtitle_id   TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY(user_id, canonical_key)
+);
+
+CREATE TABLE IF NOT EXISTS subtitle_item (
+    subtitle_id   TEXT NOT NULL,
+    canonical_key TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY(subtitle_id, canonical_key)
+);
+
+CREATE TABLE IF NOT EXISTS subtitle_owned (
+    canonical_key TEXT NOT NULL,
+    filename      TEXT NOT NULL,
+    source        TEXT NOT NULL DEFAULT '',
+    provider      TEXT NOT NULL DEFAULT '',
+    analysis_only INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY(canonical_key, filename)
+);
+
+CREATE TABLE IF NOT EXISTS subtitle_version (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_key TEXT NOT NULL,
+    filename      TEXT NOT NULL DEFAULT '',
+    source        TEXT NOT NULL DEFAULT '',
+    provider      TEXT NOT NULL DEFAULT '',
+    sid           TEXT NOT NULL DEFAULT '',
+    action        TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL
+);
+
+-- 5. AI Experience Assets (lossless migration & M3 runtime ready)
+CREATE TABLE IF NOT EXISTS media_palettes (
+    canonical_key TEXT PRIMARY KEY,
+    dominant      TEXT NOT NULL,
+    secondary     TEXT NOT NULL,
+    muted_bg      TEXT NOT NULL,
+    glow          TEXT NOT NULL,
+    on_dominant   TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS media_chapters (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_key   TEXT NOT NULL,
+    subtitle_sha256 TEXT NOT NULL DEFAULT '',
+    prompt_ver      TEXT NOT NULL DEFAULT 'v1',
+    summary         TEXT NOT NULL DEFAULT '',
+    chapters_json   TEXT NOT NULL DEFAULT '[]',
+    status          TEXT NOT NULL DEFAULT 'ok',
+    updated_at      TEXT NOT NULL,
+    UNIQUE(canonical_key, subtitle_sha256, prompt_ver)
+);
+
+CREATE TABLE IF NOT EXISTS plot_tags (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE,
+    status     TEXT NOT NULL DEFAULT 'seed', -- seed | promoted | candidate
+    hit_count  INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plot_tag_aliases (
+    alias      TEXT PRIMARY KEY,
+    target     TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS media_plot_tags (
+    canonical_key TEXT NOT NULL,
+    tag_name      TEXT NOT NULL,
+    confidence    REAL NOT NULL DEFAULT 1.0,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY(canonical_key, tag_name)
+);
+
+CREATE TABLE IF NOT EXISTS story_scripts (
+    canonical_key TEXT NOT NULL,
+    style         TEXT NOT NULL DEFAULT 'default',
+    pages_json    TEXT NOT NULL DEFAULT '[]',
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY(canonical_key, style)
+);
+
+CREATE TABLE IF NOT EXISTS llm_usage_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_type  TEXT NOT NULL,
+    model      TEXT NOT NULL DEFAULT '',
+    tok_in     INTEGER NOT NULL DEFAULT 0,
+    tok_out    INTEGER NOT NULL DEFAULT 0,
+    cost       REAL NOT NULL DEFAULT 0.0,
+    status     TEXT NOT NULL DEFAULT 'ok',
+    note       TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS still_embeddings (
+    canonical_key TEXT NOT NULL,
+    still_ref     TEXT NOT NULL,
+    model         TEXT NOT NULL DEFAULT '',
+    vector_blob   BLOB,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY(canonical_key, still_ref)
+);
+
+CREATE TABLE IF NOT EXISTS still_attrs (
+    canonical_key TEXT NOT NULL,
+    still_ref     TEXT NOT NULL,
+    attrs_json    TEXT NOT NULL DEFAULT '{}',
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY(canonical_key, still_ref)
+);
+
+CREATE TABLE IF NOT EXISTS visual_channels (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL DEFAULT 1,
+    slug        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    prompt_text TEXT NOT NULL DEFAULT '',
+    is_preset   INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS actor_photos (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_key  TEXT NOT NULL,
+    kind       TEXT NOT NULL DEFAULT 'sns', -- sns | gravure | official
+    file_path  TEXT NOT NULL,
+    attrs_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    UNIQUE(actor_key, file_path)
+);
+
+CREATE TABLE IF NOT EXISTS radar_follows (
+    user_id    INTEGER NOT NULL DEFAULT 1,
+    actor_key  TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(user_id, actor_key)
+);
+
+CREATE TABLE IF NOT EXISTS actor_source_ids (
+    actor_key  TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    source_id  TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(actor_key, source)
+);
+
+CREATE TABLE IF NOT EXISTS radar_items (
+    canonical_key TEXT NOT NULL,
+    actor_key     TEXT NOT NULL,
+    source        TEXT NOT NULL DEFAULT '',
+    meta_json     TEXT NOT NULL DEFAULT '{}',
+    state         TEXT NOT NULL DEFAULT 'new',
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY(canonical_key, actor_key)
+);
+
+-- 6. Subscription Pool & Tombstone Ledger (physically isolated from catalog_items)
+CREATE TABLE IF NOT EXISTS subscription_pool_items (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    channel       TEXT NOT NULL DEFAULT 'manual', -- radar | userscript | rss | upgrade | manual | legacy_pending
+    decision      TEXT NOT NULL DEFAULT 'pending', -- pending | wanted | upgrade_queued | fulfilled | skipped
+    ingest_note   TEXT NOT NULL DEFAULT '',
+    meta_json     TEXT NOT NULL DEFAULT '{}',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    UNIQUE(user_id, canonical_key, channel)
+);
+
+CREATE TABLE IF NOT EXISTS tombstone_ledger (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    reason        TEXT NOT NULL DEFAULT 'skipped',
+    source        TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY(user_id, canonical_key)
+);
+
+-- 7. Legacy private extension staging hook (ok_films, ingest_queue, facet_merge_*)
+CREATE TABLE IF NOT EXISTS legacy_ext_records (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ext_name      TEXT NOT NULL,
+    table_name    TEXT NOT NULL,
+    record_key    TEXT NOT NULL,
+    payload_json  TEXT NOT NULL,
+    migrated_at   TEXT NOT NULL,
+    UNIQUE(ext_name, table_name, record_key)
+);
+
+-- 8. Settings & Backup Ledger
+CREATE TABLE IF NOT EXISTS app_settings (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    is_secret  INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS backup_history (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename   TEXT NOT NULL,
+    kind       TEXT NOT NULL, -- scheduled | manual | pre_upgrade | pre_import
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    note       TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+"""
+
+CATALOG_SCHEMA_V2 = """
+CREATE TABLE IF NOT EXISTS learned_affix_rules (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    pattern         TEXT NOT NULL UNIQUE,
+    kind            TEXT NOT NULL DEFAULT 'prefix', -- prefix | suffix
+    sample_filename TEXT NOT NULL DEFAULT '',
+    hit_count       INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scrape_triage_inbox (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_path              TEXT NOT NULL UNIQUE,
+    library_key            TEXT NOT NULL DEFAULT '',
+    extracted_number       TEXT NOT NULL DEFAULT '',
+    status                 TEXT NOT NULL DEFAULT 'red', -- green | yellow | red | resolved | non_standard
+    reason_code            TEXT NOT NULL DEFAULT '',
+    reason_human           TEXT NOT NULL DEFAULT '',
+    impact_scope           TEXT NOT NULL DEFAULT '',
+    suggested_fixes_json   TEXT NOT NULL DEFAULT '[]',
+    diagnostics_json       TEXT NOT NULL DEFAULT '{}',
+    candidates_json        TEXT NOT NULL DEFAULT '[]',
+    resolved_canonical_key TEXT NOT NULL DEFAULT '',
+    created_at             TEXT NOT NULL,
+    updated_at             TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_triage_status ON scrape_triage_inbox(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS scraper_source_health (
+    source_id            TEXT PRIMARY KEY,
+    state                TEXT NOT NULL DEFAULT 'healthy', -- healthy | degraded | tripped
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_error           TEXT NOT NULL DEFAULT '',
+    cooldown_until       REAL NOT NULL DEFAULT 0,
+    last_ok_at           TEXT NOT NULL DEFAULT '',
+    updated_at           TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rule_pack_versions (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    pack_name    TEXT NOT NULL DEFAULT 'default',
+    version      TEXT NOT NULL,
+    sha256       TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    active       INTEGER NOT NULL DEFAULT 1,
+    applied_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recycle_bin_records (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_key     TEXT NOT NULL,
+    original_path     TEXT NOT NULL,
+    recycled_path     TEXT NOT NULL,
+    file_size         INTEGER NOT NULL DEFAULT 0,
+    version_tags_json TEXT NOT NULL DEFAULT '[]',
+    reason            TEXT NOT NULL DEFAULT 'quality_upgrade',
+    deleted_at        TEXT NOT NULL,
+    restored_at       TEXT NOT NULL DEFAULT ''
+);
+"""
+
+CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
+    (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
+    (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
+]
+
+USER_MIGRATIONS: list[tuple[int, str, str]] = [
+    (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
+]

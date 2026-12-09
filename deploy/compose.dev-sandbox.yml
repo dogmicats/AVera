@@ -1,0 +1,37 @@
+# AVera M0-M5 Parallel Read-Only Acceptance Sandbox (:8780)
+# Strict isolation from legacy service (:8770) and upstream (:8000).
+# ALL media libraries and upstream legacy data MUST be mounted :ro (kernel read-only).
+
+services:
+  avera-sandbox:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: avera-sandbox
+    restart: unless-stopped
+    ports:
+      - "${AVERA_PORT:-8780}:8780"
+    environment:
+      - AVERA_HOST=0.0.0.0
+      - AVERA_PORT=8780
+      - AVERA_DB_DIR=/data/db
+      - AVERA_ASSETS_DIR=/data/assets
+      - AVERA_SANDBOX_MODE=1
+      - AVERA_SANDBOX_LIMIT=${AVERA_SANDBOX_LIMIT:-100}
+      - AVERA_SKIP_REMOTE_FRAME_WARM=${AVERA_SKIP_REMOTE_FRAME_WARM:-1}
+      - AVERA_ADMIN_PASSWORD=${AVERA_ADMIN_PASSWORD:-}
+      - AVERA_COOKIE_SECURE=${AVERA_COOKIE_SECURE:-0}
+      - AVERA_LEGACY_AMANE_DATA_DIR=/legacy/amane-data
+      - AVERA_LEGACY_USER_DATA_DIR=/legacy/amane-user-data
+    volumes:
+      # Hot SSD volume for SQLite WAL databases
+      - ${AVERA_HOT_DB_VOL:-./sandbox-data/db}:/data/db
+      # Cold HDD volume for thumbnails, posters, subtitles, backups
+      - ${AVERA_COLD_ASSETS_VOL:-./sandbox-data/assets}:/data/assets
+      # Kernel read-only mounts for user media & legacy Amane two-dir layout
+      - ${AVERA_MEDIA_LOCAL_DIR:-./sandbox-empty/media}:/media:ro
+      - ${AVERA_MEDIA_CLOUD_DIR:-./sandbox-empty/media2}:/media2:ro
+      # Corresponds to legacy AMANE_DATA (<old>/amane/data: amane.db + resources/)
+      - ${AVERA_LEGACY_AMANE_DATA_DIR:-./sandbox-empty/amane-data}:/legacy/amane-data:ro
+      # Corresponds to legacy amane-user DATA_DIR (<old>/amane-user/data: user.db + photos/ + subtitles/)
+      - ${AVERA_LEGACY_USER_DATA_DIR:-./sandbox-empty/amane-user-data}:/legacy/amane-user-data:ro

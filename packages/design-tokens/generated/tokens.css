@@ -1,0 +1,147 @@
+/* AUTO-GENERATED from packages/design-tokens/tokens.json — DO NOT EDIT MANUALLY. */
+:root,
+[data-theme="rose"] {
+  --bg-root: #0B0B0F;
+  --bg-raised: #161215;
+  --card: #1E181C;
+  --card-hi: #282026;
+  --text-primary: #F4F4F7;
+  --text-dim: #A8A5B0;
+  --text-faint: #726E7B;
+  --tab-idle: #C4C2CD;
+  --danger: #FF5A5A;
+  --gold: #F2C14E;
+  --stroke: rgba(255, 255, 255, 0.09);
+  --stroke-hi: rgba(255, 255, 255, 0.18);
+  --accent: #D95382;
+  --accent-rgb: 217, 83, 130;
+  --accent2: #F28CB0;
+  --accent-ink: #FF9EBF;
+  --accent-soft: #331724;
+  --on-accent: #FFFFFF;
+  --radius: 12px;
+  --r-card: 16px;
+  --r-img: 12px;
+  --r-pill: 999px;
+  --r-capsule: 23px;
+  --g-xs: 4px;
+  --g-s: 8px;
+  --g-m: 12px;
+  --g-l: 16px;
+  --g-xl: 24px;
+  --page-pad: 16px;
+  --bottom-safe: 108px;
+  --t-title: 17px;
+  --t-body: 14px;
+  --t-meta: 11px;
+  --poster-w: 116px;
+  --poster-h: 164px;
+  --hero-h: 430px;
+  --ambient-ms: 450ms;
+  --cta-angle: 132deg;
+  --edgelight-sheen: 0.18;
+  --edgelight-bloom: 0.08;
+  --edgelight-bloom-w: 4px;
+  --edgelight-dark: 0.2;
+  --edgelight-ring: 0.3;
+}
+
+[data-theme="violet"] {
+  --bg-raised: #13121B;
+  --card: #1A1824;
+  --card-hi: #242131;
+  --accent: #7E62E8;
+  --accent-rgb: 126, 98, 232;
+  --accent2: #B197FC;
+  --accent-ink: #C2B0FF;
+  --accent-soft: #251D44;
+  --on-accent: #FFFFFF;
+}
+
+[data-theme="indigo"] {
+  --bg-raised: #11141C;
+  --card: #171B26;
+  --card-hi: #202635;
+  --accent: #4E7AE6;
+  --accent-rgb: 78, 122, 230;
+  --accent2: #80B3FF;
+  --accent-ink: #96BEFF;
+  --accent-soft: #18243E;
+  --on-accent: #FFFFFF;
+}
+
+[data-theme="teal"] {
+  --bg-raised: #111718;
+  --card: #161F20;
+  --card-hi: #1F2B2C;
+  --accent: #2BA89C;
+  --accent-rgb: 43, 168, 156;
+  --accent2: #6ADBD0;
+  --accent-ink: #78E2D7;
+  --accent-soft: #11302E;
+  --on-accent: #071D1B;
+}
+
+[data-theme="mint"] {
+  --bg-raised: #111714;
+  --card: #161F1A;
+  --card-hi: #1F2B24;
+  --accent: #45B075;
+  --accent-rgb: 69, 176, 117;
+  --accent2: #86E0AC;
+  --accent-ink: #8EE6B4;
+  --accent-soft: #142F20;
+  --on-accent: #081E12;
+}
+
+[data-theme="amber"] {
+  --bg-raised: #171410;
+  --card: #201B15;
+  --card-hi: #2B241C;
+  --accent: #D4913B;
+  --accent-rgb: 212, 145, 59;
+  --accent2: #F4C97E;
+  --accent-ink: #F6CD84;
+  --accent-soft: #332512;
+  --on-accent: #1A1105;
+}
+
+[data-theme="coral"] {
+  --bg-raised: #171212;
+  --card: #201918;
+  --card-hi: #2B2120;
+  --accent: #D96857;
+  --accent-rgb: 217, 104, 87;
+  --accent2: #F6A192;
+  --accent-ink: #FFA798;
+  --accent-soft: #361C18;
+  --on-accent: #FFFFFF;
+}
+
+[data-theme="graphite"] {
+  --bg-raised: #131418;
+  --card: #1B1C22;
+  --card-hi: #25272F;
+  --accent: #B8BFC9;
+  --accent-rgb: 184, 191, 201;
+  --accent2: #E4E8F0;
+  --accent-ink: #DFE4EC;
+  --accent-soft: #22252C;
+  --on-accent: #0B0B0F;
+}
+
+/* Four-layer optical EdgeLight surface helper */
+.avera-edge-light {
+  position: relative;
+  border: 1px solid rgba(255, 255, 255, var(--edgelight-ring));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, var(--edgelight-sheen)),
+    inset 0 0 0 1px rgba(0, 0, 0, var(--edgelight-dark)),
+    inset 0 0 0 var(--edgelight-bloom-w) rgba(255, 255, 255, var(--edgelight-bloom));
+}
+
+.avera-cta-primary {
+  background: linear-gradient(var(--cta-angle), var(--accent), var(--accent2));
+  color: var(--on-accent);
+  box-shadow: 0 8px 24px rgba(var(--accent-rgb), 0.30);
+}

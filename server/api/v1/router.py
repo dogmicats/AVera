@@ -1,0 +1,1178 @@
+"""Frozen /api/v1/* FastAPI endpoints for AVera M1."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import secrets
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from server.auth import AuthPrincipal
+from server.config import DEFAULT_PORT, FINISH_RATIO, VERSION, ProxyChannelsConfig
+from server.context import AppContext
+from server.db.canonical import normalize_number
+from server.db.connection import utc_now_iso
+from server.db.text_norm import norm_query
+from server.media.streaming import direct_play_response, web_remux_response
+from server.media.thumbs import THUMB_ASSET_VERSION
+from server.providers.base import canonical_source_path, compute_marks
+
+
+def get_ctx(request: Request) -> AppContext:
+    return request.app.state.ctx
+
+
+def require_user(request: Request, ctx: AppContext = Depends(get_ctx)) -> AuthPrincipal:
+    return ctx.auth.authenticate_request(request)
+
+
+def require_admin(principal: AuthPrincipal = Depends(require_user)) -> AuthPrincipal:
+    if principal.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin privilege required")
+    return principal
+
+
+def client_ip_of(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "").strip()
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "127.0.0.1"
+
+
+# --- Pydantic payloads ---
+
+class SetupPayload(BaseModel):
+    username: str = "admin"
+    password: str = Field(min_length=6)
+
+
+class LoginPayload(BaseModel):
+    username: str
+    password: str
+    device_name: str = "Web Browser"
+    device_type: str = "web"
+
+
+class CreateUserPayload(BaseModel):
+    username: str
+    password: str = Field(min_length=6)
+    role: str = "viewer"
+
+
+class ScopedTokenPayload(BaseModel):
+    name: str
+    scope: str = "userscript"
+
+
+class ProxyUpdatePayload(BaseModel):
+    local_bypass_hosts: list[str] | None = None
+    scraper_proxy: str | None = None
+    site_proxies: dict[str, str] | None = None
+    ai_proxy: str | None = None
+
+
+class ProxyTestPayload(BaseModel):
+    channel: str = "local_direct"
+    target_url: str
+
+
+class PathMappingPayload(BaseModel):
+    name: str
+    source_prefix: str
+    target_prefix: str
+    desktop_smb_prefix: str = ""
+    priority: int = 100
+
+
+class LibraryCreatePayload(BaseModel):
+    library_key: str
+    name: str
+    provider: str  # local | strm | emby | jellyfin | legacy_amane
+    root_path: str = ""
+    read_only: bool = True
+    writeback_enabled: bool = False
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class CheckBatchPayload(BaseModel):
+    numbers: list[str]
+
+
+class HistoryUpsertPayload(BaseModel):
+    canonical_key: str
+    position: float = 0.0
+    duration: float = 0.0
+    finished: bool = False
+    client_ts: float = 0.0
+
+
+class RatingPayload(BaseModel):
+    score: int = Field(ge=0, le=5)
+
+
+class CommentPayload(BaseModel):
+    body: str = Field(min_length=1, max_length=4000)
+
+
+class AnnotationPayload(BaseModel):
+    t_ms: int = Field(ge=0)
+    body: str = Field(min_length=1, max_length=1000)
+    file_key: str = ""
+
+
+class MetaOverridePayload(BaseModel):
+    fields: dict[str, Any] = Field(default_factory=dict)
+    cover: str = ""
+
+
+class MigrationPayload(BaseModel):
+    legacy_dir: str
+    legacy_user_dir: str = ""
+    user_db_path: str = ""
+    translations_db_path: str = ""
+    link_mode: str = "copy"
+
+
+class CastLinkPayload(BaseModel):
+    canonical_key: str
+    source_id: int | None = None
+    ttl_sec: int = 3600
+
+
+class BackupImportPayload(BaseModel):
+    items: list[dict[str, Any]]
+    tombstones: list[dict[str, Any]] = Field(default_factory=list)
+    mode: str = "merge"
+    dry_run: bool = False
+    kinds: list[str] = Field(default_factory=lambda: ["all"])
+
+
+def build_v1_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1", tags=["v1"])
+
+    # --- System & Capabilities ---
+
+    @router.get("/health")
+    def health(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "service": "AVera",
+            "version": VERSION,
+            "port_default": DEFAULT_PORT,
+            "sandbox_mode": ctx.settings.sandbox_mode,
+            "schema_versions": ctx.schema_versions,
+            "time": utc_now_iso(),
+        }
+
+    @router.get("/capabilities")
+    def capabilities(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {
+            "version": VERSION,
+            "setup_required": not ctx.auth.has_any_user(),
+            "features": {
+                "trailers": {"enabled": ctx.settings.trailers_enabled},
+                "dual_db": True,
+                "split_proxy_channels": 4,
+                "web_remux": True,
+                "legacy_migration_v3": True,
+                "sandbox_mode": ctx.settings.sandbox_mode,
+            },
+            "storage": {
+                "db_dir": str(ctx.settings.db_dir),
+                "assets_dir": str(ctx.settings.assets_dir),
+                "decoupled": ctx.settings.db_dir.resolve() != ctx.settings.assets_dir.resolve(),
+                "default_legacy_dir": ctx.settings.legacy_amane_dir,
+                "default_legacy_user_dir": ctx.settings.legacy_user_dir,
+            },
+        }
+
+    # --- Auth & Sessions ---
+
+    @router.get("/auth/status")
+    def auth_status(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {"setup_required": not ctx.auth.has_any_user()}
+
+    @router.post("/auth/setup")
+    def auth_setup(payload: SetupPayload, ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        if ctx.auth.has_any_user():
+            raise HTTPException(status_code=409, detail="Initial admin already configured")
+        user = ctx.auth.create_user(payload.username, payload.password, role="admin")
+        return {"ok": True, "user": user}
+
+    @router.post("/auth/login")
+    def auth_login(
+        payload: LoginPayload,
+        request: Request,
+        response: Response,
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        res = ctx.auth.login(
+            username=payload.username,
+            password=payload.password,
+            ip=client_ip_of(request),
+            device_name=payload.device_name,
+            device_type=payload.device_type,
+            user_agent=request.headers.get("user-agent", ""),
+        )
+        ctx.auth.set_session_cookie(response, res["session_id"])
+        return {
+            "ok": True,
+            "user": res["user"],
+            "csrf_token": res["csrf_token"],
+            "bearer_token": res["session_id"],
+            "expires_at": res["expires_at"],
+        }
+
+    @router.post("/auth/logout")
+    def auth_logout(
+        response: Response,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        if principal.session_id:
+            ctx.auth.revoke_session(principal.session_id)
+        ctx.auth.clear_session_cookie(response)
+        return {"ok": True}
+
+    @router.get("/auth/me")
+    def auth_me(principal: AuthPrincipal = Depends(require_user)) -> dict[str, Any]:
+        return {
+            "user_id": principal.user_id,
+            "username": principal.username,
+            "role": principal.role,
+            "auth_mode": principal.auth_mode,
+            "csrf_token": principal.csrf_token,
+        }
+
+    @router.post("/auth/users")
+    def auth_create_user(
+        payload: CreateUserPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            user = ctx.auth.create_user(payload.username, payload.password, role=payload.role)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "user": user}
+
+    @router.get("/auth/sessions")
+    def auth_sessions(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        uid = None if principal.role == "admin" else principal.user_id
+        return {"items": ctx.auth.list_sessions(user_id=uid)}
+
+    @router.delete("/auth/sessions/{session_id}")
+    def auth_revoke_session(
+        session_id: str,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        ok = ctx.auth.revoke_session(session_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {"ok": True, "revoked": True}
+
+    @router.post("/auth/tokens")
+    def auth_create_token(
+        payload: ScopedTokenPayload,
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            tok = ctx.auth.create_scoped_token(principal.user_id, payload.name, payload.scope)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, **tok}
+
+    # --- 4-Channel Split Proxy Routing ---
+
+    @router.get("/network/proxies")
+    def get_proxies(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"channels": ctx.proxy_router.masked_dict()}
+
+    @router.put("/network/proxies")
+    def update_proxies(
+        payload: ProxyUpdatePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        cur = ctx.proxy_router.cfg
+        new_cfg = ProxyChannelsConfig(
+            local_bypass_hosts=payload.local_bypass_hosts if payload.local_bypass_hosts is not None else cur.local_bypass_hosts,
+            scraper_proxy=payload.scraper_proxy if payload.scraper_proxy is not None else cur.scraper_proxy,
+            site_proxies=payload.site_proxies if payload.site_proxies is not None else cur.site_proxies,
+            ai_proxy=payload.ai_proxy if payload.ai_proxy is not None else cur.ai_proxy,
+        )
+        ctx.save_proxy_config(new_cfg)
+        return {"ok": True, "channels": ctx.proxy_router.masked_dict()}
+
+    @router.post("/network/proxies/test")
+    def test_proxy_channel(
+        payload: ProxyTestPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        effective_channel, proxy_url = ctx.proxy_router.resolve(payload.target_url, channel=payload.channel)
+        t0 = time.perf_counter()
+        try:
+            kwargs: dict[str, Any] = {"timeout": 8.0, "follow_redirects": True}
+            if proxy_url:
+                kwargs["proxy"] = proxy_url
+            with httpx.Client(**kwargs) as client:
+                r = client.head(payload.target_url)
+            latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            return {
+                "ok": r.status_code < 500,
+                "requested_channel": payload.channel,
+                "effective_channel": effective_channel,
+                "used_proxy": bool(proxy_url),
+                "status_code": r.status_code,
+                "latency_ms": latency_ms,
+            }
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            return {
+                "ok": False,
+                "requested_channel": payload.channel,
+                "effective_channel": effective_channel,
+                "used_proxy": bool(proxy_url),
+                "latency_ms": latency_ms,
+                "error": str(exc),
+                "action_hint": "Check proxy host/port or local firewall rules for this channel.",
+            }
+
+    # --- Cross-Environment Path Mappings ---
+
+    @router.get("/path-mappings")
+    def list_path_mappings(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        with ctx.db.catalog_db() as conn:
+            rows = conn.execute("SELECT * FROM path_mappings ORDER BY priority ASC, id ASC").fetchall()
+        return {"items": [dict(r) for r in rows]}
+
+    @router.post("/path-mappings")
+    def upsert_path_mapping(
+        payload: PathMappingPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with ctx.db.catalog_db() as conn:
+            conn.execute(
+                "INSERT INTO path_mappings(name, source_prefix, target_prefix, desktop_smb_prefix, priority, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(name) DO UPDATE SET source_prefix=excluded.source_prefix, "
+                "target_prefix=excluded.target_prefix, desktop_smb_prefix=excluded.desktop_smb_prefix, "
+                "priority=excluded.priority, updated_at=excluded.updated_at",
+                (payload.name, payload.source_prefix, payload.target_prefix, payload.desktop_smb_prefix, payload.priority, now, now),
+            )
+        ctx.reload_path_mappings()
+        return {"ok": True, "name": payload.name}
+
+    @router.delete("/path-mappings/{mapping_id}")
+    def delete_path_mapping(
+        mapping_id: int,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        with ctx.db.catalog_db() as conn:
+            conn.execute("DELETE FROM path_mappings WHERE id = ?", (mapping_id,))
+        ctx.reload_path_mappings()
+        return {"ok": True}
+
+    # --- Libraries & Three Media Providers ---
+
+    @router.get("/libraries")
+    def list_libraries(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        with ctx.db.catalog_db() as conn:
+            rows = conn.execute("SELECT * FROM libraries ORDER BY id ASC").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            cfg = json.loads(d.pop("config_json", "{}") or "{}")
+            # Never echo api_key plaintext
+            if "api_key" in cfg and cfg["api_key"]:
+                cfg["api_key"] = "****"
+            d["config"] = cfg
+            out.append(d)
+        return {"items": out}
+
+    @router.post("/libraries")
+    def register_library(
+        payload: LibraryCreatePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        if payload.provider not in ("local", "strm", "emby", "jellyfin", "legacy_amane"):
+            raise HTTPException(status_code=400, detail="Unsupported library provider")
+        now = utc_now_iso()
+        root_path_val = (
+            canonical_source_path(payload.root_path)
+            if payload.provider in ("local", "strm")
+            else payload.root_path
+        )
+        with ctx.db.catalog_db() as conn:
+            conn.execute(
+                "INSERT INTO libraries(library_key, name, provider, root_path, read_only, writeback_enabled, config_json, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(library_key) DO UPDATE SET name=excluded.name, provider=excluded.provider, "
+                "root_path=excluded.root_path, read_only=excluded.read_only, "
+                "writeback_enabled=excluded.writeback_enabled, config_json=excluded.config_json, updated_at=excluded.updated_at",
+                (
+                    payload.library_key,
+                    payload.name,
+                    payload.provider,
+                    root_path_val,
+                    1 if payload.read_only else 0,
+                    1 if payload.writeback_enabled else 0,
+                    json.dumps(payload.config, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+        return {"ok": True, "library_key": payload.library_key}
+
+    @router.post("/libraries/{library_key}/scan")
+    def scan_library(
+        library_key: str,
+        limit: int = Query(default=0, ge=0),
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        with ctx.db.catalog_db() as conn:
+            lib = conn.execute("SELECT * FROM libraries WHERE library_key = ?", (library_key,)).fetchone()
+        if not lib:
+            raise HTTPException(status_code=404, detail="Library not found")
+        provider = lib["provider"]
+        cfg = json.loads(lib["config_json"] or "{}")
+        eff_limit = limit or ctx.settings.sandbox_limit
+
+        if provider in ("local", "strm"):
+            return ctx.local_provider.scan_library(
+                library_key, lib["root_path"], provider_name=provider, limit=eff_limit
+            )
+        if provider in ("emby", "jellyfin"):
+            return ctx.emby_provider.sync_library(
+                library_key=library_key,
+                base_url=str(cfg.get("base_url") or lib["root_path"]),
+                api_key=str(cfg.get("api_key") or ""),
+                username=str(cfg.get("username") or ""),
+                provider_name=provider,
+                limit=eff_limit,
+            )
+        if provider == "legacy_amane":
+            amane_db = Path(lib["root_path"])
+            if amane_db.is_dir():
+                amane_db = amane_db / "amane.db"
+            return ctx.legacy_provider.import_catalog(amane_db, library_key=library_key, limit=eff_limit)
+        raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
+
+    # --- Catalog Query & Batch Check ---
+
+    @router.get("/catalog/items")
+    def list_catalog_items(
+        q: str = "",
+        library_key: str = "",
+        actor: str = "",
+        tag: str = "",
+        online_only: bool = False,
+        non_standard: bool | None = None,
+        limit: int = Query(default=40, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        where = ["1=1"]
+        params: list[Any] = []
+        q_norm = norm_query(q)
+        if q_norm:
+            where.append(
+                "(avera_rel(ci.canonical_key, ?) IS NOT NULL "
+                "OR avera_rel(ci.number, ?) IS NOT NULL "
+                "OR avera_rel(ci.title, ?) IS NOT NULL "
+                "OR avera_rel(ci.actors_json, ?) IS NOT NULL "
+                "OR avera_rel(ci.tags_json, ?) IS NOT NULL "
+                "OR avera_rel(ci.studio, ?) IS NOT NULL "
+                "OR avera_rel(ci.series, ?) IS NOT NULL)"
+            )
+            params.extend([q_norm] * 7)
+        if library_key:
+            where.append("EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id = ci.id AND cs.library_key = ?)")
+            params.append(library_key)
+        if actor:
+            where.append("ci.actors_json LIKE ?")
+            params.append(f"%{actor}%")
+        if tag:
+            where.append("ci.tags_json LIKE ?")
+            params.append(f"%{tag}%")
+        if online_only:
+            where.append("EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id = ci.id AND cs.is_online = 1)")
+        if non_standard is not None:
+            where.append("ci.is_non_standard = ?")
+            params.append(1 if non_standard else 0)
+
+        clause = " AND ".join(where)
+        with ctx.db.catalog_db() as cconn:
+            total = int(
+                cconn.execute(f"SELECT COUNT(*) FROM catalog_items ci WHERE {clause}", tuple(params)).fetchone()[0]
+            )
+            rows = cconn.execute(
+                f"SELECT ci.* FROM catalog_items ci WHERE {clause} ORDER BY ci.updated_at DESC, ci.id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()
+            item_ids = [int(r["id"]) for r in rows]
+            sources_by_item: dict[int, list[dict[str, Any]]] = {}
+            if item_ids:
+                ph = ",".join("?" * len(item_ids))
+                for s in cconn.execute(
+                    f"SELECT * FROM catalog_sources WHERE item_id IN ({ph}) ORDER BY is_online DESC, id ASC",
+                    tuple(item_ids),
+                ):
+                    sources_by_item.setdefault(int(s["item_id"]), []).append(dict(s))
+
+        cks = [r["canonical_key"] for r in rows]
+        favs: set[str] = set()
+        hist_map: dict[str, dict[str, Any]] = {}
+        if cks:
+            ph = ",".join("?" * len(cks))
+            with ctx.db.user_db() as uconn:
+                favs = {
+                    r["canonical_key"]
+                    for r in uconn.execute(
+                        f"SELECT canonical_key FROM favorites WHERE user_id = ? AND canonical_key IN ({ph})",
+                        (principal.user_id, *cks),
+                    )
+                }
+                for h in uconn.execute(
+                    f"SELECT canonical_key, position, duration, finished, plays FROM history WHERE user_id = ? AND canonical_key IN ({ph})",
+                    (principal.user_id, *cks),
+                ):
+                    hist_map[h["canonical_key"]] = dict(h)
+
+        items = []
+        for r in rows:
+            iid = int(r["id"])
+            ck = r["canonical_key"]
+            srcs = sources_by_item.get(iid, [])
+            is_online = any(int(s["is_online"]) == 1 for s in srcs) if srcs else False
+            all_vtags = sorted({t for s in srcs for t in json.loads(s["version_tags_json"] or "[]")})
+            has_ext_sub = any(bool(s["has_external_sub"]) for s in srcs)
+            marks = compute_marks(all_vtags, has_external_sub=has_ext_sub)
+            scores_dict = json.loads(r["scores_json"] or "{}")
+            primary_score = 0.0
+            for skey in ("javdb", "r18dev", "javbus", "emby", "nfo", "avg"):
+                try:
+                    sv = float(scores_dict.get(skey) or 0)
+                except (TypeError, ValueError):
+                    sv = 0.0
+                if sv > 0:
+                    primary_score = round(sv, 2)
+                    break
+            urls = ctx.sign_media_urls(iid, int(srcs[0]["id"]) if srcs else None)
+            items.append({
+                "id": iid,
+                "canonical_key": ck,
+                "number": r["number"],
+                "title": r["title"],
+                "original_title": r["original_title"],
+                "actors": json.loads(r["actors_json"] or "[]"),
+                "tags": json.loads(r["tags_json"] or "[]"),
+                "studio": r["studio"],
+                "series": r["series"],
+                "release_date": r["release_date"],
+                "runtime_sec": int(r["runtime_sec"] or 0),
+                "score": primary_score,
+                "scores": scores_dict,
+                "marks": marks,
+                "locked_fields": json.loads(r["locked_fields_json"] or "[]"),
+                "is_non_standard": bool(r["is_non_standard"]),
+                "is_online": is_online,
+                "version_tags": all_vtags,
+                "source_count": len(srcs),
+                "favorite": ck in favs,
+                "history": hist_map.get(ck),
+                "has_poster": bool(r["poster_path"] or r["fanart_path"]),
+                "urls": urls,
+            })
+
+        return {"items": items, "total": total, "limit": limit, "offset": offset, "q_norm": q_norm}
+
+    @router.get("/catalog/items/{canonical_key}")
+    def get_catalog_item(
+        canonical_key: str,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        with ctx.db.catalog_db() as cconn:
+            r = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
+            if not r:
+                raise HTTPException(status_code=404, detail="Item not found")
+            srcs = [
+                dict(s)
+                for s in cconn.execute(
+                    "SELECT * FROM catalog_sources WHERE item_id = ? ORDER BY is_online DESC, id ASC",
+                    (r["id"],),
+                ).fetchall()
+            ]
+            ext_comments = [
+                dict(c)
+                for c in cconn.execute(
+                    "SELECT id, source, body, created_at FROM catalog_comments WHERE canonical_key = ? ORDER BY created_at DESC LIMIT 40",
+                    (canonical_key,),
+                ).fetchall()
+            ]
+            comp_row = cconn.execute(
+                "SELECT tier0_status, tier1_json, tier2_json, next_retry_at, updated_at FROM item_completeness WHERE item_id = ?",
+                (r["id"],),
+            ).fetchone()
+            cached_sources = [
+                str(sr["source_id"])
+                for sr in cconn.execute(
+                    "SELECT source_id FROM scrape_raw_cache WHERE canonical_key = ? ORDER BY source_id",
+                    (canonical_key,),
+                ).fetchall()
+            ]
+
+        for s in srcs:
+            s["version_tags"] = json.loads(s.pop("version_tags_json", "[]") or "[]")
+            s["media_info"] = json.loads(s.pop("media_info_json", "{}") or "{}")
+            s["desktop_smb_path"] = ctx.path_mapper.to_desktop_smb(s["file_path"])
+            s["play_direct"] = ctx.signer.signed_url(f"/api/v1/media/play/{s['id']}?mode=direct")
+            s["play_remux"] = ctx.signer.signed_url(f"/api/v1/media/play/{s['id']}?mode=remux")
+
+        with ctx.db.user_db() as uconn:
+            fav = uconn.execute(
+                "SELECT 1 FROM favorites WHERE user_id = ? AND canonical_key = ?",
+                (principal.user_id, canonical_key),
+            ).fetchone()
+            hist = uconn.execute(
+                "SELECT position, duration, played_at, client_ts, finished, plays FROM history WHERE user_id = ? AND canonical_key = ?",
+                (principal.user_id, canonical_key),
+            ).fetchone()
+            rating = uconn.execute(
+                "SELECT score FROM user_ratings WHERE user_id = ? AND canonical_key = ?",
+                (principal.user_id, canonical_key),
+            ).fetchone()
+            my_comments = [
+                {**dict(c), "mine": True}
+                for c in uconn.execute(
+                    "SELECT id, body, created_at, updated_at FROM user_comments WHERE user_id = ? AND canonical_key = ? ORDER BY id DESC",
+                    (principal.user_id, canonical_key),
+                ).fetchall()
+            ]
+            annos = [
+                dict(a)
+                for a in uconn.execute(
+                    "SELECT id, file_key, t_ms, body, created_at FROM annotations WHERE user_id = ? AND canonical_key = ? ORDER BY t_ms ASC",
+                    (principal.user_id, canonical_key),
+                ).fetchall()
+            ]
+            palette = uconn.execute(
+                "SELECT dominant, secondary, muted_bg, glow, on_dominant FROM media_palettes WHERE canonical_key = ?",
+                (canonical_key,),
+            ).fetchone()
+
+        all_vtags = sorted({t for s in srcs for t in s["version_tags"]})
+        marks = compute_marks(all_vtags, has_external_sub=any(bool(s.get("has_external_sub")) for s in srcs))
+        return {
+            "id": int(r["id"]),
+            "canonical_key": canonical_key,
+            "number": r["number"],
+            "title": r["title"],
+            "original_title": r["original_title"],
+            "plot": r["plot"],
+            "actors": json.loads(r["actors_json"] or "[]"),
+            "tags": json.loads(r["tags_json"] or "[]"),
+            "studio": r["studio"],
+            "series": r["series"],
+            "publisher": r["publisher"],
+            "director": r["director"],
+            "release_date": r["release_date"],
+            "runtime_sec": int(r["runtime_sec"] or 0),
+            "scores": json.loads(r["scores_json"] or "{}"),
+            "extrafanart": json.loads(r["extrafanart_json"] or "[]"),
+            "poster_path": r["poster_path"],
+            "fanart_path": r["fanart_path"],
+            "marks": marks,
+            "locked_fields": json.loads(r["locked_fields_json"] or "[]"),
+            "is_non_standard": bool(r["is_non_standard"]),
+            "completeness": (
+                {
+                    "tier0": comp_row["tier0_status"],
+                    "tier1": json.loads(comp_row["tier1_json"] or "{}"),
+                    "tier2": json.loads(comp_row["tier2_json"] or "{}"),
+                    "updated_at": comp_row["updated_at"],
+                }
+                if comp_row
+                else None
+            ),
+            "scrape_sources": cached_sources,
+            "trailers": json.loads(r["trailer_urls_json"] or "[]") if ctx.settings.trailers_enabled else [],
+            "sources": srcs,
+            "favorite": bool(fav),
+            "rating": int(rating["score"]) if rating else 0,
+            "history": dict(hist) if hist else None,
+            "comments": my_comments + ext_comments,
+            "annotations": annos,
+            "palette": dict(palette) if palette else None,
+            "urls": ctx.sign_media_urls(int(r["id"]), int(srcs[0]["id"]) if srcs else None),
+        }
+
+    @router.post("/catalog/check-batch")
+    def catalog_check_batch(
+        payload: CheckBatchPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Fast batch ownership/status lookup for userscript & subscription pool."""
+        results: dict[str, dict[str, Any]] = {}
+        cks = [normalize_number(n) or n.strip().upper() for n in payload.numbers if n and n.strip()]
+        if not cks:
+            return {"results": results}
+
+        ph = ",".join("?" * len(cks))
+        with ctx.db.catalog_db() as cconn:
+            owned_rows = cconn.execute(
+                f"SELECT id, canonical_key FROM catalog_items WHERE canonical_key IN ({ph})", tuple(cks)
+            ).fetchall()
+            owned_ids = {r["canonical_key"]: int(r["id"]) for r in owned_rows}
+            vtags_by_ck: dict[str, list[str]] = {}
+            if owned_ids:
+                iph = ",".join("?" * len(owned_ids))
+                id_to_ck = {v: k for k, v in owned_ids.items()}
+                for s in cconn.execute(
+                    f"SELECT item_id, version_tags_json, is_online FROM catalog_sources WHERE item_id IN ({iph})",
+                    tuple(owned_ids.values()),
+                ):
+                    ck = id_to_ck[int(s["item_id"])]
+                    vtags_by_ck.setdefault(ck, []).extend(json.loads(s["version_tags_json"] or "[]"))
+
+        with ctx.db.user_db() as uconn:
+            tombs = {
+                r["canonical_key"]
+                for r in uconn.execute(
+                    f"SELECT canonical_key FROM tombstone_ledger WHERE user_id = ? AND canonical_key IN ({ph})",
+                    (principal.user_id, *cks),
+                )
+            }
+            pool = {
+                r["canonical_key"]: r["decision"]
+                for r in uconn.execute(
+                    f"SELECT canonical_key, decision FROM subscription_pool_items WHERE user_id = ? AND canonical_key IN ({ph})",
+                    (principal.user_id, *cks),
+                )
+            }
+
+        for ck in cks:
+            if ck in owned_ids:
+                status = "owned"
+            elif ck in tombs:
+                status = "tombstoned"
+            elif ck in pool:
+                status = f"pool:{pool[ck]}"
+            else:
+                status = "missing"
+            results[ck] = {
+                "canonical_key": ck,
+                "status": status,
+                "item_id": owned_ids.get(ck),
+                "version_tags": sorted(set(vtags_by_ck.get(ck, []))),
+            }
+        return {"results": results}
+
+    # --- User Memory Mutations ---
+
+    @router.put("/user/favorites/{canonical_key}")
+    def add_favorite(
+        canonical_key: str,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        with ctx.db.user_db() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO favorites(user_id, canonical_key, created_at) VALUES(?,?,?)",
+                (principal.user_id, canonical_key, utc_now_iso()),
+            )
+            total = int(conn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (principal.user_id,)).fetchone()[0])
+        return {"ok": True, "favorite": True, "total": total}
+
+    @router.delete("/user/favorites/{canonical_key}")
+    def remove_favorite(
+        canonical_key: str,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        with ctx.db.user_db() as conn:
+            conn.execute(
+                "DELETE FROM favorites WHERE user_id = ? AND canonical_key = ?",
+                (principal.user_id, canonical_key),
+            )
+            total = int(conn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (principal.user_id,)).fetchone()[0])
+        return {"ok": True, "favorite": False, "total": total}
+
+    @router.post("/user/history")
+    def upsert_history(
+        payload: HistoryUpsertPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        pos = max(0.0, payload.position)
+        dur = max(0.0, payload.duration)
+        finished = 1 if (payload.finished or (dur > 0 and pos >= dur * FINISH_RATIO)) else 0
+        if not finished and pos < 5.0:
+            return {"ok": True, "skipped": True}
+        now = utc_now_iso()
+        cts = payload.client_ts if payload.client_ts > 0 else time.time()
+        with ctx.db.user_db() as conn:
+            existing = conn.execute(
+                "SELECT position, duration, played_at, client_ts, finished, plays FROM history "
+                "WHERE user_id = ? AND canonical_key = ?",
+                (principal.user_id, payload.canonical_key),
+            ).fetchone()
+            # Protect against stale device clobbering newer client_ts progress
+            if existing and float(existing["client_ts"] or 0) > cts:
+                return {
+                    "ok": True,
+                    "stale_ignored": True,
+                    "position": existing["position"],
+                    "duration": existing["duration"],
+                    "finished": bool(existing["finished"]),
+                }
+            conn.execute(
+                "INSERT INTO history(user_id, canonical_key, position, duration, played_at, client_ts, finished, plays) "
+                "VALUES(?,?,?,?,?,?,?,1) "
+                "ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
+                "position=excluded.position, duration=excluded.duration, played_at=excluded.played_at, "
+                "client_ts=MAX(history.client_ts, excluded.client_ts), "
+                "finished=MAX(history.finished, excluded.finished), "
+                "plays=history.plays + (CASE WHEN julianday(excluded.played_at) - julianday(history.played_at) >= 0.020833 THEN 1 ELSE 0 END)",
+                (principal.user_id, payload.canonical_key, pos, dur, now, cts, finished),
+            )
+            row = conn.execute(
+                "SELECT position, duration, finished, plays FROM history WHERE user_id = ? AND canonical_key = ?",
+                (principal.user_id, payload.canonical_key),
+            ).fetchone()
+        return {
+            "ok": True,
+            "position": row["position"],
+            "duration": row["duration"],
+            "finished": bool(row["finished"]),
+            "plays": int(row["plays"]),
+        }
+
+    @router.put("/user/ratings/{canonical_key}")
+    def set_rating(
+        canonical_key: str,
+        payload: RatingPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        with ctx.db.user_db() as conn:
+            if payload.score == 0:
+                conn.execute(
+                    "DELETE FROM user_ratings WHERE user_id = ? AND canonical_key = ?",
+                    (principal.user_id, canonical_key),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO user_ratings(user_id, canonical_key, score, updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(user_id, canonical_key) DO UPDATE SET score=excluded.score, updated_at=excluded.updated_at",
+                    (principal.user_id, canonical_key, payload.score, utc_now_iso()),
+                )
+        return {"ok": True, "score": payload.score}
+
+    @router.put("/user/meta-override/{canonical_key}")
+    def put_meta_override(
+        canonical_key: str,
+        payload: MetaOverridePayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Manual metadata edit: persists override AND automatically locks edited fields in catalog_items."""
+        now = utc_now_iso()
+        with ctx.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR REPLACE INTO meta_override(user_id, canonical_key, fields_json, cover, updated_at) "
+                "VALUES(?,?,?,?,?)",
+                (principal.user_id, canonical_key, json.dumps(payload.fields, ensure_ascii=False), payload.cover, now),
+            )
+        locks = set(payload.fields.keys())
+        if payload.cover:
+            locks.add("poster")
+        with ctx.db.catalog_db() as cconn:
+            row = cconn.execute(
+                "SELECT id, locked_fields_json FROM catalog_items WHERE canonical_key = ?", (canonical_key,)
+            ).fetchone()
+            if row:
+                cur_locks = set(json.loads(row["locked_fields_json"] or "[]"))
+                merged = sorted(cur_locks | locks)
+                updates: dict[str, Any] = {
+                    "locked_fields_json": json.dumps(merged, ensure_ascii=False),
+                    "updated_at": now,
+                }
+                col_map = {"title": "title", "plot": "plot", "studio": "studio", "series": "series", "release_date": "release_date"}
+                for fk, col in col_map.items():
+                    if fk in payload.fields:
+                        updates[col] = str(payload.fields[fk])
+                if "actors" in payload.fields and isinstance(payload.fields["actors"], list):
+                    updates["actors_json"] = json.dumps(payload.fields["actors"], ensure_ascii=False)
+                if "tags" in payload.fields and isinstance(payload.fields["tags"], list):
+                    updates["tags_json"] = json.dumps(payload.fields["tags"], ensure_ascii=False)
+                if payload.cover:
+                    updates["poster_path"] = payload.cover
+                set_sql = ", ".join(f"{k} = ?" for k in updates)
+                cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), row["id"]))
+        return {"ok": True, "canonical_key": canonical_key, "locked_fields": sorted(locks)}
+
+    # --- Media Playback (Direct Play + Web Direct Stream Remux) & Multi-level WebP Thumbnails ---
+
+    def _authorize_media(request: Request, resource_path: str, exp: int, sig: str, ctx: AppContext) -> None:
+        if exp > 0 and sig:
+            if ctx.signer.verify(resource_path, exp, sig):
+                return
+            raise HTTPException(status_code=403, detail="Media URL signature expired or invalid")
+        ctx.auth.authenticate_request(request, enforce_csrf=False)
+
+    @router.get("/media/play/{source_id}")
+    @router.head("/media/play/{source_id}", include_in_schema=False)
+    def play_media(
+        source_id: int,
+        request: Request,
+        mode: str = Query(default="direct"),
+        start: float = Query(default=0.0, ge=0.0),
+        exp: int = Query(default=0),
+        sig: str = Query(default=""),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        resource_path = f"/api/v1/media/play/{source_id}?mode={mode}"
+        _authorize_media(request, resource_path, exp, sig, ctx)
+        with ctx.db.catalog_db() as cconn:
+            src = cconn.execute("SELECT * FROM catalog_sources WHERE id = ?", (source_id,)).fetchone()
+        if not src:
+            raise HTTPException(status_code=404, detail="Media source not found")
+        if int(src["is_online"]) == 0:
+            raise HTTPException(status_code=404, detail="Media source is currently offline (cold drive unmounted)")
+        file_path = ctx.resolve_local_media_path(src["file_path"])
+        if mode == "remux":
+            return web_remux_response(file_path, request, start_sec=start)
+        return direct_play_response(file_path, request)
+
+    @router.get("/media/thumb/{item_id}")
+    def get_thumbnail(
+        item_id: int,
+        request: Request,
+        tier: str = Query(default="thumb_md"),
+        v: int = Query(default=THUMB_ASSET_VERSION),
+        exp: int = Query(default=0),
+        sig: str = Query(default=""),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        resource_path = f"/api/v1/media/thumb/{item_id}?tier={tier}&v={v}"
+        _authorize_media(request, resource_path, exp, sig, ctx)
+        with ctx.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Item not found")
+        raw_img = row["poster_path"] or row["fanart_path"]
+        if not raw_img:
+            raise HTTPException(status_code=404, detail="No poster image available")
+        img_path = ctx.resolve_local_media_path(raw_img)
+        if not img_path.is_file():
+            raise HTTPException(status_code=404, detail="Poster image file not found locally")
+        rendered = ctx.thumbs.get_or_create(img_path, tier=tier)
+        if v == THUMB_ASSET_VERSION and request.headers.get("if-none-match") == rendered.etag:
+            return Response(status_code=304, headers={"ETag": rendered.etag, "Cache-Control": "private, max-age=86400"})
+        return FileResponse(
+            path=rendered.path,
+            media_type=rendered.media_type,
+            headers={
+                "ETag": rendered.etag,
+                "X-AVera-Asset-Version": str(THUMB_ASSET_VERSION),
+                "Cache-Control": "private, max-age=86400" if v == THUMB_ASSET_VERSION else "no-cache",
+            },
+        )
+
+    @router.post("/cast/link")
+    def create_cast_link(
+        payload: CastLinkPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        with ctx.db.catalog_db() as cconn:
+            item = cconn.execute(
+                "SELECT id FROM catalog_items WHERE canonical_key = ?", (payload.canonical_key,)
+            ).fetchone()
+            if not item:
+                raise HTTPException(status_code=404, detail="Item not found")
+            if payload.source_id:
+                src = cconn.execute("SELECT id FROM catalog_sources WHERE id = ?", (payload.source_id,)).fetchone()
+            else:
+                src = cconn.execute(
+                    "SELECT id FROM catalog_sources WHERE item_id = ? AND is_online = 1 ORDER BY id ASC LIMIT 1",
+                    (item["id"],),
+                ).fetchone()
+        if not src:
+            raise HTTPException(status_code=404, detail="No online source available for cast")
+        ttl = max(60, min(payload.ttl_sec, 86400))
+        direct_url = ctx.signer.signed_url(f"/api/v1/media/play/{src['id']}?mode=direct", ttl_sec=ttl)
+        remux_url = ctx.signer.signed_url(f"/api/v1/media/play/{src['id']}?mode=remux", ttl_sec=ttl)
+        token = secrets.token_hex(16)
+        now_dt = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        exp_iso = (now_dt + dt.timedelta(seconds=ttl)).isoformat().replace("+00:00", "Z")
+        with ctx.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO cast_tokens(token, user_id, canonical_key, created_at, expires_at) VALUES(?,?,?,?,?)",
+                (token, principal.user_id, payload.canonical_key, now_dt.isoformat().replace("+00:00", "Z"), exp_iso),
+            )
+        return {"ok": True, "cast_token": token, "expires_at": exp_iso, "direct_url": direct_url, "remux_url": remux_url}
+
+    # --- Lossless Legacy Amane Migration Wizard API (Admin) ---
+
+    def _resolve_mig_paths(payload: MigrationPayload) -> tuple[Path, Path | None, Path | None, Path | None]:
+        legacy_p = Path(payload.legacy_dir.strip())
+        if not payload.legacy_dir.strip() or not legacy_p.exists():
+            raise HTTPException(
+                status_code=400,
+                detail="找不到旧版 Amane 主库目录（AMANE_DATA），请检查路径是否存在并可读。",
+            )
+        legacy_user_p: Path | None = None
+        if payload.legacy_user_dir.strip():
+            legacy_user_p = Path(payload.legacy_user_dir.strip())
+            if not legacy_user_p.exists():
+                raise HTTPException(
+                    status_code=400,
+                    detail="找不到旧版 amane-user 观影数据目录（DATA_DIR），请检查路径是否存在并可读。",
+                )
+        user_db_p = Path(payload.user_db_path.strip()) if payload.user_db_path.strip() else None
+        trans_db_p = Path(payload.translations_db_path.strip()) if payload.translations_db_path.strip() else None
+        return legacy_p, legacy_user_p, user_db_p, trans_db_p
+
+    @router.post("/migration/dry-run")
+    def migration_dry_run(
+        payload: MigrationPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        legacy_p, legacy_user_p, user_db_p, trans_db_p = _resolve_mig_paths(payload)
+        return ctx.migration.dry_run(
+            legacy_p,
+            legacy_user_dir=legacy_user_p,
+            user_db_path=user_db_p,
+            translations_db_path=trans_db_p,
+        )
+
+    @router.post("/migration/run")
+    def migration_run(
+        payload: MigrationPayload,
+        admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        legacy_p, legacy_user_p, user_db_p, trans_db_p = _resolve_mig_paths(payload)
+        return ctx.migration.migrate(
+            legacy_p,
+            legacy_user_dir=legacy_user_p,
+            user_db_path=user_db_p,
+            translations_db_path=trans_db_p,
+            incremental=False,
+            link_mode=payload.link_mode,
+            user_id=admin.user_id,
+        )
+
+    @router.post("/migration/incremental")
+    def migration_incremental(
+        payload: MigrationPayload,
+        admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        legacy_p, legacy_user_p, user_db_p, trans_db_p = _resolve_mig_paths(payload)
+        return ctx.migration.migrate(
+            legacy_p,
+            legacy_user_dir=legacy_user_p,
+            user_db_path=user_db_p,
+            translations_db_path=trans_db_p,
+            incremental=True,
+            link_mode=payload.link_mode,
+            user_id=admin.user_id,
+        )
+
+    # --- Backup, Portable Restore & Housekeeping (Admin) ---
+
+    @router.get("/backup/list")
+    def backup_list(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"items": ctx.backup.list_backups()}
+
+    @router.post("/backup/hot")
+    def backup_hot(
+        note: str = "",
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.backup.create_hot_backup(kind="manual", note=note)
+
+    @router.get("/backup/export")
+    def backup_export(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.backup.export_portable(user_id=principal.user_id)
+
+    @router.post("/backup/import")
+    def backup_import(
+        payload: BackupImportPayload,
+        admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.backup.import_portable(
+            {"items": payload.items, "tombstones": payload.tombstones},
+            mode=payload.mode,
+            dry_run=payload.dry_run,
+            kinds=set(payload.kinds),
+            user_id=admin.user_id,
+        )
+
+    @router.get("/backup/rollback-info")
+    def backup_rollback_info(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.backup.latest_rollback_info()
+
+    @router.post("/backup/rollback")
+    def backup_rollback(
+        admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.backup.rollback_last_import(user_id=admin.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/housekeeping/run")
+    def housekeeping_run(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.housekeeping.run_all()
+
+    return router

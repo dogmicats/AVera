@@ -1,0 +1,263 @@
+{
+  "schema_version": 1,
+  "pack_name": "avera-official-default",
+  "version": "2026.12.09.1",
+  "sources": {
+    "javdb": {
+      "enabled": true,
+      "tier": 0,
+      "domains": ["https://javdb.com"],
+      "channel": "scraper_proxy",
+      "label": "JavDB（综合/中文/评分/FC2）"
+    },
+    "javbus": {
+      "enabled": true,
+      "tier": 0,
+      "domains": ["https://www.javbus.com", "https://www.busjav.blog"],
+      "channel": "scraper_proxy",
+      "exclude_regex": "^FC2-",
+      "label": "JavBus（有码/无码/高清图）"
+    },
+    "jav321": {
+      "enabled": true,
+      "tier": 0,
+      "domains": ["https://www.jav321.com"],
+      "channel": "scraper_proxy",
+      "exclude_regex": "^(FC2-|\\d{6}[-_]\\d{2,3}|1PONDO|CARIB|10MUSUME|PACO|MURAMURA|HEYZO|N\\d{4}|K\\d{4})",
+      "label": "Jav321（官方/素人SIRO/LUXU）"
+    },
+    "r18dev": {
+      "enabled": true,
+      "tier": 0,
+      "domains": ["https://r18.dev"],
+      "channel": "scraper_proxy",
+      "exclude_regex": "^(FC2-|\\d{6}[-_]\\d{2,3}|1PONDO|CARIB|10MUSUME|PACO|MURAMURA|HEYZO|N\\d{4}|K\\d{4})",
+      "label": "R18.dev（结构化JSON）"
+    },
+    "javtrailers": {
+      "enabled": true,
+      "tier": 1,
+      "domains": ["https://javtrailers.com"],
+      "channel": "scraper_proxy",
+      "exclude_regex": "^(FC2-|\\d{6}[-_]\\d{2,3}|1PONDO|CARIB|10MUSUME|PACO|MURAMURA|HEYZO)",
+      "label": "JavTrailers（备源/预告片）"
+    },
+    "mgstage": {
+      "enabled": true,
+      "tier": 1,
+      "domains": ["https://www.mgstage.com"],
+      "route_prefixes": ["SIRO", "259LUXU", "200GANA", "300MIUM", "300MAAN", "261ARA", "300NTK", "230OREC", "ABP", "ABW", "ABF", "CHN", "SGA"],
+      "channel": "site_proxy",
+      "label": "MGStage（素人/蚊香社 · 站点独立出口）"
+    },
+    "giga": {
+      "enabled": true,
+      "tier": 2,
+      "domains": ["https://www.giga-web.jp"],
+      "route_prefixes": ["GIGA", "THP", "GIGP", "SPSG", "GRET", "GHKR", "GHKO", "GHKP", "GHPM", "GHTK", "GINE", "GIRO", "GRED", "GSAD", "GTJ", "GVRD", "ZMAR", "TBSS", "ZEAA", "TBB"],
+      "channel": "scraper_proxy",
+      "label": "GIGA 官网（Tier 2 厂牌精准路由）"
+    },
+    "fc2_market": {
+      "enabled": true,
+      "tier": 0,
+      "domains": ["https://adult.contents.fc2.com"],
+      "route_regex": "^FC2-",
+      "channel": "scraper_proxy",
+      "label": "FC2 官方市场（FC2 专源）"
+    },
+    "fc2ppvdb": {
+      "enabled": true,
+      "tier": 1,
+      "domains": ["https://fc2ppvdb.com"],
+      "route_regex": "^FC2-",
+      "channel": "scraper_proxy",
+      "label": "FC2PPVDB（FC2 演员与标签补全）"
+    },
+    "1pondo": {
+      "enabled": true,
+      "tier": 0,
+      "domains": ["https://www.1pondo.tv"],
+      "route_regex": "^(1PONDO-\\d{6}[-_]\\d{3}|\\d{6}_\\d{3})$",
+      "channel": "scraper_proxy",
+      "label": "一本道 1Pondo（无码官方JSON）"
+    },
+    "10musume": {
+      "enabled": true,
+      "tier": 0,
+      "domains": ["https://www.10musume.com"],
+      "route_regex": "^(10MUSUME-\\d{6}[-_]\\d{2}|\\d{6}_\\d{2})$",
+      "channel": "scraper_proxy",
+      "label": "天然むすめ 10musume（无码官方JSON）"
+    },
+    "pacopacomama": {
+      "enabled": true,
+      "tier": 0,
+      "domains": ["https://www.pacopacomama.com"],
+      "route_regex": "^(PACO-\\d{6}[-_]\\d{3}|\\d{6}_\\d{3})$",
+      "channel": "scraper_proxy",
+      "label": "Pacopacomama（无码官方JSON）"
+    },
+    "muramura": {
+      "enabled": true,
+      "tier": 0,
+      "domains": ["https://www.muramura.tv"],
+      "route_regex": "^(MURAMURA-\\d{6}[-_]\\d{3}|\\d{6}_\\d{3})$",
+      "channel": "scraper_proxy",
+      "label": "Muramura（无码官方JSON）"
+    },
+    "caribbeancom": {
+      "enabled": true,
+      "tier": 0,
+      "domains": ["https://www.caribbeancom.com"],
+      "route_regex": "^(CARIB-)?\\d{6}-\\d{3}$",
+      "channel": "scraper_proxy",
+      "label": "加勒比 Caribbeancom（无码官网）"
+    },
+    "tokyo_hot": {
+      "enabled": true,
+      "tier": 0,
+      "domains": ["https://my.tokyo-hot.com"],
+      "route_regex": "^(TOKYOHOT-)?[NK]\\d{4}$",
+      "channel": "scraper_proxy",
+      "label": "Tokyo-Hot 东热（无码官网）"
+    },
+    "heyzo": {
+      "enabled": true,
+      "tier": 0,
+      "domains": ["https://www.heyzo.com"],
+      "route_regex": "^HEYZO-\\d{3,5}$",
+      "channel": "scraper_proxy",
+      "label": "Heyzo（无码官网）"
+    },
+    "metatube": {
+      "enabled": false,
+      "tier": 0,
+      "domains": [],
+      "channel": "local_direct",
+      "label": "MetaTube 自建加速插件（可选）"
+    }
+  },
+  "field_priority": {
+    "title": ["javdb", "javbus", "r18dev", "jav321", "fc2_market", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "giga", "mgstage", "javtrailers", "metatube"],
+    "original_title": ["r18dev", "jav321", "javbus", "giga", "1pondo", "caribbeancom", "10musume", "fc2_market", "tokyo_hot", "heyzo", "javdb", "metatube"],
+    "plot": ["javdb", "r18dev", "jav321", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "tokyo_hot", "heyzo", "fc2_market", "javbus", "mgstage", "metatube"],
+    "actors": ["r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "giga", "jav321", "fc2ppvdb", "fc2_market", "mgstage", "metatube"],
+    "studio": ["r18dev", "javbus", "javdb", "giga", "jav321", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "fc2_market", "mgstage", "metatube"],
+    "series": ["r18dev", "javbus", "javdb", "giga", "1pondo", "caribbeancom", "10musume", "jav321", "metatube"],
+    "publisher": ["r18dev", "javbus", "javdb", "giga", "jav321", "metatube"],
+    "director": ["r18dev", "javbus", "javdb", "giga", "jav321", "metatube"],
+    "release_date": ["r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "fc2_market", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
+    "runtime_sec": ["r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "tokyo_hot", "heyzo", "jav321", "fc2_market", "mgstage", "metatube"],
+    "poster_url": ["javdb", "javbus", "r18dev", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "giga", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
+    "fanart_url": ["javbus", "r18dev", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "giga", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
+    "extrafanart": ["giga", "r18dev", "javbus", "javdb", "jav321", "1pondo", "caribbeancom", "fc2_market", "metatube"],
+    "tags": ["javdb", "javbus", "r18dev", "giga", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "fc2ppvdb", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
+    "community_score": ["javdb", "r18dev", "jav321"],
+    "giga_tags": ["giga"],
+    "trailer_urls": ["javdb", "r18dev", "giga", "1pondo", "caribbeancom", "javbus", "javtrailers"]
+  },
+  "compilation_prefixes": [
+    "OFJE", "MIZD", "IDBD", "BBAN", "KAVR", "MDBK", "PBD", "CADV", "REBD", "BEST"
+  ],
+  "actor_aliases": {
+    "三上悠亚": ["三上悠亜", "三上悠亞", "Yua Mikami", "みかみゆあ", "鬼头桃菜", "鬼頭桃菜"],
+    "桥本有菜": ["橋本ありな", "新ありな", "Arina Hashimoto", "Arina Arata", "新有菜", "橋本有菜"],
+    "河北彩伽": ["河北彩花", "Saika Kawakita", "かわきたさいか"],
+    "石川澪": ["Mio Ishikawa", "いしかわみお"],
+    "枫花恋": ["楓カレン", "楓花戀", "Karen Kaede", "田中レモン", "田中柠檬", "田中檸檬"],
+    "相泽南": ["相沢みなみ", "相澤南", "Minami Aizawa"],
+    "明里䌷": ["明里つむぎ", "明里紬", "Tsumugi Akari"],
+    "深田咏美": ["深田えいみ", "深田詠美", "Eimi Fukada", "天海心", "天海こころ"],
+    "桃乃木香奈": ["桃乃木かな", "Kana Momonogi"],
+    "波多野结衣": ["波多野結衣", "Yui Hatano"],
+    "葵司": ["葵つかさ", "Tsukasa Aoi", "葵司"],
+    "凉森玲梦": ["涼森れむ", "涼森玲夢", "Remu Suzumori"],
+    "小宵虎南": ["小宵こなん", "Konan Koyoi"],
+    "樱空桃": ["桜空もも", "櫻空桃", "Momo Sakura"],
+    "伊藤舞雪": ["Mayuki Ito", "いとうまゆき"],
+    "山手梨爱": ["山手梨愛", "Ria Yamate"],
+    "八木奈奈": ["八木奈々", "八木奈奈", "Nana Yagi"],
+    "濑户环奈": ["瀬戸環奈", "瀨戶環奈", "Kanna Seto"],
+    "天使萌": ["天使もえ", "Moe Amatsuka"],
+    "本乡爱": ["本郷愛", "二階堂夢", "二阶堂梦", "Ai Hongo", "Yume Nikaido"],
+    "凪光": ["凪ひかる", "有栖花あか", "有栖花绯", "汐世", "Hikaru Nagi"],
+    "七泽美亚": ["七沢みあ", "七澤美亞", "Mia Nanasawa"],
+    "松本一香": ["松本いちか", "Ichika Matsumoto"],
+    "白桃华": ["白桃はな", "Hana Shirato"],
+    "篠田优": ["篠田ゆう", "篠田優", "Yu Shinoda"],
+    "明日花绮罗": ["明日花キララ", "明日花綺羅", "Kirara Asuka"],
+    "吉泽明步": ["吉沢明歩", "吉澤明步", "Akiho Yoshizawa"],
+    "弥生美月": ["弥生みづき", "彌生美月", "Mizuki Yayoi"],
+    "新村晶": ["新村あかり", "Akari Niimura"],
+    "乙爱丽丝": ["乙アリス", "乙愛麗絲", "Alice Otsu"],
+    "沙月芽衣": ["沙月芽衣", "Mei Satsuki"],
+    "今田美玲": ["今田美玲", "Mirei Imada"],
+    "村上琴乃": ["村上ことの", "Kotono Murakami"],
+    "永泽真央美": ["永沢まおみ", "Maomi Nagasawa"]
+  },
+  "tag_noise": [
+    "ハイビジョン", "独占配信", "4K", "HD", "FHD", "1080P", "720P", "60FPS", "VIP",
+    "デジタルモザイク", "SAMPLE", "サンプル動画", "配信専用", "高画质", "高畫質",
+    "ストリーミング対応", "オリジナル動画", "AV女優", "無碼破解", "無碼流出",
+    "薄馬賽克", "高清", "蓝光", "藍光", "中文字幕", "中文字幕版", "VR", "8K"
+  ],
+  "tag_synonyms": {
+    "単体作品": "单体作品",
+    "單體作品": "单体作品",
+    "ドラマ": "剧情",
+    "劇情": "剧情",
+    "女子校生": "学生",
+    "女子大生": "大学生",
+    "制服": "制服",
+    "眼鏡": "眼镜",
+    "メガネ": "眼镜",
+    "OL": "职场",
+    "オフィス": "职场",
+    "人妻": "人妻",
+    "熟女/人妻": "人妻",
+    "寝取り・寝取られ・NTR": "NTR",
+    "寝取": "NTR",
+    "癡女": "痴女",
+    "痴女": "痴女",
+    "蕩婦": "痴女",
+    "淫亂真實": "淫乱真实",
+    "女教師": "女教师",
+    "美少女": "美少女",
+    "巨乳": "巨乳",
+    "美乳": "美乳",
+    "スレンダー": "纤细",
+    "苗條": "纤细",
+    "美脚": "美腿",
+    "美腿": "美腿",
+    "美尻": "美臀",
+    "パンスト": "丝袜",
+    "絲襪": "丝袜",
+    "黒パンスト": "黑丝",
+    "中出し": "中出",
+    "中出": "中出",
+    "潮吹き": "潮吹",
+    "潮吹": "潮吹",
+    "パイパン": "白虎",
+    "ハメ撮り": "自拍",
+    "素人": "素人",
+    "長身": "高挑",
+    "口内発射": "口爆",
+    "手コキ": "手交",
+    "フェラ": "口交",
+    "クンニ": "舔阴",
+    "生ハメ": "无套",
+    "パイズリ": "乳交",
+    "浴衣・着物": "和服",
+    "触手": "触手",
+    "電撃責め": "电击",
+    "スーツ破壊": "战衣破坏",
+    "アクション陥落": "战斗堕落",
+    "全裸マスクオン": "面罩战损",
+    "エナメルブーツ": "漆皮长靴",
+    "快楽堕ち": "快乐堕落"
+  },
+  "placeholder_image_patterns": [
+    "now_printing", "nowprinting", "noimage", "no_image", "placeholder", "coming_soon", "logo_giga"
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AVera Plugin Manifest",
+  "type": "object",
+  "required": ["id", "name", "version", "slot", "entrypoint"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$" },
+    "name": { "type": "string", "minLength": 1 },
+    "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+" },
+    "slot": {
+      "type": "string",
+      "enum": ["Sources", "Scrapers", "Enrichers", "Actions", "Automations", "Themes & Widgets"]
+    },
+    "entrypoint": { "type": "string" },
+    "config_schema": { "type": "object" },
+    "action_mounts": { "type": "array", "items": { "type": "string" } }
+  }
+}

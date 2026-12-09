@@ -1,0 +1,302 @@
+"""Shared catalog upsert helpers respecting locked_fields and offline ghost retention."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from server.db.connection import utc_now_iso
+
+# Authoritative display order for unified server-side marks (DESIGN_UI_RULES.md §2.2)
+MARK_ORDER: tuple[str, ...] = ("无码", "破解", "流出", "中字", "4K")
+
+
+def canonical_source_path(raw: str | Path) -> str:
+    """Canonical path string shared by LocalDirProvider & LegacyAmaneProvider.
+
+    Guarantees identical `file_path` and `external_id` across Windows and POSIX so
+    promoted legacy files match LocalDirProvider scans 1:1 with zero duplicates.
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    s = s.replace("\\", "/")
+    if s.startswith("//"):
+        s = "//" + re.sub(r"/+", "/", s[2:])
+    else:
+        s = re.sub(r"/+", "/", s)
+    if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
+        s = s[0].upper() + s[1:]
+    if len(s) > 1 and s.endswith("/") and not (len(s) == 3 and s[1] == ":"):
+        s = s.rstrip("/")
+    return s
+
+
+def compute_marks(version_tags: list[str] | set[str], has_external_sub: bool = False) -> list[str]:
+    """Single source of truth for item/card marks across ALL endpoints and clients."""
+    raw = {str(t or "").strip() for t in version_tags if t}
+    normalized: set[str] = set()
+    for t in raw:
+        if t in ("无码", "UNCENSORED"):
+            normalized.add("无码")
+        elif t in ("破解", "CRACKED"):
+            normalized.add("破解")
+        elif t in ("流出", "无码流出", "LEAKED"):
+            normalized.add("流出")
+        elif t in ("中字", "SUB"):
+            normalized.add("中字")
+        elif t.upper() == "4K":
+            normalized.add("4K")
+    if has_external_sub:
+        normalized.add("中字")
+    return [m for m in MARK_ORDER if m in normalized]
+
+
+def upsert_catalog_item(
+    conn: sqlite3.Connection,
+    *,
+    canonical_key: str,
+    number: str = "",
+    title: str = "",
+    original_title: str = "",
+    plot: str = "",
+    actors: list[str] | None = None,
+    tags: list[str] | None = None,
+    studio: str = "",
+    series: str = "",
+    publisher: str = "",
+    director: str = "",
+    release_date: str = "",
+    runtime_sec: int = 0,
+    content_type: str = "",
+    poster_path: str = "",
+    fanart_path: str = "",
+    extrafanart: list[str] | None = None,
+    scores: dict[str, Any] | None = None,
+    trailer_urls: list[str] | None = None,
+    is_non_standard: bool = False,
+    legacy_metadata_id: int | None = None,
+) -> int:
+    """Insert or update a catalog_items row without overwriting any locked_fields."""
+    now = utc_now_iso()
+    existing = conn.execute(
+        "SELECT * FROM catalog_items WHERE canonical_key = ?", (canonical_key,)
+    ).fetchone()
+
+    incoming = {
+        "number": number or canonical_key,
+        "title": title,
+        "original_title": original_title,
+        "plot": plot,
+        "actors_json": json.dumps(actors or [], ensure_ascii=False),
+        "tags_json": json.dumps(tags or [], ensure_ascii=False),
+        "studio": studio,
+        "series": series,
+        "publisher": publisher,
+        "director": director,
+        "release_date": release_date,
+        "runtime_sec": int(runtime_sec or 0),
+        "content_type": content_type,
+        "poster_path": poster_path,
+        "fanart_path": fanart_path,
+        "extrafanart_json": json.dumps(extrafanart or [], ensure_ascii=False),
+        "scores_json": json.dumps(scores or {}, ensure_ascii=False),
+        "trailer_urls_json": json.dumps(trailer_urls or [], ensure_ascii=False),
+        "is_non_standard": 1 if is_non_standard else 0,
+    }
+
+    if existing is None:
+        cur = conn.execute(
+            """
+            INSERT INTO catalog_items(
+                canonical_key, number, title, original_title, plot,
+                actors_json, tags_json, studio, series, publisher, director,
+                release_date, runtime_sec, content_type, poster_path, fanart_path,
+                extrafanart_json, scores_json, trailer_urls_json, locked_fields_json,
+                is_non_standard, legacy_metadata_id, created_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',?,?,?,?)
+            """,
+            (
+                canonical_key,
+                incoming["number"],
+                incoming["title"],
+                incoming["original_title"],
+                incoming["plot"],
+                incoming["actors_json"],
+                incoming["tags_json"],
+                incoming["studio"],
+                incoming["series"],
+                incoming["publisher"],
+                incoming["director"],
+                incoming["release_date"],
+                incoming["runtime_sec"],
+                incoming["content_type"],
+                incoming["poster_path"],
+                incoming["fanart_path"],
+                incoming["extrafanart_json"],
+                incoming["scores_json"],
+                incoming["trailer_urls_json"],
+                incoming["is_non_standard"],
+                legacy_metadata_id,
+                now,
+                now,
+            ),
+        )
+        item_id = int(cur.lastrowid)
+        conn.execute(
+            "INSERT OR IGNORE INTO item_completeness(item_id, tier0_status, updated_at) VALUES(?, 'ok', ?)",
+            (item_id, now),
+        )
+    else:
+        item_id = int(existing["id"])
+        locked = set(json.loads(existing["locked_fields_json"] or "[]"))
+        # Field name mapping from logical names to DB columns
+        lock_col_map = {
+            "title": "title",
+            "original_title": "original_title",
+            "plot": "plot",
+            "actors": "actors_json",
+            "tags": "tags_json",
+            "studio": "studio",
+            "series": "series",
+            "publisher": "publisher",
+            "director": "director",
+            "release": "release_date",
+            "release_date": "release_date",
+            "poster": "poster_path",
+            "cover": "poster_path",
+            "fanart": "fanart_path",
+        }
+        locked_cols = {lock_col_map.get(f, f) for f in locked}
+
+        updates: dict[str, Any] = {}
+        for col, val in incoming.items():
+            if col in locked_cols:
+                continue
+            # Preserve existing non-empty values when incoming is empty
+            if val in ("", "[]", "{}", 0) and existing[col] not in ("", "[]", "{}", 0, None):
+                continue
+            updates[col] = val
+
+        if legacy_metadata_id is not None and not existing["legacy_metadata_id"]:
+            updates["legacy_metadata_id"] = legacy_metadata_id
+
+        if updates:
+            updates["updated_at"] = now
+            set_sql = ", ".join(f"{k} = ?" for k in updates)
+            conn.execute(
+                f"UPDATE catalog_items SET {set_sql} WHERE id = ?",
+                (*updates.values(), item_id),
+            )
+
+    # Sync actors table & item_actors join
+    actor_names = actors or []
+    for name in actor_names:
+        cname = str(name or "").strip()
+        if not cname:
+            continue
+        conn.execute(
+            "INSERT OR IGNORE INTO actors(canonical_name, updated_at) VALUES(?, ?)",
+            (cname, now),
+        )
+        arow = conn.execute("SELECT id FROM actors WHERE canonical_name = ?", (cname,)).fetchone()
+        if arow:
+            conn.execute(
+                "INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?, ?)",
+                (item_id, int(arow["id"])),
+            )
+
+    # Refresh FTS row
+    row = conn.execute(
+        "SELECT canonical_key, number, title, plot, actors_json, tags_json, studio, series "
+        "FROM catalog_items WHERE id = ?",
+        (item_id,),
+    ).fetchone()
+    if row:
+        conn.execute("DELETE FROM catalog_fts WHERE canonical_key = ?", (canonical_key,))
+        conn.execute(
+            "INSERT INTO catalog_fts(canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                row["canonical_key"],
+                row["number"],
+                row["title"],
+                row["plot"],
+                " ".join(json.loads(row["actors_json"] or "[]")),
+                " ".join(json.loads(row["tags_json"] or "[]")),
+                row["studio"],
+                row["series"],
+            ),
+        )
+
+    return item_id
+
+
+def upsert_catalog_source(
+    conn: sqlite3.Connection,
+    *,
+    item_id: int,
+    provider: str,
+    library_key: str,
+    file_path: str = "",
+    external_id: str = "",
+    stream_ref: str = "",
+    is_online: bool = True,
+    is_strm: bool = False,
+    disc_part: str = "",
+    file_size: int = 0,
+    duration_sec: int = 0,
+    version_tags: list[str] | None = None,
+    media_info: dict[str, Any] | None = None,
+    has_external_sub: bool = False,
+) -> int:
+    now = utc_now_iso()
+    vtags_json = json.dumps(sorted(set(version_tags or [])), ensure_ascii=False)
+    minfo_json = json.dumps(media_info or {}, ensure_ascii=False)
+    conn.execute(
+        """
+        INSERT INTO catalog_sources(
+            item_id, provider, external_id, library_key, file_path, stream_ref,
+            is_online, is_strm, disc_part, file_size, duration_sec,
+            version_tags_json, media_info_json, has_external_sub, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(provider, library_key, file_path, external_id) DO UPDATE SET
+            item_id=excluded.item_id,
+            stream_ref=excluded.stream_ref,
+            is_online=excluded.is_online,
+            is_strm=excluded.is_strm,
+            disc_part=excluded.disc_part,
+            file_size=excluded.file_size,
+            duration_sec=CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE catalog_sources.duration_sec END,
+            version_tags_json=excluded.version_tags_json,
+            media_info_json=excluded.media_info_json,
+            has_external_sub=excluded.has_external_sub,
+            updated_at=excluded.updated_at
+        """,
+        (
+            item_id,
+            provider,
+            external_id,
+            library_key,
+            file_path,
+            stream_ref,
+            1 if is_online else 0,
+            1 if is_strm else 0,
+            disc_part,
+            int(file_size or 0),
+            int(duration_sec or 0),
+            vtags_json,
+            minfo_json,
+            1 if has_external_sub else 0,
+            now,
+            now,
+        ),
+    )
+    row = conn.execute(
+        "SELECT id FROM catalog_sources WHERE provider=? AND library_key=? AND file_path=? AND external_id=?",
+        (provider, library_key, file_path, external_id),
+    ).fetchone()
+    return int(row["id"]) if row else 0

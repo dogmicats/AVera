@@ -1,0 +1,24 @@
+# AVera Standalone Production Compose (Hot/Cold Decoupled Volumes)
+
+services:
+  avera:
+    image: ghcr.io/dogmicats/avera:latest
+    container_name: avera
+    restart: unless-stopped
+    ports:
+      - "${AVERA_PORT:-8780}:8780"
+    environment:
+      - AVERA_HOST=0.0.0.0
+      - AVERA_PORT=8780
+      - AVERA_DB_DIR=/data/db
+      - AVERA_ASSETS_DIR=/data/assets
+      - AVERA_COOKIE_SECURE=${AVERA_COOKIE_SECURE:-0}
+    volumes:
+      # SSD recommended for catalog.db & user.db
+      - ${AVERA_HOT_DB_VOL:-./data/db}:/data/db
+      # Large HDD volume for covers, stills, subtitles, thumbs, backups
+      - ${AVERA_COLD_ASSETS_VOL:-./data/assets}:/data/assets
+      # Optional external plugins volume
+      - ${AVERA_PLUGINS_VOL:-./plugins}:/plugins:ro
+      # Media mounts (read-only by default to protect original files)
+      - ${AVERA_MEDIA_LOCAL_DIR:-./media}:/media:ro

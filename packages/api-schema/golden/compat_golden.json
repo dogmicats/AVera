@@ -1,0 +1,61 @@
+{
+  "description": "Golden contract baseline for /api/user/* compatibility layer and /api/v1/* core endpoints.",
+  "cases": [
+    {
+      "name": "health_v1",
+      "method": "GET",
+      "path": "/api/v1/health",
+      "expected_status": 200,
+      "required_keys": ["ok", "service", "version", "port_default"]
+    },
+    {
+      "name": "legacy_config",
+      "method": "GET",
+      "path": "/api/user/config",
+      "expected_status": 200,
+      "required_keys": ["version", "playback_source", "libraries", "generated_at"]
+    },
+    {
+      "name": "legacy_home",
+      "method": "GET",
+      "path": "/api/user/home",
+      "expected_status": 200,
+      "required_keys": ["hero", "continue_watching", "daily", "libraries", "generated_at"]
+    },
+    {
+      "name": "legacy_browse",
+      "method": "GET",
+      "path": "/api/user/browse",
+      "expected_status": 200,
+      "required_keys": ["items", "total", "offset", "limit", "sort", "order", "qmode", "q_norm"]
+    },
+    {
+      "name": "legacy_favorites",
+      "method": "GET",
+      "path": "/api/user/favorites",
+      "expected_status": 200,
+      "required_keys": ["items", "total"]
+    },
+    {
+      "name": "legacy_history",
+      "method": "GET",
+      "path": "/api/user/history",
+      "expected_status": 200,
+      "required_keys": ["items", "total"]
+    },
+    {
+      "name": "legacy_backup_export",
+      "method": "GET",
+      "path": "/api/user/backup/export",
+      "expected_status": 200,
+      "required_keys": ["format", "exported_at", "server_version", "count", "counts", "items"]
+    },
+    {
+      "name": "legacy_taste",
+      "method": "GET",
+      "path": "/api/user/taste",
+      "expected_status": 200,
+      "required_keys": ["preset", "explore_ratio", "presets", "samples", "actors", "tags", "series", "studios"]
+    }
+  ]
+}
