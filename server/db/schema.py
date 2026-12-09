@@ -1020,6 +1020,48 @@ CREATE TABLE IF NOT EXISTS user_preferences (
 );
 """
 
+USER_SCHEMA_V4 = """
+CREATE TABLE IF NOT EXISTS ingest_pipeline_jobs (
+    canonical_key      TEXT PRIMARY KEY,
+    library_key        TEXT NOT NULL DEFAULT '',
+    file_path          TEXT NOT NULL DEFAULT '',
+    has_nfo            INTEGER NOT NULL DEFAULT 0,
+    is_non_standard    INTEGER NOT NULL DEFAULT 0,
+    stage              INTEGER NOT NULL DEFAULT 0, -- 0=queued, 1=stage1_done, 2=stage2_done, 3=stage3_done, 4=done
+    state              TEXT NOT NULL DEFAULT 'pending', -- pending | running | deferred_night | done | failed
+    stage_results_json TEXT NOT NULL DEFAULT '{}',
+    attempts           INTEGER NOT NULL DEFAULT 0,
+    last_error         TEXT NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    finished_at        TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_ingest_pipeline_state ON ingest_pipeline_jobs(state, updated_at ASC);
+
+CREATE TABLE IF NOT EXISTS ingest_flywheel_daily (
+    date               TEXT PRIMARY KEY,
+    new_ingested       INTEGER NOT NULL DEFAULT 0,
+    auto_scraped       INTEGER NOT NULL DEFAULT 0,
+    auto_subtitled     INTEGER NOT NULL DEFAULT 0,
+    auto_chapters      INTEGER NOT NULL DEFAULT 0,
+    auto_translated    INTEGER NOT NULL DEFAULT 0,
+    auto_organized     INTEGER NOT NULL DEFAULT 0,
+    pool_fulfilled     INTEGER NOT NULL DEFAULT 0,
+    upgrade_candidates INTEGER NOT NULL DEFAULT 0,
+    triage_routed      INTEGER NOT NULL DEFAULT 0,
+    updated_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS library_dir_mtimes (
+    library_key TEXT NOT NULL,
+    dir_path    TEXT NOT NULL,
+    mtime_ns    INTEGER NOT NULL DEFAULT 0,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY(library_key, dir_path)
+);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
@@ -1029,4 +1071,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
     (3, "M3.5 self_facets, banner_ok, img_dims, name_pinyin, subtitle workbench queue/tasks, QR login, user preferences", USER_SCHEMA_V3),
+    (4, "Auto-Ingest Flywheel persistent pipeline queue, daily digest ledger & dir mtime cache", USER_SCHEMA_V4),
 ]

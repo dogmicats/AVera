@@ -79,6 +79,7 @@ def upsert_catalog_item(
     trailer_urls: list[str] | None = None,
     is_non_standard: bool = False,
     legacy_metadata_id: int | None = None,
+    tier0_status: str | None = None,
 ) -> int:
     """Insert or update a catalog_items row without overwriting any locked_fields."""
     now = utc_now_iso()
@@ -147,12 +148,24 @@ def upsert_catalog_item(
             ),
         )
         item_id = int(cur.lastrowid)
+        eff_t0 = tier0_status or ("triage" if is_non_standard else "complete")
         conn.execute(
-            "INSERT OR IGNORE INTO item_completeness(item_id, tier0_status, updated_at) VALUES(?, 'ok', ?)",
-            (item_id, now),
+            "INSERT OR IGNORE INTO item_completeness(item_id, tier0_status, updated_at) VALUES(?, ?, ?)",
+            (item_id, eff_t0, now),
         )
     else:
         item_id = int(existing["id"])
+        if tier0_status == "complete":
+            conn.execute(
+                "INSERT INTO item_completeness(item_id, tier0_status, updated_at) VALUES(?, 'complete', ?) "
+                "ON CONFLICT(item_id) DO UPDATE SET tier0_status='complete', updated_at=excluded.updated_at",
+                (item_id, now),
+            )
+        elif tier0_status:
+            conn.execute(
+                "INSERT OR IGNORE INTO item_completeness(item_id, tier0_status, updated_at) VALUES(?, ?, ?)",
+                (item_id, tier0_status, now),
+            )
         locked = set(json.loads(existing["locked_fields_json"] or "[]"))
         # Field name mapping from logical names to DB columns
         lock_col_map = {

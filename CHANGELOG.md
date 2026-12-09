@@ -3,9 +3,18 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-09 21:48
+## [0.3.5-m3.5.1] - 2026-12-09 22:24
 
-> 影响前序版本：① 挂载受控 `CORSMiddleware` 放行 Tauri 2 与前端开发态跨域源（`allow_credentials=True` 下严禁 `*`）；② 媒体签名升级为分桶量化（图片默认 `24h TTL / 6h` 分桶保证列表刷新 URL 恒定与 `ETag/304` 100% 命中；播放流与预告片升级为 `12h TTL / 1h` 分桶根治 60 分钟断流）；③ 详情、剧照扭蛋、演员写真/剧照/衣橱、视觉频道、反差盲盒、三维搜片、高光截帧、雪碧图等全部图片地址统一经 `AppContext.public_image_url()` 签发为零 Header 可直拉的签名代理/受管资产 URL（`/api/v1/media/asset`、`/api/v1/media/proxy` 与 `/img` 兼容），彻底清除 JSON 中裸磁盘路径并启用 SSRF 私网拦截；④ 修复 `/api/v1/backup/import` 与 Web 控制台恢复丢弃 9 张用户资产表的缺陷（完整透传全部 11 类用户表）；⑤ `POST /api/v1/user/history` 同步写入观影统计采样；⑥ 云端偏好动态对齐 `tokens.json` 正式八大主题（`rose/violet/indigo/teal/mint/amber/coral/graphite`），补入 `series`/`year`/`release_date` 卡片字段，默认 `grid_columns=3`（`2..4`）并新增独立 `still_columns=2`（`1..4`）；⑦ 刷一刷 `/api/user/shorts` 修正 `start`/`dur` 为秒（默认 15s，兼容 `>=1000` 自动折算），默认严格过滤离线与网盘挂载片源（`is_cloud_mount=1`/`.strm`），`/api/v1/shorts/feed` 补齐 `start_sec`/`duration_sec` 与签名可播流；⑧ 自治管家 `subtitle_backfill`/`metadata_enrich`/`cover_polish` 与夜间 `actor_radar_poll`（修正 `channel='actor_radar'` 与 `inserted_new` 计数）全部真实执行落库落盘；⑨ 补齐三维搜片 `drop_chips`、剧情标签秒级直达、视觉状态/回填/相似剧照、章节墙/批量回填、LLM 多 Profile、雷达状态覆写与 4 处高危参数别名（含 `storage/clean` 畸形 `days` 强制 `400` 防误全删）；⑩ 补齐全部 P1/P2 修复（异名演员归并保留 `item_actors`/FTS/`user.db` 资产、`translations.db` `legacy_v1` 与旧分面 ID 转名称、LLM `thinking` 400 自动剥离重试与按去重影片计配额、字幕 URL SSRF 拦截/硬字幕默认 `analysis_only=1`/上传可见/批量任务异步真取消、防爆破 `trusted_proxies` 与锁定过期重置、`mcp:read`/`userscript` 范围令牌最小权限、`check-batch` `marks`、`/api/v1/*` 补齐 20+ 字幕/投屏/搜索端点、`cover_override > poster_path > temp_cover`、`suggest()` 演员真主键与鸿蒙兼容层 `libraries[].count`/`image_token`/`reason_kind`/`rows`、版本戳内存缓存、`crash-reports.log` 5 MiB 轮转与 `gen_tokens.py` 六位色值校验）。
+> 影响前序版本：① `user.db` 自动由 v3 升级至 v4（升级前自动触发强制热快照备份），新增持久化新片飞轮队列 `ingest_pipeline_jobs`、每日成果台账 `ingest_flywheel_daily` 与目录 `mtime` 差量表 `library_dir_mtimes`；② `LocalDirProvider.scan_library()` 区分有 NFO 秒吸收（`tier0_status='complete'`）与无 NFO 裸视频（`tier0_status='pending_scrape'`），`POST /api/v1/libraries/{library_key}/scan` 扫出新片后同步排入后台异步飞轮（无阻塞、重启可续跑），`GET /api/v1/caretaker/digest` 增补 `flywheel_today` 与 `flywheel_queue` 字段，向后 100% 兼容既有 `/api/v1/*` 与 `/api/user/*` 契约；③ 本批次同步包含 M3.5.1 全量代码审计 9 P0 + 11 P1 + 4 P2 整改封板。
+
+### Added (新片入库全自动飞轮 · DESIGN_CARETAKER_ECOSYSTEM.md §1.5)
+- **统一异步编排器 (`server/ingest/pipeline.py`)**：新增持久化状态机与后台单飞工作线程 `AutoIngestPipeline`（重启自动恢复中断任务），四棒各自支持 `immediate | night_only | off` 独立配置（落 `app_settings`，暴露 `GET/PUT /api/v1/ingest/pipeline/config` 与 `GET /api/v1/ingest/pipeline/status`）：
+  - **第 1 棒**：有 NFO 秒吸收 `tier0_status='complete'`、裸视频异步 Tier 0 即时刮削（失败自动进 `scrape_triage_inbox`）、脏命名（`is_non_standard=1`）直接进分诊箱；触发 `on_ingest`/`on_scrape_done`、自动调用 `pool.reconcile_fulfilled()` 核销心愿并继承 `ingest_note`、多版本自动检测洗版候选、非只读非网盘库在显式开启 `organizer.enabled=1 && auto_on_tier0=1` 时自动规范整理。
+  - **第 2 棒**：零成本秒级预热 OKLCH 氛围色卡、128KB 图片尺寸探针与 `banner_ok` 标志、外挂字幕关联及本地物理库 1 秒无损抽内嵌软字幕（`is_cloud_mount=1` / `.strm` 严格跳过 `ffmpeg`）。
+  - **第 3 棒**：无字幕新片优先调用内置 `xunlei` + `javzimu` 择优拉取（v3 ≥ 75 落库），`-C` 硬字幕自动标 `analysis_only=1` 防双层重影。
+  - **第 4 棒**：受双池预算与 7 道保险丝保护的日文标题/简介自动补译 + `catalog_fts` 刷新、≥30 行字幕自动调用 `analyze_chapters()` 生成剧情章节/AI 标签/金句（严格禁预跑视觉轻小说故事模式，LLM 未配或熔断时零崩溃优雅跳过），并同步接入 `CaretakerService` `ai_warmup` 游标回填历史老片。
+- **分盘防风控自动发现**：`server/app.py` 后台守护循环仅对 `provider='local' AND is_cloud_mount=0` 的在线本地物理库按目录 `mtime` 差量每 10 分钟增量发现（支持按库 `auto_scan_interval_sec` 调整或关闭）；`is_cloud_mount=1` / `.strm` 严禁高频轮询，新增 `POST /api/v1/libraries/{library_key}/notify`（`admin` 或 `api`/`curate` 令牌，支持 `subpath` 精准触发与路径穿越拦截）。
+- **管家战报整合与集成验收**：每日新片飞轮统计自动并入 `GET /api/v1/caretaker/digest`；新增非 Mock 集成测试 `tests/test_auto_ingest_pipeline.py`（4 组端到端用例覆盖四棒全链路、网盘防风控、策略/重启续跑/LLM 熔断与可选整理）并同步导出 `packages/api-schema/openapi-v1.json`。
 
 ### Fixed & Added (M3.5.1 · M0–M3.5 全量代码审计整改与 M4 契约封板)
 - **P0 阻断清零（9/9）**：

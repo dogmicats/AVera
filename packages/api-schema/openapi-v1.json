@@ -748,6 +748,67 @@
         }
       }
     },
+    "/api/v1/libraries/{library_key}/notify": {
+      "post": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Notify Library Ingest",
+        "operationId": "notify_library_ingest_api_v1_libraries__library_key__notify_post",
+        "parameters": [
+          {
+            "name": "library_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Library Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/LibraryNotifyPayload"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Notify Library Ingest Api V1 Libraries  Library Key  Notify Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/catalog/items": {
       "get": {
         "tags": [
@@ -5825,6 +5886,117 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Organizer Rollback Api V1 Organizer Batches  Batch Id  Rollback Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ingest/pipeline/config": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Ingest Pipeline Get Config",
+        "operationId": "ingest_pipeline_get_config_api_v1_ingest_pipeline_config_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Ingest Pipeline Get Config Api V1 Ingest Pipeline Config Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Ingest Pipeline Put Config",
+        "operationId": "ingest_pipeline_put_config_api_v1_ingest_pipeline_config_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IngestPipelineConfigPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Ingest Pipeline Put Config Api V1 Ingest Pipeline Config Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ingest/pipeline/status": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Ingest Pipeline Status",
+        "operationId": "ingest_pipeline_status_api_v1_ingest_pipeline_status_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Ingest Pipeline Status Api V1 Ingest Pipeline Status Get"
                 }
               }
             }
@@ -21276,6 +21448,111 @@
         ],
         "title": "HistoryUpsertPayload"
       },
+      "IngestPipelineConfigPayload": {
+        "properties": {
+          "stage1_scrape": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage1 Scrape"
+          },
+          "stage2_warmup": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage2 Warmup"
+          },
+          "stage3_subtitle": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage3 Subtitle"
+          },
+          "stage4_ai": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage4 Ai"
+          },
+          "night_start_hour": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Night Start Hour"
+          },
+          "night_end_hour": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Night End Hour"
+          },
+          "auto_scan_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Scan Enabled"
+          },
+          "auto_scan_interval_sec": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Scan Interval Sec"
+          },
+          "subtitle_min_score": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subtitle Min Score"
+          }
+        },
+        "type": "object",
+        "title": "IngestPipelineConfigPayload"
+      },
       "LLMConfigPayload": {
         "properties": {
           "base_url": {
@@ -21500,6 +21777,22 @@
         ],
         "title": "LibraryCreatePayload"
       },
+      "LibraryNotifyPayload": {
+        "properties": {
+          "subpath": {
+            "type": "string",
+            "title": "Subpath",
+            "default": ""
+          },
+          "sync": {
+            "type": "boolean",
+            "title": "Sync",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "LibraryNotifyPayload"
+      },
       "LibraryUpdatePayload": {
         "properties": {
           "name": {
@@ -21534,6 +21827,17 @@
               }
             ],
             "title": "Read Only"
+          },
+          "auto_scan_interval_sec": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Scan Interval Sec"
           }
         },
         "type": "object",

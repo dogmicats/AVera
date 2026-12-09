@@ -31,6 +31,7 @@ from server.domains.media_experience import MediaExperienceDomainService
 from server.domains.preferences_qr import PreferencesAndQRService
 from server.domains.query_builder import UnifiedQueryBuilder
 from server.domains.search_stats_tier import SearchStatsTierService
+from server.ingest.pipeline import AutoIngestPipeline
 from server.ingest.pool import SubscriptionPoolService
 from server.ingest.sniffer import ResourceSnifferService
 from server.mcp.server import AveraMCPServer
@@ -133,6 +134,20 @@ class AppContext:
         )
         self.plugins.reload_all()
         self.caretaker.event_emitter = self.plugins.emit_event
+        self.ingest_pipeline = AutoIngestPipeline(
+            self.db,
+            local_provider=self.local_provider,
+            scraper=self.scraper,
+            subtitles=self.subtitles,
+            palettes=self.palettes,
+            vision=self.vision,
+            translator=self.translator,
+            pool=self.pool,
+            quality=self.quality,
+            organizer=self.organizer,
+            plugins=self.plugins,
+        )
+        self.caretaker.ingest_pipeline = self.ingest_pipeline
         self.mcp = AveraMCPServer(self)
 
         # M3.5 Unified Domain Services (canonical_key-centered, shared by /api/v1/* and /api/user/*)

@@ -78,9 +78,19 @@ def test_parallel_lock_device_gate_and_cleanup_dry_run() -> None:
     finally:
         assert run("parallel_lock.py", "release", "test_lock_ci").returncode == 0
 
-    # 2. device_gate fail-safe check (default denied = exit 1, status = exit 0)
+    # 2. device_gate fail-safe check (status = exit 0; check matches .avera-local/device-access.json or defaults denied=1)
     assert run("device_gate.py", "status").returncode == 0
-    assert run("device_gate.py", "check").returncode == 1
+    state_file = REPO_ROOT / ".avera-local" / "device-access.json"
+    expected_rc = 1
+    if state_file.is_file():
+        import json as _json
+
+        try:
+            if bool(_json.loads(state_file.read_text(encoding="utf-8")).get("granted")):
+                expected_rc = 0
+        except Exception:
+            expected_rc = 1
+    assert run("device_gate.py", "check").returncode == expected_rc
 
     # 3. cleanup_local dry-run succeeds without deleting anything
     cl = run("cleanup_local.py")

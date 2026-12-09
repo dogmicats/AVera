@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from server.ai.llm_core import LLMFuseTrippedError
 from server.ai.palette import PaletteService
 from server.ai.subtitles import SubtitlePlotService
 from server.ai.vision import VisionIntelligenceService
@@ -61,7 +62,7 @@ BUILTIN_CARETAKER_JOBS: list[dict[str, Any]] = [
     {
         "job_id": "ai_warmup",
         "name": "AI 体验资产预热",
-        "description": "按克制策略为新入库影片预提取 OKLCH 动态氛围色卡与剧照视觉特征。",
+        "description": "按克制策略为影片预提取 OKLCH 动态氛围色卡、剧照视觉特征，并在夜间闲时为有字幕的历史老片补齐剧情章节（严禁预跑视觉轻小说故事模式）。",
         "schedule_mode": "immediate",
         "sla_minutes": 1440,
         "fix_hint": "检查本地封面文件可读性，按需手动触发一次预热。",
@@ -102,6 +103,7 @@ class CaretakerService:
         event_emitter: Any | None = None,
         search_curate: Any | None = None,
         pool: Any | None = None,
+        ingest_pipeline: Any | None = None,
     ) -> None:
         self.db = db
         self.rules = rules
@@ -114,6 +116,7 @@ class CaretakerService:
         self.event_emitter = event_emitter
         self.search_curate = search_curate
         self.pool = pool
+        self.ingest_pipeline = ingest_pipeline
         self._seed_jobs()
 
     def _seed_jobs(self) -> None:
@@ -576,12 +579,44 @@ class CaretakerService:
                     ).fetchall()
             next_cursor = int(rows[-1]["id"]) if rows else 0
             stills_n = 0
+            chapters_n = 0
+            llm = getattr(self.subtitles, "llm", None)
+            llm_ok = bool(llm and llm.cfg.base_url.strip() and not llm.cfg.paused and not llm._circuit_tripped)
+            existing_ch_cks: set[str] = set()
+            if llm_ok and rows:
+                with self.db.user_db() as uconn:
+                    existing_ch_cks = {
+                        str(x[0])
+                        for x in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status = 'ok'").fetchall()
+                    }
             for r in rows:
-                res = self.vision.index_item_stills(r["canonical_key"])
+                ck = str(r["canonical_key"])
+                res = self.vision.index_item_stills(ck)
                 stills_n += int(res.get("indexed") or 0)
-            affected = int(w_pal["warmed"]) + stills_n
-            summary = f"预热 {w_pal['warmed']} 部动态氛围色卡 · 游标索引 {stills_n} 张剧照视觉特征"
-            stats = {"palettes_warmed": w_pal["warmed"], "stills_indexed": stills_n, "cursor_id": next_cursor}
+                # Historical chapter backfill cursor (bounded to 5/run; strictly skips unconfigured/tripped LLM; NEVER pre-runs Story Mode!)
+                if llm_ok and chapters_n < 5 and ck not in existing_ch_cks:
+                    try:
+                        cues, _sha, _ao = self.subtitles.load_cues(ck)
+                        if len(cues) >= 30:
+                            cres = self.subtitles.analyze_chapters(ck, ignore_window=False)
+                            if cres.get("fuse_tripped"):
+                                llm_ok = False
+                            elif cres.get("ok") and cres.get("status") == "ok":
+                                chapters_n += 1
+                                existing_ch_cks.add(ck)
+                                details.append({"canonical_key": ck, "action": "chapters_analyzed"})
+                    except LLMFuseTrippedError:
+                        llm_ok = False
+                    except Exception:
+                        pass
+            affected = int(w_pal["warmed"]) + stills_n + chapters_n
+            summary = f"预热 {w_pal['warmed']} 部动态氛围色卡 · 游标索引 {stills_n} 张剧照视觉特征 · 补齐 {chapters_n} 部历史剧情章节"
+            stats = {
+                "palettes_warmed": w_pal["warmed"],
+                "stills_indexed": stills_n,
+                "chapters_analyzed": chapters_n,
+                "cursor_id": next_cursor,
+            }
 
         elif job_id == "file_organizer":
             if not self.organizer:
@@ -947,9 +982,46 @@ class CaretakerService:
                 cconn.execute("SELECT COUNT(*) FROM scrape_triage_inbox WHERE status IN ('red', 'yellow')").fetchone()[0]
             )
 
+        flywheel_today: dict[str, Any] = {
+            "day": dt.datetime.now().strftime("%Y-%m-%d"),
+            "new_ingested": 0,
+            "auto_scraped": 0,
+            "auto_subtitled": 0,
+            "auto_chapters": 0,
+            "auto_translated": 0,
+            "auto_organized": 0,
+            "pool_fulfilled": 0,
+            "upgrade_candidates": 0,
+            "triage_routed": 0,
+            "open_triage_count": open_triage,
+        }
+        flywheel_queue: dict[str, Any] = {"pending": 0, "running": 0, "deferred_night": 0, "done": 0, "failed": 0}
+        if self.ingest_pipeline is not None:
+            try:
+                flywheel_today = {**self.ingest_pipeline.today_metrics(), "open_triage_count": open_triage}
+                flywheel_queue = self.ingest_pipeline.get_status().get("queue") or flywheel_queue
+            except Exception:
+                pass
+
+        fw_parts: list[str] = []
+        if flywheel_today.get("new_ingested"):
+            fw_parts.append(f"新入库 {flywheel_today['new_ingested']} 部")
+        if flywheel_today.get("auto_scraped"):
+            fw_parts.append(f"自动刮削 {flywheel_today['auto_scraped']} 部")
+        if flywheel_today.get("auto_subtitled"):
+            fw_parts.append(f"自动补中字 {flywheel_today['auto_subtitled']} 部")
+        if flywheel_today.get("auto_chapters"):
+            fw_parts.append(f"剧情分章节 {flywheel_today['auto_chapters']} 部")
+        if flywheel_today.get("upgrade_candidates"):
+            fw_parts.append(f"新发现可洗版 {flywheel_today['upgrade_candidates']} 组")
+
         highlights = [j["last_summary"] for j in jobs if j["last_summary"] and j["state"] == "healthy"][:3]
         attention_n = len(incidents) + open_triage
-        if highlights:
+        if fw_parts:
+            headline = f"今日自动飞轮：{' · '.join(fw_parts)}"
+            if highlights:
+                headline += f"；近期巡检：{' · '.join(highlights[:2])}"
+        elif highlights:
             headline = f"最近自治成果：{' · '.join(highlights)}"
         else:
             headline = "片库自治管家已就位，点下方任意服务即可立即巡检或按夜间时间窗自动守护。"
@@ -963,6 +1035,8 @@ class CaretakerService:
             "total_jobs": len(jobs),
             "open_incidents_count": len(incidents),
             "open_triage_count": open_triage,
+            "flywheel_today": flywheel_today,
+            "flywheel_queue": flywheel_queue,
             "jobs": jobs,
             "recent_runs": runs,
             "open_incidents": incidents,

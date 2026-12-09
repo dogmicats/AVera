@@ -137,6 +137,18 @@ class OrganizerBatchPayload(BaseModel):
     limit: int = Field(default=200, ge=1, le=1000)
 
 
+class IngestPipelineConfigPayload(BaseModel):
+    stage1_scrape: str | None = None
+    stage2_warmup: str | None = None
+    stage3_subtitle: str | None = None
+    stage4_ai: str | None = None
+    night_start_hour: int | None = None
+    night_end_hour: int | None = None
+    auto_scan_enabled: bool | None = None
+    auto_scan_interval_sec: int | None = None
+    subtitle_min_score: int | None = None
+
+
 def build_m3_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1-m3-ai-caretaker-eco"])
 
@@ -925,5 +937,35 @@ def build_m3_router() -> APIRouter:
             return ctx.organizer.rollback_batch(batch_id)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # --- 10. Auto-Ingest Flywheel Pipeline (DESIGN_CARETAKER_ECOSYSTEM.md §1.5) ---
+
+    @router.get("/ingest/pipeline/config")
+    def ingest_pipeline_get_config(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, "config": ctx.ingest_pipeline.get_config()}
+
+    @router.put("/ingest/pipeline/config")
+    def ingest_pipeline_put_config(
+        payload: IngestPipelineConfigPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        patch = {k: v for k, v in payload.model_dump().items() if v is not None}
+        try:
+            cfg = ctx.ingest_pipeline.update_config(patch)
+            return {"ok": True, "config": cfg}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/ingest/pipeline/status")
+    def ingest_pipeline_status(
+        limit: int = Query(default=20, ge=1, le=100),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.ingest_pipeline.get_status(recent_limit=limit)
 
     return router

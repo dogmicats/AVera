@@ -227,6 +227,8 @@ class LocalDirProvider:
         *,
         provider_name: str = "local",
         limit: int | None = None,
+        subpath: str = "",
+        prev_dir_mtimes: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         root = Path(root_path)
         effective_limit = limit if limit is not None else self.sandbox_limit
@@ -245,6 +247,9 @@ class LocalDirProvider:
                 "items_upserted": 0,
                 "marked_offline": 0,
                 "strm_count": 0,
+                "new_canonical_keys": [],
+                "non_standard_keys": [],
+                "new_entries": [],
                 "note": f"挂载通道暂不可用，已保护原库存状态不动：{root_probe.detail}",
             }
 
@@ -265,19 +270,69 @@ class LocalDirProvider:
                 "items_upserted": 0,
                 "marked_offline": offline_count,
                 "strm_count": 0,
+                "new_canonical_keys": [],
+                "non_standard_keys": [],
+                "new_entries": [],
                 "note": "Root directory offline (ENOENT); preserved all metadata and user memory as ghost entries.",
             }
+
+        # Optional targeted subpath (e.g. POST /api/v1/libraries/{key}/notify)
+        scan_root = root
+        is_targeted = False
+        if (subpath or "").strip():
+            raw_sub = subpath.strip().replace("\\", "/")
+            cand = Path(raw_sub) if Path(raw_sub).is_absolute() else (root / raw_sub.lstrip("/"))
+            try:
+                root_res = root.resolve()
+                cand_res = cand.resolve()
+            except OSError as exc:
+                raise ValueError(f"无效的 subpath：{exc}") from exc
+            if cand_res != root_res and root_res not in cand_res.parents:
+                raise PermissionError("subpath 越出媒体库根目录范围")
+            scan_root = cand_res
+            is_targeted = True
+
+        # Collect candidate video files (with optional directory mtime diff acceleration)
+        dir_mtimes: dict[str, int] = {}
+        skipped_unchanged_dirs = 0
+        video_files: list[Path] = []
+        if is_targeted and scan_root.is_file():
+            if scan_root.suffix.lower() in VIDEO_EXTS:
+                video_files = [scan_root]
+        elif scan_root.is_dir():
+            for cur_dir, subdirs, files in os.walk(scan_root):
+                subdirs[:] = sorted(d for d in subdirs if d != ".avera_recycle")
+                dp = Path(cur_dir)
+                norm_dir = canonical_source_path(dp)
+                try:
+                    cur_mtime = int(dp.stat().st_mtime_ns)
+                except OSError:
+                    cur_mtime = 0
+                dir_mtimes[norm_dir] = cur_mtime
+                if prev_dir_mtimes is not None and not is_targeted:
+                    prev_mt = prev_dir_mtimes.get(norm_dir)
+                    if prev_mt is not None and prev_mt == cur_mtime:
+                        skipped_unchanged_dirs += 1
+                        continue
+                for fname in sorted(files):
+                    fp = dp / fname
+                    if fp.suffix.lower() in VIDEO_EXTS:
+                        video_files.append(fp)
 
         seen_paths: set[str] = set()
         scanned = 0
         strm_count = 0
         affix_rule_hits = 0
         items_seen: set[int] = set()
+        new_canonical_keys: list[str] = []
+        non_standard_keys: list[str] = []
+        new_entries: list[dict[str, Any]] = []
+        seen_new_cks: set[str] = set()
         # Per-parent-directory os.scandir cache eliminates O(N^2) cloud-mount directory enumeration
         dir_cache: dict[Path, _DirSnapshot] = {}
 
         with self.db.catalog_db() as conn:
-            for file_path in sorted(root.rglob("*")):
+            for file_path in video_files:
                 if ".avera_recycle" in file_path.parts:
                     continue
                 if not file_path.is_file():
@@ -309,6 +364,7 @@ class LocalDirProvider:
                 parent_snap = _scan_dir_once(file_path.parent, dir_cache)
                 nfo_path = _find_companion_nfo(file_path, parent_snap)
                 nfo = parse_nfo_file(nfo_path) if nfo_path else {}
+                has_nfo = bool(nfo)
                 identity, affix_hits = self.affix.parse_with_learned_rules(
                     file_path,
                     explicit_number=nfo.get("number", ""),
@@ -323,10 +379,28 @@ class LocalDirProvider:
                 if has_sub and "中字" not in vtags:
                     vtags.append("中字")
 
+                norm_path = canonical_source_path(file_path)
+                source_provider = "strm" if is_strm else ("local" if provider_name in ("local", "strm") else provider_name)
+
                 existing_row = conn.execute(
-                    "SELECT title FROM catalog_items WHERE canonical_key = ?",
+                    "SELECT id, title FROM catalog_items WHERE canonical_key = ?",
                     (identity.canonical_key,),
                 ).fetchone()
+                existing_source = conn.execute(
+                    "SELECT id FROM catalog_sources WHERE provider = ? AND external_id = ?",
+                    (source_provider, norm_path),
+                ).fetchone()
+                is_new_item = existing_row is None
+                is_new_source = existing_source is None
+
+                # Distinguish NFO instant absorb (complete) vs bare video (pending_scrape) vs dirty filename (triage)
+                if identity.is_non_standard:
+                    t0_status = "triage"
+                elif has_nfo:
+                    t0_status = "complete"
+                else:
+                    t0_status = "pending_scrape"
+
                 # Never overwrite an already-scraped title with a raw filename stem when no NFO exists
                 resolved_title = nfo.get("title") or (
                     "" if (existing_row and str(existing_row["title"] or "").strip()) else file_path.stem
@@ -351,11 +425,10 @@ class LocalDirProvider:
                     extrafanart=stills,
                     scores=nfo.get("scores") or {},
                     is_non_standard=identity.is_non_standard,
+                    tier0_status=t0_status,
                 )
 
-                norm_path = canonical_source_path(file_path)
                 seen_paths.add(norm_path)
-                source_provider = "strm" if is_strm else ("local" if provider_name in ("local", "strm") else provider_name)
                 upsert_catalog_source(
                     conn,
                     item_id=item_id,
@@ -373,13 +446,33 @@ class LocalDirProvider:
                     media_info=media_info,
                     has_external_sub=has_sub,
                 )
+                if is_new_item or is_new_source:
+                    ck = identity.canonical_key
+                    if ck not in seen_new_cks:
+                        seen_new_cks.add(ck)
+                        new_canonical_keys.append(ck)
+                        if identity.is_non_standard:
+                            non_standard_keys.append(ck)
+                        src_cnt = int(
+                            conn.execute("SELECT COUNT(*) FROM catalog_sources WHERE item_id = ?", (item_id,)).fetchone()[0]
+                        )
+                        new_entries.append({
+                            "canonical_key": ck,
+                            "item_id": item_id,
+                            "library_key": library_key,
+                            "file_path": norm_path,
+                            "has_nfo": has_nfo,
+                            "is_non_standard": bool(identity.is_non_standard),
+                            "is_strm": is_strm,
+                            "source_count": src_cnt,
+                        })
                 items_seen.add(item_id)
                 scanned += 1
 
-            # Mark previously known files offline ONLY when explicitly confirmed ENOENT (never on FUSE EIO/ENOTCONN)
+            # Mark previously known files offline ONLY on full non-targeted, non-mtime-skipped scans
             marked_offline = 0
             mount_protected = 0
-            if effective_limit == 0:
+            if effective_limit == 0 and not is_targeted and prev_dir_mtimes is None:
                 existing_rows = conn.execute(
                     "SELECT id, file_path FROM catalog_sources WHERE library_key = ? AND is_online = 1",
                     (library_key,),
@@ -412,4 +505,9 @@ class LocalDirProvider:
             "mount_protected": mount_protected,
             "strm_count": strm_count,
             "affix_rule_hits": affix_rule_hits,
+            "new_canonical_keys": new_canonical_keys,
+            "non_standard_keys": non_standard_keys,
+            "new_entries": new_entries,
+            "dir_mtimes": dir_mtimes,
+            "skipped_unchanged_dirs": skipped_unchanged_dirs,
         }

@@ -42,6 +42,15 @@ def require_admin(principal: AuthPrincipal = Depends(require_user)) -> AuthPrinc
     return principal
 
 
+def require_admin_or_curate(principal: AuthPrincipal = Depends(require_user)) -> AuthPrincipal:
+    if principal.role == "admin":
+        return principal
+    scope = (principal.scope or "").strip().lower()
+    if principal.auth_mode == "scoped_token" and scope in ("api", "curate", "mcp:curate", "admin", "mcp:admin"):
+        return principal
+    raise HTTPException(status_code=403, detail="Admin or api/curate scoped token required")
+
+
 def _ip_in_trusted_proxies(peer_ip: str, trusted: list[str]) -> bool:
     import ipaddress
 
@@ -136,6 +145,12 @@ class LibraryUpdatePayload(BaseModel):
     name: str | None = None
     is_cloud_mount: bool | None = None
     read_only: bool | None = None
+    auto_scan_interval_sec: int | None = None
+
+
+class LibraryNotifyPayload(BaseModel):
+    subpath: str = ""
+    sync: bool = False
 
 
 class CheckBatchPayload(BaseModel):
@@ -532,6 +547,9 @@ def build_v1_router() -> APIRouter:
             cfg = json.loads(row["config_json"] or "{}")
             if payload.is_cloud_mount is not None:
                 cfg["is_cloud_mount"] = bool(payload.is_cloud_mount)
+            if payload.auto_scan_interval_sec is not None:
+                v = int(payload.auto_scan_interval_sec)
+                cfg["auto_scan_interval_sec"] = 0 if v <= 0 else max(60, min(86400, v))
             new_name = payload.name.strip() if payload.name else row["name"]
             new_ro = (1 if payload.read_only else 0) if payload.read_only is not None else int(row["read_only"])
             conn.execute(
@@ -556,9 +574,12 @@ def build_v1_router() -> APIRouter:
         eff_limit = limit or ctx.settings.sandbox_limit
 
         if provider in ("local", "strm"):
-            return ctx.local_provider.scan_library(
+            res = ctx.local_provider.scan_library(
                 library_key, lib["root_path"], provider_name=provider, limit=eff_limit
             )
+            enq = ctx.ingest_pipeline.enqueue_from_scan(res)
+            res["pipeline_enqueued"] = int(enq["enqueued"])
+            return res
         if provider in ("emby", "jellyfin"):
             return ctx.emby_provider.sync_library(
                 library_key=library_key,
@@ -575,6 +596,28 @@ def build_v1_router() -> APIRouter:
                 amane_db = amane_db / "amane.db"
             return ctx.legacy_provider.import_catalog(amane_db, library_key=library_key, limit=eff_limit)
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
+
+    @router.post("/libraries/{library_key}/notify")
+    def notify_library_ingest(
+        library_key: str,
+        payload: LibraryNotifyPayload | None = None,
+        _auth: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = payload or LibraryNotifyPayload()
+        try:
+            res = ctx.ingest_pipeline.notify_library(
+                library_key,
+                subpath=body.subpath,
+                start_async=not body.sync,
+            )
+            if body.sync and res.get("enqueued"):
+                res["processed_sync"] = ctx.ingest_pipeline.drain_sync(max_jobs=max(10, int(res["enqueued"]) + 5))
+            return res
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (PermissionError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # --- Catalog Query & Batch Check ---
 

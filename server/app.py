@@ -35,8 +35,10 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             while not stop_evt.is_set():
                 try:
                     await asyncio.to_thread(ctx.caretaker.evaluate_sla_watchdog)
-                    # Run scheduled Caretaker jobs + daily auto hot backup & housekeeping on real daemon intervals
+                    # Run scheduled Caretaker jobs + local incremental discovery + daily auto hot backup on real daemon intervals
                     if interval >= 1.0:
+                        if tick > 0:
+                            await asyncio.to_thread(ctx.ingest_pipeline.run_incremental_local_scans)
                         await asyncio.to_thread(ctx.caretaker.run_due_scheduled_jobs)
                         if tick % 10 == 0:
                             await asyncio.to_thread(ctx.run_periodic_maintenance)
@@ -48,11 +50,13 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                 except asyncio.TimeoutError:
                     continue
 
+        ctx.ingest_pipeline.start_worker()
         task = asyncio.create_task(_watchdog_loop(), name="avera-sla-watchdog")
         try:
             yield
         finally:
             stop_evt.set()
+            ctx.ingest_pipeline.stop_worker()
             task.cancel()
             try:
                 await task

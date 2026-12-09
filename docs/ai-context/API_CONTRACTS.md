@@ -23,6 +23,10 @@
 - **AI 体验**：`GET/POST /api/v1/search/smart`（支持 `drop_chips` 与结构化 `parsed_chips`）、`GET /api/v1/search/recommendations`、`GET /api/v1/ai/plot-tags` & `/scenes`、`GET /api/v1/ai/vision/status`、`POST /api/v1/ai/vision/backfill`、`POST /api/v1/ai/stills/similar`、`GET /api/v1/ai/chapters`、`POST /api/v1/ai/chapters/backfill`、`GET/POST/DELETE /api/v1/llm/profiles`（+ `/activate`）、`POST /api/v1/radar/state`、`GET /api/v1/shorts/feed`（默认过滤离线/网盘、含 `start_sec`/`duration_sec` 与可播签名流）。
 - **字幕工作台与备份**：`/api/v1/subtitles/*` 与 `/api/v1/subtitle/{sid}`（支持 HMAC/`?ct=`）已与 `/api/user/*` 完全对齐（含 URL SSRF 拦截、硬字幕默认 `analysis_only=1`、异步可取消批量任务）；`POST /api/v1/backup/import` 完整透传全部 11 类用户资产表。
 - **高危参数兼容**：`storage/clean` 同时兼容 `age_days | days`（畸形非空值必返 `400` 防误全删）；`highlights/{id}/snap` 兼容 `t | ms`；`stills/like` 兼容 `canonical_key | id | metadata_id` 与 `liked | like`；`actors`/`facets/{kind}` 兼容 `search | q` 与 `sort_by | sort`。
+- **新片入库全自动飞轮（`DESIGN_CARETAKER_ECOSYSTEM.md §1.5`）**：
+  - `GET/PUT /api/v1/ingest/pipeline/config`（四棒 `stage1_scrape`/`stage2_warmup`/`stage3_subtitle`/`stage4_ai` 独立 `immediate | night_only | off`、夜间时间窗、`auto_scan_enabled`/`auto_scan_interval_sec`、`subtitle_min_score`）与 `GET /api/v1/ingest/pipeline/status`（运行态、各状态队列计数、今日统计与最近任务）；
+  - `POST /api/v1/libraries/{library_key}/notify`（`admin` 或 `api`/`curate` 范围令牌，支持 `subpath` 精准单目录增量发现与防路径穿越，专为网盘挂载/下载器 Webhook 设计；支持可选 `sync=true`）；
+  - `GET /api/v1/caretaker/digest` 增补 `flywheel_today`（`new_ingested`/`auto_scraped`/`auto_subtitled`/`auto_chapters`/`auto_translated`/`auto_organized`/`pool_fulfilled`/`upgrade_candidates`/`triage_routed`/`open_triage_count`）与 `flywheel_queue`。
 
 ## 4. 旧版过渡兼容层（`/api/user/*`）
 - 覆盖 `amane-hap` 133+ 公开端点（含免登录 `GET /api/user/ping`、`?ct=` 只读投屏、`suggest()` 真实 `actors.id`/`gender`/`image`/`alias`、`libraries[].count`、`image_token: ""`、`reason_kind`、按库分栏 `rows`、`shorts` 秒级 `start`/`dur`、`/trailer/{id}` & `/trailers` 及 AI 薄转发）。

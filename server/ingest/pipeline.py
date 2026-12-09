@@ -1,0 +1,955 @@
+"""Auto-Ingest Flywheel Orchestrator (DESIGN_CARETAKER_ECOSYSTEM.md §1.5).
+
+Decouples the high-priority New-Item Fast-Track (`AutoIngestPipeline`) from
+nightly legacy catalog cursors (`CaretakerService`), with:
+  - Persistent SQLite job queue (`ingest_pipeline_jobs`) surviving restarts;
+  - Independent per-stage policy (`immediate | night_only | off`);
+  - Single-flight background worker thread (non-blocking scan return);
+  - Strict anti-ban isolation for `is_cloud_mount=1` / `.strm` libraries;
+  - Daily metrics aggregation into `ingest_flywheel_daily` for Caretaker Digest.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from server.ai.llm_core import LLMFuseTrippedError
+from server.ai.palette import PaletteService
+from server.ai.subtitles import SubtitlePlotService
+from server.ai.vision import VisionIntelligenceService
+from server.db.connection import DatabaseManager, utc_now_iso
+from server.ingest.pool import SubscriptionPoolService
+from server.media.cloud_guard import is_library_cloud_mount
+from server.providers.fs_probe import PathState, probe_path
+from server.plugins.manager import PluginManager
+from server.providers.local_dir import LocalDirProvider
+from server.scraper.engine import ScraperEngine
+from server.scraper.organizer import FileOrganizerService
+from server.scraper.quality import QualityVersionManager
+from server.scraper.translator import MetadataTranslator, needs_translation
+
+VALID_STAGE_POLICIES = ("immediate", "night_only", "off")
+
+DEFAULT_PIPELINE_CONFIG: dict[str, Any] = {
+    "stage1_scrape": "immediate",    # 入库分流 + Tier 0 即时刮削 + 插件事件 + 订阅池核销 + 洗版标出 + 可选整理
+    "stage2_warmup": "immediate",    # 零成本色卡 + 128KB 尺寸探针/banner_ok + 外挂/本地内嵌软字幕
+    "stage3_subtitle": "immediate",  # 新片优先在线双源 (xunlei + javzimu, v3 >= 75) 自动补字幕
+    "stage4_ai": "immediate",        # 受预算与 7 道保险丝保护的补译 + 剧情分章节（绝不预跑轻小说故事）
+    "subtitle_min_score": 75,
+    "auto_scan_enabled": True,
+    "auto_scan_interval_sec": 600,   # 本地物理库默认 10 分钟按目录 mtime 差量扫描
+    "night_start_hour": 1,
+    "night_end_hour": 7,
+}
+
+
+def _in_night_window(start_h: int, end_h: int, now: dt.datetime | None = None) -> bool:
+    cur = now or dt.datetime.now()
+    h = cur.hour
+    if start_h == end_h:
+        return True
+    if start_h < end_h:
+        return start_h <= h < end_h
+    return h >= start_h or h < end_h
+
+
+class AutoIngestPipeline:
+    """Persistent, idempotent 4-stage Auto-Ingest Flywheel with single-flight worker."""
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        *,
+        local_provider: LocalDirProvider,
+        scraper: ScraperEngine,
+        palettes: PaletteService,
+        subtitles: SubtitlePlotService,
+        vision: VisionIntelligenceService,
+        translator: MetadataTranslator,
+        pool: SubscriptionPoolService,
+        quality: QualityVersionManager,
+        organizer: FileOrganizerService,
+        plugins: PluginManager,
+    ) -> None:
+        self.db = db
+        self.local_provider = local_provider
+        self.scraper = scraper
+        self.palettes = palettes
+        self.subtitles = subtitles
+        self.vision = vision
+        self.translator = translator
+        self.pool = pool
+        self.quality = quality
+        self.organizer = organizer
+        self.plugins = plugins
+
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._worker_thread: threading.Thread | None = None
+        self._active_ck: str = ""
+        self._last_auto_scan_ts: dict[str, float] = {}
+
+    # ------------------------------------------------------------------
+    # Configuration (`app_settings` key = 'ingest_pipeline_config')
+    # ------------------------------------------------------------------
+
+    def get_config(self) -> dict[str, Any]:
+        cfg = dict(DEFAULT_PIPELINE_CONFIG)
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT value_json FROM app_settings WHERE key = 'ingest_pipeline_config'"
+            ).fetchone()
+        if row:
+            try:
+                saved = json.loads(row["value_json"] or "{}")
+                if isinstance(saved, dict):
+                    cfg.update(saved)
+            except Exception:
+                pass
+        return cfg
+
+    def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        cur = self.get_config()
+        for sk in ("stage1_scrape", "stage2_warmup", "stage3_subtitle", "stage4_ai"):
+            if sk in patch and patch[sk] is not None:
+                val = str(patch[sk]).strip().lower()
+                if val not in VALID_STAGE_POLICIES:
+                    raise ValueError(f"{sk} 仅支持 {', '.join(VALID_STAGE_POLICIES)}")
+                cur[sk] = val
+        if "subtitle_min_score" in patch and patch["subtitle_min_score"] is not None:
+            cur["subtitle_min_score"] = max(30, min(100, int(patch["subtitle_min_score"])))
+        if "auto_scan_enabled" in patch and patch["auto_scan_enabled"] is not None:
+            cur["auto_scan_enabled"] = bool(patch["auto_scan_enabled"])
+        if "auto_scan_interval_sec" in patch and patch["auto_scan_interval_sec"] is not None:
+            iv = int(patch["auto_scan_interval_sec"])
+            cur["auto_scan_interval_sec"] = 0 if iv <= 0 else max(60, min(86400, iv))
+        if "night_start_hour" in patch and patch["night_start_hour"] is not None:
+            cur["night_start_hour"] = max(0, min(23, int(patch["night_start_hour"])))
+        if "night_end_hour" in patch and patch["night_end_hour"] is not None:
+            cur["night_end_hour"] = max(0, min(23, int(patch["night_end_hour"])))
+
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR REPLACE INTO app_settings(key, value_json, is_secret, updated_at) "
+                "VALUES('ingest_pipeline_config', ?, 0, ?)",
+                (json.dumps(cur, ensure_ascii=False), utc_now_iso()),
+            )
+        self._wake.set()
+        return cur
+
+    # ------------------------------------------------------------------
+    # Lifecycle & Background Single-Flight Worker
+    # ------------------------------------------------------------------
+
+    def start_worker(self) -> None:
+        """Reset any interrupted `running` jobs from a previous process and start single-flight worker."""
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "UPDATE ingest_pipeline_jobs SET state = 'pending', updated_at = ? WHERE state = 'running'",
+                (utc_now_iso(),),
+            )
+        with self._lock:
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                self._wake.set()
+                return
+            self._stop.clear()
+            self._worker_thread = threading.Thread(
+                target=self._worker_loop, name="avera-auto-ingest-flywheel", daemon=True
+            )
+            self._worker_thread.start()
+            self._wake.set()
+
+    def stop_worker(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        t = self._worker_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+
+    def _worker_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                worked = self.process_next_pending()
+                if worked:
+                    continue
+            except Exception:
+                pass
+            self._wake.wait(timeout=5.0)
+            self._wake.clear()
+
+    # ------------------------------------------------------------------
+    # Daily Metrics Ledger (`ingest_flywheel_daily`)
+    # ------------------------------------------------------------------
+
+    def _bump_daily(self, **increments: int) -> None:
+        today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        now = utc_now_iso()
+        allowed = {
+            "new_ingested",
+            "auto_scraped",
+            "auto_subtitled",
+            "auto_chapters",
+            "auto_translated",
+            "auto_organized",
+            "pool_fulfilled",
+            "upgrade_candidates",
+            "triage_routed",
+        }
+        valid = {k: int(v) for k, v in increments.items() if k in allowed and int(v) > 0}
+        if not valid:
+            return
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR IGNORE INTO ingest_flywheel_daily(date, updated_at) VALUES(?, ?)",
+                (today, now),
+            )
+            sets = ", ".join(f"{k} = {k} + ?" for k in valid)
+            uconn.execute(
+                f"UPDATE ingest_flywheel_daily SET {sets}, updated_at = ? WHERE date = ?",
+                (*valid.values(), now, today),
+            )
+
+    def today_metrics(self) -> dict[str, int]:
+        today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        base = {
+            "new_ingested": 0,
+            "auto_scraped": 0,
+            "auto_subtitled": 0,
+            "auto_chapters": 0,
+            "auto_translated": 0,
+            "auto_organized": 0,
+            "pool_fulfilled": 0,
+            "upgrade_candidates": 0,
+            "triage_routed": 0,
+        }
+        with self.db.user_db() as uconn:
+            row = uconn.execute("SELECT * FROM ingest_flywheel_daily WHERE date = ?", (today,)).fetchone()
+        if row:
+            for k in base:
+                base[k] = int(row[k] or 0)
+        return base
+
+    # ------------------------------------------------------------------
+    # Enqueue & Queue Status
+    # ------------------------------------------------------------------
+
+    def enqueue_from_scan(
+        self,
+        scan_result: dict[str, Any],
+        *,
+        start_async: bool = True,
+    ) -> dict[str, Any]:
+        """Enqueue newly discovered items from a scan result into the persistent pipeline queue."""
+        entries = list(scan_result.get("new_entries") or [])
+        if not entries:
+            return {"ok": True, "enqueued": 0, "canonical_keys": []}
+
+        now = utc_now_iso()
+        enqueued_cks: list[str] = []
+        with self.db.user_db() as uconn:
+            for ent in entries:
+                ck = str(ent.get("canonical_key") or "").strip()
+                if not ck:
+                    continue
+                lkey = str(ent.get("library_key") or scan_result.get("library_key") or "")
+                fp = str(ent.get("file_path") or "")
+                has_nfo = 1 if ent.get("has_nfo") else 0
+                is_ns = 1 if ent.get("is_non_standard") else 0
+                uconn.execute(
+                    "INSERT INTO ingest_pipeline_jobs("
+                    "canonical_key, library_key, file_path, has_nfo, is_non_standard, "
+                    "stage, state, stage_results_json, attempts, last_error, created_at, updated_at, finished_at"
+                    ") VALUES(?,?,?,?,?,0,'pending','{}',0,'',?,?,'') "
+                    "ON CONFLICT(canonical_key) DO UPDATE SET "
+                    "library_key=excluded.library_key, file_path=excluded.file_path, "
+                    "has_nfo=excluded.has_nfo, is_non_standard=excluded.is_non_standard, "
+                    "stage=CASE WHEN ingest_pipeline_jobs.state IN ('done','failed') THEN 0 ELSE ingest_pipeline_jobs.stage END, "
+                    "state='pending', updated_at=excluded.updated_at",
+                    (ck, lkey, fp, has_nfo, is_ns, now, now),
+                )
+                enqueued_cks.append(ck)
+
+        if enqueued_cks:
+            self._bump_daily(new_ingested=len(enqueued_cks))
+            if start_async:
+                self.start_worker()
+        return {"ok": True, "enqueued": len(enqueued_cks), "canonical_keys": enqueued_cks}
+
+    def get_status(self, *, recent_limit: int = 20) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            counts = {
+                str(r["state"]): int(r["cnt"])
+                for r in uconn.execute(
+                    "SELECT state, COUNT(*) AS cnt FROM ingest_pipeline_jobs GROUP BY state"
+                ).fetchall()
+            }
+            recent = [
+                {
+                    **dict(r),
+                    "has_nfo": bool(r["has_nfo"]),
+                    "is_non_standard": bool(r["is_non_standard"]),
+                    "stage_results": json.loads(r["stage_results_json"] or "{}"),
+                }
+                for r in uconn.execute(
+                    "SELECT canonical_key, library_key, file_path, has_nfo, is_non_standard, "
+                    "stage, state, stage_results_json, attempts, last_error, created_at, updated_at, finished_at "
+                    "FROM ingest_pipeline_jobs ORDER BY updated_at DESC LIMIT ?",
+                    (max(1, min(100, int(recent_limit or 20))),),
+                ).fetchall()
+            ]
+        for r in recent:
+            r.pop("stage_results_json", None)
+        return {
+            "ok": True,
+            "worker_alive": bool(self._worker_thread and self._worker_thread.is_alive()),
+            "active_canonical_key": self._active_ck,
+            "config": self.get_config(),
+            "queue": {
+                "pending": counts.get("pending", 0),
+                "running": counts.get("running", 0),
+                "deferred_night": counts.get("deferred_night", 0),
+                "done": counts.get("done", 0),
+                "failed": counts.get("failed", 0),
+                "total": sum(counts.values()),
+            },
+            "today": self.today_metrics(),
+            "recent_jobs": recent,
+        }
+
+    # ------------------------------------------------------------------
+    # Stage Execution Engine (Stages 1 -> 2 -> 3 -> 4)
+    # ------------------------------------------------------------------
+
+    def _stage_allowed_now(self, policy: str, cfg: dict[str, Any], *, force_night: bool = False) -> str:
+        """Returns 'run' | 'defer' | 'skip'."""
+        if policy == "off":
+            return "skip"
+        if policy == "immediate":
+            return "run"
+        if force_night or _in_night_window(int(cfg["night_start_hour"]), int(cfg["night_end_hour"])):
+            return "run"
+        return "defer"
+
+    def process_next_pending(self, *, force_night: bool = False) -> bool:
+        """Pick one eligible pending/deferred_night job and advance it through allowed stages."""
+        cfg = self.get_config()
+        in_night = force_night or _in_night_window(int(cfg["night_start_hour"]), int(cfg["night_end_hour"]))
+        with self.db.user_db() as uconn:
+            if in_night:
+                row = uconn.execute(
+                    "SELECT * FROM ingest_pipeline_jobs WHERE state IN ('pending', 'deferred_night') "
+                    "ORDER BY created_at ASC LIMIT 1"
+                ).fetchone()
+            else:
+                row = uconn.execute(
+                    "SELECT * FROM ingest_pipeline_jobs WHERE state = 'pending' "
+                    "ORDER BY created_at ASC LIMIT 1"
+                ).fetchone()
+        if not row:
+            return False
+        self.process_job(str(row["canonical_key"]), force_night=force_night)
+        return True
+
+    def drain_sync(self, *, max_jobs: int = 50, force_night: bool = False) -> int:
+        """Synchronously drain pending jobs (ideal for deterministic verification & night flush)."""
+        processed = 0
+        for _ in range(max_jobs):
+            if not self.process_next_pending(force_night=force_night):
+                break
+            processed += 1
+        return processed
+
+    def process_job(self, canonical_key: str, *, force_night: bool = False, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT * FROM ingest_pipeline_jobs WHERE canonical_key = ?", (canonical_key,)
+            ).fetchone()
+            if not row:
+                return {"ok": False, "reason": "job_not_found"}
+            job = dict(row)
+            uconn.execute(
+                "UPDATE ingest_pipeline_jobs SET state = 'running', attempts = attempts + 1, updated_at = ? "
+                "WHERE canonical_key = ?",
+                (utc_now_iso(), canonical_key),
+            )
+
+        self._active_ck = canonical_key
+        cfg = self.get_config()
+        stage = int(job["stage"] or 0)
+        results = json.loads(job.get("stage_results_json") or "{}")
+        deferred = False
+        last_error = ""
+
+        stages_plan = (
+            (1, "stage1_scrape", self._run_stage1),
+            (2, "stage2_warmup", self._run_stage2),
+            (3, "stage3_subtitle", self._run_stage3),
+            (4, "stage4_ai", self._run_stage4),
+        )
+        try:
+            for st_num, cfg_key, fn in stages_plan:
+                if stage >= st_num:
+                    continue
+                decision = self._stage_allowed_now(str(cfg.get(cfg_key) or "immediate"), cfg, force_night=force_night)
+                if decision == "defer":
+                    deferred = True
+                    break
+                if decision == "skip":
+                    results[f"stage{st_num}"] = {"skipped": True, "reason": "policy_off"}
+                    stage = st_num
+                    self._save_job_progress(canonical_key, stage, "running", results)
+                    continue
+                st_out = fn(job, cfg, user_id=user_id)
+                results[f"stage{st_num}"] = st_out
+                stage = st_num
+                self._save_job_progress(canonical_key, stage, "running", results)
+
+            final_state = "deferred_night" if deferred else "done"
+            self._save_job_progress(
+                canonical_key,
+                stage,
+                final_state,
+                results,
+                finished=(final_state == "done"),
+            )
+            return {"ok": True, "canonical_key": canonical_key, "stage": stage, "state": final_state, "results": results}
+        except Exception as exc:
+            last_error = str(exc)[:300]
+            self._save_job_progress(canonical_key, stage, "failed", results, last_error=last_error)
+            return {"ok": False, "canonical_key": canonical_key, "stage": stage, "state": "failed", "error": last_error}
+        finally:
+            self._active_ck = ""
+
+    def _save_job_progress(
+        self,
+        canonical_key: str,
+        stage: int,
+        state: str,
+        results: dict[str, Any],
+        *,
+        last_error: str = "",
+        finished: bool = False,
+    ) -> None:
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "UPDATE ingest_pipeline_jobs SET stage = ?, state = ?, stage_results_json = ?, "
+                "last_error = ?, updated_at = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END "
+                "WHERE canonical_key = ?",
+                (stage, state, json.dumps(results, ensure_ascii=False), last_error, now, 1 if finished else 0, now, canonical_key),
+            )
+
+    def _item_cloud_flags(self, canonical_key: str, library_key: str) -> tuple[bool, bool]:
+        """Returns (is_cloud_mount, is_strm) for the item/library."""
+        is_cloud = is_library_cloud_mount(self.db, library_key) if library_key else False
+        is_strm = False
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT id FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
+            if row:
+                srcs = cconn.execute(
+                    "SELECT library_key, is_strm FROM catalog_sources WHERE item_id = ?", (int(row["id"]),)
+                ).fetchall()
+                if srcs:
+                    if all(int(s["is_strm"] or 0) == 1 for s in srcs):
+                        is_strm = True
+                    if any(is_library_cloud_mount(self.db, str(s["library_key"] or "")) for s in srcs):
+                        is_cloud = True
+        return is_cloud, is_strm
+
+    # --- Stage 1: Route + Tier 0 Instant Scrape + Events + Pool Fulfillment + Upgrade Hint + Auto Organize ---
+
+    def _run_stage1(self, job: dict[str, Any], _cfg: dict[str, Any], *, user_id: int = 1) -> dict[str, Any]:
+        ck = str(job["canonical_key"])
+        lkey = str(job.get("library_key") or "")
+        fp = str(job.get("file_path") or "")
+        has_nfo = bool(job.get("has_nfo"))
+        is_ns = bool(job.get("is_non_standard"))
+        out: dict[str, Any] = {
+            "has_nfo": has_nfo,
+            "is_non_standard": is_ns,
+            "scraped": False,
+            "triage_routed": False,
+            "pool_fulfilled": 0,
+            "upgrade_candidate": False,
+            "organized": False,
+        }
+
+        # Emit on_ingest lifecycle event
+        try:
+            self.plugins.emit_event(
+                "on_ingest",
+                {
+                    "canonical_key": ck,
+                    "library_key": lkey,
+                    "file_path": fp,
+                    "has_nfo": has_nfo,
+                    "is_non_standard": is_ns,
+                },
+            )
+        except Exception:
+            pass
+
+        with self.db.catalog_db() as cconn:
+            item = cconn.execute(
+                "SELECT id, number, is_non_standard FROM catalog_items WHERE canonical_key = ?", (ck,)
+            ).fetchone()
+            comp = (
+                cconn.execute("SELECT tier0_status FROM item_completeness WHERE item_id = ?", (int(item["id"]),)).fetchone()
+                if item
+                else None
+            )
+        number = str(item["number"]) if item else ck
+        t0_status = str(comp["tier0_status"]) if comp else ""
+
+        if is_ns or (item and int(item["is_non_standard"] or 0) == 1):
+            # Dirty/non-standard filename directly routed into Scrape Triage Inbox
+            self.scraper._record_triage(
+                file_path=fp or f"nonstd://{ck}",
+                library_key=lkey,
+                extracted_number="",
+                status="red",
+                reason_code="NON_STANDARD_FILENAME",
+                reason_human="未能从文件名识别标准番号（疑似脏命名、无番号私藏或未知广告前后缀）。",
+                impact_scope="影片已保留在片库中并可正常播放，但尚未自动匹配海报与档案。",
+                suggested_fixes=[
+                    {"action": "manual_fix_number", "label": "3 秒手填正确番号并自动学习广告前后缀"},
+                    {"action": "mark_non_standard", "label": "标记为无番号私藏影片（移出收件箱）"},
+                ],
+                diagnostics={"canonical_key": ck, "file_path": Path(fp).name if fp else ""},
+            )
+            out["triage_routed"] = True
+            self._bump_daily(triage_routed=1)
+        elif not has_nfo and t0_status != "complete":
+            # Bare video without NFO -> instant Tier 0 scrape
+            try:
+                sres = self.scraper.scrape_number(
+                    number,
+                    file_path=fp,
+                    library_key=lkey,
+                    persist=True,
+                )
+                if sres.get("ok"):
+                    out["scraped"] = True
+                    self._bump_daily(auto_scraped=1)
+                    try:
+                        self.plugins.emit_event(
+                            "on_scrape_done",
+                            {
+                                "canonical_key": ck,
+                                "ok": True,
+                                "sources": sres.get("sources_hit") or [],
+                                "library_key": lkey,
+                            },
+                        )
+                    except Exception:
+                        pass
+                else:
+                    out["triage_routed"] = True
+                    out["scrape_error"] = str(sres.get("reason_human") or sres.get("status") or "scrape_failed")
+                    self._bump_daily(triage_routed=1)
+                    try:
+                        self.plugins.emit_event(
+                            "on_scrape_done",
+                            {"canonical_key": ck, "ok": False, "library_key": lkey},
+                        )
+                    except Exception:
+                        pass
+            except Exception as exc:
+                out["triage_routed"] = True
+                out["scrape_error"] = str(exc)[:200]
+                self._bump_daily(triage_routed=1)
+        else:
+            # NFO instant absorb already complete
+            try:
+                self.plugins.emit_event(
+                    "on_scrape_done",
+                    {"canonical_key": ck, "ok": True, "source": "nfo", "library_key": lkey},
+                )
+            except Exception:
+                pass
+
+        # Auto-reconcile Subscription Pool wishes & inherit ingest_note
+        try:
+            fulfilled_n = int(self.pool.reconcile_fulfilled(user_id=user_id) or 0)
+            if fulfilled_n > 0:
+                out["pool_fulfilled"] = fulfilled_n
+                self._bump_daily(pool_fulfilled=fulfilled_n)
+        except Exception:
+            pass
+
+        # Detect multi-version redundant / upgrade candidate for this canonical_key
+        try:
+            if item:
+                with self.db.catalog_db() as cconn:
+                    src_cnt = int(
+                        cconn.execute(
+                            "SELECT COUNT(*) FROM catalog_sources WHERE item_id = ? AND is_online = 1",
+                            (int(item["id"]),),
+                        ).fetchone()[0]
+                    )
+                if src_cnt >= 2:
+                    scan = self.quality.scan_redundant_versions()
+                    if any(g.get("canonical_key") == ck for g in (scan.get("groups") or [])):
+                        out["upgrade_candidate"] = True
+                        self._bump_daily(upgrade_candidates=1)
+        except Exception:
+            pass
+
+        # Optional post-Tier0 auto-organize (STRICTLY gated by non-cloud, writable, enabled=1 && auto_on_tier0=1)
+        is_cloud, is_strm = self._item_cloud_flags(ck, lkey)
+        if not is_ns and not is_cloud and not is_strm and lkey:
+            try:
+                pol = self.organizer.get_policy(lkey)
+                if pol.get("enabled") and pol.get("auto_on_tier0"):
+                    with self.db.catalog_db() as cconn:
+                        lrow = cconn.execute(
+                            "SELECT read_only FROM libraries WHERE library_key = ?", (lkey,)
+                        ).fetchone()
+                    if lrow and int(lrow["read_only"] or 0) == 0:
+                        ores = self.organizer.execute_batch(lkey, canonical_keys=[ck], limit=5)
+                        if ores.get("ok") and int(ores.get("moved") or ores.get("executed") or 0) > 0:
+                            out["organized"] = True
+                            self._bump_daily(auto_organized=1)
+            except Exception:
+                pass
+
+        return out
+
+    # --- Stage 2: Zero-Cost Instant Local Warmup (Palette, 128KB dims/banner_ok, Local & Embedded Soft Sub) ---
+
+    def _run_stage2(self, job: dict[str, Any], _cfg: dict[str, Any], *, user_id: int = 1) -> dict[str, Any]:
+        ck = str(job["canonical_key"])
+        lkey = str(job.get("library_key") or "")
+        is_cloud, is_strm = self._item_cloud_flags(ck, lkey)
+        out: dict[str, Any] = {
+            "palette_ok": False,
+            "banner_ok": False,
+            "local_subtitles": 0,
+            "embedded_sub_extracted": False,
+            "cloud_guarded": is_cloud or is_strm,
+        }
+
+        # 1. OKLCH Dynamic Ambient Palette (<3ms)
+        try:
+            pal = self.palettes.get_or_extract(ck)
+            out["palette_ok"] = bool(pal and pal.get("dominant"))
+        except Exception:
+            pass
+
+        # 2. 128KB image dimensions probe + banner_ok flag
+        try:
+            with self.db.catalog_db() as cconn:
+                row = cconn.execute(
+                    "SELECT poster_path, fanart_path, extrafanart_json FROM catalog_items WHERE canonical_key = ?",
+                    (ck,),
+                ).fetchone()
+            if row:
+                cands: list[str] = []
+                if row["fanart_path"]:
+                    cands.append(str(row["fanart_path"]))
+                for su in json.loads(row["extrafanart_json"] or "[]")[:3]:
+                    if su:
+                        cands.append(str(su))
+                if row["poster_path"]:
+                    cands.append(str(row["poster_path"]))
+                best_banner: tuple[str, float] | None = None
+                for ref in cands:
+                    if not ref:
+                        continue
+                    dims = self.vision.probe_image_dims(ref, allow_remote=False)
+                    if dims and dims[1] > 0:
+                        ratio = round(dims[0] / float(dims[1]), 3)
+                        if best_banner is None and ratio >= 1.25 and dims[0] >= 480:
+                            best_banner = (ref, ratio)
+                if best_banner is not None:
+                    with self.db.user_db() as uconn:
+                        uconn.execute(
+                            "INSERT INTO banner_ok(canonical_key, url, ratio, updated_at) VALUES(?,?,?,?) "
+                            "ON CONFLICT(canonical_key) DO UPDATE SET url=excluded.url, ratio=excluded.ratio, updated_at=excluded.updated_at",
+                            (ck, best_banner[0], best_banner[1], utc_now_iso()),
+                        )
+                    out["banner_ok"] = True
+        except Exception:
+            pass
+
+        # 3. Companion local subtitles + 1s lossless embedded soft-sub extraction (STRICTLY skipped on cloud/strm!)
+        try:
+            subs = self.subtitles.discover_subtitles(ck, include_cloud=not (is_cloud or is_strm))
+            out["local_subtitles"] = len(subs)
+            if not subs and not is_cloud and not is_strm:
+                ext_res = self.subtitles.extract_embedded_soft_sub(ck)
+                if ext_res and ext_res.get("ok"):
+                    out["embedded_sub_extracted"] = True
+        except Exception:
+            pass
+
+        return out
+
+    # --- Stage 3: Priority Online Subtitle Auto-Match (xunlei + javzimu, v3 >= 75, hardsub analysis_only=1) ---
+
+    def _run_stage3(self, job: dict[str, Any], cfg: dict[str, Any], *, user_id: int = 1) -> dict[str, Any]:
+        ck = str(job["canonical_key"])
+        lkey = str(job.get("library_key") or "")
+        if bool(job.get("is_non_standard")):
+            return {"skipped": True, "reason": "non_standard"}
+        is_cloud, is_strm = self._item_cloud_flags(ck, lkey)
+
+        # Already has local or cached subtitle?
+        disc = self.subtitles.discover_subtitles(ck, include_cloud=not (is_cloud or is_strm))
+        cached = self.subtitles.list_item_subtitles(ck, user_id=user_id).get("cached") or []
+        if disc or cached:
+            return {"skipped": True, "reason": "subtitle_already_present", "count": len(disc) + len(cached)}
+
+        min_score = max(30, min(100, int(cfg.get("subtitle_min_score") or 75)))
+        try:
+            mres = self.subtitles.auto_match_one(ck, min_score=min_score, lang="chs")
+            if mres.get("ok") and mres.get("saved"):
+                self._bump_daily(auto_subtitled=1)
+                return {
+                    "matched": True,
+                    "provider": mres.get("provider", ""),
+                    "subtitle_id": mres.get("subtitle_id", ""),
+                }
+            return {"matched": False, "reason": str(mres.get("reason") or "no_candidate")}
+        except Exception as exc:
+            return {"matched": False, "error": str(exc)[:200]}
+
+    # --- Stage 4: Budget- & Fuse-Protected AI Processing (Translate + Chapters; NEVER pre-run Story Mode!) ---
+
+    def _run_stage4(self, job: dict[str, Any], _cfg: dict[str, Any], *, user_id: int = 1) -> dict[str, Any]:
+        ck = str(job["canonical_key"])
+        out: dict[str, Any] = {
+            "translated_fields": [],
+            "chapters_status": "skipped",
+            "story_prewarmed": False,  # Architectural invariant: Story Mode stays strictly lazy on click!
+        }
+
+        llm = self.translator.llm
+        llm_ready = bool(llm.cfg.base_url.strip()) and not llm.cfg.paused and not llm._circuit_tripped
+
+        # 1. Japanese title/plot backfill translation + FTS refresh (cache hits still work even if LLM paused)
+        try:
+            with self.db.catalog_db() as cconn:
+                row = cconn.execute(
+                    "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, studio, series, locked_fields_json "
+                    "FROM catalog_items WHERE canonical_key = ?",
+                    (ck,),
+                ).fetchone()
+            if row:
+                locked = set(json.loads(row["locked_fields_json"] or "[]"))
+                translated_any = False
+                for fname in ("title", "plot"):
+                    if fname in locked or not needs_translation(str(row[fname] or ""), fname):
+                        continue
+                    cached = self.translator.lookup_cache(str(row[fname]), fname)
+                    if cached:
+                        new_val = cached
+                    elif llm_ready:
+                        try:
+                            tres = self.translator.translate_field(
+                                str(row[fname]), fname, ignore_window=False, item_key=ck
+                            )
+                            new_val = tres["text"] if (tres.get("ok") and tres.get("text")) else ""
+                        except LLMFuseTrippedError as exc:
+                            out["translate_fuse"] = str(exc)
+                            llm_ready = False
+                            new_val = ""
+                    else:
+                        new_val = ""
+                    if new_val:
+                        with self.db.catalog_db() as cconn:
+                            cconn.execute(
+                                f"UPDATE catalog_items SET {fname} = ?, updated_at = ? WHERE id = ?",
+                                (new_val, utc_now_iso(), int(row["id"])),
+                            )
+                        out["translated_fields"].append(fname)
+                        translated_any = True
+                if translated_any:
+                    with self.db.catalog_db() as cconn:
+                        cur = cconn.execute(
+                            "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, studio, series "
+                            "FROM catalog_items WHERE id = ?",
+                            (int(row["id"]),),
+                        ).fetchone()
+                        if cur:
+                            cconn.execute("DELETE FROM catalog_fts WHERE canonical_key = ?", (ck,))
+                            cconn.execute(
+                                "INSERT INTO catalog_fts(canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+                                "VALUES(?,?,?,?,?,?,?,?)",
+                                (
+                                    cur["canonical_key"],
+                                    cur["number"] or "",
+                                    cur["title"] or "",
+                                    cur["plot"] or "",
+                                    " ".join(json.loads(cur["actors_json"] or "[]")),
+                                    " ".join(json.loads(cur["tags_json"] or "[]")),
+                                    cur["studio"] or "",
+                                    cur["series"] or "",
+                                ),
+                            )
+                    self._bump_daily(auto_translated=1)
+        except Exception as exc:
+            out["translate_error"] = str(exc)[:200]
+
+        # 2. Subtitle-driven plot chapter analysis (>= 30 cues; graceful skip if LLM unconfigured/paused/tripped)
+        try:
+            with self.db.user_db() as uconn:
+                existing_ch = uconn.execute(
+                    "SELECT status FROM media_chapters WHERE canonical_key = ?", (ck,)
+                ).fetchone()
+            if existing_ch and str(existing_ch["status"]) == "ok":
+                out["chapters_status"] = "already_ok"
+            elif not llm.cfg.base_url.strip():
+                out["chapters_status"] = "llm_unconfigured"
+            elif llm.cfg.paused or llm._circuit_tripped:
+                out["chapters_status"] = "fuse_skipped"
+            else:
+                cues, _sha, _ao = self.subtitles.load_cues(ck)
+                if len(cues) < 30:
+                    out["chapters_status"] = "insufficient_cues"
+                else:
+                    try:
+                        cres = self.subtitles.analyze_chapters(ck, ignore_window=False)
+                        out["chapters_status"] = str(cres.get("status") or ("ok" if cres.get("ok") else "skipped"))
+                        if cres.get("ok") and cres.get("status") == "ok":
+                            self._bump_daily(auto_chapters=1)
+                    except LLMFuseTrippedError as exc:
+                        out["chapters_status"] = "fuse_skipped"
+                        out["chapters_fuse"] = str(exc)
+        except Exception as exc:
+            out["chapters_status"] = "error_skipped"
+            out["chapters_error"] = str(exc)[:200]
+
+        return out
+
+    # ------------------------------------------------------------------
+    # Auto-Discovery: Local Physical mtime Diff Scan + Webhook Notify
+    # ------------------------------------------------------------------
+
+    def _load_dir_mtimes(self, library_key: str) -> dict[str, int]:
+        with self.db.user_db() as uconn:
+            return {
+                str(r["dir_path"]): int(r["mtime_ns"] or 0)
+                for r in uconn.execute(
+                    "SELECT dir_path, mtime_ns FROM library_dir_mtimes WHERE library_key = ?",
+                    (library_key,),
+                ).fetchall()
+            }
+
+    def _save_dir_mtimes(self, library_key: str, dir_mtimes: dict[str, int]) -> None:
+        if not dir_mtimes:
+            return
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            for dp, mt in dir_mtimes.items():
+                uconn.execute(
+                    "INSERT INTO library_dir_mtimes(library_key, dir_path, mtime_ns, updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(library_key, dir_path) DO UPDATE SET mtime_ns=excluded.mtime_ns, updated_at=excluded.updated_at",
+                    (library_key, dp, int(mt), now),
+                )
+
+    def run_incremental_local_scans(self, *, force: bool = False, start_async: bool = True) -> dict[str, Any]:
+        """Lightweight mtime-diff incremental scan STRICTLY for local physical libraries (is_cloud_mount=0)."""
+        cfg = self.get_config()
+        if not force and not cfg.get("auto_scan_enabled", True):
+            return {"ok": True, "skipped": True, "reason": "auto_scan_disabled", "libraries_scanned": 0, "enqueued": 0}
+
+        default_iv = int(cfg.get("auto_scan_interval_sec") or 600)
+        now_ts = time.time()
+        with self.db.catalog_db() as cconn:
+            libs = [
+                dict(r)
+                for r in cconn.execute(
+                    "SELECT library_key, provider, root_path, config_json FROM libraries WHERE provider = 'local'"
+                ).fetchall()
+            ]
+
+        scanned_libs: list[dict[str, Any]] = []
+        skipped_cloud = 0
+        total_enqueued = 0
+        for lib in libs:
+            lkey = str(lib["library_key"])
+            # Anti-ban hard rule: NEVER poll cloud-mount libraries in the background!
+            if is_library_cloud_mount(self.db, lkey):
+                skipped_cloud += 1
+                continue
+            lcfg = json.loads(lib["config_json"] or "{}")
+            iv = int(lcfg.get("auto_scan_interval_sec", default_iv))
+            if not force:
+                if iv <= 0:
+                    continue
+                last_t = self._last_auto_scan_ts.get(lkey, 0.0)
+                if now_ts - last_t < iv:
+                    continue
+
+            self._last_auto_scan_ts[lkey] = now_ts
+            # Incremental background discovery only scans currently mounted/present local dirs (never mutates offline state on cold boot/unmounted USB)
+            if probe_path(lib["root_path"]).state != PathState.PRESENT_DIR:
+                continue
+            prev_mtimes = self._load_dir_mtimes(lkey)
+            # First run has empty prev_mtimes -> pass None so full initial scan runs cleanly
+            sres = self.local_provider.scan_library(
+                lkey,
+                lib["root_path"],
+                provider_name="local",
+                prev_dir_mtimes=prev_mtimes if prev_mtimes else None,
+            )
+            if sres.get("ok") and sres.get("dir_mtimes"):
+                self._save_dir_mtimes(lkey, sres["dir_mtimes"])
+            enq = self.enqueue_from_scan(sres, start_async=start_async)
+            total_enqueued += int(enq["enqueued"])
+            scanned_libs.append({
+                "library_key": lkey,
+                "scanned": int(sres.get("scanned") or 0),
+                "skipped_unchanged_dirs": int(sres.get("skipped_unchanged_dirs") or 0),
+                "new_items": int(enq["enqueued"]),
+            })
+
+        return {
+            "ok": True,
+            "libraries_scanned": len(scanned_libs),
+            "skipped_cloud_libraries": skipped_cloud,
+            "enqueued": total_enqueued,
+            "details": scanned_libs,
+        }
+
+    def notify_library(
+        self,
+        library_key: str,
+        *,
+        subpath: str = "",
+        start_async: bool = True,
+    ) -> dict[str, Any]:
+        """Targeted webhook discovery for ANY library (including cloud mounts/.strm) without full-tree polling."""
+        with self.db.catalog_db() as cconn:
+            lib = cconn.execute(
+                "SELECT library_key, provider, root_path, config_json FROM libraries WHERE library_key = ?",
+                (library_key,),
+            ).fetchone()
+        if not lib:
+            raise FileNotFoundError(f"媒体库 {library_key} 不存在")
+        provider = str(lib["provider"] or "local")
+        if provider not in ("local", "strm"):
+            raise ValueError(f"媒体库类型 {provider} 不支持目录通知扫描")
+        sres = self.local_provider.scan_library(
+            library_key,
+            lib["root_path"],
+            provider_name=provider,
+            subpath=subpath,
+        )
+        enq = self.enqueue_from_scan(sres, start_async=start_async)
+        return {
+            "ok": True,
+            "library_key": library_key,
+            "subpath": subpath,
+            "scanned": int(sres.get("scanned") or 0),
+            "new_canonical_keys": sres.get("new_canonical_keys") or [],
+            "non_standard_keys": sres.get("non_standard_keys") or [],
+            "enqueued": int(enq["enqueued"]),
+        }
