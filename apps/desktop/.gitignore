@@ -1,0 +1,8 @@
+# Local runtime native libmpv binaries (fetched in CI / local setup; never commit large binaries)
+src-tauri/resources/libmpv/*.dll
+src-tauri/resources/libmpv/*.dylib
+src-tauri/resources/libmpv/*.so*
+src-tauri/resources/libmpv/*.a
+src-tauri/resources/libmpv/*.lib
+src-tauri/target/
+node_modules/

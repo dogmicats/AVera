@@ -1,0 +1,299 @@
+@import "tailwindcss";
+@import "../../../../packages/design-tokens/generated/tokens.css";
+
+:root {
+  /* Semantic aliases derived from packages/design-tokens/generated/tokens.css (Single Source of Truth) */
+  --accent-2: var(--accent2);
+  --ink: var(--accent-ink);
+  --soft: var(--accent-soft);
+  --accent2-rgb: 242, 140, 176;
+  --ink-rgb: 255, 158, 191;
+  --pill-base: rgba(255, 255, 255, 0.125);
+  --pill-edge: rgba(255, 255, 255, 0.22);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background-color: var(--bg-root);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  color-scheme: dark;
+}
+
+::selection {
+  background: rgba(var(--accent-rgb), 0.35);
+  color: var(--on-accent);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Slim obsidian scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+@layer components {
+/* =====================================================================
+ * EdgeLight — 1:1 复刻鸿蒙端 EdgeLight.ets 四层光学描边（参数全吃 tokens.css）
+ * ① 顶边 18% -> 0 (46%) 竖直柔光
+ * ② 4px 内衬微光 (8%)
+ * ③ 内侧 1px 暗断面 (rgba(0,0,0,0.20))
+ * ④ 最外圈 1px 头发丝亮边 (30%)
+ * ===================================================================== */
+.edge-light {
+  position: relative;
+  isolation: isolate;
+}
+
+.edge-light::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 2;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, var(--edgelight-sheen, 0.18)) 0%,
+    rgba(255, 255, 255, 0.058) 16%,
+    rgba(255, 255, 255, 0) 46%,
+    rgba(255, 255, 255, 0) 100%
+  );
+}
+
+.edge-light::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 3;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, var(--edgelight-ring, 0.30)),
+    inset 0 0 0 2px rgba(0, 0, 0, var(--edgelight-dark, 0.20)),
+    inset 0 0 0 var(--edgelight-bloom-w, 4px) rgba(255, 255, 255, var(--edgelight-bloom, 0.08));
+}
+
+.edge-light-accent::before {
+  background: linear-gradient(
+    180deg,
+    rgba(var(--ink-rgb), 0.22) 0%,
+    rgba(var(--ink-rgb), 0.07) 18%,
+    rgba(var(--ink-rgb), 0) 48%,
+    transparent 100%
+  );
+}
+
+.edge-light-accent::after {
+  box-shadow:
+    inset 0 0 0 1px rgba(var(--ink-rgb), 0.44),
+    inset 0 0 0 2px rgba(0, 0, 0, 0.22),
+    inset 0 0 0 4px rgba(var(--accent-rgb), 0.13);
+}
+
+.edge-light-subtle::before {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.09) 0%,
+    rgba(255, 255, 255, 0.025) 18%,
+    transparent 44%
+  );
+}
+
+.edge-light-subtle::after {
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.15),
+    inset 0 0 0 2px rgba(0, 0, 0, 0.18),
+    inset 0 0 0 3px rgba(255, 255, 255, 0.04);
+}
+
+/* =====================================================================
+ * GlassKit — 1:1 复刻鸿蒙端液态玻璃分层语言
+ * ===================================================================== */
+.glass-bar {
+  background: color-mix(in srgb, var(--bg-raised) 74%, transparent);
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.45);
+}
+
+.glass-rail {
+  background: color-mix(in srgb, var(--bg-raised) 78%, transparent);
+  backdrop-filter: blur(28px) saturate(165%);
+  -webkit-backdrop-filter: blur(28px) saturate(165%);
+  border-right: 1px solid var(--stroke);
+}
+
+.glass-capsule {
+  background: var(--pill-base);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border: 0.75px solid var(--pill-edge);
+  color: var(--text-primary);
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.30);
+  transition: background 180ms ease, border-color 180ms ease, transform 160ms ease, color 180ms ease;
+}
+
+.glass-capsule:hover {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+.glass-capsule-active {
+  background: rgba(var(--accent-rgb), 0.22);
+  border-color: rgba(var(--ink-rgb), 0.48);
+  color: var(--ink);
+  box-shadow: 0 4px 16px rgba(var(--accent-rgb), 0.24);
+}
+
+.glass-capsule-active:hover {
+  background: rgba(var(--accent-rgb), 0.28);
+  border-color: rgba(var(--ink-rgb), 0.62);
+}
+
+.glass-card {
+  background: color-mix(in srgb, var(--card) 86%, transparent);
+  border: 1px solid var(--stroke);
+  border-radius: var(--r-card);
+  transition: border-color 200ms ease, background 200ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
+}
+
+.glass-card:hover {
+  border-color: var(--stroke-hi);
+  background: color-mix(in srgb, var(--card-hi) 90%, transparent);
+}
+
+/* Primary CTA — 宝石渐变 + --on-accent 自动对比度字色 + 外微光 */
+.cta-gem {
+  background: linear-gradient(var(--cta-angle, 132deg), var(--accent) 0%, var(--accent2) 100%);
+  color: var(--on-accent);
+  font-weight: 600;
+  box-shadow:
+    0 6px 24px rgba(var(--accent-rgb), 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  transition: filter 160ms ease, transform 160ms ease, box-shadow 200ms ease;
+}
+
+.cta-gem:hover {
+  filter: brightness(1.06);
+  box-shadow:
+    0 8px 30px rgba(var(--accent-rgb), 0.50),
+    inset 0 1px 0 rgba(255, 255, 255, 0.36);
+}
+
+.cta-gem:active {
+  transform: scale(0.98);
+}
+
+.cta-gem:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.pill-shadow-text {
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.55);
+}
+}
+
+/* Dynamic Ambient Glass Orbs — 450ms smooth color transition */
+.ambient-orb {
+  transition: background var(--ambient-ms, 450ms) ease, opacity var(--ambient-ms, 450ms) ease;
+  pointer-events: none;
+  will-change: background, opacity;
+}
+
+/* Skeleton shimmer */
+@keyframes amaneShimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.glass-shimmer {
+  background: linear-gradient(
+    110deg,
+    rgba(255, 255, 255, 0.04) 25%,
+    rgba(255, 255, 255, 0.11) 48%,
+    rgba(255, 255, 255, 0.04) 72%
+  );
+  background-size: 200% 100%;
+  animation: amaneShimmer 1.6s linear infinite;
+}
+
+/* 3D Contrast Flip Card (表·写真 / 里·剧照) */
+.flip-perspective {
+  perspective: 1200px;
+}
+
+.flip-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.flip-inner.is-flipped {
+  transform: rotateY(180deg);
+}
+
+.flip-face {
+  position: absolute;
+  inset: 0;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.flip-back {
+  transform: rotateY(180deg);
+}
+
+/* Library mirrored reflection (1:1 HomeTab.ets LibCardCell) */
+.lib-reflection-mask {
+  mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.50) 0%, rgba(0, 0, 0, 0.25) 40%, rgba(0, 0, 0, 0) 84%);
+  -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.50) 0%, rgba(0, 0, 0, 0.25) 40%, rgba(0, 0, 0, 0) 84%);
+}
+
+/* Tauri frameless drag region */
+.tauri-drag-region {
+  -webkit-app-region: drag;
+}
+.tauri-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* No scrollbar helper for horizontal strips */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

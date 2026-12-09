@@ -1,0 +1,816 @@
+export interface MediaPalette {
+  dominant: string;
+  secondary: string;
+  muted_bg: string;
+  glow: string;
+  on_dominant?: string;
+}
+
+export interface MediaItem {
+  id: number;
+  canonical_key?: string;
+  number: string;
+  title: string;
+  original_title?: string;
+  plot?: string;
+  actors?: string[];
+  tags?: string[];
+  studio?: string;
+  series?: string;
+  director?: string;
+  release?: string;
+  release_date?: string;
+  runtime?: number;
+  runtime_sec?: number;
+  content_type?: string;
+  score?: number;
+  poster?: string;
+  fanart?: string;
+  updated_at?: string;
+  position?: number;
+  duration?: number;
+  marks?: string[];
+  my_rating?: number;
+  fanart_ratio?: number;
+  reason_kind?: string;
+  reason_text?: string;
+  versions?: number;
+  source_count?: number;
+  is_online?: boolean;
+  palette?: MediaPalette;
+  watch_later?: boolean;
+  favorite?: boolean;
+  collection_ids?: number[];
+  has_chapters?: boolean;
+  has_story?: boolean;
+  urls?: {
+    poster?: string;
+    fanart?: string;
+    thumb?: string;
+    play_direct?: string;
+    play_remux?: string;
+  };
+}
+
+export interface MediaSourceItem {
+  id: number;
+  library_key: string;
+  file_path: string;
+  desktop_smb_path?: string;
+  file_size: number;
+  duration_sec?: number;
+  resolution?: string;
+  codec?: string;
+  is_online: number;
+  has_external_sub?: number;
+  version_tags?: string[];
+  play_direct?: string;
+  play_remux?: string;
+}
+
+export interface AuthUser {
+  id?: number;
+  user_id?: number;
+  username: string;
+  role: 'admin' | 'viewer' | string;
+  auth_mode?: string;
+  csrf_token?: string;
+}
+
+export type CardTitleField =
+  | 'number'
+  | 'title'
+  | 'original_title'
+  | 'actors'
+  | 'year'
+  | 'release_date'
+  | 'studio'
+  | 'series';
+
+export interface CloudUserPreferences {
+  theme_key: string;
+  card_title_fields: CardTitleField[];
+  grid_columns: number;
+  still_columns: number;
+  home_modules?: Array<{ key: string; label?: string; enabled: boolean }>;
+  [k: string]: unknown;
+}
+
+export interface MediaFile {
+  id: number;
+  path: string;
+  size: number;
+  duration: number;
+  definition: string;
+  mosaic: string;
+  has_subtitle_in_name: boolean;
+  has_external_subtitle: boolean;
+  library_id: number;
+}
+
+export interface StreamItem {
+  key: string;
+  file_id: number;
+  name: string;
+  size: number;
+  duration: number;
+  definition: string;
+  has_subtitle: boolean;
+  library: string;
+  content_type: string;
+  available: boolean;
+  detail: string;
+}
+
+export interface CommentItem {
+  id: number;
+  body: string;
+  created_at: string;
+  updated_at: string;
+  mine?: boolean;
+}
+
+export interface AnnotationItem {
+  id: number;
+  metadata_id: number;
+  file_key?: string;
+  time_sec: number;
+  text: string;
+  created_at?: string;
+}
+
+export interface MetaOverrideFields {
+  title?: string;
+  plot?: string;
+  studio?: string;
+  series?: string;
+  release?: string;
+  tags?: string[];
+  actors?: string[];
+}
+
+export interface ItemDetail extends MediaItem {
+  favorite: boolean;
+  position: number;
+  duration: number;
+  finished: boolean;
+  files: MediaFile[];
+  sources?: MediaSourceItem[];
+  marks: string[];
+  stills: string[];
+  still_ratios?: number[];
+  still_likes?: string[];
+  watch_later?: boolean;
+  comments: CommentItem[];
+  my_rating?: number;
+  collection_ids?: number[];
+  frame_cover?: string;
+  my_stills?: string[];
+  poster_is_custom?: boolean;
+  overridden?: boolean;
+  locked_fields?: string[];
+  palette?: MediaPalette;
+  has_chapters?: boolean;
+  chapter_count?: number;
+  has_story?: boolean;
+  story_styles?: string[];
+  plot_summary?: string;
+  plot_tags?: string[];
+  trailers?: string[];
+}
+
+export interface LibraryInfo {
+  id: number;
+  name: string;
+  count: number;
+  cover?: string;
+  posters?: string[];
+}
+
+export interface HomeRow {
+  kind: string;
+  id: string;
+  title: string;
+  library_id?: number;
+  count?: number;
+  items: MediaItem[];
+}
+
+export interface HomeData {
+  hero: MediaItem[];
+  continue: MediaItem[];
+  recommend: MediaItem[];
+  banners: MediaItem[];
+  rows: HomeRow[];
+  libraries: LibraryInfo[];
+  generated_at: string;
+  home_date?: string;
+}
+
+export interface BrowseResult {
+  items: MediaItem[];
+  total: number;
+  offset: number;
+  limit: number;
+  sort?: string;
+  order?: string;
+}
+
+export interface ClientConfig {
+  version: string;
+  image_token: string;
+  playback_source: string;
+  libraries: LibraryInfo[];
+  public_amane_url?: string;
+  generated_at?: string;
+}
+
+export interface ServerCapabilities {
+  version: string;
+  setup_required?: boolean;
+  extensions: string[];
+  role: 'admin' | 'viewer';
+  supportsCookieAuth: boolean;
+  supportsSignedMedia: boolean;
+  supportsRemux: boolean;
+  trailersEnabled?: boolean;
+  publicAmaneUrl?: string;
+  features?: Record<string, unknown> & { trailers?: { enabled?: boolean } };
+  plugins?: {
+    slots?: string[];
+    loaded_count?: number;
+    total_count?: number;
+    actions?: Array<{
+      plugin_id: string;
+      id: string;
+      label: string;
+      placement?: string;
+      requires_admin?: boolean;
+    }>;
+  };
+  storage?: {
+    db_dir?: string;
+    assets_dir?: string;
+    decoupled?: boolean;
+    default_legacy_dir?: string;
+    default_legacy_user_dir?: string;
+  };
+}
+
+export interface MediaChapter {
+  idx: number;
+  start_ms: number;
+  end_ms: number;
+  kind: 'plot' | 'nsfw' | string;
+  title: string;
+  detail: string;
+  quote_line?: number;
+  quote_ms?: number;
+  quote_text?: string;
+  spoiler?: boolean;
+  thumb_ms?: number;
+  thumb?: string;
+}
+
+export interface PlotTagItem {
+  id: number;
+  name: string;
+  category?: string;
+  status?: string;
+  count?: number;
+  sample_mid?: number;
+  hook_quote?: string;
+  cover?: string;
+  covers?: string[];
+}
+
+export interface ChaptersPayload {
+  ok: boolean;
+  metadata_id: number;
+  status: string;
+  summary: string;
+  source?: string;
+  error?: string;
+  tags: PlotTagItem[];
+  chapters: MediaChapter[];
+  llm_configured?: boolean;
+  paused?: boolean;
+}
+
+export interface PlotTagSceneItem {
+  metadata_id: number;
+  number: string;
+  title: string;
+  actors?: string[];
+  studio?: string;
+  score?: number;
+  poster?: string;
+  fanart?: string;
+  chapter_idx: number;
+  chapter_title: string;
+  start_ms: number;
+  end_ms: number;
+  kind: string;
+  quote_text?: string;
+  detail?: string;
+  thumb?: string;
+}
+
+export interface PlotTagMediaResp {
+  ok: boolean;
+  tag: PlotTagItem;
+  scenes?: PlotTagSceneItem[];
+  items: MediaItem[];
+  total: number;
+  page?: number;
+  page_size?: number;
+}
+
+export interface StoryPage {
+  idx: number;
+  start_ms: number;
+  end_ms?: number;
+  kind?: string;
+  spoiler?: boolean;
+  pov?: string;
+  tone?: string;
+  epigraph?: string;
+  title: string;
+  context?: string;
+  narration: string;
+  quote?: string;
+  thumb?: string;
+  frames?: string[];
+}
+
+export interface StoryScriptResp {
+  ok: boolean;
+  metadata_id: number;
+  style: string;
+  story_title?: string;
+  epigraph?: string;
+  word_count?: number;
+  cached?: boolean;
+  novelized?: boolean;
+  available_styles?: string[];
+  pages: StoryPage[];
+}
+
+export interface ActorItem {
+  id: number;
+  name: string;
+  image?: string;
+  avatar?: string;
+  count?: number;
+  media_count?: number;
+  gender?: string;
+  favorite?: boolean;
+  isFavorite?: boolean;
+  myRating?: number;
+  aliases?: string[];
+  cup?: string;
+  birthday?: string;
+  height?: number;
+  posters?: Array<{ id: number; url: string }>;
+}
+
+export interface ActorDetail extends ActorItem {
+  bio?: string;
+  measurements?: string;
+  debut?: string;
+  stills?: string[];
+  sns?: Array<{ platform: string; label?: string; url: string; handle?: string }>;
+}
+
+export interface ContrastPair {
+  id: string;
+  front: string;
+  back: string;
+  ratio?: number;
+  back_ratio?: number;
+  front_source?: string;
+  metadata_id: number;
+  number: string;
+  title: string;
+}
+
+export interface WardrobeTag {
+  name: string;
+  count: number;
+  category?: string;
+  sample_url?: string;
+  ratio?: number;
+}
+
+export interface VisualChannel {
+  id: number;
+  name: string;
+  prompt_text?: string;
+  color_hint?: string;
+  is_builtin?: number;
+  hidden?: number;
+  count?: number;
+  covers?: string[];
+  cover?: string;
+  tags?: string[];
+}
+
+export interface StillItem {
+  url: string;
+  metadata_id: number;
+  number?: string;
+  title?: string;
+  ratio?: number;
+  liked?: boolean;
+  score?: number;
+  actors?: string[];
+}
+
+export interface HighlightItem {
+  t: number;
+  ms: number;
+  url: string;
+  picked?: boolean;
+  metadata_id?: number;
+  number?: string;
+  title?: string;
+}
+
+export interface HighlightsPayload {
+  ok: boolean;
+  id: number;
+  file_id?: number;
+  file_key?: string;
+  duration?: number;
+  items: HighlightItem[];
+  pending?: number;
+  reason?: string;
+}
+
+export interface PreviewMeta {
+  ok: boolean;
+  pending?: boolean;
+  file_id?: number;
+  url?: string;
+  cols?: number;
+  rows?: number;
+  count?: number;
+  w?: number;
+  h?: number;
+  interval?: number;
+  duration?: number;
+  reason?: string;
+}
+
+export interface ShortsItem {
+  meta_id: number;
+  file_id?: number;
+  file_key?: string;
+  number: string;
+  title: string;
+  start: number;
+  dur: number;
+  score?: number;
+  poster?: string;
+  thumb?: string;
+  actor?: string;
+  actor_img?: string;
+  actor_id?: number;
+  palette?: MediaPalette;
+  cues?: Array<{ s: number; e: number; t: string }>;
+}
+
+export interface RadarFollow {
+  actor_id: number;
+  actor_name: string;
+  avatar?: string;
+  last_sync?: string;
+  last_status?: string;
+  owned_count: number;
+  total_count: number;
+  missing_count: number;
+}
+
+export interface RadarItem {
+  id?: number;
+  number: string;
+  title: string;
+  actor_id: number;
+  actor_name?: string;
+  release_date?: string;
+  cover?: string;
+  owned?: boolean;
+  bucket?: string;
+  state?: string;
+  noise_reason?: string;
+  provider?: string;
+  metadata_id?: number;
+}
+
+export interface RadarResponse {
+  ok: boolean;
+  syncing?: boolean;
+  follows: RadarFollow[];
+  tab_counts?: Record<string, number>;
+  items: RadarItem[];
+  noise_items?: RadarItem[];
+  noise_count?: number;
+  providers?: Array<{
+    provider: string;
+    fail_count: number;
+    in_cooldown: boolean;
+    cooldown_mins: number;
+    last_error: string;
+  }>;
+}
+
+export interface FacetItem {
+  id: number;
+  name: string;
+  count: number;
+  favorite?: boolean;
+  cover?: string;
+  posters?: Array<{ id: number; url: string }>;
+}
+
+export interface SmartSearchChip {
+  id: string;
+  kind: string;
+  label: string;
+  negated?: boolean;
+}
+
+export interface SmartSearchScene {
+  metadata_id: number;
+  number: string;
+  title: string;
+  poster?: string;
+  thumb?: string;
+  chapter_title?: string;
+  start_ms: number;
+  end_ms?: number;
+  quote_text?: string;
+  detail?: string;
+  score?: number;
+}
+
+export interface SmartSearchResponse {
+  ok: boolean;
+  q: string;
+  parsed?: {
+    chip_objs?: SmartSearchChip[];
+    summary?: string;
+  };
+  chips?: SmartSearchChip[];
+  movies: MediaItem[];
+  stills: StillItem[];
+  scenes?: SmartSearchScene[];
+  chapters?: SmartSearchScene[];
+  relaxed_reason?: string;
+  followups?: string[];
+}
+
+export interface SearchAliasItem {
+  alias: string;
+  target: string;
+  kind?: string;
+  source?: 'user' | 'builtin';
+}
+
+export interface TasteResponse {
+  preset: string;
+  explore_ratio?: number;
+  presets: Array<{ key: string; label: string; desc: string }>;
+  samples: {
+    rated: number;
+    favorites: number;
+    watched: number;
+    seeds: number;
+  };
+  actors: Array<{ name: string; count: number; ratio: number }>;
+  tags: Array<{ name: string; count: number; ratio: number }>;
+  series: Array<{ name: string; count: number; ratio: number }>;
+  studios: Array<{ name: string; count: number; ratio: number }>;
+  eras?: Array<{ name: string; count: number; ratio: number }>;
+  plot_tags?: Array<{ name: string; count: number; ratio: number }>;
+}
+
+export interface StatsOverview {
+  favorites?: number;
+  history?: number;
+  finished?: number;
+  library_items?: number;
+  total_seconds?: number;
+  total_hours?: number;
+  streak_days?: number;
+  active_days?: number;
+  avg_rating?: number;
+}
+
+export interface CalendarDay {
+  date: string;
+  count: number;
+  seconds?: number;
+}
+
+export interface TierEntry {
+  id: number;
+  kind?: string;
+  name?: string;
+  number?: string;
+  title?: string;
+  poster?: string;
+  score?: number;
+}
+
+export interface TierRow {
+  key: string;
+  label: string;
+  color?: string;
+  items: TierEntry[];
+}
+
+export interface TierData {
+  id?: number;
+  created_at?: string;
+  total: number;
+  rows: TierRow[];
+}
+
+export interface CollectionItem {
+  id: number;
+  name: string;
+  n?: number;
+  count?: number;
+  created_at?: string;
+  covers?: string[];
+}
+
+export interface SubtitleItem {
+  id: string;
+  label?: string;
+  name?: string;
+  lang?: string;
+  source?: string;
+  format?: string;
+  url?: string;
+  selected?: boolean;
+}
+
+export interface SubtitleSearchResult {
+  provider: string;
+  name: string;
+  lang?: string;
+  score?: number;
+  meta_score?: number;
+  ref: string;
+  size?: number;
+}
+
+export interface SubtitleAutoTask {
+  id: string;
+  status: string;
+  total?: number;
+  done?: number;
+  matched?: number;
+  failed?: number;
+  created_at?: string;
+}
+
+export interface AiConfigData {
+  llm_base_url: string;
+  llm_api_key_set: boolean;
+  llm_api_key_hint: string;
+  llm_model: string;
+  llm_price_in: number;
+  llm_price_out: number;
+  daily_max_films: number;
+  daily_max_tokens: number;
+  warm_mode: string;
+  backfill_offpeak_only?: boolean;
+  paused: boolean;
+  pause_reason: string;
+  llm_configured: boolean;
+  radar_proxy?: string;
+  active_profile_id?: number;
+  profiles?: Array<{
+    id: number;
+    name: string;
+    base_url: string;
+    api_key_set: boolean;
+    api_key_hint: string;
+    model: string;
+  }>;
+}
+
+export interface LlmUsageResp {
+  ok: boolean;
+  currency?: string;
+  today: { films: number; calls?: number; tokens: number; cost: number };
+  month30: { films: number; calls?: number; tokens: number; cost: number };
+  all_time?: { films: number; calls?: number; tokens: number; cost: number };
+  limits: { daily_max_films: number; daily_max_tokens: number };
+  paused: boolean;
+  pause_reason?: string;
+  analyzed_total: number;
+  backfill?: {
+    status: string;
+    total: number;
+    done: number;
+    skipped: number;
+    failed: number;
+    running?: boolean;
+    current_number?: string;
+  };
+  recent?: Array<{
+    id: number;
+    number?: string;
+    model: string;
+    tok_in: number;
+    tok_out: number;
+    cost: number;
+    status: string;
+    feature_label?: string;
+    created_at: string;
+  }>;
+}
+
+export interface AnalyzedFilmItem {
+  metadata_id: number;
+  number: string;
+  title: string;
+  poster?: string;
+  summary?: string;
+  chapter_count: number;
+  has_story: boolean;
+  tags: string[];
+  updated_at?: string;
+}
+
+export interface StorageBlock {
+  key: string;
+  label: string;
+  desc?: string;
+  used_mb: number;
+  limit_mb?: number | null;
+  cleanable?: boolean;
+  status?: 'ok' | 'near' | 'over' | string;
+}
+
+export interface StorageReport {
+  ok: boolean;
+  total_mb: number;
+  free_gb?: number;
+  blocks: StorageBlock[];
+}
+
+export interface SavedView {
+  id: string;
+  name: string;
+  libraryIds: number[];
+  sort: string;
+  order: 'asc' | 'desc';
+  marks: string[];
+  minRating: number;
+  colorMood: string;
+  q: string;
+  collectionId?: number;
+  facetKind?: string;
+  facetName?: string;
+}
+
+export type LayoutMode = 'masonry' | 'justified' | 'grid' | 'list';
+
+export interface SubtitleStylePrefs {
+  fontSize: number; // 14..32 px
+  bgOpacity: number; // 0 | 0.45 | 0.78
+  bottomOffset: number; // 6..26 %
+  color: '#FFFFFF' | '#F2C14E';
+}
+
+export interface LocalUserPrefs {
+  ambientGlow: boolean;
+  hoverScrub: boolean;
+  defaultExternalPlayer: 'mpv' | 'potplayer' | 'iina';
+  subStyle: SubtitleStylePrefs;
+}
+
+export interface LightboxImage {
+  url: string;
+  title?: string;
+  subtitle?: string;
+  metadataId?: number;
+  timestampSec?: number;
+  liked?: boolean;
+}
+
+export interface MiniPlayerState {
+  metaId: number;
+  number: string;
+  title: string;
+  poster?: string;
+  fileKey?: string;
+  currentTime: number;
+  duration: number;
+  streamUrl: string;
+}

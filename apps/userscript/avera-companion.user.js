@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         AVera Browser Companion (JavDB / JavBus)
 // @namespace    https://github.com/dogmicats/AVera
-// @version      0.3.1
-// @description  在 JavDB / JavBus 实时叠加 AVera 库内状态徽章（已在库 / 可洗版 / 已想看 / 已忽略），支持详情页直达 AVera、单片一键拉入与列表多页温和导入（零风控）。
+// @version      0.4.0
+// @description  在 JavDB / JavBus 实时叠加 AVera 服务端统一 marks 与库内状态徽章（已在库 / 可洗版 / 已想看 / 已忽略），支持详情页直达 AVera、单片一键拉入与想看/片单页多页温和全量导入（零爬虫风控）。
 // @author       AVera Contributors
 // @license      MIT
+// @updateURL    https://raw.githubusercontent.com/dogmicats/AVera/main/apps/userscript/avera-companion.user.js
+// @downloadURL  https://raw.githubusercontent.com/dogmicats/AVera/main/apps/userscript/avera-companion.user.js
 // @match        https://javdb.com/*
 // @match        https://*.javdb.com/*
 // @match        https://www.javbus.com/*
@@ -25,10 +27,13 @@
   const getToken = () => (GM_getValue("avera_token", "") || "").trim();
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  GM_registerMenuCommand("⚙ 设置 AVera 服务地址与轻授权令牌", () => {
+  GM_registerMenuCommand("⚙ 设置 AVera 服务地址与最小权限令牌", () => {
     const base = window.prompt("请输入 AVera 服务地址（如 http://127.0.0.1:8780）：", getBase());
     if (base !== null) GM_setValue("avera_base", base.trim());
-    const tok = window.prompt("请输入 AVera curate 作用域令牌（在 AVera 控制台「插件与 MCP」生成）：", getToken());
+    const tok = window.prompt(
+      "请输入 AVera userscript 作用域令牌（在 AVera 管理工作台「插件 / MCP / 会话」签发）：",
+      getToken(),
+    );
     if (tok !== null) GM_setValue("avera_token", tok.trim());
     window.location.reload();
   });
@@ -53,7 +58,7 @@
             reject(e);
           }
         },
-        onerror: () => reject(new Error("无法连接到 AVera 服务，请检查地址与令牌")),
+        onerror: () => reject(new Error("无法连接到 AVera 服务，请检查地址与 userscript 令牌")),
       });
     });
   }
@@ -63,28 +68,39 @@
     const style = document.createElement("style");
     style.id = "avera-us-style";
     style.textContent = `
-      .avera-badge {
+      .avera-badge-wrap {
         position: absolute; top: 8px; left: 8px; z-index: 20;
-        padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
+        display: flex; flex-wrap: wrap; gap: 4px; max-width: calc(100% - 16px);
+        pointer-events: none;
+      }
+      .avera-badge {
+        padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
         backdrop-filter: blur(8px); border: 1px solid rgba(255,255,255,0.22);
-        color: #fff; background: rgba(11,11,15,0.82); pointer-events: none;
+        color: #fff; background: rgba(11,11,15,0.84); line-height: 1.25;
       }
       .avera-badge.owned { background: rgba(217,83,130,0.92); }
-      .avera-badge.wanted { background: rgba(235,176,58,0.90); color: #0b0b0f; }
-      .avera-badge.tomb { background: rgba(90,90,104,0.85); color: #d0d0d8; }
+      .avera-badge.upgrade { background: rgba(212,145,59,0.94); color: #1A1105; border-color: rgba(244,201,126,0.7); }
+      .avera-badge.wanted { background: rgba(78,122,230,0.92); color: #fff; }
+      .avera-badge.tomb { background: rgba(90,90,104,0.88); color: #d0d0d8; }
+      .avera-badge.mark { background: rgba(18,16,22,0.88); color: #FF9EBF; border-color: rgba(255,158,191,0.4); }
       .avera-float-bar {
         position: fixed; right: 20px; bottom: 20px; z-index: 9999;
-        display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-radius: 999px;
+        display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+        padding: 10px 14px; border-radius: 999px;
         background: rgba(18,16,22,0.92); border: 1px solid rgba(242,140,176,0.45);
         box-shadow: 0 12px 32px rgba(0,0,0,0.55); backdrop-filter: blur(12px);
       }
       .avera-us-btn {
         border: 0; border-radius: 999px; padding: 7px 14px; cursor: pointer;
         font-size: 12px; font-weight: 700; color: #fff;
-        background: linear-gradient(135deg, #D95382, #F28CB0);
+        background: linear-gradient(132deg, #D95382, #F28CB0);
       }
+      .avera-us-btn:disabled { opacity: 0.55; cursor: wait; }
       .avera-us-btn.ghost {
-        background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.18);
+        background: rgba(255,255,255,0.10); border: 1px solid rgba(255,255,255,0.20);
+      }
+      .avera-us-btn.danger {
+        background: rgba(255,90,90,0.22); border: 1px solid rgba(255,90,90,0.45); color: #ffb3b3;
       }
     `;
     document.head.appendChild(style);
@@ -92,7 +108,7 @@
 
   function collectCardsFromRoot(rootDoc) {
     const cards = [];
-    // JavDB grid items
+    // JavDB grid items (standard listings, want_watch_videos, user lists, actor filmography)
     rootDoc.querySelectorAll(".movie-list .item a.box").forEach((a) => {
       const strong = a.querySelector(".video-title strong");
       const code = strong ? strong.textContent.trim() : "";
@@ -111,9 +127,11 @@
   }
 
   function findNextPageUrl(rootDoc, curUrl) {
-    // JavDB `.pagination-next` or JavBus `a#next`
-    const nextEl = rootDoc.querySelector("a.pagination-next[href], a#next[href], li.next a[href]");
+    const nextEl = rootDoc.querySelector(
+      "a.pagination-next[href], a#next[href], li.next a[href], .pagination a[rel='next']",
+    );
     if (!nextEl) return "";
+    if (nextEl.hasAttribute("disabled") || nextEl.classList.contains("is-disabled")) return "";
     const href = nextEl.getAttribute("href");
     if (!href || href.startsWith("#")) return "";
     try {
@@ -121,6 +139,11 @@
     } catch {
       return "";
     }
+  }
+
+  function isJavDbCollectionPage() {
+    const p = window.location.pathname || "";
+    return /\/users\/(want_watch|watched|list)|\/lists\//.test(p);
   }
 
   async function renderBadges(cards) {
@@ -133,29 +156,55 @@
         const info = map[c.code.toUpperCase()] || map[c.code];
         if (!info || info.status === "missing") continue;
         c.el.style.position = "relative";
-        const badge = document.createElement("span");
-        badge.className = "avera-badge";
+        const old = c.el.querySelector(".avera-badge-wrap");
+        if (old) old.remove();
+
+        const wrap = document.createElement("div");
+        wrap.className = "avera-badge-wrap";
+
+        const main = document.createElement("span");
+        main.className = "avera-badge";
         if (info.status === "owned") {
-          badge.classList.add("owned");
-          const mk = (info.marks || []).length ? ` · ${info.marks.join(" ")}` : "";
-          badge.textContent = `✓ 已在库${mk}`;
+          main.classList.add("owned");
+          main.textContent = "✓ 已在库";
         } else if (info.status === "tombstoned") {
-          badge.classList.add("tomb");
-          badge.textContent = "已忽略";
+          main.classList.add("tomb");
+          main.textContent = "已忽略";
         } else {
-          badge.classList.add("wanted");
-          badge.textContent = "★ 订阅池中";
+          main.classList.add("wanted");
+          main.textContent = "★ 订阅池中";
         }
-        c.el.appendChild(badge);
+        wrap.appendChild(main);
+
+        // 服务端统一计算的可洗版状态提示
+        if (info.upgrade_available || info.can_upgrade) {
+          const up = document.createElement("span");
+          up.className = "avera-badge upgrade";
+          up.textContent = "↑ 可洗版";
+          wrap.appendChild(up);
+        }
+
+        // 严格消费服务端统一 compute_marks() 输出的 marks，客户端绝不私推
+        if (Array.isArray(info.marks) && info.marks.length > 0) {
+          for (const m of info.marks.slice(0, 3)) {
+            const mk = document.createElement("span");
+            mk.className = "avera-badge mark";
+            mk.textContent = String(m);
+            wrap.appendChild(mk);
+          }
+        }
+        c.el.appendChild(wrap);
       }
-    } catch {}
+    } catch {
+      // ignore offline or unconfigured token
+    }
   }
 
   function mountFloatingBar(cards) {
     const bar = document.createElement("div");
     bar.className = "avera-float-bar";
 
-    // Detect single detail page code (JavDB /v/... or JavBus /<NUMBER>)
+    // 单片详情页识别（JavDB /v/... 或 JavBus /<NUMBER>）
     const detailCodeEl = document.querySelector(".panel-block .value") || document.querySelector(".header + span");
     const h3 = document.querySelector("h3") || document.querySelector("strong.current-title");
     const pageTitle = h3 ? h3.textContent.trim() : document.title;
@@ -167,26 +216,33 @@
       addBtn.className = "avera-us-btn";
       addBtn.textContent = `+ 加入 AVera 订阅池 (${code})`;
       addBtn.addEventListener("click", async () => {
-        const magnets = [...document.querySelectorAll('a[href^="magnet:"]')].map((a) => a.href).slice(0, 5);
+        const magnets = [...document.querySelectorAll('a[href^="magnet:"], a[href^="ed2k:"]')]
+          .map((a) => a.href)
+          .slice(0, 8);
         addBtn.textContent = "同步中…";
         try {
           const r = await averaPost("/pool/import-batch", {
             source_channel: "userscript_import",
             items: [{ number: code, title: pageTitle, links: magnets, state: "wanted" }],
           });
-          addBtn.textContent = r.skipped_owned ? "✓ 库内已有更优版" : "✓ 已加入订阅池";
+          if (r.upgrade_available) {
+            addBtn.textContent = "↑ 已入池（可洗版升级）";
+          } else if (r.skipped_owned) {
+            addBtn.textContent = "✓ 库内已有更优版";
+          } else {
+            addBtn.textContent = "✓ 已加入订阅池";
+          }
         } catch (err) {
           addBtn.textContent = `失败: ${err.message}`;
         }
       });
       bar.appendChild(addBtn);
 
-      // Direct deep-link straight to this film inside AVera!
       const openBtn = document.createElement("button");
       openBtn.className = "avera-us-btn ghost";
       openBtn.textContent = `▶ 在 AVera 中打开 ${code}`;
       openBtn.addEventListener("click", () => {
-        window.open(`${getBase()}/#/?q=${encodeURIComponent(code)}`, "_blank");
+        window.open(`${getBase()}/#/library?q=${encodeURIComponent(code)}`, "_blank");
       });
       bar.appendChild(openBtn);
     }
@@ -196,6 +252,7 @@
       batchBtn.className = "avera-us-btn";
       batchBtn.textContent = `⚡ 导入本页 (${cards.length})`;
       batchBtn.addEventListener("click", async () => {
+        batchBtn.disabled = true;
         batchBtn.textContent = "批量对账导入中…";
         try {
           const r = await averaPost("/pool/import-batch", {
@@ -205,21 +262,41 @@
           batchBtn.textContent = `✓ 新增 ${r.inserted_new} · 可洗版 ${r.upgrade_available} · 跳过已有 ${r.skipped_owned}`;
         } catch (err) {
           batchBtn.textContent = `失败: ${err.message}`;
+        } finally {
+          batchBtn.disabled = false;
         }
       });
       bar.appendChild(batchBtn);
 
-      // Gentle multi-page list importer (reuses user's live browser session with 1.2s-1.8s polite pacing)
       const nextInitial = findNextPageUrl(document, window.location.href);
       if (nextInitial) {
+        let cancelRequested = false;
         const multiBtn = document.createElement("button");
         multiBtn.className = "avera-us-btn ghost";
-        multiBtn.textContent = "📚 温和翻页导入多页";
+        multiBtn.textContent = isJavDbCollectionPage() ? "📚 想看/片单温和全量导入" : "📚 温和翻页导入多页";
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.className = "avera-us-btn danger";
+        cancelBtn.textContent = "停止";
+        cancelBtn.style.display = "none";
+        cancelBtn.addEventListener("click", () => {
+          cancelRequested = true;
+          cancelBtn.textContent = "正在停止…";
+        });
+
         multiBtn.addEventListener("click", async () => {
-          const rawMax = window.prompt("最多温和扫描几页？（默认 5 页，上限 20 页，每页间隔约 1.5 秒防风控）：", "5");
+          const defPages = isJavDbCollectionPage() ? "20" : "5";
+          const rawMax = window.prompt(
+            "最多温和扫描几页？（默认 " + defPages + " 页，上限 50 页；复用当前登录态，每页随机停顿 1.3–2.0 秒零风控）：",
+            defPages,
+          );
           if (rawMax === null) return;
-          const maxPages = Math.max(1, Math.min(20, parseInt(rawMax, 10) || 5));
+          const maxPages = Math.max(1, Math.min(50, parseInt(rawMax, 10) || Number(defPages)));
+          cancelRequested = false;
           multiBtn.disabled = true;
+          cancelBtn.style.display = "inline-block";
+          cancelBtn.textContent = "停止";
+
           const collected = new Map();
           for (const c of cards) collected.set(c.code, c.title);
 
@@ -227,10 +304,11 @@
           let nextUrl = findNextPageUrl(document, curUrl);
           let pageNo = 1;
           try {
-            while (nextUrl && pageNo < maxPages) {
+            while (nextUrl && pageNo < maxPages && !cancelRequested) {
               pageNo += 1;
-              multiBtn.textContent = `温和翻页 ${pageNo}/${maxPages}（已集 ${collected.size} 部）…`;
-              await sleep(1200 + Math.floor(Math.random() * 600));
+              multiBtn.textContent = `温和翻页 ${pageNo}/${maxPages}（已采集 ${collected.size} 部）…`;
+              await sleep(1300 + Math.floor(Math.random() * 700));
+              if (cancelRequested) break;
               const resp = await fetch(nextUrl, { credentials: "include" });
               if (!resp.ok) break;
               const html = await resp.text();
@@ -246,7 +324,7 @@
               title,
               state: "wanted",
             }));
-            multiBtn.textContent = `正在导入 ${items.length} 部到 AVera…`;
+            multiBtn.textContent = `正在对账导入 ${items.length} 部到 AVera…`;
             const r = await averaPost("/pool/import-batch", {
               source_channel: "userscript_import",
               items,
@@ -256,9 +334,11 @@
             multiBtn.textContent = `中断: ${err.message}`;
           } finally {
             multiBtn.disabled = false;
+            cancelBtn.style.display = "none";
           }
         });
         bar.appendChild(multiBtn);
+        bar.appendChild(cancelBtn);
       }
     }
 

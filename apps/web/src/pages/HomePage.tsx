@@ -1,0 +1,397 @@
+import React, { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import {
+  BookOpen,
+  ChevronRight,
+  Info,
+  Play,
+  RefreshCw,
+  Sparkles,
+  Wand2,
+} from 'lucide-react';
+import { transport } from '@/adapters/transport';
+import { fetchHome, fetchPlotTags } from '@/api/client';
+import { formatTime } from '@/adapters/player';
+import {
+  AmbientBackdrop,
+  GlassCapsule,
+  PrimaryCta,
+  SectionHeader,
+  SkeletonBlock,
+} from '@/components/ui/GlassKit';
+import { PosterCard } from '@/components/media/PosterCard';
+import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
+import { useApp } from '@/state/appStore';
+
+export const HomePage: React.FC = () => {
+  const navigate = useNavigate();
+  const { cardTitleFields } = useApp();
+  const [heroIdx, setHeroIdx] = useState(0);
+  const [deckTab, setDeckTab] = useState<'recommend' | 'plot'>('recommend');
+
+  const { data: home, isLoading, refetch, isFetching } = useQuery({
+    queryKey: ['home'],
+    queryFn: () => fetchHome(false),
+  });
+
+  const { data: plotTags = [] } = useQuery({
+    queryKey: ['home-plot-tags'],
+    queryFn: () => fetchPlotTags(''),
+  });
+
+  const heroes = home?.hero?.length ? home.hero : home?.banners ?? [];
+  const activeHero = heroes[heroIdx % Math.max(1, heroes.length)];
+
+  useEffect(() => {
+    if (heroes.length <= 1) return;
+    const id = window.setInterval(() => {
+      setHeroIdx((i) => (i + 1) % heroes.length);
+    }, 8500);
+    return () => window.clearInterval(id);
+  }, [heroes.length]);
+
+  const handleRefreshHero = async () => {
+    await fetchHome(true);
+    await refetch();
+    setHeroIdx(0);
+  };
+
+  if (isLoading && !home) {
+    return (
+      <div className="space-y-8">
+        <SkeletonBlock className="w-full h-[380px] md:h-[440px] rounded-3xl" />
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
+          {Array.from({ length: 6 }).map((_, i) => (
+            <SkeletonBlock key={i} className="aspect-[116/164]" />
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative space-y-10 pb-8">
+      {/* Dynamic Ambient Glass 随当前 Hero 主色 450ms 平滑着色 */}
+      <AmbientBackdrop
+        dominant={activeHero?.palette?.dominant}
+        secondary={activeHero?.palette?.secondary}
+      />
+
+      {/* 1. 电影级 Hero 横幅（三段羽化 + 随手翻到 + 快速起播） */}
+      {activeHero ? (
+        <section className="relative rounded-3xl overflow-hidden border border-[var(--stroke)] min-h-[360px] md:min-h-[430px] flex items-end shadow-[0_24px_64px_rgba(0,0,0,0.55)]">
+          <img
+            key={activeHero.id}
+            src={transport.resolveMediaUrl(activeHero.fanart || activeHero.poster)}
+            alt={activeHero.title}
+            className="absolute inset-0 w-full h-full object-cover transition-opacity duration-500"
+          />
+          {/* 三段电影羽化遮罩 */}
+          <div className="absolute inset-0 bg-gradient-to-r from-[#0B0B0F]/95 via-[#0B0B0F]/62 to-transparent" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/25 to-transparent" />
+          <div
+            className="absolute inset-0 opacity-30 mix-blend-screen pointer-events-none"
+            style={{
+              background: `radial-gradient(circle at 20% 80%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 55%)`,
+            }}
+          />
+
+          {/* 右上角「随手翻到 · 换一批」胶囊 */}
+          <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
+            <GlassCapsule
+              size="sm"
+              edgeLight
+              onClick={() => void handleRefreshHero()}
+              title="刷新随机推荐池"
+            >
+              <Wand2 className={`w-3.5 h-3.5 text-[var(--ink)] ${isFetching ? 'animate-spin' : ''}`} />
+              随手翻到 · 换一批
+            </GlassCapsule>
+          </div>
+
+          {/* 左下主内容 */}
+          <div className="relative z-10 p-6 md:p-10 max-w-2xl space-y-3.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] tabular-nums">
+                {activeHero.number}
+              </span>
+              <MarkBadges
+                marks={activeHero.marks}
+                hasChapters={Boolean(activeHero.has_chapters)}
+                isOffline={activeHero.is_online === false}
+                size="sm"
+              />
+              {activeHero.studio ? (
+                <span className="text-xs text-[var(--text-dim)]">{activeHero.studio}</span>
+              ) : null}
+            </div>
+
+            <h1 className="text-2xl md:text-4xl font-bold tracking-tight text-white leading-tight line-clamp-2 pill-shadow-text">
+              {activeHero.title}
+            </h1>
+
+            {activeHero.plot ? (
+              <p className="text-xs md:text-sm text-[var(--text-dim)] line-clamp-2 leading-relaxed max-w-xl">
+                {activeHero.plot}
+              </p>
+            ) : null}
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <PrimaryCta size="lg" onClick={() => navigate(`/play/${activeHero.id}`)}>
+                <Play className="w-4 h-4 fill-current" /> 立即播放
+              </PrimaryCta>
+              <GlassCapsule size="lg" edgeLight onClick={() => navigate(`/item/${activeHero.id}`)}>
+                <Info className="w-4 h-4" /> 详情与章节
+              </GlassCapsule>
+              {activeHero.has_chapters || activeHero.has_story ? (
+                <GlassCapsule size="lg" onClick={() => navigate(`/story/${activeHero.id}`)}>
+                  <BookOpen className="w-4 h-4 text-[var(--ink)]" /> 视觉小说
+                </GlassCapsule>
+              ) : null}
+            </div>
+
+            {/* Hero 切换指示点 */}
+            {heroes.length > 1 ? (
+              <div className="flex items-center gap-1.5 pt-2">
+                {heroes.slice(0, 6).map((h, i) => (
+                  <button
+                    key={h.id}
+                    type="button"
+                    aria-label={`切换到 ${h.number}`}
+                    onClick={() => setHeroIdx(i)}
+                    className={[
+                      'h-1.5 rounded-full transition-all cursor-pointer',
+                      i === heroIdx % heroes.length
+                        ? 'w-7 bg-[var(--accent-2)]'
+                        : 'w-2 bg-white/30 hover:bg-white/60',
+                    ].join(' ')}
+                  />
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
+      {/* 2. 继续观看 */}
+      {home?.continue && home.continue.length > 0 ? (
+        <section>
+          <SectionHeader
+            title="继续观看"
+            subtitle="跨端同步断点进度，点击即刻续播"
+            action={
+              <GlassCapsule size="sm" onClick={() => navigate('/mine?tab=history')}>
+                全部记录 <ChevronRight className="w-3.5 h-3.5" />
+              </GlassCapsule>
+            }
+          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {home.continue.slice(0, 4).map((item) => {
+              const pct =
+                item.duration && item.position
+                  ? Math.min(100, Math.round((item.position / item.duration) * 100))
+                  : 0;
+              return (
+                <div
+                  key={item.id}
+                  onClick={() => navigate(`/play/${item.id}?t=${Math.floor(item.position || 0)}`)}
+                  className="group glass-card overflow-hidden cursor-pointer"
+                >
+                  <div className="relative aspect-video bg-black/50 overflow-hidden">
+                    <img
+                      src={transport.resolveMediaUrl(item.fanart || item.poster)}
+                      alt={item.title}
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
+                    <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                      <span className="w-11 h-11 rounded-full cta-gem flex items-center justify-center">
+                        <Play className="w-5 h-5 fill-current" />
+                      </span>
+                    </div>
+                    <div className="absolute bottom-2.5 inset-x-3 flex items-center justify-between text-xs">
+                      <span className="font-bold text-white pill-shadow-text tabular-nums">{item.number}</span>
+                      <span className="px-2 py-0.5 rounded-full bg-black/65 text-[var(--ink)] text-[11px] font-medium tabular-nums">
+                        续播 {formatTime(item.position || 0)}
+                      </span>
+                    </div>
+                    <div className="absolute inset-x-0 bottom-0 h-1 bg-white/15">
+                      <div
+                        className="h-full"
+                        style={{
+                          width: `${pct}%`,
+                          background: 'linear-gradient(90deg, var(--accent), var(--accent-2))',
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <div className="p-3">
+                    <div className="text-[13px] font-medium text-white line-clamp-1">
+                      {formatDisplayTitle(item, cardTitleFields)}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
+
+      {/* 3. 媒体库横栏（1:1 复刻鸿蒙端镜像倒影库封面卡） */}
+      {home?.libraries && home.libraries.length > 0 ? (
+        <section>
+          <SectionHeader
+            title="媒体库"
+            subtitle="多源片库聚合 · 点击直达对应片库视图"
+            action={
+              <GlassCapsule size="sm" onClick={() => navigate('/library')}>
+                进入全部片库 <ChevronRight className="w-3.5 h-3.5" />
+              </GlassCapsule>
+            }
+          />
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            {home.libraries.map((lib) => {
+              const cover = transport.resolveMediaUrl(lib.cover || lib.posters?.[0] || home.recommend?.[0]?.fanart);
+              return (
+                <div
+                  key={lib.id}
+                  onClick={() => navigate(`/library?lib=${lib.id}`)}
+                  className="group cursor-pointer select-none"
+                >
+                  <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] group-hover:border-[rgba(var(--ink-rgb),0.5)] transition-all">
+                    {cover ? (
+                      <img
+                        src={cover}
+                        alt={lib.name}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                      />
+                    ) : (
+                      <div className="w-full h-full bg-[var(--card)]" />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
+                    <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
+                      <div>
+                        <div className="text-sm font-bold text-white pill-shadow-text">{lib.name}</div>
+                        <div className="text-[11px] text-white/75 tabular-nums">{lib.count} 部</div>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-white/70 group-hover:translate-x-0.5 transition-transform" />
+                    </div>
+                  </div>
+                  {/* 镜像倒影（严格匹配 HomeTab.ets LibCardCell） */}
+                  {cover ? (
+                    <div className="h-7 overflow-hidden rounded-b-2xl pointer-events-none -mt-0.5">
+                      <img
+                        src={cover}
+                        alt=""
+                        aria-hidden="true"
+                        className="w-full aspect-[16/9] object-cover -scale-y-100 lib-reflection-mask opacity-75"
+                      />
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
+
+      {/* 4. 首页发现舱：每日推荐（影片 / 剧情桥段 切换） */}
+      <section>
+        <SectionHeader
+          title="每日推荐"
+          badge={home?.home_date || '每天固定'}
+          subtitle="结合你的评分、收藏与剧情偏好生成，金色竖线标出推荐理由"
+          action={
+            <div className="flex items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light">
+              <GlassCapsule
+                size="sm"
+                active={deckTab === 'recommend'}
+                onClick={() => setDeckTab('recommend')}
+              >
+                推荐影片
+              </GlassCapsule>
+              <GlassCapsule
+                size="sm"
+                active={deckTab === 'plot'}
+                onClick={() => setDeckTab('plot')}
+              >
+                <Sparkles className="w-3.5 h-3.5" /> 剧情桥段
+              </GlassCapsule>
+            </div>
+          }
+        />
+
+        {deckTab === 'recommend' ? (
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+            {(home?.recommend ?? []).slice(0, 12).map((item) => (
+              <PosterCard
+                key={item.id}
+                item={item}
+                list={home?.recommend}
+                showReason
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {plotTags.slice(0, 8).map((tag) => (
+              <div
+                key={tag.id}
+                onClick={() => navigate(`/discover?tab=plot&tag=${tag.id}`)}
+                className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.5)] cursor-pointer"
+              >
+                {tag.cover || tag.covers?.[0] ? (
+                  <img
+                    src={transport.resolveMediaUrl(tag.cover || tag.covers?.[0])}
+                    alt={tag.name}
+                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                  />
+                ) : (
+                  <div className="w-full h-full bg-[var(--card)]" />
+                )}
+                <div className="absolute inset-0 bg-gradient-to-t from-black/88 via-black/35 to-transparent" />
+                <div className="absolute bottom-3 inset-x-3.5 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-white"># {tag.name}</span>
+                    {tag.count ? (
+                      <span className="text-[11px] text-[var(--ink)] tabular-nums">{tag.count} 片段</span>
+                    ) : null}
+                  </div>
+                  {tag.hook_quote ? (
+                    <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* 5. 其余动态推荐行 */}
+      {(home?.rows ?? []).map((row) => (
+        <section key={row.id || row.title}>
+          <SectionHeader
+            title={row.title}
+            badge={row.count ? `${row.count} 部` : undefined}
+            action={
+              <GlassCapsule
+                size="sm"
+                onClick={() =>
+                  navigate(row.library_id ? `/library?lib=${row.library_id}` : '/library')
+                }
+              >
+                查看更多 <ChevronRight className="w-3.5 h-3.5" />
+              </GlassCapsule>
+            }
+          />
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+            {row.items.slice(0, 6).map((item) => (
+              <PosterCard key={item.id} item={item} list={row.items} />
+            ))}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+};

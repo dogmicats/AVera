@@ -1,0 +1,1011 @@
+import React, { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  BookOpen,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Film,
+  Heart,
+  Image as ImageIcon,
+  Keyboard,
+  Play,
+  Plus,
+  QrCode,
+  RefreshCw,
+  Search,
+  Server,
+  ShieldCheck,
+  Sparkles,
+  Star,
+  X,
+} from 'lucide-react';
+import { isTauriRuntime, transport, type ConnectionMode } from '@/adapters/transport';
+import { formatMs } from '@/adapters/player';
+import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
+import {
+  createCollection,
+  fetchChapters,
+  fetchCollections,
+  fetchItemDetail,
+  fetchSearchHistory,
+  fetchSearchRecommendations,
+  runSmartSearch,
+  setItemCollections,
+  toggleFavorite,
+  toggleWatchLater,
+} from '@/api/client';
+import { useApp } from '@/state/appStore';
+import { AmbientBackdrop, GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
+import { LightboxModal } from './LightboxModal';
+import { MiniPlayerBar } from './MiniPlayerBar';
+import type { SmartSearchResponse } from '@/types/amane';
+
+export const GlobalOverlays: React.FC = () => {
+  const { toasts, bossMode, toggleBossMode } = useApp();
+
+  if (bossMode) {
+    return (
+      <div
+        onClick={toggleBossMode}
+        className="fixed inset-0 z-[100] bg-[#0B0B0F] flex items-center justify-center cursor-pointer select-none"
+      >
+        <div className="text-center space-y-2 opacity-20 hover:opacity-60 transition-opacity">
+          <div className="text-xs text-[var(--text-faint)]">媒体已静音暂停</div>
+          <div className="text-[11px] text-[var(--text-faint)]">按 F9 / Esc 或点击任意处恢复</div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <SmartSearchModal />
+      <QuickLookModal />
+      <LightboxModal />
+      <MiniPlayerBar />
+      <QuickTagModal />
+      <ConnectServerModal />
+      <ShortcutsModal />
+
+      {/* Toast 提示栈 */}
+      <div className="fixed bottom-6 right-6 z-[90] flex flex-col gap-2 pointer-events-none">
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className={[
+              'px-4 py-2.5 rounded-full glass-bar edge-light text-[13px] font-medium shadow-2xl',
+              t.tone === 'danger'
+                ? 'text-[var(--danger)]'
+                : t.tone === 'accent'
+                  ? 'text-[var(--ink)] edge-light-accent'
+                  : 'text-white',
+            ].join(' ')}
+          >
+            {t.text}
+          </div>
+        ))}
+      </div>
+    </>
+  );
+};
+
+/* =========================================================================
+ * Ctrl/Cmd + K 全局三维智能搜索浮层（影片 / 剧照瀑布流 / 桥段跳秒）
+ * ========================================================================= */
+const SmartSearchModal: React.FC = () => {
+  const navigate = useNavigate();
+  const { searchOpen, setSearchOpen } = useApp();
+  const [query, setQuery] = useState('');
+  const [dropChips, setDropChips] = useState<string[]>([]);
+  const [activeTab, setActiveTab] = useState<'movies' | 'stills' | 'scenes'>('movies');
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState<SmartSearchResponse | null>(null);
+
+  const { data: recs = [] } = useQuery({
+    queryKey: ['search-recs'],
+    queryFn: fetchSearchRecommendations,
+    enabled: searchOpen,
+  });
+
+  const { data: searchHistory = [] } = useQuery({
+    queryKey: ['search-history'],
+    queryFn: fetchSearchHistory,
+    enabled: searchOpen,
+  });
+
+  const executeSearch = async (q: string, drops: string[] = []) => {
+    const trimmed = q.trim();
+    if (!trimmed) {
+      setResult(null);
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await runSmartSearch(trimmed, drops);
+      setResult(res);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSearchOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [searchOpen, setSearchOpen]);
+
+  if (!searchOpen) return null;
+
+  const chips = result?.chips ?? result?.parsed?.chip_objs ?? [];
+  const scenes = result?.scenes ?? result?.chapters ?? [];
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/72 backdrop-blur-md flex items-start justify-center pt-[7vh] px-4"
+      onClick={() => setSearchOpen(false)}
+    >
+      <div
+        className="w-full max-w-4xl max-h-[82vh] flex flex-col rounded-3xl glass-bar edge-light overflow-hidden shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* 搜索输入栏 */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            setDropChips([]);
+            void executeSearch(query, []);
+          }}
+          className="px-5 py-4 border-b border-[var(--stroke)] flex items-center gap-3"
+        >
+          <Search className="w-5 h-5 text-[var(--ink)] shrink-0" />
+          <input
+            autoFocus
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="用大白话搜影片、画面氛围或剧情桥段，如：雨夜剧情向高分中字…"
+            className="flex-1 bg-transparent text-[15px] text-white placeholder:text-[var(--text-faint)] focus:outline-none"
+          />
+          {query ? (
+            <button
+              type="button"
+              onClick={() => {
+                setQuery('');
+                setResult(null);
+                setDropChips([]);
+              }}
+              className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          ) : null}
+          <PrimaryCta size="sm" type="submit">
+            搜索
+          </PrimaryCta>
+        </form>
+
+        {/* 白盒可删理解胶囊 + 三维结果 Tab */}
+        <div className="px-5 py-2.5 border-b border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 bg-black/20">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {chips.length > 0 ? (
+              chips.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  title="点击移除该理解条件并重新检索"
+                  onClick={() => {
+                    const nextDrops = [...dropChips, c.id];
+                    setDropChips(nextDrops);
+                    void executeSearch(query, nextDrops);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.35)] hover:brightness-110 cursor-pointer"
+                >
+                  <span>{c.label}</span>
+                  <X className="w-3 h-3" />
+                </button>
+              ))
+            ) : (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-[var(--text-faint)] mr-1">猜你想搜：</span>
+                {recs.slice(0, 5).map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => {
+                      setQuery(r);
+                      setDropChips([]);
+                      void executeSearch(r, []);
+                    }}
+                    className="px-2.5 py-1 rounded-full text-xs bg-white/[0.06] hover:bg-white/[0.12] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
+                  >
+                    {r}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {result ? (
+            <div className="flex items-center gap-1">
+              <GlassCapsule size="sm" active={activeTab === 'movies'} onClick={() => setActiveTab('movies')}>
+                <Film className="w-3.5 h-3.5" /> 影片 ({result.movies.length})
+              </GlassCapsule>
+              <GlassCapsule size="sm" active={activeTab === 'stills'} onClick={() => setActiveTab('stills')}>
+                <ImageIcon className="w-3.5 h-3.5" /> 剧照 ({result.stills.length})
+              </GlassCapsule>
+              <GlassCapsule size="sm" active={activeTab === 'scenes'} onClick={() => setActiveTab('scenes')}>
+                <Sparkles className="w-3.5 h-3.5" /> 桥段 ({scenes.length})
+              </GlassCapsule>
+            </div>
+          ) : null}
+        </div>
+
+        {/* 搜索结果主体 */}
+        <div className="flex-1 overflow-y-auto p-5">
+          {loading ? (
+            <div className="py-16 text-center text-sm text-[var(--text-dim)]">
+              正在并行检索元数据、AI 剧情章节与 SigLIP 2 视觉语义索引…
+            </div>
+          ) : !result ? (
+            <div className="py-10 text-center space-y-5">
+              <div className="space-y-1.5">
+                <div className="text-sm font-medium text-[var(--text-primary)]">
+                  输入番号、演员、标签，或直接描述场景与情绪
+                </div>
+                <p className="text-xs text-[var(--text-faint)]">
+                  支持精确番号直达、同义别名扩展、白盒条件剔除与带时间戳桥段跳秒
+                </p>
+              </div>
+              {searchHistory.length > 0 ? (
+                <div className="flex flex-wrap items-center justify-center gap-1.5 max-w-xl mx-auto">
+                  <span className="text-[11px] text-[var(--text-faint)] mr-1">最近搜索：</span>
+                  {searchHistory.slice(0, 8).map((h) => (
+                    <button
+                      key={h}
+                      type="button"
+                      onClick={() => {
+                        setQuery(h);
+                        setDropChips([]);
+                        void executeSearch(h, []);
+                      }}
+                      className="px-2.5 py-1 rounded-full text-xs bg-white/[0.06] hover:bg-white/[0.12] text-[var(--text-dim)] hover:text-white cursor-pointer"
+                    >
+                      {h}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : activeTab === 'movies' ? (
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+              {result.movies.map((m) => (
+                <div
+                  key={m.id}
+                  onClick={() => {
+                    setSearchOpen(false);
+                    navigate(`/item/${m.id}`);
+                  }}
+                  className="glass-card p-2 cursor-pointer group"
+                >
+                  <div className="aspect-[116/164] rounded-lg overflow-hidden bg-black/40 mb-2 flex items-center justify-center">
+                    {(m.poster || m.fanart) ? (
+                      <img
+                        src={transport.resolveMediaUrl(m.poster || m.fanart)}
+                        alt={m.title}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                    ) : (
+                      <span className="text-xs font-bold text-[var(--text-faint)]">{m.number}</span>
+                    )}
+                  </div>
+                  <div className="text-xs font-bold text-[var(--ink)] tabular-nums">{m.number}</div>
+                  <div className="text-xs text-[var(--text-primary)] line-clamp-1">{m.title}</div>
+                </div>
+              ))}
+            </div>
+          ) : activeTab === 'stills' ? (
+            <div className="columns-2 sm:columns-3 gap-3 space-y-3">
+              {result.stills.map((s, idx) => (
+                <div
+                  key={`${s.url}-${idx}`}
+                  onClick={() => {
+                    setSearchOpen(false);
+                    navigate(`/item/${s.metadata_id}`);
+                  }}
+                  className="break-inside-avoid rounded-xl overflow-hidden border border-[var(--stroke)] cursor-pointer hover:border-[var(--ink)] transition-colors"
+                >
+                  <img src={transport.resolveMediaUrl(s.url)} alt={s.number || ''} className="w-full block" />
+                  {s.number ? (
+                    <div className="px-2.5 py-1.5 bg-[var(--card)] text-[11px] text-[var(--text-dim)] flex justify-between">
+                      <span className="font-semibold text-white">{s.number}</span>
+                      <span className="truncate ml-2">{s.title}</span>
+                    </div>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {scenes.map((sc, idx) => (
+                <div
+                  key={`${sc.metadata_id}-${sc.start_ms}-${idx}`}
+                  onClick={() => {
+                    setSearchOpen(false);
+                    navigate(`/play/${sc.metadata_id}?t=${Math.floor(sc.start_ms / 1000)}`);
+                  }}
+                  className="glass-card p-3 flex items-center gap-4 cursor-pointer"
+                >
+                  <img
+                    src={transport.resolveMediaUrl(sc.thumb || sc.poster)}
+                    alt={sc.number}
+                    className="w-32 aspect-video rounded-lg object-cover shrink-0 bg-black/50"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold text-[var(--ink)] tabular-nums">{sc.number}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] text-[10px] font-semibold tabular-nums">
+                        {formatMs(sc.start_ms)}
+                      </span>
+                      <span className="text-xs font-semibold text-white truncate">{sc.chapter_title || sc.title}</span>
+                    </div>
+                    {sc.quote_text ? (
+                      <p className="text-xs text-[var(--gold)] mt-1 line-clamp-1">{sc.quote_text}</p>
+                    ) : null}
+                    <p className="text-[11px] text-[var(--text-dim)] mt-0.5 line-clamp-1">{sc.title}</p>
+                  </div>
+                  <Play className="w-4 h-4 text-[var(--ink)] shrink-0" />
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* =========================================================================
+ * Eagle 空格键 QuickLook 悬浮预览（支持 ← / → 连翻，Space 秒关不丢滚动位置）
+ * ========================================================================= */
+const QuickLookModal: React.FC = () => {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const { quickLookItem, quickLookList, closeQuickLook, stepQuickLook, pushToast, cardTitleFields } = useApp();
+
+  const { data: detail } = useQuery({
+    queryKey: ['item', quickLookItem?.id],
+    queryFn: () => fetchItemDetail(quickLookItem!.id),
+    enabled: Boolean(quickLookItem),
+  });
+
+  const { data: chapters } = useQuery({
+    queryKey: ['chapters', quickLookItem?.id],
+    queryFn: () => fetchChapters(quickLookItem!.id),
+    enabled: Boolean(quickLookItem),
+  });
+
+  if (!quickLookItem) return null;
+
+  const merged = detail ?? quickLookItem;
+  const imgUrl = transport.resolveMediaUrl(merged.fanart || merged.poster);
+  const idx = quickLookList.findIndex((x) => x.id === quickLookItem.id);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/78 backdrop-blur-md flex items-center justify-center p-4 md:p-8"
+      onClick={closeQuickLook}
+    >
+      <div
+        className="relative w-full max-w-4xl rounded-3xl bg-[var(--bg-raised)] border border-[var(--stroke-hi)] edge-light overflow-hidden shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <AmbientBackdrop dominant={merged.palette?.dominant} secondary={merged.palette?.secondary} className="!absolute" />
+
+        {/* 左右翻页 */}
+        {quickLookList.length > 1 ? (
+          <>
+            <button
+              type="button"
+              onClick={() => stepQuickLook(-1)}
+              className="absolute left-3 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full glass-capsule flex items-center justify-center cursor-pointer"
+            >
+              <ChevronLeft className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => stepQuickLook(1)}
+              className="absolute right-3 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full glass-capsule flex items-center justify-center cursor-pointer"
+            >
+              <ChevronRight className="w-5 h-5" />
+            </button>
+          </>
+        ) : null}
+
+        <div className="relative z-10 grid md:grid-cols-12">
+          {/* 左侧大图 */}
+          <div className="md:col-span-7 relative bg-black/50 min-h-[280px] max-h-[520px]">
+            <img src={imgUrl} alt={merged.title} className="w-full h-full object-cover" />
+            <div className="absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-[var(--bg-raised)] via-black/40 to-transparent" />
+            <div className="absolute top-3 left-3 flex items-center gap-2">
+              <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-black/65 backdrop-blur-md text-white border border-white/15">
+                QuickLook · {idx >= 0 ? `${idx + 1}/${quickLookList.length}` : '预览'}
+              </span>
+            </div>
+          </div>
+
+          {/* 右侧元数据 + AI 章节快览 */}
+          <div className="md:col-span-5 p-6 flex flex-col justify-between gap-4 max-h-[520px] overflow-y-auto">
+            <div className="space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold tracking-wider text-[var(--ink)] tabular-nums">
+                    {merged.number}
+                  </div>
+                  <h3 className="text-base font-bold text-white leading-snug mt-0.5">
+                    {formatDisplayTitle(merged, cardTitleFields)}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={closeQuickLook}
+                  className="p-1.5 rounded-full hover:bg-white/10 text-[var(--text-dim)] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <MarkBadges
+                  marks={merged.marks}
+                  hasChapters={Boolean(merged.has_chapters)}
+                  isOffline={merged.is_online === false}
+                  size="sm"
+                />
+                {merged.score ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-white/10 text-[var(--gold)]">
+                    <Star className="w-3 h-3 fill-current" /> {merged.score.toFixed(1)}
+                  </span>
+                ) : null}
+              </div>
+
+              {merged.plot ? (
+                <p className="text-xs text-[var(--text-dim)] leading-relaxed line-clamp-4">{merged.plot}</p>
+              ) : null}
+
+              {chapters && chapters.chapters.length > 0 ? (
+                <div className="space-y-1.5 pt-1">
+                  <div className="text-[11px] font-semibold text-[var(--ink)] flex items-center gap-1">
+                    <Sparkles className="w-3 h-3" /> AI 剧情章节（点击直达跳秒）
+                  </div>
+                  <div className="space-y-1">
+                    {chapters.chapters.slice(0, 4).map((ch) => (
+                      <button
+                        key={ch.idx}
+                        type="button"
+                        onClick={() => {
+                          closeQuickLook();
+                          navigate(`/play/${merged.id}?t=${Math.floor(ch.start_ms / 1000)}`);
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.10] flex items-center justify-between gap-2 text-left text-xs cursor-pointer"
+                      >
+                        <span className="truncate text-white/90">{ch.title}</span>
+                        <span className="text-[10px] text-[var(--ink)] tabular-nums shrink-0">
+                          {formatMs(ch.start_ms)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-[var(--stroke)]">
+              <PrimaryCta
+                size="sm"
+                onClick={() => {
+                  closeQuickLook();
+                  navigate(`/play/${merged.id}`);
+                }}
+              >
+                <Play className="w-3.5 h-3.5 fill-current" /> 立即播放
+              </PrimaryCta>
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  closeQuickLook();
+                  navigate(`/item/${merged.id}`);
+                }}
+              >
+                详情页
+              </GlassCapsule>
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  closeQuickLook();
+                  navigate(`/story/${merged.id}`);
+                }}
+              >
+                <BookOpen className="w-3.5 h-3.5" /> 故事
+              </GlassCapsule>
+              <GlassCapsule
+                size="sm"
+                active={Boolean(merged.favorite)}
+                onClick={async () => {
+                  await toggleFavorite(merged.id, !merged.favorite);
+                  pushToast(merged.favorite ? '已取消收藏' : '已加入收藏 ♥', 'accent');
+                  void qc.invalidateQueries();
+                }}
+              >
+                <Heart className="w-3.5 h-3.5" />
+              </GlassCapsule>
+              <GlassCapsule
+                size="sm"
+                active={Boolean(merged.watch_later)}
+                onClick={async () => {
+                  await toggleWatchLater(merged.id, !merged.watch_later);
+                  pushToast(merged.watch_later ? '已移出稍后再看' : '已加入稍后再看', 'accent');
+                  void qc.invalidateQueries();
+                }}
+              >
+                <Clock className="w-3.5 h-3.5" />
+              </GlassCapsule>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* =========================================================================
+ * Stash T 键快捷归类 / 清单打标浮层
+ * ========================================================================= */
+const QuickTagModal: React.FC = () => {
+  const qc = useQueryClient();
+  const { tagModalItem, closeTagModal, pushToast } = useApp();
+  const [selected, setSelected] = useState<number[]>([]);
+  const [newName, setNewName] = useState('');
+
+  const { data: collections = [], refetch } = useQuery({
+    queryKey: ['collections'],
+    queryFn: fetchCollections,
+    enabled: Boolean(tagModalItem),
+  });
+
+  useEffect(() => {
+    if (tagModalItem) {
+      setSelected(tagModalItem.collection_ids ?? []);
+    }
+  }, [tagModalItem]);
+
+  if (!tagModalItem) return null;
+
+  const toggleId = (id: number) =>
+    setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={closeTagModal}
+    >
+      <div
+        className="w-full max-w-md rounded-3xl glass-bar edge-light p-6 space-y-4"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="text-xs font-bold text-[var(--ink)]">{tagModalItem.number}</div>
+            <h3 className="text-base font-bold text-white">快速归类到自创清单</h3>
+          </div>
+          <button type="button" onClick={closeTagModal} className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="space-y-1.5 max-h-60 overflow-y-auto">
+          {collections.map((c) => {
+            const on = selected.includes(c.id);
+            return (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => toggleId(c.id)}
+                className={[
+                  'w-full px-3.5 py-2.5 rounded-2xl flex items-center justify-between text-sm transition-colors cursor-pointer',
+                  on
+                    ? 'bg-[rgba(var(--accent-rgb),0.22)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)]'
+                    : 'bg-white/[0.05] text-white/90 border border-transparent hover:bg-white/[0.09]',
+                ].join(' ')}
+              >
+                <span>{c.name}</span>
+                {on ? <Check className="w-4 h-4" /> : null}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex gap-2">
+          <input
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            placeholder="新建清单名称…"
+            className="flex-1 px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-xs text-white focus:outline-none focus:border-[var(--ink)]"
+          />
+          <GlassCapsule
+            size="sm"
+            onClick={async () => {
+              if (!newName.trim()) return;
+              await createCollection(newName.trim());
+              setNewName('');
+              await refetch();
+            }}
+          >
+            <Plus className="w-3.5 h-3.5" /> 新建
+          </GlassCapsule>
+        </div>
+
+        <div className="flex justify-end gap-2 pt-2">
+          <GlassCapsule size="sm" onClick={closeTagModal}>
+            取消
+          </GlassCapsule>
+          <PrimaryCta
+            size="sm"
+            onClick={async () => {
+              await setItemCollections(tagModalItem.id, selected);
+              pushToast(`${tagModalItem.number} 清单已更新`, 'accent');
+              void qc.invalidateQueries();
+              closeTagModal();
+            }}
+          >
+            保存归类
+          </PrimaryCta>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* =========================================================================
+ * AVera 登录与服务器连接门户
+ * - Web：HttpOnly Cookie + X-AVera-CSRF + 手机扫码授权登录
+ * - Desktop：系统钥匙串 Bearer + LAN / WAN 双线智能切换 + 手机扫码登录
+ * ========================================================================= */
+const ConnectServerModal: React.FC = () => {
+  const {
+    connectModalOpen,
+    closeConnectModal,
+    transportCfg,
+    setupRequired,
+    connectServer,
+    loginWithPassword,
+    setupInitialAdmin,
+    completeQrLogin,
+    enterDemoMode,
+    connectionError,
+    connecting,
+    connected,
+  } = useApp();
+
+  const isDesktop = isTauriRuntime();
+  const [authTab, setAuthTab] = useState<'password' | 'qr' | 'network'>('password');
+  const [username, setUsername] = useState('admin');
+  const [password, setPassword] = useState('');
+  const [mode, setMode] = useState<ConnectionMode>(transportCfg.mode);
+  const [serverBase, setServerBase] = useState(transportCfg.serverBase);
+  const [wanBase, setWanBase] = useState(transportCfg.wanBase);
+
+  const [qrCode, setQrCode] = useState('');
+  const [qrStatus, setQrStatus] = useState<'idle' | 'pending' | 'approved' | 'expired' | 'error'>('idle');
+  const [qrMsg, setQrMsg] = useState('');
+
+  useEffect(() => {
+    setMode(transportCfg.mode);
+    setServerBase(transportCfg.serverBase);
+    setWanBase(transportCfg.wanBase);
+  }, [transportCfg, connectModalOpen]);
+
+  const startQrSession = async () => {
+    setQrStatus('pending');
+    setQrMsg('等待手机端 AVera App 输入或扫码确认…');
+    try {
+      const res = await transport.createQrLogin();
+      setQrCode(res.code || '');
+    } catch (e) {
+      setQrStatus('error');
+      setQrMsg(e instanceof Error ? e.message : '生成扫码会话失败，请检查服务器连接');
+    }
+  };
+
+  useEffect(() => {
+    if (!connectModalOpen || authTab !== 'qr') return;
+    if (!qrCode) {
+      void startQrSession();
+      return;
+    }
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await transport.pollQrLogin(qrCode);
+        if (res.status === 'approved') {
+          setQrStatus('approved');
+          setQrMsg('手机端已确认授权，正在进入 AVera…');
+          window.clearInterval(timer);
+          await completeQrLogin(res.bearer_token || res.token);
+        } else if (res.status === 'expired') {
+          setQrStatus('expired');
+          setQrMsg('配对码已过期，请点击刷新重新生成');
+          window.clearInterval(timer);
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [connectModalOpen, authTab, qrCode, completeQrLogin]);
+
+  if (!connectModalOpen) return null;
+
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!username.trim() || password.length < 6) return;
+    if (mode === 'direct') {
+      transport.setConfig({
+        mode: 'direct',
+        serverBase: serverBase.trim() || 'http://127.0.0.1:8780',
+        wanBase: wanBase.trim(),
+      });
+    } else {
+      transport.setConfig({ mode: 'proxy', serverBase: '.', wanBase: '' });
+    }
+    if (setupRequired) {
+      await setupInitialAdmin(username.trim(), password);
+    } else {
+      await loginWithPassword(username.trim(), password);
+    }
+    setPassword('');
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/78 backdrop-blur-md flex items-center justify-center p-4">
+      <div className="w-full max-w-lg rounded-3xl glass-bar edge-light p-6 space-y-5 shadow-2xl">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <img
+              src={isDesktop ? './app-icon.png' : './logo.png'}
+              onError={(e) => {
+                (e.currentTarget as HTMLImageElement).src = './app-icon.png';
+              }}
+              alt="AVera"
+              className="w-10 h-10 rounded-xl shadow-lg"
+            />
+            <div>
+              <h3 className="text-base font-bold text-white">
+                {setupRequired ? '首次启动 · 创建 AVera 管理员' : '登录 AVera 私人影音库'}
+              </h3>
+              <p className="text-xs text-[var(--text-dim)]">
+                {isDesktop
+                  ? '凭证存入系统原生钥匙串 · 支持 LAN/WAN 自动切换'
+                  : 'HttpOnly 安全会话 + X-AVera-CSRF · 兼容任意子路径反代'}
+              </p>
+            </div>
+          </div>
+          {connected ? (
+            <button type="button" onClick={closeConnectModal} className="p-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          ) : null}
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <GlassCapsule size="sm" active={authTab === 'password'} onClick={() => setAuthTab('password')}>
+            <ShieldCheck className="w-3.5 h-3.5" /> {setupRequired ? '初始化管理员' : '账号密码登录'}
+          </GlassCapsule>
+          {!setupRequired ? (
+            <GlassCapsule
+              size="sm"
+              active={authTab === 'qr'}
+              onClick={() => {
+                setAuthTab('qr');
+                setQrCode('');
+              }}
+            >
+              <QrCode className="w-3.5 h-3.5" /> 手机扫码 / 短码授权
+            </GlassCapsule>
+          ) : null}
+          <GlassCapsule size="sm" active={authTab === 'network'} onClick={() => setAuthTab('network')}>
+            <Server className="w-3.5 h-3.5" /> 服务地址（LAN/WAN）
+          </GlassCapsule>
+        </div>
+
+        {authTab === 'password' ? (
+          <form onSubmit={(e) => void handlePasswordSubmit(e)} className="space-y-3 text-xs">
+            <div>
+              <label className="block text-[var(--text-dim)] mb-1">用户名</label>
+              <input
+                autoFocus
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="admin"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
+              />
+            </div>
+            <div>
+              <label className="block text-[var(--text-dim)] mb-1">
+                密码（至少 6 位；连续错 5 次锁定 15 分钟防暴破）
+              </label>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="请输入密码"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
+              />
+            </div>
+            {connectionError ? (
+              <div className="p-3 rounded-xl bg-[rgba(255,90,90,0.12)] border border-[rgba(255,90,90,0.3)] text-xs text-[var(--danger)]">
+                {connectionError}
+              </div>
+            ) : null}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--stroke)]">
+              <GlassCapsule size="sm" onClick={enterDemoMode}>
+                离线预览 UI
+              </GlassCapsule>
+              <PrimaryCta size="sm" type="submit" disabled={connecting || password.length < 6}>
+                <ShieldCheck className="w-3.5 h-3.5" />
+                {connecting ? '验证中…' : setupRequired ? '创建管理员并进入' : '安全登录'}
+              </PrimaryCta>
+            </div>
+          </form>
+        ) : authTab === 'qr' ? (
+          <div className="space-y-4 text-center py-2">
+            <div className="inline-flex flex-col items-center gap-2 px-8 py-5 rounded-2xl bg-white/[0.04] border border-[var(--stroke-hi)]">
+              <QrCode className="w-14 h-14 text-[var(--ink)]" />
+              <div className="text-3xl font-bold tracking-[0.28em] text-white font-mono">
+                {qrCode || '------'}
+              </div>
+              <div className="text-[11px] text-[var(--text-dim)]">{qrMsg || '请使用已登录的 AVera 手机端扫码或输入上方 6 位短码确认'}</div>
+            </div>
+            <div className="flex justify-center gap-2">
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  setQrCode('');
+                  void startQrSession();
+                }}
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> 刷新配对码
+              </GlassCapsule>
+              {qrStatus === 'error' ? (
+                <GlassCapsule size="sm" onClick={() => setAuthTab('network')}>
+                  检查服务地址
+                </GlassCapsule>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-3 text-xs">
+            <div className="flex gap-2">
+              <GlassCapsule
+                size="sm"
+                active={mode === 'proxy'}
+                onClick={() => {
+                  setMode('proxy');
+                  setServerBase('.');
+                }}
+              >
+                Web 同源相对路径 (./api/v1)
+              </GlassCapsule>
+              <GlassCapsule
+                size="sm"
+                active={mode === 'direct'}
+                onClick={() => {
+                  setMode('direct');
+                  if (serverBase === '.') setServerBase('http://127.0.0.1:8780');
+                }}
+              >
+                Desktop / 直连双线
+              </GlassCapsule>
+            </div>
+            {mode === 'direct' ? (
+              <>
+                <div>
+                  <label className="block text-[var(--text-dim)] mb-1">局域网直连地址（LAN，在家优先毫秒直连）</label>
+                  <input
+                    value={serverBase}
+                    onChange={(e) => setServerBase(e.target.value)}
+                    placeholder="http://127.0.0.1:8780"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[var(--text-dim)] mb-1">公网反代/域名备用地址（WAN，出门自动无感切换）</label>
+                  <input
+                    value={wanBase}
+                    onChange={(e) => setWanBase(e.target.value)}
+                    placeholder="https://avera.example.com（可选）"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
+                  />
+                </div>
+              </>
+            ) : (
+              <div className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] text-[var(--text-dim)] leading-relaxed">
+                当前采用相对路径 <code className="text-[var(--ink)]">./api/v1/*</code>，天然适配同源 `:8780` 与任意子路径反向代理（如 `/avera/`），零 CORS、零 URL `?token=`。
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-2 border-t border-[var(--stroke)]">
+              <PrimaryCta
+                size="sm"
+                disabled={connecting}
+                onClick={() =>
+                  void connectServer({
+                    mode,
+                    serverBase: mode === 'proxy' ? '.' : serverBase.trim() || 'http://127.0.0.1:8780',
+                    wanBase: mode === 'proxy' ? '' : wanBase.trim(),
+                  })
+                }
+              >
+                <Server className="w-3.5 h-3.5" /> {connecting ? '测通中…' : '保存并测通连接'}
+              </PrimaryCta>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/* =========================================================================
+ * 桌面效率快捷键速查弹窗 (?)
+ * ========================================================================= */
+const ShortcutsModal: React.FC = () => {
+  const { shortcutsOpen, setShortcutsOpen } = useApp();
+  if (!shortcutsOpen) return null;
+
+  const rows = [
+    ['Ctrl / Cmd + K', '全局三维智能搜索（影片 / 剧照 / 桥段）'],
+    ['Space', '悬停影片卡按空格弹出 Eagle QuickLook（←/→ 连翻）'],
+    ['Tab', '一键收起 / 展开左侧玻璃导轨，进入无干扰画布'],
+    ['Alt + 1 / 2 / 3 / 4', '媒体库切换 瀑布流 / 等高行 / 海报墙 / 列表'],
+    ['F / L', '悬停影片卡快捷 收藏 / 加入稍后再看'],
+    ['1 – 5', '悬停影片卡直接打 1–5 星评分'],
+    ['T', '悬停影片卡快捷归类到自创清单'],
+    ['F9 / Ctrl+Shift+B', '全局老板键：瞬间静音暂停并最小化（桌面）/ 黑屏（Web）'],
+    ['Y / N / S（订阅池）', '极速滑卡审片：Y 想看 / N 忽略入墓碑 / S 跳过'],
+    ['S（播放页）', '播放中一键截当前高清帧加入亮点'],
+  ];
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/72 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={() => setShortcutsOpen(false)}
+    >
+      <div
+        className="w-full max-w-lg rounded-3xl glass-bar edge-light p-6 space-y-4"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-base font-bold text-white">
+            <Keyboard className="w-5 h-5 text-[var(--ink)]" /> 桌面端效率快捷键
+          </div>
+          <button type="button" onClick={() => setShortcutsOpen(false)} className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="divide-y divide-[var(--stroke)]">
+          {rows.map(([k, desc]) => (
+            <div key={k} className="py-2.5 flex items-center justify-between gap-4 text-xs">
+              <kbd className="px-2.5 py-1 rounded-lg bg-white/10 text-[var(--ink)] border border-white/15 font-mono shrink-0">
+                {k}
+              </kbd>
+              <span className="text-[var(--text-dim)] text-right">{desc}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};

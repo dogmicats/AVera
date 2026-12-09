@@ -1,0 +1,1129 @@
+import { transport } from '@/adapters/transport';
+import type {
+  ActorDetail,
+  ActorItem,
+  AiConfigData,
+  AnalyzedFilmItem,
+  AnnotationItem,
+  BrowseResult,
+  CalendarDay,
+  ChaptersPayload,
+  ClientConfig,
+  CollectionItem,
+  ContrastPair,
+  FacetItem,
+  HighlightsPayload,
+  HomeData,
+  ItemDetail,
+  LlmUsageResp,
+  MediaItem,
+  MetaOverrideFields,
+  PlotTagItem,
+  PlotTagMediaResp,
+  PreviewMeta,
+  RadarResponse,
+  SearchAliasItem,
+  ShortsItem,
+  SmartSearchResponse,
+  StatsOverview,
+  StillItem,
+  StorageReport,
+  StoryScriptResp,
+  StreamItem,
+  SubtitleAutoTask,
+  SubtitleItem,
+  SubtitleSearchResult,
+  TasteResponse,
+  TierData,
+  VisualChannel,
+  WardrobeTag,
+} from '@/types/amane';
+import {
+  DEMO_ACTORS,
+  DEMO_AI_CONFIG,
+  DEMO_COLLECTIONS,
+  DEMO_CONTRAST_PAIRS,
+  DEMO_FACETS,
+  DEMO_HOME,
+  DEMO_ITEMS,
+  DEMO_LLM_USAGE,
+  DEMO_PLOT_TAGS,
+  DEMO_RADAR,
+  DEMO_SHORTS,
+  DEMO_STATS,
+  DEMO_STILLS,
+  DEMO_STORAGE,
+  DEMO_TASTE,
+  DEMO_VISUAL_CHANNELS,
+  DEMO_WARDROBE,
+  getDemoActorDetail,
+  getDemoCalendar,
+  getDemoChapters,
+  getDemoDetail,
+  getDemoHighlights,
+  getDemoSmartSearch,
+  getDemoStory,
+} from './demoData';
+
+const demo = () => transport.isDemoMode();
+
+export async function fetchClientConfig(): Promise<ClientConfig> {
+  if (demo()) {
+    return {
+      version: '3.0.0-preview',
+      image_token: '',
+      playback_source: 'nas.local',
+      libraries: DEMO_HOME.libraries,
+    };
+  }
+  const cfg = await transport.request<ClientConfig>('/api/user/config');
+  transport.applyClientConfig(cfg);
+  return cfg;
+}
+
+export async function fetchHome(fresh = false): Promise<HomeData> {
+  if (demo()) return DEMO_HOME;
+  const raw = await transport.request<Record<string, unknown>>(`/api/user/home${fresh ? '?fresh=1' : ''}`);
+  const cont = (raw.continue ?? raw.continue_watching ?? []) as MediaItem[];
+  const rec = (raw.recommend ?? raw.daily ?? []) as MediaItem[];
+  const hero = (raw.hero ?? []) as MediaItem[];
+  const banners = (raw.banners ?? []) as MediaItem[];
+  const rawRows = (raw.rows ?? []) as Array<Record<string, unknown>>;
+  const rows = rawRows.map((r, idx) => ({
+    kind: String(r.kind || 'library'),
+    id: String(r.id || r.library_key || r.library_id || `row-${idx}`),
+    title: String(r.title || r.name || '片库'),
+    library_id: typeof r.library_id === 'number' ? r.library_id : undefined,
+    count: typeof r.count === 'number' ? r.count : undefined,
+    items: (Array.isArray(r.items) ? r.items : []) as MediaItem[],
+  }));
+  const libraries = (Array.isArray(raw.libraries) ? raw.libraries : []) as HomeData['libraries'];
+  return {
+    hero,
+    continue: cont,
+    recommend: rec,
+    banners,
+    rows,
+    libraries,
+    generated_at: String(raw.generated_at || ''),
+    home_date: typeof raw.home_date === 'string' ? raw.home_date : undefined,
+  };
+}
+
+export interface BrowseQueryParams {
+  limit?: number;
+  offset?: number;
+  q?: string;
+  sort?: string;
+  order?: 'asc' | 'desc';
+  libraryIds?: number[];
+  marks?: string[];
+  minRating?: number;
+  yearFrom?: string;
+  yearTo?: string;
+  collectionId?: number;
+  watchLater?: boolean;
+  multiVersion?: boolean;
+  facetKind?: string;
+  facetName?: string;
+  castAgeMin?: number;
+  castAgeMax?: number;
+  castAgeGender?: 'female' | 'male';
+}
+
+/** 严格对齐 amane-user/core/filters.py 与各扩展 browse_where 钩子的真实参数名 */
+export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResult> {
+  if (demo()) {
+    let list = [...DEMO_ITEMS];
+    if (params.q?.trim()) {
+      const kw = params.q.trim().toLowerCase();
+      list = list.filter(
+        (m) =>
+          m.number.toLowerCase().includes(kw) ||
+          m.title.toLowerCase().includes(kw) ||
+          (m.tags || []).some((t) => t.toLowerCase().includes(kw)) ||
+          (m.actors || []).some((a) => a.toLowerCase().includes(kw)) ||
+          (m.studio || '').toLowerCase().includes(kw) ||
+          (m.series || '').toLowerCase().includes(kw),
+      );
+    }
+    if (params.facetName) {
+      const fn = params.facetName.toLowerCase();
+      list = list.filter(
+        (m) =>
+          (m.tags || []).some((t) => t.toLowerCase() === fn) ||
+          (m.studio || '').toLowerCase() === fn ||
+          (m.series || '').toLowerCase() === fn ||
+          (m.actors || []).some((a) => a.toLowerCase().includes(fn)),
+      );
+    }
+    if (params.minRating && params.minRating > 0) {
+      list = list.filter((m) => (m.my_rating || 0) >= params.minRating!);
+    }
+    if (params.marks && params.marks.length > 0) {
+      list = list.filter((m) => params.marks!.every((mk) => (m.marks || []).includes(mk)));
+    }
+    if (params.watchLater) list = list.filter((m) => m.watch_later);
+    if (params.multiVersion) list = list.filter((m) => (m.versions || 1) >= 2);
+    if (params.sort === 'score') {
+      list.sort((a, b) => ((b.score || 0) - (a.score || 0)) * (params.order === 'asc' ? -1 : 1));
+    } else if (params.sort === 'release') {
+      list.sort((a, b) => (b.release || '').localeCompare(a.release || '') * (params.order === 'asc' ? -1 : 1));
+    }
+    return { items: list, total: list.length, offset: params.offset || 0, limit: params.limit || 48 };
+  }
+
+  const sp = new URLSearchParams();
+  sp.set('limit', String(params.limit ?? 48));
+  sp.set('offset', String(params.offset ?? 0));
+  if (params.q?.trim()) sp.set('q', params.q.trim());
+  if (params.sort) sp.set('sort', params.sort);
+  if (params.order) sp.set('order', params.order);
+
+  // core/filters.py: 单库 library_id，多库 AND 为 libs=1,2
+  if (params.libraryIds && params.libraryIds.length === 1) {
+    sp.set('library_id', String(params.libraryIds[0]));
+  } else if (params.libraryIds && params.libraryIds.length > 1) {
+    sp.set('libs', params.libraryIds.join(','));
+  }
+
+  // core/filters.py: sub=1, mosaic=CRACKED|LEAKED|NONE, ctype=UNCENSORED
+  if (params.marks && params.marks.length > 0) {
+    const mosaicVals: string[] = [];
+    for (const mk of params.marks) {
+      if (mk === '中字') sp.set('sub', '1');
+      if (mk === '无码') sp.set('ctype', 'UNCENSORED');
+      if (mk === '破解') mosaicVals.push('CRACKED');
+      if (mk === '流出') mosaicVals.push('LEAKED');
+    }
+    if (mosaicVals.length > 0) sp.set('mosaic', mosaicVals.join(','));
+  }
+
+  // ratings 扩展钩子: myrating=4|5
+  if (params.minRating && params.minRating > 0) sp.set('myrating', String(params.minRating));
+  if (params.yearFrom) sp.set('year_from', params.yearFrom);
+  if (params.yearTo) sp.set('year_to', params.yearTo);
+  // collections 扩展钩子: collection=<id>
+  if (params.collectionId && params.collectionId > 0) sp.set('collection', String(params.collectionId));
+  // watch_later 扩展钩子: watchlater=1
+  if (params.watchLater) sp.set('watchlater', '1');
+  if (params.multiVersion) sp.set('multi', '1');
+  if (params.facetKind && params.facetName) {
+    sp.set('facet_kind', params.facetKind);
+    sp.set('facet_name', params.facetName);
+  }
+  if (params.castAgeMin) sp.set('cast_age_min', String(params.castAgeMin));
+  if (params.castAgeMax) sp.set('cast_age_max', String(params.castAgeMax));
+  if (params.castAgeGender) sp.set('cast_age_gender', params.castAgeGender);
+
+  return transport.request<BrowseResult>(`/api/user/browse?${sp.toString()}`);
+}
+
+export interface CastFindParams {
+  actorIds?: number[];
+  femaleN?: number[];
+  maleN?: number[];
+  limit?: number;
+  offset?: number;
+}
+
+export async function fetchCastFind(params: CastFindParams): Promise<BrowseResult> {
+  if (demo()) {
+    let list = [...DEMO_ITEMS];
+    if (params.femaleN?.includes(2)) {
+      list = list.filter((m) => (m.actors?.length || 1) >= 2);
+    }
+    return { items: list, total: list.length, offset: 0, limit: 48 };
+  }
+  const sp = new URLSearchParams();
+  sp.set('limit', String(params.limit ?? 48));
+  sp.set('offset', String(params.offset ?? 0));
+  for (const aid of params.actorIds ?? []) sp.append('actor_id', String(aid));
+  if (params.femaleN?.length) sp.set('female_n', params.femaleN.join(','));
+  if (params.maleN?.length) sp.set('male_n', params.maleN.join(','));
+  return transport.request<BrowseResult>(`/api/user/cast/find?${sp.toString()}`);
+}
+
+export async function fetchItemDetail(id: number): Promise<ItemDetail> {
+  if (demo()) return getDemoDetail(id);
+  return transport.request<ItemDetail>(`/api/user/item/${id}`);
+}
+
+export async function fetchItemSimilar(id: number): Promise<MediaItem[]> {
+  if (demo()) return DEMO_ITEMS.filter((i) => i.id !== id).slice(0, 6);
+  const res = await transport.request<{ items?: MediaItem[] }>(`/api/user/item/${id}/similar`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchItemStreams(id: number): Promise<StreamItem[]> {
+  if (demo()) {
+    return getDemoDetail(id).files.map((f) => ({
+      key: `f${f.id}`,
+      file_id: f.id,
+      name: f.path.split('/').pop() || `${id}.mp4`,
+      size: f.size,
+      duration: f.duration,
+      definition: f.definition,
+      has_subtitle: f.has_external_subtitle,
+      library: f.library_id === 2 ? '本地 4K' : '云端库',
+      content_type: f.path.endsWith('.mkv') ? 'video/x-matroska' : 'video/mp4',
+      available: f.path.endsWith('.mp4'),
+      detail: f.mosaic,
+    }));
+  }
+  const source = encodeURIComponent(transport.getRuntimeMeta().playbackSource || 'nas.local');
+  const res = await transport.request<{ items?: StreamItem[] }>(`/api/user/streams/${source}/${id}`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function toggleFavorite(id: number, nextOn: boolean): Promise<void> {
+  if (demo()) return;
+  if (nextOn) {
+    await transport.request(`/api/user/favorites/${id}`, { method: 'PUT', body: '{}' });
+  } else {
+    await transport.request(`/api/user/favorites/${id}`, { method: 'DELETE' });
+  }
+}
+
+export async function toggleWatchLater(id: number, nextOn: boolean): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/watch_later/${id}`, {
+    method: nextOn ? 'POST' : 'DELETE',
+    body: nextOn ? '{}' : undefined,
+  });
+}
+
+/** 对齐 ratings/server_ext.py: PUT /api/user/ratings/{id} body = { score } */
+export async function setMyRating(id: number, score: number): Promise<void> {
+  if (demo()) return;
+  if (score <= 0) {
+    await transport.request(`/api/user/ratings/${id}`, { method: 'DELETE' });
+  } else {
+    await transport.request(`/api/user/ratings/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ score }),
+    });
+  }
+}
+
+export async function reportHistory(
+  metadataId: number,
+  position: number,
+  duration: number,
+  finished = false,
+): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/history', {
+    method: 'POST',
+    body: JSON.stringify({
+      metadata_id: metadataId,
+      position: Math.floor(position),
+      duration: Math.floor(duration),
+      finished,
+      client_ts: Math.floor(Date.now() / 1000),
+    }),
+  });
+}
+
+export async function postItemComment(id: number, body: string): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/item/${id}/comment`, {
+    method: 'POST',
+    body: JSON.stringify({ body }),
+  });
+}
+
+export async function fetchAnnotations(id: number, fileKey = ''): Promise<AnnotationItem[]> {
+  if (demo()) {
+    return [
+      { id: 1, metadata_id: id, time_sec: 920, text: '暖灯咖啡馆对手戏光线极佳', created_at: '2026-12-01' },
+      { id: 2, metadata_id: id, time_sec: 2280, text: '转折点神台词', created_at: '2026-12-02' },
+    ];
+  }
+  const qs = fileKey ? `?file=${encodeURIComponent(fileKey)}` : '';
+  const res = await transport.request<{ items?: AnnotationItem[] }>(`/api/user/annotations/${id}${qs}`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function createAnnotation(
+  metadataId: number,
+  timeSec: number,
+  text: string,
+  fileKey = '',
+): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/annotations/${metadataId}`, {
+    method: 'POST',
+    body: JSON.stringify({ time_sec: Math.floor(timeSec), text, file_key: fileKey }),
+  });
+}
+
+export async function deleteAnnotation(metadataId: number, annId: number): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/annotations/${metadataId}/${annId}`, { method: 'DELETE' });
+}
+
+export async function saveMetaOverride(id: number, fields: MetaOverrideFields): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/meta_override/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify({ fields }),
+  });
+}
+
+export async function clearMetaOverride(id: number): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/meta_override/clear', {
+    method: 'POST',
+    body: JSON.stringify({ id }),
+  });
+}
+
+export async function fetchChapters(id: number): Promise<ChaptersPayload> {
+  if (demo()) return getDemoChapters(id);
+  return transport.request<ChaptersPayload>(`/api/user/chapters/${id}`);
+}
+
+export async function triggerChapterAnalyze(id: number, force = false): Promise<ChaptersPayload> {
+  if (demo()) return getDemoChapters(id);
+  return transport.request<ChaptersPayload>('/api/user/chapters/analyze', {
+    method: 'POST',
+    body: JSON.stringify({ metadata_id: id, force }),
+    timeoutMs: 60000,
+  });
+}
+
+export async function fetchAnalyzedFilms(q = '', limit = 30): Promise<AnalyzedFilmItem[]> {
+  if (demo()) {
+    return DEMO_ITEMS.slice(0, 4).map((m) => ({
+      metadata_id: m.id,
+      number: m.number,
+      title: m.title,
+      poster: m.poster,
+      summary: m.plot,
+      chapter_count: 5,
+      has_story: Boolean(m.has_story),
+      tags: ['久别重逢', '雨夜独处'],
+      updated_at: '2026-12-08',
+    }));
+  }
+  const sp = new URLSearchParams({ limit: String(limit), offset: '0' });
+  if (q.trim()) sp.set('q', q.trim());
+  const res = await transport.request<{ items?: AnalyzedFilmItem[] }>(`/api/user/chapters/analyzed?${sp.toString()}`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function startChaptersBackfill(limit = 20): Promise<{ ok?: boolean; message?: string }> {
+  if (demo()) return { ok: true, message: '离线预览：已模拟启动 20 部后台拆解' };
+  return transport.request('/api/user/chapters/backfill/start', {
+    method: 'POST',
+    body: JSON.stringify({ limit }),
+  });
+}
+
+export async function stopChaptersBackfill(): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/chapters/backfill/stop', { method: 'POST', body: '{}' });
+}
+
+export async function fetchStoryScript(
+  id: number,
+  style = 'ultimate',
+  regen = false,
+): Promise<StoryScriptResp> {
+  if (demo()) return getDemoStory(id, style);
+  const qs = `?style=${encodeURIComponent(style)}&regen=${regen ? 1 : 0}&auto=0`;
+  return transport.request<StoryScriptResp>(`/api/user/story/${id}${qs}`, { timeoutMs: 90000 });
+}
+
+export async function fetchHighlights(id: number): Promise<HighlightsPayload> {
+  if (demo()) return getDemoHighlights(id);
+  return transport.request<HighlightsPayload>(`/api/user/highlights/${id}`);
+}
+
+export async function snapHighlightFrame(id: number, ms: number): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/highlights/${id}/snap`, {
+    method: 'POST',
+    body: JSON.stringify({ ms: Math.floor(ms) }),
+  });
+}
+
+export async function fetchHighlightPicks(): Promise<HighlightsPayload['items']> {
+  if (demo()) {
+    return DEMO_ITEMS.slice(0, 4).flatMap((m) => getDemoHighlights(m.id).items.filter((h) => h.picked));
+  }
+  const res = await transport.request<{ items?: HighlightsPayload['items'] }>('/api/user/highlights/picks');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchPreviewMeta(id: number): Promise<PreviewMeta> {
+  if (demo()) return { ok: false, reason: '离线预览使用高光截帧擦洗' };
+  return transport.request<PreviewMeta>(`/api/user/preview/${id}`);
+}
+
+/** 对齐 subtitles/server_ext.py: GET /api/user/subtitles?item_id=<id> */
+export async function fetchSubtitles(itemId: number): Promise<SubtitleItem[]> {
+  if (demo()) {
+    return [
+      { id: 'demo-zh', label: '简体中文 · 自动匹配 (98分)', lang: 'zh', source: 'local', format: 'srt', selected: true },
+      { id: 'demo-bi', label: '中日双语 · 字幕库', lang: 'zh-ja', source: 'online', format: 'ass', selected: false },
+    ];
+  }
+  const res = await transport.request<{
+    items?: SubtitleItem[];
+    local?: SubtitleItem[];
+    cached?: SubtitleItem[];
+  }>(`/api/user/subtitles?item_id=${itemId}`);
+  const merged = res.items ?? [...(res.local ?? []), ...(res.cached ?? [])];
+  return merged.map((s) => ({ ...s, label: s.label || s.name || s.id }));
+}
+
+export async function searchOnlineSubtitles(itemId: number, q = ''): Promise<SubtitleSearchResult[]> {
+  if (demo()) {
+    return [
+      { provider: 'subtitlecat', name: `${q || 'AMN-301'}.zh-CN.srt`, lang: 'zh', score: 96, ref: 'demo1' },
+      { provider: 'javzimu', name: `${q || 'AMN-301'} [中文字幕精校].ass`, lang: 'zh', score: 92, ref: 'demo2' },
+    ];
+  }
+  const sp = new URLSearchParams({ item_id: String(itemId) });
+  if (q.trim()) sp.set('q', q.trim());
+  const res = await transport.request<{ items?: SubtitleSearchResult[] }>(`/api/user/subtitles/search?${sp.toString()}`, {
+    timeoutMs: 30000,
+  });
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function saveOnlineSubtitle(itemId: number, sub: SubtitleSearchResult): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/subtitles/save', {
+    method: 'POST',
+    body: JSON.stringify({
+      item_id: itemId,
+      provider: sub.provider,
+      lang: sub.lang || 'zh',
+      name: sub.name,
+      ref: sub.ref,
+    }),
+  });
+}
+
+export async function importSubtitleUrl(itemId: number, url: string): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/subtitles/url', {
+    method: 'POST',
+    body: JSON.stringify({ item_id: itemId, url }),
+  });
+}
+
+export async function triggerAutoSubtitle(itemId?: number): Promise<{ task_id?: string }> {
+  if (demo()) return { task_id: 'demo-task' };
+  return transport.request('/api/user/subtitles/auto', {
+    method: 'POST',
+    body: JSON.stringify(itemId ? { item_id: itemId } : { mode: 'missing' }),
+  });
+}
+
+export async function fetchSubtitleAutoTasks(): Promise<SubtitleAutoTask[]> {
+  if (demo()) {
+    return [
+      { id: 't-101', status: 'done', total: 24, done: 24, matched: 19, failed: 5, created_at: '2026-12-09 09:10' },
+    ];
+  }
+  const res = await transport.request<{ items?: SubtitleAutoTask[] }>('/api/user/subtitles/auto/tasks');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchActors(params: {
+  q?: string;
+  gender?: string;
+  favorite?: boolean;
+  sort?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ items: ActorItem[]; total: number }> {
+  if (demo()) {
+    let list = [...DEMO_ACTORS];
+    if (params.q?.trim()) {
+      const kw = params.q.trim().toLowerCase();
+      list = list.filter((a) => a.name.toLowerCase().includes(kw));
+    }
+    if (params.favorite) list = list.filter((a) => a.favorite);
+    return { items: list, total: list.length };
+  }
+  const sp = new URLSearchParams();
+  sp.set('limit', String(params.limit ?? 60));
+  sp.set('offset', String(params.offset ?? 0));
+  if (params.q?.trim()) sp.set('q', params.q.trim());
+  if (params.gender && params.gender !== 'all') sp.set('gender', params.gender);
+  if (params.favorite) sp.set('favorite', '1');
+  if (params.sort) sp.set('sort', params.sort);
+  const res = await transport.request<{ items?: ActorItem[]; total?: number }>(`/api/user/actors?${sp.toString()}`);
+  return { items: Array.isArray(res.items) ? res.items : [], total: res.total ?? 0 };
+}
+
+export async function fetchActorDetail(id: number): Promise<ActorDetail> {
+  if (demo()) return getDemoActorDetail(id);
+  const data = await transport.request<ActorDetail>(`/api/user/actors/${id}`);
+  return { ...data, favorite: data.favorite ?? data.isFavorite };
+}
+
+export async function toggleActorFavorite(id: number): Promise<{ favorite?: boolean }> {
+  if (demo()) return { favorite: true };
+  return transport.request(`/api/user/actors/${id}/favorite`, { method: 'POST', body: '{}' });
+}
+
+export async function fetchActorMedia(id: number): Promise<MediaItem[]> {
+  if (demo()) {
+    const actor = DEMO_ACTORS.find((a) => a.id === id);
+    return DEMO_ITEMS.filter((m) => !actor || (m.actors || []).includes(actor.name));
+  }
+  const res = await transport.request<{ items?: MediaItem[] }>(`/api/user/actors/${id}/media?limit=80`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchActorWardrobe(id: number): Promise<WardrobeTag[]> {
+  if (demo()) return DEMO_WARDROBE;
+  const res = await transport.request<{ items?: WardrobeTag[]; wardrobe?: WardrobeTag[] }>(`/api/user/actors/${id}/wardrobe`);
+  return res.items ?? res.wardrobe ?? [];
+}
+
+export async function fetchActorContrastBox(id: number, refresh = false): Promise<ContrastPair[]> {
+  if (demo()) return DEMO_CONTRAST_PAIRS;
+  const res = await transport.request<{ pairs?: ContrastPair[] }>(
+    `/api/user/actors/${id}/contrast-box?count=12${refresh ? '&refresh=1' : ''}`,
+  );
+  return Array.isArray(res.pairs) ? res.pairs : [];
+}
+
+export async function fetchActorSns(id: number): Promise<ActorDetail['sns']> {
+  if (demo()) return getDemoActorDetail(id).sns;
+  const res = await transport.request<{ items?: ActorDetail['sns']; sns?: ActorDetail['sns'] }>(`/api/user/actors/${id}/sns`);
+  return res.items ?? res.sns ?? [];
+}
+
+export async function fetchActorCoActors(id: number): Promise<ActorItem[]> {
+  if (demo()) return DEMO_ACTORS.filter((a) => a.id !== id).slice(0, 4);
+  const res = await transport.request<{ items?: ActorItem[] }>(`/api/user/actors/${id}/co-actors`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchFacets(kind: string, q = ''): Promise<FacetItem[]> {
+  if (demo()) {
+    const list = DEMO_FACETS[kind] ?? DEMO_FACETS.tag;
+    return q ? list.filter((f) => f.name.includes(q)) : list;
+  }
+  const sp = new URLSearchParams({ limit: '100', sort: 'count', order: 'desc' });
+  if (q.trim()) sp.set('q', q.trim());
+  const res = await transport.request<{ items?: FacetItem[] }>(`/api/user/facets/${kind}?${sp.toString()}`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchPlotTags(q = ''): Promise<PlotTagItem[]> {
+  if (demo()) return q ? DEMO_PLOT_TAGS.filter((t) => t.name.includes(q)) : DEMO_PLOT_TAGS;
+  const qs = `?limit=120${q.trim() ? `&q=${encodeURIComponent(q.trim())}` : ''}`;
+  const res = await transport.request<{ items?: PlotTagItem[] }>(`/api/user/plot-tags${qs}`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchPlotTagMedia(tagId: number): Promise<PlotTagMediaResp> {
+  if (demo()) {
+    const tag = DEMO_PLOT_TAGS.find((t) => t.id === tagId) ?? DEMO_PLOT_TAGS[0];
+    return {
+      ok: true,
+      tag,
+      items: DEMO_ITEMS.slice(0, 4),
+      total: 4,
+      scenes: DEMO_ITEMS.slice(0, 3).map((m) => ({
+        metadata_id: m.id,
+        number: m.number,
+        title: m.title,
+        poster: m.poster,
+        fanart: m.fanart,
+        chapter_idx: 2,
+        chapter_title: '第二幕 · 情绪转折与高光对白',
+        start_ms: 920_000,
+        end_ms: 2_280_000,
+        kind: 'plot',
+        quote_text: tag.hook_quote,
+        thumb: m.fanart,
+      })),
+    };
+  }
+  return transport.request<PlotTagMediaResp>(`/api/user/plot-tags/${tagId}/media?page=1&page_size=40`);
+}
+
+export async function fetchVisualChannels(): Promise<{ items: VisualChannel[]; indexed_movies?: number; warming?: boolean }> {
+  if (demo()) return { items: DEMO_VISUAL_CHANNELS, indexed_movies: 420, warming: false };
+  const res = await transport.request<{ items?: VisualChannel[]; indexed_movies?: number; warming?: boolean }>(
+    '/api/user/visual-channels',
+  );
+  return { items: Array.isArray(res.items) ? res.items : [], indexed_movies: res.indexed_movies, warming: res.warming };
+}
+
+export async function createVisualChannel(name: string, promptText: string, colorHint = '#D95382'): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/visual-channels', {
+    method: 'POST',
+    body: JSON.stringify({ name, prompt_text: promptText, color_hint: colorHint }),
+  });
+}
+
+export async function deleteVisualChannel(channelId: number): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/visual-channels/${channelId}`, { method: 'DELETE' });
+}
+
+export async function fetchVisualChannelStills(channelId: number): Promise<StillItem[]> {
+  if (demo()) return DEMO_STILLS;
+  const res = await transport.request<{ items?: StillItem[] }>(`/api/user/visual-channels/${channelId}/stills?limit=60`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchStillsGacha(count = 36): Promise<StillItem[]> {
+  if (demo()) return DEMO_STILLS;
+  const res = await transport.request<{ items?: StillItem[] }>(`/api/user/stills?limit=${count}`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchSimilarStills(url: string, metadataId?: number): Promise<StillItem[]> {
+  if (demo()) return DEMO_STILLS.slice(0, 8);
+  const res = await transport.request<{ items?: StillItem[] }>('/api/user/stills/similar', {
+    method: 'POST',
+    body: JSON.stringify({ url, metadata_id: metadataId, limit: 24 }),
+  });
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function toggleLikeStill(url: string, metadataId: number, liked: boolean): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/stills/like', {
+    method: 'POST',
+    body: JSON.stringify({ url, metadata_id: metadataId, like: liked }),
+  });
+}
+
+export async function runSmartSearch(q: string, dropChips: string[] = []): Promise<SmartSearchResponse> {
+  if (demo()) return getDemoSmartSearch(q);
+  const raw = await transport.request<Record<string, unknown>>('/api/v1/search/smart', {
+    method: 'POST',
+    body: JSON.stringify({ q, limit: 36, drop_chips: dropChips }),
+    timeoutMs: 35000,
+  });
+  const rawMovies = (raw.movies ?? raw.films ?? []) as Array<Record<string, unknown>>;
+  const movies: MediaItem[] = rawMovies.map((m) => {
+    const urls = (m.urls as Record<string, string> | undefined) || {};
+    const poster = String(m.poster || urls.poster || urls.thumb || m.thumb || '');
+    const fanart = String(m.fanart || urls.fanart || poster || '');
+    return {
+      ...(m as unknown as MediaItem),
+      id: Number(m.id ?? m.item_id ?? 0),
+      number: String(m.number || m.canonical_key || ''),
+      title: String(m.title || m.number || ''),
+      poster,
+      fanart,
+    };
+  });
+  const stills = (raw.stills ?? []) as StillItem[];
+  const scenes = (raw.scenes ?? raw.chapters ?? []) as SmartSearchResponse['scenes'];
+  const parsed = raw.parsed as SmartSearchResponse['parsed'] | undefined;
+  const rawChips = (raw.chips ?? raw.parsed_chips ?? parsed?.chip_objs ?? []) as Array<
+    string | { id?: string; kind?: string; label?: string; text?: string; negated?: boolean }
+  >;
+  const chips = rawChips.map((c, idx) =>
+    typeof c === 'string'
+      ? { id: c, kind: 'kw', label: c }
+      : {
+          id: c.id || c.label || c.text || `chip-${idx}`,
+          kind: c.kind || 'kw',
+          label: c.label || c.text || c.id || '',
+          negated: Boolean(c.negated),
+        },
+  );
+  return {
+    ok: Boolean(raw.ok ?? true),
+    q: String(raw.q || q),
+    parsed,
+    chips,
+    movies,
+    stills,
+    scenes: scenes ?? [],
+    chapters: scenes ?? [],
+    relaxed_reason: typeof raw.relaxed_reason === 'string' ? raw.relaxed_reason : undefined,
+    followups: Array.isArray(raw.followups) ? (raw.followups as string[]) : undefined,
+  };
+}
+
+export async function fetchSearchRecommendations(): Promise<string[]> {
+  if (demo()) return ['雨夜剧情向高分中字', '温泉旅馆复古暖光', '办公室高冷反差', '星野葵 4K 代表作'];
+  try {
+    const res = await transport.request<{ items?: Array<string | { q?: string; query?: string; label?: string }> }>(
+      '/api/v1/search/recommendations',
+    );
+    return (res.items || [])
+      .map((x) => (typeof x === 'string' ? x : x.q || x.query || x.label || ''))
+      .filter(Boolean);
+  } catch {
+    return ['雨夜剧情向中字', '高分未看', '温泉旅馆'];
+  }
+}
+
+export async function fetchSearchHistory(): Promise<string[]> {
+  if (demo()) return ['雨夜剧情', 'AMN-301', '温泉旅馆'];
+  try {
+    const res = await transport.request<{ items?: Array<string | { q?: string; query?: string }> }>('/api/user/search/history');
+    return (res.items || []).map((x) => (typeof x === 'string' ? x : x.q || x.query || '')).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchSearchAliases(): Promise<SearchAliasItem[]> {
+  if (demo()) {
+    return [
+      { alias: '职场', target: '办公室', kind: 'tag', source: 'user' },
+      { alias: '胶片', target: '暖光胶片', kind: 'tag', source: 'builtin' },
+    ];
+  }
+  const res = await transport.request<{ items?: SearchAliasItem[] }>('/api/user/search/aliases');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function addSearchAlias(alias: string, target: string, kind = 'tag'): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/search/aliases', {
+    method: 'POST',
+    body: JSON.stringify({ alias, target, kind }),
+  });
+}
+
+export async function fetchRadar(tab = 'all', actorId = 0): Promise<RadarResponse> {
+  if (demo()) {
+    const items =
+      tab === 'all'
+        ? DEMO_RADAR.items
+        : DEMO_RADAR.items.filter((i) => (tab === 'missing' ? !i.owned : i.bucket === tab));
+    return {
+      ...DEMO_RADAR,
+      items: actorId ? items.filter((i) => i.actor_id === actorId) : items,
+      noise_items: [
+        { number: 'BEST-901', title: '年度精选 12 小时合集', actor_id: 1, actor_name: '星野葵', noise_reason: '合集/精选', state: 'new' },
+      ],
+    };
+  }
+  const sp = new URLSearchParams({ tab });
+  if (actorId > 0) sp.set('actor_id', String(actorId));
+  return transport.request<RadarResponse>(`/api/user/radar?${sp.toString()}`);
+}
+
+export async function triggerRadarSync(): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/radar/sync', { method: 'POST', body: '{}' });
+}
+
+export async function toggleRadarFollow(actorId: number, follow: boolean): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/radar/follow', {
+    method: 'POST',
+    body: JSON.stringify({ actor_id: actorId, action: follow ? 'add' : 'remove' }),
+  });
+}
+
+export async function setRadarItemState(number: string, actorId: number, state: 'legit' | 'ignored' | 'new'): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/radar/state', {
+    method: 'POST',
+    body: JSON.stringify({ number, actor_id: actorId, state }),
+  });
+}
+
+export async function fetchShorts(limit = 24): Promise<ShortsItem[]> {
+  if (demo()) return DEMO_SHORTS;
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>(`/api/user/shorts?limit=${limit}`);
+  const list = Array.isArray(res.items) ? res.items : [];
+  return list.map((it) => ({
+    meta_id: Number(it.meta_id ?? it.item_id ?? it.id ?? 0),
+    file_id: typeof it.file_id === 'number' ? it.file_id : undefined,
+    file_key: typeof it.file_key === 'string' ? it.file_key : undefined,
+    number: String(it.number || it.canonical_key || ''),
+    title: String(it.title || it.number || ''),
+    start: Number(it.start ?? it.start_sec ?? 0),
+    dur: Number(it.dur ?? it.duration_sec ?? 25),
+    score: typeof it.score === 'number' ? it.score : undefined,
+    poster: typeof it.poster === 'string' ? it.poster : undefined,
+    thumb: typeof it.thumb === 'string' ? it.thumb : undefined,
+    actor: typeof it.actor === 'string' ? it.actor : undefined,
+    actor_img: typeof it.actor_img === 'string' ? it.actor_img : undefined,
+    actor_id: typeof it.actor_id === 'number' ? it.actor_id : undefined,
+    palette: it.palette as ShortsItem['palette'],
+    cues: Array.isArray(it.cues) ? (it.cues as ShortsItem['cues']) : undefined,
+  }));
+}
+
+export async function fetchFavorites(): Promise<MediaItem[]> {
+  if (demo()) return DEMO_ITEMS.filter((m) => m.favorite);
+  const res = await transport.request<{ items?: MediaItem[] }>('/api/user/favorites?limit=120');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+/** watch_later 接口仅返 ids，通过 browse?watchlater=1 获取完整影片卡 */
+export async function fetchWatchLater(): Promise<MediaItem[]> {
+  if (demo()) return DEMO_ITEMS.filter((m) => m.watch_later);
+  const res = await fetchBrowse({ watchLater: true, limit: 120, offset: 0 });
+  return res.items ?? [];
+}
+
+export async function fetchHistory(): Promise<MediaItem[]> {
+  if (demo()) return DEMO_ITEMS.filter((m) => (m.position || 0) > 0);
+  const res = await transport.request<{ items?: MediaItem[] }>('/api/user/history?limit=120');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchCollections(): Promise<CollectionItem[]> {
+  if (demo()) return DEMO_COLLECTIONS;
+  const res = await transport.request<{ items?: CollectionItem[] }>('/api/user/collections');
+  return (res.items ?? []).map((c) => ({ ...c, count: c.count ?? c.n ?? 0 }));
+}
+
+export async function createCollection(name: string): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/collections', {
+    method: 'POST',
+    body: JSON.stringify({ name }),
+  });
+}
+
+export async function renameCollection(id: number, name: string): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/collections/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify({ name }),
+  });
+}
+
+export async function deleteCollection(id: number): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/collections/${id}`, { method: 'DELETE' });
+}
+
+/** 对齐 collections/server_ext.py: PUT /api/user/collections/of/{id} body = { ids } */
+export async function setItemCollections(metadataId: number, ids: number[]): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/collections/of/${metadataId}`, {
+    method: 'PUT',
+    body: JSON.stringify({ ids }),
+  });
+}
+
+export async function fetchTaste(): Promise<TasteResponse> {
+  if (demo()) return DEMO_TASTE;
+  return transport.request<TasteResponse>('/api/user/taste?limit=12');
+}
+
+export async function setDailyPreset(preset: string): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/daily', {
+    method: 'PUT',
+    body: JSON.stringify({ preset }),
+  });
+}
+
+export async function fetchStatsOverview(): Promise<StatsOverview> {
+  if (demo()) return DEMO_STATS;
+  const [s1, s2] = await Promise.allSettled([
+    transport.request<StatsOverview>('/api/user/stats'),
+    transport.request<{ data?: StatsOverview } & StatsOverview>('/api/user/stats/overview'),
+  ]);
+  const v2 = s2.status === 'fulfilled' ? (s2.value.data ?? s2.value) : {};
+  return {
+    ...(s1.status === 'fulfilled' ? s1.value : {}),
+    ...v2,
+  };
+}
+
+export async function fetchStatsCalendar(): Promise<CalendarDay[]> {
+  if (demo()) return getDemoCalendar();
+  const res = await transport.request<{
+    days?: CalendarDay[];
+    items?: CalendarDay[];
+    data?: { days?: CalendarDay[]; items?: CalendarDay[] } | CalendarDay[];
+  }>('/api/user/stats/calendar');
+  if (Array.isArray(res.days)) return res.days;
+  if (Array.isArray(res.items)) return res.items;
+  if (Array.isArray(res.data)) return res.data;
+  return res.data?.days ?? res.data?.items ?? [];
+}
+
+export async function fetchTierCurrent(): Promise<{ ok: boolean; data?: TierData; reason?: string }> {
+  if (demo()) {
+    return {
+      ok: true,
+      data: {
+        total: 6,
+        created_at: '2026-12-09',
+        rows: [
+          { key: 'S', label: '夯 · 顶级', color: '#D95382', items: DEMO_ITEMS.slice(0, 2) },
+          { key: 'A', label: '顶级耐看', color: '#D4913B', items: DEMO_ITEMS.slice(2, 4) },
+          { key: 'B', label: '人上人', color: '#4E7AE6', items: DEMO_ITEMS.slice(4, 5) },
+          { key: 'C', label: 'NPC 常规', color: '#45B075', items: DEMO_ITEMS.slice(5, 6) },
+          { key: 'D', label: '拉完了', color: '#726E7B', items: [] },
+        ],
+      },
+    };
+  }
+  return transport.request('/api/user/tier/current');
+}
+
+export async function regenerateTier(): Promise<{ ok: boolean; data?: TierData; reason?: string }> {
+  if (demo()) return fetchTierCurrent();
+  return transport.request('/api/user/tier/generate', {
+    method: 'POST',
+    body: JSON.stringify({ kinds: ['film'], rated_days: 0 }),
+  });
+}
+
+export async function fetchAiConfig(): Promise<AiConfigData> {
+  if (demo()) return DEMO_AI_CONFIG;
+  const res = await transport.request<{ config?: AiConfigData }>('/api/user/ai/config');
+  return res.config ?? DEMO_AI_CONFIG;
+}
+
+export async function saveAiConfig(patch: Record<string, unknown>): Promise<AiConfigData> {
+  if (demo()) return DEMO_AI_CONFIG;
+  const res = await transport.request<{ config?: AiConfigData }>('/api/user/ai/config', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+  return res.config ?? DEMO_AI_CONFIG;
+}
+
+export async function activateAiProfile(profileId: number): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/ai/profiles/${profileId}/activate`, { method: 'POST', body: '{}' });
+}
+
+export async function testAiConfig(payload: { llm_base_url: string; llm_api_key?: string; llm_model: string }) {
+  if (demo()) return { ok: true, latency_ms: 420, reply: 'OK (Preview)' };
+  return transport.request<{ ok: boolean; latency_ms?: number; reply?: string; error?: string }>('/api/user/ai/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 25000,
+  });
+}
+
+export async function fetchLlmUsage(): Promise<LlmUsageResp> {
+  if (demo()) return DEMO_LLM_USAGE;
+  return transport.request<LlmUsageResp>('/api/user/llm/usage');
+}
+
+export async function toggleLlmPause(paused: boolean): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/chapters/pause', {
+    method: 'POST',
+    body: JSON.stringify({ paused }),
+  });
+}
+
+export async function fetchStorageReport(): Promise<StorageReport> {
+  if (demo()) return DEMO_STORAGE;
+  const raw = await transport.request<{
+    ok?: boolean;
+    total_mb?: number;
+    free_gb?: number;
+    blocks?: StorageReport['blocks'];
+    kinds?: StorageReport['blocks'];
+  }>('/api/v1/storage');
+  return {
+    ok: Boolean(raw.ok ?? true),
+    total_mb: Number(raw.total_mb ?? 0),
+    free_gb: raw.free_gb,
+    blocks: raw.blocks ?? raw.kinds ?? [],
+  };
+}
+
+export async function cleanStorageBlock(key: string, days = 0): Promise<{ freed_mb?: number }> {
+  if (demo()) return { freed_mb: 128 };
+  return transport.request('/api/v1/storage/clean', {
+    method: 'POST',
+    body: JSON.stringify({ key, days }),
+  });
+}
+
+export async function fetchVisionEngineStatus(): Promise<{
+  ok?: boolean;
+  enabled?: boolean;
+  ready?: boolean;
+  indexed_movies?: number;
+  indexed_stills?: number;
+  device?: string;
+  model_installed?: boolean;
+  backfilling?: boolean;
+}> {
+  if (demo()) {
+    return {
+      ok: true,
+      enabled: true,
+      ready: true,
+      indexed_movies: 420,
+      indexed_stills: 4820,
+      device: 'CPU / ONNX',
+      model_installed: true,
+      backfilling: false,
+    };
+  }
+  return transport.request('/api/user/vision/engine');
+}
+
+export async function toggleVisionEngine(enable: boolean): Promise<void> {
+  if (demo()) return;
+  await transport.request(enable ? '/api/user/vision/engine/enable' : '/api/user/vision/engine/disable', {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+export async function triggerVisionBackfill(stop = false): Promise<void> {
+  if (demo()) return;
+  await transport.request(stop ? '/api/user/vision/engine/backfill/stop' : '/api/user/vision/engine/backfill', {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+export async function fetchSubtitleHealth(): Promise<{
+  total?: number;
+  with_sub?: number;
+  missing?: number;
+  queue_pending?: number;
+}> {
+  if (demo()) return { total: 4163, with_sub: 3420, missing: 743, queue_pending: 18 };
+  return transport.request('/api/user/subtitles/health');
+}
+
+export async function fetchUpgradeStatus(): Promise<{
+  version?: string;
+  latest?: string;
+  state?: string;
+  note?: string;
+}> {
+  if (demo()) return { version: '0.4.0', latest: '0.4.0', state: 'idle', note: '已是最新版本' };
+  const res = await transport.request<{
+    server?: { version?: string; latest?: string };
+    client?: { latest?: string };
+    checked_at?: string;
+  }>('/api/v1/update/manifest');
+  return {
+    version: res.server?.version || '0.3.5-m3.5.1',
+    latest: res.server?.latest || res.client?.latest || res.server?.version || '0.4.0',
+    state: 'ok',
+    note: res.checked_at ? `最近检查：${res.checked_at}` : '已对接统一版本清单',
+  };
+}
+
+export async function exportBackupJson(): Promise<string> {
+  if (demo()) {
+    return JSON.stringify({ exported_at: new Date().toISOString(), mode: 'preview', items: DEMO_ITEMS.length }, null, 2);
+  }
+  const data = await transport.request<unknown>('/api/v1/backup/export');
+  return typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+}

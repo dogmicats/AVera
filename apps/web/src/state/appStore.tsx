@@ -1,0 +1,672 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { applyThemeToDom, DEFAULT_THEME_KEY, getPaletteByKey, type ThemePalette } from '@/design/palettes';
+import { isTauriRuntime, transport, TransportError, type TransportConfig } from '@/adapters/transport';
+import { desktopBridge, type NativeMpvInfo } from '@/adapters/desktop';
+import { refreshNativeMpvInfo } from '@/adapters/player';
+import { DEFAULT_CARD_TITLE_FIELDS } from '@/components/media/MarkBadges';
+import { fetchUserPreferences, updateUserPreferences } from '@/api/averaV1';
+import { fetchClientConfig } from '@/api/client';
+import type {
+  AuthUser,
+  CardTitleField,
+  CloudUserPreferences,
+  LightboxImage,
+  LocalUserPrefs,
+  MediaItem,
+  MiniPlayerState,
+  SavedView,
+  ServerCapabilities,
+} from '@/types/amane';
+
+const THEME_STORAGE_KEY = 'avera.web.theme';
+const SAVED_VIEWS_KEY = 'avera.web.savedViews.v1';
+const RAIL_COLLAPSED_KEY = 'avera.web.railCollapsed';
+const USER_PREFS_KEY = 'avera.web.prefs.v1';
+const CARD_TITLE_FIELDS_KEY = 'avera.web.cardTitleFields.v1';
+
+const DEFAULT_PREFS: LocalUserPrefs = {
+  ambientGlow: true,
+  hoverScrub: true,
+  defaultExternalPlayer: 'mpv',
+  subStyle: {
+    fontSize: 20,
+    bgOpacity: 0.55,
+    bottomOffset: 10,
+    color: '#FFFFFF',
+  },
+};
+
+export interface ToastItem {
+  id: number;
+  text: string;
+  tone?: 'info' | 'accent' | 'danger';
+}
+
+interface AppContextValue {
+  themeKey: string;
+  palette: ThemePalette;
+  setThemeKey: (key: string, syncCloud?: boolean) => void;
+
+  prefs: LocalUserPrefs;
+  updatePrefs: (patch: Partial<LocalUserPrefs>) => void;
+
+  cloudPrefs: CloudUserPreferences;
+  cardTitleFields: CardTitleField[];
+  updateCloudPrefs: (patch: Partial<CloudUserPreferences>) => Promise<void>;
+
+  transportCfg: TransportConfig;
+  authUser: AuthUser | null;
+  setupRequired: boolean;
+  connected: boolean;
+  connecting: boolean;
+  connectionError: string;
+  capabilities: ServerCapabilities | null;
+  mpvInfo: NativeMpvInfo | null;
+  connectServer: (cfg?: Partial<TransportConfig>) => Promise<boolean>;
+  loginWithPassword: (username: string, password: string) => Promise<boolean>;
+  setupInitialAdmin: (username: string, password: string) => Promise<boolean>;
+  completeQrLogin: (bearerToken?: string) => Promise<boolean>;
+  logoutSession: () => Promise<void>;
+  enterDemoMode: () => void;
+  openConnectModal: () => void;
+  closeConnectModal: () => void;
+  connectModalOpen: boolean;
+
+  railCollapsed: boolean;
+  setRailCollapsed: React.Dispatch<React.SetStateAction<boolean>>;
+  toggleRail: () => void;
+
+  savedViews: SavedView[];
+  addSavedView: (view: Omit<SavedView, 'id'>) => void;
+  removeSavedView: (id: string) => void;
+
+  searchOpen: boolean;
+  setSearchOpen: React.Dispatch<React.SetStateAction<boolean>>;
+
+  quickLookItem: MediaItem | null;
+  quickLookList: MediaItem[];
+  openQuickLook: (item: MediaItem, list?: MediaItem[]) => void;
+  closeQuickLook: () => void;
+  stepQuickLook: (delta: number) => void;
+
+  lightbox: { images: LightboxImage[]; index: number } | null;
+  openLightbox: (images: LightboxImage[], index?: number) => void;
+  closeLightbox: () => void;
+  stepLightbox: (delta: number) => void;
+
+  miniPlayer: MiniPlayerState | null;
+  setMiniPlayer: React.Dispatch<React.SetStateAction<MiniPlayerState | null>>;
+
+  tagModalItem: MediaItem | null;
+  openTagModal: (item: MediaItem) => void;
+  closeTagModal: () => void;
+
+  shortcutsOpen: boolean;
+  setShortcutsOpen: React.Dispatch<React.SetStateAction<boolean>>;
+
+  bossMode: boolean;
+  toggleBossMode: () => void;
+
+  hoveredItem: MediaItem | null;
+  hoveredList: MediaItem[];
+  setHoverContext: (item: MediaItem | null, list?: MediaItem[]) => void;
+
+  toasts: ToastItem[];
+  pushToast: (text: string, tone?: ToastItem['tone']) => void;
+}
+
+const AppContext = createContext<AppContextValue | null>(null);
+
+export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const qc = useQueryClient();
+
+  const [themeKey, setThemeKeyState] = useState<string>(() => {
+    try {
+      return localStorage.getItem(THEME_STORAGE_KEY) || DEFAULT_THEME_KEY;
+    } catch {
+      return DEFAULT_THEME_KEY;
+    }
+  });
+
+  const palette = useMemo(() => getPaletteByKey(themeKey), [themeKey]);
+
+  useEffect(() => {
+    applyThemeToDom(themeKey);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, themeKey);
+    } catch {
+      // ignore
+    }
+  }, [themeKey]);
+
+  const [cloudPrefs, setCloudPrefs] = useState<CloudUserPreferences>(() => {
+    let savedFields = DEFAULT_CARD_TITLE_FIELDS;
+    try {
+      const raw = localStorage.getItem(CARD_TITLE_FIELDS_KEY);
+      if (raw) {
+        const arr = JSON.parse(raw) as CardTitleField[];
+        if (Array.isArray(arr) && arr.length > 0) savedFields = arr;
+      }
+    } catch {
+      // ignore
+    }
+    return {
+      theme_key: themeKey,
+      card_title_fields: savedFields,
+      grid_columns: 4,
+      still_columns: 3,
+    };
+  });
+
+  const [prefs, setPrefs] = useState<LocalUserPrefs>(() => {
+    try {
+      const raw = localStorage.getItem(USER_PREFS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<LocalUserPrefs>;
+        return {
+          ...DEFAULT_PREFS,
+          ...parsed,
+          subStyle: { ...DEFAULT_PREFS.subStyle, ...(parsed.subStyle || {}) },
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_PREFS;
+  });
+
+  const updatePrefs = useCallback((patch: Partial<LocalUserPrefs>) => {
+    setPrefs((prev) => {
+      const next: LocalUserPrefs = {
+        ...prev,
+        ...patch,
+        subStyle: patch.subStyle ? { ...prev.subStyle, ...patch.subStyle } : prev.subStyle,
+      };
+      try {
+        localStorage.setItem(USER_PREFS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const [transportCfg, setTransportCfg] = useState<TransportConfig>(() => transport.getConfig());
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [setupRequired, setSetupRequired] = useState(false);
+  const [connected, setConnected] = useState(false);
+  const [connecting, setConnecting] = useState(true);
+  const [connectionError, setConnectionError] = useState('');
+  const [capabilities, setCapabilities] = useState<ServerCapabilities | null>(null);
+  const [mpvInfo, setMpvInfo] = useState<NativeMpvInfo | null>(null);
+  const [connectModalOpen, setConnectModalOpen] = useState(false);
+
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(RAIL_COLLAPSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(RAIL_COLLAPSED_KEY, railCollapsed ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [railCollapsed]);
+
+  const [savedViews, setSavedViews] = useState<SavedView[]>(() => {
+    try {
+      const raw = localStorage.getItem(SAVED_VIEWS_KEY);
+      if (raw) return JSON.parse(raw) as SavedView[];
+    } catch {
+      // ignore
+    }
+    return [
+      {
+        id: 'preset-high-sub',
+        name: '高分中字精选',
+        libraryIds: [],
+        sort: 'score',
+        order: 'desc',
+        marks: ['中字'],
+        minRating: 0,
+        colorMood: '',
+        q: '',
+      },
+      {
+        id: 'preset-5star',
+        name: '我的五星殿堂',
+        libraryIds: [],
+        sort: 'recent',
+        order: 'desc',
+        marks: [],
+        minRating: 5,
+        colorMood: '',
+        q: '',
+      },
+    ];
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SAVED_VIEWS_KEY, JSON.stringify(savedViews));
+    } catch {
+      // ignore
+    }
+  }, [savedViews]);
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [quickLookItem, setQuickLookItem] = useState<MediaItem | null>(null);
+  const [quickLookList, setQuickLookList] = useState<MediaItem[]>([]);
+  const [lightbox, setLightbox] = useState<{ images: LightboxImage[]; index: number } | null>(null);
+  const [miniPlayer, setMiniPlayer] = useState<MiniPlayerState | null>(null);
+  const [tagModalItem, setTagModalItem] = useState<MediaItem | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [bossMode, setBossMode] = useState(false);
+
+  const [hoveredItem, setHoveredItem] = useState<MediaItem | null>(null);
+  const [hoveredList, setHoveredList] = useState<MediaItem[]>([]);
+
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const pushToast = useCallback((text: string, tone: ToastItem['tone'] = 'info') => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-3), { id, text, tone }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 2800);
+  }, []);
+
+  const hydrateCloudPrefs = useCallback(async () => {
+    if (transport.isDemoMode()) return;
+    try {
+      const cp = await fetchUserPreferences();
+      setCloudPrefs(cp);
+      if (cp.card_title_fields?.length) {
+        try {
+          localStorage.setItem(CARD_TITLE_FIELDS_KEY, JSON.stringify(cp.card_title_fields));
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // keep local defaults
+    }
+  }, []);
+
+  const updateCloudPrefs = useCallback(
+    async (patch: Partial<CloudUserPreferences>) => {
+      setCloudPrefs((prev) => {
+        const next = { ...prev, ...patch };
+        if (next.card_title_fields?.length) {
+          try {
+            localStorage.setItem(CARD_TITLE_FIELDS_KEY, JSON.stringify(next.card_title_fields));
+          } catch {
+            // ignore
+          }
+        }
+        return next;
+      });
+      if (!transport.isDemoMode() && connected) {
+        try {
+          const saved = await updateUserPreferences(patch);
+          setCloudPrefs((prev) => ({ ...prev, ...saved }));
+        } catch {
+          pushToast('云端偏好同步失败，已保留本地生效', 'danger');
+        }
+      }
+    },
+    [connected, pushToast],
+  );
+
+  const setThemeKey = useCallback(
+    (key: string, syncCloud = false) => {
+      setThemeKeyState(key);
+      if (syncCloud) {
+        void updateCloudPrefs({ theme_key: key });
+      }
+    },
+    [updateCloudPrefs],
+  );
+
+  const connectServer = useCallback(
+    async (patch: Partial<TransportConfig> = {}): Promise<boolean> => {
+      if (Object.keys(patch).length > 0) {
+        transport.setConfig(patch);
+      }
+      setTransportCfg(transport.getConfig());
+      setConnecting(true);
+      setConnectionError('');
+      try {
+        if (transport.isDemoMode()) {
+          const caps = await transport.fetchCapabilities();
+          setCapabilities(caps);
+          setAuthUser({ username: 'preview', role: 'admin' });
+          setSetupRequired(false);
+          setConnected(true);
+          setConnectModalOpen(false);
+          void qc.resetQueries();
+          return true;
+        }
+        await transport.hydrateKeyring();
+        await transport.probeBestRoute();
+        const caps = await transport.fetchCapabilities();
+        setSetupRequired(Boolean(caps.setup_required));
+
+        if (caps.setup_required) {
+          setCapabilities(caps);
+          setAuthUser(null);
+          setConnected(false);
+          setConnectModalOpen(true);
+          return false;
+        }
+
+        const me = await transport.fetchMe();
+        setAuthUser(me);
+        const role = me.role === 'admin' ? 'admin' : 'viewer';
+        setCapabilities({ ...caps, role });
+        await fetchClientConfig().catch(() => null);
+        setConnected(true);
+        setConnectModalOpen(false);
+        void hydrateCloudPrefs();
+        void qc.resetQueries();
+        return true;
+      } catch (err) {
+        if (err instanceof TransportError && err.status === 401) {
+          setConnectionError('');
+          setAuthUser(null);
+          setConnected(false);
+          setConnectModalOpen(true);
+          return false;
+        }
+        const msg = err instanceof Error ? err.message : '连接 AVera 服务端失败';
+        setConnectionError(msg);
+        setAuthUser(null);
+        setConnected(false);
+        setConnectModalOpen(true);
+        return false;
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [hydrateCloudPrefs, qc],
+  );
+
+  const loginWithPassword = useCallback(
+    async (username: string, password: string): Promise<boolean> => {
+      setConnectionError('');
+      setConnecting(true);
+      try {
+        await transport.probeBestRoute();
+        await transport.login(username, password);
+        return await connectServer({});
+      } catch (err) {
+        if (err instanceof TransportError && err.status === 429) {
+          setConnectionError(`登录失败次数过多，已安全锁定（${err.retryAfter ?? 900} 秒后再试）`);
+        } else {
+          setConnectionError(err instanceof Error ? err.message : '账号或密码错误');
+        }
+        return false;
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [connectServer],
+  );
+
+  const setupInitialAdmin = useCallback(
+    async (username: string, password: string): Promise<boolean> => {
+      setConnectionError('');
+      setConnecting(true);
+      try {
+        await transport.setupAdmin(username, password);
+        await transport.login(username, password);
+        setSetupRequired(false);
+        return await connectServer({});
+      } catch (err) {
+        setConnectionError(err instanceof Error ? err.message : '初始化管理员失败');
+        return false;
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [connectServer],
+  );
+
+  const completeQrLogin = useCallback(
+    async (bearerToken?: string): Promise<boolean> => {
+      if (bearerToken) {
+        transport.setConfig({ token: bearerToken });
+      }
+      return connectServer({});
+    },
+    [connectServer],
+  );
+
+  const logoutSession = useCallback(async () => {
+    await transport.logout();
+    setAuthUser(null);
+    setConnected(false);
+    setConnectModalOpen(true);
+    pushToast('已安全退出当前会话', 'info');
+  }, [pushToast]);
+
+  const enterDemoMode = useCallback(() => {
+    void connectServer({ mode: 'demo' });
+    pushToast('已进入离线界面预览模式（随时可在右上角切回真实 :8780 服务）', 'accent');
+  }, [connectServer, pushToast]);
+
+  useEffect(() => {
+    void connectServer({});
+    if (isTauriRuntime()) {
+      void refreshNativeMpvInfo().then((info) => setMpvInfo(info));
+    }
+    const unsub = transport.subscribe(() => setTransportCfg(transport.getConfig()));
+    return unsub;
+  }, [connectServer]);
+
+  const toggleRail = useCallback(() => setRailCollapsed((v) => !v), []);
+
+  const addSavedView = useCallback(
+    (view: Omit<SavedView, 'id'>) => {
+      const id = `sv-${Date.now()}`;
+      setSavedViews((prev) => [...prev, { ...view, id }]);
+      pushToast(`已固定视图「${view.name}」到侧边栏`, 'accent');
+    },
+    [pushToast],
+  );
+
+  const removeSavedView = useCallback((id: string) => {
+    setSavedViews((prev) => prev.filter((v) => v.id !== id));
+  }, []);
+
+  const openQuickLook = useCallback((item: MediaItem, list: MediaItem[] = []) => {
+    setQuickLookItem(item);
+    setQuickLookList(list.length > 0 ? list : [item]);
+  }, []);
+
+  const closeQuickLook = useCallback(() => setQuickLookItem(null), []);
+
+  const stepQuickLook = useCallback(
+    (delta: number) => {
+      if (!quickLookItem || quickLookList.length <= 1) return;
+      const idx = quickLookList.findIndex((i) => i.id === quickLookItem.id);
+      if (idx < 0) return;
+      const next = (idx + delta + quickLookList.length) % quickLookList.length;
+      setQuickLookItem(quickLookList[next]);
+    },
+    [quickLookItem, quickLookList],
+  );
+
+  const openLightbox = useCallback((images: LightboxImage[], index = 0) => {
+    if (images.length === 0) return;
+    setLightbox({ images, index: Math.max(0, Math.min(images.length - 1, index)) });
+  }, []);
+
+  const closeLightbox = useCallback(() => setLightbox(null), []);
+
+  const stepLightbox = useCallback((delta: number) => {
+    setLightbox((prev) => {
+      if (!prev || prev.images.length <= 1) return prev;
+      const next = (prev.index + delta + prev.images.length) % prev.images.length;
+      return { ...prev, index: next };
+    });
+  }, []);
+
+  const openTagModal = useCallback((item: MediaItem) => setTagModalItem(item), []);
+  const closeTagModal = useCallback(() => setTagModalItem(null), []);
+
+  /**
+   * 显式精简老板键：纯「瞬间静音 + 暂停 + 最小化（Desktop）/ 纯黑屏（Web）」
+   * 彻底移除旧版假计算器 / 假系统监控表格伪装
+   */
+  const toggleBossMode = useCallback(() => {
+    setBossMode((prev) => {
+      const next = !prev;
+      if (next) {
+        document.querySelectorAll('video, audio').forEach((el) => {
+          const media = el as HTMLMediaElement;
+          media.muted = true;
+          if (!media.paused) media.pause();
+        });
+        if (isTauriRuntime()) {
+          void desktopBridge.mpvCommand('mute', true);
+          void desktopBridge.mpvCommand('pause', true);
+          void desktopBridge.bossMuteAndMinimize();
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const setHoverContext = useCallback((item: MediaItem | null, list: MediaItem[] = []) => {
+    setHoveredItem(item);
+    setHoveredList(list);
+  }, []);
+
+  const cardTitleFields = cloudPrefs.card_title_fields || DEFAULT_CARD_TITLE_FIELDS;
+
+  const value = useMemo<AppContextValue>(
+    () => ({
+      themeKey,
+      palette,
+      setThemeKey,
+      prefs,
+      updatePrefs,
+      cloudPrefs,
+      cardTitleFields,
+      updateCloudPrefs,
+      transportCfg,
+      authUser,
+      setupRequired,
+      connected,
+      connecting,
+      connectionError,
+      capabilities,
+      mpvInfo,
+      connectServer,
+      loginWithPassword,
+      setupInitialAdmin,
+      completeQrLogin,
+      logoutSession,
+      enterDemoMode,
+      openConnectModal: () => setConnectModalOpen(true),
+      closeConnectModal: () => setConnectModalOpen(false),
+      connectModalOpen,
+      railCollapsed,
+      setRailCollapsed,
+      toggleRail,
+      savedViews,
+      addSavedView,
+      removeSavedView,
+      searchOpen,
+      setSearchOpen,
+      quickLookItem,
+      quickLookList,
+      openQuickLook,
+      closeQuickLook,
+      stepQuickLook,
+      lightbox,
+      openLightbox,
+      closeLightbox,
+      stepLightbox,
+      miniPlayer,
+      setMiniPlayer,
+      tagModalItem,
+      openTagModal,
+      closeTagModal,
+      shortcutsOpen,
+      setShortcutsOpen,
+      bossMode,
+      toggleBossMode,
+      hoveredItem,
+      hoveredList,
+      setHoverContext,
+      toasts,
+      pushToast,
+    }),
+    [
+      themeKey,
+      palette,
+      setThemeKey,
+      prefs,
+      updatePrefs,
+      cloudPrefs,
+      cardTitleFields,
+      updateCloudPrefs,
+      transportCfg,
+      authUser,
+      setupRequired,
+      connected,
+      connecting,
+      connectionError,
+      capabilities,
+      mpvInfo,
+      connectServer,
+      loginWithPassword,
+      setupInitialAdmin,
+      completeQrLogin,
+      logoutSession,
+      enterDemoMode,
+      connectModalOpen,
+      railCollapsed,
+      toggleRail,
+      savedViews,
+      addSavedView,
+      removeSavedView,
+      searchOpen,
+      quickLookItem,
+      quickLookList,
+      openQuickLook,
+      closeQuickLook,
+      stepQuickLook,
+      lightbox,
+      openLightbox,
+      closeLightbox,
+      stepLightbox,
+      miniPlayer,
+      tagModalItem,
+      openTagModal,
+      closeTagModal,
+      shortcutsOpen,
+      bossMode,
+      toggleBossMode,
+      hoveredItem,
+      hoveredList,
+      setHoverContext,
+      toasts,
+      pushToast,
+    ],
+  );
+
+  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
+};
+
+export function useApp(): AppContextValue {
+  const ctx = useContext(AppContext);
+  if (!ctx) throw new Error('useApp must be used inside AppProvider');
+  return ctx;
+}
