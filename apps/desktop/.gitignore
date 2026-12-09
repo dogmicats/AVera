@@ -5,4 +5,5 @@ src-tauri/resources/libmpv/*.so*
 src-tauri/resources/libmpv/*.a
 src-tauri/resources/libmpv/*.lib
 src-tauri/target/
+src-tauri/gen/
 node_modules/
