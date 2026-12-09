@@ -9,6 +9,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import HTTPException, Request, Response
 
@@ -232,9 +233,13 @@ class AuthService:
             raise HTTPException(status_code=403, detail="Invalid or missing CSRF token")
         origin = request.headers.get("origin", "").strip()
         if origin:
-            host = request.headers.get("host", "").strip()
-            if host and host not in origin:
+            host = request.headers.get("host", "").strip().lower()
+            origin_netloc = (urlparse(origin).netloc or "").strip().lower()
+            if host and origin_netloc != host:
                 raise HTTPException(status_code=403, detail="Cross-origin request blocked")
+
+    def verify_csrf_and_origin(self, request: Request, expected_csrf: str) -> None:
+        self._verify_csrf_and_origin(request, expected_csrf)
 
     def _resolve_session(self, session_id: str, auth_mode: str) -> AuthPrincipal | None:
         now_iso = utc_now_iso()
@@ -310,17 +315,22 @@ class AuthService:
         out = []
         for r in rows:
             d = dict(r)
-            # Never leak full session_id in listing; expose prefix + id handle for revocation
-            d["session_ref"] = d["session_id"][:12]
+            sid = str(d.pop("session_id", ""))
+            # Never leak plaintext session_id in listing; expose 12-char session_ref handle only
+            d["session_ref"] = sid[:12]
             out.append(d)
         return out
 
     def revoke_session(self, session_id: str) -> bool:
+        sid = (session_id or "").strip()
+        if len(sid) < 12 or "%" in sid:
+            return False
         now_iso = utc_now_iso()
         with self.db.user_db() as conn:
             cur = conn.execute(
-                "UPDATE device_sessions SET revoked_at = ? WHERE session_id = ? OR session_id LIKE ?",
-                (now_iso, session_id, f"{session_id}%"),
+                "UPDATE device_sessions SET revoked_at = ? "
+                "WHERE session_id = ? OR substr(session_id, 1, ?) = ?",
+                (now_iso, sid, len(sid), sid),
             )
             return cur.rowcount > 0
 

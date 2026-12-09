@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import secrets
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -524,6 +526,7 @@ def build_v1_router() -> APIRouter:
                 api_key=str(cfg.get("api_key") or ""),
                 username=str(cfg.get("username") or ""),
                 provider_name=provider,
+                user_id=_admin.user_id,
                 limit=eff_limit,
             )
         if provider == "legacy_amane":
@@ -951,7 +954,7 @@ def build_v1_router() -> APIRouter:
     def put_meta_override(
         canonical_key: str,
         payload: MetaOverridePayload,
-        principal: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         """Manual metadata edit: persists override AND automatically locks edited fields in catalog_items."""
@@ -1021,7 +1024,27 @@ def build_v1_router() -> APIRouter:
         # .strm virtual cloud sources: direct 302 redirect to stream_ref (zero server proxying / zero ban risk)
         if int(src["is_strm"]) == 1 and str(src["stream_ref"] or "").startswith(("http://", "https://")):
             return RedirectResponse(url=str(src["stream_ref"]), status_code=302)
-        file_path = ctx.resolve_local_media_path(src["file_path"])
+        file_path = ctx.resolve_local_media_path(src["file_path"]) if str(src["file_path"] or "").strip() else Path("")
+        # Remote Emby/Jellyfin fallback when media volume is not locally mounted on the AVera host
+        if (
+            str(src["provider"] or "") in ("emby", "jellyfin")
+            and (not str(src["file_path"] or "").strip() or not file_path.is_file())
+            and str(src["stream_ref"] or "").startswith(("http://", "https://"))
+        ):
+            stream_url = str(src["stream_ref"])
+            with ctx.db.catalog_db() as cconn:
+                lib = cconn.execute(
+                    "SELECT config_json FROM libraries WHERE library_key = ?",
+                    (src["library_key"],),
+                ).fetchone()
+            cfg = json.loads(lib["config_json"] or "{}") if lib else {}
+            api_key = str(cfg.get("api_key") or "").strip()
+            if api_key:
+                parsed = urlparse(stream_url)
+                qs = dict(parse_qsl(parsed.query, keep_blank_values=True))
+                qs.setdefault("api_key", api_key)
+                stream_url = urlunparse(parsed._replace(query=urlencode(qs)))
+            return RedirectResponse(url=stream_url, status_code=302)
         is_cloud = is_library_cloud_mount(ctx.db, str(src["library_key"] or ""))
         cloud_cache = ctx.play_cache if is_cloud else None
         if mode == "remux":
@@ -1034,6 +1057,75 @@ def build_v1_router() -> APIRouter:
                 cloud_cache=cloud_cache,
             )
         return direct_play_response(file_path, request, cloud_cache=cloud_cache)
+
+    _ALLOWED_IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}
+
+    def _is_allowed_local_image(img_path: Path, ctx: AppContext) -> bool:
+        if img_path.suffix.lower() not in _ALLOWED_IMG_EXTS:
+            return False
+        try:
+            resolved = img_path.resolve()
+        except OSError:
+            return False
+        allowed_roots: list[Path] = [ctx.settings.assets_dir]
+        with ctx.db.catalog_db() as cconn:
+            for r in cconn.execute("SELECT root_path FROM libraries WHERE root_path != ''").fetchall():
+                allowed_roots.append(Path(ctx.path_mapper.to_local(str(r["root_path"]))))
+            for r in cconn.execute("SELECT target_prefix FROM path_mappings WHERE target_prefix != ''").fetchall():
+                allowed_roots.append(Path(str(r["target_prefix"])))
+        for root in allowed_roots:
+            try:
+                rr = root.resolve()
+            except OSError:
+                continue
+            if resolved == rr or rr in resolved.parents:
+                return True
+        return False
+
+    def _fetch_remote_poster_to_cache(url: str, ctx: AppContext) -> Path | None:
+        cache_dir = ctx.settings.assets_dir / "posters"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20]
+        for ext in (".jpg", ".webp", ".png", ".jpeg"):
+            cand = cache_dir / f"remote_{digest}{ext}"
+            if cand.is_file() and cand.stat().st_size > 100:
+                return cand
+        headers: dict[str, str] = {"User-Agent": "AVera/1.0"}
+        channel = "scraper_default"
+        with ctx.db.catalog_db() as cconn:
+            for lib in cconn.execute(
+                "SELECT provider, root_path, config_json FROM libraries WHERE provider IN ('emby', 'jellyfin')"
+            ).fetchall():
+                cfg = json.loads(lib["config_json"] or "{}")
+                base = str(cfg.get("base_url") or lib["root_path"] or "").rstrip("/")
+                if base and url.startswith(base):
+                    if cfg.get("api_key"):
+                        headers["X-Emby-Token"] = str(cfg["api_key"])
+                    channel = "local_direct"
+                    break
+        _ch, proxy = ctx.proxy_router.resolve(url, channel=channel)
+        client_kwargs: dict[str, Any] = {"timeout": 12.0, "follow_redirects": True}
+        if proxy:
+            client_kwargs["proxy"] = proxy
+        try:
+            with httpx.Client(**client_kwargs) as client:
+                resp = client.get(url, headers=headers)
+                if resp.status_code != 200 or len(resp.content) < 64:
+                    return None
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "png" in ctype:
+                    ext = ".png"
+                elif "webp" in ctype:
+                    ext = ".webp"
+                else:
+                    ext = ".jpg"
+                out_path = cache_dir / f"remote_{digest}{ext}"
+                tmp = out_path.with_suffix(".tmp")
+                tmp.write_bytes(resp.content)
+                tmp.replace(out_path)
+                return out_path
+        except Exception:
+            return None
 
     @router.get("/media/thumb/{item_id}")
     def get_thumbnail(
@@ -1051,12 +1143,20 @@ def build_v1_router() -> APIRouter:
             row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Item not found")
-        raw_img = row["poster_path"] or row["fanart_path"]
+        raw_img = str(row["poster_path"] or row["fanart_path"] or "").strip()
         if not raw_img:
             raise HTTPException(status_code=404, detail="No poster image available")
-        img_path = ctx.resolve_local_media_path(raw_img)
-        if not img_path.is_file():
-            raise HTTPException(status_code=404, detail="Poster image file not found locally")
+        if raw_img.startswith(("http://", "https://")):
+            cached = _fetch_remote_poster_to_cache(raw_img, ctx)
+            if cached is None:
+                raise HTTPException(status_code=404, detail="Remote poster image unavailable")
+            img_path = cached
+        else:
+            img_path = ctx.resolve_local_media_path(raw_img)
+            if not _is_allowed_local_image(img_path, ctx):
+                raise HTTPException(status_code=403, detail="Image path outside allowed media/assets roots or unsupported type")
+            if not img_path.is_file():
+                raise HTTPException(status_code=404, detail="Poster image file not found locally")
         rendered = ctx.thumbs.get_or_create(img_path, tier=tier)
         if v == THUMB_ASSET_VERSION and request.headers.get("if-none-match") == rendered.etag:
             return Response(status_code=304, headers={"ETag": rendered.etag, "Cache-Control": "private, max-age=86400"})

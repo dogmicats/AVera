@@ -9,6 +9,8 @@ import json
 from typing import Any
 
 from server.config import VERSION
+from server.db.canonical import normalize_number
+from server.providers.base import compute_marks
 
 SCOPE_RANK = {"read": 1, "curate": 2, "admin": 3}
 
@@ -135,7 +137,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "trigger_caretaker_job",
         "scope": "curate",
-        "description": "Trigger an immediate run of one of the 6 built-in Caretaker jobs.",
+        "description": "Trigger an immediate run of one of the 7 built-in Caretaker jobs.",
         "inputSchema": {
             "type": "object",
             "properties": {"job_id": {"type": "string"}},
@@ -198,13 +200,46 @@ class AveraMCPServer:
             ck = str(args.get("canonical_key") or "").strip()
             with self.ctx.db.catalog_db() as cconn:
                 row = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (ck,)).fetchone()
-            if not row:
-                return {"ok": False, "detail": f"未找到影片 {ck}"}
+                if not row:
+                    norm_ck = normalize_number(ck)
+                    if norm_ck and norm_ck != ck:
+                        row = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (norm_ck,)).fetchone()
+                if not row:
+                    return {"ok": False, "detail": f"未找到影片 {ck}"}
+                srcs = [
+                    dict(s)
+                    for s in cconn.execute(
+                        "SELECT id, provider, library_key, file_path, is_online, is_strm, disc_part, "
+                        "file_size, duration_sec, version_tags_json, has_external_sub "
+                        "FROM catalog_sources WHERE item_id = ? ORDER BY id ASC",
+                        (row["id"],),
+                    ).fetchall()
+                ]
+                comp_row = cconn.execute(
+                    "SELECT * FROM item_completeness WHERE item_id = ?",
+                    (row["id"],),
+                ).fetchone()
+            real_ck = str(row["canonical_key"])
             d = dict(row)
             d["actors"] = json.loads(d.pop("actors_json", "[]") or "[]")
             d["tags"] = json.loads(d.pop("tags_json", "[]") or "[]")
-            d["palette"] = self.ctx.palettes.get_or_extract(ck)
-            d["chapters"] = self.ctx.subtitles.get_chapters(ck)
+            raw_vtags: set[str] = set()
+            for s in srcs:
+                vt = json.loads(s.pop("version_tags_json", "[]") or "[]")
+                s["version_tags"] = vt
+                s["marks"] = compute_marks(vt, has_external_sub=bool(s.get("has_external_sub")))
+                raw_vtags.update(vt)
+            d["marks"] = compute_marks(raw_vtags, has_external_sub=any(bool(s.get("has_external_sub")) for s in srcs))
+            d["sources"] = srcs
+            if comp_row:
+                comp = dict(comp_row)
+                comp["tier1"] = json.loads(comp.pop("tier1_json", "{}") or "{}")
+                comp["tier2"] = json.loads(comp.pop("tier2_json", "{}") or "{}")
+                d["completeness"] = comp
+            else:
+                d["completeness"] = None
+            d["palette"] = self.ctx.palettes.get_or_extract(real_ck)
+            d["chapters"] = self.ctx.subtitles.get_chapters(real_ck)
             return {"ok": True, "item": d}
 
         if name == "get_actor_profile":
@@ -256,9 +291,10 @@ class AveraMCPServer:
                     source_channel="manual_mcp",
                 )
             if act == "tombstone":
-                ck = str(args.get("number") or "").strip()
+                raw_num = str(args.get("number") or "").strip()
+                ck = normalize_number(raw_num) or raw_num
                 res = self.ctx.pool.ingest_items([{"number": ck}], source_channel="manual_mcp")
-                items = self.ctx.pool.list_pool(limit=50)["items"]
+                items = self.ctx.pool.list_pool(limit=100)["items"]
                 target = next((x for x in items if x["canonical_key"] == ck), None)
                 if target:
                     return self.ctx.pool.decide(int(target["id"]), "tombstone", reason="mcp_tombstone")

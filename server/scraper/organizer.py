@@ -47,7 +47,8 @@ _WIN_RESERVED = {
     *(f"LPT{i}" for i in range(1, 10)),
 }
 _DISC_RE = re.compile(r"(?:^|[-_.\s])(?:cd|disc|part|pt)[-_.\s]*(\d{1,2})(?:$|[-_.\s])", re.I)
-_PART_LETTER_RE = re.compile(r"(?:[-_])([A-D])$")
+# Only -A/-B are single-letter multi-part suffixes; NEVER mistake -C (Chinese subtitle) for CD3!
+_PART_LETTER_RE = re.compile(r"(?:[-_])([AB])$")
 
 
 def truncate_utf8_bytes(text: str, max_bytes: int = 180) -> str:
@@ -532,7 +533,8 @@ class FileOrganizerService:
                 continue
 
             src = Path(src_str)
-            if not src.is_file():
+            src_probe = probe_path(src)
+            if src_probe.state == PathState.MOUNT_UNAVAILABLE:
                 counts["skipped"] += 1
                 items_plan.append({
                     "canonical_key": r["canonical_key"],
@@ -540,7 +542,19 @@ class FileOrganizerService:
                     "src_path": src_str,
                     "dst_path": "",
                     "action": "skipped",
-                    "reason": "源文件离线或不存在",
+                    "reason": f"存储挂载通道暂不可用（{src_probe.detail}），已跳过保护",
+                    "sidecars": [],
+                })
+                continue
+            if src_probe.state != PathState.PRESENT_FILE:
+                counts["skipped"] += 1
+                items_plan.append({
+                    "canonical_key": r["canonical_key"],
+                    "source_id": r["source_id"],
+                    "src_path": src_str,
+                    "dst_path": "",
+                    "action": "skipped",
+                    "reason": "源文件确认不存在（ENOENT）或离线",
                     "sidecars": [],
                 })
                 continue

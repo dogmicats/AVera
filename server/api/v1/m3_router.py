@@ -637,6 +637,21 @@ def build_m3_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        # Enforce admin role for destructive/privileged plugin actions (e.g. local_delete, manifest requires_admin)
+        plugin_meta = next((p for p in ctx.plugins.list_plugins() if p["plugin_id"] == plugin_id), None)
+        action_meta = None
+        if plugin_meta:
+            action_meta = next(
+                (a for a in (plugin_meta.get("manifest", {}).get("actions") or []) if a.get("id") == action_id),
+                None,
+            )
+        dangerous = (
+            plugin_id in ("local_delete",)
+            or bool(action_meta and action_meta.get("requires_admin"))
+            or any(k in action_id.lower() for k in ("delete", "remove", "purge", "unlink", "exec", "organize"))
+        )
+        if dangerous and principal.role != "admin":
+            raise HTTPException(status_code=403, detail="该插件动作涉及高危写/删操作，仅管理员可执行。")
         try:
             data = {**body.payload, "user_id": principal.user_id}
             return ctx.plugins.invoke_action(plugin_id, action_id, data)

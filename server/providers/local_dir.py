@@ -9,7 +9,9 @@ Guardrails enforced:
 
 from __future__ import annotations
 
+import os
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -93,7 +95,60 @@ def parse_nfo_file(nfo_path: Path) -> dict[str, Any]:
     }
 
 
-def _find_companion_nfo(video_path: Path) -> Path | None:
+@dataclass
+class _DirSnapshot:
+    files_lower: dict[str, Path] = field(default_factory=dict)
+    subtitle_stems: list[str] = field(default_factory=list)
+    extrafanart: list[str] = field(default_factory=list)
+
+
+def _scan_dir_once(parent: Path, cache: dict[Path, _DirSnapshot]) -> _DirSnapshot:
+    snap = cache.get(parent)
+    if snap is not None:
+        return snap
+    snap = _DirSnapshot()
+    has_extrafanart = False
+    try:
+        with os.scandir(parent) as it:
+            for entry in it:
+                name_low = entry.name.lower()
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        p = Path(entry.path)
+                        snap.files_lower[name_low] = p
+                        if p.suffix.lower() in SUBTITLE_EXTS:
+                            snap.subtitle_stems.append(p.stem.lower())
+                    elif name_low == "extrafanart" and entry.is_dir(follow_symlinks=False):
+                        has_extrafanart = True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    if has_extrafanart:
+        ex_dir = parent / "extrafanart"
+        try:
+            with os.scandir(ex_dir) as it:
+                imgs = [
+                    entry.path
+                    for entry in it
+                    if entry.is_file(follow_symlinks=False)
+                    and Path(entry.name).suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+                ]
+            snap.extrafanart = sorted(imgs)
+        except OSError:
+            pass
+    cache[parent] = snap
+    return snap
+
+
+def _find_companion_nfo(video_path: Path, snap: _DirSnapshot | None = None) -> Path | None:
+    if snap is not None:
+        same_key = f"{video_path.stem.lower()}.nfo"
+        if same_key in snap.files_lower:
+            return snap.files_lower[same_key]
+        if "movie.nfo" in snap.files_lower:
+            return snap.files_lower["movie.nfo"]
+        return None
     same_stem = video_path.with_suffix(".nfo")
     if same_stem.is_file():
         return same_stem
@@ -103,7 +158,23 @@ def _find_companion_nfo(video_path: Path) -> Path | None:
     return None
 
 
-def _find_companion_art(video_path: Path) -> tuple[str, str, list[str]]:
+def _find_companion_art(video_path: Path, snap: _DirSnapshot | None = None) -> tuple[str, str, list[str]]:
+    stem_low = video_path.stem.lower()
+    if snap is not None:
+        poster = ""
+        fanart = ""
+        for cand in (f"{stem_low}-poster.jpg", f"{stem_low}-poster.png", f"{stem_low}-poster.webp", *POSTER_CANDIDATES):
+            hit = snap.files_lower.get(cand)
+            if hit is not None:
+                poster = str(hit)
+                break
+        for cand in (f"{stem_low}-fanart.jpg", f"{stem_low}-fanart.png", f"{stem_low}-fanart.webp", *FANART_CANDIDATES):
+            hit = snap.files_lower.get(cand)
+            if hit is not None:
+                fanart = str(hit)
+                break
+        return poster, fanart, list(snap.extrafanart)
+
     parent = video_path.parent
     stem = video_path.stem
     poster = ""
@@ -127,8 +198,10 @@ def _find_companion_art(video_path: Path) -> tuple[str, str, list[str]]:
     return poster, fanart, stills
 
 
-def _has_companion_subtitle(video_path: Path) -> bool:
+def _has_companion_subtitle(video_path: Path, snap: _DirSnapshot | None = None) -> bool:
     stem_lower = video_path.stem.lower()
+    if snap is not None:
+        return any(s.startswith(stem_lower) for s in snap.subtitle_stems)
     try:
         for child in video_path.parent.iterdir():
             if child.is_file() and child.suffix.lower() in SUBTITLE_EXTS:
@@ -200,6 +273,8 @@ class LocalDirProvider:
         strm_count = 0
         affix_rule_hits = 0
         items_seen: set[int] = set()
+        # Per-parent-directory os.scandir cache eliminates O(N^2) cloud-mount directory enumeration
+        dir_cache: dict[Path, _DirSnapshot] = {}
 
         with self.db.catalog_db() as conn:
             for file_path in sorted(root.rglob("*")):
@@ -231,7 +306,8 @@ class LocalDirProvider:
                         file_size = 0
                     media_info = {"container": ext.lstrip(".")}
 
-                nfo_path = _find_companion_nfo(file_path)
+                parent_snap = _scan_dir_once(file_path.parent, dir_cache)
+                nfo_path = _find_companion_nfo(file_path, parent_snap)
                 nfo = parse_nfo_file(nfo_path) if nfo_path else {}
                 identity, affix_hits = self.affix.parse_with_learned_rules(
                     file_path,
@@ -241,8 +317,8 @@ class LocalDirProvider:
                 if affix_hits:
                     affix_rule_hits += len(affix_hits)
                     media_info["affix_hits"] = affix_hits
-                poster, fanart, stills = _find_companion_art(file_path)
-                has_sub = _has_companion_subtitle(file_path)
+                poster, fanart, stills = _find_companion_art(file_path, parent_snap)
+                has_sub = _has_companion_subtitle(file_path, parent_snap)
                 vtags = list(identity.version_tags)
                 if has_sub and "中字" not in vtags:
                     vtags.append("中字")

@@ -132,20 +132,56 @@ def _hms_to_ms(h: str, m: str, s: str, frac: str, *, centi: bool = False) -> int
     return ((int(h) * 3600) + (int(m) * 60) + int(s)) * 1000 + ms
 
 
+_ASS_TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})[.,](\d{2,3})$")
+
+
+def _parse_ass_cues(text: str) -> list[SubtitleCue]:
+    """Dynamically parse ASS/SSA [Events] Format: column order (DESIGN_ENGINEERING_GOVERNANCE.md §5.3)."""
+    cues: list[SubtitleCue] = []
+    in_events = False
+    start_idx, end_idx, text_idx = 1, 2, 9
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_events = line.lower() == "[events]"
+            continue
+        if not in_events:
+            continue
+        if line.lower().startswith("format:"):
+            cols = [c.strip().lower() for c in line.split(":", 1)[1].split(",")]
+            if "start" in cols:
+                start_idx = cols.index("start")
+            if "end" in cols:
+                end_idx = cols.index("end")
+            if "text" in cols:
+                text_idx = cols.index("text")
+            continue
+        if not line.lower().startswith("dialogue:"):
+            continue
+        body = line.split(":", 1)[1].lstrip()
+        max_col = max(start_idx, end_idx, text_idx)
+        parts = body.split(",", max_col)
+        if len(parts) <= max_col:
+            continue
+        sm = _ASS_TIME_RE.match(parts[start_idx].strip())
+        em = _ASS_TIME_RE.match(parts[end_idx].strip())
+        if not sm or not em:
+            continue
+        s_ms = _hms_to_ms(sm.group(1), sm.group(2), sm.group(3), sm.group(4), centi=(len(sm.group(4)) == 2))
+        e_ms = _hms_to_ms(em.group(1), em.group(2), em.group(3), em.group(4), centi=(len(em.group(4)) == 2))
+        clean = re.sub(r"\{[^}]*\}", "", parts[text_idx]).replace("\\N", " ").replace("\\n", " ").strip()
+        if clean:
+            cues.append(SubtitleCue(len(cues) + 1, s_ms, max(s_ms + 500, e_ms), clean))
+    return cues
+
+
 def parse_subtitle_cues(text: str) -> list[SubtitleCue]:
     """Parse SRT / VTT / ASS text into clean numbered SubtitleCues."""
     cues: list[SubtitleCue] = []
-    if "[Events]" in text and "Dialogue:" in text:
-        for line in text.splitlines():
-            m = _ASS_DIALOG_RE.match(line.strip())
-            if not m:
-                continue
-            s_ms = _hms_to_ms(m.group(1), m.group(2), m.group(3), m.group(4), centi=True)
-            e_ms = _hms_to_ms(m.group(5), m.group(6), m.group(7), m.group(8), centi=True)
-            clean = re.sub(r"\{[^}]*\}", "", m.group(9)).replace("\\N", " ").replace("\\n", " ").strip()
-            if clean:
-                cues.append(SubtitleCue(len(cues) + 1, s_ms, max(s_ms + 500, e_ms), clean))
-        return cues
+    if "[events]" in text.lower() and "dialogue:" in text.lower():
+        return _parse_ass_cues(text)
 
     blocks = re.split(r"\r?\n\r?\n+", text.strip())
     for blk in blocks:
@@ -502,16 +538,14 @@ class SubtitlePlotService:
             )
             try:
                 res = self.llm.chat_complete(
+                    system_prompt=sys_prompt,
+                    user_prompt=compressed,
                     task_type="plot_split",
                     pool="backfill",
-                    messages=[
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": compressed},
-                    ],
                     max_tokens=1536,
-                    idempotency_key=f"plot:{canonical_key}:{sha}:{PLOT_PROMPT_VER}",
+                    ignore_window=True,
                 )
-                raw_json = re.search(r"\{[\s\S]*\}", res["content"])
+                raw_json = re.search(r"\{[\s\S]*\}", res.get("text") or "")
                 if raw_json:
                     obj = json.loads(raw_json.group(0))
                     chapters_out: list[dict[str, Any]] = []
@@ -540,7 +574,15 @@ class SubtitlePlotService:
                             "candidate_tags": list(obj.get("candidate_tags") or [])[:2],
                             "chapters": chapters_out,
                         }
-            except (LLMFuseTrippedError, Exception):
+            except LLMFuseTrippedError as exc:
+                return {
+                    "ok": False,
+                    "canonical_key": canonical_key,
+                    "status": "fuse_tripped",
+                    "fuse_tripped": True,
+                    "detail": str(exc),
+                }
+            except Exception:
                 parsed_data = None
 
         if parsed_data is None:
@@ -647,19 +689,17 @@ class SubtitlePlotService:
                     for c in chapters[:8]
                 )
                 res = self.llm.chat_complete(
+                    system_prompt=(
+                        f"将以下影片章节润色为 {style} 风格视觉轻小说分镜脚本（每页 40-70 字中文叙事）。"
+                        "输出 JSON 数组：[{\"page\":1,\"chapter_idx\":1,\"narration\":\"...\",\"quote_text\":\"...\"}]。"
+                    ),
+                    user_prompt=brief,
                     task_type="story_novel",
                     pool="light",
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": f"将以下影片章节润色为 {style} 风格视觉轻小说分镜脚本（每页 40-70 字中文叙事）。"
-                            "输出 JSON 数组：[{\"page\":1,\"chapter_idx\":1,\"narration\":\"...\",\"quote_text\":\"...\"}]。",
-                        },
-                        {"role": "user", "content": brief},
-                    ],
                     max_tokens=1024,
+                    ignore_window=True,
                 )
-                m = re.search(r"\[[\s\S]*\]", res["content"])
+                m = re.search(r"\[[\s\S]*\]", res.get("text") or "")
                 if m:
                     arr = json.loads(m.group(0))
                     for idx, p in enumerate(arr[:8], 1):
@@ -673,6 +713,14 @@ class SubtitlePlotService:
                             "quote_ms": int(ref_ch.get("quote_ms") or ref_ch["start_ms"]),
                             "kind": ref_ch["kind"],
                         })
+            except LLMFuseTrippedError as exc:
+                return {
+                    "ok": False,
+                    "canonical_key": canonical_key,
+                    "style": style,
+                    "fuse_tripped": True,
+                    "detail": str(exc),
+                }
             except Exception:
                 pages = []
 

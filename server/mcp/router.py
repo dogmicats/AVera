@@ -25,6 +25,8 @@ def build_mcp_router() -> APIRouter:
             cookie_tok = request.cookies.get("avera_session") or ""
             if cookie_tok:
                 principal = ctx.auth.resolve_cookie_session(cookie_tok)
+                if principal:
+                    ctx.auth.verify_csrf_and_origin(request, principal.csrf_token)
 
         if principal:
             if principal.auth_mode == "scoped_token":

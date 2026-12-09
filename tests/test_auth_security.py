@@ -57,7 +57,9 @@ def test_session_cookie_csrf_and_no_query_token(tmp_path: Path) -> None:
 
     sessions = client.get("/api/v1/auth/sessions").json()["items"]
     assert len(sessions) == 1
-    sid = sessions[0]["session_id"]
+    assert "session_id" not in sessions[0]
+    sid = sessions[0]["session_ref"]
+    assert len(sid) == 12
 
     rev = client.delete(f"/api/v1/auth/sessions/{sid}", headers={"X-AVera-CSRF": csrf})
     assert rev.status_code == 200

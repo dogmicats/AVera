@@ -48,6 +48,7 @@ class EmbyJellyfinProvider:
         username: str = "",
         provider_name: str = "emby",
         import_user_state: bool = True,
+        user_id: int = 1,
         limit: int = 0,
     ) -> dict[str, Any]:
         base = base_url.rstrip("/")
@@ -159,8 +160,8 @@ class EmbyJellyfinProvider:
                     ud = it.get("UserData") or {}
                     if ud.get("IsFavorite"):
                         uconn.execute(
-                            "INSERT OR IGNORE INTO favorites(user_id, canonical_key, created_at) VALUES(1,?,?)",
-                            (ident.canonical_key, now),
+                            "INSERT OR IGNORE INTO favorites(user_id, canonical_key, created_at) VALUES(?,?,?)",
+                            (user_id, ident.canonical_key, now),
                         )
                         favs_imported += 1
                     pos_ticks = int(ud.get("PlaybackPositionTicks") or 0)
@@ -169,12 +170,12 @@ class EmbyJellyfinProvider:
                     if pos_sec > 30 or played:
                         uconn.execute(
                             "INSERT INTO history(user_id, canonical_key, position, duration, played_at, client_ts, finished, plays) "
-                            "VALUES(1,?,?,?,?,0,?,1) "
+                            "VALUES(?,?,?,?,?,0,?,1) "
                             "ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
                             "position=MAX(history.position, excluded.position), "
                             "duration=MAX(history.duration, excluded.duration), "
                             "finished=MAX(history.finished, excluded.finished)",
-                            (ident.canonical_key, pos_sec, float(runtime_sec), now, played),
+                            (user_id, ident.canonical_key, pos_sec, float(runtime_sec), now, played),
                         )
                         hist_imported += 1
 

@@ -13,11 +13,12 @@ _AD_PREFIX_RE = re.compile(
     re.I,
 )
 
-# Multi-part suffixes: CD1, CD2, -A, -B, part1, disc2
-_PART_RE = re.compile(
-    r"(?:[-_\s\.]?(?:cd|disc|disk|part)[\s_-]?([1-9])|[-_]([a-dA-D]))(?=$|[-_\s\.]|\b)",
+# Multi-part suffixes: explicit CD/Disc/Part takes strict priority over single-letter (-A/-B only; NEVER treat -C sub tag as CD3!)
+_EXPLICIT_PART_RE = re.compile(
+    r"(?:[-_\s\.]?(?:cd|disc|disk|part)[\s_-]?([1-9]))(?=$|[-_\s\.]|\b)",
     re.I,
 )
+_LETTER_PART_RE = re.compile(r"[-_]([abAB])(?=$|[-_\s\.]|\b)")
 
 # FC2-PPV-1234567
 _FC2_RE = re.compile(r"(?<![A-Za-z0-9])FC2[-_\s]*(?:PPV[-_\s]*)?(\d{5,8})(?!\d)", re.I)
@@ -131,13 +132,12 @@ def extract_version_tags(text: str) -> list[str]:
 
 
 def extract_disc_part(stem: str) -> str:
-    m = _PART_RE.search(stem)
-    if not m:
-        return ""
-    if m.group(1):
+    m = _EXPLICIT_PART_RE.search(stem)
+    if m:
         return f"CD{m.group(1)}"
-    if m.group(2):
-        idx = ord(m.group(2).upper()) - ord("A") + 1
+    m2 = _LETTER_PART_RE.search(stem)
+    if m2:
+        idx = ord(m2.group(1).upper()) - ord("A") + 1
         return f"CD{idx}"
     return ""
 

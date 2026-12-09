@@ -81,18 +81,30 @@ class ShortsWaveEngine:
         schedule = self._compute_wave_schedule(limit, user_id, pace=pace)
 
         with self.db.catalog_db() as cconn:
-            items = [
+            # Pull full catalog pool (no hardcoded LIMIT 80 cutoff!) and sample deterministically with rng
+            all_items = [
                 dict(r)
                 for r in cconn.execute(
                     "SELECT id, canonical_key, number, title, actors_json, runtime_sec, poster_path "
-                    "FROM catalog_items ORDER BY updated_at DESC LIMIT 80"
+                    "FROM catalog_items ORDER BY id DESC"
                 ).fetchall()
             ]
+            if len(all_items) > max(120, limit * 12):
+                items = rng.sample(all_items, max(120, limit * 12))
+            else:
+                items = all_items
             src_map: dict[int, dict[str, Any]] = {}
-            for s in cconn.execute(
-                "SELECT id, item_id, is_online, version_tags_json FROM catalog_sources WHERE is_online = 1"
-            ).fetchall():
-                src_map.setdefault(int(s["item_id"]), dict(s))
+            if items:
+                id_list = [int(it["id"]) for it in items]
+                for i in range(0, len(id_list), 500):
+                    chunk = id_list[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    for s in cconn.execute(
+                        f"SELECT id, item_id, is_online, version_tags_json FROM catalog_sources "
+                        f"WHERE is_online = 1 AND item_id IN ({ph})",
+                        tuple(chunk),
+                    ).fetchall():
+                        src_map.setdefault(int(s["item_id"]), dict(s))
 
         if not items:
             return {"ok": True, "items": [], "pace": pace, "show_heat_ui": False}

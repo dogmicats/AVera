@@ -29,11 +29,18 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         interval = max(0.1, float(cfg.watchdog_interval_sec or 60.0))
 
         async def _watchdog_loop() -> None:
+            tick = 0
             while not stop_evt.is_set():
                 try:
                     await asyncio.to_thread(ctx.caretaker.evaluate_sla_watchdog)
+                    # Run scheduled Caretaker jobs + daily auto hot backup & housekeeping on real daemon intervals
+                    if interval >= 1.0:
+                        await asyncio.to_thread(ctx.caretaker.run_due_scheduled_jobs)
+                        if tick % 10 == 0:
+                            await asyncio.to_thread(ctx.run_periodic_maintenance)
                 except Exception:
                     pass
+                tick += 1
                 try:
                     await asyncio.wait_for(stop_evt.wait(), timeout=interval)
                 except asyncio.TimeoutError:

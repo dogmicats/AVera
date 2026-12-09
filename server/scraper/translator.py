@@ -187,6 +187,27 @@ class MetadataTranslator:
                             f"UPDATE catalog_items SET {f} = ?, updated_at = ? WHERE id = ?",
                             (res["text"], utc_now_iso(), row["id"]),
                         )
+                        cur_item = conn.execute(
+                            "SELECT canonical_key, number, title, plot, actors_json, tags_json, studio, series "
+                            "FROM catalog_items WHERE id = ?",
+                            (row["id"],),
+                        ).fetchone()
+                        if cur_item:
+                            conn.execute("DELETE FROM catalog_fts WHERE canonical_key = ?", (cur_item["canonical_key"],))
+                            conn.execute(
+                                "INSERT INTO catalog_fts(canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+                                "VALUES(?,?,?,?,?,?,?,?)",
+                                (
+                                    cur_item["canonical_key"],
+                                    cur_item["number"],
+                                    cur_item["title"],
+                                    cur_item["plot"],
+                                    " ".join(json.loads(cur_item["actors_json"] or "[]")),
+                                    " ".join(json.loads(cur_item["tags_json"] or "[]")),
+                                    cur_item["studio"],
+                                    cur_item["series"],
+                                ),
+                            )
                     if res.get("cached"):
                         cache_hits += 1
                     else:

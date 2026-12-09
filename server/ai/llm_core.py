@@ -140,7 +140,11 @@ class LLMCore:
 
     def today_usage(self, pool: str = "backfill") -> dict[str, Any]:
         today_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-        task_filter = "task_type IN ('metadata_translate', 'plot_split_backfill')" if pool == "backfill" else "task_type NOT IN ('metadata_translate', 'plot_split_backfill')"
+        task_filter = (
+            "task_type IN ('metadata_translate', 'plot_split', 'plot_split_backfill')"
+            if pool == "backfill"
+            else "task_type NOT IN ('metadata_translate', 'plot_split', 'plot_split_backfill')"
+        )
         with self.db.user_db() as conn:
             row = conn.execute(
                 f"SELECT COUNT(*) AS calls, COALESCE(SUM(tok_in),0) AS tok_in, "

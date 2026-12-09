@@ -455,9 +455,10 @@ class VisionIntelligenceService:
                         emb_by_ck.setdefault(er["canonical_key"], []).append(vec)
 
         with self.db.catalog_db() as cconn:
+            # Scan full catalog (ZERO hardcoded LIMIT 300 cutoff!) so 10k-film libraries recall deeply
             items = cconn.execute(
                 "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, poster_path, extrafanart_json "
-                "FROM catalog_items ORDER BY updated_at DESC LIMIT 300"
+                "FROM catalog_items ORDER BY updated_at DESC"
             ).fetchall()
 
         scored: list[tuple[float, dict[str, Any]]] = []
@@ -589,27 +590,135 @@ class VisionIntelligenceService:
             "films": film_cards,
         }
 
-    def build_contrast_blindbox(self, *, limit: int = 12, actor: str = "") -> dict[str, Any]:
-        """Dual-Side Contrast Blindbox: pairs SFW front cover/photo with aspect-matched NSFW back still."""
+    @staticmethod
+    def parse_image_size(blob: bytes) -> tuple[int, int] | None:
+        """Inherited legacy core/image.py zero-decode header parser for PNG / JPEG / WebP (first 128KB)."""
+        if not blob or len(blob) < 16:
+            return None
+        try:
+            if blob[:8] == b"\x89PNG\r\n\x1a\n" and len(blob) >= 24:
+                return int.from_bytes(blob[16:20], "big"), int.from_bytes(blob[20:24], "big")
+            if blob[:2] == b"\xff\xd8":
+                i = 2
+                n = len(blob)
+                while i + 9 < n:
+                    if blob[i] != 0xFF:
+                        i += 1
+                        continue
+                    while i < n and blob[i] == 0xFF:
+                        i += 1
+                    if i >= n:
+                        break
+                    marker = blob[i]
+                    i += 1
+                    if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                        if i + 7 <= n:
+                            return int.from_bytes(blob[i + 5 : i + 7], "big"), int.from_bytes(blob[i + 3 : i + 5], "big")
+                        return None
+                    if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                        continue
+                    if i + 2 > n:
+                        break
+                    seg_len = int.from_bytes(blob[i : i + 2], "big")
+                    if seg_len < 2:
+                        break
+                    i += seg_len
+                return None
+            if blob[:4] == b"RIFF" and blob[8:12] == b"WEBP" and len(blob) >= 30:
+                fmt = blob[12:16]
+                if fmt == b"VP8X":
+                    return (
+                        1 + int.from_bytes(blob[24:27], "little"),
+                        1 + int.from_bytes(blob[27:30], "little"),
+                    )
+                if fmt == b"VP8 ":
+                    return (
+                        int.from_bytes(blob[26:28], "little") & 0x3FFF,
+                        int.from_bytes(blob[28:30], "little") & 0x3FFF,
+                    )
+                if fmt == b"VP8L":
+                    bits = int.from_bytes(blob[21:25], "little")
+                    return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+        except Exception:
+            return None
+        return None
+
+    def probe_image_dims(self, ref: str, *, allow_remote: bool = True) -> tuple[int, int] | None:
+        """Probe image (w, h) using at most 128KB header bytes (local or HTTP Range), cached in still_attrs."""
+        if not ref:
+            return None
+        # Check cache in still_attrs
+        with self.db.user_db() as uconn:
+            cached = uconn.execute(
+                "SELECT attrs_json FROM still_attrs WHERE still_ref = ? LIMIT 1", (ref,)
+            ).fetchone()
+        if cached:
+            try:
+                at = json.loads(cached["attrs_json"] or "{}")
+                if at.get("w") and at.get("h"):
+                    return int(at["w"]), int(at["h"])
+            except Exception:
+                pass
+
+        blob: bytes | None = None
+        if not ref.startswith(("http://", "https://")):
+            _ckeys, cloud_roots = get_cloud_mount_scope(self.db)
+            if not is_path_on_cloud_mount(ref, cloud_roots):
+                p = Path(ref)
+                if p.is_file():
+                    try:
+                        with p.open("rb") as fh:
+                            blob = fh.read(131072)
+                    except OSError:
+                        blob = None
+        elif allow_remote:
+            try:
+                kw: dict[str, Any] = {"timeout": 6.0, "follow_redirects": True}
+                if self._transport is not None:
+                    kw["transport"] = self._transport
+                elif self.proxy_router is not None:
+                    _ch, px = self.proxy_router.resolve(ref, channel="scraper_proxy")
+                    if px:
+                        kw["proxy"] = px
+                with httpx.Client(**kw) as client:
+                    r = client.get(ref, headers={"Range": "bytes=0-131071"})
+                if r.status_code in (200, 206):
+                    blob = r.content[:131072]
+            except Exception:
+                blob = None
+
+        dims = self.parse_image_size(blob) if blob else None
+        if dims and dims[0] > 0 and dims[1] > 0:
+            now = utc_now_iso()
+            with self.db.user_db() as uconn:
+                uconn.execute(
+                    "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) "
+                    "VALUES('_dims', ?, ?, ?) "
+                    "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET attrs_json=excluded.attrs_json, updated_at=excluded.updated_at",
+                    (ref, json.dumps({"w": dims[0], "h": dims[1]}), now),
+                )
+            return dims
+        return None
+
+    def build_contrast_blindbox(self, *, limit: int = 12, actor: str = "", probe_remote: bool = False) -> dict[str, Any]:
+        """Dual-Side Contrast Blindbox: forbids single-image self-pairing & matches real aspect ratio via 128KB probe."""
         with self.db.catalog_db() as cconn:
             if actor:
                 rows = cconn.execute(
                     "SELECT id, canonical_key, number, title, actors_json, poster_path, fanart_path, extrafanart_json "
-                    "FROM catalog_items WHERE actors_json LIKE ? ORDER BY updated_at DESC LIMIT ?",
-                    (f'%"{actor}"%', limit * 2),
+                    "FROM catalog_items WHERE actors_json LIKE ? ORDER BY updated_at DESC",
+                    (f'%"{actor}"%',),
                 ).fetchall()
             else:
                 rows = cconn.execute(
                     "SELECT id, canonical_key, number, title, actors_json, poster_path, fanart_path, extrafanart_json "
-                    "FROM catalog_items ORDER BY updated_at DESC LIMIT ?",
-                    (limit * 2,),
+                    "FROM catalog_items ORDER BY updated_at DESC"
                 ).fetchall()
 
         with self.db.user_db() as uconn:
-            photo_map = {
-                r["actor_key"]: r["file_path"]
-                for r in uconn.execute("SELECT actor_key, file_path FROM actor_photos ORDER BY id DESC").fetchall()
-            }
+            photo_map: dict[str, list[str]] = {}
+            for r in uconn.execute("SELECT actor_key, file_path FROM actor_photos ORDER BY id DESC").fetchall():
+                photo_map.setdefault(r["actor_key"], []).append(r["file_path"])
 
         pairs: list[dict[str, Any]] = []
         for r in rows:
@@ -617,19 +726,55 @@ class VisionIntelligenceService:
                 break
             actors = json.loads(r["actors_json"] or "[]")
             stills = [u for u in json.loads(r["extrafanart_json"] or "[]") if u]
-            if not stills and not r["poster_path"]:
-                continue
             actor_primary = actors[0] if actors else ""
-            front_url = photo_map.get(actor_primary) or (stills[0] if stills else "")
-            back_url = stills[-1] if len(stills) >= 2 else (stills[0] if stills else "")
+
+            front_cands: list[tuple[str, str]] = []
+            for p in photo_map.get(actor_primary, []):
+                front_cands.append(("sfw_photo", p))
+            if r["fanart_path"]:
+                front_cands.append(("sfw_fanart", str(r["fanart_path"])))
+            if stills:
+                front_cands.append(("sfw_ambient", stills[0]))
+            if r["poster_path"]:
+                front_cands.append(("sfw_poster", str(r["poster_path"])))
+
+            back_cands = list(reversed(stills))
+            if not front_cands or not back_cands:
+                continue
+
+            best_pair: tuple[float, str, str, str, tuple[int, int] | None, tuple[int, int] | None, float] | None = None
+            for f_kind, f_url in front_cands[:3]:
+                f_dims = self.probe_image_dims(f_url, allow_remote=probe_remote)
+                f_ar = (f_dims[0] / float(f_dims[1])) if f_dims else None
+                for b_url in back_cands[:4]:
+                    # Strictly FORBID single-image self-pairing!
+                    if b_url == f_url:
+                        continue
+                    b_dims = self.probe_image_dims(b_url, allow_remote=probe_remote)
+                    b_ar = (b_dims[0] / float(b_dims[1])) if b_dims else None
+                    if f_ar is not None and b_ar is not None:
+                        diff = abs(f_ar - b_ar)
+                        # Reject mismatched portrait vs landscape pairings (e.g. 0.67 vs 1.78)
+                        if diff > 0.55:
+                            continue
+                        ar_use = round((f_ar + b_ar) / 2.0, 3)
+                    else:
+                        diff = 0.25
+                        ar_use = round(f_ar or b_ar or 1.5, 3)
+                    if best_pair is None or diff < best_pair[0]:
+                        best_pair = (diff, f_kind, f_url, b_url, f_dims, b_dims, ar_use)
+
+            if best_pair is None:
+                continue
+            _diff, f_kind, front_url, back_url, f_dims, b_dims, ar_use = best_pair
             pairs.append({
                 "id": int(r["id"]),
                 "canonical_key": r["canonical_key"],
                 "number": r["number"],
                 "title": r["title"],
                 "actor": actor_primary,
-                "aspect_ratio": 1.5,
-                "front": {"kind": "sfw_photo" if actor_primary in photo_map else "sfw_ambient", "url": front_url},
-                "back": {"kind": "nsfw_still", "url": back_url},
+                "aspect_ratio": ar_use,
+                "front": {"kind": f_kind, "url": front_url, "dims": list(f_dims) if f_dims else None},
+                "back": {"kind": "nsfw_still", "url": back_url, "dims": list(b_dims) if b_dims else None},
             })
         return {"ok": True, "items": pairs, "total": len(pairs)}

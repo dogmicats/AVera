@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
 import json
+import random
 import re
 from collections import Counter
 from typing import Any
@@ -109,25 +112,93 @@ class SearchAndCurateService:
                     "chapters": json.loads(r["chapters_json"] or "[]"),
                 }
 
-        with self.db.catalog_db() as cconn:
-            items = [
-                dict(r)
-                for r in cconn.execute(
-                    "SELECT id, canonical_key, number, title, original_title, plot, actors_json, tags_json, "
-                    "studio, series, release_date, scores_json, poster_path, extrafanart_json "
-                    "FROM catalog_items ORDER BY updated_at DESC LIMIT 400"
-                ).fetchall()
-            ]
-            vtags_by_item: dict[int, tuple[list[str], bool]] = {}
-            for s in cconn.execute("SELECT item_id, version_tags_json, has_external_sub FROM catalog_sources").fetchall():
-                iid = int(s["item_id"])
-                prev_tags, prev_sub = vtags_by_item.get(iid, ([], False))
-                prev_tags.extend(json.loads(s["version_tags_json"] or "[]"))
-                vtags_by_item[iid] = (prev_tags, prev_sub or bool(s["has_external_sub"]))
-
-        # Visual channel recall scores
+        # Visual channel recall scores (computed first so visual-only hits join 10k-catalog candidate pool)
         vis_res = self.vision.query_visual_channel(raw_query, limit=60) if raw_query.strip() else {"items": []}
         vis_rank = {it["canonical_key"]: idx + 1 for idx, it in enumerate(vis_res["items"])}
+
+        # Build 10k-catalog-safe candidate set via catalog_fts + direct key/chapter/visual hits (ZERO hardcoded LIMIT 400!)
+        with self.db.catalog_db() as cconn:
+            cand_ids: set[int] = set()
+            if qspec["keywords"]:
+                for kw in qspec["keywords"]:
+                    safe_kw = re.sub(r'["\'*():^]', " ", kw).strip()
+                    if safe_kw:
+                        try:
+                            for fr in cconn.execute(
+                                "SELECT rowid FROM catalog_fts WHERE catalog_fts MATCH ? LIMIT 500",
+                                (f'"{safe_kw}"',),
+                            ).fetchall():
+                                cand_ids.add(int(fr[0]))
+                        except Exception:
+                            pass
+                        like_pat = f"%{safe_kw}%"
+                        for lr in cconn.execute(
+                            "SELECT id FROM catalog_items WHERE canonical_key LIKE ? OR number LIKE ? "
+                            "OR title LIKE ? OR actors_json LIKE ? OR tags_json LIKE ? LIMIT 500",
+                            (like_pat, like_pat, like_pat, like_pat, like_pat),
+                        ).fetchall():
+                            cand_ids.add(int(lr["id"]))
+                extra_cks = set(vis_rank.keys())
+                for ck, ch_info in chap_map.items():
+                    ch_blob = f"{ch_info.get('summary', '')} " + " ".join(
+                        f"{c.get('title', '')} {c.get('detail', '')} {c.get('quote_text', '')}"
+                        for c in (ch_info.get("chapters") or [])
+                    )
+                    if any(rel_score(ch_blob, norm_query(kw)) is not None for kw in qspec["keywords"]):
+                        extra_cks.add(ck)
+                if extra_cks:
+                    ck_list = list(extra_cks)
+                    for i in range(0, len(ck_list), 500):
+                        chunk = ck_list[i : i + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        for r in cconn.execute(f"SELECT id FROM catalog_items WHERE canonical_key IN ({ph})", tuple(chunk)).fetchall():
+                            cand_ids.add(int(r["id"]))
+
+                items = []
+                id_list = sorted(cand_ids)
+                for i in range(0, len(id_list), 500):
+                    chunk = id_list[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    items.extend(
+                        dict(r)
+                        for r in cconn.execute(
+                            f"SELECT id, canonical_key, number, title, original_title, plot, actors_json, tags_json, "
+                            f"studio, series, release_date, scores_json, poster_path, extrafanart_json "
+                            f"FROM catalog_items WHERE id IN ({ph}) ORDER BY updated_at DESC",
+                            tuple(chunk),
+                        ).fetchall()
+                    )
+            else:
+                where_sql = []
+                params: list[Any] = []
+                if qspec["min_year"]:
+                    where_sql.append("substr(release_date, 1, 4) >= ?")
+                    params.append(str(qspec["min_year"]))
+                w_clause = f"WHERE {' AND '.join(where_sql)}" if where_sql else ""
+                items = [
+                    dict(r)
+                    for r in cconn.execute(
+                        f"SELECT id, canonical_key, number, title, original_title, plot, actors_json, tags_json, "
+                        f"studio, series, release_date, scores_json, poster_path, extrafanart_json "
+                        f"FROM catalog_items {w_clause} ORDER BY updated_at DESC",
+                        tuple(params),
+                    ).fetchall()
+                ]
+
+            vtags_by_item: dict[int, tuple[list[str], bool]] = {}
+            if items:
+                id_list = [int(x["id"]) for x in items]
+                for i in range(0, len(id_list), 500):
+                    chunk = id_list[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    for s in cconn.execute(
+                        f"SELECT item_id, version_tags_json, has_external_sub FROM catalog_sources WHERE item_id IN ({ph})",
+                        tuple(chunk),
+                    ).fetchall():
+                        iid = int(s["item_id"])
+                        prev_tags, prev_sub = vtags_by_item.get(iid, ([], False))
+                        prev_tags.extend(json.loads(s["version_tags_json"] or "[]"))
+                        vtags_by_item[iid] = (prev_tags, prev_sub or bool(s["has_external_sub"]))
 
         # Structured filter + text/plot scoring
         text_scored: list[tuple[float, dict[str, Any], dict[str, Any] | None]] = []
@@ -224,10 +295,234 @@ class SearchAndCurateService:
         }
 
     # ------------------------------------------------------------------
-    # 2. Dual-Axis Taste Profile (Plot × Visual) & Daily Picks
+    # 2. Dual-Axis Taste Profile (Plot × Visual) & Legacy-Faithful Daily Picks
     # ------------------------------------------------------------------
 
-    def build_taste_profile(self, *, user_id: int = 1) -> dict[str, Any]:
+    DAILY_PRESETS: dict[str, dict[str, int]] = {
+        "taste": {"taste": 5, "similar": 3, "series": 2, "studio": 1, "explore": 1},
+        "balanced": {"taste": 4, "similar": 2, "series": 2, "studio": 1, "fresh": 1, "explore": 2},
+        "explore": {"taste": 2, "similar": 1, "fresh": 2, "top": 2, "explore": 5},
+    }
+
+    @classmethod
+    def compute_daily_quotas(
+        cls,
+        limit: int,
+        preset: str = "balanced",
+        explore_ratio: float | None = None,
+    ) -> dict[str, int]:
+        """Inherited legacy largest-remainder quota allocator honoring user `explore_ratio` (0.0–0.5)."""
+        weights = dict(cls.DAILY_PRESETS.get(preset, cls.DAILY_PRESETS["balanced"]))
+        if explore_ratio is not None:
+            ratio = max(0.0, min(0.5, float(explore_ratio)))
+            ex = max(0, min(limit, int(round(limit * ratio))))
+            base = {k: v for k, v in weights.items() if k != "explore" and v > 0}
+            tot = sum(base.values()) or 1
+            rest = limit - ex
+            raw = {k: (rest * v / tot) for k, v in base.items()}
+            out: dict[str, int] = {k: int(v) for k, v in raw.items()}
+            out["explore"] = ex
+            gap = limit - sum(out.values())
+            for k, _v in sorted(raw.items(), key=lambda kv: -(kv[1] - int(kv[1])))[: max(0, gap)]:
+                out[k] = out.get(k, 0) + 1
+            return {k: v for k, v in out.items() if v > 0}
+        tot = sum(w for w in weights.values() if w > 0) or 1
+        raw = {k: (limit * w / tot) for k, w in weights.items() if w > 0}
+        out = {k: int(v) for k, v in raw.items()}
+        gap = limit - sum(out.values())
+        for k, _v in sorted(raw.items(), key=lambda kv: -(kv[1] - int(kv[1])))[: max(0, gap)]:
+            out[k] = out.get(k, 0) + 1
+        return {k: v for k, v in out.items() if v > 0}
+
+    def build_daily_recommendations(
+        self,
+        *,
+        limit: int = 12,
+        preset: str = "balanced",
+        explore_ratio: float | None = None,
+        date_iso: str = "",
+        user_id: int = 1,
+    ) -> list[dict[str, Any]]:
+        """Inherited legacy logic.py:4316 daily recommender fused with AVera dual-axis taste (Plot × Visual)."""
+        day = date_iso or dt.date.today().isoformat()
+        with self.db.user_db() as uconn:
+            favs = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,)).fetchall()}
+            hist_rows = uconn.execute("SELECT canonical_key, plays, played_at FROM history WHERE user_id = ?", (user_id,)).fetchall()
+            ratings = {r["canonical_key"]: int(r["score"]) for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,)).fetchall()}
+            tombstones = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,)).fetchall()}
+            pal_map = {r["canonical_key"]: r["dominant"] for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()}
+            plot_map: dict[str, list[str]] = {}
+            for r in uconn.execute("SELECT canonical_key, tag_name FROM media_plot_tags").fetchall():
+                plot_map.setdefault(r["canonical_key"], []).append(r["tag_name"])
+
+        seen = {r["canonical_key"] for r in hist_rows}
+        disliked = {ck for ck, sc in ratings.items() if sc <= 2} | tombstones
+        exclude = seen | disliked
+
+        ck_weight: Counter[str] = Counter()
+        for ck in favs:
+            ck_weight[ck] += 3.0
+        for h in hist_rows:
+            ck_weight[h["canonical_key"]] += 1.0 + min(3.0, int(h["plays"] or 1) * 0.5)
+        for ck, sc in ratings.items():
+            if sc >= 4:
+                ck_weight[ck] += float(sc)
+
+        with self.db.catalog_db() as cconn:
+            all_rows = [
+                dict(r)
+                for r in cconn.execute(
+                    "SELECT id, canonical_key, number, title, actors_json, tags_json, studio, series, "
+                    "release_date, scores_json, poster_path, fanart_path, extrafanart_json, updated_at "
+                    "FROM catalog_items ORDER BY id DESC"
+                ).fetchall()
+            ]
+
+        actor_w: Counter[str] = Counter()
+        tag_w: Counter[str] = Counter()
+        studio_w: Counter[str] = Counter()
+        series_w: Counter[str] = Counter()
+        mood_w: Counter[str] = Counter()
+        plot_w: Counter[str] = Counter()
+        known_actors: set[str] = set()
+
+        parsed_rows: list[dict[str, Any]] = []
+        for r in all_rows:
+            ck = r["canonical_key"]
+            actors = json.loads(r["actors_json"] or "[]")
+            tags = json.loads(r["tags_json"] or "[]")
+            stills = json.loads(r["extrafanart_json"] or "[]")
+            scores = json.loads(r["scores_json"] or "{}")
+            mood = classify_palette_mood(pal_map[ck]) if ck in pal_map else ""
+            ptags = plot_map.get(ck, [])
+            w = ck_weight.get(ck, 0.0)
+            if w > 0:
+                for a in actors:
+                    actor_w[a] += w
+                    known_actors.add(a)
+                for t in tags:
+                    tag_w[t] += w
+                if r["studio"]:
+                    studio_w[r["studio"]] += w
+                if r["series"]:
+                    series_w[r["series"]] += w
+                if mood:
+                    mood_w[mood] += w
+                for pt in ptags:
+                    plot_w[pt] += w
+
+            rating_val = 0.0
+            for v in scores.values():
+                try:
+                    rating_val = max(rating_val, float(v))
+                except (TypeError, ValueError):
+                    pass
+            parsed_rows.append({
+                **r,
+                "actors": actors,
+                "tags": tags,
+                "ptags": ptags,
+                "mood": mood,
+                "rating_val": rating_val,
+                "banner_ok": bool(r["fanart_path"] or stills),
+            })
+
+        candidates = [r for r in parsed_rows if r["canonical_key"] not in exclude]
+        if not candidates:
+            candidates = list(parsed_rows)
+
+        def _det_shuffle(pool: list[dict[str, Any]], salt: str) -> list[dict[str, Any]]:
+            seed_int = int(hashlib.sha256(f"{day}:{user_id}:{preset}:{salt}".encode("utf-8")).hexdigest()[:12], 16)
+            out_list = list(pool)
+            random.Random(seed_int).shuffle(out_list)
+            return out_list
+
+        def _taste_score(item: dict[str, Any]) -> float:
+            s = sum(actor_w.get(a, 0.0) * 2.0 for a in item["actors"])
+            s += sum(tag_w.get(t, 0.0) for t in item["tags"])
+            s += sum(plot_w.get(pt, 0.0) * 1.5 for pt in item["ptags"])
+            if item["mood"]:
+                s += mood_w.get(item["mood"], 0.0) * 0.8
+            s += item["rating_val"] * 0.5
+            return s
+
+        quotas = self.compute_daily_quotas(limit, preset=preset, explore_ratio=explore_ratio)
+        picked: list[dict[str, Any]] = []
+        picked_cks: set[str] = set()
+
+        def _take(pool: list[dict[str, Any]], reason: str, text_fn, n: int) -> int:
+            got = 0
+            for item in pool:
+                if got >= n or len(picked) >= limit:
+                    break
+                ck = item["canonical_key"]
+                if ck in picked_cks:
+                    continue
+                picked_cks.add(ck)
+                picked.append({
+                    "id": int(item["id"]),
+                    "canonical_key": ck,
+                    "number": item["number"],
+                    "title": item["title"],
+                    "actors": item["actors"][:3],
+                    "tags": item["tags"][:5],
+                    "release_date": item["release_date"],
+                    "mood": item["mood"] or "rose",
+                    "banner_ok": item["banner_ok"],
+                    "reason": reason,
+                    "reason_text": text_fn(item),
+                })
+                got += 1
+            return got
+
+        taste_pool = sorted(_det_shuffle(candidates, "taste"), key=lambda x: -_taste_score(x))
+        if quotas.get("taste", 0):
+            _take(
+                taste_pool,
+                "taste",
+                lambda x: f"符合你的双维口味 · {x['actors'][0]}" if x["actors"] else "符合你的剧情与视觉偏好",
+                quotas["taste"],
+            )
+        if quotas.get("similar", 0):
+            top_tags = {t for t, _ in tag_w.most_common(6)}
+            sim_pool = [x for x in taste_pool if set(x["tags"]) & top_tags] or taste_pool
+            _take(sim_pool, "similar", lambda x: "与你常看的题材高度契合", quotas["similar"])
+        if quotas.get("series", 0):
+            top_ser = {s for s, _ in series_w.most_common(4)}
+            ser_pool = _det_shuffle([x for x in candidates if x["series"] in top_ser], "series")
+            _take(ser_pool, "series", lambda x: f"《{x['series']}》同一系列", quotas["series"])
+        if quotas.get("studio", 0):
+            top_st = {s for s, _ in studio_w.most_common(3)}
+            st_pool = _det_shuffle([x for x in candidates if x["studio"] in top_st], "studio")
+            _take(st_pool, "studio", lambda x: f"你常看 {x['studio']}", quotas["studio"])
+        if quotas.get("fresh", 0):
+            fresh_pool = sorted(candidates, key=lambda x: str(x["updated_at"] or ""), reverse=True)[: max(30, limit * 3)]
+            _take(_det_shuffle(fresh_pool, "fresh"), "fresh", lambda _x: "近期新入库 · 尚未看过", quotas["fresh"])
+        if quotas.get("top", 0):
+            top_pool = sorted([x for x in candidates if x["rating_val"] > 0], key=lambda x: -x["rating_val"])
+            _take(_det_shuffle(top_pool[: max(30, limit * 3)], "top"), "top", lambda x: f"库内高分 {x['rating_val']:.1f} · 你还没看", quotas["top"])
+        if quotas.get("explore", 0):
+            strangers = [x for x in candidates if not (set(x["actors"]) & known_actors)]
+            exp_pool = _det_shuffle(strangers or candidates, "explore")
+            _take(
+                exp_pool,
+                "explore",
+                lambda x: f"换换口味 · 没看过的 {x['actors'][0]}" if x["actors"] else "换换口味 · 探索新片",
+                quotas["explore"],
+            )
+
+        if len(picked) < limit:
+            _take(_det_shuffle(candidates, "fallback"), "explore", lambda _x: "库内精选 · 你还没看", limit - len(picked))
+
+        return picked
+
+    def build_taste_profile(
+        self,
+        *,
+        user_id: int = 1,
+        preset: str = "balanced",
+        explore_ratio: float | None = None,
+    ) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             favs = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,)).fetchall()}
             hist = uconn.execute("SELECT canonical_key, position, plays FROM history WHERE user_id = ?", (user_id,)).fetchall()
@@ -253,12 +548,12 @@ class SearchAndCurateService:
 
         with self.db.catalog_db() as cconn:
             all_items = cconn.execute(
-                "SELECT canonical_key, number, title, actors_json, tags_json, scores_json FROM catalog_items ORDER BY updated_at DESC LIMIT 200"
+                "SELECT canonical_key, number, title, actors_json, tags_json, scores_json FROM catalog_items"
             ).fetchall()
 
         for r in all_items:
             ck = r["canonical_key"]
-            w = weights.get(ck, 0.5)
+            w = weights.get(ck, 0.25)
             for a in json.loads(r["actors_json"] or "[]"):
                 actor_scores[a] += w
             for t in json.loads(r["tags_json"] or "[]"):
@@ -269,8 +564,14 @@ class SearchAndCurateService:
         for pt in plot_tags:
             plot_axis[pt["name"]] += weights.get(pt["canonical_key"], 1.0)
 
+        daily_films = self.build_daily_recommendations(
+            limit=12, preset=preset, explore_ratio=explore_ratio, user_id=user_id
+        )
+
         return {
             "ok": True,
+            "preset": preset,
+            "explore_ratio": explore_ratio,
             "plot_axis": {
                 "top_tropes": [{"name": k, "weight": round(v, 1)} for k, v in plot_axis.most_common(8)],
                 "top_tags": [{"name": k, "weight": round(v, 1)} for k, v in tag_scores.most_common(10)],
@@ -280,15 +581,8 @@ class SearchAndCurateService:
                 "top_actors": [{"name": k, "weight": round(v, 1)} for k, v in actor_scores.most_common(8)],
             },
             "daily_picks": {
-                "films": [
-                    {
-                        "canonical_key": r["canonical_key"],
-                        "number": r["number"],
-                        "title": r["title"],
-                        "actors": json.loads(r["actors_json"] or "[]")[:2],
-                    }
-                    for r in all_items[:6]
-                ],
+                "date": dt.date.today().isoformat(),
+                "films": daily_films,
             },
         }
 

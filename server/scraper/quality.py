@@ -20,6 +20,7 @@ from typing import Any
 
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.providers.base import compute_marks
+from server.providers.fs_probe import PathState, probe_path
 
 RECYCLE_DIR_NAME = ".avera_recycle"
 _READ_ONLY_ERRNOS = {
@@ -212,12 +213,27 @@ class QualityVersionManager:
             lib_root = str(lib_row["root_path"] or "") if lib_row else ""
 
             orig_path = Path(src["file_path"])
+            pr = probe_path(orig_path)
+            if pr.state == PathState.MOUNT_UNAVAILABLE:
+                return {
+                    "ok": False,
+                    "read_only_blocked": False,
+                    "mount_unavailable": True,
+                    "error_code": "MOUNT_UNAVAILABLE",
+                    "canonical_key": src["canonical_key"],
+                    "original_path": str(orig_path),
+                    "reason_human": f"存储挂载通道暂不可用，已保护原文件与库存状态不动：{pr.detail}",
+                    "impact_scope": "原文件与数据库均未被改动。",
+                    "action_hint": "请先确认网盘/SMB 挂载恢复后再执行洗版清理。",
+                    "export_url": "/api/v1/quality/redundant/export",
+                }
+
             stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             moved_bytes = int(src["file_size"] or 0)
             recycled_path = Path("")
             atomic_same_volume = False
 
-            if orig_path.is_file():
+            if pr.state == PathState.PRESENT_FILE:
                 moved_bytes = orig_path.stat().st_size
                 target_recycle_dir = self._resolve_same_volume_recycle_dir(orig_path, lib_root)
                 recycled_path = target_recycle_dir / f"{stamp}_{source_id}_{orig_path.name}"

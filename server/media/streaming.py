@@ -25,6 +25,8 @@ from typing import Any, Iterator
 from fastapi import HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
+from server.providers.fs_probe import PathState, probe_path
+
 BROWSER_DIRECT_EXTS = {".mp4", ".m4v", ".webm"}
 CHUNK_SIZE = 256 * 1024
 CLOUD_BLOCK_SIZE = 4 * 1024 * 1024  # 4 MiB aligned blocks (proven optimal against CD2/115 seek storms)
@@ -206,14 +208,25 @@ def _iter_file_range(path: Path, start: int, length: int) -> Iterator[bytes]:
             yield chunk
 
 
+def _ensure_playable_file(file_path: Path) -> None:
+    """Distinguish transient FUSE/SMB ENOTCONN/EIO (503) from confirmed ENOENT (404)."""
+    pr = probe_path(file_path)
+    if pr.state == PathState.MOUNT_UNAVAILABLE:
+        raise HTTPException(
+            status_code=503,
+            detail=f"存储挂载通道暂不可用，请检查网盘/NAS挂载后重试（{pr.detail}）",
+        )
+    if pr.state != PathState.PRESENT_FILE:
+        raise HTTPException(status_code=404, detail="Media file not found or drive offline")
+
+
 def direct_play_response(
     file_path: Path,
     request: Request,
     *,
     cloud_cache: CloudBlockCache | None = None,
 ) -> Response:
-    if not file_path.is_file():
-        raise HTTPException(status_code=404, detail="Media file not found or drive offline")
+    _ensure_playable_file(file_path)
 
     st = file_path.stat()
     file_size = st.st_size
@@ -317,8 +330,7 @@ def web_remux_response(
     cloud_cache: CloudBlockCache | None = None,
 ) -> Response:
     """Stream video for Web browsers: Direct Play if MP4/WebM, else zero-video-transcode fMP4 remux."""
-    if not file_path.is_file():
-        raise HTTPException(status_code=404, detail="Media file not found or drive offline")
+    _ensure_playable_file(file_path)
 
     if not needs_web_remux(file_path) and start_sec <= 0:
         return direct_play_response(file_path, request, cloud_cache=cloud_cache if is_cloud_mount else None)

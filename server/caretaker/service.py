@@ -1,4 +1,4 @@
-"""Library Caretaker: 6 Built-In Autonomous Services, 4-State SLA Watchdog, Digest Card & External Heartbeat."""
+"""Library Caretaker: 7 Built-In Autonomous Services, 4-State SLA Watchdog, Digest Card & External Heartbeat."""
 
 from __future__ import annotations
 
@@ -227,6 +227,16 @@ class CaretakerService:
             cconn.execute("DELETE FROM actors WHERE canonical_name = ?", (src,))
         return {"ok": True, "merged": src, "into": dst, "updated_films": updated_films}
 
+    def _get_job_cursor(self, job_id: str) -> int:
+        with self.db.user_db() as uconn:
+            row = uconn.execute("SELECT stats_json FROM caretaker_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if not row:
+            return 0
+        try:
+            return int((json.loads(row["stats_json"] or "{}")).get("cursor_id") or 0)
+        except Exception:
+            return 0
+
     def run_job(self, job_id: str) -> dict[str, Any]:
         started = utc_now_iso()
         affected = 0
@@ -236,10 +246,23 @@ class CaretakerService:
 
         if job_id == "subtitle_backfill":
             cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
+            cursor = self._get_job_cursor(job_id)
+            batch_size = 100
             with self.db.catalog_db() as cconn:
-                cks = [r["canonical_key"] for r in cconn.execute("SELECT canonical_key FROM catalog_items LIMIT 100").fetchall()]
+                rows = cconn.execute(
+                    "SELECT id, canonical_key FROM catalog_items WHERE id > ? ORDER BY id ASC LIMIT ?",
+                    (cursor, batch_size),
+                ).fetchall()
+                if not rows and cursor > 0:
+                    cursor = 0
+                    rows = cconn.execute(
+                        "SELECT id, canonical_key FROM catalog_items ORDER BY id ASC LIMIT ?",
+                        (batch_size,),
+                    ).fetchall()
+            next_cursor = int(rows[-1]["id"]) if rows else 0
             found_n = 0
-            for ck in cks:
+            for r in rows:
+                ck = r["canonical_key"]
                 # Strictly skips cloud_mount libraries (`include_cloud=False`) to prevent CD2/115 QPS spikes
                 subs = self.subtitles.discover_subtitles(ck, include_cloud=False)
                 if subs:
@@ -247,8 +270,13 @@ class CaretakerService:
                     details.append({"canonical_key": ck, "subtitles": len(subs)})
             affected = found_n
             cloud_note = f"（已自动跳过 {len(cloud_keys)} 个网盘挂载库防触发风控）" if cloud_keys else ""
-            summary = f"巡检 {len(cks)} 部影片，已关联可用字幕 {found_n} 部{cloud_note}"
-            stats = {"checked": len(cks), "with_subtitles": found_n, "skipped_cloud_libraries": len(cloud_keys)}
+            summary = f"按游标巡检 {len(rows)} 部影片，已关联可用字幕 {found_n} 部{cloud_note}"
+            stats = {
+                "checked": len(rows),
+                "with_subtitles": found_n,
+                "skipped_cloud_libraries": len(cloud_keys),
+                "cursor_id": next_cursor,
+            }
 
         elif job_id == "metadata_enrich":
             cands = self.translator.scan_candidates(limit=50)
@@ -262,10 +290,23 @@ class CaretakerService:
             details = cands[:10]
 
         elif job_id == "cover_polish":
+            cursor = self._get_job_cursor(job_id)
+            batch_size = 100
             with self.db.catalog_db() as cconn:
+                # Gap-driven: inspect remote/empty posters first, then advance cursor across full catalog
                 rows = cconn.execute(
-                    "SELECT canonical_key, poster_path, locked_fields_json FROM catalog_items ORDER BY id DESC LIMIT 100"
+                    "SELECT id, canonical_key, poster_path, locked_fields_json FROM catalog_items "
+                    "WHERE id > ? ORDER BY CASE WHEN poster_path = '' OR poster_path LIKE 'http%' THEN 0 ELSE 1 END, id ASC LIMIT ?",
+                    (cursor, batch_size),
                 ).fetchall()
+                if not rows and cursor > 0:
+                    cursor = 0
+                    rows = cconn.execute(
+                        "SELECT id, canonical_key, poster_path, locked_fields_json FROM catalog_items "
+                        "ORDER BY CASE WHEN poster_path = '' OR poster_path LIKE 'http%' THEN 0 ELSE 1 END, id ASC LIMIT ?",
+                        (batch_size,),
+                    ).fetchall()
+            next_cursor = max((int(r["id"]) for r in rows), default=0)
             local_ok = 0
             needs_polish = 0
             for r in rows:
@@ -276,8 +317,8 @@ class CaretakerService:
                     needs_polish += 1
                     details.append({"canonical_key": r["canonical_key"], "status": "missing_local_crop"})
             affected = local_ok
-            summary = f"已就绪高清本地竖版海报 {local_ok} 张，待补本地精修 {needs_polish} 张"
-            stats = {"local_ok": local_ok, "needs_polish": needs_polish}
+            summary = f"本批巡检 {len(rows)} 部：已就绪高清本地竖版海报 {local_ok} 张，待补本地精修 {needs_polish} 张"
+            stats = {"local_ok": local_ok, "needs_polish": needs_polish, "cursor_id": next_cursor}
 
         elif job_id == "actor_dedupe":
             cands = self.scan_actor_dedupe_candidates()
@@ -299,15 +340,25 @@ class CaretakerService:
 
         elif job_id == "ai_warmup":
             w_pal = self.palettes.warm_missing(limit=40)
+            cursor = self._get_job_cursor(job_id)
             with self.db.catalog_db() as cconn:
-                cks = [r["canonical_key"] for r in cconn.execute("SELECT canonical_key FROM catalog_items ORDER BY id DESC LIMIT 40").fetchall()]
+                rows = cconn.execute(
+                    "SELECT id, canonical_key FROM catalog_items WHERE id > ? ORDER BY id ASC LIMIT 40",
+                    (cursor,),
+                ).fetchall()
+                if not rows and cursor > 0:
+                    cursor = 0
+                    rows = cconn.execute(
+                        "SELECT id, canonical_key FROM catalog_items ORDER BY id ASC LIMIT 40"
+                    ).fetchall()
+            next_cursor = int(rows[-1]["id"]) if rows else 0
             stills_n = 0
-            for ck in cks:
-                res = self.vision.index_item_stills(ck)
+            for r in rows:
+                res = self.vision.index_item_stills(r["canonical_key"])
                 stills_n += int(res.get("indexed") or 0)
             affected = int(w_pal["warmed"]) + stills_n
-            summary = f"预热 {w_pal['warmed']} 部动态氛围色卡 · 索引 {stills_n} 张剧照视觉特征"
-            stats = {"palettes_warmed": w_pal["warmed"], "stills_indexed": stills_n}
+            summary = f"预热 {w_pal['warmed']} 部动态氛围色卡 · 游标索引 {stills_n} 张剧照视觉特征"
+            stats = {"palettes_warmed": w_pal["warmed"], "stills_indexed": stills_n, "cursor_id": next_cursor}
 
         elif job_id == "file_organizer":
             if not self.organizer:
@@ -582,6 +633,42 @@ class CaretakerService:
             for payload in alerts_to_emit:
                 self.event_emitter("on_caretaker_alert", payload)
         return escalated
+
+    def run_due_scheduled_jobs(self, *, now: dt.datetime | None = None) -> list[dict[str, Any]]:
+        """Auto-dispatch enabled built-in Caretaker jobs respecting schedule_mode (immediate / night_only) & SLA cadence."""
+        ref_utc = now or dt.datetime.now(dt.timezone.utc)
+        ref_local = ref_utc.astimezone()
+        in_night_window = 0 <= ref_local.hour < 7
+        due_ids: list[str] = []
+
+        with self.db.user_db() as uconn:
+            rows = uconn.execute(
+                "SELECT job_id, schedule_mode, sla_minutes, last_run_at "
+                "FROM caretaker_jobs WHERE category = 'builtin' AND enabled = 1 ORDER BY job_id ASC"
+            ).fetchall()
+
+        for r in rows:
+            mode = str(r["schedule_mode"] or "manual")
+            if mode == "manual":
+                continue
+            if mode == "night_only" and not in_night_window:
+                continue
+            sla_min = max(15, int(r["sla_minutes"] or 1440))
+            last_run = _parse_iso(str(r["last_run_at"] or ""))
+            if last_run is not None:
+                elapsed_min = (ref_utc - last_run).total_seconds() / 60.0
+                if elapsed_min < sla_min:
+                    continue
+            due_ids.append(str(r["job_id"]))
+
+        executed: list[dict[str, Any]] = []
+        for jid in due_ids:
+            try:
+                res = self.run_job(jid)
+                executed.append({"job_id": jid, "ok": True, "summary": res.get("summary", "")})
+            except Exception as exc:
+                executed.append({"job_id": jid, "ok": False, "error": str(exc)})
+        return executed
 
     def get_sanitized_incident(self, incident_id: int) -> dict[str, Any]:
         with self.db.user_db() as uconn:

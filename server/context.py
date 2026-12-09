@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from pathlib import Path
 from typing import Any
@@ -192,3 +193,42 @@ class AppContext:
             out["play_direct"] = self.signer.signed_url(f"/api/v1/media/play/{source_id}?mode=direct")
             out["play_remux"] = self.signer.signed_url(f"/api/v1/media/play/{source_id}?mode=remux")
         return out
+
+    def run_periodic_maintenance(
+        self,
+        *,
+        now: dt.datetime | None = None,
+        min_interval_hours: float = 24.0,
+    ) -> dict[str, Any]:
+        """Run daily scheduled SQLite hot backup + housekeeping cleanup automatically."""
+        ref = now or dt.datetime.now(dt.timezone.utc)
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT value_json FROM app_settings WHERE key = 'periodic_maintenance'"
+            ).fetchone()
+        if row:
+            try:
+                prev = json.loads(row["value_json"] or "{}")
+                last_s = str(prev.get("last_run_at") or "")
+                if last_s:
+                    last_dt = dt.datetime.fromisoformat(last_s.replace("Z", "+00:00"))
+                    if (ref - last_dt).total_seconds() < min_interval_hours * 3600.0:
+                        return {"ok": True, "skipped": True, "last_run_at": last_s}
+            except Exception:
+                pass
+
+        backup_res = self.backup.create_hot_backup(kind="scheduled")
+        house_res = self.housekeeping.run_all()
+        stamp = ref.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        summary = {
+            "last_run_at": stamp,
+            "backup_file": backup_res.get("filename", ""),
+            "housekeeping": house_res,
+        }
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR REPLACE INTO app_settings(key, value_json, is_secret, updated_at) "
+                "VALUES('periodic_maintenance', ?, 0, ?)",
+                (json.dumps(summary, ensure_ascii=False), stamp),
+            )
+        return {"ok": True, "skipped": False, **summary}

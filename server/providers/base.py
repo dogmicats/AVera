@@ -108,6 +108,7 @@ def upsert_catalog_item(
         "is_non_standard": 1 if is_non_standard else 0,
     }
 
+    locked_cols: set[str] = set()
     if existing is None:
         cur = conn.execute(
             """
@@ -192,22 +193,25 @@ def upsert_catalog_item(
                 (*updates.values(), item_id),
             )
 
-    # Sync actors table & item_actors join
-    actor_names = actors or []
-    for name in actor_names:
-        cname = str(name or "").strip()
-        if not cname:
-            continue
-        conn.execute(
-            "INSERT OR IGNORE INTO actors(canonical_name, updated_at) VALUES(?, ?)",
-            (cname, now),
-        )
-        arow = conn.execute("SELECT id FROM actors WHERE canonical_name = ?", (cname,)).fetchone()
-        if arow:
+    # Sync actors table & item_actors join cleanly (remove stale actor links when actors_json changed)
+    cur_actors_row = conn.execute("SELECT actors_json FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
+    authoritative_actors = json.loads(cur_actors_row["actors_json"] or "[]") if cur_actors_row else (actors or [])
+    if authoritative_actors or (actors is not None and "actors_json" not in locked_cols):
+        conn.execute("DELETE FROM item_actors WHERE item_id = ?", (item_id,))
+        for name in authoritative_actors:
+            cname = str(name or "").strip()
+            if not cname:
+                continue
             conn.execute(
-                "INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?, ?)",
-                (item_id, int(arow["id"])),
+                "INSERT OR IGNORE INTO actors(canonical_name, updated_at) VALUES(?, ?)",
+                (cname, now),
             )
+            arow = conn.execute("SELECT id FROM actors WHERE canonical_name = ?", (cname,)).fetchone()
+            if arow:
+                conn.execute(
+                    "INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?, ?)",
+                    (item_id, int(arow["id"])),
+                )
 
     # Refresh FTS row
     row = conn.execute(

@@ -55,6 +55,46 @@ def _item_card(row: sqlite3.Row, ctx: AppContext, marks: list[str] | None = None
     }
 
 
+_SQLITE_IN_BATCH = 500
+
+
+def _marks_map_for_ids(cconn: sqlite3.Connection, item_ids: list[int]) -> dict[int, list[str]]:
+    if not item_ids:
+        return {}
+    by_id_tags: dict[int, set[str]] = {}
+    by_id_sub: dict[int, bool] = {}
+    for i in range(0, len(item_ids), _SQLITE_IN_BATCH):
+        chunk = item_ids[i : i + _SQLITE_IN_BATCH]
+        ph = ",".join("?" * len(chunk))
+        for s in cconn.execute(
+            f"SELECT item_id, version_tags_json, has_external_sub FROM catalog_sources WHERE item_id IN ({ph})",
+            tuple(chunk),
+        ):
+            iid = int(s["item_id"])
+            by_id_tags.setdefault(iid, set()).update(json.loads(s["version_tags_json"] or "[]"))
+            if s["has_external_sub"]:
+                by_id_sub[iid] = True
+    return {
+        iid: compute_marks(by_id_tags.get(iid, set()), has_external_sub=by_id_sub.get(iid, False))
+        for iid in item_ids
+    }
+
+
+def _fetch_cards_by_cks(cconn: sqlite3.Connection, cks: list[str], ctx: AppContext) -> dict[str, dict[str, Any]]:
+    if not cks:
+        return {}
+    rows: list[sqlite3.Row] = []
+    uniq = list(dict.fromkeys(cks))
+    for i in range(0, len(uniq), _SQLITE_IN_BATCH):
+        chunk = uniq[i : i + _SQLITE_IN_BATCH]
+        ph = ",".join("?" * len(chunk))
+        rows.extend(
+            cconn.execute(f"SELECT * FROM catalog_items WHERE canonical_key IN ({ph})", tuple(chunk)).fetchall()
+        )
+    marks_map = _marks_map_for_ids(cconn, [int(r["id"]) for r in rows])
+    return {r["canonical_key"]: _item_card(r, ctx, marks=marks_map.get(int(r["id"]), [])) for r in rows}
+
+
 def _resolve_item_row(conn: sqlite3.Connection, item_id: int) -> sqlite3.Row | None:
     row = conn.execute("SELECT * FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
     if row is None:
@@ -101,35 +141,55 @@ def build_compat_router() -> APIRouter:
     ) -> dict[str, Any]:
         with ctx.db.catalog_db() as cconn:
             latest = cconn.execute("SELECT * FROM catalog_items ORDER BY updated_at DESC, id DESC LIMIT 12").fetchall()
+            latest_marks = _marks_map_for_ids(cconn, [int(r["id"]) for r in latest])
             libs = [
                 {"id": int(r["id"]), "key": r["library_key"], "name": r["name"], "provider": r["provider"]}
                 for r in cconn.execute("SELECT id, library_key, name, provider FROM libraries ORDER BY id")
             ]
         with ctx.db.user_db() as uconn:
             cw_rows = uconn.execute(
-                "SELECT canonical_key, position, duration, played_at FROM history "
+                "SELECT canonical_key, position, duration, played_at, client_ts FROM history "
                 "WHERE user_id = ? AND finished = 0 ORDER BY played_at DESC LIMIT 12",
                 (principal.user_id,),
             ).fetchall()
         cw_items: list[dict[str, Any]] = []
         if cw_rows:
             cks = [r["canonical_key"] for r in cw_rows]
-            ph = ",".join("?" * len(cks))
             with ctx.db.catalog_db() as cconn:
-                by_ck = {
-                    r["canonical_key"]: _item_card(r, ctx)
-                    for r in cconn.execute(f"SELECT * FROM catalog_items WHERE canonical_key IN ({ph})", tuple(cks))
-                }
+                by_ck = _fetch_cards_by_cks(cconn, cks, ctx)
             for hr in cw_rows:
                 base = by_ck.get(hr["canonical_key"])
                 if base:
-                    cw_items.append({**base, "position": round(float(hr["position"]), 1), "duration": round(float(hr["duration"]), 1)})
+                    cw_items.append({
+                        **base,
+                        "position": round(float(hr["position"]), 1),
+                        "duration": round(float(hr["duration"]), 1),
+                        "client_ts": int(hr["client_ts"] or 0),
+                    })
 
-        cards = [_item_card(r, ctx) for r in latest]
+        cards = [_item_card(r, ctx, marks=latest_marks.get(int(r["id"]), [])) for r in latest]
+
+        # Wire real daily recommendations (date-fixed seed, watched exclusion, taste + explore_ratio)
+        daily_recs = ctx.search_curate.build_daily_recommendations(user_id=principal.user_id, limit=12)
+        daily_cards: list[dict[str, Any]] = []
+        if daily_recs:
+            rec_cks = [str(x["canonical_key"]) for x in daily_recs]
+            with ctx.db.catalog_db() as cconn:
+                rec_by_ck = _fetch_cards_by_cks(cconn, rec_cks, ctx)
+            for rec in daily_recs:
+                base = rec_by_ck.get(str(rec["canonical_key"]))
+                if base:
+                    daily_cards.append({
+                        **base,
+                        "reason": rec.get("reason", ""),
+                        "reason_text": rec.get("reason_text", ""),
+                        "banner_ok": bool(rec.get("banner_ok", False)),
+                    })
+
         return {
             "hero": cards[:5],
             "continue_watching": cw_items,
-            "daily": cards,
+            "daily": daily_cards or cards,
             "libraries": libs,
             "generated_at": utc_now_iso(),
         }
@@ -172,8 +232,9 @@ def build_compat_router() -> APIRouter:
                 f"SELECT m.* FROM catalog_items m WHERE {clause} ORDER BY {col} {direction}, m.id DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()
+            marks_map = _marks_map_for_ids(cconn, [int(r["id"]) for r in rows])
 
-        items = [_item_card(r, ctx) for r in rows]
+        items = [_item_card(r, ctx, marks=marks_map.get(int(r["id"]), [])) for r in rows]
         return {
             "items": items,
             "total": total,
@@ -247,12 +308,8 @@ def build_compat_router() -> APIRouter:
             ]
         items: list[dict[str, Any]] = []
         if cks:
-            ph = ",".join("?" * len(cks))
             with ctx.db.catalog_db() as cconn:
-                by_ck = {
-                    r["canonical_key"]: _item_card(r, ctx)
-                    for r in cconn.execute(f"SELECT * FROM catalog_items WHERE canonical_key IN ({ph})", tuple(cks))
-                }
+                by_ck = _fetch_cards_by_cks(cconn, cks, ctx)
             items = [by_ck[ck] for ck in cks if ck in by_ck]
         return {"items": items, "total": total}
 
@@ -265,9 +322,14 @@ def build_compat_router() -> APIRouter:
             cks = [r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (principal.user_id,))]
         ids: list[int] = []
         if cks:
-            ph = ",".join("?" * len(cks))
             with ctx.db.catalog_db() as cconn:
-                ids = [int(r["id"]) for r in cconn.execute(f"SELECT id FROM catalog_items WHERE canonical_key IN ({ph})", tuple(cks))]
+                for i in range(0, len(cks), _SQLITE_IN_BATCH):
+                    chunk = cks[i : i + _SQLITE_IN_BATCH]
+                    ph = ",".join("?" * len(chunk))
+                    ids.extend(
+                        int(r["id"])
+                        for r in cconn.execute(f"SELECT id FROM catalog_items WHERE canonical_key IN ({ph})", tuple(chunk))
+                    )
         return {"ids": ids, "canonical_keys": cks}
 
     @router.put("/favorites/{item_id}")
@@ -315,19 +377,15 @@ def build_compat_router() -> APIRouter:
         with ctx.db.user_db() as uconn:
             total = int(uconn.execute(f"SELECT COUNT(*) FROM history {clause}", (principal.user_id,)).fetchone()[0])
             rows = uconn.execute(
-                f"SELECT canonical_key, position, duration, played_at, finished, plays FROM history {clause} "
+                f"SELECT canonical_key, position, duration, played_at, client_ts, finished, plays FROM history {clause} "
                 f"ORDER BY {order_sql} LIMIT ? OFFSET ?",
                 (principal.user_id, limit, offset),
             ).fetchall()
         cks = [r["canonical_key"] for r in rows]
         by_ck: dict[str, dict[str, Any]] = {}
         if cks:
-            ph = ",".join("?" * len(cks))
             with ctx.db.catalog_db() as cconn:
-                by_ck = {
-                    r["canonical_key"]: _item_card(r, ctx)
-                    for r in cconn.execute(f"SELECT * FROM catalog_items WHERE canonical_key IN ({ph})", tuple(cks))
-                }
+                by_ck = _fetch_cards_by_cks(cconn, cks, ctx)
         items = []
         for r in rows:
             base = by_ck.get(r["canonical_key"])
@@ -338,6 +396,7 @@ def build_compat_router() -> APIRouter:
                 "position": round(float(r["position"]), 1),
                 "duration": round(float(r["duration"]), 1),
                 "played_at": r["played_at"],
+                "client_ts": int(r["client_ts"] or 0),
                 "finished": bool(r["finished"]),
                 "plays": int(r["plays"] or 0),
             })
@@ -359,6 +418,10 @@ def build_compat_router() -> APIRouter:
         ck = row["canonical_key"] if row else f"LEGACY-ID-{mid}"
         pos = max(0.0, float(body.get("position") or 0))
         dur = max(0.0, float(body.get("duration") or 0))
+        try:
+            client_ts = max(0, int(body.get("client_ts") or 0))
+        except (TypeError, ValueError):
+            client_ts = 0
         finished = 1 if (body.get("finished") or (dur and pos >= dur * FINISH_RATIO)) else 0
         if not finished and pos < 5:
             return {"ok": True, "skipped": True}
@@ -366,18 +429,27 @@ def build_compat_router() -> APIRouter:
         with ctx.db.user_db() as uconn:
             uconn.execute(
                 "INSERT INTO history(user_id, canonical_key, position, duration, played_at, client_ts, finished, plays) "
-                "VALUES(?,?,?,?,?,0,?,1) "
-                "ON CONFLICT(user_id, canonical_key) DO UPDATE SET position=excluded.position, "
-                "duration=excluded.duration, played_at=excluded.played_at, "
+                "VALUES(?,?,?,?,?,?,?,1) "
+                "ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
+                "position=CASE WHEN excluded.client_ts = 0 OR excluded.client_ts >= history.client_ts THEN excluded.position ELSE history.position END, "
+                "duration=MAX(history.duration, excluded.duration), "
+                "played_at=CASE WHEN excluded.client_ts = 0 OR excluded.client_ts >= history.client_ts THEN excluded.played_at ELSE history.played_at END, "
+                "client_ts=MAX(history.client_ts, excluded.client_ts), "
                 "finished=MAX(history.finished, excluded.finished), "
                 "plays=history.plays + (CASE WHEN julianday(excluded.played_at) - julianday(history.played_at) >= 0.020833 THEN 1 ELSE 0 END)",
-                (principal.user_id, ck, pos, dur, now, finished),
+                (principal.user_id, ck, pos, dur, now, client_ts, finished),
             )
             h = uconn.execute(
-                "SELECT position, duration, finished FROM history WHERE user_id = ? AND canonical_key = ?",
+                "SELECT position, duration, finished, client_ts FROM history WHERE user_id = ? AND canonical_key = ?",
                 (principal.user_id, ck),
             ).fetchone()
-        return {"ok": True, "position": h["position"], "duration": h["duration"], "finished": bool(h["finished"])}
+        return {
+            "ok": True,
+            "position": h["position"],
+            "duration": h["duration"],
+            "finished": bool(h["finished"]),
+            "client_ts": int(h["client_ts"] or 0),
+        }
 
     @router.get("/backup/export")
     def compat_backup_export(
@@ -439,20 +511,22 @@ def build_compat_router() -> APIRouter:
         seed_cks = list(set(fav_cks) | {r["canonical_key"] for r in rated_rows if int(r["score"]) >= 4})
         counts: dict[str, dict[str, float]] = {"actors": {}, "tags": {}, "series": {}, "studios": {}}
         if seed_cks:
-            ph = ",".join("?" * len(seed_cks))
             with ctx.db.catalog_db() as cconn:
-                for r in cconn.execute(
-                    f"SELECT actors_json, tags_json, series, studio FROM catalog_items WHERE canonical_key IN ({ph})",
-                    tuple(seed_cks),
-                ):
-                    for a in json.loads(r["actors_json"] or "[]"):
-                        counts["actors"][a] = counts["actors"].get(a, 0.0) + 1.0
-                    for t in json.loads(r["tags_json"] or "[]"):
-                        counts["tags"][t] = counts["tags"].get(t, 0.0) + 1.0
-                    if r["series"]:
-                        counts["series"][r["series"]] = counts["series"].get(r["series"], 0.0) + 1.0
-                    if r["studio"]:
-                        counts["studios"][r["studio"]] = counts["studios"].get(r["studio"], 0.0) + 1.0
+                for i in range(0, len(seed_cks), _SQLITE_IN_BATCH):
+                    chunk = seed_cks[i : i + _SQLITE_IN_BATCH]
+                    ph = ",".join("?" * len(chunk))
+                    for r in cconn.execute(
+                        f"SELECT actors_json, tags_json, series, studio FROM catalog_items WHERE canonical_key IN ({ph})",
+                        tuple(chunk),
+                    ):
+                        for a in json.loads(r["actors_json"] or "[]"):
+                            counts["actors"][a] = counts["actors"].get(a, 0.0) + 1.0
+                        for t in json.loads(r["tags_json"] or "[]"):
+                            counts["tags"][t] = counts["tags"].get(t, 0.0) + 1.0
+                        if r["series"]:
+                            counts["series"][r["series"]] = counts["series"].get(r["series"], 0.0) + 1.0
+                        if r["studio"]:
+                            counts["studios"][r["studio"]] = counts["studios"].get(r["studio"], 0.0) + 1.0
 
         def rank(d: dict[str, float]) -> list[dict[str, Any]]:
             pairs = sorted(d.items(), key=lambda kv: -kv[1])[:limit]

@@ -331,6 +331,12 @@ class LegacyAmaneProvider:
                     body = str(cm["body"] or "").strip()
                     if not body:
                         continue
+                    dup = cconn.execute(
+                        "SELECT 1 FROM catalog_comments WHERE canonical_key = ? AND source = 'legacy_amane' AND body = ? LIMIT 1",
+                        (ck, body),
+                    ).fetchone()
+                    if dup:
+                        continue
                     cconn.execute(
                         "INSERT INTO catalog_comments(canonical_key, source, body, created_at, updated_at) "
                         "VALUES(?, 'legacy_amane', ?, ?, ?)",

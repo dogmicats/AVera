@@ -82,11 +82,34 @@ class DatabaseManager:
         finally:
             conn.close()
 
+    def _quick_check_db(self, db_path: Path, db_label: str) -> None:
+        """Intercept power-loss SQLite corruption before running any migrations or writes."""
+        if not db_path.exists() or db_path.stat().st_size == 0:
+            return
+        conn = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+        try:
+            row = conn.execute("PRAGMA quick_check").fetchone()
+            status = str(row[0]).strip().lower() if row else "unknown"
+            if status != "ok":
+                raise SchemaUpgradeError(
+                    f"检测到 {db_label}.db 数据库文件疑似异常断电损坏（PRAGMA quick_check={status}），"
+                    f"已阻断启动以防扩大破坏，请从热备目录 {self.backups_dir} 恢复最近健康快照。"
+                )
+        except sqlite3.DatabaseError as exc:
+            raise SchemaUpgradeError(
+                f"检测到 {db_label}.db 数据库文件损坏无法读取（{exc}），"
+                f"已阻断启动，请从热备目录 {self.backups_dir} 恢复最近健康快照。"
+            ) from exc
+        finally:
+            conn.close()
+
     def init_and_migrate(
         self,
         catalog_migrations: list[tuple[int, str, str]] | None = None,
         user_migrations: list[tuple[int, str, str]] | None = None,
     ) -> dict[str, int]:
+        self._quick_check_db(self.catalog_path, "catalog")
+        self._quick_check_db(self.user_path, "user")
         cat_ver = self._run_migrations(
             self.catalog_path, "catalog", catalog_migrations or CATALOG_MIGRATIONS
         )
