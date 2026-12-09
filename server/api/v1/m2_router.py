@@ -434,13 +434,24 @@ def build_m2_router() -> APIRouter:
     # --- Trailer On-Demand Streaming Proxy (Hidden by default via trailers.enabled=false) ---
 
     @router.get("/media/trailer/{canonical_key}")
+    @router.head("/media/trailer/{canonical_key}", include_in_schema=False)
     def stream_trailer(
         canonical_key: str,
         request: Request,
         i: int = Query(default=0, ge=0),
-        _user: AuthPrincipal = Depends(require_user),
+        exp: int = Query(default=0),
+        sig: str = Query(default=""),
+        ct: str = Query(default=""),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
+        res_path = f"/api/v1/media/trailer/{canonical_key}?i={i}"
+        authorized = False
+        if exp > 0 and sig and ctx.signer.verify(res_path, exp, sig):
+            authorized = True
+        elif ct and ctx.search_stats_tier.validate_cast_token(ct):
+            authorized = True
+        if not authorized:
+            ctx.auth.authenticate_request(request, enforce_csrf=False)
         return ctx.trailers.stream_trailer(canonical_key, i, request)
 
     # --- Smart Quality Upgrade & Recoverable Recycle Bin ---

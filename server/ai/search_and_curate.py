@@ -37,13 +37,21 @@ class SearchAndCurateService:
         self.palettes = palettes
         self.vision = vision
         self.rules = rules
+        self.image_url_fn: Any = None
+
+    def _pub_url(self, raw: str) -> str:
+        s = (raw or "").strip()
+        if not s:
+            return ""
+        return str(self.image_url_fn(s)) if callable(self.image_url_fn) else s
 
     # ------------------------------------------------------------------
     # 1. 3D Hybrid Smart Search (Structured + Plot/FTS5 + Visual RRF)
     # ------------------------------------------------------------------
 
-    def parse_natural_query(self, raw_query: str) -> dict[str, Any]:
+    def parse_natural_query(self, raw_query: str, *, drop_chips: list[str] | None = None) -> dict[str, Any]:
         q = (raw_query or "").strip()
+        dropped = {str(c).strip().lower() for c in (drop_chips or []) if str(c).strip()}
         parsed: dict[str, Any] = {
             "raw": q,
             "min_year": None,
@@ -51,21 +59,43 @@ class SearchAndCurateService:
             "required_marks": [],
             "mood": "",
             "keywords": [],
+            "parsed_chips": [],
+            "dropped_chips": sorted(dropped),
         }
         if not q:
             return parsed
 
+        def _is_dropped(chip_id: str, kind: str, label: str, val: str = "") -> bool:
+            cands = {chip_id.lower(), kind.lower(), label.lower()}
+            if val:
+                cands.add(f"{kind}:{val}".lower())
+                cands.add(val.lower())
+            return bool(cands & dropped)
+
         m_after = _YEAR_AFTER_RE.search(q)
         if m_after:
-            parsed["min_year"] = int(m_after.group(1))
+            yr = int(m_after.group(1))
+            cid = f"min_year:{yr}"
+            lbl = f"{yr}年后"
+            if not _is_dropped(cid, "min_year", lbl, str(yr)):
+                parsed["min_year"] = yr
+                parsed["parsed_chips"].append({"id": cid, "kind": "min_year", "label": lbl, "value": yr})
             q = _YEAR_AFTER_RE.sub(" ", q)
         else:
             m_yr = _YEAR_EXACT_RE.search(q)
             if m_yr:
-                parsed["min_year"] = int(m_yr.group(1))
+                yr = int(m_yr.group(1))
+                cid = f"min_year:{yr}"
+                lbl = f"{yr}年+"
+                if not _is_dropped(cid, "min_year", lbl, str(yr)):
+                    parsed["min_year"] = yr
+                    parsed["parsed_chips"].append({"id": cid, "kind": "min_year", "label": lbl, "value": yr})
 
         if any(k in q for k in ("未看过", "没看过", "未看", "unwatched")):
-            parsed["unwatched"] = True
+            cid = "unwatched"
+            if not _is_dropped(cid, "unwatched", "未看过"):
+                parsed["unwatched"] = True
+                parsed["parsed_chips"].append({"id": cid, "kind": "unwatched", "label": "未看过", "value": True})
             for k in ("未看过", "没看过", "未看", "unwatched"):
                 q = q.replace(k, " ")
 
@@ -76,7 +106,10 @@ class SearchAndCurateService:
             ("4K", ("4K", "4k")),
         ):
             if any(t in q for t in triggers):
-                parsed["required_marks"].append(mark)
+                cid = f"mark:{mark}"
+                if not _is_dropped(cid, "mark", mark, mark):
+                    parsed["required_marks"].append(mark)
+                    parsed["parsed_chips"].append({"id": cid, "kind": "mark", "label": mark, "value": mark})
                 for t in triggers:
                     q = q.replace(t, " ")
 
@@ -86,15 +119,34 @@ class SearchAndCurateService:
             ("neon", ("霓虹", "夜景", "暗夜")),
         ):
             if any(t in q for t in triggers):
-                parsed["mood"] = mood
+                cid = f"mood:{mood}"
+                if not _is_dropped(cid, "mood", triggers[0], mood):
+                    parsed["mood"] = mood
+                    parsed["parsed_chips"].append({"id": cid, "kind": "mood", "label": triggers[0], "value": mood})
 
         tokens = [t.strip() for t in re.split(r"[\s,，、/]+", q) if len(t.strip()) >= 1]
-        parsed["keywords"] = [t for t in tokens if not t.isdigit()]
+        kws: list[str] = []
+        for t in tokens:
+            if t.isdigit():
+                continue
+            cid = f"kw:{t}"
+            if _is_dropped(cid, "keyword", t, t):
+                continue
+            kws.append(t)
+            parsed["parsed_chips"].append({"id": cid, "kind": "keyword", "label": t, "value": t})
+        parsed["keywords"] = kws
         return parsed
 
-    def search_3d(self, raw_query: str, *, limit: int = 30, user_id: int = 1) -> dict[str, Any]:
+    def search_3d(
+        self,
+        raw_query: str,
+        *,
+        limit: int = 30,
+        user_id: int = 1,
+        drop_chips: list[str] | None = None,
+    ) -> dict[str, Any]:
         """3D Hybrid Recall (Structured Filters ∩ RRF(Metadata/Plot + Visual Channel))."""
-        qspec = self.parse_natural_query(raw_query)
+        qspec = self.parse_natural_query(raw_query, drop_chips=drop_chips)
 
         with self.db.user_db() as uconn:
             watched_cks = {
@@ -282,17 +334,54 @@ class SearchAndCurateService:
                 stills_out.append({
                     "canonical_key": it["canonical_key"],
                     "title": it["title"],
-                    "url": stills[0],
+                    "url": self._pub_url(stills[0]),
                     "rrf_score": round(rrf, 4),
                 })
 
         return {
             "ok": True,
             "query": qspec,
+            "parsed_chips": qspec.get("parsed_chips", []),
             "films": films_out,
             "stills": stills_out[:limit],
             "total": len(fused),
         }
+
+    smart_search = search_3d
+
+    def search_recommendations(self, *, limit: int = 12, user_id: int = 1) -> dict[str, Any]:
+        """Return personalized + catalog search recommendation chips for Smart Search UI (P0-9)."""
+        chips: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def _add(text: str, kind: str, reason: str) -> None:
+            t = (text or "").strip()
+            if not t or t.lower() in seen or len(chips) >= limit:
+                return
+            seen.add(t.lower())
+            chips.append({"query": t, "kind": kind, "reason": reason})
+
+        with self.db.user_db() as uconn:
+            for r in uconn.execute(
+                "SELECT q FROM search_history WHERE user_id = ? ORDER BY used_at DESC LIMIT 4",
+                (user_id,),
+            ).fetchall():
+                _add(str(r["q"]), "history", "近期常搜")
+            for r in uconn.execute(
+                "SELECT name FROM plot_tags WHERE hit_count > 0 ORDER BY hit_count DESC LIMIT 4"
+            ).fetchall():
+                _add(str(r["name"]), "plot_tag", "高能剧情")
+        with self.db.catalog_db() as cconn:
+            for r in cconn.execute(
+                "SELECT a.canonical_name FROM actors a JOIN item_actors ia ON ia.actor_id = a.id "
+                "GROUP BY a.id ORDER BY COUNT(*) DESC LIMIT 4"
+            ).fetchall():
+                _add(f"{r['canonical_name']} 中字", "actor", "片库常驻演员")
+        for ch in self.vision.list_visual_channels()[:4]:
+            _add(str(ch.get("name") or ""), "visual_channel", "视觉氛围频道")
+        for default_q in ("2024年后 未看过 中字", "4K 破解", "暖光 职场"):
+            _add(default_q, "preset", "三维组合示例")
+        return {"ok": True, "items": chips[:limit]}
 
     # ------------------------------------------------------------------
     # 2. Dual-Axis Taste Profile (Plot × Visual) & Legacy-Faithful Daily Picks
@@ -849,6 +938,85 @@ class SearchAndCurateService:
             "folded_count": len(folded_compilations),
         }
 
+    def set_radar_state(
+        self,
+        canonical_key: str,
+        state: str,
+        *,
+        actor_key: str = "",
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        """Override radar item state (`promoted_regular`, `ignored`, `folded_compilation`, `new`) (P0-9)."""
+        st = (state or "").strip().lower()
+        if st not in ("promoted_regular", "ignored", "folded_compilation", "new"):
+            raise ValueError("state 仅支持 promoted_regular / ignored / folded_compilation / new")
+        ck = (canonical_key or "").strip().upper()
+        if not ck:
+            raise ValueError("canonical_key 必填")
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            if actor_key.strip():
+                cur = uconn.execute(
+                    "UPDATE radar_items SET state = ?, updated_at = ? WHERE canonical_key = ? AND actor_key = ?",
+                    (st, now, ck, actor_key.strip()),
+                )
+            else:
+                cur = uconn.execute(
+                    "UPDATE radar_items SET state = ?, updated_at = ? WHERE canonical_key = ?",
+                    (st, now, ck),
+                )
+        return {"ok": True, "canonical_key": ck, "state": st, "updated": cur.rowcount}
+
+    def _default_actor_fetcher(self, actor_name: str, *, limit: int = 12) -> list[dict[str, Any]]:
+        """Multi-source actor release fetcher reusing ScraperEngine ProxyRouter & CircuitBreaker (P0-8)."""
+        scraper = getattr(self, "scraper", None)
+        if scraper is None or not actor_name.strip():
+            return []
+        import re as _re
+        from urllib.parse import quote_plus
+        import httpx as _httpx
+
+        proxy_router = getattr(scraper, "proxy_router", None)
+        breaker = getattr(scraper, "breaker", None)
+        num_re = _re.compile(r"\b([A-Z]{2,6}-\d{2,5})\b")
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        encoded = quote_plus(actor_name.strip())
+        probe_sources = (
+            ("javdb", f"https://javdb.com/search?q={encoded}&f=all"),
+            ("javbus", f"https://www.javbus.com/search/{encoded}&type=1"),
+        )
+        for sid, url in probe_sources:
+            if breaker is not None and not breaker.allow(sid):
+                continue
+            kw: dict[str, Any] = {"timeout": 8.0, "follow_redirects": True}
+            if proxy_router is not None:
+                _ch, px = proxy_router.resolve(url, channel="scraper_proxy")
+                if px:
+                    kw["proxy"] = px
+            try:
+                with _httpx.Client(**kw) as hc:
+                    resp = hc.get(url, headers={"User-Agent": "Mozilla/5.0 AVera-Radar/1.0"})
+                if resp.status_code != 200:
+                    continue
+                for m in num_re.finditer(resp.text):
+                    code = m.group(1).upper()
+                    if code in seen:
+                        continue
+                    seen.add(code)
+                    out.append({
+                        "number": code,
+                        "title": f"{code} ({actor_name})",
+                        "release_date": "",
+                        "source": f"radar_{sid}",
+                        "actors": [actor_name],
+                    })
+                    if len(out) >= limit:
+                        return out
+            except Exception:
+                continue
+        return out
+
     def poll_followed_actors(
         self,
         *,
@@ -856,12 +1024,7 @@ class SearchAndCurateService:
         pool_service: Any | None = None,
         user_id: int = 1,
     ) -> dict[str, Any]:
-        """Active Actor Radar Polling merged directly into SearchAndCurateService (Audit #18 & M3.5c #4).
-
-        Scans all followed actors (`radar_follows`), ingests any newly discovered releases (from `fetcher`
-        callback or local un-synced radar candidates), automatically folds compilations, skips owned/tombstoned
-        entries, and enqueues genuine fresh non-compilation releases into `subscription_pool_items`.
-        """
+        """Active Actor Radar Polling merged directly into SearchAndCurateService (Audit #18, M3.5c & P0-8)."""
         with self.db.user_db() as uconn:
             follows = [
                 str(r["actor_key"])
@@ -877,18 +1040,19 @@ class SearchAndCurateService:
         with self.db.catalog_db() as cconn:
             owned = {str(r[0]) for r in cconn.execute("SELECT canonical_key FROM catalog_items")}
 
+        eff_fetcher = fetcher if callable(fetcher) else self._default_actor_fetcher
         checked = 0
         ingested = 0
         folded = 0
         enqueued = 0
+        enqueued_cks: set[str] = set()
         for actor in follows:
             checked += 1
             discovered: list[dict[str, Any]] = []
-            if callable(fetcher):
-                try:
-                    discovered = list(fetcher(actor) or [])
-                except Exception:
-                    discovered = []
+            try:
+                discovered = list(eff_fetcher(actor) or [])
+            except Exception:
+                discovered = []
             for cand in discovered:
                 ck = str(cand.get("canonical_key") or cand.get("number") or "").strip().upper()
                 if not ck or ck in owned or ck in tombstones:
@@ -907,17 +1071,18 @@ class SearchAndCurateService:
                 if res["is_compilation"]:
                     folded += 1
                 elif pool_service is not None:
-                    pool_service.ingest_items(
+                    pr = pool_service.ingest_items(
                         [{
                             "number": ck,
                             "title": str(cand.get("title") or ck),
                             "ingest_note": f"演员雷达追更：{actor}",
                             "state": "pending",
                         }],
-                        source_channel="radar",
+                        source_channel="actor_radar",
                         user_id=user_id,
                     )
-                    enqueued += 1
+                    enqueued += int(pr.get("inserted_new") or 0)
+                    enqueued_cks.add(ck)
 
         # Reconcile existing radar_items against owned/tombstones and auto-sync unqueued fresh items into pool
         if pool_service is not None and follows:
@@ -930,11 +1095,11 @@ class SearchAndCurateService:
                     "state": "pending",
                 }
                 for it in feed["regular_items"]
-                if not it["owned"] and it["canonical_key"] not in tombstones
+                if not it["owned"] and it["canonical_key"] not in tombstones and it["canonical_key"] not in enqueued_cks
             ]
             if fresh_batch:
-                pr = pool_service.ingest_items(fresh_batch[:30], source_channel="radar", user_id=user_id)
-                enqueued += int(pr.get("added") or 0)
+                pr = pool_service.ingest_items(fresh_batch[:30], source_channel="actor_radar", user_id=user_id)
+                enqueued += int(pr.get("inserted_new") or 0)
 
         return {
             "ok": True,

@@ -180,6 +180,17 @@ def mask_proxy_url(url: str) -> str:
     return s
 
 
+DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:1420",
+    "http://127.0.0.1:1420",
+)
+
+
 @dataclass
 class AveraSettings:
     host: str = "0.0.0.0"
@@ -191,6 +202,8 @@ class AveraSettings:
     sandbox_limit: int = 0
     skip_remote_frame_warm: bool = False
     cookie_secure: bool = False
+    cors_allowed_origins: list[str] = field(default_factory=lambda: list(DEFAULT_CORS_ORIGINS))
+    trusted_proxies: list[str] = field(default_factory=lambda: ["127.0.0.1", "::1"])
     signing_secret: str = ""
     admin_password_init: str = ""
     trailers_enabled: bool = TRAILERS_ENABLED_DEFAULT
@@ -264,6 +277,23 @@ class AveraSettings:
             skip_remote_frame_warm=os.environ.get("AVERA_SKIP_REMOTE_FRAME_WARM", "0").lower()
             in ("1", "true", "yes"),
             cookie_secure=os.environ.get("AVERA_COOKIE_SECURE", "0").lower() in ("1", "true", "yes"),
+            cors_allowed_origins=[
+                o
+                for o in dict.fromkeys(
+                    list(DEFAULT_CORS_ORIGINS)
+                    + [
+                        x.strip().rstrip("/")
+                        for x in os.environ.get("AVERA_CORS_ORIGINS", "").split(",")
+                        if x.strip()
+                    ]
+                )
+                if o != "*"
+            ],
+            trusted_proxies=[
+                x.strip()
+                for x in os.environ.get("AVERA_TRUSTED_PROXIES", "127.0.0.1,::1").split(",")
+                if x.strip()
+            ],
             signing_secret=signing_secret,
             admin_password_init=os.environ.get("AVERA_ADMIN_PASSWORD", ""),
             trailers_enabled=os.environ.get("AVERA_TRAILERS_ENABLED", "0").lower() in ("1", "true", "yes"),

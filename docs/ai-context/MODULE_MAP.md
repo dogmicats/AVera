@@ -6,31 +6,34 @@
 
 | 路径 | 职责 |
 |---|---|
-| `packages/design-tokens/tokens.json` | 唯一视觉真相源（8 套宝石色 + `#0B0B0F` + 四层 `EdgeLight`） |
+| `packages/design-tokens/tokens.json` | 唯一视觉真相源（8 套官方宝石色 + `#0B0B0F` + 四层 `EdgeLight`） |
 | `packages/design-tokens/assets/` | 原版 `1024×1024` 3D 蔷薇丝带 `A` 品牌图标（深底与透明前景双版本，五端共享） |
-| `packages/design-tokens/generated/` | 自动生成的 `tokens.css` / `ThemeTokens.ets` / `avera_tokens.dart` |
+| `packages/design-tokens/generated/` | 自动生成的 `tokens.css` / `ThemeTokens.ets` / `avera_tokens.dart`（`gen_tokens.py` 强制 6 位 `#RRGGBB` 校验） |
 | `packages/api-schema/` | `openapi-v1.json`、`golden/compat_golden.json`、`schemas/plugin-manifest.schema.json` |
-| `server/config.py` | 冷热目录解耦、冻结常量、`PathMapper`、四通道 `ProxyRouter`、密钥掩码 |
-| `server/context.py` | `AppContext` 装配与派生资源 `?v=N` 签名生成 |
-| `server/auth.py` | Session Cookie + CSRF/Origin、禁 `?token=`、IP 5 错 429 锁定、RBAC、设备会话吊销 |
-| `server/db/schema.py` & `connection.py` | 物理双库 `catalog.db` / `user.db`（WAL + `busy_timeout=10000`）、全用户表 `user_id=1`、升级前快照自动回滚 |
-| `server/db/canonical.py` & `text_norm.py` | `canonical_key` / 多版本 / 分片解析、四字典 CJK 归一与 `avera_rel` |
-| `server/db/backup.py` | SQLite 在线热备、三类快照留存上限清理、`canonical_key` 可携带导入/回滚 |
-| `server/db/migrate_v3.py` | 旧版 Amane 三步无痛迁移引擎（Dry-Run / 全量 30+ 表 / 增量追平） |
-| `server/providers/fs_probe.py` | FUSE/SMB 断挂精判（仅 `ENOENT` 标离线，`ENOTCONN`/`EIO` 保护库存不动） |
-| `server/providers/base.py` | `upsert_catalog_item`（`locked_fields` 保护）、统一 `compute_marks()` 唯一源 |
-| `server/providers/{local_dir,emby_jellyfin,legacy_amane}.py` | 三类只读媒体源 Provider（含 `.strm` 零探测与冷盘幽灵保留） |
-| `server/media/{signing,thumbs,streaming,housekeeping}.py` | HMAC 签名、三级 WebP `?v=1` + `ETag/304` + LRU、Direct Play (`206`) & Web Remux、空间保洁 |
-| `server/api/v1/router.py` & `server/compat/router.py` | `/api/v1/*` 冻结主接口与 `/api/user/*` 旧客户端兼容层 |
-| `server/api/v1/m2_router.py` | M2 刮削、热更规则、前后缀自学习、收件箱、LLM 补译、预告片代理与洗版回收站接口 |
-| `server/scraper/{engine,adapters,normalizer,cropper,rule_packs,affix_learner,circuit_breaker,field_registry,triage,translator,trailers,quality}.py` | M2 自研抗脆弱三级刮削、六道治理、异常分诊四元组、人脸感知裁图与智能洗版 |
-| `server/ai/llm_core.py` | 统一 LLM 底座（7 道防烧钱硬保险丝、双池预算、时间窗、透明计价账本） |
-| `server/app.py` | FastAPI 工厂入口 + 静态 Web 控制台托管 |
-| `apps/web/{index.html,styles.css,app.js}` | 暗夜玻璃 Web 迁移向导与沙盒控制台（含公共 `renderMarkBadges` / `renderFilmCard`） |
-| `tools/` | `gen_tokens.py`、`check_secrets.py`、`check_version.py`、`check_frozen.py`、`parallel_lock.py`、`device_gate.py`、`regress_api.py`、`cleanup_local.py`、`smoke_sandbox.py` |
+| `server/config.py` | 冷热目录解耦、冻结常量、`cors_allowed_origins`、`trusted_proxies`、`PathMapper`、四通道 `ProxyRouter`、密钥掩码 |
+| `server/context.py` | `AppContext` 装配、统一 `public_image_url()`、`sign_media_urls()`、`sign_trailer_urls()` 与每日定时热备/保洁 |
+| `server/auth.py` | Session Cookie + 精确 Netloc CSRF/Origin、禁 `?token=`、IP 5 错 429（含过期清零）、范围令牌最小权限（`mcp:read`/`userscript`）、会话安全列表与吊销 |
+| `server/db/schema.py` & `connection.py` | 物理双库 `catalog.db` / `user.db`（WAL + `busy_timeout=10000` + 启动 `PRAGMA quick_check`）、`user.db` v3 与升级前强制热快照保护 |
+| `server/db/canonical.py` & `text_norm.py` | `canonical_key` / 多版本 / 分片解析（`-C` 永不误判 `CD3`）、四字典 CJK 归一与 `avera_rel` |
+| `server/db/backup.py` | SQLite 在线热备、三类快照留存上限清理、11 类用户资产表全量可携带导入/选择性 `replace`/非破坏回滚 |
+| `server/db/migrate_v3.py` | 旧版 Amane 三步无痛迁移引擎（含多库转正、`translations.db` 兼容与旧分面 ID 反查真实名称） |
+| `server/providers/{fs_probe,base,local_dir,emby_jellyfin,legacy_amane}.py` | FUSE 断挂精判（`ENOTCONN(503)` vs `ENOENT(404)`）、统一 `compute_marks()`、目录 `scandir` 缓存防网盘风控与远程 Emby 封面/302 流回放 |
+| `server/media/{signing,image_proxy,cloud_guard,thumbs,streaming,housekeeping}.py` | 分桶 HMAC 签名（图片 24h/6h 桶、视频 12h/1h 桶）、SSRF 防护+防盗链图片代理（`/media/asset` `/media/proxy` `/img`）、4 MiB `CloudBlockCache` 网盘防风控、三级 WebP 缩略图与 Direct Play/Remux |
+| `server/scraper/{engine,adapters,normalizer,cropper,rule_packs,affix_learner,circuit_breaker,field_registry,triage,translator,trailers,quality,organizer}.py` | M2/M3 17 源三级刮削、YuNet v3 真人脸裁图、异常收件箱、前后缀自学习、同卷 `.avera_recycle/` 智能洗版、默认关闭的刮削后本地文件整理、预告片代理与 `legacy_v1` 缓存兼容补译 |
+| `server/ai/{llm_core,palette,subtitles,subtitle_providers,shorts,vision,search_and_curate}.py` | 7 道保险丝 LLM 底座（`thinking` 400 自动剥离、按去重影片计配额、多 Profile）、OKLCH 动态氛围色卡、融合双源在线字幕工作台（迅雷+JavZimu，SSRF 防护/硬字幕 `analysis_only`/异步可取消）与剧情章节/轻小说、刷一刷（秒/毫秒统一+过滤网盘）、视觉频道/衣橱/反差盲盒/异步回填/相似剧照、三维搜片（`drop_chips`/推荐词）/真每日推荐/智能与片段片单/多源演员雷达与主动巡检 |
+| `server/caretaker/service.py` | 片库自治管家（7 大内置真执行任务含字幕补全/元数据补齐补译/封面 v3 精修/异名演员无损归并/洗版/AI 预热/整理 + 夜间演员雷达巡检 + 4 态 SLA 看门狗与去重 Webhook 告警） |
+| `server/ingest/{pool,sniffer}.py` | 5 通道订阅池、滑卡审片、永久墓碑台账、磁力/ED2K 嗅探与 Wanted RSS |
+| `server/plugins/manager.py` & `plugins-examples/` | 六槽位插件引擎（故障隔离/热重载/Schema 配置表单）+ 4 款开箱示例插件 |
+| `server/mcp/{server,router}.py` | 原生 AVera MCP Server（Streamable HTTP + stdio，13 工具三档 RBAC + Cookie CSRF + 高危 Dry-Run 门禁） |
+| `server/domains/{query_builder,discovery,media_experience,search_stats_tier,preferences_qr}.py` | M3.5/M3.5.1 统一领域层（跨库筛选与版本戳缓存/`cover_override > poster_path > temp_cover`、分面/虚拟分面/演员/合集/横幅、亮点/雪碧图/批注/剧照/封面/签名流、搜索联想真演员 ID/14 报表统计/五档天梯/6 类存储/投屏/日志轮转、云端 8 主题偏好与移动端扫码短码登录） |
+| `server/api/v1/{router,m2_router,m3_router,m35_router}.py` | 完整无缺口的 `/api/v1/*` 正式契约超集 |
+| `server/compat/{router,m35_compat}.py` | 覆盖 `amane-hap` 133+ 公开端点与桌面端 AI/预告片兼容的 `/api/user/*` 薄兼容层（支持 HMAC `?exp=&sig=`、`?ct=` 只读投屏与双 ID 防冲突） |
+| `server/app.py` | FastAPI 工厂入口 + 受控 `CORSMiddleware` + `/img` 兼容代理 + 后台守护循环 + Web 控制台托管 |
+| `apps/web/{index.html,styles.css,app.js}` & `apps/userscript/` | 暗夜玻璃 Web 控制台（公共 `renderMarkBadges`/`renderFilmCard`）与油猴伴侣脚本 |
+| `tools/` | `gen_tokens.py`、`check_secrets.py`、`check_version.py`、`check_frozen.py`、`export_openapi.py`、`parallel_lock.py`、`device_gate.py`、`regress_api.py`（含 P2-4 无头媒体/Range 实拉验证）、`cleanup_local.py` |
 
 ## 2. 已登记影片渲染页面清单（`DESIGN_UI_RULES.md §2.6`）
 
 | 端 | 页面 / 模块 | 位置 | 公共组件 | 状态 |
 |---|---|---|---|---|
-| Web | 控制台片库页 | `apps/web/app.js` (`#tab-libraries`) | `renderFilmCard` + `renderMarkBadges` | M1 已对齐（消费服务端 `marks`） |
+| Web | 控制台片库页 | `apps/web/app.js` (`#tab-libraries`) | `renderFilmCard` + `renderMarkBadges` | M1/M2 已对齐（消费服务端 `marks` + 自定义卡片展示标题） |

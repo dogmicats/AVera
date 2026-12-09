@@ -73,10 +73,12 @@ class MetadataTranslator:
     def lookup_cache(self, text: str, field_type: str, target_lang: str = "zh-CN", prompt_ver: str = "v1") -> str | None:
         h = self._hash_src(text)
         with self.db.catalog_db() as conn:
+            # P1-2: Compat lookup across both native 'v1' and migrated 'legacy_v1'
             row = conn.execute(
                 "SELECT translated_text FROM translation_cache "
-                "WHERE src_hash = ? AND target_lang = ? AND field_type = ? AND prompt_ver = ?",
-                (h, target_lang, field_type, prompt_ver),
+                "WHERE src_hash = ? AND target_lang = ? AND field_type = ? AND prompt_ver IN (?, 'v1', 'legacy_v1') "
+                "ORDER BY CASE WHEN prompt_ver = ? THEN 0 WHEN prompt_ver = 'v1' THEN 1 ELSE 2 END LIMIT 1",
+                (h, target_lang, field_type, prompt_ver, prompt_ver),
             ).fetchone()
         return str(row["translated_text"]) if row else None
 
@@ -95,6 +97,7 @@ class MetadataTranslator:
         field_type: str = "title",
         *,
         ignore_window: bool = False,
+        item_key: str = "",
     ) -> dict[str, Any]:
         src = (text or "").strip()
         if not needs_translation(src, field_type):
@@ -115,6 +118,7 @@ class MetadataTranslator:
                 pool="backfill",
                 max_tokens=1024,
                 ignore_window=ignore_window,
+                item_key=item_key,
             )
             last_out = res["text"]
             if not looks_untranslated(last_out, src):
@@ -177,7 +181,7 @@ class MetadataTranslator:
                 continue
             for f in cand["fields"]:
                 try:
-                    res = self.translate_field(row[f], f, ignore_window=ignore_window)
+                    res = self.translate_field(row[f], f, ignore_window=ignore_window, item_key=ck)
                 except LLMFuseTrippedError as exc:
                     stopped_reason = str(exc)
                     break

@@ -105,6 +105,7 @@ class LLMCore:
         self._consecutive_errors = 0
         self._circuit_tripped = False
         self._trip_reason = ""
+        self._no_thinking_endpoints: set[tuple[str, str]] = set()
         self.cfg = self._load_config()
 
     def _load_config(self) -> LLMConfig:
@@ -129,6 +130,87 @@ class LLMCore:
             )
         return cfg
 
+    def list_profiles(self) -> list[dict[str, Any]]:
+        """List saved LLM provider profiles (with masked API keys, P0-9)."""
+        from server.config import mask_secret
+
+        with self.db.user_db() as conn:
+            row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'llm_profiles'").fetchone()
+        raw = json.loads(row["value_json"] or "{}") if row else {}
+        out: list[dict[str, Any]] = []
+        for name, p in sorted(raw.items()):
+            if not isinstance(p, dict):
+                continue
+            out.append({
+                "name": name,
+                "base_url": str(p.get("base_url") or ""),
+                "model": str(p.get("model") or ""),
+                "api_key_masked": mask_secret(str(p.get("api_key") or "")),
+                "has_api_key": bool(str(p.get("api_key") or "").strip()),
+                "disable_thinking": bool(p.get("disable_thinking", True)),
+                "active": (
+                    str(p.get("base_url") or "").rstrip("/") == self.cfg.base_url.rstrip("/")
+                    and str(p.get("model") or "") == self.cfg.model
+                ),
+            })
+        return out
+
+    def save_profile(self, name: str, profile: dict[str, Any], *, activate: bool = False) -> dict[str, Any]:
+        key = (name or "").strip()[:64]
+        if not key:
+            raise ValueError("Profile 名称不能为空")
+        with self.db.user_db() as conn:
+            row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'llm_profiles'").fetchone()
+            raw = json.loads(row["value_json"] or "{}") if row else {}
+            prev = raw.get(key) if isinstance(raw.get(key), dict) else {}
+            merged = dict(prev)
+            for fk in LLMConfig.__dataclass_fields__:
+                if fk in profile and profile[fk] is not None:
+                    if fk == "api_key" and not str(profile[fk]).strip():
+                        continue
+                    merged[fk] = profile[fk]
+            raw[key] = merged
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings(key, value_json, is_secret, updated_at) "
+                "VALUES('llm_profiles', ?, 1, ?)",
+                (json.dumps(raw, ensure_ascii=False), utc_now_iso()),
+            )
+        if activate:
+            self.activate_profile(key)
+        return {"ok": True, "name": key, "items": self.list_profiles()}
+
+    def activate_profile(self, name: str) -> dict[str, Any]:
+        key = (name or "").strip()
+        with self.db.user_db() as conn:
+            row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'llm_profiles'").fetchone()
+        raw = json.loads(row["value_json"] or "{}") if row else {}
+        prof = raw.get(key)
+        if not isinstance(prof, dict):
+            raise FileNotFoundError(f"未找到名为 {key} 的 LLM Profile")
+        cur = {k: getattr(self.cfg, k) for k in LLMConfig.__dataclass_fields__}
+        for fk, fv in prof.items():
+            if fk in cur and fv is not None:
+                if fk == "api_key" and not str(fv).strip():
+                    continue
+                cur[fk] = fv
+        self.save_config(LLMConfig(**cur))
+        self.reset_breaker()
+        return {"ok": True, "active": key, "items": self.list_profiles()}
+
+    def delete_profile(self, name: str) -> dict[str, Any]:
+        key = (name or "").strip()
+        with self.db.user_db() as conn:
+            row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'llm_profiles'").fetchone()
+            raw = json.loads(row["value_json"] or "{}") if row else {}
+            existed = key in raw
+            raw.pop(key, None)
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings(key, value_json, is_secret, updated_at) "
+                "VALUES('llm_profiles', ?, 1, ?)",
+                (json.dumps(raw, ensure_ascii=False), utc_now_iso()),
+            )
+        return {"ok": True, "deleted": existed, "items": self.list_profiles()}
+
     def reset_breaker(self) -> None:
         self._consecutive_errors = 0
         self._circuit_tripped = False
@@ -152,11 +234,24 @@ class LLMCore:
                 f"FROM llm_usage_log WHERE created_at LIKE ? AND {task_filter}",
                 (f"{today_prefix}%",),
             ).fetchone()
+            ok_rows = conn.execute(
+                f"SELECT id, note FROM llm_usage_log WHERE created_at LIKE ? AND {task_filter} AND status = 'ok'",
+                (f"{today_prefix}%",),
+            ).fetchall()
+        # P1-3: Count distinct canonical_key items (falling back to unique ok calls when untagged)
+        distinct_items: set[str] = set()
+        for r in ok_rows:
+            note = str(r["note"] or "")
+            if note.startswith("ck:"):
+                distinct_items.add(note.split("|", 1)[0])
+            else:
+                distinct_items.add(f"call:{r['id']}")
         tok_total = int(row["tok_in"]) + int(row["tok_out"])
         limit = self.cfg.daily_backfill_token_limit if pool == "backfill" else self.cfg.daily_light_token_limit
         return {
             "pool": pool,
             "calls": int(row["calls"]),
+            "items_count": len(distinct_items),
             "tok_in": int(row["tok_in"]),
             "tok_out": int(row["tok_out"]),
             "tok_total": tok_total,
@@ -200,6 +295,7 @@ class LLMCore:
         pool: str = "backfill",
         max_tokens: int = 1024,
         ignore_window: bool = False,
+        item_key: str = "",
     ) -> dict[str, Any]:
         # Fuse #7: emergency pause
         if self.cfg.paused:
@@ -219,18 +315,29 @@ class LLMCore:
         if est_in > MAX_INPUT_TOKENS_HARD:
             raise LLMFuseTrippedError(f"输入预估 {est_in} tokens 超过单次硬上限 {MAX_INPUT_TOKENS_HARD}，已跳过。")
 
-        # Fuse #1: dual-pool daily budget ceiling
+        # Fuse #1: dual-pool daily budget ceiling (count deduplicated canonical_key items!)
         usage = self.today_usage(pool)
         if usage["tok_total"] >= usage["token_limit"]:
             raise LLMFuseTrippedError(
                 f"今日 {pool} 池额度已触顶（{usage['tok_total']}/{usage['token_limit']} tokens），自动挂起保护。"
             )
-        if pool == "backfill" and usage["calls"] >= self.cfg.daily_backfill_item_limit:
-            raise LLMFuseTrippedError(
-                f"今日批量回填次数已达上限（{usage['calls']}/{self.cfg.daily_backfill_item_limit}），自动挂起。"
-            )
+        if pool == "backfill" and usage["items_count"] >= self.cfg.daily_backfill_item_limit:
+            already_counted = False
+            if item_key:
+                today_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+                with self.db.user_db() as conn:
+                    already_counted = bool(
+                        conn.execute(
+                            "SELECT 1 FROM llm_usage_log WHERE created_at LIKE ? AND status = 'ok' AND note LIKE ? LIMIT 1",
+                            (f"{today_prefix}%", f"ck:{item_key}%"),
+                        ).fetchone()
+                    )
+            if not already_counted:
+                raise LLMFuseTrippedError(
+                    f"今日批量回填影片数已达上限（{usage['items_count']}/{self.cfg.daily_backfill_item_limit}），自动挂起。"
+                )
 
-        # Fuse #2: cap max_tokens <= 2048 & disable reasoning thinking
+        # Fuse #2: cap max_tokens <= 2048 & disable reasoning thinking (with P1-3 auto-strip fallback on HTTP 400)
         capped_max = min(max(64, int(max_tokens)), MAX_OUTPUT_TOKENS_HARD)
         body: dict[str, Any] = {
             "model": self.cfg.model,
@@ -241,7 +348,8 @@ class LLMCore:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        if self.cfg.disable_thinking:
+        ep_sig = (self.cfg.base_url.rstrip("/"), self.cfg.model)
+        if self.cfg.disable_thinking and ep_sig not in self._no_thinking_endpoints:
             body["thinking"] = {"type": "disabled"}
 
         url = f"{self.cfg.base_url.rstrip('/')}/chat/completions"
@@ -261,6 +369,11 @@ class LLMCore:
             try:
                 with httpx.Client(**client_kwargs) as client:
                     resp = client.post(url, headers=headers, json=body)
+                    if resp.status_code == 400 and "thinking" in body:
+                        # P1-3: Auto-strip non-standard `thinking` field & retry once without tripping circuit breaker
+                        self._no_thinking_endpoints.add(ep_sig)
+                        body.pop("thinking", None)
+                        resp = client.post(url, headers=headers, json=body)
             except httpx.HTTPError as exc:
                 self._handle_transient_error(task_type, est_in, f"Network error: {exc}")
                 raise LLMFuseTrippedError(f"LLM 请求网络异常：{exc}") from exc
@@ -288,7 +401,8 @@ class LLMCore:
             tok_in = int(u.get("prompt_tokens") or est_in)
             tok_out = int(u.get("completion_tokens") or estimate_tokens(clean_text))
             self._consecutive_errors = 0
-            cost = self._log_usage(task_type, tok_in, tok_out, "ok")
+            note_tag = f"ck:{item_key}" if item_key else ""
+            cost = self._log_usage(task_type, tok_in, tok_out, "ok", note_tag)
             return {
                 "text": clean_text,
                 "tok_in": tok_in,

@@ -10,12 +10,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TOKENS_JSON = ROOT / "packages" / "design-tokens" / "tokens.json"
 OUT_DIR = ROOT / "packages" / "design-tokens" / "generated"
+
+_HEX6_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_PALETTE_COLOR_FIELDS = ("accent", "accent2", "ink", "soft", "onAccent", "bgRaised", "card", "cardHi")
+
+
+def validate_palette_hexes(data: dict) -> None:
+    """P2-3: Assert every palette color is strictly 6-digit #RRGGBB to prevent CSS vs ArkTS/Dart alpha inversion."""
+    for p in data.get("palettes") or []:
+        key = p.get("key", "?")
+        for field in _PALETTE_COLOR_FIELDS:
+            val = str(p.get(field) or "")
+            if not _HEX6_RE.match(val):
+                raise ValueError(
+                    f"Palette {key!r}.{field}={val!r} must be 6-digit #RRGGBB (prevents 8-digit #AARRGGBB/#RRGGBBAA mismatch)"
+                )
 
 
 def hex_to_dart(hex_color: str) -> str:
@@ -34,6 +50,7 @@ def hex_to_rgb_tuple(hex_color: str) -> str:
 
 
 def build_css(data: dict) -> str:
+    validate_palette_hexes(data)
     c = data["colors"]
     r = data["radii"]
     s = data["spacing"]

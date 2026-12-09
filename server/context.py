@@ -158,6 +158,24 @@ class AppContext:
         )
         self.prefs_qr = PreferencesAndQRService(self.db, self.auth)
 
+        # Wire unified zero-header bucket-signed public_image_url across all services (P0-3)
+        for svc in (
+            self.vision,
+            self.search_curate,
+            self.shorts,
+            self.query_builder,
+            self.discovery,
+            self.media_exp,
+            self.search_stats_tier,
+        ):
+            setattr(svc, "image_url_fn", self.public_image_url)
+        # Wire scraper + signer into caretaker & search_curate for real jobs (P0-8)
+        setattr(self.caretaker, "scraper", self.scraper)
+        setattr(self.caretaker, "proxy_router", self.proxy_router)
+        setattr(self.caretaker, "assets_dir", settings.assets_dir)
+        setattr(self.search_curate, "scraper", self.scraper)
+        setattr(self.shorts, "sign_media_fn", self.sign_media_urls)
+
     def reload_path_mappings(self) -> None:
         with self.db.catalog_db() as conn:
             rows = conn.execute(
@@ -215,14 +233,46 @@ class AppContext:
     def sign_media_urls(self, item_id: int, source_id: int | None = None) -> dict[str, Any]:
         v = THUMB_ASSET_VERSION
         out: dict[str, Any] = {
-            "thumb_sm": self.signer.signed_url(f"/api/v1/media/thumb/{item_id}?tier=thumb_sm&v={v}"),
-            "thumb_md": self.signer.signed_url(f"/api/v1/media/thumb/{item_id}?tier=thumb_md&v={v}"),
-            "thumb_orig": self.signer.signed_url(f"/api/v1/media/thumb/{item_id}?tier=orig&v={v}"),
+            "thumb_sm": self.signer.signed_image_url(f"/api/v1/media/thumb/{item_id}?tier=thumb_sm&v={v}"),
+            "thumb_md": self.signer.signed_image_url(f"/api/v1/media/thumb/{item_id}?tier=thumb_md&v={v}"),
+            "thumb_orig": self.signer.signed_image_url(f"/api/v1/media/thumb/{item_id}?tier=orig&v={v}"),
         }
         if source_id is not None:
-            out["play_direct"] = self.signer.signed_url(f"/api/v1/media/play/{source_id}?mode=direct")
-            out["play_remux"] = self.signer.signed_url(f"/api/v1/media/play/{source_id}?mode=remux")
+            out["play_direct"] = self.signer.signed_stream_url(f"/api/v1/media/play/{source_id}?mode=direct")
+            out["play_remux"] = self.signer.signed_stream_url(f"/api/v1/media/play/{source_id}?mode=remux")
         return out
+
+    def public_image_url(self, raw_ref: str | None) -> str:
+        """Convert ANY local path, remote URL, or internal media path into a bucket-signed zero-header URL (P0-3)."""
+        raw = (raw_ref or "").strip()
+        if not raw:
+            return ""
+        if "sig=" in raw and "exp=" in raw and raw.startswith("/"):
+            return raw
+        if raw.startswith(("/api/v1/", "/api/user/", "/img")):
+            return self.signer.signed_image_url(raw)
+        from server.media.image_proxy import b64url_encode
+
+        if raw.startswith(("http://", "https://")):
+            return self.signer.signed_image_url(f"/api/v1/media/proxy?b={b64url_encode(raw)}")
+        # Local managed image path: never leak raw disk path in JSON/URL; encode & sign
+        ver = THUMB_ASSET_VERSION
+        try:
+            p = self.resolve_local_media_path(raw)
+            if p.is_file():
+                ver = int(p.stat().st_mtime) or THUMB_ASSET_VERSION
+        except OSError:
+            pass
+        return self.signer.signed_image_url(f"/api/v1/media/asset?p={b64url_encode(raw)}&v={ver}")
+
+    def sign_trailer_urls(self, canonical_key: str, raw_urls: list[str]) -> list[str]:
+        """Return bucket-signed trailer proxy URLs when trailers are enabled (P1-10)."""
+        if not self.settings.trailers_enabled or not raw_urls:
+            return []
+        return [
+            self.signer.signed_stream_url(f"/api/v1/media/trailer/{canonical_key}?i={idx}")
+            for idx in range(len(raw_urls))
+        ]
 
     def run_periodic_maintenance(
         self,

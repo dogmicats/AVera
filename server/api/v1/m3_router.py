@@ -220,12 +220,37 @@ def build_m3_router() -> APIRouter:
     @router.get("/shorts/feed")
     def shorts_feed(
         limit: int = Query(default=10, ge=1, le=30),
+        dur: int = Query(default=15, ge=5, le=60),
         pace: str = Query(default="balanced"),
         seed: int = Query(default=0),
+        allow_cloud: bool = Query(default=False),
+        pool: str = Query(default=""),
+        plib: str = Query(default=""),
+        ptag: str = Query(default=""),
+        pactor: str = Query(default=""),
+        pyear_from: int = Query(default=0),
+        pyear_to: int = Query(default=0),
+        pmin_score: float = Query(default=0.0),
+        pstate: str = Query(default=""),
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.shorts.build_feed(limit=limit, pace=pace, seed=seed, user_id=principal.user_id)
+        return ctx.shorts.build_feed(
+            limit=limit,
+            dur_sec=dur,
+            pace=pace,
+            seed=seed,
+            user_id=principal.user_id,
+            allow_cloud=allow_cloud,
+            pool=pool,
+            plib=plib,
+            ptag=ptag,
+            pactor=pactor,
+            pyear_from=pyear_from,
+            pyear_to=pyear_to,
+            pmin_score=pmin_score,
+            pstate=pstate,
+        )
 
     @router.post("/shorts/feedback")
     def shorts_feedback(
@@ -318,11 +343,162 @@ def build_m3_router() -> APIRouter:
     @router.get("/search/smart")
     def search_smart(
         q: str = Query(default=""),
+        drop_chips: str = Query(default=""),
         limit: int = Query(default=30, ge=1, le=100),
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.search_curate.search_3d(q, limit=limit, user_id=principal.user_id)
+        dropped = [x.strip() for x in drop_chips.split(",") if x.strip()]
+        return ctx.search_curate.search_3d(q, limit=limit, user_id=principal.user_id, drop_chips=dropped)
+
+    @router.post("/search/smart")
+    async def search_smart_post(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        raw_drop = body.get("drop_chips")
+        if isinstance(raw_drop, str):
+            dropped = [x.strip() for x in raw_drop.split(",") if x.strip()]
+        elif isinstance(raw_drop, list):
+            dropped = [str(x).strip() for x in raw_drop if str(x).strip()]
+        else:
+            dropped = []
+        return ctx.search_curate.search_3d(
+            str(body.get("q") or ""),
+            limit=max(1, min(100, int(body.get("limit") or 30))),
+            user_id=principal.user_id,
+            drop_chips=dropped,
+        )
+
+    @router.get("/search/recommendations")
+    def search_recommendations(
+        limit: int = Query(default=12, ge=1, le=30),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.search_recommendations(limit=limit, user_id=principal.user_id)
+
+    @router.get("/ai/plot-tags")
+    def list_ai_plot_tags(
+        limit: int = Query(default=80, ge=1, le=200),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.subtitles.list_plot_tags_summary(limit=limit)
+
+    @router.get("/ai/plot-tags/{tag}/scenes")
+    def list_ai_plot_tag_scenes(
+        tag: str,
+        limit: int = Query(default=40, ge=1, le=100),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.subtitles.list_plot_tag_scenes(tag, limit=limit, sign_fn=ctx.sign_media_urls)
+
+    @router.get("/ai/vision/status")
+    def ai_vision_status(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.vision.vision_status()
+
+    @router.post("/ai/vision/backfill")
+    async def ai_vision_backfill(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        return ctx.vision.start_vision_backfill(
+            limit=int((body or {}).get("limit") or 50),
+            stop=bool((body or {}).get("stop", False)),
+        )
+
+    @router.post("/ai/stills/similar")
+    async def ai_stills_similar(
+        request: Request,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.vision.find_similar_stills(
+            still_url=str((body or {}).get("still_url") or (body or {}).get("url") or ""),
+            canonical_key=str((body or {}).get("canonical_key") or ""),
+            limit=int((body or {}).get("limit") or 12),
+        )
+
+    @router.get("/ai/chapters")
+    def ai_list_chapters_wall(
+        limit: int = Query(default=30, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.subtitles.list_chapter_items(limit=limit, offset=offset, sign_fn=ctx.sign_media_urls)
+
+    @router.post("/ai/chapters/backfill")
+    async def ai_chapters_backfill(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if bool((body or {}).get("stop", False)):
+            return ctx.subtitles.stop_chapters_backfill()
+        return ctx.subtitles.start_chapters_backfill(
+            limit=int((body or {}).get("limit") or 20),
+            force=bool((body or {}).get("force", False)),
+        )
+
+    @router.get("/llm/profiles")
+    def list_llm_profiles(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, "items": ctx.llm.list_profiles()}
+
+    @router.post("/llm/profiles")
+    async def save_llm_profile(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.llm.save_profile(
+                str((body or {}).get("name") or ""),
+                dict(body or {}),
+                activate=bool((body or {}).get("activate", False)),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/llm/profiles/{name}/activate")
+    def activate_llm_profile(
+        name: str,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.llm.activate_profile(name)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.delete("/llm/profiles/{name}")
+    def delete_llm_profile(
+        name: str,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.llm.delete_profile(name)
 
     @router.get("/ai/taste")
     def ai_taste_profile(
@@ -403,6 +579,23 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.search_curate.unfollow_actor(actor_key, user_id=principal.user_id)
+
+    @router.post("/radar/state")
+    async def set_radar_item_state(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_curate.set_radar_state(
+                str((body or {}).get("canonical_key") or ""),
+                str((body or {}).get("state") or ""),
+                actor_key=str((body or {}).get("actor_key") or ""),
+                user_id=principal.user_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/radar/candidates")
     def ingest_radar_candidate(

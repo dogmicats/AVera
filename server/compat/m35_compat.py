@@ -13,7 +13,7 @@ import mimetypes
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote, urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
@@ -55,10 +55,25 @@ def resolve_ck_by_id(ctx: AppContext, item_id: int) -> tuple[int, str]:
 
 
 def require_user_or_cast(request: Request, ctx: AppContext = Depends(get_ctx)) -> AuthPrincipal:
-    """Allow standard auth OR valid `?ct=<32hex>` cast token on read-only cast-safe GET/HEAD paths."""
-    ct = request.query_params.get("ct", "").strip()
-    if ct and request.method.upper() in ("GET", "HEAD") and ctx.search_stats_tier.validate_cast_token(ct):
-        return AuthPrincipal(user_id=1, username="cast", role="viewer", auth_mode="cast", scope="read")
+    """Allow HMAC ?exp=&sig=, valid ?ct=<32hex> cast token, or standard auth on read-only media GET/HEAD paths."""
+    if "token" in request.query_params:
+        raise HTTPException(status_code=401, detail="URL query ?token= authentication is disabled")
+    if request.method.upper() in ("GET", "HEAD"):
+        exp_raw = request.query_params.get("exp", "").strip()
+        sig = request.query_params.get("sig", "").strip()
+        if exp_raw.isdigit() and sig:
+            kept = [
+                (k, v)
+                for k, v in parse_qsl(request.url.query, keep_blank_values=True)
+                if k not in ("exp", "sig")
+            ]
+            res_path = request.url.path + (f"?{urlencode(kept)}" if kept else "")
+            if ctx.signer.verify(res_path, int(exp_raw), sig):
+                return AuthPrincipal(user_id=1, username="signed_media", role="viewer", auth_mode="signed", scope="read")
+            raise HTTPException(status_code=403, detail="Media URL signature expired or invalid")
+        ct = request.query_params.get("ct", "").strip()
+        if ct and ctx.search_stats_tier.validate_cast_token(ct):
+            return AuthPrincipal(user_id=1, username="cast", role="viewer", auth_mode="cast", scope="read")
     return ctx.auth.authenticate_request(request, enforce_csrf=False)
 
 
@@ -133,21 +148,48 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/shorts")
     def compat_shorts(
         limit: int = Query(default=20, ge=1, le=60),
-        dur: int = Query(default=10000, ge=3000, le=30000),
+        dur: int = Query(default=15, ge=5, le=60000),
+        allow_cloud: bool = Query(default=False),
+        pool: str = Query(default=""),
+        plib: str = Query(default=""),
+        ptag: str = Query(default=""),
+        pactor: str = Query(default=""),
+        pyear_from: int = Query(default=0),
+        pyear_to: int = Query(default=0),
+        pmin_score: float = Query(default=0.0),
+        pstate: str = Query(default=""),
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        feed = ctx.shorts.build_feed(limit=limit, user_id=principal.user_id)
+        # Legacy clients use seconds (5..60); if ms >= 1000 is passed, auto-convert to seconds (P0-7)
+        dur_sec = max(5, min(60, int(round(dur / 1000.0)) if dur >= 1000 else int(dur)))
+        feed = ctx.shorts.build_feed(
+            limit=limit,
+            dur_sec=dur_sec,
+            user_id=principal.user_id,
+            allow_cloud=allow_cloud,
+            pool=pool,
+            plib=plib,
+            ptag=ptag,
+            pactor=pactor,
+            pyear_from=pyear_from,
+            pyear_to=pyear_to,
+            pmin_score=pmin_score,
+            pstate=pstate,
+        )
         items = []
         for it in feed.get("items") or []:
             iid = int(it.get("id") or 0)
+            start_sec = int(it.get("start_sec") if it.get("start_sec") is not None else round(int(it.get("start_ms") or 0) / 1000.0))
             items.append({
                 "meta_id": iid,
                 "canonical_key": it.get("canonical_key", ""),
                 "file_id": int(it.get("source_id") or 0),
-                "start": int(it.get("start_ms") or 0),
-                "dur": dur,
-                "cover": ctx.sign_media_urls(iid).get("thumb_md", "") if iid else "",
+                "start": start_sec,
+                "dur": dur_sec,
+                "play_direct": it.get("play_direct", ""),
+                "play_remux": it.get("play_remux", ""),
+                "cover": it.get("cover", ""),
                 "score": 0.8,
                 "skin": 0.0,
                 "scored": 1,
@@ -155,9 +197,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "number": it.get("number", ""),
                 "title": it.get("title", ""),
                 "runtime": int(it.get("runtime_sec") or 0),
-                "poster": ctx.sign_media_urls(iid).get("thumb_md", "") if iid else "",
-                "actor": (it.get("actors") or [""])[0],
-                "actor_img": "",
+                "poster": it.get("poster", ""),
+                "actor": it.get("actor", ""),
+                "actor_id": int(it.get("actor_id") or 0),
+                "actor_img": it.get("actor_img", ""),
                 "actor_id": 0,
             })
         return {"ok": True, "items": items, "pending": 0, "scan_version": 2}
@@ -228,7 +271,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/facets/studio/{fid}/logo")
     def compat_studio_logo_meta(fid: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         nm = ctx.discovery.resolve_facet_name("studio", fid)
-        return {"id": fid, "name": nm, "url": f"/api/user/studio-logo/{fid}"}
+        return {"id": fid, "name": nm, "url": ctx.public_image_url(f"/api/user/studio-logo/{fid}")}
 
     @router.get("/studio-logo/{fid}")
     def compat_studio_logo_bin(fid: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
@@ -242,9 +285,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/facets/{kind}")
     def compat_facets(
         kind: str,
-        sort_by: str = "count",
+        sort_by: str = "",
+        sort: str = "",
         order: str = "desc",
         search: str = "",
+        q: str = "",
         favorite: str = "",
         include_hidden: bool = False,
         rating: str = "",
@@ -257,7 +302,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         fav_flag = True if favorite.lower() in ("1", "true") else (False if favorite.lower() in ("0", "false") else None)
         try:
             return ctx.discovery.list_facets(
-                kind, sort_by=sort_by, order=order, search=search, favorite=fav_flag,
+                kind, sort_by=(sort_by or sort or "count"), order=order, search=(search or q), favorite=fav_flag,
                 include_hidden=include_hidden, rating=rating, offset=offset, limit=limit, seed=seed,
                 user_id=principal.user_id, sign_fn=_sign_fn(ctx),
             )
@@ -326,12 +371,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/actors")
     def compat_actors(
-        offset: int = 0, limit: int = 30, sort_by: str = "count", order: str = "desc",
-        search: str = "", gender: str = "", favorite: bool = False, rating: str = "",
+        offset: int = 0, limit: int = 30, sort_by: str = "", sort: str = "", order: str = "desc",
+        search: str = "", q: str = "", gender: str = "", favorite: bool = False, rating: str = "",
         principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.discovery.list_actors(
-            offset=offset, limit=limit, sort_by=sort_by, order=order, search=search,
+            offset=offset, limit=limit, sort_by=(sort_by or sort or "count"), order=order, search=(search or q),
             gender=gender, favorite=favorite, rating=rating, user_id=principal.user_id, sign_fn=_sign_fn(ctx),
         )
 
@@ -504,7 +549,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return FileResponse(p, media_type=mt, headers={"Cache-Control": "public, max-age=604800"})
 
     @router.get("/tempcover/{item_id}.jpg")
-    def compat_tempcover(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> Response:
+    def compat_tempcover(item_id: int, principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
         _, ck = resolve_ck_by_id(ctx, item_id)
         p = ctx.media_exp.get_temp_cover_path(ck, user_id=principal.user_id)
         if not p:
@@ -516,14 +561,14 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return ctx.media_exp.list_picks(limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
 
     @router.get("/highlights/pick/{file_id}/{ms}.jpg")
-    def compat_hl_pick_img(file_id: int, ms: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> Response:
+    def compat_hl_pick_img(file_id: int, ms: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
         p = ctx.media_exp.picks_dir / str(file_id) / f"{ms}.jpg"
         if not p.is_file():
             raise HTTPException(status_code=404, detail="Pick frame not found")
         return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
 
     @router.get("/highlights/{file_id}/{ms}.jpg")
-    def compat_hl_frame_img(file_id: int, ms: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> Response:
+    def compat_hl_frame_img(file_id: int, ms: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
         p = ctx.media_exp.frames_dir / str(file_id) / f"{ms}.jpg"
         if not p.is_file():
             raise HTTPException(status_code=404, detail="Highlight frame not found")
@@ -538,7 +583,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     async def compat_hl_snap(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
         body = await request.json()
-        return ctx.media_exp.snap_highlight(ck, t_sec=float(body.get("t") or 0), user_id=principal.user_id)
+        if "t" in body and body["t"] is not None:
+            t_sec = float(body["t"])
+        elif "ms" in body and body["ms"] is not None:
+            t_sec = float(body["ms"]) / 1000.0
+        else:
+            t_sec = 0.0
+        return ctx.media_exp.snap_highlight(ck, t_sec=t_sec, user_id=principal.user_id)
 
     @router.put("/highlights/{item_id}/snap/{ms}")
     async def compat_hl_snap_put(item_id: int, ms: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -567,7 +618,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return ctx.media_exp.purge_preview_cache(what=what)
 
     @router.get("/preview/{file_id}/sprite.jpg")
-    def compat_prev_sprite(file_id: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> Response:
+    def compat_prev_sprite(file_id: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
         p = ctx.media_exp.preview_dir / str(file_id) / "sprite.jpg"
         if not p.is_file():
             raise HTTPException(status_code=404, detail="Sprite not generated")
@@ -651,11 +702,15 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.post("/stills/like")
     async def compat_stills_like(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
-        iid = int(body.get("id") or 0)
-        if iid <= 0:
-            raise HTTPException(status_code=400, detail="id 必须为正整数")
-        _, ck = resolve_ck_by_id(ctx, iid)
-        liked = str(body.get("liked", True)).lower() not in ("0", "false", "no")
+        ck = str(body.get("canonical_key") or "").strip()
+        if not ck:
+            raw_id = body.get("id") if body.get("id") is not None else body.get("metadata_id")
+            iid = int(raw_id or 0)
+            if iid <= 0:
+                raise HTTPException(status_code=400, detail="canonical_key 或 id/metadata_id 必填")
+            _, ck = resolve_ck_by_id(ctx, iid)
+        raw_liked = body["liked"] if "liked" in body else body.get("like", True)
+        liked = raw_liked if isinstance(raw_liked, bool) else str(raw_liked).strip().lower() not in ("0", "false", "no", "")
         try:
             return ctx.media_exp.set_still_like(ck, str(body.get("url") or ""), ratio=float(body.get("ratio") or 0), liked=liked, user_id=principal.user_id)
         except ValueError as exc:
@@ -1220,8 +1275,17 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.post("/storage/clean")
     async def compat_storage_clean(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
-        age = body.get("age_days")
-        age_int = int(age) if (age is not None and str(age).strip() != "" and int(age) >= 0) else None
+        raw_age = body.get("age_days") if "age_days" in body else body.get("days")
+        age_int: int | None = None
+        if raw_age is not None and not (isinstance(raw_age, str) and raw_age.strip() == ""):
+            if isinstance(raw_age, bool):
+                raise HTTPException(status_code=400, detail="age_days/days 必须为非负整数")
+            try:
+                age_int = int(raw_age)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="age_days/days 必须为非负整数")
+            if age_int < 0:
+                raise HTTPException(status_code=400, detail="age_days/days 不能为负数")
         try:
             return ctx.search_stats_tier.clean_storage(str(body.get("key") or ""), age_days=age_int)
         except PermissionError as exc:
@@ -1308,3 +1372,78 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/update/manifest")
     def compat_update_manifest(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         return ctx.search_stats_tier.get_update_manifest()
+
+    # --- P1-10: Trailer Compat Endpoints & P1-7 Thin AI Compat Forwarding ---
+
+    @router.get("/trailer/{item_id}")
+    @router.head("/trailer/{item_id}", include_in_schema=False)
+    def compat_trailer_stream(
+        item_id: int,
+        request: Request,
+        i: int = Query(default=0, ge=0),
+        _u: AuthPrincipal = Depends(require_user_or_cast),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return ctx.trailers.stream_trailer(ck, i, request)
+
+    @router.get("/trailers")
+    def compat_trailers_blindbox(
+        limit: int = Query(default=12, ge=1, le=30),
+        _u: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        if not ctx.settings.trailers_enabled:
+            return {"ok": True, "enabled": False, "items": []}
+        import json as _json
+        with ctx.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                "SELECT id, canonical_key, number, title, actors_json, poster_path, trailer_urls_json "
+                "FROM catalog_items WHERE trailer_urls_json != '[]' AND trailer_urls_json != '' "
+                "ORDER BY RANDOM() LIMIT ?",
+                (limit,),
+            ).fetchall()
+        items = []
+        for r in rows:
+            raw_t = [str(u) for u in _json.loads(r["trailer_urls_json"] or "[]") if u]
+            if not raw_t:
+                continue
+            signed = ctx.sign_trailer_urls(str(r["canonical_key"]), raw_t)
+            items.append({
+                "id": int(r["id"]),
+                "canonical_key": str(r["canonical_key"]),
+                "number": str(r["number"]),
+                "title": str(r["title"]),
+                "actors": _json.loads(r["actors_json"] or "[]")[:3],
+                "poster": ctx.sign_media_urls(int(r["id"])).get("thumb_md", "") if r["poster_path"] else "",
+                "url": signed[0] if signed else "",
+                "trailers": signed,
+            })
+        return {"ok": True, "enabled": True, "items": items}
+
+    @router.get("/search/smart")
+    def compat_ai_smart_search(
+        q: str = Query(..., min_length=1),
+        drop_chips: str = Query(default=""),
+        limit: int = Query(default=20, ge=1, le=60),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        dropped = [x.strip() for x in drop_chips.split(",") if x.strip()]
+        return ctx.search_curate.smart_search(q, limit=limit, user_id=principal.user_id, drop_chips=dropped)
+
+    @router.get("/ai/visual-channels")
+    def compat_ai_vchannels(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {"ok": True, "items": ctx.vision.list_visual_channels()}
+
+    @router.get("/ai/contrast-blindbox")
+    def compat_ai_blindbox(limit: int = 12, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.vision.build_contrast_blindbox(limit=limit)
+
+    @router.get("/ai/plot-tags")
+    def compat_ai_plot_tags(limit: int = 80, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.list_plot_tags_summary(limit=limit)
+
+    @router.get("/radar")
+    def compat_ai_radar(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_curate.get_radar_feed(user_id=principal.user_id)

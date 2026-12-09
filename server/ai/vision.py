@@ -113,7 +113,14 @@ class VisionIntelligenceService:
         self._default_ml_model = default_ml_model.strip() or "ViT-B-32"
         self._default_ml_api_key = default_ml_api_key.strip()
         self._transport = transport
+        self.image_url_fn: Any = None
         self._seed_visual_channels()
+
+    def _pub_url(self, raw: str) -> str:
+        s = (raw or "").strip()
+        if not s:
+            return ""
+        return str(self.image_url_fn(s)) if callable(self.image_url_fn) else s
 
     def _seed_visual_channels(self) -> None:
         now = utc_now_iso()
@@ -504,7 +511,7 @@ class VisionIntelligenceService:
                         "actors": actors[:3],
                         "tags": tags[:6],
                         "mood": mood or "rose",
-                        "still_preview": stills[0] if stills else "",
+                        "still_preview": self._pub_url(stills[0]) if stills else "",
                         "still_count": len(stills),
                         "match_score": round(score, 2),
                         "ml_similarity": round(ml_sim, 3) if used_ml else None,
@@ -557,7 +564,7 @@ class VisionIntelligenceService:
                     wardrobe_buckets[w_name].append({
                         "canonical_key": f["canonical_key"],
                         "title": f["title"],
-                        "still_url": stills[0] if stills else "",
+                        "still_url": self._pub_url(stills[0]) if stills else "",
                     })
             film_cards.append({
                 "id": int(f["id"]),
@@ -774,7 +781,208 @@ class VisionIntelligenceService:
                 "title": r["title"],
                 "actor": actor_primary,
                 "aspect_ratio": ar_use,
-                "front": {"kind": f_kind, "url": front_url, "dims": list(f_dims) if f_dims else None},
-                "back": {"kind": "nsfw_still", "url": back_url, "dims": list(b_dims) if b_dims else None},
+                "front": {"kind": f_kind, "url": self._pub_url(front_url), "dims": list(f_dims) if f_dims else None},
+                "back": {"kind": "nsfw_still", "url": self._pub_url(back_url), "dims": list(b_dims) if b_dims else None},
             })
         return {"ok": True, "items": pairs, "total": len(pairs)}
+
+    # ------------------------------------------------------------------
+    # P0-9: Vision Status, Async Local Backfill & Similar-Still Search
+    # ------------------------------------------------------------------
+
+    def vision_status(self) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            emb_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_embeddings").fetchone()[0])
+            attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs").fetchone()[0])
+        with self.db.catalog_db() as cconn:
+            with_stills = int(
+                cconn.execute("SELECT COUNT(*) FROM catalog_items WHERE extrafanart_json != '[]' AND extrafanart_json != ''").fetchone()[0]
+            )
+        ml_cfg = self.get_ml_config(include_secret=False)
+        bf = getattr(self, "_vision_bf_state", None) or {
+            "running": False, "total": 0, "done": 0, "indexed": 0, "skipped_cloud": 0, "errors": 0,
+        }
+        return {
+            "ok": True,
+            "ml_enabled": bool(ml_cfg.get("ml_base_url")),
+            "ml_model": ml_cfg.get("model", ""),
+            "indexed_embeddings": emb_cnt,
+            "indexed_attrs": attr_cnt,
+            "catalog_items_with_stills": with_stills,
+            "backfill": bf,
+        }
+
+    def start_vision_backfill(self, *, limit: int = 50, stop: bool = False) -> dict[str, Any]:
+        import threading
+
+        if stop:
+            ev = getattr(self, "_vision_bf_stop", None)
+            if ev is not None:
+                ev.set()
+            return {"ok": True, "stop_requested": True, **self.vision_status()}
+        if getattr(self, "_vision_bf_running", False):
+            return {"ok": True, "already_running": True, **self.vision_status()}
+
+        self._vision_bf_stop = threading.Event()
+        self._vision_bf_running = True
+        self._vision_bf_state: dict[str, Any] = {
+            "running": True, "total": 0, "done": 0, "indexed": 0, "skipped_cloud": 0, "errors": 0,
+        }
+        lim = max(1, min(500, int(limit or 50)))
+
+        from server.media.cloud_guard import get_cloud_mount_scope
+
+        cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
+        with self.db.catalog_db() as cconn:
+            cloud_item_ids: set[int] = set()
+            if cloud_keys:
+                ph = ",".join("?" * len(cloud_keys))
+                cloud_item_ids = {
+                    int(r[0])
+                    for r in cconn.execute(f"SELECT DISTINCT item_id FROM catalog_sources WHERE library_key IN ({ph})", tuple(cloud_keys))
+                }
+            rows = cconn.execute(
+                "SELECT id, canonical_key, extrafanart_json FROM catalog_items "
+                "WHERE extrafanart_json != '[]' AND extrafanart_json != '' ORDER BY id DESC"
+            ).fetchall()
+
+        targets: list[tuple[str, list[str]]] = []
+        skipped_cloud = 0
+        for r in rows:
+            if int(r["id"]) in cloud_item_ids:
+                skipped_cloud += 1
+                continue
+            stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
+            if stills:
+                targets.append((str(r["canonical_key"]), stills[:6]))
+            if len(targets) >= lim:
+                break
+        self._vision_bf_state["total"] = len(targets)
+        self._vision_bf_state["skipped_cloud"] = skipped_cloud
+
+        def _worker() -> None:
+            try:
+                for ck, stills in targets:
+                    if self._vision_bf_stop.is_set():
+                        break
+                    try:
+                        for idx, su in enumerate(stills):
+                            if self._vision_bf_stop.is_set():
+                                break
+                            # Probe dimensions & index still attr/embedding (local files only unless ML configured)
+                            self.probe_image_dims(su, allow_remote=False)
+                            res = self.index_still(ck, su, still_index=idx)
+                            if res.get("ok"):
+                                self._vision_bf_state["indexed"] += 1
+                    except Exception:
+                        self._vision_bf_state["errors"] += 1
+                    self._vision_bf_state["done"] += 1
+            finally:
+                self._vision_bf_running = False
+                self._vision_bf_state["running"] = False
+
+        threading.Thread(target=_worker, name="avera-vision-backfill", daemon=True).start()
+        return {"ok": True, **self.vision_status()}
+
+    def find_similar_stills(
+        self,
+        *,
+        still_url: str = "",
+        canonical_key: str = "",
+        limit: int = 12,
+    ) -> dict[str, Any]:
+        """Find visually/palette-similar stills across the catalog (P0-9)."""
+        lim = max(1, min(40, int(limit or 12)))
+        target_vec: list[float] | None = None
+        target_tags: set[str] = set()
+        target_mood = ""
+        target_ck = (canonical_key or "").strip()
+
+        def _decode_vec(blob: Any) -> list[float] | None:
+            if not blob:
+                return None
+            if isinstance(blob, (bytes, bytearray)):
+                try:
+                    return [float(x) for x in json.loads(blob.decode("utf-8"))]
+                except Exception:
+                    return None
+            try:
+                return [float(x) for x in json.loads(str(blob))]
+            except Exception:
+                return None
+
+        with self.db.user_db() as uconn:
+            if still_url:
+                er = uconn.execute(
+                    "SELECT canonical_key, vector_blob FROM still_embeddings WHERE still_ref = ? LIMIT 1",
+                    (still_url.strip(),),
+                ).fetchone()
+                if er:
+                    target_ck = target_ck or str(er["canonical_key"])
+                    target_vec = _decode_vec(er["vector_blob"])
+            if target_vec is None and target_ck:
+                er = uconn.execute(
+                    "SELECT vector_blob FROM still_embeddings WHERE canonical_key = ? LIMIT 1",
+                    (target_ck,),
+                ).fetchone()
+                if er:
+                    target_vec = _decode_vec(er["vector_blob"])
+            all_embs = uconn.execute("SELECT canonical_key, still_ref, vector_blob FROM still_embeddings").fetchall()
+            pal_map = {str(r["canonical_key"]): str(r["dominant"] or "") for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes")}
+
+        if target_ck:
+            with self.db.catalog_db() as cconn:
+                tr = cconn.execute("SELECT tags_json FROM catalog_items WHERE canonical_key = ?", (target_ck,)).fetchone()
+                if tr:
+                    target_tags = {str(t).lower() for t in json.loads(tr["tags_json"] or "[]")}
+            target_mood = classify_palette_mood(pal_map.get(target_ck, "")) if pal_map.get(target_ck) else ""
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        if target_vec and len(target_vec) >= 8:
+            for r in all_embs:
+                su = str(r["still_ref"] or "")
+                ck = str(r["canonical_key"] or "")
+                if not su or su == still_url:
+                    continue
+                v = _decode_vec(r["vector_blob"])
+                if not v or len(v) != len(target_vec):
+                    continue
+                dot = sum(a * b for a, b in zip(target_vec, v))
+                na = sum(a * a for a in target_vec) ** 0.5
+                nb = sum(b * b for b in v) ** 0.5
+                sim = dot / (na * nb) if (na > 0 and nb > 0) else 0.0
+                if sim > 0.05:
+                    scored.append((sim, {"canonical_key": ck, "url": self._pub_url(su), "score": round(sim, 4), "mode": "embedding"}))
+
+        if not scored:
+            with self.db.catalog_db() as cconn:
+                rows = cconn.execute(
+                    "SELECT id, canonical_key, number, title, tags_json, extrafanart_json FROM catalog_items "
+                    "WHERE extrafanart_json != '[]' AND extrafanart_json != '' ORDER BY updated_at DESC LIMIT 300"
+                ).fetchall()
+            for r in rows:
+                ck = str(r["canonical_key"])
+                if ck == target_ck:
+                    continue
+                stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
+                if not stills:
+                    continue
+                tags = {str(t).lower() for t in json.loads(r["tags_json"] or "[]")}
+                overlap = len(tags & target_tags) if target_tags else 0
+                mood_match = 1.0 if (target_mood and pal_map.get(ck) and classify_palette_mood(pal_map[ck]) == target_mood) else 0.0
+                sc = overlap * 0.4 + mood_match * 0.5 + (0.1 if not target_tags and not target_mood else 0.0)
+                if sc > 0:
+                    scored.append((
+                        sc,
+                        {
+                            "id": int(r["id"]),
+                            "canonical_key": ck,
+                            "number": str(r["number"]),
+                            "title": str(r["title"]),
+                            "url": self._pub_url(stills[0]),
+                            "score": round(sc, 3),
+                            "mode": "palette_tag_fallback",
+                        },
+                    ))
+        scored.sort(key=lambda x: -x[0])
+        return {"ok": True, "items": [x[1] for x in scored[:lim]], "total": len(scored)}

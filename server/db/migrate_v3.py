@@ -270,6 +270,7 @@ class LegacyMigrationEngine:
         reconciliation: dict[str, dict[str, int]] = {}
         id_to_ck: dict[int, str] = {}
         actor_id_to_name: dict[int, str] = {}
+        facet_id_to_name: dict[tuple[str, int], str] = {}
 
         # Load existing catalog legacy_metadata_id map first
         with self.db.catalog_db() as cconn:
@@ -298,6 +299,24 @@ class LegacyMigrationEngine:
                     for ar in lconn.execute("SELECT id, name FROM actors"):
                         if ar["name"]:
                             actor_id_to_name[int(ar["id"])] = str(ar["name"]).strip()
+                # P1-2: Build (kind, id) -> name map for facet_hidden / facet_rating resolution
+                facet_tables = (
+                    ("tag", ("tags", "tag")),
+                    ("series", ("series",)),
+                    ("studio", ("studios", "studio")),
+                    ("publisher", ("publishers", "publisher")),
+                    ("director", ("directors", "director")),
+                )
+                for fkind, cand_tbls in facet_tables:
+                    for ctbl in cand_tbls:
+                        if ctbl in tbls:
+                            try:
+                                for fr in lconn.execute(f"SELECT id, name FROM {ctbl}"):
+                                    if fr["name"]:
+                                        facet_id_to_name[(fkind, int(fr["id"]))] = str(fr["name"]).strip()
+                            except Exception:
+                                pass
+                            break
 
         def resolve_ck(mid: Any) -> tuple[str, bool]:
             try:
@@ -700,16 +719,24 @@ class LegacyMigrationEngine:
                     if ftbl in tbls:
                         rows = lconn.execute(f"SELECT * FROM {ftbl}").fetchall()
                         for r in rows:
-                            fkey = str(r["facet_id"])
+                            raw_fid = r["facet_id"]
+                            fkind = str(r["kind"] or "")
+                            fkey = str(raw_fid)
+                            try:
+                                resolved_nm = facet_id_to_name.get((fkind, int(raw_fid)))
+                                if resolved_nm:
+                                    fkey = resolved_nm
+                            except (TypeError, ValueError):
+                                pass
                             if ftbl == "facet_hidden":
                                 uconn.execute(
                                     "INSERT OR IGNORE INTO facet_hidden(user_id, kind, facet_key, created_at) VALUES(?,?,?,?)",
-                                    (user_id, r["kind"], fkey, str(r["created_at"] or now)),
+                                    (user_id, fkind, fkey, str(r["created_at"] or now)),
                                 )
                             else:
                                 uconn.execute(
                                     "INSERT OR REPLACE INTO facet_rating(user_id, kind, facet_key, stars, updated_at) VALUES(?,?,?,?,?)",
-                                    (user_id, r["kind"], fkey, int(r["stars"] or 0), str(r["updated_at"] or now)),
+                                    (user_id, fkind, fkey, int(r["stars"] or 0), str(r["updated_at"] or now)),
                                 )
                         rec(ftbl, len(rows), len(rows))
 

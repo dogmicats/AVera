@@ -26,6 +26,14 @@ class ShortsWaveEngine:
         self.db = db
         self.subtitles = subtitles
         self.palettes = palettes
+        self.sign_media_fn: Any = None
+        self.image_url_fn: Any = None
+
+    def _pub_url(self, raw: str) -> str:
+        s = (raw or "").strip()
+        if not s:
+            return ""
+        return str(self.image_url_fn(s)) if callable(self.image_url_fn) else s
 
     def record_feedback(
         self,
@@ -72,56 +80,137 @@ class ShortsWaveEngine:
         self,
         *,
         limit: int = 10,
+        dur_sec: int = 15,
         pace: str = "balanced",
         seed: int = 0,
         user_id: int = 1,
+        allow_cloud: bool = False,
+        pool: str = "",
+        plib: str = "",
+        ptag: str = "",
+        pactor: str = "",
+        pyear_from: int = 0,
+        pyear_to: int = 0,
+        pmin_score: float = 0.0,
+        pstate: str = "",
     ) -> dict[str, Any]:
-        """Build an ordered Shorts clip stream with inline subtitle cues & ambient palette."""
+        """Build an ordered Shorts clip stream with inline subtitle cues, signed media URLs & ambient palette."""
         rng = random.Random(seed or None)
+        clip_dur_sec = max(5, min(60, int(dur_sec or 15)))
+        clip_dur_ms = clip_dur_sec * 1000
         schedule = self._compute_wave_schedule(limit, user_id, pace=pace)
 
-        with self.db.catalog_db() as cconn:
-            # Pull full catalog pool (no hardcoded LIMIT 80 cutoff!) and sample deterministically with rng
-            all_items = [
-                dict(r)
-                for r in cconn.execute(
-                    "SELECT id, canonical_key, number, title, actors_json, runtime_sec, poster_path "
-                    "FROM catalog_items ORDER BY id DESC"
-                ).fetchall()
-            ]
-            if len(all_items) > max(120, limit * 12):
-                items = rng.sample(all_items, max(120, limit * 12))
-            else:
-                items = all_items
-            src_map: dict[int, dict[str, Any]] = {}
-            if items:
-                id_list = [int(it["id"]) for it in items]
-                for i in range(0, len(id_list), 500):
-                    chunk = id_list[i : i + 500]
-                    ph = ",".join("?" for _ in chunk)
-                    for s in cconn.execute(
-                        f"SELECT id, item_id, is_online, version_tags_json FROM catalog_sources "
-                        f"WHERE is_online = 1 AND item_id IN ({ph})",
-                        tuple(chunk),
-                    ).fetchall():
-                        src_map.setdefault(int(s["item_id"]), dict(s))
+        from server.media.cloud_guard import get_cloud_mount_scope
 
-        if not items:
-            return {"ok": True, "items": [], "pace": pace, "show_heat_ui": False}
+        cloud_libs, _cloud_roots = get_cloud_mount_scope(self.db)
+        with self.db.catalog_db() as cconn:
+            src_sql = (
+                "SELECT id, item_id, library_key, is_online, is_strm, version_tags_json, duration_sec "
+                "FROM catalog_sources WHERE is_online = 1"
+            )
+            if not allow_cloud:
+                src_sql += " AND is_strm = 0"
+            src_map: dict[int, dict[str, Any]] = {}
+            lib_filter = {x.strip() for x in (plib or "").split(",") if x.strip()}
+            for s in cconn.execute(src_sql).fetchall():
+                lkey = str(s["library_key"] or "")
+                if not allow_cloud and lkey in cloud_libs:
+                    continue
+                if lib_filter and lkey not in lib_filter:
+                    continue
+                src_map.setdefault(int(s["item_id"]), dict(s))
+
+            if not src_map:
+                return {"ok": True, "items": [], "pace": pace, "show_heat_ui": False}
+
+            all_items: list[dict[str, Any]] = []
+            eligible_ids = list(src_map.keys())
+            for i in range(0, len(eligible_ids), 500):
+                chunk = eligible_ids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                for r in cconn.execute(
+                    f"SELECT id, canonical_key, number, title, actors_json, tags_json, release_date, "
+                    f"scores_json, runtime_sec, poster_path, fanart_path FROM catalog_items WHERE id IN ({ph})",
+                    tuple(chunk),
+                ).fetchall():
+                    all_items.append(dict(r))
+
+            # Build actor name -> (id, avatar_path) map for主演 metadata
+            actor_meta: dict[str, tuple[int, str]] = {}
+            for ar in cconn.execute("SELECT id, canonical_name, avatar_path FROM actors").fetchall():
+                actor_meta[str(ar["canonical_name"])] = (int(ar["id"]), str(ar["avatar_path"] or ""))
 
         with self.db.user_db() as uconn:
             chap_map = {
                 r["canonical_key"]: json.loads(r["chapters_json"] or "[]")
                 for r in uconn.execute("SELECT canonical_key, chapters_json FROM media_chapters WHERE status = 'ok'").fetchall()
             }
+            fav_cks = {str(r["canonical_key"]) for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,))}
+            hist_fin = {
+                str(r["canonical_key"]): bool(r["finished"])
+                for r in uconn.execute("SELECT canonical_key, finished FROM history WHERE user_id = ?", (user_id,))
+            }
+            # Fallback actor gallery photo when actors.avatar_path is empty
+            actor_gallery_first: dict[str, str] = {}
+            for gr in uconn.execute("SELECT actor_key, url FROM actor_gallery WHERE user_id = ? ORDER BY id DESC", (user_id,)):
+                actor_gallery_first.setdefault(str(gr["actor_key"]), str(gr["url"] or ""))
+
+        # Apply optional free-pool filters (aligned with home free-pool)
+        want_tag = (ptag or "").strip().lower()
+        want_actor = (pactor or "").strip().lower()
+        want_state = (pstate or pool or "").strip().lower()
+        filtered_items: list[dict[str, Any]] = []
+        for it in all_items:
+            ck = str(it["canonical_key"])
+            if want_tag:
+                tags_l = [str(t).lower() for t in json.loads(it.get("tags_json") or "[]")]
+                if not any(want_tag in t for t in tags_l):
+                    continue
+            if want_actor:
+                actors_l = [str(a).lower() for a in json.loads(it.get("actors_json") or "[]")]
+                if not any(want_actor in a for a in actors_l):
+                    continue
+            if pyear_from or pyear_to:
+                rel = str(it.get("release_date") or "")
+                yr = int(rel[:4]) if len(rel) >= 4 and rel[:4].isdigit() else 0
+                if pyear_from and yr < int(pyear_from):
+                    continue
+                if pyear_to and (yr == 0 or yr > int(pyear_to)):
+                    continue
+            if pmin_score and float(pmin_score) > 0:
+                sc_obj = json.loads(it.get("scores_json") or "{}")
+                best_sc = max((float(v) for v in sc_obj.values() if isinstance(v, (int, float))), default=0.0)
+                if best_sc < float(pmin_score):
+                    continue
+            if want_state in ("fav", "favorite", "favorites"):
+                if ck not in fav_cks:
+                    continue
+            elif want_state in ("unwatched", "new"):
+                if ck in hist_fin:
+                    continue
+            elif want_state in ("watched", "finished"):
+                if not hist_fin.get(ck):
+                    continue
+            filtered_items.append(it)
+
+        if not filtered_items:
+            return {"ok": True, "items": [], "pace": pace, "show_heat_ui": False}
+
+        if len(filtered_items) > max(120, limit * 12):
+            items = rng.sample(filtered_items, max(120, limit * 12))
+        else:
+            items = filtered_items
 
         pools: dict[int, list[dict[str, Any]]] = {1: [], 2: [], 3: [], 4: []}
         for it in items:
             ck = it["canonical_key"]
             src = src_map.get(int(it["id"]))
-            vtags = json.loads(src["version_tags_json"] or "[]") if src else []
+            if not src:
+                continue
+            vtags = json.loads(src["version_tags_json"] or "[]")
             hardsub = "中字" in vtags
-            runtime_ms = max(180_000, int(it["runtime_sec"] or 3600) * 1000)
+            runtime_sec = int(src.get("duration_sec") or it.get("runtime_sec") or 3600)
+            runtime_ms = max(180_000, runtime_sec * 1000)
             chapters = chap_map.get(ck) or []
 
             if chapters:
@@ -130,11 +219,12 @@ class ShortsWaveEngine:
                         heat = 1 if int(ch.get("idx", 1)) == 1 else 2
                     else:
                         heat = 3 if int(ch.get("start_ms", 0)) < runtime_ms * 0.6 else 4
-                    s_ms = max(0, int(ch.get("quote_ms") or ch.get("start_ms") or 0) - 500)
-                    e_ms = min(runtime_ms, s_ms + 15_000)
+                    s_ms = max(0, min(runtime_ms - clip_dur_ms, int(ch.get("quote_ms") or ch.get("start_ms") or 0) - 500))
+                    e_ms = min(runtime_ms, s_ms + clip_dur_ms)
                     pools[heat].append({
                         "item": it,
-                        "source_id": int(src["id"]) if src else None,
+                        "runtime_sec": runtime_sec,
+                        "source_id": int(src["id"]),
                         "start_ms": s_ms,
                         "end_ms": e_ms,
                         "chapter_title": str(ch.get("title") or ""),
@@ -142,16 +232,18 @@ class ShortsWaveEngine:
                         "heat_internal": heat,
                     })
             else:
-                # Unsubtitled / legacy films cleanly enter Heat 3/4 using segmented 0.05..0.93 sampling
-                for slot_idx, heat in ((0, 3), (1, 4)):
+                # Unsubtitled / legacy films cleanly enter Heat 3/4 using segmented 0.25..0.90 sampling
+                for _slot_idx, heat in ((0, 3), (1, 4)):
                     lo = int(runtime_ms * (0.25 if heat == 3 else 0.58))
                     hi = int(runtime_ms * (0.55 if heat == 3 else 0.90))
-                    s_ms = rng.randint(lo, max(lo + 1000, hi))
+                    hi = min(hi, max(lo, runtime_ms - clip_dur_ms))
+                    s_ms = rng.randint(lo, max(lo, hi))
                     pools[heat].append({
                         "item": it,
-                        "source_id": int(src["id"]) if src else None,
+                        "runtime_sec": runtime_sec,
+                        "source_id": int(src["id"]),
                         "start_ms": s_ms,
-                        "end_ms": min(runtime_ms, s_ms + 15_000),
+                        "end_ms": min(runtime_ms, s_ms + clip_dur_ms),
                         "chapter_title": "",
                         "hardsub": hardsub,
                         "heat_internal": heat,
@@ -167,7 +259,7 @@ class ShortsWaveEngine:
             for cand_h in (target_heat, 3, 4, 2, 1):
                 while pools[cand_h]:
                     cand = pools[cand_h].pop()
-                    sig = (cand["item"]["canonical_key"], cand["start_ms"] // 15000)
+                    sig = (cand["item"]["canonical_key"], cand["start_ms"] // max(1000, clip_dur_ms))
                     if sig not in used_keys:
                         used_keys.add(sig)
                         chosen = cand
@@ -178,6 +270,8 @@ class ShortsWaveEngine:
                 break
 
             it = chosen["item"]
+            iid = int(it["id"])
+            sid = int(chosen["source_id"])
             ck = it["canonical_key"]
             cues_raw, _sha, analysis_only = self.subtitles.load_cues(ck)
             inline_cues: list[dict[str, Any]] = []
@@ -191,14 +285,35 @@ class ShortsWaveEngine:
                         })
 
             pal = self.palettes.get_or_extract(ck)
+            actors = json.loads(it["actors_json"] or "[]")[:3]
+            primary_actor = str(actors[0]) if actors else ""
+            aid, raw_aimg = actor_meta.get(primary_actor, (0, ""))
+            if not raw_aimg and primary_actor:
+                raw_aimg = actor_gallery_first.get(primary_actor, "")
+            media_urls = self.sign_media_fn(iid, sid) if callable(self.sign_media_fn) else {}
+            start_ms = int(chosen["start_ms"])
+            end_ms = int(chosen["end_ms"])
+            dur_ms_actual = max(1000, end_ms - start_ms)
             feed.append({
+                "id": iid,
                 "canonical_key": ck,
                 "number": it["number"],
                 "title": it["title"],
-                "actors": json.loads(it["actors_json"] or "[]")[:3],
-                "source_id": chosen["source_id"],
-                "start_ms": chosen["start_ms"],
-                "end_ms": chosen["end_ms"],
+                "actors": actors,
+                "actor": primary_actor,
+                "actor_id": aid,
+                "actor_img": self._pub_url(raw_aimg) if raw_aimg else "",
+                "runtime_sec": int(chosen["runtime_sec"]),
+                "source_id": sid,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "duration_ms": dur_ms_actual,
+                "start_sec": int(round(start_ms / 1000.0)),
+                "duration_sec": int(round(dur_ms_actual / 1000.0)),
+                "play_direct": media_urls.get("play_direct", ""),
+                "play_remux": media_urls.get("play_remux", ""),
+                "poster": media_urls.get("thumb_md", "") if it.get("poster_path") else "",
+                "cover": self._pub_url(str(it.get("fanart_path") or "")) or media_urls.get("thumb_md", ""),
                 "chapter_title": chosen["chapter_title"],
                 "hardsub": chosen["hardsub"],
                 "cues": inline_cues,

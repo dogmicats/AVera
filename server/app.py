@@ -6,8 +6,9 @@ import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from server.api.v1.m2_router import build_m2_router
@@ -66,12 +67,87 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     )
     app.state.ctx = ctx
 
+    # P0-1: Controlled CORS middleware for Tauri 2 WebView & dev frontends (never '*' with credentials)
+    cors_origins = [o for o in (cfg.cors_allowed_origins or []) if o and o != "*"]
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"],
+            allow_headers=["Authorization", "X-AVera-CSRF", "Content-Type", "Range"],
+            expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "ETag"],
+        )
+
     app.include_router(build_v1_router())
     app.include_router(build_m2_router())
     app.include_router(build_m3_router())
     app.include_router(build_m35_router())
     app.include_router(build_mcp_router())
     app.include_router(build_compat_router())
+
+    # P0-3: Legacy /img compat proxy (accepts ?b= or ?url=; HMAC ?exp=&sig=, ?ct= cast token, or normal auth)
+    @app.get("/img", include_in_schema=False)
+    def serve_img_compat(
+        request: Request,
+        url: str = Query(default=""),
+        b: str = Query(default=""),
+        exp: int = Query(default=0),
+        sig: str = Query(default=""),
+        ct: str = Query(default=""),
+    ) -> Response:
+        from server.media.image_proxy import (
+            b64url_decode,
+            fetch_remote_image_cached,
+            is_allowed_local_image,
+            media_type_for_path,
+        )
+
+        target = ""
+        if b:
+            try:
+                target = b64url_decode(b).strip()
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid base64 image reference")
+            res_path = f"/img?b={b}"
+        else:
+            target = (url or "").strip()
+            res_path = f"/img?url={target}"
+        if not target:
+            raise HTTPException(status_code=400, detail="Missing url or b parameter")
+
+        authorized = False
+        if exp > 0 and sig and ctx.signer.verify(res_path, exp, sig):
+            authorized = True
+        elif ct and ctx.search_stats_tier.validate_cast_token(ct):
+            authorized = True
+        if not authorized:
+            ctx.auth.authenticate_request(request, enforce_csrf=False)
+
+        if target.startswith(("http://", "https://")):
+            try:
+                res = fetch_remote_image_cached(target, ctx)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc))
+            if not res:
+                raise HTTPException(status_code=404, detail="Remote image unavailable")
+            p, mtype = res
+        else:
+            p = ctx.resolve_local_media_path(target)
+            if not is_allowed_local_image(p, ctx):
+                raise HTTPException(status_code=403, detail="Image path outside allowed roots or unsupported type")
+            if not p.is_file():
+                raise HTTPException(status_code=404, detail="Image not found")
+            mtype = media_type_for_path(p)
+        st = p.stat()
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=86400"})
+        return FileResponse(
+            path=p,
+            media_type=mtype,
+            headers={"ETag": etag, "Cache-Control": "private, max-age=86400"},
+        )
 
     tokens_css = REPO_ROOT / "packages" / "design-tokens" / "generated" / "tokens.css"
     logo_png = REPO_ROOT / "packages" / "design-tokens" / "assets" / "avera-icon-1024.png"

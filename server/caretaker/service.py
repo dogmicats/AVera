@@ -198,16 +198,39 @@ class CaretakerService:
         ]
 
     def merge_actor_duplicates(self, source_name: str, target_name: str) -> dict[str, Any]:
-        """Reversible lossless actor merge updating catalog_items.actors_json & aliases_json."""
+        """Reversible lossless actor merge updating catalog_items, item_actors, catalog_fts & user.db actor assets (P1-1)."""
         src = source_name.strip()
         dst = target_name.strip()
         if not src or not dst or src == dst:
             raise ValueError("源演员名与目标演员名无效")
         now = utc_now_iso()
         updated_films = 0
+        migrated_links = 0
+        src_actor_id: int | None = None
         with self.db.catalog_db() as cconn:
+            srow = cconn.execute("SELECT id, aliases_json FROM actors WHERE canonical_name = ?", (src,)).fetchone()
+            src_actor_id = int(srow["id"]) if srow else None
+            src_aliases = set(json.loads(srow["aliases_json"] or "[]")) if srow else set()
+
+            cconn.execute("INSERT OR IGNORE INTO actors(canonical_name, updated_at) VALUES(?,?)", (dst, now))
+            trow = cconn.execute("SELECT id, aliases_json FROM actors WHERE canonical_name = ?", (dst,)).fetchone()
+            dst_actor_id = int(trow["id"]) if trow else 0
+
+            # Migrate item_actors BEFORE deleting src actor (prevents ON DELETE CASCADE loss!)
+            if src_actor_id and dst_actor_id and src_actor_id != dst_actor_id:
+                cur_links = cconn.execute(
+                    "SELECT item_id FROM item_actors WHERE actor_id = ?", (src_actor_id,)
+                ).fetchall()
+                for lr in cur_links:
+                    cconn.execute(
+                        "INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?, ?)",
+                        (int(lr["item_id"]), dst_actor_id),
+                    )
+                    migrated_links += 1
+
             films = cconn.execute(
-                "SELECT id, actors_json FROM catalog_items WHERE actors_json LIKE ?",
+                "SELECT id, canonical_key, number, title, actors_json, tags_json, studio, series, plot "
+                "FROM catalog_items WHERE actors_json LIKE ?",
                 (f'%"{src}"%',),
             ).fetchall()
             for f in films:
@@ -218,18 +241,88 @@ class CaretakerService:
                         "UPDATE catalog_items SET actors_json = ?, updated_at = ? WHERE id = ?",
                         (json.dumps(new_acts, ensure_ascii=False), now, f["id"]),
                     )
+                    if dst_actor_id:
+                        cconn.execute(
+                            "INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?, ?)",
+                            (int(f["id"]), dst_actor_id),
+                        )
+                    # Keep catalog_fts synchronized
+                    tags_txt = " ".join(json.loads(f["tags_json"] or "[]"))
+                    cconn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (int(f["id"]),))
+                    cconn.execute(
+                        "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+                        "VALUES(?,?,?,?,?,?,?,?,?)",
+                        (
+                            int(f["id"]),
+                            f["canonical_key"] or "",
+                            f["number"] or "",
+                            f["title"] or "",
+                            f["plot"] or "",
+                            " ".join(new_acts),
+                            tags_txt,
+                            f["studio"] or "",
+                            f["series"] or "",
+                        ),
+                    )
                     updated_films += 1
-            cconn.execute("INSERT OR IGNORE INTO actors(canonical_name, updated_at) VALUES(?,?)", (dst, now))
-            trow = cconn.execute("SELECT id, aliases_json FROM actors WHERE canonical_name = ?", (dst,)).fetchone()
+
             if trow:
-                aliases = set(json.loads(trow["aliases_json"] or "[]"))
-                aliases.add(src)
+                aliases = set(json.loads(trow["aliases_json"] or "[]")) | src_aliases | {src}
+                aliases.discard(dst)
                 cconn.execute(
                     "UPDATE actors SET aliases_json = ?, updated_at = ? WHERE id = ?",
-                    (json.dumps(sorted(aliases), ensure_ascii=False), now, trow["id"]),
+                    (json.dumps(sorted(aliases), ensure_ascii=False), now, dst_actor_id),
                 )
             cconn.execute("DELETE FROM actors WHERE canonical_name = ?", (src,))
-        return {"ok": True, "merged": src, "into": dst, "updated_films": updated_films}
+
+        # Merge user.db actor-keyed tables (actor_favorites, actor_gallery, actor_photos, radar_follows)
+        old_keys = [src] + ([str(src_actor_id), f"actor:{src_actor_id}"] if src_actor_id else [])
+        ph = ",".join("?" * len(old_keys))
+        with self.db.user_db() as uconn:
+            for r in uconn.execute(
+                f"SELECT user_id, created_at FROM actor_favorites WHERE actor_key IN ({ph})", tuple(old_keys)
+            ).fetchall():
+                uconn.execute(
+                    "INSERT OR IGNORE INTO actor_favorites(user_id, actor_key, created_at) VALUES(?,?,?)",
+                    (int(r["user_id"]), dst, str(r["created_at"] or now)),
+                )
+            uconn.execute(f"DELETE FROM actor_favorites WHERE actor_key IN ({ph})", tuple(old_keys))
+
+            for r in uconn.execute(
+                f"SELECT user_id, url, created_at FROM actor_gallery WHERE actor_key IN ({ph})", tuple(old_keys)
+            ).fetchall():
+                uconn.execute(
+                    "INSERT OR IGNORE INTO actor_gallery(user_id, actor_key, url, created_at) VALUES(?,?,?,?)",
+                    (int(r["user_id"]), dst, str(r["url"]), str(r["created_at"] or now)),
+                )
+            uconn.execute(f"DELETE FROM actor_gallery WHERE actor_key IN ({ph})", tuple(old_keys))
+
+            for r in uconn.execute(
+                f"SELECT kind, file_path, attrs_json, created_at FROM actor_photos WHERE actor_key IN ({ph})",
+                tuple(old_keys),
+            ).fetchall():
+                uconn.execute(
+                    "INSERT OR IGNORE INTO actor_photos(actor_key, kind, file_path, attrs_json, created_at) VALUES(?,?,?,?,?)",
+                    (dst, str(r["kind"] or "sns"), str(r["file_path"]), str(r["attrs_json"] or "{}"), str(r["created_at"] or now)),
+                )
+            uconn.execute(f"DELETE FROM actor_photos WHERE actor_key IN ({ph})", tuple(old_keys))
+
+            for r in uconn.execute(
+                f"SELECT user_id, created_at FROM radar_follows WHERE actor_key IN ({ph})", tuple(old_keys)
+            ).fetchall():
+                uconn.execute(
+                    "INSERT OR IGNORE INTO radar_follows(user_id, actor_key, created_at) VALUES(?,?,?)",
+                    (int(r["user_id"]), dst, str(r["created_at"] or now)),
+                )
+            uconn.execute(f"DELETE FROM radar_follows WHERE actor_key IN ({ph})", tuple(old_keys))
+
+        return {
+            "ok": True,
+            "merged": src,
+            "into": dst,
+            "updated_films": updated_films,
+            "migrated_item_actors": migrated_links,
+        }
 
     def _get_job_cursor(self, job_id: str) -> int:
         with self.db.user_db() as uconn:
@@ -251,7 +344,8 @@ class CaretakerService:
         if job_id == "subtitle_backfill":
             cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
             cursor = self._get_job_cursor(job_id)
-            batch_size = 100
+            batch_size = 50
+            max_online_attempts = 8
             with self.db.catalog_db() as cconn:
                 rows = cconn.execute(
                     "SELECT id, canonical_key FROM catalog_items WHERE id > ? ORDER BY id ASC LIMIT ?",
@@ -265,64 +359,189 @@ class CaretakerService:
                     ).fetchall()
             next_cursor = int(rows[-1]["id"]) if rows else 0
             found_n = 0
+            extracted_n = 0
+            online_matched_n = 0
+            online_attempts = 0
             for r in rows:
                 ck = r["canonical_key"]
                 # Strictly skips cloud_mount libraries (`include_cloud=False`) to prevent CD2/115 QPS spikes
                 subs = self.subtitles.discover_subtitles(ck, include_cloud=False)
                 if subs:
                     found_n += 1
-                    details.append({"canonical_key": ck, "subtitles": len(subs)})
-            affected = found_n
+                    continue
+                # Step 1: Attempt local embedded soft-sub extraction on non-cloud sources
+                try:
+                    ext_res = self.subtitles.extract_embedded_soft_sub(ck)
+                    if ext_res and ext_res.get("ok"):
+                        extracted_n += 1
+                        found_n += 1
+                        details.append({"canonical_key": ck, "action": "extracted_soft_sub"})
+                        continue
+                except Exception:
+                    pass
+                # Step 2: Online dual-source subtitle auto-match (bounded per run)
+                if online_attempts < max_online_attempts:
+                    online_attempts += 1
+                    try:
+                        mres = self.subtitles.auto_match_one(ck)
+                        if mres and mres.get("ok") and mres.get("saved"):
+                            online_matched_n += 1
+                            found_n += 1
+                            details.append({"canonical_key": ck, "action": "online_matched", "provider": mres.get("provider", "")})
+                    except Exception:
+                        pass
+            affected = extracted_n + online_matched_n
             cloud_note = f"（已自动跳过 {len(cloud_keys)} 个网盘挂载库防触发风控）" if cloud_keys else ""
-            summary = f"按游标巡检 {len(rows)} 部影片，已关联可用字幕 {found_n} 部{cloud_note}"
+            summary = (
+                f"巡检 {len(rows)} 部：现有字幕 {found_n} 部 · 新提取内嵌 {extracted_n} 部 · "
+                f"在线补全 {online_matched_n} 部{cloud_note}"
+            )
             stats = {
                 "checked": len(rows),
                 "with_subtitles": found_n,
+                "extracted_soft_sub": extracted_n,
+                "online_matched": online_matched_n,
                 "skipped_cloud_libraries": len(cloud_keys),
                 "cursor_id": next_cursor,
             }
 
         elif job_id == "metadata_enrich":
-            cands = self.translator.scan_candidates(limit=50)
+            scraper = getattr(self, "scraper", None)
+            enriched_n = 0
+            translated_n = 0
             with self.db.catalog_db() as cconn:
+                pending_rows = cconn.execute(
+                    "SELECT ci.id, ci.canonical_key, ci.number FROM item_completeness ic "
+                    "JOIN catalog_items ci ON ci.id = ic.item_id "
+                    "WHERE ic.tier1_json LIKE '%pending_enrich%' OR ic.tier0_status != 'complete' "
+                    "ORDER BY ic.updated_at ASC LIMIT 8"
+                ).fetchall()
                 pending_t1 = int(
                     cconn.execute("SELECT COUNT(*) FROM item_completeness WHERE tier1_json LIKE '%pending_enrich%'").fetchone()[0]
                 )
-            affected = len(cands) + pending_t1
-            summary = f"发现 {pending_t1} 部待补元数据缺口 · {len(cands)} 部待补译日文项"
-            stats = {"pending_enrich": pending_t1, "pending_translate": len(cands)}
-            details = cands[:10]
+            if scraper is not None and pending_rows:
+                for pr in pending_rows:
+                    try:
+                        sres = scraper.scrape_number(str(pr["number"] or pr["canonical_key"]), persist=True)
+                        if sres and sres.get("ok"):
+                            enriched_n += 1
+                            details.append({"canonical_key": pr["canonical_key"], "action": "scraped_enrich"})
+                    except Exception:
+                        pass
+            # Real LLM metadata backfill when configured & allowed
+            cands = self.translator.scan_candidates(limit=10)
+            if cands and self.translator.llm.cfg.base_url.strip() and not self.translator.llm.cfg.paused:
+                try:
+                    bres = self.translator.backfill_batch(limit=min(10, len(cands)), ignore_window=False)
+                    translated_n = int(bres.get("translated") or 0) + int(bres.get("cache_hits") or 0)
+                    if bres.get("details"):
+                        details.extend(bres["details"][:8])
+                except Exception:
+                    pass
+            affected = enriched_n + translated_n
+            summary = (
+                f"实执行补齐元数据 {enriched_n} 部 · 补译落库 {translated_n} 项"
+                f"（剩余待补缺口 {max(0, pending_t1 - enriched_n)} / 待译 {max(0, len(cands) - translated_n)}）"
+            )
+            stats = {
+                "enriched": enriched_n,
+                "translated": translated_n,
+                "pending_enrich": pending_t1,
+                "pending_translate": len(cands),
+            }
 
         elif job_id == "cover_polish":
+            from server.scraper.cropper import smart_crop_poster
+
             cursor = self._get_job_cursor(job_id)
-            batch_size = 100
+            batch_size = 24
+            assets_dir = Path(getattr(self, "assets_dir", self.db.db_dir.parent / "assets"))
+            posters_dir = assets_dir / "posters"
+            posters_dir.mkdir(parents=True, exist_ok=True)
+            proxy_router = getattr(self, "proxy_router", None)
             with self.db.catalog_db() as cconn:
-                # Gap-driven: inspect remote/empty posters first, then advance cursor across full catalog
                 rows = cconn.execute(
-                    "SELECT id, canonical_key, poster_path, locked_fields_json FROM catalog_items "
+                    "SELECT id, canonical_key, poster_path, fanart_path, locked_fields_json FROM catalog_items "
                     "WHERE id > ? ORDER BY CASE WHEN poster_path = '' OR poster_path LIKE 'http%' THEN 0 ELSE 1 END, id ASC LIMIT ?",
                     (cursor, batch_size),
                 ).fetchall()
                 if not rows and cursor > 0:
                     cursor = 0
                     rows = cconn.execute(
-                        "SELECT id, canonical_key, poster_path, locked_fields_json FROM catalog_items "
+                        "SELECT id, canonical_key, poster_path, fanart_path, locked_fields_json FROM catalog_items "
                         "ORDER BY CASE WHEN poster_path = '' OR poster_path LIKE 'http%' THEN 0 ELSE 1 END, id ASC LIMIT ?",
                         (batch_size,),
                     ).fetchall()
             next_cursor = max((int(r["id"]) for r in rows), default=0)
             local_ok = 0
+            polished_n = 0
             needs_polish = 0
             for r in rows:
-                p = str(r["poster_path"] or "")
+                ck = str(r["canonical_key"])
+                p = str(r["poster_path"] or "").strip()
+                fanart = str(r["fanart_path"] or "").strip()
+                locked = set(json.loads(r["locked_fields_json"] or "[]"))
+                if "poster" in locked:
+                    if p:
+                        local_ok += 1
+                    continue
+                if p and not p.startswith(("http://", "https://")) and Path(p).is_file() and "v3_poster_" in Path(p).name:
+                    local_ok += 1
+                    continue
+                # Try cropping local poster/fanart OR downloading remote poster to local v3 crop
+                src_file: Path | None = None
+                temp_dl: Path | None = None
+                cand_local = Path(p) if (p and not p.startswith(("http://", "https://"))) else (
+                    Path(fanart) if (fanart and not fanart.startswith(("http://", "https://"))) else None
+                )
+                if cand_local is not None and cand_local.is_file():
+                    src_file = cand_local
+                else:
+                    remote_u = p if p.startswith(("http://", "https://")) else (fanart if fanart.startswith(("http://", "https://")) else "")
+                    if remote_u:
+                        try:
+                            import httpx as _httpx
+
+                            kw: dict[str, Any] = {"timeout": 10.0, "follow_redirects": True}
+                            if proxy_router is not None:
+                                _ch, px = proxy_router.resolve(remote_u, channel="scraper_proxy")
+                                if px:
+                                    kw["proxy"] = px
+                            with _httpx.Client(**kw) as hc:
+                                resp = hc.get(remote_u, headers={"User-Agent": "AVera/1.0"})
+                                if resp.status_code == 200 and len(resp.content) >= 512:
+                                    temp_dl = posters_dir / f"dl_{ck}.jpg"
+                                    temp_dl.write_bytes(resp.content)
+                                    src_file = temp_dl
+                        except Exception:
+                            src_file = None
+                if src_file is not None and src_file.is_file():
+                    try:
+                        cres = smart_crop_poster(src_file, posters_dir)
+                        out_p = str(cres.get("output_path") or "")
+                        if out_p and Path(out_p).is_file():
+                            with self.db.catalog_db() as cconn:
+                                cconn.execute(
+                                    "UPDATE catalog_items SET poster_path = ?, updated_at = ? WHERE id = ?",
+                                    (out_p, utc_now_iso(), int(r["id"])),
+                                )
+                            polished_n += 1
+                            local_ok += 1
+                            details.append({"canonical_key": ck, "action": "v3_cropped", "poster_path": Path(out_p).name})
+                            continue
+                    except Exception:
+                        pass
+                    finally:
+                        if temp_dl is not None:
+                            temp_dl.unlink(missing_ok=True)
                 if p and not p.startswith(("http://", "https://")) and Path(p).is_file():
                     local_ok += 1
                 else:
                     needs_polish += 1
-                    details.append({"canonical_key": r["canonical_key"], "status": "missing_local_crop"})
-            affected = local_ok
-            summary = f"本批巡检 {len(rows)} 部：已就绪高清本地竖版海报 {local_ok} 张，待补本地精修 {needs_polish} 张"
-            stats = {"local_ok": local_ok, "needs_polish": needs_polish, "cursor_id": next_cursor}
+                    details.append({"canonical_key": ck, "status": "missing_local_crop"})
+            affected = polished_n
+            summary = f"本批巡检 {len(rows)} 部：新精修落盘 {polished_n} 张 · 已就绪本地海报 {local_ok} 张 · 待补 {needs_polish} 张"
+            stats = {"polished": polished_n, "local_ok": local_ok, "needs_polish": needs_polish, "cursor_id": next_cursor}
 
         elif job_id == "actor_dedupe":
             cands = self.scan_actor_dedupe_candidates()

@@ -1,0 +1,277 @@
+"""Unified public image proxy, SSRF guard, anti-hotlink Referer & allowed local asset checks."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import ipaddress
+import json
+import socket
+import urllib.parse
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import httpx
+
+if TYPE_CHECKING:
+    from server.context import AppContext
+
+ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}
+MAX_REMOTE_IMAGE_BYTES = 12 * 1024 * 1024  # 12 MiB
+DEFAULT_PROXY_CACHE_MAX_MB = 512
+
+_REFERER_RULES: tuple[tuple[str, str], ...] = (
+    ("dmm.co.jp", "https://www.dmm.co.jp/"),
+    ("fanza", "https://www.dmm.co.jp/"),
+    ("javbus", "https://www.javbus.com/"),
+    ("javdb", "https://javdb.com/"),
+    ("jdbstatic", "https://javdb.com/"),
+    ("giga-web.jp", "https://www.giga-web.jp/"),
+    ("mgstage.com", "https://www.mgstage.com/"),
+    ("prestige-av.com", "https://www.prestige-av.com/"),
+    ("sod.co.jp", "https://ec.sod.co.jp/"),
+    ("r18.dev", "https://r18.dev/"),
+)
+
+
+def b64url_encode(raw: str) -> str:
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def b64url_decode(encoded: str) -> str:
+    s = (encoded or "").strip()
+    if not s:
+        return ""
+    pad = "=" * ((4 - len(s) % 4) % 4)
+    return base64.urlsafe_b64decode((s + pad).encode("ascii")).decode("utf-8")
+
+
+def referer_for_url(url: str) -> str:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    for needle, ref in _REFERER_RULES:
+        if needle in host:
+            return ref
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}/"
+    return ""
+
+
+def _ip_is_forbidden(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def is_safe_public_url(
+    url: str,
+    *,
+    allowed_internal_bases: tuple[str, ...] = (),
+) -> tuple[bool, str]:
+    """Validate an external HTTP(S) URL against SSRF (blocks loopback/private/link-local/metadata IPs)."""
+    raw = (url or "").strip()
+    if not raw:
+        return False, "Empty URL"
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        return False, "Only http/https schemes are allowed"
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "Missing URL host"
+    # Allow explicitly configured Emby/Jellyfin library servers on LAN
+    for base in allowed_internal_bases:
+        b = (base or "").strip().rstrip("/")
+        if b and (raw == b or raw.startswith(b + "/")):
+            return True, "allowed_library_origin"
+    if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".lan", ".internal")):
+        return False, f"Forbidden internal hostname: {host}"
+    # Literal IP check
+    try:
+        ip = ipaddress.ip_address(host)
+        if _ip_is_forbidden(str(ip)):
+            return False, f"Forbidden internal IP: {host}"
+        return True, "ok"
+    except ValueError:
+        pass
+    # DNS resolution check (all returned A/AAAA records must be public)
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError:
+        # If DNS fails locally (e.g. only resolvable via upstream proxy), still block known bad hostnames
+        return True, "dns_deferred_to_proxy"
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and _ip_is_forbidden(str(sockaddr[0])):
+            return False, f"Hostname {host} resolves to forbidden IP {sockaddr[0]}"
+    return True, "ok"
+
+
+def configured_emby_bases(ctx: AppContext) -> list[tuple[str, str]]:
+    """Return list of (base_url, api_key) for configured Emby/Jellyfin libraries."""
+    out: list[tuple[str, str]] = []
+    with ctx.db.catalog_db() as cconn:
+        for lib in cconn.execute(
+            "SELECT provider, root_path, config_json FROM libraries WHERE provider IN ('emby', 'jellyfin')"
+        ).fetchall():
+            cfg = json.loads(lib["config_json"] or "{}")
+            base = str(cfg.get("base_url") or lib["root_path"] or "").rstrip("/")
+            if base:
+                out.append((base, str(cfg.get("api_key") or "").strip()))
+    return out
+
+
+def is_allowed_local_image(img_path: Path, ctx: AppContext) -> bool:
+    """Strictly verify img_path has an image extension and lies inside assets_dir or a registered library/mapping root."""
+    if img_path.suffix.lower() not in ALLOWED_IMAGE_EXTS:
+        return False
+    try:
+        resolved = img_path.resolve()
+    except OSError:
+        return False
+    allowed_roots: list[Path] = [ctx.settings.assets_dir]
+    with ctx.db.catalog_db() as cconn:
+        for r in cconn.execute("SELECT root_path FROM libraries WHERE root_path != ''").fetchall():
+            allowed_roots.append(Path(ctx.path_mapper.to_local(str(r["root_path"]))))
+        for r in cconn.execute("SELECT target_prefix FROM path_mappings WHERE target_prefix != ''").fetchall():
+            allowed_roots.append(Path(str(r["target_prefix"])))
+    for root in allowed_roots:
+        try:
+            rr = root.resolve()
+        except OSError:
+            continue
+        if resolved == rr or rr in resolved.parents:
+            return True
+    return False
+
+
+def _enforce_proxy_cache_cap(cache_dir: Path, max_mb: int = DEFAULT_PROXY_CACHE_MAX_MB) -> None:
+    limit_bytes = max(32, int(max_mb)) * 1024 * 1024
+    try:
+        files = [p for p in cache_dir.iterdir() if p.is_file() and not p.name.endswith(".tmp")]
+    except OSError:
+        return
+    total = sum(p.stat().st_size for p in files if p.exists())
+    if total <= limit_bytes:
+        return
+    files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0)
+    for p in files:
+        if total <= int(limit_bytes * 0.85):
+            break
+        try:
+            sz = p.stat().st_size
+            p.unlink(missing_ok=True)
+            total -= sz
+        except OSError:
+            continue
+
+
+def media_type_for_path(p: Path) -> str:
+    ext = p.suffix.lower()
+    return {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".bmp": "image/bmp",
+        ".avif": "image/avif",
+    }.get(ext, "image/jpeg")
+
+
+def fetch_remote_image_cached(
+    url: str,
+    ctx: AppContext,
+    *,
+    max_bytes: int = MAX_REMOTE_IMAGE_BYTES,
+    cache_max_mb: int = DEFAULT_PROXY_CACHE_MAX_MB,
+) -> tuple[Path, str] | None:
+    """Safely fetch a remote image via ProxyRouter with SSRF protection, Referer & bounded disk cache."""
+    emby_bases = configured_emby_bases(ctx)
+    allowed_bases = tuple(b for b, _k in emby_bases)
+    ok, _reason = is_safe_public_url(url, allowed_internal_bases=allowed_bases)
+    if not ok:
+        raise PermissionError(f"Blocked unsafe remote image URL: {_reason}")
+
+    cache_dir = ctx.settings.assets_dir / "img_proxy_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+    for ext in (".jpg", ".webp", ".png", ".gif", ".avif"):
+        cand = cache_dir / f"p_{digest}{ext}"
+        if cand.is_file() and cand.stat().st_size > 32:
+            return cand, media_type_for_path(cand)
+
+    headers: dict[str, str] = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    channel = "scraper_proxy"
+    for base, api_key in emby_bases:
+        if url.startswith(base):
+            if api_key:
+                headers["X-Emby-Token"] = api_key
+            channel = "local_direct"
+            break
+    if channel != "local_direct":
+        ref = referer_for_url(url)
+        if ref:
+            headers["Referer"] = ref
+
+    current_url = url
+    for _hop in range(4):
+        _ch, proxy = ctx.proxy_router.resolve(current_url, channel=channel)
+        client_kwargs: dict[str, Any] = {"timeout": 15.0, "follow_redirects": False}
+        if proxy:
+            client_kwargs["proxy"] = proxy
+        try:
+            with httpx.Client(**client_kwargs) as client:
+                with client.stream("GET", current_url, headers=headers) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location", "").strip()
+                        if not loc:
+                            return None
+                        nxt = urllib.parse.urljoin(current_url, loc)
+                        ok_hop, reason_hop = is_safe_public_url(nxt, allowed_internal_bases=allowed_bases)
+                        if not ok_hop:
+                            raise PermissionError(f"Blocked unsafe redirect target: {reason_hop}")
+                        current_url = nxt
+                        continue
+                    if resp.status_code != 200:
+                        return None
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes():
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            return None
+                    if len(buf) < 32:
+                        return None
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "png" in ctype or buf[:8] == b"\x89PNG\r\n\x1a\n":
+                        ext = ".png"
+                    elif "webp" in ctype or buf[:4] == b"RIFF":
+                        ext = ".webp"
+                    elif "gif" in ctype or buf[:4] == b"GIF8":
+                        ext = ".gif"
+                    elif "avif" in ctype:
+                        ext = ".avif"
+                    else:
+                        ext = ".jpg"
+                    out_path = cache_dir / f"p_{digest}{ext}"
+                    tmp = out_path.with_suffix(".tmp")
+                    tmp.write_bytes(bytes(buf))
+                    tmp.replace(out_path)
+                    _enforce_proxy_cache_cap(cache_dir, max_mb=cache_max_mb)
+                    return out_path, media_type_for_path(out_path)
+        except PermissionError:
+            raise
+        except Exception:
+            return None
+    return None

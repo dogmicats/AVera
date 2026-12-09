@@ -9,16 +9,36 @@ import string
 from typing import Any
 
 from server.auth import AuthService
+from server.config import REPO_ROOT
 from server.db.connection import DatabaseManager, utc_now_iso
+
+
+def load_official_theme_keys() -> tuple[tuple[str, ...], str]:
+    """Dynamically load official theme keys & defaultTheme from packages/design-tokens/tokens.json (P0-6)."""
+    fallback = ("rose", "violet", "indigo", "teal", "mint", "amber", "coral", "graphite")
+    tokens_file = REPO_ROOT / "packages" / "design-tokens" / "tokens.json"
+    try:
+        data = json.loads(tokens_file.read_text(encoding="utf-8"))
+        keys = tuple(str(p["key"]).strip().lower() for p in (data.get("palettes") or []) if p.get("key"))
+        default_th = str(data.get("defaultTheme") or "rose").strip().lower()
+        if keys:
+            return keys, (default_th if default_th in keys else keys[0])
+    except Exception:
+        pass
+    return fallback, "rose"
+
+
+OFFICIAL_THEME_KEYS, DEFAULT_THEME_KEY = load_official_theme_keys()
 
 DEFAULT_USER_PREFERENCES: dict[str, Any] = {
     "card_title_fields": ["number", "title", "actors"],  # DESIGN_UI_RULES.md §2.1 default
     "card_title_separator": " · ",
-    "theme": "rose",
+    "theme": DEFAULT_THEME_KEY,
     "home_modules": ["hero", "continue", "banners", "libraries", "recommend"],
     "daily_preset": "balanced",
     "explore_ratio": 0.25,
-    "grid_columns": 4,
+    "grid_columns": 3,
+    "still_columns": 2,
 }
 
 _QR_ALPHABET = string.ascii_uppercase + string.digits
@@ -56,7 +76,17 @@ class PreferencesAndQRService:
 
     def update_preferences(self, patch: dict[str, Any], user_id: int = 1) -> dict[str, Any]:
         cur = self.get_preferences(user_id=user_id)["preferences"]
-        allowed_title_fields = {"number", "title", "original_title", "actors", "release", "studio"}
+        allowed_title_fields = {
+            "number",
+            "title",
+            "original_title",
+            "actors",
+            "release",
+            "release_date",
+            "year",
+            "studio",
+            "series",
+        }
         if "card_title_fields" in patch and isinstance(patch["card_title_fields"], list):
             cleaned = [str(f) for f in patch["card_title_fields"] if str(f) in allowed_title_fields]
             if cleaned:
@@ -64,17 +94,19 @@ class PreferencesAndQRService:
         if "card_title_separator" in patch:
             cur["card_title_separator"] = str(patch["card_title_separator"] or " · ")[:8]
         if "theme" in patch:
-            th = str(patch["theme"] or "rose").strip().lower()
-            if th in ("rose", "dusk", "ocean", "teal", "moss", "amber", "terracotta", "silver"):
-                cur["theme"] = th
+            th = str(patch["theme"] or DEFAULT_THEME_KEY).strip().lower()
+            valid_keys, default_th = load_official_theme_keys()
+            cur["theme"] = th if th in valid_keys else default_th
         if "home_modules" in patch and isinstance(patch["home_modules"], list):
             cur["home_modules"] = [str(m)[:32] for m in patch["home_modules"][:12] if str(m).strip()]
         if "daily_preset" in patch and str(patch["daily_preset"]) in ("taste", "balanced", "explore"):
             cur["daily_preset"] = str(patch["daily_preset"])
         if "explore_ratio" in patch and patch["explore_ratio"] is not None:
             cur["explore_ratio"] = round(max(0.0, min(0.5, float(patch["explore_ratio"]))), 3)
-        if "grid_columns" in patch:
-            cur["grid_columns"] = max(2, min(8, int(patch["grid_columns"] or 4)))
+        if "grid_columns" in patch and patch["grid_columns"] is not None:
+            cur["grid_columns"] = max(2, min(4, int(patch["grid_columns"])))
+        if "still_columns" in patch and patch["still_columns"] is not None:
+            cur["still_columns"] = max(1, min(4, int(patch["still_columns"])))
         # Allow extensible client-safe UI keys prefixed with `ui_`
         for k, v in patch.items():
             if isinstance(k, str) and k.startswith("ui_") and len(k) <= 40:

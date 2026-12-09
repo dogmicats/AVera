@@ -174,6 +174,13 @@ class MediaExperienceDomainService:
             d.mkdir(parents=True, exist_ok=True)
         self.vision = vision
         self.play_cache = play_cache
+        self.image_url_fn: Callable[[str], str] | None = None
+
+    def _pub_url(self, raw: str) -> str:
+        s = (raw or "").strip()
+        if not s:
+            return ""
+        return str(self.image_url_fn(s)) if callable(self.image_url_fn) else s
 
     def _save_photo(self, blob: bytes, ext: str) -> str:
         digest = hashlib.sha1(blob).hexdigest()
@@ -281,7 +288,7 @@ class MediaExperienceDomainService:
                 if not fp.is_file() and not is_cloud:
                     self._extract_frame(Path(src["file_path"]), ms, fp, width=320)
                 if fp.is_file():
-                    items.append({"t": round(ms / 1000.0, 1), "ms": ms, "url": f"/api/user/highlights/{fid}/{ms}.jpg", "picked": False})
+                    items.append({"t": round(ms / 1000.0, 1), "ms": ms, "url": self._pub_url(f"/api/user/highlights/{fid}/{ms}.jpg"), "picked": False})
                 else:
                     pending += 1
 
@@ -301,7 +308,7 @@ class MediaExperienceDomainService:
                 items.append({
                     "t": round(pms / 1000.0, 1),
                     "ms": pms,
-                    "url": f"/api/user/highlights/pick/{pfid}/{pms}.jpg",
+                    "url": self._pub_url(f"/api/user/highlights/pick/{pfid}/{pms}.jpg"),
                     "picked": True,
                 })
         items.sort(key=lambda x: x["ms"])
@@ -362,7 +369,7 @@ class MediaExperienceDomainService:
             "file_key": f"f{fid}",
             "t": round(ms / 1000.0, 1),
             "ms": ms,
-            "url": url,
+            "url": self._pub_url(url),
             "picked": True,
             "still": bool(strong),
             "luma": luma,
@@ -447,7 +454,7 @@ class MediaExperienceDomainService:
                 "t": round(int(r["ms"]) / 1000.0, 1),
                 "still": bool(r["strong"]),
                 "created_at": str(r["created_at"]),
-                "url": f"/api/user/highlights/pick/{int(r['file_id'])}/{int(r['ms'])}.jpg",
+                "url": self._pub_url(f"/api/user/highlights/pick/{int(r['file_id'])}/{int(r['ms'])}.jpg"),
                 "number": str(m.get("number") or ck),
                 "title": str(m.get("title") or ""),
                 "poster": sign_fn(iid).get("thumb_md", "") if (sign_fn and iid and m.get("poster_path")) else "",
@@ -465,7 +472,7 @@ class MediaExperienceDomainService:
             try:
                 cached = json.loads(meta_p.read_text(encoding="utf-8"))
                 if int(cached.get("v") or 0) == PREVIEW_VERSION:
-                    cached["url"] = f"/api/user/preview/{fid}/sprite.jpg?v={PREVIEW_VERSION}"
+                    cached["url"] = self._pub_url(f"/api/user/preview/{fid}/sprite.jpg?v={PREVIEW_VERSION}")
                     return {"ok": True, **cached}
             except Exception:
                 pass
@@ -864,7 +871,7 @@ class MediaExperienceDomainService:
                     u = urls[round_no]
                     dims = self.vision.probe_image_dims(u, allow_remote=False)
                     ratio = round(dims[0] / float(dims[1]), 3) if (dims and dims[1] > 0) else 0.0
-                    items.append({"id": iid, "number": num, "url": u, "ratio": ratio})
+                    items.append({"id": iid, "number": num, "url": self._pub_url(u), "ratio": ratio})
             if len(items) >= lim:
                 break
         return {"scope": scope, "id": scope_id, "items": items, "candidates": len(lanes)}
@@ -908,7 +915,7 @@ class MediaExperienceDomainService:
                 "canonical_key": ck,
                 "number": str(m.get("number") or ck),
                 "title": str(m.get("title") or ""),
-                "url": str(r["url"]),
+                "url": self._pub_url(str(r["url"])),
                 "ratio": round(float(r["ratio"] or 0.0), 3),
                 "created_at": str(r["created_at"]),
             })
@@ -975,7 +982,7 @@ class MediaExperienceDomainService:
                     "UPDATE catalog_items SET locked_fields_json = ?, updated_at = ? WHERE id = ?",
                     (json.dumps(sorted(locks)), now, row["id"]),
                 )
-        return {"canonical_key": canonical_key, "url": url, "wide": wide_url}
+        return {"canonical_key": canonical_key, "url": self._pub_url(url), "wide": self._pub_url(wide_url)}
 
     def delete_item_cover(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
         with self.db.user_db() as uconn:
@@ -1005,7 +1012,12 @@ class MediaExperienceDomainService:
                 "SELECT url, wide FROM cover_override WHERE user_id = ? AND kind = ? AND key = ?",
                 (user_id, kind, key),
             ).fetchone()
-        return {"kind": kind, "key": key, "url": str(row["url"]) if row else "", "wide": str(row["wide"]) if row else ""}
+        return {
+            "kind": kind,
+            "key": key,
+            "url": self._pub_url(str(row["url"])) if row else "",
+            "wide": self._pub_url(str(row["wide"])) if row else "",
+        }
 
     def upload_cover_any(self, kind: str, key: str, data: str, ext: str = "", *, user_id: int = 1) -> dict[str, Any]:
         if kind not in COVER_KINDS:
@@ -1026,7 +1038,7 @@ class MediaExperienceDomainService:
                 "ON CONFLICT(user_id, kind, key) DO UPDATE SET url=excluded.url, wide=excluded.wide, updated_at=excluded.updated_at",
                 (user_id, kind, key, url, wide_url, utc_now_iso()),
             )
-        return {"kind": kind, "key": key, "url": url, "wide": wide_url}
+        return {"kind": kind, "key": key, "url": self._pub_url(url), "wide": self._pub_url(wide_url)}
 
     def delete_cover_any(self, kind: str, key: str, *, user_id: int = 1) -> dict[str, Any]:
         if kind not in COVER_KINDS:

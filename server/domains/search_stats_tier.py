@@ -138,7 +138,78 @@ class SearchStatsTierService:
         self.play_cache = play_cache
         self._pinyin_map: dict[str, tuple[str, str]] = {}
         self._builtin_aliases: list[tuple[str, str, str]] = []
+        self.image_url_fn: Callable[[str], str] | None = None
+        self._suggest_sig: tuple[Any, ...] | None = None
+        self._suggest_cache: dict[str, Any] | None = None
         self._load_dictionaries()
+
+    def _pub_url(self, raw: str) -> str:
+        s = (raw or "").strip()
+        if not s:
+            return ""
+        return str(self.image_url_fn(s)) if callable(self.image_url_fn) else s
+
+    def _suggest_snapshot(self) -> dict[str, Any]:
+        """P2-1: Version-stamped lightweight suggest index avoiding repeated full-table SQL scans."""
+        with self.db.catalog_db() as cconn:
+            s1 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),''), COALESCE(MAX(id),0) FROM catalog_items").fetchone()
+            s2 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM actors").fetchone()
+            sig = (int(s1[0]), str(s1[1]), int(s1[2]), int(s2[0]), str(s2[1]))
+            if self._suggest_sig == sig and self._suggest_cache is not None:
+                return self._suggest_cache
+
+            films: list[dict[str, Any]] = []
+            counts_by_kind: dict[str, Counter[str]] = {
+                "actor": Counter(),
+                "tag": Counter(),
+                "series": Counter(),
+                "studio": Counter(),
+                "director": Counter(),
+            }
+            for r in cconn.execute(
+                "SELECT id, canonical_key, number, title, release_date, poster_path, "
+                "actors_json, tags_json, series, studio, director "
+                "FROM catalog_items ORDER BY release_date DESC, id DESC"
+            ).fetchall():
+                acts = json.loads(r["actors_json"] or "[]")
+                tags = json.loads(r["tags_json"] or "[]")
+                for a in acts:
+                    if a:
+                        counts_by_kind["actor"][str(a)] += 1
+                for t in tags:
+                    if t:
+                        counts_by_kind["tag"][str(t)] += 1
+                for col in ("series", "studio", "director"):
+                    v = str(r[col] or "").strip()
+                    if v:
+                        counts_by_kind[col][v] += 1
+                num_u = str(r["number"] or "").upper()
+                films.append({
+                    "id": int(r["id"]),
+                    "canonical_key": str(r["canonical_key"]),
+                    "number": str(r["number"] or r["canonical_key"]),
+                    "num_c": num_u.replace("-", ""),
+                    "title": str(r["title"] or ""),
+                    "title_l": norm_query(str(r["title"] or "")).lower(),
+                    "actors_l": norm_query(" ".join(str(x) for x in acts)).lower(),
+                    "series_l": norm_query(str(r["series"] or "")).lower(),
+                    "studio_l": norm_query(str(r["studio"] or "")).lower(),
+                    "tags_l": norm_query(" ".join(str(x) for x in tags)).lower(),
+                    "release": str(r["release_date"] or ""),
+                    "has_poster": bool(r["poster_path"]),
+                })
+            # P1-11: Real actors primary key, gender & avatar_path map
+            actors_by_name: dict[str, dict[str, Any]] = {}
+            for ar in cconn.execute("SELECT id, canonical_name, gender, avatar_path FROM actors").fetchall():
+                actors_by_name[str(ar["canonical_name"])] = {
+                    "id": int(ar["id"]),
+                    "gender": str(ar["gender"] or ""),
+                    "avatar_path": str(ar["avatar_path"] or ""),
+                }
+        snap = {"films": films, "counts": counts_by_kind, "actors_by_name": actors_by_name}
+        self._suggest_sig = sig
+        self._suggest_cache = snap
+        return snap
 
     def _load_dictionaries(self) -> None:
         for cols in _load_tsv_dict("pinyin.tsv"):
@@ -260,89 +331,86 @@ class SearchStatsTierService:
         items_out: list[dict[str, Any]] = []
         totals: dict[str, int] = {}
 
-        with self.db.catalog_db() as cconn:
-            if "film" in kinds:
-                film_lim = 14 if kinds == ["film"] else 10
-                seen_ids: set[int] = set()
-                film_hits: list[dict[str, Any]] = []
-                all_films = cconn.execute("SELECT * FROM catalog_items ORDER BY release_date DESC, id DESC").fetchall()
-                alias_kw = [t.lower() for _, _, t in alias_targets] + [p.lower() for p in py_names]
+        snap = self._suggest_snapshot()
+        all_films = snap["films"]
+        counts_by_kind = snap["counts"]
+        actors_by_name = snap["actors_by_name"]
 
-                for tier in (1, 2, 3):
-                    for r in all_films:
-                        iid = int(r["id"])
-                        if iid in seen_ids:
-                            continue
-                        num_u = str(r["number"] or "").upper()
-                        num_c = num_u.replace("-", "")
-                        title_l = norm_query(str(r["title"] or "")).lower()
-                        actors_l = norm_query(str(r["actors_json"] or "")).lower()
-                        series_l = norm_query(str(r["series"] or "")).lower()
-                        studio_l = norm_query(str(r["studio"] or "")).lower()
-                        tags_l = norm_query(str(r["tags_json"] or "")).lower()
-                        hit = False
-                        if tier == 1:
-                            hit = (bool(compact) and num_c.startswith(compact)) or title_l.startswith(q_low)
-                        elif tier == 2:
-                            hit = (bool(compact) and compact in num_c) or (q_low in title_l) or (q_low in actors_l)
-                        else:
-                            hit = (
-                                q_low in series_l
-                                or q_low in studio_l
-                                or q_low in tags_l
-                                or any(ak in f"{title_l} {actors_l} {tags_l} {series_l}" for ak in alias_kw)
-                            )
-                        if hit:
-                            seen_ids.add(iid)
-                            urls = sign_fn(iid) if sign_fn else {}
-                            film_hits.append({
-                                "id": iid,
-                                "canonical_key": str(r["canonical_key"]),
-                                "number": str(r["number"] or r["canonical_key"]),
-                                "title": str(r["title"] or ""),
-                                "release": str(r["release_date"] or ""),
-                                "poster": urls.get("thumb_sm", "") if r["poster_path"] else "",
-                                "tier": tier,
-                                "type": "film",
-                            })
-                            if len(film_hits) >= film_lim:
-                                break
-                    if len(film_hits) >= film_lim:
-                        break
-                totals["film"] = len(film_hits)
-                items_out.extend(film_hits)
+        if "film" in kinds:
+            film_lim = 14 if kinds == ["film"] else 10
+            seen_ids: set[int] = set()
+            film_hits: list[dict[str, Any]] = []
+            alias_kw = [t.lower() for _, _, t in alias_targets] + [p.lower() for p in py_names]
 
-            # Entity suggestions
-            for ekind in [k for k in kinds if k != "film"]:
-                ent_counts: Counter[str] = Counter()
-                if ekind == "actor":
-                    for r in cconn.execute("SELECT actors_json FROM catalog_items"):
-                        for a in json.loads(r["actors_json"] or "[]"):
-                            ent_counts[str(a)] += 1
-                elif ekind == "tag":
-                    for r in cconn.execute("SELECT tags_json FROM catalog_items"):
-                        for t in json.loads(r["tags_json"] or "[]"):
-                            ent_counts[str(t)] += 1
-                else:
-                    for r in cconn.execute(f"SELECT {ekind} AS v FROM catalog_items WHERE {ekind} != ''"):
-                        ent_counts[str(r["v"])] += 1
+            for tier in (1, 2, 3):
+                for f in all_films:
+                    iid = f["id"]
+                    if iid in seen_ids:
+                        continue
+                    hit = False
+                    if tier == 1:
+                        hit = (bool(compact) and f["num_c"].startswith(compact)) or f["title_l"].startswith(q_low)
+                    elif tier == 2:
+                        hit = (bool(compact) and compact in f["num_c"]) or (q_low in f["title_l"]) or (q_low in f["actors_l"])
+                    else:
+                        hit = (
+                            q_low in f["series_l"]
+                            or q_low in f["studio_l"]
+                            or q_low in f["tags_l"]
+                            or any(ak in f"{f['title_l']} {f['actors_l']} {f['tags_l']} {f['series_l']}" for ak in alias_kw)
+                        )
+                    if hit:
+                        seen_ids.add(iid)
+                        urls = sign_fn(iid) if sign_fn else {}
+                        film_hits.append({
+                            "id": iid,
+                            "canonical_key": f["canonical_key"],
+                            "number": f["number"],
+                            "title": f["title"],
+                            "release": f["release"],
+                            "poster": urls.get("thumb_sm", "") if f["has_poster"] else "",
+                            "tier": tier,
+                            "type": "film",
+                        })
+                        if len(film_hits) >= film_lim:
+                            break
+                if len(film_hits) >= film_lim:
+                    break
+            totals["film"] = len(film_hits)
+            items_out.extend(film_hits)
 
-                alias_for_kind = {t: a for a, k, t in alias_targets if k == ekind}
-                matched_ent = []
-                for nm, cnt in sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0])):
-                    nml = norm_query(nm).lower()
-                    if q_low in nml or nm in alias_for_kind or any(p.lower() == nml for p in py_names):
+        # Entity suggestions (P1-11: real actors.id + gender + signed image + both alias & via_alias)
+        for ekind in [k for k in kinds if k != "film"]:
+            ent_counts = counts_by_kind.get(ekind) or Counter()
+            alias_for_kind = {t: a for a, k, t in alias_targets if k == ekind}
+            matched_ent = []
+            for nm, cnt in sorted(ent_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+                nml = norm_query(nm).lower()
+                if q_low in nml or nm in alias_for_kind or any(p.lower() == nml for p in py_names):
+                    if ekind == "actor":
+                        am = actors_by_name.get(nm) or {}
+                        eid = int(am.get("id") or stable_facet_id(ekind, nm))
                         entry: dict[str, Any] = {
+                            "id": eid,
+                            "name": nm,
+                            "count": int(cnt),
+                            "type": ekind,
+                            "gender": str(am.get("gender") or ""),
+                            "image": self._pub_url(str(am.get("avatar_path") or "")),
+                        }
+                    else:
+                        entry = {
                             "id": stable_facet_id(ekind, nm),
                             "name": nm,
                             "count": int(cnt),
                             "type": ekind,
                         }
-                        if nm in alias_for_kind:
-                            entry["via_alias"] = alias_for_kind[nm]
-                        matched_ent.append(entry)
-                totals[ekind] = len(matched_ent)
-                items_out.extend(matched_ent[:per_n])
+                    if nm in alias_for_kind:
+                        entry["alias"] = alias_for_kind[nm]
+                        entry["via_alias"] = alias_for_kind[nm]
+                    matched_ent.append(entry)
+            totals[ekind] = len(matched_ent)
+            items_out.extend(matched_ent[:per_n])
 
         return {
             "items": items_out,
@@ -1781,11 +1849,15 @@ class SearchStatsTierService:
             row = uconn.execute("SELECT 1 FROM cast_tokens WHERE token = ? AND expires_at >= ?", (token, now_iso)).fetchone()
         return bool(row)
 
-    def record_crash_report(self, text: str) -> dict[str, Any]:
+    def record_crash_report(self, text: str, *, max_bytes: int = 5 * 1024 * 1024) -> dict[str, Any]:
         payload = (text or "")[:20000]
         log_dir = self.assets_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "crash-reports.log"
+        # P2-2: Enforce 5 MiB atomic rotation (.1) per AGENTS.md §4.5
+        if log_path.is_file() and log_path.stat().st_size >= max_bytes:
+            rotated = log_dir / "crash-reports.log.1"
+            os.replace(log_path, rotated)
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(f"\n===== {utc_now_iso()} =====\n{payload}\n")
         return {"ok": True, "bytes": len(payload)}

@@ -372,7 +372,15 @@ def test_m35b_media_experience_covers_streams_and_subtitle_workbench(tmp_path: P
     assert client.get("/api/user/subtitles/health", headers=hdr).json()["meta"]["total"] == 3
     assert client.post("/api/user/subtitles/queue/add", json={"ids": [ids["IPZZ-200"]]}, headers=hdr).json()["added_count"] == 1
     auto = client.post("/api/user/subtitles/auto", json={"item_id": ids["SSIS-407"], "min_score": 50}, headers=hdr).json()
-    assert auto["ok"] is True and auto["ok_count"] == 1
+    assert auto["ok"] is True and auto["task_id"] > 0
+    import time as _time
+    task_st = None
+    for _ in range(40):
+        task_st = client.get(f"/api/user/subtitles/auto/task?id={auto['task_id']}", headers=hdr).json()
+        if task_st.get("state") in ("done", "cancelled"):
+            break
+        _time.sleep(0.05)
+    assert task_st is not None and task_st["state"] == "done" and task_st["ok_count"] == 1
 
 
 # ===========================================================================
@@ -465,8 +473,8 @@ def test_m35c_search_stats_tier_storage_cast_prefs_qr_and_dual_id(tmp_path: Path
     # 8. M4 Strong Dependencies: Cloud User Preferences & Mobile QR Short-Code Login
     p_def = client.get("/api/v1/user/preferences", headers=hdr).json()["preferences"]
     assert p_def["card_title_fields"] == ["number", "title", "actors"]
-    p_upd = client.put("/api/v1/user/preferences", json={"card_title_fields": ["number", "title"], "theme": "ocean"}, headers=hdr).json()["preferences"]
-    assert p_upd["card_title_fields"] == ["number", "title"] and p_upd["theme"] == "ocean"
+    p_upd = client.put("/api/v1/user/preferences", json={"card_title_fields": ["number", "title", "series"], "theme": "indigo", "still_columns": 3}, headers=hdr).json()["preferences"]
+    assert p_upd["card_title_fields"] == ["number", "title", "series"] and p_upd["theme"] == "indigo" and p_upd["still_columns"] == 3
 
     qr = anon.post("/api/v1/auth/qr/create", json={"device_name": "Huawei Mate 70"}).json()
     assert qr["ok"] is True and len(qr["code"]) == 8 and qr["qr_uri"].startswith("avera://qr-login?code=")

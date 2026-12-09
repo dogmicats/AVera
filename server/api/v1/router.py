@@ -42,11 +42,38 @@ def require_admin(principal: AuthPrincipal = Depends(require_user)) -> AuthPrinc
     return principal
 
 
+def _ip_in_trusted_proxies(peer_ip: str, trusted: list[str]) -> bool:
+    import ipaddress
+
+    try:
+        peer = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return peer_ip in trusted
+    for entry in trusted:
+        e = entry.strip()
+        if not e:
+            continue
+        try:
+            if "/" in e:
+                if peer in ipaddress.ip_network(e, strict=False):
+                    return True
+            elif peer == ipaddress.ip_address(e):
+                return True
+        except ValueError:
+            if peer_ip == e:
+                return True
+    return False
+
+
 def client_ip_of(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "").strip()
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "127.0.0.1"
+    peer = request.client.host if request.client else "127.0.0.1"
+    ctx = getattr(request.app.state, "ctx", None)
+    trusted = list(ctx.settings.trusted_proxies) if ctx else ["127.0.0.1", "::1"]
+    if _ip_in_trusted_proxies(peer, trusted):
+        fwd = request.headers.get("x-forwarded-for", "").strip()
+        if fwd:
+            return fwd.split(",")[0].strip()
+    return peer
 
 
 # --- Pydantic payloads ---
@@ -121,6 +148,9 @@ class HistoryUpsertPayload(BaseModel):
     duration: float = 0.0
     finished: bool = False
     client_ts: float = 0.0
+    local_date: str = ""
+    local_hour: int = -1
+    src: str = "app"
 
 
 class RatingPayload(BaseModel):
@@ -159,6 +189,16 @@ class CastLinkPayload(BaseModel):
 class BackupImportPayload(BaseModel):
     items: list[dict[str, Any]]
     tombstones: list[dict[str, Any]] = Field(default_factory=list)
+    tier_snapshots: list[dict[str, Any]] = Field(default_factory=list)
+    annotations: list[dict[str, Any]] = Field(default_factory=list)
+    user_comments: list[dict[str, Any]] = Field(default_factory=list)
+    frame_picks: list[dict[str, Any]] = Field(default_factory=list)
+    ai_chapters: list[dict[str, Any]] = Field(default_factory=list)
+    smart_collections: list[dict[str, Any]] = Field(default_factory=list)
+    moment_playlists: list[dict[str, Any]] = Field(default_factory=list)
+    radar_follows: list[dict[str, Any]] = Field(default_factory=list)
+    meta_overrides: list[dict[str, Any]] = Field(default_factory=list)
+    tables: list[str] | None = None
     mode: str = "merge"
     dry_run: bool = False
     kinds: list[str] = Field(default_factory=lambda: ["all"])
@@ -675,8 +715,8 @@ def build_v1_router() -> APIRouter:
             s["version_tags"] = json.loads(s.pop("version_tags_json", "[]") or "[]")
             s["media_info"] = json.loads(s.pop("media_info_json", "{}") or "{}")
             s["desktop_smb_path"] = ctx.path_mapper.to_desktop_smb(s["file_path"])
-            s["play_direct"] = ctx.signer.signed_url(f"/api/v1/media/play/{s['id']}?mode=direct")
-            s["play_remux"] = ctx.signer.signed_url(f"/api/v1/media/play/{s['id']}?mode=remux")
+            s["play_direct"] = ctx.signer.signed_stream_url(f"/api/v1/media/play/{s['id']}?mode=direct")
+            s["play_remux"] = ctx.signer.signed_stream_url(f"/api/v1/media/play/{s['id']}?mode=remux")
 
         with ctx.db.user_db() as uconn:
             fav = uconn.execute(
@@ -712,6 +752,12 @@ def build_v1_router() -> APIRouter:
 
         all_vtags = sorted({t for s in srcs for t in s["version_tags"]})
         marks = compute_marks(all_vtags, has_external_sub=any(bool(s.get("has_external_sub")) for s in srcs))
+        raw_stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
+        signed_stills = [ctx.public_image_url(u) for u in raw_stills]
+        signed_poster = ctx.public_image_url(r["poster_path"] or "")
+        signed_fanart = ctx.public_image_url(r["fanart_path"] or "")
+        raw_trailers = [str(u) for u in json.loads(r["trailer_urls_json"] or "[]") if u]
+        signed_trailers = ctx.sign_trailer_urls(canonical_key, raw_trailers)
         return {
             "id": int(r["id"]),
             "canonical_key": canonical_key,
@@ -728,9 +774,12 @@ def build_v1_router() -> APIRouter:
             "release_date": r["release_date"],
             "runtime_sec": int(r["runtime_sec"] or 0),
             "scores": json.loads(r["scores_json"] or "{}"),
-            "extrafanart": json.loads(r["extrafanart_json"] or "[]"),
-            "poster_path": r["poster_path"],
-            "fanart_path": r["fanart_path"],
+            "extrafanart": signed_stills,
+            "stills": signed_stills,
+            "poster": signed_poster,
+            "fanart": signed_fanart,
+            "poster_path": signed_poster,
+            "fanart_path": signed_fanart,
             "marks": marks,
             "locked_fields": json.loads(r["locked_fields_json"] or "[]"),
             "is_non_standard": bool(r["is_non_standard"]),
@@ -745,7 +794,8 @@ def build_v1_router() -> APIRouter:
                 else None
             ),
             "scrape_sources": cached_sources,
-            "trailers": json.loads(r["trailer_urls_json"] or "[]") if ctx.settings.trailers_enabled else [],
+            "trailers": signed_trailers,
+            "trailer_sources_raw": raw_trailers if ctx.settings.trailers_enabled else [],
             "sources": srcs,
             "favorite": bool(fav),
             "rating": int(rating["score"]) if rating else 0,
@@ -775,15 +825,18 @@ def build_v1_router() -> APIRouter:
             ).fetchall()
             owned_ids = {r["canonical_key"]: int(r["id"]) for r in owned_rows}
             vtags_by_ck: dict[str, list[str]] = {}
+            ext_sub_by_ck: dict[str, bool] = {}
             if owned_ids:
                 iph = ",".join("?" * len(owned_ids))
                 id_to_ck = {v: k for k, v in owned_ids.items()}
                 for s in cconn.execute(
-                    f"SELECT item_id, version_tags_json, is_online FROM catalog_sources WHERE item_id IN ({iph})",
+                    f"SELECT item_id, version_tags_json, has_external_sub, is_online FROM catalog_sources WHERE item_id IN ({iph})",
                     tuple(owned_ids.values()),
                 ):
                     ck = id_to_ck[int(s["item_id"])]
                     vtags_by_ck.setdefault(ck, []).extend(json.loads(s["version_tags_json"] or "[]"))
+                    if s["has_external_sub"]:
+                        ext_sub_by_ck[ck] = True
 
         with ctx.db.user_db() as uconn:
             tombs = {
@@ -810,11 +863,13 @@ def build_v1_router() -> APIRouter:
                 status = f"pool:{pool[ck]}"
             else:
                 status = "missing"
+            vtags_sorted = sorted(set(vtags_by_ck.get(ck, [])))
             results[ck] = {
                 "canonical_key": ck,
                 "status": status,
                 "item_id": owned_ids.get(ck),
-                "version_tags": sorted(set(vtags_by_ck.get(ck, []))),
+                "version_tags": vtags_sorted,
+                "marks": compute_marks(vtags_sorted, has_external_sub=ext_sub_by_ck.get(ck, False)) if ck in owned_ids else [],
             }
         return {"results": results}
 
@@ -890,6 +945,17 @@ def build_v1_router() -> APIRouter:
                 "SELECT position, duration, finished, plays FROM history WHERE user_id = ? AND canonical_key = ?",
                 (principal.user_id, payload.canonical_key),
             ).fetchone()
+        # P0-5: Feed unified watch-stats engine from /api/v1/user/history
+        if dur > 0:
+            ctx.search_stats_tier.add_play_sample(
+                payload.canonical_key,
+                position=pos,
+                duration=dur,
+                src=str(payload.src or "app"),
+                local_date=str(payload.local_date or ""),
+                local_hour=int(payload.local_hour),
+                user_id=principal.user_id,
+            )
         return {
             "ok": True,
             "position": row["position"],
@@ -964,11 +1030,21 @@ def build_v1_router() -> APIRouter:
 
     # --- Media Playback (Direct Play + Web Direct Stream Remux) & Multi-level WebP Thumbnails ---
 
-    def _authorize_media(request: Request, resource_path: str, exp: int, sig: str, ctx: AppContext) -> None:
+    def _authorize_media(
+        request: Request,
+        resource_path: str,
+        exp: int,
+        sig: str,
+        ctx: AppContext,
+        *,
+        ct: str = "",
+    ) -> None:
         if exp > 0 and sig:
             if ctx.signer.verify(resource_path, exp, sig):
                 return
             raise HTTPException(status_code=403, detail="Media URL signature expired or invalid")
+        if ct and ctx.search_stats_tier.validate_cast_token(ct):
+            return
         ctx.auth.authenticate_request(request, enforce_csrf=False)
 
     @router.get("/media/play/{source_id}")
@@ -1096,6 +1172,82 @@ def build_v1_router() -> APIRouter:
         except Exception:
             return None
 
+    @router.get("/media/asset")
+    @router.head("/media/asset", include_in_schema=False)
+    def get_managed_asset(
+        request: Request,
+        p: str = Query(..., description="Base64url-encoded managed local image path"),
+        v: int = Query(default=THUMB_ASSET_VERSION),
+        exp: int = Query(default=0),
+        sig: str = Query(default=""),
+        ct: str = Query(default=""),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        from server.media.image_proxy import b64url_decode, is_allowed_local_image, media_type_for_path
+
+        resource_path = f"/api/v1/media/asset?p={p}&v={v}"
+        _authorize_media(request, resource_path, exp, sig, ctx, ct=ct)
+        try:
+            raw_path = b64url_decode(p)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid asset reference")
+        img_path = ctx.resolve_local_media_path(raw_path)
+        if not is_allowed_local_image(img_path, ctx):
+            raise HTTPException(status_code=403, detail="Asset path outside allowed media/assets roots or unsupported type")
+        if not img_path.is_file():
+            raise HTTPException(status_code=404, detail="Asset file not found")
+        st = img_path.stat()
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=86400"})
+        return FileResponse(
+            path=img_path,
+            media_type=media_type_for_path(img_path),
+            headers={"ETag": etag, "Cache-Control": "private, max-age=86400"},
+        )
+
+    @router.get("/media/proxy")
+    @router.head("/media/proxy", include_in_schema=False)
+    def proxy_remote_image(
+        request: Request,
+        b: str = Query(default="", description="Base64url-encoded remote image URL"),
+        url: str = Query(default="", description="Raw remote image URL"),
+        exp: int = Query(default=0),
+        sig: str = Query(default=""),
+        ct: str = Query(default=""),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        from server.media.image_proxy import b64url_decode, fetch_remote_image_cached
+
+        if b:
+            resource_path = f"/api/v1/media/proxy?b={b}"
+            try:
+                target = b64url_decode(b).strip()
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid proxy image reference")
+        else:
+            target = (url or "").strip()
+            resource_path = f"/api/v1/media/proxy?url={target}"
+        if not target:
+            raise HTTPException(status_code=400, detail="Missing image URL")
+        _authorize_media(request, resource_path, exp, sig, ctx, ct=ct)
+        try:
+            res = fetch_remote_image_cached(target, ctx)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        if not res:
+            raise HTTPException(status_code=404, detail="Remote image unavailable")
+        p_cached, mtype = res
+        st = p_cached.stat()
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=86400"})
+        return FileResponse(
+            path=p_cached,
+            media_type=mtype,
+            headers={"ETag": etag, "Cache-Control": "private, max-age=86400"},
+        )
+
     @router.get("/media/thumb/{item_id}")
     def get_thumbnail(
         item_id: int,
@@ -1161,8 +1313,8 @@ def build_v1_router() -> APIRouter:
         if not src:
             raise HTTPException(status_code=404, detail="No online source available for cast")
         ttl = max(60, min(payload.ttl_sec, 86400))
-        direct_url = ctx.signer.signed_url(f"/api/v1/media/play/{src['id']}?mode=direct", ttl_sec=ttl)
-        remux_url = ctx.signer.signed_url(f"/api/v1/media/play/{src['id']}?mode=remux", ttl_sec=ttl)
+        direct_url = ctx.signer.signed_stream_url(f"/api/v1/media/play/{src['id']}?mode=direct", ttl_sec=ttl)
+        remux_url = ctx.signer.signed_stream_url(f"/api/v1/media/play/{src['id']}?mode=remux", ttl_sec=ttl)
         token = secrets.token_hex(16)
         now_dt = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
         exp_iso = (now_dt + dt.timedelta(seconds=ttl)).isoformat().replace("+00:00", "Z")
@@ -1272,11 +1424,25 @@ def build_v1_router() -> APIRouter:
         admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        portable_doc = {
+            "items": payload.items,
+            "tombstones": payload.tombstones,
+            "tier_snapshots": payload.tier_snapshots,
+            "annotations": payload.annotations,
+            "user_comments": payload.user_comments,
+            "frame_picks": payload.frame_picks,
+            "ai_chapters": payload.ai_chapters,
+            "smart_collections": payload.smart_collections,
+            "moment_playlists": payload.moment_playlists,
+            "radar_follows": payload.radar_follows,
+            "meta_overrides": payload.meta_overrides,
+        }
+        kinds_set = set(payload.tables) if payload.tables else set(payload.kinds)
         return ctx.backup.import_portable(
-            {"items": payload.items, "tombstones": payload.tombstones},
+            portable_doc,
             mode=payload.mode,
             dry_run=payload.dry_run,
-            kinds=set(payload.kinds),
+            kinds=kinds_set,
             user_id=admin.user_id,
         )
 

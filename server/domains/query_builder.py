@@ -114,6 +114,87 @@ class UnifiedQueryBuilder:
 
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
+        self.image_url_fn: Callable[[str], str] | None = None
+        self._snap_sig: tuple[Any, ...] | None = None
+        self._snap_cache: dict[str, Any] | None = None
+
+    def _pub_url(self, raw: str, *, cache_v: str = "") -> str:
+        s = (raw or "").strip()
+        if not s:
+            return ""
+        if cache_v and s.startswith("/") and "sig=" not in s:
+            sep = "&" if "?" in s else "?"
+            s = f"{s}{sep}cv={cache_v}"
+        return str(self.image_url_fn(s)) if callable(self.image_url_fn) else s
+
+    def _catalog_snapshot(self) -> dict[str, Any]:
+        """P2-1: Version-stamped in-process snapshot avoiding redundant 10k-row SQL+JSON scans on repeated queries."""
+        with self.db.catalog_db() as cconn:
+            s1 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),''), COALESCE(MAX(id),0) FROM catalog_items").fetchone()
+            s2 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(id),0) FROM catalog_sources").fetchone()
+            s3 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM actors").fetchone()
+            s4 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(id),0) FROM libraries").fetchone()
+            sig = (int(s1[0]), str(s1[1]), int(s1[2]), int(s2[0]), int(s2[1]), int(s3[0]), str(s3[1]), int(s4[0]), int(s4[1]))
+            if self._snap_sig == sig and self._snap_cache is not None:
+                return self._snap_cache
+
+            lib_id_to_key = {
+                int(r["id"]): str(r["library_key"])
+                for r in cconn.execute("SELECT id, library_key FROM libraries")
+            }
+            actor_rows = cconn.execute("SELECT id, canonical_name, gender, birthday FROM actors").fetchall()
+            actor_by_id = {int(r["id"]): dict(r) for r in actor_rows}
+            actor_by_name = {str(r["canonical_name"]): dict(r) for r in actor_rows}
+
+            src_info: dict[int, dict[str, Any]] = {}
+            for s in cconn.execute(
+                "SELECT item_id, library_key, is_online, version_tags_json, has_external_sub, media_info_json "
+                "FROM catalog_sources"
+            ):
+                iid = int(s["item_id"])
+                slot = src_info.setdefault(
+                    iid,
+                    {"libs": set(), "count": 0, "online": False, "vtags": set(), "has_sub": False, "mosaics": set()},
+                )
+                slot["count"] += 1
+                if s["library_key"]:
+                    slot["libs"].add(str(s["library_key"]))
+                if s["is_online"]:
+                    slot["online"] = True
+                vtags = json.loads(s["version_tags_json"] or "[]")
+                slot["vtags"].update(vtags)
+                if s["has_external_sub"] or any(t in ("中字", "CHS", "CHT", "SUB") for t in vtags):
+                    slot["has_sub"] = True
+                mi = json.loads(s["media_info_json"] or "{}")
+                mos = str(mi.get("mosaic") or "").upper()
+                if mos:
+                    slot["mosaics"].add(mos)
+                for t in vtags:
+                    tu = str(t).upper()
+                    if t in ("破解",) or tu in ("CRACKED", "UC"):
+                        slot["mosaics"].add("CRACKED")
+                    elif t in ("流出",) or tu == "LEAKED":
+                        slot["mosaics"].add("LEAKED")
+                    elif t in ("无码",) or tu in ("UNCENSORED", "U"):
+                        slot["mosaics"].add("UNCENSORED")
+
+            item_actor_ids: dict[int, list[int]] = {}
+            for ia in cconn.execute("SELECT item_id, actor_id FROM item_actors"):
+                item_actor_ids.setdefault(int(ia["item_id"]), []).append(int(ia["actor_id"]))
+
+            rows = [dict(r) for r in cconn.execute("SELECT * FROM catalog_items").fetchall()]
+
+        snap = {
+            "lib_id_to_key": lib_id_to_key,
+            "actor_by_id": actor_by_id,
+            "actor_by_name": actor_by_name,
+            "src_info": src_info,
+            "item_actor_ids": item_actor_ids,
+            "rows": rows,
+        }
+        self._snap_sig = sig
+        self._snap_cache = snap
+        return snap
 
     # ------------------------------------------------------------------
     # Override overlay helpers (`meta_override` in user.db)
@@ -175,7 +256,7 @@ class UnifiedQueryBuilder:
                 chunk = uniq[i : i + _SQLITE_IN_BATCH]
                 ph = ",".join("?" * len(chunk))
                 for r in uconn.execute(
-                    f"SELECT canonical_key, fields_json, cover, wide FROM meta_override "
+                    f"SELECT canonical_key, fields_json, cover, wide, updated_at FROM meta_override "
                     f"WHERE user_id = ? AND canonical_key IN ({ph})",
                     (user_id, *chunk),
                 ):
@@ -187,6 +268,7 @@ class UnifiedQueryBuilder:
                         "fields": fields,
                         "cover": str(r["cover"] or ""),
                         "wide": str(r["wide"] or ""),
+                        "updated_at": str(r["updated_at"] or ""),
                     }
         return out
 
@@ -209,8 +291,11 @@ class UnifiedQueryBuilder:
                 card["tags"] = fields["tags"][:12]
         cover = override.get("cover") or ""
         if cover:
-            card["poster"] = cover
-            card["fanart"] = override.get("wide") or cover
+            cv = re.sub(r"[^0-9]", "", str(override.get("updated_at") or ""))[-10:]
+            pub_cover = self._pub_url(cover, cache_v=cv)
+            pub_wide = self._pub_url(override.get("wide") or cover, cache_v=cv)
+            card["poster"] = pub_cover
+            card["fanart"] = pub_wide
             card["poster_is_custom"] = True
         return card
 
@@ -457,53 +542,13 @@ class UnifiedQueryBuilder:
             }
 
         # 2. Load catalog base pool + source stats + actor metadata in bulk (fast & avoids N+1!)
-        with self.db.catalog_db() as cconn:
-            lib_id_to_key = {
-                int(r["id"]): str(r["library_key"])
-                for r in cconn.execute("SELECT id, library_key FROM libraries")
-            }
-            actor_rows = cconn.execute("SELECT id, canonical_name, gender, birthday FROM actors").fetchall()
-            actor_by_id = {int(r["id"]): dict(r) for r in actor_rows}
-            actor_by_name = {str(r["canonical_name"]): dict(r) for r in actor_rows}
-
-            # Map item_id -> libraries, sources count, version_tags, has_sub, mosaic, online
-            src_info: dict[int, dict[str, Any]] = {}
-            for s in cconn.execute(
-                "SELECT item_id, library_key, is_online, version_tags_json, has_external_sub, media_info_json "
-                "FROM catalog_sources"
-            ):
-                iid = int(s["item_id"])
-                slot = src_info.setdefault(
-                    iid,
-                    {"libs": set(), "count": 0, "online": False, "vtags": set(), "has_sub": False, "mosaics": set()},
-                )
-                slot["count"] += 1
-                if s["library_key"]:
-                    slot["libs"].add(str(s["library_key"]))
-                if s["is_online"]:
-                    slot["online"] = True
-                vtags = json.loads(s["version_tags_json"] or "[]")
-                slot["vtags"].update(vtags)
-                if s["has_external_sub"] or any(t in ("中字", "CHS", "CHT", "SUB") for t in vtags):
-                    slot["has_sub"] = True
-                mi = json.loads(s["media_info_json"] or "{}")
-                mos = str(mi.get("mosaic") or "").upper()
-                if mos:
-                    slot["mosaics"].add(mos)
-                for t in vtags:
-                    tu = str(t).upper()
-                    if t in ("破解",) or tu in ("CRACKED", "UC"):
-                        slot["mosaics"].add("CRACKED")
-                    elif t in ("流出",) or tu == "LEAKED":
-                        slot["mosaics"].add("LEAKED")
-                    elif t in ("无码",) or tu in ("UNCENSORED", "U"):
-                        slot["mosaics"].add("UNCENSORED")
-
-            item_actor_ids: dict[int, list[int]] = {}
-            for ia in cconn.execute("SELECT item_id, actor_id FROM item_actors"):
-                item_actor_ids.setdefault(int(ia["item_id"]), []).append(int(ia["actor_id"]))
-
-            rows = [dict(r) for r in cconn.execute("SELECT * FROM catalog_items").fetchall()]
+        snap = self._catalog_snapshot()
+        lib_id_to_key = snap["lib_id_to_key"]
+        actor_by_id = snap["actor_by_id"]
+        actor_by_name = snap["actor_by_name"]
+        src_info = snap["src_info"]
+        item_actor_ids = snap["item_actor_ids"]
+        rows = snap["rows"]
 
         # 3. Parse all filter specs once
         req_lib_keys: list[str] = []
@@ -802,11 +847,13 @@ class UnifiedQueryBuilder:
         total = len(matched)
         page = matched[offset : offset + limit]
 
-        # 6. Enrich page cards with overrides, marks, collections, history progress
+        # 6. Enrich page cards with overrides, cover_override, temp_cover, marks, collections, history progress (P1-8)
         page_cks = [str(e["row"]["canonical_key"]) for e in page]
         overrides = self.load_overrides_map(page_cks, user_id=user_id)
         coll_map: dict[str, list[int]] = {}
         hist_map: dict[str, dict[str, Any]] = {}
+        cover_ov_map: dict[str, tuple[str, str, str]] = {}
+        temp_cov_map: dict[str, str] = {}
         if page_cks:
             with self.db.user_db() as uconn:
                 for i in range(0, len(page_cks), _SQLITE_IN_BATCH):
@@ -824,6 +871,22 @@ class UnifiedQueryBuilder:
                         (user_id, *chunk),
                     ):
                         hist_map[str(hr["canonical_key"])] = dict(hr)
+                    for cvr in uconn.execute(
+                        f"SELECT key, url, wide, updated_at FROM cover_override "
+                        f"WHERE user_id = ? AND kind IN ('film', 'item') AND key IN ({ph})",
+                        (user_id, *chunk),
+                    ):
+                        cover_ov_map[str(cvr["key"])] = (
+                            str(cvr["url"] or ""),
+                            str(cvr["wide"] or ""),
+                            str(cvr["updated_at"] or ""),
+                        )
+                    for tcr in uconn.execute(
+                        f"SELECT canonical_key, updated_at FROM temp_cover "
+                        f"WHERE user_id = ? AND ready = 1 AND canonical_key IN ({ph})",
+                        (user_id, *chunk),
+                    ):
+                        temp_cov_map[str(tcr["canonical_key"])] = str(tcr["updated_at"] or "")
 
         items_out: list[dict[str, Any]] = []
         for e in page:
@@ -834,6 +897,23 @@ class UnifiedQueryBuilder:
             marks = compute_marks(sinfo["vtags"], has_external_sub=sinfo["has_sub"])
             urls = sign_fn(iid) if sign_fn else {}
             h = hist_map.get(ck)
+            # P1-8 cover priority: cover_override > meta_override.cover > poster_path > temp_cover
+            cov_ov = cover_ov_map.get(ck)
+            if cov_ov and cov_ov[0]:
+                cv_tag = re.sub(r"[^0-9]", "", cov_ov[2])[-10:]
+                poster_url = self._pub_url(cov_ov[0], cache_v=cv_tag)
+                fanart_url = self._pub_url(cov_ov[1] or cov_ov[0], cache_v=cv_tag)
+            elif r["poster_path"]:
+                poster_url = urls.get("thumb_md", "")
+                fanart_url = urls.get("thumb_orig", "") if r["fanart_path"] else ""
+            elif ck in temp_cov_map:
+                tc_tag = re.sub(r"[^0-9]", "", temp_cov_map[ck])[-10:]
+                poster_url = self._pub_url(f"/api/v1/media/tempcover/{ck}.jpg", cache_v=tc_tag)
+                fanart_url = urls.get("thumb_orig", "") if r["fanart_path"] else poster_url
+            else:
+                poster_url = ""
+                fanart_url = urls.get("thumb_orig", "") if r["fanart_path"] else ""
+
             if card_style == "v1":
                 card: dict[str, Any] = {
                     "id": iid,
@@ -857,8 +937,8 @@ class UnifiedQueryBuilder:
                     "female_count": e["female_count"],
                     "male_count": e["male_count"],
                     "cast_total": e["cast_total"],
-                    "poster": urls.get("thumb_md", "") if r["poster_path"] else "",
-                    "fanart": urls.get("thumb_orig", "") if r["fanart_path"] else "",
+                    "poster": poster_url,
+                    "fanart": fanart_url,
                     "urls": urls,
                     "updated_at": r["updated_at"] or "",
                 }
@@ -877,8 +957,8 @@ class UnifiedQueryBuilder:
                     "runtime": int(r["runtime_sec"] or 0),
                     "content_type": r["content_type"] or "",
                     "score": e["score"],
-                    "poster": urls.get("thumb_md", "") if r["poster_path"] else "",
-                    "fanart": urls.get("thumb_orig", "") if r["fanart_path"] else "",
+                    "poster": poster_url,
+                    "fanart": fanart_url,
                     "updated_at": r["updated_at"] or "",
                     "marks": marks,
                     "versions": sinfo["count"],
@@ -891,6 +971,12 @@ class UnifiedQueryBuilder:
                     "cast_total": e["cast_total"],
                 }
             self.apply_overrides_to_card(card, overrides.get(ck))
+            if cov_ov and cov_ov[0]:
+                # cover_override takes highest precedence per P1-8
+                cv_tag = re.sub(r"[^0-9]", "", cov_ov[2])[-10:]
+                card["poster"] = self._pub_url(cov_ov[0], cache_v=cv_tag)
+                card["fanart"] = self._pub_url(cov_ov[1] or cov_ov[0], cache_v=cv_tag)
+                card["poster_is_custom"] = True
             items_out.append(card)
 
         return {

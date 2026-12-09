@@ -115,7 +115,49 @@ CHECKS: list[tuple[str, str, bool, str, list[str]]] = [
     ("m35_update_manifest", "full", True, "/api/user/update/manifest", ["server", "client", "checked_at"]),
     ("m35_v1_preferences", "core", True, "/api/v1/user/preferences", ["ok", "preferences"]),
     ("m35_v1_facets_top", "core", True, "/api/v1/facets/top", ["items"]),
+    # M3.5.1 remediation AI & parity endpoints
+    ("m351_search_recs", "core", True, "/api/v1/search/recommendations", ["ok", "items"]),
+    ("m351_plot_tags", "core", True, "/api/v1/ai/plot-tags", ["ok", "items"]),
+    ("m351_vision_status", "core", True, "/api/v1/ai/vision/status", ["ok", "indexed_embeddings"]),
+    ("m351_chapters_wall", "core", True, "/api/v1/ai/chapters", ["ok", "items", "total"]),
+    ("m351_llm_profiles", "full", True, "/api/v1/llm/profiles", ["ok", "items"]),
+    ("m351_v1_sub_owned", "full", True, "/api/v1/subtitles/owned", ["items"]),
+    ("m351_v1_sub_auto_tasks", "full", True, "/api/v1/subtitles/auto/tasks", ["items"]),
+    ("m351_v1_search_misses", "full", True, "/api/v1/search/misses", ["items"]),
 ]
+
+
+def _extract_media_urls(obj: Any, img_urls: list[str], stream_urls: list[str], raw_leaks: list[str]) -> None:
+    """Recursively collect returned image/stream URLs and detect raw disk path leaks (P2-4)."""
+    if isinstance(obj, dict):
+        has_poster = bool(obj.get("poster")) if "poster" in obj else True
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl == "urls" and not has_poster and isinstance(v, dict):
+                # Only probe play streams from `urls` when item actually has no poster image
+                for sk, sv in v.items():
+                    if sk in ("play_direct", "play_remux") and isinstance(sv, str) and sv.startswith("/api/v1/media/play/"):
+                        stream_urls.append(sv)
+                continue
+            if isinstance(v, str) and v.strip():
+                s = v.strip()
+                if kl in ("poster", "fanart", "thumb", "thumb_sm", "thumb_md", "thumb_orig", "cover", "still_preview", "still_url", "actor_img", "image"):
+                    if s.startswith(("/data/", "C:\\", "D:\\", "E:\\", "F:\\", "c:\\", "f:\\")):
+                        raw_leaks.append(f"{k}={s[:60]}")
+                    elif s.startswith("/") and ("/media/" in s or "/photo/" in s or "/highlights/" in s or "/preview/" in s):
+                        img_urls.append(s)
+                elif kl == "url" and s.startswith("/") and ("/media/asset" in s or "/media/proxy" in s or "/photo/" in s or "/highlights/" in s):
+                    img_urls.append(s)
+                elif kl in ("play_direct", "play_remux") and s.startswith("/api/v1/media/play/"):
+                    stream_urls.append(s)
+            elif isinstance(v, (dict, list)):
+                _extract_media_urls(v, img_urls, stream_urls, raw_leaks)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, str) and item.strip().startswith(("/data/", "C:\\", "F:\\")):
+                raw_leaks.append(item[:60])
+            else:
+                _extract_media_urls(item, img_urls, stream_urls, raw_leaks)
 
 
 def main() -> int:
@@ -190,6 +232,80 @@ def main() -> int:
             else:
                 failed += 1
                 print(f"[FAIL] {cid:22s} {path} -> {detail}")
+
+        # P2-4: Zero-Header Anonymous Media & Range Verification (when authenticated & running --all)
+        if (args.all or args.group == "all") and headers:
+            img_urls: list[str] = []
+            stream_urls: list[str] = []
+            raw_leaks: list[str] = []
+            probe_eps = [
+                "/api/v1/catalog/items?limit=5",
+                "/api/user/home",
+                "/api/v1/stills?limit=6",
+                "/api/v1/shorts/feed?limit=4",
+                "/api/v1/highlights/picks?limit=6",
+                "/api/v1/ai/contrast-blindbox?limit=4",
+            ]
+            sample_ck = ""
+            for ep in probe_eps:
+                try:
+                    pr = client.get(ep, headers=headers)
+                    if pr.status_code == 200:
+                        pj = pr.json()
+                        _extract_media_urls(pj, img_urls, stream_urls, raw_leaks)
+                        if ep.startswith("/api/v1/catalog/items") and not sample_ck:
+                            its = pj.get("items") or []
+                            if its:
+                                sample_ck = str(its[0].get("canonical_key") or "")
+                except Exception:
+                    pass
+            if sample_ck:
+                try:
+                    dr = client.get(f"/api/v1/catalog/items/{sample_ck}", headers=headers)
+                    if dr.status_code == 200:
+                        _extract_media_urls(dr.json(), img_urls, stream_urls, raw_leaks)
+                except Exception:
+                    pass
+
+            if raw_leaks:
+                failed += 1
+                print(f"[FAIL] {'p24_no_raw_disk_paths':22s} leaked raw paths: {raw_leaks[:3]}")
+            else:
+                passed += 1
+                print(f"[PASS] {'p24_no_raw_disk_paths':22s} zero raw disk paths in JSON responses")
+
+            with httpx.Client(base_url=args.base_url, timeout=10.0, follow_redirects=False) as anon:
+                uniq_imgs = list(dict.fromkeys(img_urls))[:12]
+                img_fail: list[str] = []
+                for iu in uniq_imgs:
+                    # Skip remote proxy URLs in offline/sandbox mode if upstream is unreachable (only assert zero 401/403!)
+                    ar = anon.get(iu)
+                    if ar.status_code in (401, 403) or (ar.status_code >= 500):
+                        img_fail.append(f"{iu[:60]} -> HTTP {ar.status_code}")
+                    elif "/media/proxy" not in iu and ar.status_code != 200:
+                        img_fail.append(f"{iu[:60]} -> HTTP {ar.status_code}")
+                if img_fail:
+                    failed += 1
+                    print(f"[FAIL] {'p24_anon_image_fetch':22s} {img_fail[:3]}")
+                else:
+                    passed += 1
+                    print(f"[PASS] {'p24_anon_image_fetch':22s} checked {len(uniq_imgs)} signed image URLs without Cookie/Auth")
+
+                uniq_streams = list(dict.fromkeys(stream_urls))[:3]
+                st_fail: list[str] = []
+                for su in uniq_streams:
+                    if "?token=" in su:
+                        st_fail.append(f"forbidden ?token= in {su}")
+                        continue
+                    sr = anon.get(su, headers={"Range": "bytes=0-1023"})
+                    if sr.status_code in (401, 403) or sr.status_code >= 500:
+                        st_fail.append(f"{su[:60]} -> HTTP {sr.status_code}")
+                if st_fail:
+                    failed += 1
+                    print(f"[FAIL] {'p24_anon_stream_range':22s} {st_fail[:3]}")
+                else:
+                    passed += 1
+                    print(f"[PASS] {'p24_anon_stream_range':22s} checked {len(uniq_streams)} signed stream URLs without Cookie/Auth")
 
     elapsed = round(time.perf_counter() - t0, 2)
     print(f"\n=== REGRESS_API ({elapsed}s): PASS {passed} / FAIL {failed} ===")

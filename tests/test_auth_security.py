@@ -16,6 +16,7 @@ def _make_client(tmp_path: Path) -> TestClient:
         assets_dir=tmp_path / "assets",
         signing_secret="test-signing-secret-key",
         admin_password_init="AdminPass123!",
+        trusted_proxies=["127.0.0.1", "::1", "testclient"],
     )
     app = create_app(cfg)
     return TestClient(app)

@@ -3,7 +3,7 @@
   "info": {
     "title": "AVera Server API",
     "description": "AVera unified private media management & AI curation brain (MIT).",
-    "version": "0.3.5-m3.5"
+    "version": "0.3.5-m3.5.1"
   },
   "paths": {
     "/api/v1/health": {
@@ -1254,6 +1254,173 @@
               "type": "string",
               "default": "",
               "title": "Sig"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/media/asset": {
+      "get": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Get Managed Asset",
+        "operationId": "get_managed_asset_api_v1_media_asset_get",
+        "parameters": [
+          {
+            "name": "p",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Base64url-encoded managed local image path",
+              "title": "P"
+            },
+            "description": "Base64url-encoded managed local image path"
+          },
+          {
+            "name": "v",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1,
+              "title": "V"
+            }
+          },
+          {
+            "name": "exp",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Exp"
+            }
+          },
+          {
+            "name": "sig",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sig"
+            }
+          },
+          {
+            "name": "ct",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Ct"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/media/proxy": {
+      "get": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Proxy Remote Image",
+        "operationId": "proxy_remote_image_api_v1_media_proxy_get",
+        "parameters": [
+          {
+            "name": "b",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Base64url-encoded remote image URL",
+              "default": "",
+              "title": "B"
+            },
+            "description": "Base64url-encoded remote image URL"
+          },
+          {
+            "name": "url",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Raw remote image URL",
+              "default": "",
+              "title": "Url"
+            },
+            "description": "Raw remote image URL"
+          },
+          {
+            "name": "exp",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Exp"
+            }
+          },
+          {
+            "name": "sig",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sig"
+            }
+          },
+          {
+            "name": "ct",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Ct"
             }
           }
         ],
@@ -2650,6 +2817,36 @@
               "default": 0,
               "title": "I"
             }
+          },
+          {
+            "name": "exp",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Exp"
+            }
+          },
+          {
+            "name": "sig",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sig"
+            }
+          },
+          {
+            "name": "ct",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Ct"
+            }
           }
         ],
         "responses": {
@@ -3208,6 +3405,18 @@
             }
           },
           {
+            "name": "dur",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 60,
+              "minimum": 5,
+              "default": 15,
+              "title": "Dur"
+            }
+          },
+          {
             "name": "pace",
             "in": "query",
             "required": false,
@@ -3225,6 +3434,96 @@
               "type": "integer",
               "default": 0,
               "title": "Seed"
+            }
+          },
+          {
+            "name": "allow_cloud",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Allow Cloud"
+            }
+          },
+          {
+            "name": "pool",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Pool"
+            }
+          },
+          {
+            "name": "plib",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Plib"
+            }
+          },
+          {
+            "name": "ptag",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Ptag"
+            }
+          },
+          {
+            "name": "pactor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Pactor"
+            }
+          },
+          {
+            "name": "pyear_from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Pyear From"
+            }
+          },
+          {
+            "name": "pyear_to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Pyear To"
+            }
+          },
+          {
+            "name": "pmin_score",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "default": 0.0,
+              "title": "Pmin Score"
+            }
+          },
+          {
+            "name": "pstate",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Pstate"
             }
           }
         ],
@@ -3602,6 +3901,16 @@
             }
           },
           {
+            "name": "drop_chips",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Drop Chips"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "required": false,
@@ -3623,6 +3932,459 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Search Smart Api V1 Search Smart Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Search Smart Post",
+        "operationId": "search_smart_post_api_v1_search_smart_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Search Smart Post Api V1 Search Smart Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/search/recommendations": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Search Recommendations",
+        "operationId": "search_recommendations_api_v1_search_recommendations_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 30,
+              "minimum": 1,
+              "default": 12,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Search Recommendations Api V1 Search Recommendations Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ai/plot-tags": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "List Ai Plot Tags",
+        "operationId": "list_ai_plot_tags_api_v1_ai_plot_tags_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 80,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Ai Plot Tags Api V1 Ai Plot Tags Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ai/plot-tags/{tag}/scenes": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "List Ai Plot Tag Scenes",
+        "operationId": "list_ai_plot_tag_scenes_api_v1_ai_plot_tags__tag__scenes_get",
+        "parameters": [
+          {
+            "name": "tag",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Tag"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 40,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Ai Plot Tag Scenes Api V1 Ai Plot Tags  Tag  Scenes Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ai/vision/status": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Ai Vision Status",
+        "operationId": "ai_vision_status_api_v1_ai_vision_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Ai Vision Status Api V1 Ai Vision Status Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ai/vision/backfill": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Ai Vision Backfill",
+        "operationId": "ai_vision_backfill_api_v1_ai_vision_backfill_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Ai Vision Backfill Api V1 Ai Vision Backfill Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ai/stills/similar": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Ai Stills Similar",
+        "operationId": "ai_stills_similar_api_v1_ai_stills_similar_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Ai Stills Similar Api V1 Ai Stills Similar Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ai/chapters": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Ai List Chapters Wall",
+        "operationId": "ai_list_chapters_wall_api_v1_ai_chapters_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 30,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Ai List Chapters Wall Api V1 Ai Chapters Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ai/chapters/backfill": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Ai Chapters Backfill",
+        "operationId": "ai_chapters_backfill_api_v1_ai_chapters_backfill_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Ai Chapters Backfill Api V1 Ai Chapters Backfill Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/llm/profiles": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "List Llm Profiles",
+        "operationId": "list_llm_profiles_api_v1_llm_profiles_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response List Llm Profiles Api V1 Llm Profiles Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Save Llm Profile",
+        "operationId": "save_llm_profile_api_v1_llm_profiles_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Save Llm Profile Api V1 Llm Profiles Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/llm/profiles/{name}/activate": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Activate Llm Profile",
+        "operationId": "activate_llm_profile_api_v1_llm_profiles__name__activate_post",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Activate Llm Profile Api V1 Llm Profiles  Name  Activate Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/llm/profiles/{name}": {
+      "delete": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Delete Llm Profile",
+        "operationId": "delete_llm_profile_api_v1_llm_profiles__name__delete",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Llm Profile Api V1 Llm Profiles  Name  Delete"
                 }
               }
             }
@@ -3948,6 +4710,29 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/radar/state": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Set Radar Item State",
+        "operationId": "set_radar_item_state_api_v1_radar_state_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Set Radar Item State Api V1 Radar State Post"
                 }
               }
             }
@@ -5339,8 +6124,18 @@
             "required": false,
             "schema": {
               "type": "string",
-              "default": "count",
+              "default": "",
               "title": "Sort By"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sort"
             }
           },
           {
@@ -5361,6 +6156,16 @@
               "type": "string",
               "default": "",
               "title": "Search"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
             }
           },
           {
@@ -5871,8 +6676,18 @@
             "required": false,
             "schema": {
               "type": "string",
-              "default": "count",
+              "default": "",
               "title": "Sort By"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sort"
             }
           },
           {
@@ -5893,6 +6708,16 @@
               "type": "string",
               "default": "",
               "title": "Search"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
             }
           },
           {
@@ -10695,6 +11520,1086 @@
         }
       }
     },
+    "/api/v1/media/photo/{filename}": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Media Photo",
+        "operationId": "v1_media_photo_api_v1_media_photo__filename__get",
+        "parameters": [
+          {
+            "name": "filename",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Filename"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/media/highlights/pick/{file_id}/{ms}.jpg": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Media Hl Pick",
+        "operationId": "v1_media_hl_pick_api_v1_media_highlights_pick__file_id___ms__jpg_get",
+        "parameters": [
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "File Id"
+            }
+          },
+          {
+            "name": "ms",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Ms"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/media/highlights/{file_id}/{ms}.jpg": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Media Hl Frame",
+        "operationId": "v1_media_hl_frame_api_v1_media_highlights__file_id___ms__jpg_get",
+        "parameters": [
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "File Id"
+            }
+          },
+          {
+            "name": "ms",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Ms"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/media/preview/{file_id}/sprite.jpg": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Media Prev Sprite",
+        "operationId": "v1_media_prev_sprite_api_v1_media_preview__file_id__sprite_jpg_get",
+        "parameters": [
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "File Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/media/tempcover/{canonical_key}.jpg": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Media Tempcover",
+        "operationId": "v1_media_tempcover_api_v1_media_tempcover__canonical_key__jpg_get",
+        "parameters": [
+          {
+            "name": "canonical_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Canonical Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/media/studio-logo/{fid}": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Media Studio Logo",
+        "operationId": "v1_media_studio_logo_api_v1_media_studio_logo__fid__get",
+        "parameters": [
+          {
+            "name": "fid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Fid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/facet-gif/{kind}/{key}": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Facet Gif",
+        "operationId": "v1_facet_gif_api_v1_facet_gif__kind___key__post",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Kind"
+            }
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response V1 Facet Gif Api V1 Facet Gif  Kind   Key  Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/cast/cover/{canonical_key}": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Cast Cover",
+        "operationId": "v1_cast_cover_api_v1_cast_cover__canonical_key__get",
+        "parameters": [
+          {
+            "name": "canonical_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Canonical Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/search/misses": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Search Misses",
+        "operationId": "v1_search_misses_api_v1_search_misses_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response V1 Search Misses Api V1 Search Misses Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Search Misses Del",
+        "operationId": "v1_search_misses_del_api_v1_search_misses_delete",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response V1 Search Misses Del Api V1 Search Misses Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/search/expand": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Search Expand",
+        "operationId": "v1_search_expand_api_v1_search_expand_get",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response V1 Search Expand Api V1 Search Expand Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/captcha": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Captcha Get",
+        "operationId": "v1_sub_captcha_get_api_v1_subtitles_captcha_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Sub Captcha Get Api V1 Subtitles Captcha Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Captcha Post",
+        "operationId": "v1_sub_captcha_post_api_v1_subtitles_captcha_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Sub Captcha Post Api V1 Subtitles Captcha Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/auto": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Auto",
+        "operationId": "v1_sub_auto_api_v1_subtitles_auto_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Sub Auto Api V1 Subtitles Auto Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/auto/tasks": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Auto Tasks",
+        "operationId": "v1_sub_auto_tasks_api_v1_subtitles_auto_tasks_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response V1 Sub Auto Tasks Api V1 Subtitles Auto Tasks Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/auto/task": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Auto Task",
+        "operationId": "v1_sub_auto_task_api_v1_subtitles_auto_task_get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response V1 Sub Auto Task Api V1 Subtitles Auto Task Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/auto/task/cancel": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Auto Cancel",
+        "operationId": "v1_sub_auto_cancel_api_v1_subtitles_auto_task_cancel_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Sub Auto Cancel Api V1 Subtitles Auto Task Cancel Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/owned": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Owned",
+        "operationId": "v1_sub_owned_api_v1_subtitles_owned_get",
+        "parameters": [
+          {
+            "name": "canonical_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Canonical Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response V1 Sub Owned Api V1 Subtitles Owned Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Owned Del",
+        "operationId": "v1_sub_owned_del_api_v1_subtitles_owned_delete",
+        "parameters": [
+          {
+            "name": "canonical_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Canonical Key"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Filename"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response V1 Sub Owned Del Api V1 Subtitles Owned Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/queue/set": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Q Set",
+        "operationId": "v1_sub_q_set_api_v1_subtitles_queue_set_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Sub Q Set Api V1 Subtitles Queue Set Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/queue/clear-dead": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Q Clear Dead",
+        "operationId": "v1_sub_q_clear_dead_api_v1_subtitles_queue_clear_dead_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Sub Q Clear Dead Api V1 Subtitles Queue Clear Dead Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/queue/match": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Q Match",
+        "operationId": "v1_sub_q_match_api_v1_subtitles_queue_match_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Sub Q Match Api V1 Subtitles Queue Match Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/queue/confirm": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Q Confirm",
+        "operationId": "v1_sub_q_confirm_api_v1_subtitles_queue_confirm_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Sub Q Confirm Api V1 Subtitles Queue Confirm Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/versions": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Versions",
+        "operationId": "v1_sub_versions_api_v1_subtitles_versions_get",
+        "parameters": [
+          {
+            "name": "canonical_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Canonical Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response V1 Sub Versions Api V1 Subtitles Versions Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/local": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Local",
+        "operationId": "v1_sub_local_api_v1_subtitles_local_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Sub Local Api V1 Subtitles Local Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/import": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Import",
+        "operationId": "v1_sub_import_api_v1_subtitles_import_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Sub Import Api V1 Subtitles Import Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/url": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Url",
+        "operationId": "v1_sub_url_api_v1_subtitles_url_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Sub Url Api V1 Subtitles Url Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/choice": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Choice Get",
+        "operationId": "v1_sub_choice_get_api_v1_subtitles_choice_get",
+        "parameters": [
+          {
+            "name": "canonical_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Canonical Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response V1 Sub Choice Get Api V1 Subtitles Choice Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Choice Put",
+        "operationId": "v1_sub_choice_put_api_v1_subtitles_choice_put",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response V1 Sub Choice Put Api V1 Subtitles Choice Put"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitle/{sid}": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Content",
+        "operationId": "v1_sub_content_api_v1_subtitle__sid__get",
+        "parameters": [
+          {
+            "name": "sid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sid"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Format"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/mcp": {
       "post": {
         "tags": [
@@ -11590,10 +13495,100 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "maximum": 30000,
-              "minimum": 3000,
-              "default": 10000,
+              "maximum": 60000,
+              "minimum": 5,
+              "default": 15,
               "title": "Dur"
+            }
+          },
+          {
+            "name": "allow_cloud",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Allow Cloud"
+            }
+          },
+          {
+            "name": "pool",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Pool"
+            }
+          },
+          {
+            "name": "plib",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Plib"
+            }
+          },
+          {
+            "name": "ptag",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Ptag"
+            }
+          },
+          {
+            "name": "pactor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Pactor"
+            }
+          },
+          {
+            "name": "pyear_from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Pyear From"
+            }
+          },
+          {
+            "name": "pyear_to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Pyear To"
+            }
+          },
+          {
+            "name": "pmin_score",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "default": 0.0,
+              "title": "Pmin Score"
+            }
+          },
+          {
+            "name": "pstate",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Pstate"
             }
           }
         ],
@@ -12176,8 +14171,18 @@
             "required": false,
             "schema": {
               "type": "string",
-              "default": "count",
+              "default": "",
               "title": "Sort By"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sort"
             }
           },
           {
@@ -12198,6 +14203,16 @@
               "type": "string",
               "default": "",
               "title": "Search"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
             }
           },
           {
@@ -12708,8 +14723,18 @@
             "required": false,
             "schema": {
               "type": "string",
-              "default": "count",
+              "default": "",
               "title": "Sort By"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sort"
             }
           },
           {
@@ -12730,6 +14755,16 @@
               "type": "string",
               "default": "",
               "title": "Search"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
             }
           },
           {
@@ -18537,6 +20572,307 @@
           }
         }
       }
+    },
+    "/api/user/trailer/{item_id}": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Trailer Stream",
+        "operationId": "compat_trailer_stream_api_user_trailer__item_id__get",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Item Id"
+            }
+          },
+          {
+            "name": "i",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "I"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/trailers": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Trailers Blindbox",
+        "operationId": "compat_trailers_blindbox_api_user_trailers_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 30,
+              "minimum": 1,
+              "default": 12,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Trailers Blindbox Api User Trailers Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/search/smart": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Ai Smart Search",
+        "operationId": "compat_ai_smart_search_api_user_search_smart_get",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Q"
+            }
+          },
+          {
+            "name": "drop_chips",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Drop Chips"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 60,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Ai Smart Search Api User Search Smart Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/ai/visual-channels": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Ai Vchannels",
+        "operationId": "compat_ai_vchannels_api_user_ai_visual_channels_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Compat Ai Vchannels Api User Ai Visual Channels Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/ai/contrast-blindbox": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Ai Blindbox",
+        "operationId": "compat_ai_blindbox_api_user_ai_contrast_blindbox_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 12,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Ai Blindbox Api User Ai Contrast Blindbox Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/ai/plot-tags": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Ai Plot Tags",
+        "operationId": "compat_ai_plot_tags_api_user_ai_plot_tags_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 80,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Ai Plot Tags Api User Ai Plot Tags Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/radar": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Ai Radar",
+        "operationId": "compat_ai_radar_api_user_radar_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Compat Ai Radar Api User Radar Get"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -18602,6 +20938,92 @@
             },
             "type": "array",
             "title": "Tombstones"
+          },
+          "tier_snapshots": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Tier Snapshots"
+          },
+          "annotations": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Annotations"
+          },
+          "user_comments": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "User Comments"
+          },
+          "frame_picks": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Frame Picks"
+          },
+          "ai_chapters": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Ai Chapters"
+          },
+          "smart_collections": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Smart Collections"
+          },
+          "moment_playlists": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Moment Playlists"
+          },
+          "radar_follows": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Radar Follows"
+          },
+          "meta_overrides": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Meta Overrides"
+          },
+          "tables": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tables"
           },
           "mode": {
             "type": "string",
@@ -18831,6 +21253,21 @@
             "type": "number",
             "title": "Client Ts",
             "default": 0.0
+          },
+          "local_date": {
+            "type": "string",
+            "title": "Local Date",
+            "default": ""
+          },
+          "local_hour": {
+            "type": "integer",
+            "title": "Local Hour",
+            "default": -1
+          },
+          "src": {
+            "type": "string",
+            "title": "Src",
+            "default": "app"
           }
         },
         "type": "object",

@@ -104,6 +104,13 @@ class DiscoveryDomainService:
         self.qb = query_builder
         self.search_curate = search_curate
         self.vision = vision
+        self.image_url_fn: Callable[[str], str] | None = None
+
+    def _pub_url(self, raw: str) -> str:
+        s = (raw or "").strip()
+        if not s:
+            return ""
+        return str(self.image_url_fn(s)) if callable(self.image_url_fn) else s
 
     def save_photo_bytes(self, blob: bytes, ext: str) -> tuple[str, Path]:
         digest = hashlib.sha1(blob).hexdigest()
@@ -276,7 +283,7 @@ class DiscoveryDomainService:
             if kind == "studio":
                 for ext in (".png", ".jpg", ".gif", ".svg"):
                     if (self.photos_dir / f"studio-{fid}{ext}").is_file():
-                        logo_url = f"/api/user/studio-logo/{fid}"
+                        logo_url = self._pub_url(f"/api/user/studio-logo/{fid}")
                         break
             entries.append({
                 "id": fid,
@@ -292,7 +299,7 @@ class DiscoveryDomainService:
                 "lastIngest": b["lastIngest"],
                 "isHidden": is_hidden,
                 "logo": logo_url,
-                "cover": cover_map.get(nm, ""),
+                "cover": self._pub_url(cover_map.get(nm, "")),
             })
 
         # Sort entries
@@ -426,7 +433,7 @@ class DiscoveryDomainService:
             "isHidden": bool(h_row),
             "prefixes": [],
             "posters": [x["poster"] for x in res["items"][:4] if x.get("poster")],
-            "logo": f"/api/user/studio-logo/{facet_id}" if kind == "studio" else "",
+            "logo": self._pub_url(f"/api/user/studio-logo/{facet_id}") if kind == "studio" else "",
             "cover": str(c_row["url"]) if c_row else "",
         }
         if is_virtual:
@@ -980,7 +987,7 @@ class DiscoveryDomainService:
                 "SELECT url FROM actor_gallery WHERE user_id = ? AND actor_key IN (?, ?) ORDER BY id DESC",
                 (user_id, nm, str(actor_id)),
             ).fetchall()
-        return {"actor_id": actor_id, "items": [str(r["url"]) for r in rows]}
+        return {"actor_id": actor_id, "items": [self._pub_url(str(r["url"])) for r in rows]}
 
     def add_actor_gallery_url(self, actor_id: int, url: str, *, user_id: int = 1) -> dict[str, Any]:
         u = url.strip()
@@ -1004,7 +1011,7 @@ class DiscoveryDomainService:
                 "INSERT OR IGNORE INTO actor_gallery(user_id, actor_key, url, created_at) VALUES(?,?,?,?)",
                 (user_id, nm, url, utc_now_iso()),
             )
-        return {"ok": True, "url": url, "items": self.list_actor_gallery(actor_id, user_id=user_id)["items"]}
+        return {"ok": True, "url": self._pub_url(url), "items": self.list_actor_gallery(actor_id, user_id=user_id)["items"]}
 
     def delete_actor_gallery_url(self, actor_id: int, url: str, *, user_id: int = 1) -> dict[str, Any]:
         nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
@@ -1039,7 +1046,7 @@ class DiscoveryDomainService:
                     u = urls[round_no]
                     dims = self.vision.probe_image_dims(u, allow_remote=False)
                     ratio = round(dims[0] / float(dims[1]), 3) if (dims and dims[1] > 0) else 0.0
-                    items.append({"id": iid, "number": num, "url": u, "ratio": ratio})
+                    items.append({"id": iid, "number": num, "url": self._pub_url(u), "ratio": ratio})
             if len(items) >= lim:
                 break
         return {"items": items, "actor_id": actor_id}

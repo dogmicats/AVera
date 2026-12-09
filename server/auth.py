@@ -101,9 +101,22 @@ class AuthService:
         now_iso = utc_now_iso()
         with self.db.user_db() as conn:
             row = conn.execute(
-                "SELECT fail_count, locked_until FROM login_attempts WHERE ip = ?", (ip,)
+                "SELECT fail_count, locked_until, updated_at FROM login_attempts WHERE ip = ?", (ip,)
             ).fetchone()
-            fails = int(row["fail_count"] or 0) + 1 if row else 1
+            prev_fails = int(row["fail_count"] or 0) if row else 0
+            prev_locked = float(row["locked_until"] or 0.0) if row else 0.0
+            stale = False
+            if row:
+                if prev_locked > 0 and prev_locked <= now_ts:
+                    stale = True
+                else:
+                    try:
+                        prev_dt = dt.datetime.fromisoformat(str(row["updated_at"] or "").replace("Z", "+00:00"))
+                        if (dt.datetime.now(dt.timezone.utc) - prev_dt).total_seconds() > LOGIN_LOCKOUT_SECONDS:
+                            stale = True
+                    except Exception:
+                        pass
+            fails = 1 if (not row or stale) else (prev_fails + 1)
             locked_until = 0.0
             if fails >= LOGIN_MAX_FAILURES:
                 locked_until = now_ts + LOGIN_LOCKOUT_SECONDS
@@ -239,6 +252,8 @@ class AuthService:
             raw = auth_header[7:].strip()
             principal = self._resolve_bearer(raw)
             if principal:
+                if principal.auth_mode == "scoped_token":
+                    self._enforce_scoped_token_policy(request, principal)
                 return principal
             raise HTTPException(status_code=401, detail="Invalid or revoked bearer token")
 
@@ -251,6 +266,34 @@ class AuthService:
             return principal
 
         raise HTTPException(status_code=401, detail="Authentication required")
+
+    def _enforce_scoped_token_policy(self, request: Request, principal: AuthPrincipal) -> None:
+        """Enforce least-privilege boundaries for scoped tokens (P1-5)."""
+        scope = (principal.scope or "").strip().lower()
+        path = (request.url.path or "").rstrip("/")
+        method = request.method.upper()
+        if scope in ("mcp:read", "read"):
+            if path == "/mcp" or path.startswith("/mcp/"):
+                return
+            if method in ("GET", "HEAD"):
+                return
+            raise HTTPException(
+                status_code=403,
+                detail="Read-only scoped token cannot perform write operations outside /mcp",
+            )
+        if scope == "userscript":
+            allowed_paths = {
+                "/api/v1/catalog/check-batch",
+                "/api/v1/pool/import-batch",
+                "/api/v1/capabilities",
+                "/api/v1/health",
+            }
+            if path in allowed_paths:
+                return
+            raise HTTPException(
+                status_code=403,
+                detail="Userscript token is restricted to check-batch, pool import-batch and capabilities",
+            )
 
     def _verify_csrf_and_origin(self, request: Request, expected_csrf: str) -> None:
         got_csrf = request.headers.get(CSRF_HEADER_NAME, "").strip()

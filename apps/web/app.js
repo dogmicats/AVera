@@ -1193,6 +1193,7 @@
       const res = await api("/backup/import", {
         method: "POST",
         body: JSON.stringify({
+          ...parsed,
           items: parsed.items,
           tombstones: parsed.tombstones || [],
           mode: "merge",

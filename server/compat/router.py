@@ -111,19 +111,35 @@ def _resolve_item_row(conn: sqlite3.Connection, item_id: int) -> sqlite3.Row | N
 def build_compat_router() -> APIRouter:
     router = APIRouter(prefix="/api/user", tags=["compat-legacy"])
 
+    def _list_libraries_with_counts(cconn) -> list[dict[str, Any]]:
+        cnt_map = {
+            str(r["library_key"]): int(r["cnt"])
+            for r in cconn.execute(
+                "SELECT library_key, COUNT(DISTINCT item_id) AS cnt FROM catalog_sources GROUP BY library_key"
+            ).fetchall()
+        }
+        return [
+            {
+                "id": int(r["id"]),
+                "key": r["library_key"],
+                "name": r["name"],
+                "provider": r["provider"],
+                "count": cnt_map.get(str(r["library_key"]), 0),
+            }
+            for r in cconn.execute("SELECT id, library_key, name, provider FROM libraries ORDER BY id")
+        ]
+
     @router.get("/config")
     def compat_config(
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         with ctx.db.catalog_db() as cconn:
-            libs = [
-                {"id": int(r["id"]), "key": r["library_key"], "name": r["name"], "provider": r["provider"]}
-                for r in cconn.execute("SELECT id, library_key, name, provider FROM libraries ORDER BY id")
-            ]
+            libs = _list_libraries_with_counts(cconn)
         return {
             "version": VERSION,
             "playback_source": "avera.local",
+            "image_token": "",
             "libraries": libs,
             "generated_at": utc_now_iso(),
         }
@@ -134,10 +150,7 @@ def build_compat_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         with ctx.db.catalog_db() as cconn:
-            libs = [
-                {"id": int(r["id"]), "key": r["library_key"], "name": r["name"], "provider": r["provider"]}
-                for r in cconn.execute("SELECT id, library_key, name, provider FROM libraries ORDER BY id")
-            ]
+            libs = _list_libraries_with_counts(cconn)
         return {"items": libs}
 
     @router.get("/home")
@@ -150,10 +163,24 @@ def build_compat_router() -> APIRouter:
         with ctx.db.catalog_db() as cconn:
             latest = cconn.execute("SELECT * FROM catalog_items ORDER BY updated_at DESC, id DESC LIMIT 12").fetchall()
             latest_marks = _marks_map_for_ids(cconn, [int(r["id"]) for r in latest])
-            libs = [
-                {"id": int(r["id"]), "key": r["library_key"], "name": r["name"], "provider": r["provider"]}
-                for r in cconn.execute("SELECT id, library_key, name, provider FROM libraries ORDER BY id")
-            ]
+            libs = _list_libraries_with_counts(cconn)
+            # P1-11: Per-library latest shelf rows for HarmonyOS home page
+            lib_rows: list[dict[str, Any]] = []
+            for lib in libs:
+                l_items = cconn.execute(
+                    "SELECT DISTINCT ci.* FROM catalog_items ci "
+                    "JOIN catalog_sources cs ON cs.item_id = ci.id "
+                    "WHERE cs.library_key = ? ORDER BY ci.updated_at DESC, ci.id DESC LIMIT 12",
+                    (lib["key"],),
+                ).fetchall()
+                l_marks = _marks_map_for_ids(cconn, [int(r["id"]) for r in l_items])
+                lib_rows.append({
+                    "library_id": lib["id"],
+                    "library_key": lib["key"],
+                    "name": lib["name"],
+                    "count": lib["count"],
+                    "items": [_item_card(r, ctx, marks=l_marks.get(int(r["id"]), [])) for r in l_items],
+                })
         with ctx.db.user_db() as uconn:
             cw_rows = uconn.execute(
                 "SELECT canonical_key, position, duration, played_at, client_ts FROM history "
@@ -205,9 +232,11 @@ def build_compat_router() -> APIRouter:
             for rec in daily_recs:
                 base = rec_by_ck.get(str(rec["canonical_key"]))
                 if base:
+                    rk = str(rec.get("reason") or "")
                     daily_cards.append({
                         **base,
-                        "reason": rec.get("reason", ""),
+                        "reason": rk,
+                        "reason_kind": rk,
                         "reason_text": rec.get("reason_text", ""),
                         "banner_ok": bool(rec.get("banner_ok", False)),
                     })
@@ -220,6 +249,7 @@ def build_compat_router() -> APIRouter:
             "recommend": daily_cards or cards,
             "daily": daily_cards or cards,
             "libraries": libs,
+            "rows": lib_rows,
             "home_date": banners_res["day"],
             "generated_at": utc_now_iso(),
         }
@@ -286,10 +316,14 @@ def build_compat_router() -> APIRouter:
         data["position"] = round(float(hist["position"]), 1) if hist else 0
         data["duration"] = round(float(hist["duration"]), 1) if hist else 0
         data["finished"] = bool(hist["finished"]) if hist else False
-        # M3.5 full item enrichment: stills, comments, ratings, collections, watch_later, meta_override
-        stills = [str(u) for u in json.loads(row["extrafanart_json"] or "[]") if u][:12]
+        # M3.5 full item enrichment: stills, trailers, comments, ratings, collections, watch_later, meta_override
+        raw_stills = [str(u) for u in json.loads(row["extrafanart_json"] or "[]") if u][:12]
+        stills = [ctx.public_image_url(u) for u in raw_stills]
         data["stills"] = stills
         data["still_ratios"] = [0.0] * len(stills)
+        raw_trailers = [str(u) for u in json.loads(row["trailer_urls_json"] or "[]") if u]
+        data["trailers"] = ctx.sign_trailer_urls(ck, raw_trailers)
+        data["trailer_sources_raw"] = raw_trailers if ctx.settings.trailers_enabled else []
         comments = ctx.media_exp.list_item_comments(ck, user_id=principal.user_id)
         mine_comments = [c for c in comments if c.get("mine")]
         data["comments"] = comments
@@ -302,7 +336,7 @@ def build_compat_router() -> APIRouter:
                 uconn.execute("SELECT 1 FROM watch_later WHERE user_id = ? AND canonical_key = ?", (principal.user_id, ck)).fetchone()
             )
             data["still_likes"] = [
-                str(r["url"])
+                ctx.public_image_url(str(r["url"]))
                 for r in uconn.execute(
                     "SELECT url FROM still_likes WHERE user_id = ? AND canonical_key = ? ORDER BY created_at DESC",
                     (principal.user_id, ck),
@@ -505,10 +539,11 @@ def build_compat_router() -> APIRouter:
         if principal.role != "admin":
             raise HTTPException(status_code=403, detail="Admin privilege required")
         body = await request.json()
-        want = {k.strip() for k in kinds.split(",") if k.strip()} or {"all"}
+        raw_tables = body.get("tables")
+        want = set(raw_tables) if isinstance(raw_tables, list) and raw_tables else ({k.strip() for k in kinds.split(",") if k.strip()} or {"all"})
         return ctx.backup.import_portable(
             body,
-            mode=mode,
+            mode=str(body.get("mode") or mode or "merge"),
             dry_run=dry_run.lower() in ("1", "true", "yes") or bool(body.get("dry_run")),
             kinds=want,
             user_id=principal.user_id,

@@ -656,7 +656,7 @@ def test_item16_data_hygiene_comments_fts_and_stale_actors(tmp_path: Path, monke
     monkeypatch.setattr(
         ctx.translator,
         "translate_field",
-        lambda _txt, _f, ignore_window=False: {"ok": True, "status": "translated", "text": "新人出道秘密物语", "cached": False},
+        lambda _txt, _f, ignore_window=False, **_kw: {"ok": True, "status": "translated", "text": "新人出道秘密物语", "cached": False},
     )
     tres = ctx.translator.backfill_batch(limit=5, ignore_window=True)
     assert tres["translated"] >= 1

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mimetypes
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -9,8 +10,32 @@ from fastapi.responses import FileResponse
 
 from server.api.v1.router import client_ip_of, get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
+from server.compat.m35_compat import require_user_or_cast
 from server.context import AppContext
 from server.domains.query_builder import BadFilterError
+
+
+def _parse_age_days_strict(body: dict[str, Any]) -> int | None:
+    """Strictly parse age_days | days; NEVER silently degrade malformed non-empty input to None (all-delete)!"""
+    raw = body.get("age_days") if "age_days" in body else body.get("days")
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return None
+    if isinstance(raw, bool):
+        raise HTTPException(status_code=400, detail="age_days/days 必须为非负整数")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="age_days/days 必须为非负整数")
+    if val < 0:
+        raise HTTPException(status_code=400, detail="age_days/days 不能为负数")
+    return val
+
+
+def _parse_liked_flag(body: dict[str, Any]) -> bool:
+    raw = body["liked"] if "liked" in body else body.get("like", True)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in ("0", "false", "no", "")
 
 
 def _sign_fn(ctx: AppContext):
@@ -100,9 +125,11 @@ def build_m35_router() -> APIRouter:
     @router.get("/facets/{kind}")
     def v1_list_facets(
         kind: str,
-        sort_by: str = "count",
+        sort_by: str = "",
+        sort: str = "",
         order: str = "desc",
         search: str = "",
+        q: str = "",
         favorite: str = "",
         include_hidden: bool = False,
         rating: str = "",
@@ -113,12 +140,14 @@ def build_m35_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         fav_flag = True if favorite.lower() in ("1", "true") else (False if favorite.lower() in ("0", "false") else None)
+        eff_sort = (sort_by or sort or "count").strip()
+        eff_search = (search or q or "").strip()
         try:
             return ctx.discovery.list_facets(
                 kind,
-                sort_by=sort_by,
+                sort_by=eff_sort,
                 order=order,
-                search=search,
+                search=eff_search,
                 favorite=fav_flag,
                 include_hidden=include_hidden,
                 rating=rating,
@@ -234,9 +263,11 @@ def build_m35_router() -> APIRouter:
     def v1_list_actors(
         offset: int = 0,
         limit: int = 30,
-        sort_by: str = "count",
+        sort_by: str = "",
+        sort: str = "",
         order: str = "desc",
         search: str = "",
+        q: str = "",
         gender: str = "",
         favorite: bool = False,
         rating: str = "",
@@ -244,7 +275,7 @@ def build_m35_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.discovery.list_actors(
-            offset=offset, limit=limit, sort_by=sort_by, order=order, search=search,
+            offset=offset, limit=limit, sort_by=(sort_by or sort or "count"), order=order, search=(search or q),
             gender=gender, favorite=favorite, rating=rating, user_id=principal.user_id, sign_fn=_sign_fn(ctx),
         )
 
@@ -424,7 +455,13 @@ def build_m35_router() -> APIRouter:
     @router.post("/highlights/{canonical_key}/snap")
     async def v1_snap(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
-        return ctx.media_exp.snap_highlight(canonical_key, t_sec=float(body.get("t") or 0), user_id=principal.user_id)
+        if "t" in body and body["t"] is not None:
+            t_sec = float(body["t"])
+        elif "ms" in body and body["ms"] is not None:
+            t_sec = float(body["ms"]) / 1000.0
+        else:
+            t_sec = 0.0
+        return ctx.media_exp.snap_highlight(canonical_key, t_sec=t_sec, user_id=principal.user_id)
 
     @router.put("/highlights/{canonical_key}/snap/{ms}")
     async def v1_snap_still(canonical_key: str, ms: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -517,14 +554,15 @@ def build_m35_router() -> APIRouter:
     @router.post("/stills/like")
     async def v1_like_still(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
-        ck = str(body.get("canonical_key") or "")
-        if not ck and body.get("id"):
+        ck = str(body.get("canonical_key") or "").strip()
+        raw_id = body.get("id") if body.get("id") is not None else body.get("metadata_id")
+        if not ck and raw_id:
             with ctx.db.catalog_db() as cconn:
-                r = cconn.execute("SELECT canonical_key FROM catalog_items WHERE id = ?", (int(body["id"]),)).fetchone()
+                r = cconn.execute("SELECT canonical_key FROM catalog_items WHERE id = ?", (int(raw_id),)).fetchone()
                 ck = str(r["canonical_key"]) if r else ""
         if not ck:
-            raise HTTPException(status_code=400, detail="canonical_key 或 id 必填")
-        liked = str(body.get("liked", True)).lower() not in ("0", "false", "no")
+            raise HTTPException(status_code=400, detail="canonical_key 或 id/metadata_id 必填")
+        liked = _parse_liked_flag(body)
         try:
             return ctx.media_exp.set_still_like(ck, str(body.get("url") or ""), ratio=float(body.get("ratio") or 0), liked=liked, user_id=principal.user_id)
         except ValueError as exc:
@@ -859,8 +897,7 @@ def build_m35_router() -> APIRouter:
     @router.post("/storage/clean")
     async def v1_storage_clean(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
-        age = body.get("age_days")
-        age_int = int(age) if (age is not None and str(age).strip() != "" and int(age) >= 0) else None
+        age_int = _parse_age_days_strict(body)
         try:
             return ctx.search_stats_tier.clean_storage(str(body.get("key") or ""), age_days=age_int)
         except PermissionError as exc:
@@ -897,5 +934,224 @@ def build_m35_router() -> APIRouter:
     @router.post("/radar/poll")
     def v1_radar_poll(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         return ctx.search_curate.poll_followed_actors(pool_service=ctx.pool, user_id=principal.user_id)
+
+    # ==================================================================
+    # P1-7 & P0-3: Complete /api/v1 Superset (Signed Media, Cast Cover,
+    # Facet GIF, Search Misses/Expand & Full Online Subtitle Workbench)
+    # ==================================================================
+
+    @router.get("/media/photo/{filename}")
+    @router.head("/media/photo/{filename}", include_in_schema=False)
+    def v1_media_photo(filename: str, _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        p = ctx.media_exp.resolve_photo_path(filename)
+        if not p:
+            raise HTTPException(status_code=404, detail="Photo not found")
+        mt = mimetypes.guess_type(str(p))[0] or "image/jpeg"
+        return FileResponse(p, media_type=mt, headers={"Cache-Control": "public, max-age=604800"})
+
+    @router.get("/media/highlights/pick/{file_id}/{ms}.jpg")
+    def v1_media_hl_pick(file_id: int, ms: int, _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        p = ctx.media_exp.picks_dir / str(file_id) / f"{ms}.jpg"
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="Pick frame not found")
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+
+    @router.get("/media/highlights/{file_id}/{ms}.jpg")
+    def v1_media_hl_frame(file_id: int, ms: int, _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        p = ctx.media_exp.frames_dir / str(file_id) / f"{ms}.jpg"
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="Highlight frame not found")
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+
+    @router.get("/media/preview/{file_id}/sprite.jpg")
+    def v1_media_prev_sprite(file_id: int, _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        p = ctx.media_exp.preview_dir / str(file_id) / "sprite.jpg"
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="Sprite not generated")
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+    @router.get("/media/tempcover/{canonical_key}.jpg")
+    def v1_media_tempcover(canonical_key: str, principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        p = ctx.media_exp.get_temp_cover_path(canonical_key, user_id=principal.user_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Temp cover not ready")
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
+
+    @router.get("/media/studio-logo/{fid}")
+    def v1_media_studio_logo(fid: int, _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        for ext in (".png", ".jpg", ".gif", ".svg"):
+            p = ctx.discovery.photos_dir / f"studio-{fid}{ext}"
+            if p.is_file():
+                mt = mimetypes.guess_type(str(p))[0] or "image/png"
+                return FileResponse(p, media_type=mt, headers={"Cache-Control": "public, max-age=604800"})
+        raise HTTPException(status_code=404, detail="Studio logo not found")
+
+    @router.post("/facet-gif/{kind}/{key:path}")
+    async def v1_facet_gif(kind: str, key: str, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            return {"ok": True, "data": ctx.media_exp.build_facet_cover_gif(kind, key, count=int((body or {}).get("count") or 6), duration=int((body or {}).get("duration") or 700), width=int((body or {}).get("width") or 320), user_id=_admin.user_id)}
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/cast/cover/{canonical_key}")
+    def v1_cast_cover(canonical_key: str, _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        with ctx.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Item not found")
+        raw = str(row["poster_path"] or row["fanart_path"] or "")
+        if not raw:
+            raise HTTPException(status_code=404, detail="No cover image")
+        if raw.startswith(("http://", "https://")):
+            from server.media.image_proxy import fetch_remote_image_cached
+            res = fetch_remote_image_cached(raw, ctx)
+            if not res:
+                raise HTTPException(status_code=404, detail="Cover image unavailable")
+            p = res[0]
+        else:
+            p = ctx.resolve_local_media_path(raw)
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="Cover file not found")
+        rendered = ctx.thumbs.get_or_create(p, tier="thumb_md")
+        return FileResponse(rendered.path, media_type=rendered.media_type, headers={"Cache-Control": "public, max-age=604800"})
+
+    @router.get("/search/misses")
+    def v1_search_misses(limit: int = 50, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.list_search_misses(limit=limit, user_id=principal.user_id)
+
+    @router.delete("/search/misses")
+    def v1_search_misses_del(q: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.delete_search_miss(q, user_id=principal.user_id)
+
+    @router.get("/search/expand")
+    def v1_search_expand(q: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_stats_tier.expand_query(q, user_id=principal.user_id)
+
+    # Full /api/v1/subtitles/* parity (P1-7)
+    @router.get("/subtitles/captcha")
+    def v1_sub_captcha_get(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.javzimu_provider().fetch_captcha()
+
+    @router.post("/subtitles/captcha")
+    async def v1_sub_captcha_post(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.subtitles.javzimu_provider().submit_captcha(str((body or {}).get("code") or ""))
+
+    @router.post("/subtitles/auto")
+    async def v1_sub_auto(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        cks = [str(x).strip() for x in (body.get("canonical_keys") or []) if str(x).strip()]
+        if not cks and body.get("canonical_key"):
+            cks = [str(body["canonical_key"]).strip()]
+        if not cks and body.get("ids"):
+            with ctx.db.catalog_db() as cconn:
+                for iid in body["ids"]:
+                    r = cconn.execute("SELECT canonical_key FROM catalog_items WHERE id = ?", (int(iid),)).fetchone()
+                    if r:
+                        cks.append(str(r["canonical_key"]))
+        if not cks:
+            raise HTTPException(status_code=400, detail="canonical_keys 或 canonical_key 必填")
+        return ctx.subtitles.auto_create_task(cks, min_score=int(body.get("min_score") or 60), lang=str(body.get("lang") or "chs"))
+
+    @router.get("/subtitles/auto/tasks")
+    def v1_sub_auto_tasks(limit: int = 50, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.auto_list_tasks(limit=limit)
+
+    @router.get("/subtitles/auto/task")
+    def v1_sub_auto_task(id: int = Query(...), _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.subtitles.auto_get_task(id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/subtitles/auto/task/cancel")
+    async def v1_sub_auto_cancel(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.subtitles.auto_cancel_task(int((body or {}).get("id") or 0))
+
+    @router.get("/subtitles/owned")
+    def v1_sub_owned(canonical_key: str = "", _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.list_owned(canonical_key)
+
+    @router.delete("/subtitles/owned")
+    def v1_sub_owned_del(canonical_key: str = Query(...), filename: str = Query(...), _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.delete_owned(canonical_key, filename)
+
+    @router.post("/subtitles/queue/set")
+    async def v1_sub_q_set(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.subtitles.queue_set(str(body.get("canonical_key") or ""), str(body.get("action") or body.get("state") or "pending"))
+
+    @router.post("/subtitles/queue/clear-dead")
+    def v1_sub_q_clear_dead(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.queue_clear_dead()
+
+    @router.post("/subtitles/queue/match")
+    async def v1_sub_q_match(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        ck = str(body.get("canonical_key") or "")
+        items = body.get("items")
+        if not isinstance(items, list):
+            items = ctx.subtitles.search_online(canonical_key=ck, query=str(body.get("q") or "")).get("items", [])
+        return ctx.subtitles.queue_match(ck, items)
+
+    @router.post("/subtitles/queue/confirm")
+    async def v1_sub_q_confirm(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.subtitles.queue_confirm(str(body.get("canonical_key") or ""), chosen=body.get("chosen"), version=str(body.get("version") or ""))
+
+    @router.get("/subtitles/versions")
+    def v1_sub_versions(canonical_key: str = "", _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.list_versions(canonical_key=canonical_key)
+
+    @router.post("/subtitles/local")
+    async def v1_sub_local(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.subtitles.load_local_subtitle_to_cache(str(body.get("canonical_key") or ""), str(body.get("filename") or ""))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/subtitles/import")
+    async def v1_sub_import(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.subtitles.import_subtitle_base64(
+                content_b64=str(body.get("content") or body.get("data") or ""),
+                filename=str(body.get("filename") or body.get("name") or "subtitle.srt"),
+                canonical_key=str(body.get("canonical_key") or ""),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/subtitles/url")
+    async def v1_sub_url(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.subtitles.import_subtitle_url(url=str(body.get("url") or ""), canonical_key=str(body.get("canonical_key") or ""))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/subtitles/choice")
+    def v1_sub_choice_get(canonical_key: str = Query(...), principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.subtitles.get_choice(canonical_key, user_id=principal.user_id)
+
+    @router.put("/subtitles/choice")
+    async def v1_sub_choice_put(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.subtitles.set_choice(str(body.get("canonical_key") or ""), str(body.get("subtitle_id") or ""), user_id=principal.user_id)
+
+    @router.get("/subtitle/{sid}")
+    @router.head("/subtitle/{sid}", include_in_schema=False)
+    def v1_sub_content(sid: str, format: str = "", _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        try:
+            text, mt = ctx.subtitles.get_subtitle_content(sid, fmt=format)
+            return Response(content=text.encode("utf-8"), media_type=mt, headers={"Cache-Control": "private, max-age=86400"})
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return router
