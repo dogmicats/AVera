@@ -6,6 +6,7 @@ import { AppProvider } from '@/state/appStore';
 import { AppShell } from '@/components/layout/AppShell';
 import { HomePage } from '@/pages/HomePage';
 import { LibraryPage } from '@/pages/LibraryPage';
+import { FacetsPage } from '@/pages/FacetsPage';
 import { ActorsPage } from '@/pages/ActorsPage';
 import { ActorDetailPage } from '@/pages/ActorDetailPage';
 import { DiscoverPage } from '@/pages/DiscoverPage';
@@ -37,6 +38,7 @@ export const App: React.FC = () => (
             <Routes>
               <Route path="/" element={<HomePage />} />
               <Route path="/library" element={<LibraryPage />} />
+              <Route path="/facets" element={<FacetsPage />} />
               <Route path="/actors" element={<ActorsPage />} />
               <Route path="/actors/:id" element={<ActorDetailPage />} />
               <Route path="/discover" element={<DiscoverPage />} />

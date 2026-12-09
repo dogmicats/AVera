@@ -22,12 +22,7 @@ export const ActorsPage: React.FC = () => {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-white tracking-tight">演员墙</h1>
-          <p className="text-xs text-[var(--text-faint)] mt-0.5">
-            点击演员进入详情：含官方 SNS、人设衣橱与「表·写真 / 里·剧照」3D 反差翻转墙
-          </p>
-        </div>
+        <h1 className="text-2xl font-bold text-white tracking-tight">演员</h1>
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative">

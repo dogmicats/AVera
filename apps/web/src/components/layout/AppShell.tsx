@@ -20,6 +20,7 @@ import {
   Server,
   Settings,
   SlidersHorizontal,
+  Tag,
   Trash2,
   User,
   Users,
@@ -38,11 +39,12 @@ import { GlobalOverlays } from '@/components/overlays/GlobalOverlays';
 const NAV_ITEMS = [
   { to: '/', label: '首页', icon: Home, end: true },
   { to: '/library', label: '片库', icon: Film },
+  { to: '/facets', label: '分类', icon: Tag },
   { to: '/actors', label: '演员', icon: Users },
   { to: '/discover', label: '发现', icon: Compass },
   { to: '/shorts', label: '刷一刷', icon: Flame },
   { to: '/mine', label: '我的', icon: User },
-  { to: '/radar', label: '订阅池 & 雷达', icon: Radar },
+  { to: '/radar', label: '订阅池', icon: Radar },
   { to: '/advanced-filter', label: '高级筛选', icon: SlidersHorizontal },
 ];
 

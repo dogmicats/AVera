@@ -1,29 +1,125 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowLeft, BookOpen, Download, Play, RefreshCw, Sparkles } from 'lucide-react';
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  List,
+  Play,
+  RefreshCw,
+  X,
+} from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { formatMs } from '@/adapters/player';
 import { fetchItemDetail, fetchStoryScript } from '@/api/client';
-import { AmbientBackdrop, GlassCapsule, GlassIconButton, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
+import { useApp } from '@/state/appStore';
+import { AmbientBackdrop, EmptyGlassState, GlassCapsule, GlassIconButton, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
+import type { StoryPage } from '@/types/amane';
 
-const STORY_STYLES = [
-  { key: 'ultimate', label: '完整小说' },
-  { key: 'light_novel', label: '轻小说' },
-  { key: 'noir', label: '冷峻电影' },
-  { key: 'poetic', label: '诗意散文' },
-  { key: 'diary', label: '私密日记' },
-  { key: 'script', label: '分镜剧本' },
+const PREF_STORY_STYLE = 'avera.story.preferred_style';
+
+/** 1:1 对齐旧版鸿蒙 StoryModePage.ets 的 6 种官方文风 */
+const STORY_STYLE_OPTIONS: Array<{ id: string; label: string; shortLabel: string; desc: string }> = [
+  { id: 'ultimate', label: '完整小说', shortLabel: '完整小说', desc: '全局策划 · 章节视角流转 · 长文官能融合' },
+  { id: 'light_novel', label: '轻小说', shortLabel: '轻小说', desc: '第三人称心理拉扯与留白' },
+  { id: 'diary_female', label: '第一人称·女主', shortLabel: '女主视角', desc: '女主「我」视角私密独白' },
+  { id: 'diary_male', label: '第一人称·男主', shortLabel: '男主视角', desc: '男主「我」视角沉浸直叙' },
+  { id: 'noir', label: '速览', shortLabel: '速览', desc: '极简短句与暗涌悬疑' },
+  { id: 'erotica', label: '官能', shortLabel: '官能', desc: '贴身感官描写与炽热张力' },
 ];
+
+function cleanQuote(raw?: string): string {
+  let s = (raw || '').trim();
+  if (!s) return '';
+  const lines = s.split(/[\r\n|]+/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length > 1) {
+    const picked = lines.find((ln) => ln.length >= 5 && ln.length <= 34);
+    s = picked || lines[0];
+  }
+  const openChars = '「『“"\'‘《【';
+  const closeChars = '」』”"\'’》】';
+  let guard = 0;
+  while (s.length > 0 && guard < 8) {
+    guard += 1;
+    let changed = false;
+    if (s.length > 0 && openChars.includes(s[0])) {
+      s = s.slice(1).trim();
+      changed = true;
+    }
+    if (s.length > 0 && closeChars.includes(s[s.length - 1])) {
+      s = s.slice(0, -1).trim();
+      changed = true;
+    }
+    if (!changed) break;
+  }
+  return s.length > 42 ? s.slice(0, 42).trim() : s;
+}
+
+function narrationLines(raw?: string): string[] {
+  return (raw || '')
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+}
+
+function pageFrames(pg: StoryPage): string[] {
+  const arr = Array.isArray(pg.frames) && pg.frames.length > 0 ? pg.frames : pg.thumb ? [pg.thumb] : [];
+  return arr.filter(Boolean).slice(0, 3);
+}
+
+function parseFrameMs(url: string, fallbackMs: number): number {
+  const m = url.match(/\/(\d{3,8})\.jpg/i);
+  if (m) {
+    const v = Number(m[1]);
+    if (Number.isFinite(v) && v >= 0) return v;
+  }
+  return fallbackMs;
+}
+
+function fmtSceneNum(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function povBadge(pov?: string): { text: string; cls: string } | null {
+  if (pov === 'female') {
+    return { text: '女主视角', cls: 'text-[#F4B2CF] bg-[#FF5E99]/18' };
+  }
+  if (pov === 'male') {
+    return { text: '男主视角', cls: 'text-[#A6D4FF] bg-[#48A8FF]/16' };
+  }
+  return null;
+}
 
 export const StoryModePage: React.FC = () => {
   const { id } = useParams();
   const metaId = Number(id || 0);
   const navigate = useNavigate();
+  const { openLightbox, pushToast } = useApp();
 
-  const [style, setStyle] = useState('ultimate');
+  const [style, setStyle] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem(PREF_STORY_STYLE);
+      if (saved && STORY_STYLE_OPTIONS.some((o) => o.id === saved)) return saved;
+    } catch {
+      // ignore
+    }
+    return 'ultimate';
+  });
   const [regenSeed, setRegenSeed] = useState(0);
   const [plotOnly, setPlotOnly] = useState(false);
+  const [curIdx, setCurIdx] = useState(0);
+  const [styleMenuOpen, setStyleMenuOpen] = useState(false);
+  const [tocOpen, setTocOpen] = useState(false);
+  const [confirmRegen, setConfirmRegen] = useState(false);
+
+  const styleMenuRef = useRef<HTMLDivElement | null>(null);
+  const regenTimerRef = useRef<number | null>(null);
+
+  const isBookMode = style === 'ultimate';
+  const isFirstPerson = style === 'diary_female' || style === 'diary_male';
 
   const { data: detail } = useQuery({
     queryKey: ['item', metaId],
@@ -37,14 +133,121 @@ export const StoryModePage: React.FC = () => {
     enabled: metaId > 0,
   });
 
-  const pages = (story?.pages ?? []).filter((p) => !plotOnly || p.kind === 'plot');
+  const pages = useMemo(
+    () => (story?.pages ?? []).filter((p) => !plotOnly || p.kind === 'plot'),
+    [story?.pages, plotOnly],
+  );
+
+  // 点击空白处自动收起文风菜单
+  useEffect(() => {
+    if (!styleMenuOpen) return;
+    const onDown = (ev: PointerEvent) => {
+      if (styleMenuRef.current && !styleMenuRef.current.contains(ev.target as Node)) {
+        setStyleMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    return () => document.removeEventListener('pointerdown', onDown, true);
+  }, [styleMenuOpen]);
+
+  // 切文风或筛选重置到第一幕
+  useEffect(() => {
+    setCurIdx(0);
+  }, [style, plotOnly, metaId]);
+
+  // 分幕模式下支持键盘 ← / → 翻幕
+  useEffect(() => {
+    if (isBookMode || pages.length <= 1) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setCurIdx((i) => Math.min(pages.length - 1, i + 1));
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setCurIdx((i) => Math.max(0, i - 1));
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isBookMode, pages.length]);
+
+  useEffect(() => {
+    return () => {
+      if (regenTimerRef.current) window.clearTimeout(regenTimerRef.current);
+    };
+  }, []);
+
+  const pickStyle = (next: string) => {
+    setStyle(next);
+    setStyleMenuOpen(false);
+    try {
+      localStorage.setItem(PREF_STORY_STYLE, next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleRegenClick = () => {
+    if (isFetching) return;
+    if (!confirmRegen) {
+      setConfirmRegen(true);
+      if (regenTimerRef.current) window.clearTimeout(regenTimerRef.current);
+      regenTimerRef.current = window.setTimeout(() => setConfirmRegen(false), 3500);
+      return;
+    }
+    setConfirmRegen(false);
+    setRegenSeed((n) => n + 1);
+    pushToast('正在按当前文风重新编排…', 'accent');
+  };
+
+  const displayTitle = useMemo(() => {
+    if (story?.story_title?.trim()) return story.story_title.trim();
+    let s = (detail?.title || '').trim();
+    const num = (detail?.number || '').trim();
+    if (num && s.toUpperCase().startsWith(num.toUpperCase())) {
+      s = s.slice(num.length).replace(/^[\s\-·:：/|]+/, '').trim();
+    }
+    return s || '视觉小说';
+  }, [story?.story_title, detail?.title, detail?.number]);
+
+  const totalWords = useMemo(() => {
+    if (story?.word_count && story.word_count > 0) return story.word_count;
+    return pages.reduce((acc, p) => acc + (p.narration || '').replace(/\s+/g, '').length, 0);
+  }, [story?.word_count, pages]);
+
+  const openFrameLightbox = (pg: StoryPage, frameIdx: number) => {
+    const frames = pageFrames(pg);
+    if (frames.length === 0) return;
+    openLightbox(
+      frames.map((u) => {
+        const ms = parseFrameMs(u, pg.start_ms);
+        return {
+          url: u,
+          title: `${pg.title} · ${formatMs(ms)}`,
+          subtitle: detail?.number || '',
+          metadataId: metaId,
+          timestampSec: Math.floor(ms / 1000),
+        };
+      }),
+      frameIdx,
+    );
+  };
+
+  const jumpToChapter = (idx: number) => {
+    setTocOpen(false);
+    setCurIdx(idx);
+    if (isBookMode) {
+      const el = document.getElementById(`story-ch-${idx}`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
 
   const handleExportHtml = () => {
     if (!story) return;
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${story.story_title || detail?.title || ''}</title><style>body{background:#0B0B0F;color:#F4F4F7;font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 24px;line-height:1.9}h1{color:#FF9EBF}blockquote{border-left:3px solid #F2C14E;padding-left:14px;color:#F2C14E;margin:16px 0}</style></head><body><h1>${story.story_title || detail?.title || ''}</h1><p>${story.epigraph || ''}</p>${pages
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${displayTitle}</title><style>body{background:#0B0B0F;color:#ECE7DF;font-family:system-ui,sans-serif;max-width:740px;margin:40px auto;padding:0 24px;line-height:1.95}h1{color:#FAF6EE}h2{color:#FF9EBF;margin-top:36px}blockquote{border-left:3px solid #D95382;padding-left:14px;color:#F5EFE6;font-style:italic;margin:16px 0}</style></head><body><h1>${displayTitle}</h1>${story.epigraph ? `<p><em>${story.epigraph}</em></p>` : ''}${pages
       .map(
-        (p) =>
-          `<section><h2>${p.title}</h2><p>${p.narration}</p>${p.quote ? `<blockquote>${p.quote}</blockquote>` : ''}</section>`,
+        (p, i) =>
+          `<section><h2>第 ${fmtSceneNum(i + 1)} 章 · ${p.title}</h2>${narrationLines(p.narration).map((l) => `<p>${l}</p>`).join('')}${cleanQuote(p.quote) ? `<blockquote>「${cleanQuote(p.quote)}」</blockquote>` : ''}</section>`,
       )
       .join('')}</body></html>`;
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
@@ -56,118 +259,439 @@ export const StoryModePage: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
+  const activeStyleMeta = STORY_STYLE_OPTIONS.find((s) => s.id === style) || STORY_STYLE_OPTIONS[0];
+  const cachedStyles = story?.available_styles || [];
+  const activePage = pages[Math.min(curIdx, Math.max(0, pages.length - 1))];
+  const fallbackImg = detail?.fanart || detail?.poster || '';
+
   return (
     <div className="min-h-screen relative pb-20">
-      <AmbientBackdrop
-        dominant={detail?.palette?.dominant}
-        secondary={detail?.palette?.secondary}
-      />
+      <AmbientBackdrop dominant={detail?.palette?.dominant} secondary={detail?.palette?.secondary} />
 
-      {/* 顶部沉浸阅读栏 */}
-      <header className="sticky top-0 z-30 px-4 md:px-8 py-3.5 glass-bar border-b border-[var(--stroke)] flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <GlassIconButton round onClick={() => navigate(-1)} title="返回">
-            <ArrowLeft className="w-4 h-4" />
-          </GlassIconButton>
-          <div className="min-w-0">
-            <div className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
-              <BookOpen className="w-3.5 h-3.5" /> 视觉小说 · {detail?.number}
-            </div>
-            <div className="text-sm font-semibold text-white truncate">
-              {story?.story_title || detail?.title}
-            </div>
+      {/* 顶部进度条 + 标题 + 文风菜单（1:1 对齐 StoryModePage.ets） */}
+      <header className="sticky top-0 z-30 glass-bar border-b border-[var(--stroke)]">
+        {pages.length > 0 ? (
+          <div className="flex gap-1 px-4 pt-2">
+            {pages.map((pg, i) => (
+              <button
+                key={pg.idx}
+                type="button"
+                onClick={() => jumpToChapter(i)}
+                title={`第 ${i + 1} 章：${pg.title}`}
+                className="flex-1 py-1 cursor-pointer group"
+              >
+                <div
+                  className="rounded-full transition-all"
+                  style={{
+                    height: i === curIdx ? 3.5 : 2.5,
+                    backgroundColor: i <= curIdx ? 'var(--accent)' : 'rgba(255,255,255,0.2)',
+                  }}
+                />
+              </button>
+            ))}
           </div>
-        </div>
+        ) : null}
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {STORY_STYLES.map((st) => (
-            <GlassCapsule key={st.key} size="sm" active={style === st.key} onClick={() => setStyle(st.key)}>
-              {st.label}
+        <div className="px-4 md:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <GlassIconButton round onClick={() => navigate(-1)} title="返回">
+              <ArrowLeft className="w-4 h-4" />
+            </GlassIconButton>
+            <button
+              type="button"
+              onClick={() => pages.length > 0 && setTocOpen(true)}
+              className="min-w-0 text-left cursor-pointer group"
+            >
+              <div className="text-sm font-bold text-white truncate group-hover:text-[var(--ink)] transition-colors">
+                {displayTitle}
+              </div>
+              <div className="text-[11px] text-white/65 tabular-nums">
+                {isBookMode
+                  ? `第 ${curIdx + 1}/${Math.max(1, pages.length)} 章${detail?.number ? ` · ${detail.number}` : ''} · 目录 ▾`
+                  : `${detail?.number ? `${detail.number} · ` : ''}${plotOnly ? `仅剧情 ${pages.length} 幕` : `${pages.length} 幕`}`}
+              </div>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 文风选择器（点击展开 6 种官方文风，点空白自动收起） */}
+            <div ref={styleMenuRef} className="relative">
+              <GlassCapsule size="sm" active={styleMenuOpen} edgeLight onClick={() => setStyleMenuOpen((v) => !v)}>
+                {activeStyleMeta.shortLabel} <ChevronDown className="w-3.5 h-3.5" />
+              </GlassCapsule>
+              {styleMenuOpen ? (
+                <div className="absolute right-0 mt-2 w-72 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1">
+                  {STORY_STYLE_OPTIONS.map((opt) => {
+                    const active = opt.id === style;
+                    const cached = cachedStyles.includes(opt.id);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => pickStyle(opt.id)}
+                        className={[
+                          'w-full px-3 py-2.5 rounded-xl text-left transition-colors cursor-pointer flex items-start justify-between gap-2',
+                          active ? 'bg-[rgba(var(--accent-rgb),0.22)] border border-[rgba(var(--ink-rgb),0.45)]' : 'hover:bg-white/[0.06]',
+                        ].join(' ')}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                            {opt.label}
+                            {cached ? <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" title="已缓存" /> : null}
+                          </div>
+                          <div className="text-[10px] text-[var(--text-dim)] mt-0.5">{opt.desc}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+
+            {!isBookMode ? (
+              <GlassCapsule size="sm" active={plotOnly} onClick={() => setPlotOnly((v) => !v)}>
+                只看剧情幕
+              </GlassCapsule>
+            ) : (
+              <GlassCapsule size="sm" onClick={() => setTocOpen(true)}>
+                <List className="w-3.5 h-3.5" /> 目录
+              </GlassCapsule>
+            )}
+
+            <GlassCapsule size="sm" active={confirmRegen} onClick={handleRegenClick} disabled={isFetching}>
+              <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} />
+              {confirmRegen ? '再点确认重写' : '重写'}
             </GlassCapsule>
-          ))}
-          <GlassCapsule size="sm" active={plotOnly} onClick={() => setPlotOnly((v) => !v)}>
-            只读剧情幕
-          </GlassCapsule>
-          <GlassCapsule size="sm" onClick={() => setRegenSeed((n) => n + 1)} disabled={isFetching}>
-            <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} /> 重写
-          </GlassCapsule>
-          <GlassCapsule size="sm" onClick={handleExportHtml}>
-            <Download className="w-3.5 h-3.5" /> 导出
-          </GlassCapsule>
+
+            <GlassCapsule size="sm" onClick={handleExportHtml}>
+              <Download className="w-3.5 h-3.5" /> 导出
+            </GlassCapsule>
+          </div>
         </div>
       </header>
 
-      {/* 阅读器主体 */}
-      <div className="relative z-10 max-w-3xl mx-auto px-5 pt-10 space-y-12">
-        {/* 扉页 */}
-        <div className="text-center space-y-4 pb-8 border-b border-[var(--stroke)]">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)] text-xs font-semibold">
-            <Sparkles className="w-3.5 h-3.5" /> {STORY_STYLES.find((s) => s.key === style)?.label}
-            {story?.word_count ? ` · 约 ${story.word_count} 字` : ''}
-          </div>
-          <h1 className="text-2xl md:text-4xl font-bold text-white leading-tight">
-            {story?.story_title || detail?.title}
-          </h1>
-          {story?.epigraph ? (
-            <p className="text-sm text-[var(--gold)] max-w-xl mx-auto leading-relaxed">
-              {story.epigraph}
-            </p>
-          ) : null}
-          <div className="pt-2">
-            <PrimaryCta size="sm" onClick={() => navigate(`/play/${metaId}`)}>
-              <Play className="w-3.5 h-3.5 fill-current" /> 随时切回正片观看
+      {/* 正文内容 */}
+      {isLoading ? (
+        <div className="relative z-10 max-w-3xl mx-auto px-5 pt-10 space-y-6">
+          <SkeletonBlock className="h-64 rounded-3xl" />
+          <SkeletonBlock className="h-44 rounded-3xl" />
+        </div>
+      ) : pages.length === 0 ? (
+        <div className="relative z-10 max-w-xl mx-auto px-5 pt-16">
+          <EmptyGlassState title="暂无可用的视觉小说章节" desc="请先在影片详情页完成剧情章节拆解" />
+        </div>
+      ) : isBookMode ? (
+        /* === 模式 A：「完整小说」沉浸式连载插画阅读器（1:1 对齐 StoryModePage.ets isBookMode） === */
+        <div className="relative z-10 max-w-3xl mx-auto px-5 pt-8 space-y-10">
+          {/* 卷首扉页 */}
+          <section className="space-y-4 pb-6 border-b border-white/12">
+            {fallbackImg ? (
+              <div className="relative aspect-video rounded-2xl overflow-hidden bg-white/10 shadow-2xl">
+                <img src={transport.resolveMediaUrl(fallbackImg)} alt={displayTitle} className="w-full h-full object-cover" />
+                <div
+                  className="absolute inset-x-0 bottom-0 h-[58%]"
+                  style={{ background: 'linear-gradient(180deg, rgba(11,11,16,0) 0%, rgba(11,11,16,0.82) 100%)' }}
+                />
+                <div className="absolute bottom-3.5 left-4 flex items-center gap-2">
+                  <span className="px-2 py-0.5 rounded-lg text-[10px] font-bold tracking-wider text-[var(--ink)] bg-[#101018]/70 border border-[rgba(var(--ink-rgb),0.45)]">
+                    完整插画小说
+                  </span>
+                  {detail?.number ? <span className="text-[11px] text-white/80 tabular-nums">{detail.number}</span> : null}
+                </div>
+              </div>
+            ) : null}
+
+            <h1 className="text-2xl md:text-3xl font-bold text-[#F7F3EB] leading-snug">{displayTitle}</h1>
+
+            <div className="flex items-center justify-between gap-2 text-xs text-[#A8A298] tabular-nums">
+              <span>共 {pages.length} 章 · 约 {totalWords} 字</span>
+              <GlassCapsule size="sm" onClick={() => setTocOpen(true)}>
+                <List className="w-3.5 h-3.5 text-[var(--ink)]" /> 章节目录
+              </GlassCapsule>
+            </div>
+
+            {story?.epigraph ? (
+              <div className="flex items-stretch gap-3 p-3.5 rounded-xl bg-white/[0.06]">
+                <div className="w-[2.5px] rounded-full bg-[var(--ink)]/75 shrink-0" />
+                <p className="text-[13.5px] italic text-[#D8D1C5] leading-relaxed">{story.epigraph}</p>
+              </div>
+            ) : null}
+          </section>
+
+          {/* 完整章节正文流 */}
+          {pages.map((pg, idx) => {
+            const frames = pageFrames(pg);
+            const pov = povBadge(pg.pov);
+            const quote = cleanQuote(pg.quote);
+            return (
+              <article id={`story-ch-${idx}`} key={pg.idx} className="space-y-4 scroll-mt-24">
+                <div className="flex items-center gap-2 text-[11px]">
+                  <span className="font-bold tracking-wider text-[var(--ink)] tabular-nums">
+                    第 {fmtSceneNum(idx + 1)} 章
+                  </span>
+                  <span className="text-[#8C877E] tabular-nums">{formatMs(pg.start_ms)}</span>
+                  {pov ? (
+                    <span className={`px-2 py-0.5 rounded-md text-[10px] font-medium ${pov.cls}`}>{pov.text}</span>
+                  ) : null}
+                  {pg.kind === 'nsfw' ? (
+                    <span className="px-1.5 py-0.5 rounded-md text-[10px] text-[#FFD1E3] bg-[#FF4F8B]/20">高潮</span>
+                  ) : null}
+                </div>
+
+                <h2 className="text-xl font-bold text-[#FAF6EE] leading-snug">{pg.title}</h2>
+
+                {/* 主插画 + 两幅辅帧 */}
+                {frames.length > 0 ? (
+                  <div className="space-y-2">
+                    <div
+                      onClick={() => openFrameLightbox(pg, 0)}
+                      className="relative aspect-video rounded-xl overflow-hidden border border-white/15 bg-white/10 cursor-zoom-in group"
+                    >
+                      <img src={transport.resolveMediaUrl(frames[0])} alt="" className="w-full h-full object-cover" />
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(frames[0], pg.start_ms) / 1000)}`);
+                        }}
+                        className="absolute bottom-2.5 left-2.5 px-2 py-1 rounded-lg bg-[#0B0B12]/80 text-[11px] text-white/90 inline-flex items-center gap-1 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer transition-colors tabular-nums"
+                      >
+                        <Play className="w-2.5 h-2.5 fill-current" />
+                        {formatMs(parseFrameMs(frames[0], pg.start_ms))}
+                      </button>
+                    </div>
+                    {frames.length > 1 ? (
+                      <div className="grid grid-cols-2 gap-2">
+                        {frames.slice(1).map((subUrl, subIdx) => (
+                          <div
+                            key={`${pg.idx}-sub-${subIdx}`}
+                            onClick={() => openFrameLightbox(pg, subIdx + 1)}
+                            className="relative aspect-video rounded-xl overflow-hidden border border-white/15 bg-white/10 cursor-zoom-in"
+                          >
+                            <img src={transport.resolveMediaUrl(subUrl)} alt="" className="w-full h-full object-cover" />
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                navigate(`/play/${metaId}?t=${Math.floor(parseFrameMs(subUrl, pg.start_ms) / 1000)}`);
+                              }}
+                              className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-md bg-[#0B0B12]/80 text-[10px] text-white/90 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer tabular-nums"
+                            >
+                              {formatMs(parseFrameMs(subUrl, pg.start_ms))}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {/* 暖象牙色自然段落 */}
+                <div className="space-y-3.5 pt-1">
+                  {narrationLines(pg.narration).map((para, pi) => (
+                    <p key={pi} className="text-[15.5px] text-[#ECE7DF] leading-[1.9] tracking-[0.02em]">
+                      {para}
+                    </p>
+                  ))}
+                </div>
+
+                {/* 章末原声台词 */}
+                {quote ? (
+                  <div
+                    className={[
+                      'flex items-stretch gap-3 px-3.5 py-2.5 rounded-xl',
+                      pg.kind === 'nsfw' ? 'bg-[#FF4F8B]/12' : 'bg-white/[0.06]',
+                    ].join(' ')}
+                  >
+                    <div
+                      className="w-[2.5px] rounded-full shrink-0"
+                      style={{ backgroundColor: pg.kind === 'nsfw' ? '#FF6A9E' : 'var(--accent)' }}
+                    />
+                    <p className="text-[13.5px] italic text-[#F5EFE6] leading-relaxed">「{quote}」</p>
+                  </div>
+                ) : null}
+
+                {idx < pages.length - 1 ? (
+                  <div className="text-center text-white/35 tracking-[0.6em] text-sm pt-4">···</div>
+                ) : null}
+              </article>
+            );
+          })}
+
+          {/* 书末收束 */}
+          <div className="pt-6 pb-8 text-center space-y-4">
+            <div className="text-xs tracking-[0.35em] text-white/50">— 全 篇 终 —</div>
+            <PrimaryCta size="lg" onClick={() => navigate(`/play/${metaId}`)} className="w-full max-w-sm justify-center">
+              <Play className="w-4 h-4 fill-current" /> 进入正片
             </PrimaryCta>
           </div>
         </div>
+      ) : activePage ? (
+        /* === 模式 B：其余 5 种经典分幕文风（轻小说 / 女主 / 男主 / 速览 / 官能） === */
+        (() => {
+          const frames = pageFrames(activePage);
+          const quote = cleanQuote(activePage.quote);
+          const narrationCls =
+            style === 'erotica'
+              ? 'text-[#FFEDF2] tracking-[0.02em]'
+              : style === 'diary_male'
+                ? 'text-[#EAF2FF] italic tracking-[0.025em]'
+                : isFirstPerson
+                  ? 'text-[#F7ECE6] italic tracking-[0.025em]'
+                  : 'text-[#F2FFFFFF]';
+          const quoteBarColor =
+            style === 'erotica'
+              ? '#FF5E99'
+              : style === 'diary_male'
+                ? '#8EC5FF'
+                : isFirstPerson
+                  ? '#F3B89A'
+                  : 'var(--accent)';
+          const boxBg = style === 'noir' ? '#09090D' : '#101018';
 
-        {isLoading ? (
-          <div className="space-y-6">
-            <SkeletonBlock className="h-64 rounded-3xl" />
-            <SkeletonBlock className="h-44 rounded-3xl" />
-          </div>
-        ) : (
-          pages.map((p) => (
-            <article key={p.idx} className="space-y-5">
-              <div className="flex items-center justify-between gap-3">
-                <h2 className="text-xl font-bold text-white">{p.title}</h2>
-                <GlassCapsule
-                  size="sm"
-                  onClick={() => navigate(`/play/${metaId}?t=${Math.floor(p.start_ms / 1000)}`)}
-                >
-                  <Play className="w-3 h-3 fill-current" /> 跳至 {formatMs(p.start_ms)}
-                </GlassCapsule>
-              </div>
-
-              {p.thumb ? (
-                <div
-                  onClick={() => navigate(`/play/${metaId}?t=${Math.floor(p.start_ms / 1000)}`)}
-                  className="rounded-3xl overflow-hidden border border-[var(--stroke-hi)] shadow-2xl cursor-pointer group"
-                >
-                  <img
-                    src={transport.resolveMediaUrl(p.thumb)}
-                    alt={p.title}
-                    className="w-full aspect-video object-cover group-hover:scale-[1.02] transition-transform duration-500"
-                  />
+          return (
+            <div className="relative z-10 max-w-4xl mx-auto px-5 pt-6 space-y-5">
+              {/* 3 帧电影分镜条（桌面横向并排，点图放大，点时间直达） */}
+              {frames.length > 0 ? (
+                <div className={`grid gap-3 ${frames.length === 1 ? 'grid-cols-1' : frames.length === 2 ? 'grid-cols-2' : 'grid-cols-1 md:grid-cols-3'}`}>
+                  {frames.map((fUrl, fIdx) => {
+                    const ms = parseFrameMs(fUrl, activePage.start_ms);
+                    return (
+                      <div
+                        key={`${activePage.idx}-fr-${fIdx}`}
+                        onClick={() => openFrameLightbox(activePage, fIdx)}
+                        className="relative aspect-video rounded-2xl overflow-hidden border border-[rgba(var(--ink-rgb),0.28)] bg-white/10 shadow-xl cursor-zoom-in group"
+                      >
+                        <img src={transport.resolveMediaUrl(fUrl)} alt="" className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform" />
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(`/play/${metaId}?t=${Math.floor(ms / 1000)}`);
+                          }}
+                          className="absolute bottom-2 left-2 px-2 py-0.5 rounded-lg bg-[#0B0B12]/80 text-[11px] text-white/90 inline-flex items-center gap-1 hover:bg-[var(--accent)] hover:text-[var(--on-accent)] cursor-pointer tabular-nums"
+                        >
+                          <Play className="w-2.5 h-2.5 fill-current" /> {formatMs(ms)}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               ) : null}
 
-              {p.context ? (
-                <p className="text-xs text-[var(--text-dim)] leading-relaxed">{p.context}</p>
-              ) : null}
+              {/* 两段式暗色叙事框（1:1 对齐 StoryModePage.ets） */}
+              <div
+                className="rounded-3xl p-6 space-y-4 border border-[rgba(var(--ink-rgb),0.28)] shadow-2xl"
+                style={{ backgroundColor: boxBg }}
+              >
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold tracking-wider text-[var(--ink)] bg-[rgba(var(--accent-rgb),0.22)] tabular-nums">
+                    SCENE {fmtSceneNum(curIdx + 1)} / {fmtSceneNum(pages.length)}
+                  </span>
+                  {activePage.kind === 'nsfw' ? (
+                    <span className="px-2 py-0.5 rounded-md text-[10px] text-[#FFD1E3] bg-[#FF4F8B]/22">高潮</span>
+                  ) : activePage.spoiler ? (
+                    <span className="px-2 py-0.5 rounded-md text-[10px] text-[var(--gold)] bg-[#FFD06B]/16">终章</span>
+                  ) : null}
+                  <span className="font-semibold text-white">{activePage.title}</span>
+                  {activePage.context ? (
+                    <span className="text-[11px] text-white/55 ml-auto truncate">{activePage.context}</span>
+                  ) : null}
+                </div>
 
-              <p className="text-[16px] text-[var(--text-primary)]/95 leading-9 tracking-wide whitespace-pre-wrap">
-                {p.narration}
-              </p>
+                {/* 段 1：按文风差异化排版的叙事段落 */}
+                {style === 'noir' ? (
+                  <div className="space-y-2">
+                    {narrationLines(activePage.narration).map((ln, li) => (
+                      <p key={li} className="text-[15px] text-white/92 leading-7 tracking-[0.04em]">
+                        {ln}
+                      </p>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {narrationLines(activePage.narration).map((ln, li) => (
+                      <p key={li} className={`text-[15px] leading-8 ${narrationCls}`}>
+                        {ln}
+                      </p>
+                    ))}
+                  </div>
+                )}
 
-              {p.quote ? (
-                <blockquote className="pl-4 py-1 border-l-2 border-[var(--gold)] text-[15px] text-[var(--gold)] font-medium leading-relaxed">
-                  {p.quote}
-                </blockquote>
-              ) : null}
-            </article>
-          ))
-        )}
-      </div>
+                {/* 段 2：点睛原声台词 */}
+                {quote ? (
+                  <div
+                    className="flex items-stretch gap-3 px-3.5 py-2.5 rounded-xl"
+                    style={{
+                      backgroundColor: style === 'erotica' ? 'rgba(255,79,139,0.14)' : 'rgba(var(--accent-rgb),0.12)',
+                    }}
+                  >
+                    <div className="w-[3px] rounded-full shrink-0" style={{ backgroundColor: quoteBarColor }} />
+                    <p className="text-[14px] font-medium text-white leading-relaxed">「{quote}」</p>
+                  </div>
+                ) : null}
+
+                {/* 底部翻幕控制或末幕进入正片 */}
+                <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/10">
+                  <GlassCapsule size="sm" disabled={curIdx === 0} onClick={() => setCurIdx((i) => Math.max(0, i - 1))}>
+                    <ChevronLeft className="w-4 h-4" /> 上一幕
+                  </GlassCapsule>
+                  {curIdx === pages.length - 1 ? (
+                    <PrimaryCta size="md" onClick={() => navigate(`/play/${metaId}`)}>
+                      <Play className="w-4 h-4 fill-current" /> 进入正片
+                    </PrimaryCta>
+                  ) : (
+                    <PrimaryCta size="sm" onClick={() => setCurIdx((i) => Math.min(pages.length - 1, i + 1))}>
+                      下一幕 <ChevronRight className="w-4 h-4" />
+                    </PrimaryCta>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })()
+      ) : null}
+
+      {/* 章节目录抽屉 */}
+      {tocOpen ? (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+          onClick={() => setTocOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md max-h-[75vh] rounded-3xl glass-bar edge-light p-5 flex flex-col gap-3 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-white">章节目录（共 {pages.length} 章）</h3>
+              <button type="button" onClick={() => setTocOpen(false)} className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="overflow-y-auto space-y-1.5 pr-1">
+              {pages.map((pg, idx) => (
+                <button
+                  key={pg.idx}
+                  type="button"
+                  onClick={() => jumpToChapter(idx)}
+                  className={[
+                    'w-full px-3.5 py-2.5 rounded-xl text-left text-xs flex items-center justify-between gap-2 cursor-pointer transition-colors',
+                    idx === curIdx
+                      ? 'bg-[rgba(var(--accent-rgb),0.2)] border border-[rgba(var(--ink-rgb),0.5)] text-white'
+                      : 'bg-white/[0.04] hover:bg-white/[0.08] text-white/85',
+                  ].join(' ')}
+                >
+                  <span className="truncate">
+                    <span className="text-[var(--ink)] font-mono mr-2">{fmtSceneNum(idx + 1)}</span>
+                    {pg.title}
+                  </span>
+                  <span className="text-[10px] text-[var(--text-faint)] tabular-nums shrink-0">{formatMs(pg.start_ms)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 };

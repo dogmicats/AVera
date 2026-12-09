@@ -172,13 +172,13 @@ export const MinePage: React.FC = () => {
       {/* 顶部个人观影资产总览卡 */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
         {[
-          { label: '我的收藏', value: stats?.favorites ?? favorites.length, sub: '六类资产云同步' },
+          { label: '我的收藏', value: stats?.favorites ?? favorites.length, sub: '影片 / 剧照 / 演员 / 分类' },
           { label: '累计观看', value: stats?.history ?? history.length, sub: `看完 ${stats?.finished ?? 0} 部` },
-          { label: '片库总量', value: stats?.library_items ?? '—', sub: '多源统一索引' },
+          { label: '片库总量', value: stats?.library_items ?? '—', sub: '已收录影片' },
           {
             label: '观影时长',
             value: stats?.total_hours ? `${stats.total_hours.toFixed(0)}h` : '—',
-            sub: stats?.active_days ? `活跃 ${stats.active_days} 天` : '14 项统计引擎',
+            sub: stats?.active_days ? `活跃 ${stats.active_days} 天` : '持续累积中',
           },
         ].map((card) => (
           <div key={card.label} className="glass-card p-4">
@@ -336,7 +336,7 @@ export const MinePage: React.FC = () => {
       {tab === 'collections' ? (
         <div className="space-y-6">
           <div className="glass-card p-6 space-y-4">
-            <SectionHeader title="静态收藏夹" subtitle="悬停任意影片卡按 T 键即可快速归类" />
+            <SectionHeader title="收藏夹" />
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
@@ -440,7 +440,7 @@ export const MinePage: React.FC = () => {
 
             {/* 片段级精选 */}
             <div className="glass-card p-6 space-y-4">
-              <SectionHeader title="片段级精选（Moment Playlists）" badge={`${momentLists.length} 个`} subtitle="把不同影片的高光片段串成连播精选集" />
+              <SectionHeader title="片段精选" badge={`${momentLists.length} 个`} />
               <div className="flex gap-2 text-xs">
                 <input value={momentName} onChange={(e) => setMomentName(e.target.value)} placeholder="新建片段精选名称…" className="flex-1 px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
                 <PrimaryCta
@@ -473,7 +473,7 @@ export const MinePage: React.FC = () => {
       {tab === 'assets' ? (
         <div className="space-y-6">
           <div className="glass-card p-6 space-y-4">
-            <SectionHeader title="时间轴亮点批注墙" badge={`${myAnns.length} 条`} subtitle="点击任意批注精确携带 file_key 空降起播" />
+            <SectionHeader title="亮点批注" badge={`${myAnns.length} 条`} />
             {myAnns.length === 0 ? (
               <div className="text-xs text-[var(--text-dim)]">暂无时间轴批注，播放影片时可在侧栏随时标记精彩瞬间。</div>
             ) : (
@@ -503,7 +503,7 @@ export const MinePage: React.FC = () => {
           </div>
 
           <div className="glass-card p-6 space-y-4">
-            <SectionHeader title="高光截帧墙（Frame Picks）" badge={`${myPicks.length} 帧`} subtitle="播放页按 S 键一键截高清帧沉淀至此" />
+            <SectionHeader title="高光截帧" badge={`${myPicks.length} 帧`} />
             {myPicks.length === 0 ? (
               <div className="text-xs text-[var(--text-dim)]">暂无收藏高光截帧。</div>
             ) : (
@@ -693,9 +693,8 @@ export const MinePage: React.FC = () => {
 
           <section className="glass-card p-6 space-y-4">
             <SectionHeader
-              title="投屏临时口令管理（Cast Tokens）"
+              title="投屏临时口令"
               badge={`${castTokens.length} 条`}
-              subtitle="局域网 DLNA / 外部设备临时直链口令，在任意影片详情页可一键生成，此处可随时吊销"
             />
             {castTokens.length === 0 ? (
               <div className="text-xs text-[var(--text-dim)]">当前无生效中的临时投屏口令。</div>

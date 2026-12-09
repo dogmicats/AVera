@@ -530,8 +530,13 @@ export interface FacetItem {
   name: string;
   count: number;
   favorite?: boolean;
+  is_favorite?: boolean;
+  is_hidden?: boolean;
   cover?: string;
-  posters?: Array<{ id: number; url: string }>;
+  logo?: string;
+  prefixes?: string[];
+  last_release?: string;
+  posters?: Array<string | { id: number; url: string }>;
 }
 
 export interface SmartSearchChip {

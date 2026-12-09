@@ -327,9 +327,6 @@ export const LibraryPage: React.FC = () => {
               </GlassCapsule>
             ) : null}
           </div>
-          <p className="text-xs text-[var(--text-faint)] mt-0.5">
-            悬停海报 300ms 雪碧图/关键帧擦洗 · Space 预览 · F 收藏 · L 稍后再看 · 1–5 评分 · T 归类
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

@@ -30,7 +30,6 @@ import { formatMs } from '@/adapters/player';
 import {
   createVisualChannel,
   deleteVisualChannel,
-  fetchFacets,
   fetchHighlightPicks,
   fetchPlotTagMedia,
   fetchPlotTags,
@@ -51,13 +50,13 @@ import {
 import { PosterCard } from '@/components/media/PosterCard';
 import type { StillItem } from '@/types/amane';
 
-type DiscoverTab = 'facets' | 'plot' | 'gallery' | 'gacha' | 'clips' | 'prefix' | 'series_by_tag' | 'swipe' | 'self_facet';
+type DiscoverTab = 'plot' | 'gallery' | 'gacha' | 'clips' | 'prefix' | 'series_by_tag' | 'swipe' | 'self_facet';
 
 export const DiscoverPage: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { pushToast, openLightbox } = useApp();
+  const { pushToast, openLightbox, cloudPrefs } = useApp();
 
   const initialTab = (searchParams.get('tab') as DiscoverTab) || 'plot';
   const [tab, setTab] = useState<DiscoverTab>(initialTab);
@@ -65,8 +64,6 @@ export const DiscoverPage: React.FC = () => {
     const qTab = searchParams.get('tab') as DiscoverTab | null;
     if (qTab && qTab !== tab) setTab(qTab);
   }, [searchParams]);
-  const [facetKind, setFacetKind] = useState<'tag' | 'series' | 'studio' | 'director'>('tag');
-  const [facetQ, setFacetQ] = useState('');
 
   const [activePlotTagId, setActivePlotTagId] = useState<number>(() => Number(searchParams.get('tag') || 0));
   const [plotSubView, setPlotSubView] = useState<'tags' | 'analyzed'>('tags');
@@ -77,12 +74,6 @@ export const DiscoverPage: React.FC = () => {
   const [chName, setChName] = useState('');
   const [chPrompt, setChPrompt] = useState('');
   const [chColor, setChColor] = useState('#D95382');
-
-  const { data: facets = [] } = useQuery({
-    queryKey: ['facets', facetKind, facetQ],
-    queryFn: () => fetchFacets(facetKind, facetQ),
-    enabled: tab === 'facets',
-  });
 
   const { data: plotTags = [] } = useQuery({
     queryKey: ['plot-tags'],
@@ -140,12 +131,7 @@ export const DiscoverPage: React.FC = () => {
       <AmbientBackdrop />
 
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-white tracking-tight">发现广场</h1>
-          <p className="text-xs text-[var(--text-faint)] mt-0.5">
-            AI 剧情桥段墙 · SigLIP 2 视觉画廊 · 以图找相似 · 剧照抽卡 · 高光片段墙 · 分类体系
-          </p>
-        </div>
+        <h1 className="text-2xl font-bold text-white tracking-tight">发现</h1>
 
         <div className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-3xl glass-bar edge-light-subtle edge-light">
           <GlassCapsule size="sm" active={tab === 'plot'} onClick={() => switchTab('plot')}>
@@ -158,19 +144,16 @@ export const DiscoverPage: React.FC = () => {
             <ImageIcon className="w-3.5 h-3.5" /> 剧照抽卡
           </GlassCapsule>
           <GlassCapsule size="sm" active={tab === 'clips'} onClick={() => switchTab('clips')}>
-            <Clapperboard className="w-3.5 h-3.5" /> 独立片段墙
-          </GlassCapsule>
-          <GlassCapsule size="sm" active={tab === 'facets'} onClick={() => switchTab('facets')}>
-            <Tag className="w-3.5 h-3.5" /> 分类体系
+            <Clapperboard className="w-3.5 h-3.5" /> 片段墙
           </GlassCapsule>
           <GlassCapsule size="sm" active={tab === 'prefix'} onClick={() => switchTab('prefix')}>
-            <Hash className="w-3.5 h-3.5" /> 番号前缀字典
+            <Hash className="w-3.5 h-3.5" /> 番号前缀
           </GlassCapsule>
           <GlassCapsule size="sm" active={tab === 'series_by_tag'} onClick={() => switchTab('series_by_tag')}>
             <Search className="w-3.5 h-3.5" /> 按标签找系列
           </GlassCapsule>
           <GlassCapsule size="sm" active={tab === 'swipe'} onClick={() => switchTab('swipe')}>
-            <Flame className="w-3.5 h-3.5" /> 划卡选片 / 演员
+            <Flame className="w-3.5 h-3.5" /> 划卡选片
           </GlassCapsule>
           <GlassCapsule size="sm" active={tab === 'self_facet'} onClick={() => switchTab('self_facet')}>
             <FolderPlus className="w-3.5 h-3.5" /> 自建分类
@@ -403,64 +386,56 @@ export const DiscoverPage: React.FC = () => {
         </div>
       ) : null}
 
-      {/* 3. 剧照抽卡瀑布流 */}
+      {/* 3. 沉浸式剧照抽卡墙（1:1 对齐旧版 GachaWall：纯图零番号文字，点击直达影片详情页） */}
       {tab === 'gacha' ? (
         <div className="space-y-4">
           <div className="flex justify-end">
             <GlassCapsule size="sm" edgeLight onClick={() => setGachaSeed((s) => s + 1)}>
-              <RefreshCw className={`w-3.5 h-3.5 ${gachaLoading ? 'animate-spin' : ''}`} /> 换一批随机剧照
+              <RefreshCw className={`w-3.5 h-3.5 ${gachaLoading ? 'animate-spin' : ''}`} /> 换一批
             </GlassCapsule>
           </div>
-          <div className="columns-2 sm:columns-3 lg:columns-4 gap-3.5 space-y-3.5">
+          <div
+            className="gap-2 space-y-2"
+            style={{
+              columnCount: Math.max(2, Math.min(4, Number(cloudPrefs.still_columns || 3))),
+            }}
+          >
             {gachaStills.map((s, idx) => (
               <div
                 key={`${s.url}-${idx}`}
-                className="group relative break-inside-avoid rounded-2xl overflow-hidden border border-[var(--stroke)] bg-[var(--card)]"
+                onClick={() => s.metadata_id && navigate(`/item/${s.metadata_id}`)}
+                className="group relative break-inside-avoid rounded-xl overflow-hidden bg-[#2E2E36] cursor-pointer"
               >
                 <img
                   src={transport.resolveMediaUrl(s.url)}
-                  alt={s.number || ''}
-                  onClick={() =>
-                    openLightbox(
-                      gachaStills.map((x) => ({
-                        url: x.url,
-                        title: x.number,
-                        subtitle: x.title,
-                        metadataId: x.metadata_id,
-                      })),
-                      idx,
-                    )
-                  }
-                  className="w-full block cursor-zoom-in hover:brightness-105 transition"
+                  alt=""
+                  loading="lazy"
+                  className="w-full block group-hover:scale-[1.02] group-hover:brightness-105 transition duration-300"
                 />
-                <div className="absolute top-2.5 right-2.5 flex gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                <div className="absolute top-2 right-2 flex gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
                   <button
                     type="button"
-                    onClick={() => void openFindSimilar(s)}
-                    className="px-2.5 py-1 rounded-full bg-black/70 backdrop-blur-md text-[11px] text-white border border-white/20 cursor-pointer"
+                    title="找类似画面"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void openFindSimilar(s);
+                    }}
+                    className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
                   >
-                    找相似
+                    <Search className="w-3.5 h-3.5" />
                   </button>
                   <button
                     type="button"
-                    onClick={async () => {
+                    title="收藏剧照"
+                    onClick={async (e) => {
+                      e.stopPropagation();
                       await toggleLikeStill(s.url, s.metadata_id, !s.liked);
                       pushToast('剧照喜爱状态已更新', 'accent');
                     }}
-                    className="w-7 h-7 rounded-full bg-black/70 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
+                    className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
                   >
                     <Heart className={`w-3.5 h-3.5 ${s.liked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
                   </button>
-                </div>
-                <div className="px-3 py-2 flex items-center justify-between text-xs">
-                  <button
-                    type="button"
-                    onClick={() => navigate(`/item/${s.metadata_id}`)}
-                    className="font-bold text-[var(--ink)] hover:underline cursor-pointer"
-                  >
-                    {s.number}
-                  </button>
-                  <span className="text-[var(--text-dim)] truncate ml-2">{s.title}</span>
                 </div>
               </div>
             ))}
@@ -505,63 +480,6 @@ export const DiscoverPage: React.FC = () => {
             ))}
           </div>
         )
-      ) : null}
-
-      {/* 5. 分类体系（精准 facet_kind + facet_name 跳转） */}
-      {tab === 'facets' ? (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-2">
-            {([
-              ['tag', '标签'],
-              ['series', '系列'],
-              ['studio', '制作商'],
-              ['director', '导演'],
-            ] as const).map(([k, label]) => (
-              <GlassCapsule key={k} size="sm" active={facetKind === k} onClick={() => setFacetKind(k)}>
-                {label}
-              </GlassCapsule>
-            ))}
-            <div className="relative ml-auto">
-              <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                value={facetQ}
-                onChange={(e) => setFacetQ(e.target.value)}
-                placeholder="筛选分类…"
-                className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white focus:outline-none focus:border-[var(--ink)]"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
-            {facets.map((f) => (
-              <div
-                key={f.id}
-                onClick={() => {
-                  if (facetKind === 'director') {
-                    navigate(`/library?q=${encodeURIComponent(f.name)}`);
-                  } else {
-                    navigate(`/library?facetKind=${facetKind}&facetName=${encodeURIComponent(f.name)}`);
-                  }
-                }}
-                className="glass-card overflow-hidden cursor-pointer group"
-              >
-                {f.cover || f.posters?.[0]?.url ? (
-                  <div className="aspect-[16/9] bg-black/50 overflow-hidden">
-                    <img
-                      src={transport.resolveMediaUrl(f.cover || f.posters?.[0]?.url)}
-                      alt={f.name}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                    />
-                  </div>
-                ) : null}
-                <div className="p-3 flex items-center justify-between gap-2">
-                  <span className="text-sm font-medium text-white truncate">{f.name}</span>
-                  <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">{f.count}</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
       ) : null}
 
       {tab === 'prefix' ? <PrefixDictPanel /> : null}

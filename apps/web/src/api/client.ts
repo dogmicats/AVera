@@ -608,15 +608,33 @@ export async function fetchActorCoActors(id: number): Promise<ActorItem[]> {
   return Array.isArray(res.items) ? res.items : [];
 }
 
-export async function fetchFacets(kind: string, q = ''): Promise<FacetItem[]> {
+export async function fetchFacets(
+  kind: string,
+  q = '',
+  opts: { sort?: string; order?: string; favorite?: boolean; limit?: number; offset?: number } = {},
+): Promise<FacetItem[]> {
   if (demo()) {
     const list = DEMO_FACETS[kind] ?? DEMO_FACETS.tag;
     return q ? list.filter((f) => f.name.includes(q)) : list;
   }
-  const sp = new URLSearchParams({ limit: '100', sort: 'count', order: 'desc' });
-  if (q.trim()) sp.set('q', q.trim());
+  const sp = new URLSearchParams({
+    limit: String(opts.limit ?? 120),
+    offset: String(opts.offset ?? 0),
+    sort_by: opts.sort || 'count',
+    order: opts.order || 'desc',
+  });
+  if (q.trim()) sp.set('search', q.trim());
+  if (opts.favorite && kind !== 'user_tag') sp.set('favorite', 'true');
   const res = await transport.request<{ items?: FacetItem[] }>(`/api/user/facets/${kind}?${sp.toString()}`);
   return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function toggleFacetFavorite(kind: string, facetId: number, favorite: boolean): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/v1/facets/${encodeURIComponent(kind)}/${facetId}/favorite`, {
+    method: 'POST',
+    body: JSON.stringify({ favorite }),
+  });
 }
 
 export async function fetchPlotTags(q = ''): Promise<PlotTagItem[]> {
@@ -682,8 +700,12 @@ export async function fetchVisualChannelStills(channelId: number): Promise<Still
 
 export async function fetchStillsGacha(count = 36): Promise<StillItem[]> {
   if (demo()) return DEMO_STILLS;
-  const res = await transport.request<{ items?: StillItem[] }>(`/api/user/stills?limit=${count}`);
-  return Array.isArray(res.items) ? res.items : [];
+  const res = await transport.request<{ items?: Array<StillItem & { id?: number; item_id?: number }> }>(`/api/user/stills?limit=${count}`);
+  if (!Array.isArray(res.items)) return [];
+  return res.items.map((x) => ({
+    ...x,
+    metadata_id: Number(x.metadata_id || x.id || x.item_id || 0),
+  }));
 }
 
 export async function fetchSimilarStills(url: string, metadataId?: number): Promise<StillItem[]> {

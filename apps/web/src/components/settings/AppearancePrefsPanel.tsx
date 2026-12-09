@@ -98,11 +98,11 @@ export const AppearancePrefsPanel: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* 1. 卡片展示标题模板（拖拽排序 + 实时卡片预览，同步 /api/v1/user/preferences） */}
+      {/* 1. 卡片展示标题模板 */}
       <section className="glass-card p-6 space-y-5">
         <SectionHeader
-          title="影片卡片展示标题模板"
-          subtitle="全列表页一处配置、处处生效并云端同步；绝不修改原始数据库字段"
+          title="卡片展示标题"
+          subtitle="自定义列表卡片标题元素与顺序"
           action={
             <GlassCapsule
               size="sm"
@@ -210,12 +210,9 @@ export const AppearancePrefsPanel: React.FC = () => {
         </div>
       </section>
 
-      {/* 2. 8 套官方宝石色 + 网格与剧照列数独立持久化 */}
+      {/* 2. 主题配色与网格密度 */}
       <section className="glass-card p-6 space-y-5">
-        <SectionHeader
-          title="8 套官方宝石色与布局密度"
-          subtitle="100% 消费 packages/design-tokens/tokens.json · 亮色主按钮自动使用 --on-accent 对比度字色"
-        />
+        <SectionHeader title="主题配色与列数" />
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           {THEME_PALETTES.map((p) => {
             const active = p.key === themeKey;
@@ -249,7 +246,7 @@ export const AppearancePrefsPanel: React.FC = () => {
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-[var(--stroke)]">
           <div className="space-y-2">
-            <div className="text-xs text-[var(--text-dim)]">海报网格偏好列数（2–4 档，独立持久化）</div>
+            <div className="text-xs text-[var(--text-dim)]">海报网格列数</div>
             <div className="flex gap-2">
               {[2, 3, 4].map((n) => (
                 <GlassCapsule
@@ -258,13 +255,13 @@ export const AppearancePrefsPanel: React.FC = () => {
                   active={(cloudPrefs.grid_columns || 4) === n}
                   onClick={() => void updateCloudPrefs({ grid_columns: n })}
                 >
-                  {n} 列档位
+                  {n === 2 ? '宽大' : n === 3 ? '标准' : '紧凑'}
                 </GlassCapsule>
               ))}
             </div>
           </div>
           <div className="space-y-2">
-            <div className="text-xs text-[var(--text-dim)]">剧照瀑布流偏好列数（1–4 列，与海报列数解耦）</div>
+            <div className="text-xs text-[var(--text-dim)]">剧照瀑布流列数</div>
             <div className="flex gap-2">
               {[1, 2, 3, 4].map((n) => (
                 <GlassCapsule
@@ -281,9 +278,9 @@ export const AppearancePrefsPanel: React.FC = () => {
         </div>
       </section>
 
-      {/* 3. 首页模块自由开关与排序（继承旧仓 SettingsHomePage） */}
+      {/* 3. 首页模块排序 */}
       <section className="glass-card p-6 space-y-4">
-        <SectionHeader title="首页模块编排" subtitle="自由开关或调整首页模块展示顺序，云端同步生效" />
+        <SectionHeader title="首页模块" subtitle="开关或调整首页各版块顺序" />
         <div className="space-y-2">
           {homeModules.map((m, idx) => (
             <div
@@ -319,14 +316,6 @@ export const AppearancePrefsPanel: React.FC = () => {
               </div>
             </div>
           ))}
-        </div>
-        <div className="pt-2 flex justify-end">
-          <PrimaryCta
-            size="sm"
-            onClick={() => pushToast('外观与标题模板已同步至云端偏好', 'accent')}
-          >
-            确认亮色按钮对比度（--on-accent）
-          </PrimaryCta>
         </div>
       </section>
     </div>

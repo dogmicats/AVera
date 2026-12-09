@@ -169,7 +169,6 @@ export const HomePage: React.FC = () => {
       <section>
         <SectionHeader
           title="继续观看"
-          subtitle="跨端同步断点进度，点击即刻续播"
           action={
             <GlassCapsule size="sm" onClick={() => navigate('/mine?tab=history')}>
               全部记录 <ChevronRight className="w-3.5 h-3.5" />
@@ -232,7 +231,6 @@ export const HomePage: React.FC = () => {
       <section>
         <SectionHeader
           title="媒体库"
-          subtitle="多源片库聚合 · 点击直达对应片库视图"
           action={
             <GlassCapsule size="sm" onClick={() => navigate('/library')}>
               进入全部片库 <ChevronRight className="w-3.5 h-3.5" />
@@ -288,8 +286,7 @@ export const HomePage: React.FC = () => {
       <section>
         <SectionHeader
           title="每日推荐"
-          badge={home?.home_date || '每天固定'}
-          subtitle="结合你的评分、收藏与剧情偏好生成，金色竖线标出推荐理由"
+          badge={home?.home_date || '今日'}
           action={
             <div className="flex flex-wrap items-center gap-2">
               {(home?.recommend ?? []).length > 0 ? (

@@ -105,14 +105,9 @@ export const AdvancedFilterPage: React.FC = () => {
       <AmbientBackdrop />
 
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-white tracking-tight flex items-center gap-2">
-            <SlidersHorizontal className="w-6 h-6 text-[var(--ink)]" /> 高级组合筛选（共演与多维交集）
-          </h1>
-          <p className="text-xs text-[var(--text-faint)] mt-0.5">
-            全维度跨库筛选单一入口：多演员共演交集 · 女/男人数 · 多片库 · 高频 Top-20 标签 · 导演排除 · 评分与年份
-          </p>
-        </div>
+        <h1 className="text-2xl font-bold text-white tracking-tight flex items-center gap-2">
+          <SlidersHorizontal className="w-6 h-6 text-[var(--ink)]" /> 高级筛选
+        </h1>
         <GlassCapsule size="sm" onClick={resetAll}>
           <RotateCcw className="w-3.5 h-3.5" /> 清空全部条件
         </GlassCapsule>

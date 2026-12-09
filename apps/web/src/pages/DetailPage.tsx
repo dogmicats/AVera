@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -15,6 +15,7 @@ import {
   Heart,
   Image as ImageIcon,
   MessageSquare,
+  MoreHorizontal,
   Play,
   RefreshCw,
   RotateCcw,
@@ -97,6 +98,19 @@ export const DetailPage: React.FC = () => {
   const [subModalOpen, setSubModalOpen] = useState(false);
   const [castModal, setCastModal] = useState<{ url: string; expiresAt?: string; token: string } | null>(null);
   const [castLoading, setCastLoading] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onDown = (ev: PointerEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(ev.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    return () => document.removeEventListener('pointerdown', onDown, true);
+  }, [moreMenuOpen]);
 
   const { data: detail, isLoading } = useQuery({
     queryKey: ['item', metaId],
@@ -223,14 +237,16 @@ export const DetailPage: React.FC = () => {
       />
 
       {/* 顶部电影氛围光头图区 */}
-      <section className="relative rounded-3xl overflow-hidden border border-[var(--stroke)] min-h-[360px] md:min-h-[420px] flex items-end shadow-2xl">
-        <img
-          src={fanartUrl}
-          alt={detail.title}
-          className="absolute inset-0 w-full h-full object-cover"
-        />
-        <div className="absolute inset-0 bg-gradient-to-r from-[#0B0B0F]/95 via-[#0B0B0F]/72 to-[#0B0B0F]/35" />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/35 to-transparent" />
+      <section className="relative rounded-3xl border border-[var(--stroke)] min-h-[360px] md:min-h-[420px] flex items-end shadow-2xl">
+        <div className="absolute inset-0 rounded-3xl overflow-hidden pointer-events-none">
+          <img
+            src={fanartUrl}
+            alt={detail.title}
+            className="w-full h-full object-cover"
+          />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#0B0B0F]/95 via-[#0B0B0F]/72 to-[#0B0B0F]/35" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/35 to-transparent" />
+        </div>
 
         <GlassIconButton
           round
@@ -260,7 +276,7 @@ export const DetailPage: React.FC = () => {
                 }
               }}
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${rescrapeLoading ? 'animate-spin' : ''}`} /> 3秒重刮
+              <RefreshCw className={`w-3.5 h-3.5 ${rescrapeLoading ? 'animate-spin' : ''}`} /> 刷新信息
             </GlassCapsule>
           ) : null}
           {canonicalKey && !transport.isDemoMode() ? (
@@ -411,6 +427,70 @@ export const DetailPage: React.FC = () => {
                   <Cast className="w-4 h-4 text-[var(--ink)]" /> {castLoading ? '生成中…' : '投屏直链'}
                 </GlassCapsule>
               ) : null}
+
+              {/* 外部播放器与扩展插件收纳进「更多 ⋯」，保持头图清爽沉浸 */}
+              <div ref={moreMenuRef} className="relative">
+                <GlassCapsule size="md" active={moreMenuOpen} onClick={() => setMoreMenuOpen((v) => !v)}>
+                  <MoreHorizontal className="w-4 h-4" /> 更多
+                </GlassCapsule>
+                {moreMenuOpen ? (
+                  <div className="absolute right-0 mt-2 w-56 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1 text-xs">
+                    <div className="px-2.5 py-1 text-[10px] text-[var(--text-faint)]">外部播放器</div>
+                    {([
+                      ['mpv', '用 mpv 播放'],
+                      ['potplayer', '用 PotPlayer 播放'],
+                      ['iina', '用 IINA 播放'],
+                    ] as const).map(([proto, lbl]) => (
+                      <button
+                        key={proto}
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void launchExternalPlayer(proto, absPlayUrl);
+                        }}
+                        className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 flex items-center justify-between cursor-pointer"
+                      >
+                        <span>{lbl}</span>
+                        <ExternalLink className="w-3 h-3 text-[var(--text-faint)]" />
+                      </button>
+                    ))}
+                    {(() => {
+                      const acts = (capabilities?.plugins?.actions || []).filter(
+                        (a) => a.placement === 'detail' && (!a.requires_admin || capabilities?.role === 'admin'),
+                      );
+                      if (acts.length === 0) return null;
+                      return (
+                        <>
+                          <div className="my-1 border-t border-[var(--stroke)]" />
+                          <div className="px-2.5 py-1 text-[10px] text-[var(--text-faint)]">扩展插件动作</div>
+                          {acts.map((act) => (
+                            <button
+                              key={`${act.plugin_id}:${act.id}`}
+                              type="button"
+                              onClick={async () => {
+                                setMoreMenuOpen(false);
+                                try {
+                                  const res = await runPluginAction(act.plugin_id, act.id, {
+                                    canonical_key: canonicalKey,
+                                    item_id: detail.id,
+                                    number: detail.number,
+                                  });
+                                  pushToast(`${act.label}：${String(res.message || res.summary || '执行完成')}`, 'accent');
+                                } catch (e) {
+                                  pushToast(e instanceof Error ? e.message : `${act.label} 失败`, 'danger');
+                                }
+                              }}
+                              className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 truncate cursor-pointer"
+                            >
+                              {act.label}
+                            </button>
+                          ))}
+                        </>
+                      );
+                    })()}
+                  </div>
+                ) : null}
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-4 pt-1 text-xs">
@@ -438,44 +518,6 @@ export const DetailPage: React.FC = () => {
                   </button>
                 ))}
               </div>
-
-              <div className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-dim)]">
-                <span>外部逃生舱：</span>
-                {(['mpv', 'potplayer', 'iina'] as const).map((proto) => (
-                  <button
-                    key={proto}
-                    type="button"
-                    onClick={() => void launchExternalPlayer(proto, absPlayUrl)}
-                    className="px-2 py-0.5 rounded-full bg-white/[0.07] hover:bg-white/[0.15] text-white/90 inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    {proto} <ExternalLink className="w-2.5 h-2.5" />
-                  </button>
-                ))}
-              </div>
-
-              {/* 插件动态详情页动作槽位（仅由 capabilities.plugins.actions 动态渲染，零硬编码） */}
-              {(capabilities?.plugins?.actions || [])
-                .filter((a) => a.placement === 'detail' && (!a.requires_admin || capabilities?.role === 'admin'))
-                .map((act) => (
-                  <GlassCapsule
-                    key={`${act.plugin_id}:${act.id}`}
-                    size="sm"
-                    onClick={async () => {
-                      try {
-                        const res = await runPluginAction(act.plugin_id, act.id, {
-                          canonical_key: canonicalKey,
-                          item_id: detail.id,
-                          number: detail.number,
-                        });
-                        pushToast(`${act.label}：${String(res.message || res.summary || '执行完成')}`, 'accent');
-                      } catch (e) {
-                        pushToast(e instanceof Error ? e.message : `${act.label} 失败`, 'danger');
-                      }
-                    }}
-                  >
-                    {act.label}
-                  </GlassCapsule>
-                ))}
             </div>
           </div>
         </div>

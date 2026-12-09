@@ -192,12 +192,7 @@ export const RadarPage: React.FC = () => {
       <AmbientBackdrop />
 
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-white tracking-tight">分来源订阅池 & 演员追更雷达</h1>
-          <p className="text-xs text-[var(--text-faint)] mt-0.5">
-            与正式片库物理隔离 · 实时碰撞库存亮出可洗版对比条 · 支持键盘 Y/N/S 极速滑卡审片与 Top 3 磁力/ED2K 一键复制
-          </p>
-        </div>
+        <h1 className="text-2xl font-bold text-white tracking-tight">订阅池与雷达</h1>
 
         <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light">
           <GlassCapsule size="sm" active={mode === 'pool_wall'} onClick={() => setMode('pool_wall')}>
