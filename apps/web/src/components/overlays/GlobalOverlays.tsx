@@ -717,6 +717,7 @@ const ConnectServerModal: React.FC = () => {
   const [activeServerName, setActiveServerName] = useState('');
   const [manualAddrOpen, setManualAddrOpen] = useState(false);
   const [wanFieldOpen, setWanFieldOpen] = useState(Boolean(transportCfg.wanBase));
+  const [pickingServerId, setPickingServerId] = useState('');
 
   const [lanServers, setLanServers] = useState<DiscoveredServer[]>([]);
   const [scanningLan, setScanningLan] = useState(false);
@@ -814,27 +815,33 @@ const ConnectServerModal: React.FC = () => {
   }, [connectModalOpen, isDesktop, setupRequired]);
 
   const selectDiscoveredServer = async (srv: DiscoveredServer) => {
-    // 严格遵守红线：点选局域网服务器绝不覆写用户手填的外网地址
-    const nextWan = wanBase.trim() || srv.wan_url || '';
-    setServerBase(srv.url);
-    setServerId(srv.server_id);
-    setActiveServerName(srv.server_name);
-    if (!wanBase.trim() && srv.wan_url) setWanBase(srv.wan_url);
-    transport.setConfig({
-      mode: 'direct',
-      serverBase: srv.url,
-      wanBase: nextWan,
-      serverId: srv.server_id,
-    });
-    const ok = await connectServer({
-      mode: 'direct',
-      serverBase: srv.url,
-      wanBase: nextWan,
-      serverId: srv.server_id,
-    });
-    if (!ok) {
-      await loadPublicUsers();
-      setStep('login');
+    if (pickingServerId) return;
+    setPickingServerId(srv.server_id);
+    try {
+      // 严格遵守红线：点选局域网服务器绝不覆写用户手填的外网地址
+      const nextWan = wanBase.trim() || srv.wan_url || '';
+      setServerBase(srv.url);
+      setServerId(srv.server_id);
+      setActiveServerName(srv.server_name);
+      if (!wanBase.trim() && srv.wan_url) setWanBase(srv.wan_url);
+      transport.setConfig({
+        mode: 'direct',
+        serverBase: srv.url,
+        wanBase: nextWan,
+        serverId: srv.server_id,
+      });
+      const ok = await connectServer({
+        mode: 'direct',
+        serverBase: srv.url,
+        wanBase: nextWan,
+        serverId: srv.server_id,
+      });
+      if (!ok) {
+        await loadPublicUsers();
+        setStep('login');
+      }
+    } finally {
+      setPickingServerId('');
     }
   };
 
@@ -1003,13 +1010,15 @@ const ConnectServerModal: React.FC = () => {
                 <div className="space-y-2 max-h-48 overflow-y-auto pr-0.5">
                   {lanServers.map((srv) => {
                     const isCurrent = serverBase.replace(/\/+$/, '') === srv.url.replace(/\/+$/, '');
+                    const isPicking = pickingServerId === srv.server_id;
                     return (
                       <button
                         key={srv.server_id}
                         type="button"
+                        disabled={Boolean(pickingServerId)}
                         onClick={() => void selectDiscoveredServer(srv)}
                         className={[
-                          'w-full p-3.5 rounded-2xl border text-left flex items-center justify-between gap-3 transition-all cursor-pointer group',
+                          'w-full p-3.5 rounded-2xl border text-left flex items-center justify-between gap-3 transition-all cursor-pointer group disabled:opacity-60',
                           isCurrent
                             ? 'bg-[rgba(var(--accent-rgb),0.16)] border-[rgba(var(--ink-rgb),0.6)]'
                             : 'bg-white/[0.04] border-white/10 hover:bg-white/[0.08] hover:border-white/20',
@@ -1025,11 +1034,19 @@ const ConnectServerModal: React.FC = () => {
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
-                          <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300 tabular-nums">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                            {srv.latency_ms}ms
-                          </span>
-                          <ArrowRight className="w-4 h-4 text-white/50 group-hover:text-white group-hover:translate-x-0.5 transition-all" />
+                          {isPicking ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ink)]">
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" /> 连接中…
+                            </span>
+                          ) : (
+                            <>
+                              <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300 tabular-nums">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                                {srv.latency_ms}ms
+                              </span>
+                              <ArrowRight className="w-4 h-4 text-white/50 group-hover:text-white group-hover:translate-x-0.5 transition-all" />
+                            </>
+                          )}
                         </div>
                       </button>
                     );
@@ -1200,7 +1217,10 @@ const ConnectServerModal: React.FC = () => {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setStep('server')}
+                  onClick={() => {
+                    setStep('server');
+                    void runLanScan(false);
+                  }}
                   className="text-[11px] text-[var(--ink)] hover:underline shrink-0 cursor-pointer"
                 >
                   切换服务器

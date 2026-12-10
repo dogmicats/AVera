@@ -86,10 +86,12 @@ class TransportAdapterImpl {
     } catch {
       // ignore storage errors
     }
-    // 桌面端绝不能落入 Web 相对路径 proxy 模式（tauri.localhost 无同源后端）
-    if (isTauriRuntime() && base.mode === 'proxy') {
-      base.mode = 'direct';
-      if (!base.serverBase || base.serverBase === '.') {
+    // 桌面端绝不能落入 Web 相对路径 proxy 模式，也自动修复残留的虚拟 TUN/Docker 死地址 (172.16-31.x)
+    if (isTauriRuntime()) {
+      if (base.mode === 'proxy') {
+        base.mode = 'direct';
+      }
+      if (!base.serverBase || base.serverBase === '.' || /^http:\/\/172\.(1[6-9]|2\d|3[01])\./.test(base.serverBase)) {
         base.serverBase = 'http://127.0.0.1:8780';
         base.userBase = base.serverBase;
       }
@@ -174,10 +176,21 @@ class TransportAdapterImpl {
     const lan = this.normalizeBase(this.cfg.serverBase);
     const wan = this.cfg.wanBase ? this.normalizeBase(this.cfg.wanBase) : '';
     const check = async (base: string, kind: 'lan' | 'wan'): Promise<{ base: string; kind: 'lan' | 'wan' }> => {
+      const healthUrl = `${base}/api/v1/health`;
+      if (isTauriRuntime() && healthUrl.startsWith('http://')) {
+        const res = await desktopBridge.httpRequest({
+          url: healthUrl,
+          method: 'GET',
+          headers: {},
+          timeout_ms: 1500,
+        });
+        if (!res || !res.ok) throw new Error(res?.error || `HTTP ${res?.status ?? 0}`);
+        return { base, kind };
+      }
       const ctrl = new AbortController();
-      const t = window.setTimeout(() => ctrl.abort(), 2000);
+      const t = window.setTimeout(() => ctrl.abort(), 1800);
       try {
-        const r = await fetch(`${base}/api/v1/health`, { signal: ctrl.signal });
+        const r = await fetch(healthUrl, { signal: ctrl.signal });
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return { base, kind };
       } finally {
@@ -330,30 +343,48 @@ class TransportAdapterImpl {
   /**
    * 统一解析服务端返回的图片/缩略图/剧照/视频签名 URL
    * 安全红线：严禁拼接 ?token=；服务端已输出短期 HMAC 签名 (?exp=&sig=)
+   * 桌面端对 http:// 图片资源自动走原生 avera-media:// 协议，彻底免疫 WebView2 本地网络拦截
    */
   resolveMediaUrl(raw?: string): string {
     if (!raw) return '';
+    let resolved = raw;
     if (
       raw.startsWith('data:') ||
       raw.startsWith('blob:') ||
       raw.startsWith('http://') ||
       raw.startsWith('https://')
     ) {
-      return raw;
+      resolved = raw;
+    } else {
+      const base = this.cfg.mode === 'proxy' ? '.' : this.activeBase;
+      if (raw.startsWith('./')) {
+        resolved = base === '.' ? raw : `${base}${raw.slice(1)}`;
+      } else if (raw.startsWith('/')) {
+        resolved = base === '.' ? `.${raw}` : `${base}${raw}`;
+      }
     }
-    const base = this.cfg.mode === 'proxy' ? '.' : this.activeBase;
-    if (raw.startsWith('./')) {
-      return base === '.' ? raw : `${base}${raw.slice(1)}`;
+    if (
+      isTauriRuntime() &&
+      resolved.startsWith('http://') &&
+      !resolved.startsWith('http://avera-media.localhost/') &&
+      !resolved.startsWith('http://tauri.localhost/') &&
+      !resolved.includes('/play/')
+    ) {
+      return `http://avera-media.localhost/p?url=${encodeURIComponent(resolved)}`;
     }
-    if (raw.startsWith('/')) {
-      return base === '.' ? `.${raw}` : `${base}${raw}`;
-    }
-    return raw;
+    return resolved;
   }
 
   resolveAbsoluteUrl(raw?: string): string {
-    const rel = this.resolveMediaUrl(raw);
-    if (!rel) return '';
+    if (!raw) return '';
+    if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
+    const base = this.cfg.mode === 'proxy' ? '.' : this.activeBase;
+    let rel = raw;
+    if (raw.startsWith('./')) {
+      rel = base === '.' ? raw : `${base}${raw.slice(1)}`;
+    } else if (raw.startsWith('/')) {
+      rel = base === '.' ? `.${raw}` : `${base}${raw}`;
+    }
     if (rel.startsWith('http://') || rel.startsWith('https://')) return rel;
     if (typeof window !== 'undefined') {
       return new URL(rel, window.location.href).toString();
@@ -399,6 +430,47 @@ class TransportAdapterImpl {
     }
     if (!skipCsrf && this.cfg.csrfToken && method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
       headers.set('X-AVera-CSRF', this.cfg.csrfToken);
+    }
+
+    // Desktop 原生直连 http:// 走 Rust socket 通道（彻底免疫 WebView2 LNA/PNA/CORS 与代理劫持）
+    if (isTauriRuntime() && !isFormData && url.startsWith('http://')) {
+      const hdrMap: Record<string, string> = {};
+      headers.forEach((v, k) => {
+        hdrMap[k] = v;
+      });
+      const nativeRes = await desktopBridge.httpRequest({
+        url,
+        method,
+        headers: hdrMap,
+        body: typeof rest.body === 'string' ? rest.body : undefined,
+        timeout_ms: timeoutMs,
+      });
+      if (nativeRes) {
+        if (nativeRes.error || nativeRes.status === 0) {
+          throw new TransportError(0, nativeRes.error || '无法连接到 AVera 服务器');
+        }
+        if (!nativeRes.ok) {
+          let msg = `HTTP ${nativeRes.status}`;
+          const retryRaw = nativeRes.headers['retry-after'];
+          const retryAfter = retryRaw ? Number(retryRaw) : undefined;
+          if (nativeRes.body) {
+            try {
+              const j = JSON.parse(nativeRes.body) as { detail?: string; error?: string; message?: string };
+              msg = j.detail || j.error || j.message || nativeRes.body.slice(0, 240);
+            } catch {
+              msg = nativeRes.body.slice(0, 240);
+            }
+          }
+          throw new TransportError(nativeRes.status, msg, retryAfter);
+        }
+        const txt = nativeRes.body || '';
+        if (!txt) return {} as T;
+        try {
+          return JSON.parse(txt) as T;
+        } catch {
+          return txt as unknown as T;
+        }
+      }
     }
 
     const controller = new AbortController();

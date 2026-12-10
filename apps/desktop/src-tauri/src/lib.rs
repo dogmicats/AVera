@@ -5,10 +5,13 @@
 //! - LAN SMB Direct-Play Probe & External Player Escape Hatch
 
 mod discovery;
+mod http_client;
 mod mpv_engine;
 
 use discovery::{discover_lan_servers, DiscoveredServer};
+use http_client::{execute_http_binary, execute_http_text, percent_decode, NativeHttpRequest, NativeHttpResponse};
 use mpv_engine::{MpvController, MpvLoadPayload, MpvLoadResult, NativeMpvInfo, NativeMpvState};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tauri::{Manager, State, Window};
@@ -179,10 +182,23 @@ async fn avera_lan_discover(
     timeout_ms: Option<u64>,
 ) -> Vec<DiscoveredServer> {
     let subnet = force_subnet.unwrap_or(false);
-    let budget = timeout_ms.unwrap_or(1100);
+    let budget = timeout_ms.unwrap_or(900);
     tauri::async_runtime::spawn_blocking(move || discover_lan_servers(subnet, budget))
         .await
         .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn avera_http_request(payload: NativeHttpRequest) -> NativeHttpResponse {
+    tauri::async_runtime::spawn_blocking(move || execute_http_text(payload))
+        .await
+        .unwrap_or_else(|e| NativeHttpResponse {
+            ok: false,
+            status: 0,
+            headers: HashMap::new(),
+            body: String::new(),
+            error: Some(format!("HTTP task failed: {}", e)),
+        })
 }
 
 fn collect_mpv_search_dirs(app: &tauri::App) -> Vec<PathBuf> {
@@ -227,6 +243,54 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("avera-media", |_ctx, request, responder| {
+            let uri_str = request.uri().to_string();
+            let auth_hdr = request
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            tauri::async_runtime::spawn_blocking(move || {
+                let target_url = uri_str
+                    .split_once("url=")
+                    .map(|(_, rest)| rest.split('&').next().unwrap_or(rest))
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                if !target_url.starts_with("http://") {
+                    let resp = tauri::http::Response::builder()
+                        .status(400)
+                        .header("Content-Type", "text/plain")
+                        .body(b"Invalid media proxy URL".to_vec())
+                        .unwrap();
+                    responder.respond(resp);
+                    return;
+                }
+                let mut hdrs = HashMap::new();
+                if let Some(a) = auth_hdr {
+                    hdrs.insert("Authorization".to_string(), a);
+                }
+                match execute_http_binary(&target_url, "GET", &hdrs, None, 15000, 32 * 1024 * 1024) {
+                    Ok(res) => {
+                        let resp = tauri::http::Response::builder()
+                            .status(res.status)
+                            .header("Content-Type", res.content_type)
+                            .header("Cache-Control", "private, max-age=3600")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(res.body)
+                            .unwrap();
+                        responder.respond(resp);
+                    }
+                    Err(_) => {
+                        let resp = tauri::http::Response::builder()
+                            .status(502)
+                            .header("Content-Type", "text/plain")
+                            .body(Vec::new())
+                            .unwrap();
+                        responder.respond(resp);
+                    }
+                }
+            });
+        })
         .setup(|app| {
             let search_dirs = collect_mpv_search_dirs(app);
             app.manage(AppState {
@@ -258,6 +322,7 @@ pub fn run() {
             avera_check_local_path,
             avera_open_external,
             avera_lan_discover,
+            avera_http_request,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AVera Desktop application");

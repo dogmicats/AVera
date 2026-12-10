@@ -405,14 +405,18 @@ fn run_subnet_http_discovery(local_ips: &[Ipv4Addr], force_subnet: bool) -> Vec<
     }
 
     // Choose subnets to sweep:
-    // - Quick scan: all physical 192.168.x.0/24 subnets (up to 2), or top 1 subnet if no 192.168 exists.
+    // - Quick scan: ONLY physical 192.168.x.0/24 subnets (up to 2) so VPN/TUN adapters (10.x/172.x)
+    //   never add seconds of dead timeouts; falls back to top 1 subnet if no 192.168 NIC exists.
     // - Expanded scan (`force_subnet`): up to 4 subnets including 10.x and 172.x.
     let mut selected_prefixes: Vec<[u8; 3]> = Vec::new();
     let max_subnets = if force_subnet { 4 } else { 2 };
+    let has_192 = local_ips.iter().any(|ip| lan_ip_priority(*ip) == 0);
     for ip in local_ips {
         let prio = lan_ip_priority(*ip);
+        if !force_subnet && has_192 && prio > 0 {
+            continue;
+        }
         if !force_subnet && prio >= 3 && !selected_prefixes.is_empty() {
-            // Skip Docker/WSL/TUN virtual 172.16-31 subnets during quick scan if we already have real LANs
             continue;
         }
         let o = ip.octets();
@@ -436,8 +440,8 @@ fn run_subnet_http_discovery(local_ips: &[Ipv4Addr], force_subnet: bool) -> Vec<
 
     let work = Arc::new(Mutex::new(queue));
     let found = Arc::new(Mutex::new(Vec::<DiscoveredServer>::new()));
-    let workers = if force_subnet { 80usize } else { 64usize };
-    let connect_timeout = if force_subnet { 220u64 } else { 180u64 };
+    let workers = if force_subnet { 128usize } else { 128usize };
+    let connect_timeout = if force_subnet { 200u64 } else { 150u64 };
     let mut handles = Vec::with_capacity(workers);
 
     for _ in 0..workers {
