@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -9,6 +9,8 @@ import {
   CheckCircle2,
   ClipboardCopy,
   Cpu,
+  Eye,
+  EyeOff,
   HardDrive,
   Inbox,
   PauseCircle,
@@ -59,6 +61,7 @@ import {
   triggerVisionBackfill,
 } from '@/api/client';
 import { useApp } from '@/state/appStore';
+import { detectLlmPresetId, mergeLlmPresets } from '@/design/llmPresets';
 import { AmbientBackdrop, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 import { MigrationWizardPanel } from '@/components/admin/MigrationAndCaretakerPanels';
 import {
@@ -431,7 +434,7 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onOpenMigration: () => vo
  * ========================================================================= */
 const AiAndSubtitlesTab: React.FC = () => {
   const { pushToast } = useApp();
-  const { data: cfg, refetch: refetchCfg } = useQuery({ queryKey: ['v1-llm-cfg'], queryFn: fetchV1LlmConfig });
+  const { data: cfgResp, refetch: refetchCfg } = useQuery({ queryKey: ['v1-llm-cfg'], queryFn: fetchV1LlmConfig });
   const { data: usage, refetch: refetchUsage } = useQuery({ queryKey: ['v1-llm-usage'], queryFn: fetchV1LlmUsage });
   const { data: profiles = [], refetch: refetchProfiles } = useQuery({ queryKey: ['v1-llm-profiles'], queryFn: fetchLlmProfiles });
   const { data: transPlan, refetch: refetchTrans } = useQuery({ queryKey: ['v1-trans-plan'], queryFn: fetchTranslatePlan });
@@ -439,33 +442,103 @@ const AiAndSubtitlesTab: React.FC = () => {
   const { data: vision, refetch: refetchVision } = useQuery({ queryKey: ['vision-engine'], queryFn: fetchVisionEngineStatus });
   const { data: aliases = [], refetch: refetchAliases } = useQuery({ queryKey: ['search-aliases'], queryFn: fetchSearchAliases });
 
+  const cfg = cfgResp?.config;
+  const presets = useMemo(() => mergeLlmPresets(cfgResp?.presets), [cfgResp?.presets]);
+
   const [configOpen, setConfigOpen] = useState(false);
+  const autoOpenedRef = useRef(false);
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const [presetId, setPresetId] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
   const [model, setModel] = useState('');
+  const [customModelMode, setCustomModelMode] = useState(false);
   const [apiKey, setApiKey] = useState('');
+  const [showKey, setShowKey] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [profName, setProfName] = useState('');
-  const [testMsg, setTestMsg] = useState('');
+  const [testState, setTestState] = useState<{ ok: boolean | null; msg: string }>({ ok: null, msg: '' });
   const [aliasFrom, setAliasFrom] = useState('');
   const [aliasTo, setAliasTo] = useState('');
 
   useEffect(() => {
-    if (cfg) {
-      setBaseUrl(String(cfg.base_url || ''));
-      setModel(String(cfg.model || ''));
+    if (!cfg) return;
+    const nextUrl = String(cfg.base_url || '');
+    const nextModel = String(cfg.model || '');
+    const detected = detectLlmPresetId(nextUrl, presets);
+    const matchedPreset = presets.find((p) => p.id === detected);
+    setBaseUrl(nextUrl);
+    setModel(nextModel);
+    setPresetId(detected);
+    setCustomModelMode(
+      Boolean(
+        nextModel &&
+          matchedPreset &&
+          matchedPreset.models.length > 0 &&
+          !matchedPreset.models.includes(nextModel),
+      ),
+    );
+    if (!autoOpenedRef.current) {
+      autoOpenedRef.current = true;
+      if (!nextUrl) {
+        setConfigOpen(true);
+      }
     }
-  }, [cfg]);
+  }, [cfg, presets]);
+
+  const activePreset = useMemo(() => presets.find((p) => p.id === presetId) || null, [presets, presetId]);
+  const hasSavedKey = Boolean(cfg?.has_api_key);
+  const savedKeyMasked = String(cfg?.api_key_masked || '');
+  const isConfigured = Boolean((cfg?.base_url || '').trim() && (cfg?.model || '').trim());
+  const savedPreset = useMemo(
+    () => presets.find((p) => p.id === detectLlmPresetId(String(cfg?.base_url || ''), presets)) || null,
+    [cfg?.base_url, presets],
+  );
+
+  const handleSelectPreset = (nextId: string) => {
+    setPresetId(nextId);
+    setTestState({ ok: null, msg: '' });
+    if (!nextId) return;
+    const chosen = presets.find((p) => p.id === nextId);
+    if (!chosen) return;
+    if (chosen.id !== 'custom') {
+      setBaseUrl(chosen.baseUrl);
+      setModel(chosen.defaultModel || chosen.models[0] || '');
+      setCustomModelMode(false);
+      if (chosen.requiresKey && !hasSavedKey) {
+        window.requestAnimationFrame(() => apiKeyInputRef.current?.focus());
+      }
+    } else {
+      setCustomModelMode(true);
+    }
+  };
 
   const lightPool = (usage?.today_light_pool || {}) as Record<string, number>;
   const backPool = (usage?.today_backfill_pool || {}) as Record<string, number>;
   const paused = Boolean(usage?.paused);
+  const useModelSelect = Boolean(activePreset && activePreset.models.length > 0 && !customModelMode);
 
   return (
     <div className="space-y-6">
       {/* 顶部 AI 模型状态与今日费用总览 */}
       <div className="glass-card p-6 flex flex-wrap items-center justify-between gap-4 border-[var(--stroke-hi)]">
         <div className="space-y-1">
-          <div className="text-xs text-[var(--ink)] font-semibold flex items-center gap-1.5">
-            <Cpu className="w-3.5 h-3.5" /> 当前模型：{model || '未配置（点击右侧填入 Key 即可开启）'}
+          <div className="text-xs text-[var(--ink)] font-semibold flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5">
+              <Cpu className="w-3.5 h-3.5" />
+              当前模型：
+              {isConfigured
+                ? `${savedPreset && savedPreset.id !== 'custom' ? `${savedPreset.shortName} · ` : ''}${String(cfg?.model || model)}`
+                : '未配置（下方选服务商并填入 Key 即可开启）'}
+            </span>
+            {isConfigured && hasSavedKey ? (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-400/30">
+                已存密钥 {savedKeyMasked || '已保护'}
+              </span>
+            ) : isConfigured && savedPreset && !savedPreset.requiresKey ? (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-400/30">
+                本地免 Key
+              </span>
+            ) : null}
           </div>
           <div className="text-sm text-white">
             今日开销 <strong className="tabular-nums">¥{((lightPool.cost ?? 0) + (backPool.cost ?? 0)).toFixed(4)}</strong>
@@ -495,42 +568,215 @@ const AiAndSubtitlesTab: React.FC = () => {
 
       {/* 按需展开的模型与多 Profile 配置区 */}
       {configOpen ? (
-        <div className="glass-card p-6 space-y-4 text-xs border-[var(--stroke-hi)]">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="glass-card p-6 space-y-5 text-xs border-[var(--stroke-hi)]">
+          {/* 第 1 步 + 第 2 步：选服务商自动填默认项，只需填写 API Key */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className="block text-[var(--text-dim)] mb-1">接口地址（OpenAI 兼容）</label>
-              <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+              <label htmlFor="llm-provider-preset" className="flex items-center justify-between text-[var(--text-dim)] mb-1.5">
+                <span className="font-medium text-white/90">1. 选择 AI 服务商（自动填入默认地址与模型）</span>
+              </label>
+              <select
+                id="llm-provider-preset"
+                value={presetId}
+                onChange={(e) => handleSelectPreset(e.target.value)}
+                className="w-full px-3 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke-hi)] text-white focus:outline-none focus:border-[var(--accent)] cursor-pointer"
+              >
+                <option value="" className="bg-[#161215] text-white/70">
+                  请选择常用 AI 服务商（DeepSeek / 硅基流动 / 通义千问 / Gemini / Ollama…）
+                </option>
+                {presets.map((p) => (
+                  <option key={p.id} value={p.id} className="bg-[#161215] text-white">
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              {activePreset?.keyHint ? (
+                <div className="mt-1.5 text-[11px] text-[var(--text-dim)]">{activePreset.keyHint}</div>
+              ) : null}
             </div>
+
             <div>
-              <label className="block text-[var(--text-dim)] mb-1">模型名</label>
-              <input value={model} onChange={(e) => setModel(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-            </div>
-            <div>
-              <label className="block text-[var(--text-dim)] mb-1">API Key（只写不回显）</label>
-              <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="留空保持已存密钥" className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+              <label htmlFor="llm-api-key" className="flex items-center justify-between text-[var(--text-dim)] mb-1.5">
+                <span className="font-medium text-white/90">2. API Key（只写不回显）</span>
+                {hasSavedKey ? (
+                  <span className="text-[10px] text-emerald-300">已存密钥 {savedKeyMasked} · 留空保持不变</span>
+                ) : activePreset && !activePreset.requiresKey ? (
+                  <span className="text-[10px] text-emerald-300">本地服务可留空</span>
+                ) : activePreset ? (
+                  <span className="text-[10px] text-[var(--ink)]">只需填写此项即可保存</span>
+                ) : null}
+              </label>
+              <div className="relative">
+                <input
+                  id="llm-api-key"
+                  ref={apiKeyInputRef}
+                  type={showKey ? 'text' : 'password'}
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder={
+                    hasSavedKey
+                      ? '已存密钥，留空保持不变；输入新 Key 将覆盖'
+                      : activePreset?.keyPlaceholder || '选择左侧服务商后在此粘贴 API Key'
+                  }
+                  className={`w-full pl-3 pr-9 py-2.5 rounded-xl bg-white/[0.06] border text-white focus:outline-none focus:border-[var(--accent)] ${
+                    activePreset?.requiresKey && !hasSavedKey && !apiKey.trim()
+                      ? 'border-[var(--accent)]/60'
+                      : 'border-[var(--stroke)]'
+                  }`}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowKey((v) => !v)}
+                  aria-label={showKey ? '隐藏 API Key' : '显示 API Key'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--text-dim)] hover:text-white cursor-pointer"
+                >
+                  {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
           </div>
+
+          {/* 自动填入的默认项（模型与接口地址，可按需微调） */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-white/[0.06]">
+            <div>
+              <div className="flex items-center justify-between text-[var(--text-dim)] mb-1.5">
+                <label htmlFor="llm-model-field">
+                  模型名{activePreset && activePreset.id !== 'custom' ? '（已自动预选）' : ''}
+                </label>
+                {activePreset && activePreset.models.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (customModelMode) {
+                        setCustomModelMode(false);
+                        if (!activePreset.models.includes(model)) {
+                          setModel(activePreset.defaultModel || activePreset.models[0] || '');
+                        }
+                      } else {
+                        setCustomModelMode(true);
+                      }
+                    }}
+                    className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    {customModelMode ? '切回推荐列表' : '手动输入模型名'}
+                  </button>
+                ) : null}
+              </div>
+              {useModelSelect && activePreset ? (
+                <select
+                  id="llm-model-field"
+                  value={activePreset.models.includes(model) ? model : activePreset.defaultModel}
+                  onChange={(e) => {
+                    if (e.target.value === '__custom__') {
+                      setCustomModelMode(true);
+                      return;
+                    }
+                    setModel(e.target.value);
+                  }}
+                  className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--accent)] cursor-pointer"
+                >
+                  {activePreset.models.map((m) => (
+                    <option key={m} value={m} className="bg-[#161215] text-white">
+                      {m}
+                      {m === activePreset.defaultModel ? '（推荐默认）' : ''}
+                    </option>
+                  ))}
+                  <option value="__custom__" className="bg-[#161215] text-white/75">
+                    自定义其他模型名…
+                  </option>
+                </select>
+              ) : (
+                <input
+                  id="llm-model-field"
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder="例如 deepseek-chat / gpt-4o-mini / qwen-plus"
+                  className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--accent)]"
+                />
+              )}
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between text-[var(--text-dim)] mb-1.5">
+                <label htmlFor="llm-base-url">接口地址（OpenAI 兼容）</label>
+                {activePreset && activePreset.id !== 'custom' && baseUrl === activePreset.baseUrl ? (
+                  <span className="text-[10px] text-emerald-300">已自动填入默认值</span>
+                ) : null}
+              </div>
+              <input
+                id="llm-base-url"
+                value={baseUrl}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setBaseUrl(val);
+                  setPresetId(detectLlmPresetId(val, presets));
+                }}
+                placeholder="https://api.deepseek.com/v1"
+                className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white/90 focus:outline-none focus:border-[var(--accent)]"
+              />
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center gap-2">
             <PrimaryCta
               size="sm"
+              disabled={saving}
               onClick={async () => {
-                await saveV1LlmConfig({ base_url: baseUrl.trim(), model: model.trim(), ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}) });
-                setApiKey('');
-                pushToast('模型配置已保存', 'accent');
-                await refetchCfg();
+                if (!baseUrl.trim()) {
+                  pushToast('请先选择 AI 服务商或填写接口地址', 'danger');
+                  return;
+                }
+                if (!model.trim()) {
+                  pushToast('请先选择或填写模型名', 'danger');
+                  return;
+                }
+                setSaving(true);
+                try {
+                  const payload: Record<string, unknown> = {
+                    base_url: baseUrl.trim(),
+                    model: model.trim(),
+                    ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+                  };
+                  if (activePreset && activePreset.id !== 'custom') {
+                    if (activePreset.priceInPerM !== undefined) payload.price_in_per_m = activePreset.priceInPerM;
+                    if (activePreset.priceOutPerM !== undefined) payload.price_out_per_m = activePreset.priceOutPerM;
+                    if (activePreset.disableThinking !== undefined) payload.disable_thinking = activePreset.disableThinking;
+                  }
+                  await saveV1LlmConfig(payload);
+                  setApiKey('');
+                  setShowKey(false);
+                  pushToast('模型配置已保存', 'accent');
+                  await refetchCfg();
+                } catch (e) {
+                  pushToast(e instanceof Error ? e.message : '保存失败，请检查配置', 'danger');
+                } finally {
+                  setSaving(false);
+                }
               }}
             >
-              保存配置
+              {saving ? '保存中…' : '保存配置'}
             </PrimaryCta>
             <GlassCapsule
               size="sm"
               onClick={async () => {
-                setTestMsg('测通中…');
+                if (!baseUrl.trim()) {
+                  setTestState({ ok: false, msg: '请先选择服务商或填写接口地址' });
+                  return;
+                }
+                setTestState({ ok: null, msg: '测通中…' });
                 try {
-                  const r = await testV1LlmConfig({ base_url: baseUrl.trim(), model: model.trim(), ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}) });
-                  setTestMsg(r.ok ? `连通成功 (${String(r.latency_ms ?? 0)}ms)` : `失败：${String(r.error || '检查 Key')}`);
+                  const r = await testV1LlmConfig({
+                    base_url: baseUrl.trim(),
+                    model: model.trim(),
+                    ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+                  });
+                  setTestState(
+                    r.ok
+                      ? { ok: true, msg: `连通成功 (${String(r.latency_ms ?? 0)}ms)` }
+                      : { ok: false, msg: `连接失败：${String(r.error || '请检查 API Key 或网络')}` },
+                  );
                 } catch (e) {
-                  setTestMsg(e instanceof Error ? e.message : '测试失败');
+                  setTestState({ ok: false, msg: e instanceof Error ? e.message : '测试失败' });
                 }
               }}
             >
@@ -539,18 +785,41 @@ const AiAndSubtitlesTab: React.FC = () => {
             <GlassCapsule size="sm" onClick={async () => { await resetV1LlmBreaker(); pushToast('已复位熔断器', 'accent'); await refetchUsage(); }}>
               复位熔断
             </GlassCapsule>
-            {testMsg ? <span className="text-[var(--ink)]">{testMsg}</span> : null}
+            {testState.msg ? (
+              <span
+                className={
+                  testState.ok === true
+                    ? 'text-emerald-300 inline-flex items-center gap-1'
+                    : testState.ok === false
+                      ? 'text-rose-300'
+                      : 'text-[var(--ink)]'
+                }
+              >
+                {testState.ok === true ? <CheckCircle2 className="w-3.5 h-3.5" /> : null}
+                {testState.msg}
+              </span>
+            ) : null}
           </div>
 
           <div className="pt-3 border-t border-[var(--stroke)] space-y-2">
             <div className="flex gap-2">
-              <input value={profName} onChange={(e) => setProfName(e.target.value)} placeholder="另存为方案名（如 DeepSeek / 本地 Ollama）" className="flex-1 px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+              <input
+                value={profName}
+                onChange={(e) => setProfName(e.target.value)}
+                placeholder={`另存为方案名（如 ${activePreset?.shortName || 'DeepSeek'} / 本地 Ollama）`}
+                className="flex-1 px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              />
               <GlassCapsule
                 size="sm"
                 onClick={async () => {
-                  if (!profName.trim()) return;
-                  await upsertLlmProfile({ name: profName.trim(), base_url: baseUrl.trim(), model: model.trim(), ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}) });
+                  const finalName = profName.trim() || (activePreset && activePreset.id !== 'custom' ? activePreset.shortName : '');
+                  if (!finalName) {
+                    pushToast('请输入方案名', 'danger');
+                    return;
+                  }
+                  await upsertLlmProfile({ name: finalName, base_url: baseUrl.trim(), model: model.trim(), ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}) });
                   setProfName('');
+                  pushToast(`已保存方案「${finalName}」`, 'accent');
                   await refetchProfiles();
                 }}
               >

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   CheckCircle2,
@@ -50,6 +50,7 @@ import {
 } from '@/api/averaV1';
 import { cleanStorageBlock, fetchStorageReport } from '@/api/client';
 import { useApp } from '@/state/appStore';
+import { detectLlmPresetId, mergeLlmPresets } from '@/design/llmPresets';
 import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 
 /* =========================================================================
@@ -344,11 +345,15 @@ export const PluginsAndMcpPanel: React.FC = () => {
  * ========================================================================= */
 export const LlmDualPoolPanel: React.FC = () => {
   const { pushToast } = useApp();
-  const { data: cfg, refetch: refetchCfg } = useQuery({ queryKey: ['v1-llm-cfg'], queryFn: fetchV1LlmConfig });
+  const { data: cfgResp, refetch: refetchCfg } = useQuery({ queryKey: ['v1-llm-cfg'], queryFn: fetchV1LlmConfig });
   const { data: usage, refetch: refetchUsage } = useQuery({ queryKey: ['v1-llm-usage'], queryFn: fetchV1LlmUsage });
   const { data: profiles = [], refetch: refetchProfiles } = useQuery({ queryKey: ['v1-llm-profiles'], queryFn: fetchLlmProfiles });
   const { data: transPlan, refetch: refetchTrans } = useQuery({ queryKey: ['v1-trans-plan'], queryFn: fetchTranslatePlan });
 
+  const cfg = cfgResp?.config;
+  const presets = useMemo(() => mergeLlmPresets(cfgResp?.presets), [cfgResp?.presets]);
+
+  const [presetId, setPresetId] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
   const [model, setModel] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -360,14 +365,17 @@ export const LlmDualPoolPanel: React.FC = () => {
 
   useEffect(() => {
     if (cfg) {
-      setBaseUrl(String(cfg.base_url || ''));
+      const nextUrl = String(cfg.base_url || '');
+      setBaseUrl(nextUrl);
       setModel(String(cfg.model || ''));
+      setPresetId(detectLlmPresetId(nextUrl, presets));
       setLightLimit(String(cfg.daily_light_token_limit ?? 150000));
       setBackfillLimit(String(cfg.daily_backfill_token_limit ?? 300000));
       setBackfillItems(String(cfg.daily_backfill_item_limit ?? 30));
     }
-  }, [cfg]);
+  }, [cfg, presets]);
 
+  const activePreset = useMemo(() => presets.find((p) => p.id === presetId) || null, [presets, presetId]);
   const lightPool = (usage?.today_light_pool || {}) as Record<string, number>;
   const backPool = (usage?.today_backfill_pool || {}) as Record<string, number>;
   const paused = Boolean(usage?.paused);
@@ -421,10 +429,38 @@ export const LlmDualPoolPanel: React.FC = () => {
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="glass-card p-6 space-y-4 text-xs">
-          <SectionHeader title="LLM 端点与双池日预算" subtitle="API Key 只写不回显明文；填错 Key 第 1 次立即熔断 0 重试" />
+          <SectionHeader title="LLM 端点与双池日预算" subtitle="选择服务商即可自动填入默认地址与模型；API Key 只写不回显" />
+          <div>
+            <label className="block text-[var(--text-dim)] mb-1">AI 服务商预设</label>
+            <select
+              value={presetId}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setPresetId(nextId);
+                const chosen = presets.find((p) => p.id === nextId);
+                if (chosen && chosen.id !== 'custom') {
+                  setBaseUrl(chosen.baseUrl);
+                  setModel(chosen.defaultModel || chosen.models[0] || '');
+                }
+              }}
+              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke-hi)] text-white cursor-pointer"
+            >
+              <option value="" className="bg-[#161215] text-white/70">选择常用服务商自动填入默认项…</option>
+              {presets.map((p) => (
+                <option key={p.id} value={p.id} className="bg-[#161215] text-white">{p.name}</option>
+              ))}
+            </select>
+          </div>
           <div>
             <label className="block text-[var(--text-dim)] mb-1">OpenAI 兼容 Base URL</label>
-            <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+            <input
+              value={baseUrl}
+              onChange={(e) => {
+                setBaseUrl(e.target.value);
+                setPresetId(detectLlmPresetId(e.target.value, presets));
+              }}
+              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+            />
           </div>
           <div className="grid grid-cols-2 gap-2">
             <div>
@@ -432,8 +468,14 @@ export const LlmDualPoolPanel: React.FC = () => {
               <input value={model} onChange={(e) => setModel(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
             </div>
             <div>
-              <label className="block text-[var(--text-dim)] mb-1">API Key（留空保持已存密钥）</label>
-              <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="sk-..." className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+              <label className="block text-[var(--text-dim)] mb-1">API Key（{cfg?.has_api_key ? `已存 ${cfg.api_key_masked || ''}` : '留空保持已存密钥'}）</label>
+              <input
+                type="password"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                placeholder={activePreset?.keyPlaceholder || 'sk-...'}
+                className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              />
             </div>
           </div>
           <div className="grid grid-cols-3 gap-2">

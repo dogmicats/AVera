@@ -839,8 +839,45 @@ export async function createScopedToken(
 }
 
 // --- 10. Dual-Pool LLM Budget, Multi-Profiles & Translation Backfill ---
-export async function fetchV1LlmConfig(): Promise<Record<string, unknown>> {
-  return transport.request('/api/v1/llm/config');
+export interface V1LlmConfigState {
+  base_url?: string;
+  api_key_masked?: string;
+  has_api_key?: boolean;
+  model?: string;
+  temperature?: number;
+  disable_thinking?: boolean;
+  daily_light_token_limit?: number;
+  daily_backfill_token_limit?: number;
+  daily_backfill_item_limit?: number;
+  price_in_per_m?: number;
+  price_out_per_m?: number;
+  window_start_hour?: number;
+  window_end_hour?: number;
+  window_weekday_all?: boolean;
+  paused?: boolean;
+}
+
+export interface V1LlmPresetRaw {
+  id?: string;
+  name?: string;
+  base_url?: string;
+  models?: string[];
+  default_model?: string;
+  price_in_per_m?: number;
+  price_out_per_m?: number;
+  disable_thinking?: boolean;
+}
+
+export interface V1LlmConfigResponse {
+  config: V1LlmConfigState;
+  presets: V1LlmPresetRaw[];
+}
+
+export async function fetchV1LlmConfig(): Promise<V1LlmConfigResponse> {
+  const raw = await transport.request<Record<string, unknown>>('/api/v1/llm/config');
+  const nested = raw?.config && typeof raw.config === 'object' ? (raw.config as V1LlmConfigState) : (raw as V1LlmConfigState);
+  const presets = Array.isArray(raw?.presets) ? (raw.presets as V1LlmPresetRaw[]) : [];
+  return { config: nested || {}, presets };
 }
 
 export async function saveV1LlmConfig(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -856,7 +893,7 @@ export async function fetchV1LlmUsage(): Promise<Record<string, unknown>> {
 }
 
 export async function toggleV1LlmPause(paused: boolean): Promise<Record<string, unknown>> {
-  return transport.request('/api/v1/llm/pause', { method: 'POST', body: JSON.stringify({ paused }) });
+  return transport.request(`/api/v1/llm/pause?paused=${paused ? 'true' : 'false'}`, { method: 'POST', body: '{}' });
 }
 
 export async function resetV1LlmBreaker(): Promise<Record<string, unknown>> {
