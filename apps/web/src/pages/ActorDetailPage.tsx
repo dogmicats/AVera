@@ -39,7 +39,7 @@ export const ActorDetailPage: React.FC = () => {
   const actorId = Number(id || 0);
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast, openLightbox } = useApp();
+  const { pushToast } = useApp();
 
   const [flippedIds, setFlippedIds] = useState<Record<string, boolean>>({});
   const [refreshSeed, setRefreshSeed] = useState(0);
@@ -334,13 +334,13 @@ export const ActorDetailPage: React.FC = () => {
         </section>
       ) : null}
 
-      {/* 2.8 演员剧照换批墙 */}
+      {/* 2.8 演员剧照换批墙（纯沉浸式剧照墙，点击直达对应影片详情页） */}
       {actorStills.length > 0 ? (
         <section>
           <SectionHeader
             title="精选剧照墙"
             badge={`${actorStills.length} 张`}
-            subtitle="点击放大查看高清原图，支持换一批探索更多作品瞬间"
+            subtitle="点击任意剧照直达对应影片详情，支持换一批探索更多作品瞬间"
             action={
               <GlassCapsule size="sm" onClick={() => setStillsSeed((s) => s + 1)}>
                 <RefreshCw className={`w-3.5 h-3.5 ${stillsLoading ? 'animate-spin' : ''}`} /> 换一批剧照
@@ -350,42 +350,26 @@ export const ActorDetailPage: React.FC = () => {
           <div className="columns-2 sm:columns-3 md:columns-4 gap-3 space-y-3">
             {actorStills.map((st, idx) => {
               const url = String(st.url || st.image || '');
-              const mid = Number(st.metadata_id || st.item_id || 0);
+              const mid = Number(st.metadata_id || st.item_id || st.id || 0);
               return (
-                <div
+                <button
                   key={`${url}-${idx}`}
-                  onClick={() =>
-                    openLightbox(
-                      actorStills.map((x) => ({
-                        url: String(x.url || x.image || ''),
-                        title: String(x.number || actor?.name || ''),
-                        subtitle: String(x.title || ''),
-                        metadataId: Number(x.metadata_id || x.item_id || 0) || undefined,
-                      })),
-                      idx,
-                    )
-                  }
-                  className="break-inside-avoid glass-card overflow-hidden cursor-zoom-in group"
+                  type="button"
+                  onClick={() => {
+                    if (mid > 0) {
+                      navigate(`/item/${mid}`);
+                    }
+                  }}
+                  title={mid > 0 ? '点击前往对应影片详情' : undefined}
+                  className="block w-full text-left break-inside-avoid glass-card overflow-hidden cursor-pointer group hover:border-[rgba(var(--ink-rgb),0.55)] transition-colors"
                 >
-                  <img src={transport.resolveMediaUrl(url)} alt="" className="w-full block group-hover:scale-[1.02] transition-transform" />
-                  {st.number ? (
-                    <div className="px-2.5 py-1.5 flex items-center justify-between text-[11px]">
-                      <span className="font-mono font-bold text-[var(--ink)]">{String(st.number)}</span>
-                      {mid > 0 ? (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            navigate(`/item/${mid}`);
-                          }}
-                          className="text-[var(--text-dim)] hover:text-white cursor-pointer"
-                        >
-                          详情 →
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
+                  <img
+                    src={transport.resolveMediaUrl(url)}
+                    alt=""
+                    loading="lazy"
+                    className="w-full block group-hover:scale-[1.03] transition-transform duration-300"
+                  />
+                </button>
               );
             })}
           </div>
