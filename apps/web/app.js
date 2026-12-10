@@ -374,7 +374,13 @@
       head.style.justifyContent = "space-between";
       head.style.alignItems = "center";
       head.style.gap = "8px";
-      head.innerHTML = `<strong>${escapeHtml(lb.name || "媒体库")}</strong><span class="safe-pill">${badge}</span>`;
+      const strongName = document.createElement("strong");
+      strongName.textContent = lb.name || "媒体库";
+      const badgeEl = document.createElement("span");
+      badgeEl.className = "safe-pill";
+      badgeEl.textContent = badge;
+      head.appendChild(strongName);
+      head.appendChild(badgeEl);
       row.appendChild(head);
 
       const desc = document.createElement("div");
@@ -404,7 +410,14 @@
           }
         });
         const span = document.createElement("span");
-        span.innerHTML = `搬家时自动接通：<code>${escapeHtml(lb.legacy_root)}</code> → <code>${escapeHtml(lb.suggested_target)}</code>`;
+        span.appendChild(document.createTextNode("搬家时自动接通："));
+        const cSrc = document.createElement("code");
+        cSrc.textContent = lb.legacy_root || "";
+        const cDst = document.createElement("code");
+        cDst.textContent = lb.suggested_target || "";
+        span.appendChild(cSrc);
+        span.appendChild(document.createTextNode(" → "));
+        span.appendChild(cDst);
         chkWrap.appendChild(chk);
         chkWrap.appendChild(span);
         row.appendChild(chkWrap);
@@ -622,28 +635,31 @@
   }
 
   async function restoreMigrationStateOnLoad() {
+    let pRes = null;
     try {
-      const pRes = await api("/migration/progress");
-      const prog = pRes && pRes.progress;
-      if (!prog || prog.status === "idle") return;
-      renderMigProgress(prog);
-      if (prog.running) {
-        startMigrationProgressPolling();
-      } else if (prog.status === "completed" && prog.result) {
-        setMigButtonsBusy(false);
-        renderMigrationResult(prog.result);
-      } else if (prog.status === "interrupted" || prog.status === "cancelled") {
-        setMigButtonsBusy(false);
-        showNotice(
-          "mig-inline-msg",
-          prog.detail || "上次迁移中途暂停或因服务重启中断，已完成部分已安全落盘，点「继续完成迁移（断点续传）」即可接着跑完。",
-          false
-        );
-      } else if (prog.status === "failed") {
-        setMigButtonsBusy(false);
-        showNotice("mig-inline-msg", `上次任务未完成：${prog.error || "未知错误"}`, true);
-      }
-    } catch {}
+      pRes = await api("/migration/progress");
+    } catch {
+      return;
+    }
+    const prog = pRes && pRes.progress;
+    if (!prog || prog.status === "idle") return;
+    renderMigProgress(prog);
+    if (prog.running) {
+      startMigrationProgressPolling();
+    } else if (prog.status === "completed" && prog.result) {
+      setMigButtonsBusy(false);
+      renderMigrationResult(prog.result);
+    } else if (prog.status === "interrupted" || prog.status === "cancelled") {
+      setMigButtonsBusy(false);
+      showNotice(
+        "mig-inline-msg",
+        prog.detail || "上次迁移中途暂停或因服务重启中断，已完成部分已安全落盘，点「继续完成迁移（断点续传）」即可接着跑完。",
+        false
+      );
+    } else if (prog.status === "failed") {
+      setMigButtonsBusy(false);
+      showNotice("mig-inline-msg", `上次任务未完成：${prog.error || "未知错误"}`, true);
+    }
   }
 
   function renderMigrationResult(res) {
@@ -747,28 +763,10 @@
     migPollErrors = 0;
     setMigButtonsBusy(true);
     const pollOnce = async () => {
+      let data = null;
       try {
-        const data = await api("/migration/progress");
+        data = await api("/migration/progress");
         migPollErrors = 0;
-        const prog = data && data.progress;
-        if (!prog) return;
-        renderMigProgress(prog);
-        if (!prog.running) {
-          clearInterval(migPollTimer);
-          migPollTimer = null;
-          setMigButtonsBusy(false);
-          if (prog.status === "failed" || prog.phase === "error") {
-            showNotice("mig-inline-msg", `无法执行：${prog.error || "未知错误"}`, true);
-          } else if (prog.status === "cancelled" || prog.status === "interrupted") {
-            showNotice(
-              "mig-inline-msg",
-              prog.detail || "任务已安全暂停，随时可点击「继续完成迁移（断点续传）」。",
-              false
-            );
-          } else if (prog.result) {
-            renderMigrationResult(prog.result);
-          }
-        }
       } catch (err) {
         migPollErrors += 1;
         if (migPollErrors >= 10) {
@@ -776,6 +774,26 @@
           migPollTimer = null;
           setMigButtonsBusy(false);
           showNotice("mig-inline-msg", `暂时连接不上服务端（${err.message}），任务仍在后台运行，稍后刷新页面即可自动恢复进度。`, true);
+        }
+        return;
+      }
+      const prog = data && data.progress;
+      if (!prog) return;
+      renderMigProgress(prog);
+      if (!prog.running) {
+        clearInterval(migPollTimer);
+        migPollTimer = null;
+        setMigButtonsBusy(false);
+        if (prog.status === "failed" || prog.phase === "error") {
+          showNotice("mig-inline-msg", `无法执行：${prog.error || "未知错误"}`, true);
+        } else if (prog.status === "cancelled" || prog.status === "interrupted") {
+          showNotice(
+            "mig-inline-msg",
+            prog.detail || "任务已安全暂停，随时可点击「继续完成迁移（断点续传）」。",
+            false
+          );
+        } else if (prog.result) {
+          renderMigrationResult(prog.result);
         }
       }
     };
