@@ -210,6 +210,22 @@ fn collect_mpv_search_dirs(app: &tauri::App) -> Vec<PathBuf> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Allow Tauri WebView2 (`http://tauri.localhost`) to access user's LAN/loopback AVera servers
+    // without Chromium v130+/v142+ LocalNetworkAccessChecks / PrivateNetworkAccess blocking fetch/img/video.
+    #[cfg(target_os = "windows")]
+    {
+        const LNA_FLAGS: &str = "--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,PrivateNetworkAccessRespectPreflightResults";
+        let cur = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        if !cur.contains("LocalNetworkAccessChecks") {
+            let next = if cur.trim().is_empty() {
+                LNA_FLAGS.to_string()
+            } else {
+                format!("{} {}", cur.trim(), LNA_FLAGS)
+            };
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", next);
+        }
+    }
+
     tauri::Builder::default()
         .setup(|app| {
             let search_dirs = collect_mpv_search_dirs(app);

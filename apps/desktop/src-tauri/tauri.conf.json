@@ -22,7 +22,8 @@
         "transparent": false,
         "resizable": true,
         "center": true,
-        "backgroundColor": "#0B0B0F"
+        "backgroundColor": "#0B0B0F",
+        "additionalBrowserArgs": "--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,PrivateNetworkAccessRespectPreflightResults"
       }
     ],
     "security": {

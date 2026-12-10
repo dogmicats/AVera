@@ -694,7 +694,7 @@ export async function fetchPublicUsers(): Promise<{
 }> {
   const res = await transport.request<{ items?: PublicLoginUser[]; hidden_reason?: string }>(
     '/api/v1/auth/public-users',
-    { timeoutMs: 5000 },
+    { timeoutMs: 5000, skipAuth: true },
   );
   return {
     items: Array.isArray(res.items) ? res.items : [],

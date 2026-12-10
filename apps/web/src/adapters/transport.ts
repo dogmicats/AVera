@@ -383,9 +383,9 @@ class TransportAdapterImpl {
 
   async request<T>(
     path: string,
-    options: RequestInit & { timeoutMs?: number; skipCsrf?: boolean } = {},
+    options: RequestInit & { timeoutMs?: number; skipCsrf?: boolean; skipAuth?: boolean } = {},
   ): Promise<T> {
-    const { timeoutMs = 25000, headers: extraHeaders, skipCsrf, ...rest } = options;
+    const { timeoutMs = 25000, headers: extraHeaders, skipCsrf, skipAuth, ...rest } = options;
     const url = this.buildApiUrl(path);
     const method = (rest.method || 'GET').toUpperCase();
     const headers = new Headers(extraHeaders);
@@ -394,7 +394,7 @@ class TransportAdapterImpl {
       headers.set('Content-Type', 'application/json');
     }
     // Desktop / Bearer 模式带 Authorization 头；Web 模式走 HttpOnly Cookie + X-AVera-CSRF
-    if (this.cfg.token) {
+    if (!skipAuth && this.cfg.token) {
       headers.set('Authorization', `Bearer ${this.cfg.token}`);
     }
     if (!skipCsrf && this.cfg.csrfToken && method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
@@ -461,6 +461,8 @@ class TransportAdapterImpl {
       method: 'POST',
       body: JSON.stringify({ username, password }),
       skipCsrf: true,
+      skipAuth: true,
+      timeoutMs: 8000,
     });
   }
 
@@ -492,6 +494,8 @@ class TransportAdapterImpl {
         device_type: isDesktop ? 'desktop' : 'web',
       }),
       skipCsrf: true,
+      skipAuth: true,
+      timeoutMs: 8000,
     });
     if (res.csrf_token) this.setCsrfToken(res.csrf_token);
     if (isDesktop && res.bearer_token) {
