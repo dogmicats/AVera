@@ -3,9 +3,15 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-10 18:04
+## [0.3.5-m3.5.1] - 2026-12-10 18:12
 
-> 影响前序版本：① 搬家第一步干跑预检（`POST /api/v1/migration/dry-run`）自动抽检旧版每个媒体库的真实样本影片路径，自动探测已重新挂载的新目录（`direct` / `auto_matched` / `unmounted`）并在向导内就地确认与验证（`POST /api/v1/migration/verify-media-path`），第二步迁移（`POST /api/v1/migration/run`）直接自动写入确认映射并立即接通播片，彻底告别“先搬完再去设置页手写前缀”的反向操作；另增 `POST /api/v1/path-mappings/auto-detect` 支持搬家后挂载硬盘时一键自动找回并接通；② `user.db` 平滑由 v5 自动升级至 v6（含多用户管理、分库授权与五大能力开关），全部既有契约 100% 向后兼容。
+> 影响前序版本：① 搬家第一步干跑预检（`POST /api/v1/migration/dry-run`）自动抽检旧版每个媒体库的真实样本影片路径，自动探测已重新挂载的新目录（`direct` / `auto_matched` / `unmounted`）并在向导内就地确认与验证（`POST /api/v1/migration/verify-media-path`），第二步迁移（`POST /api/v1/migration/run`）直接自动写入确认映射并立即接通播片；另增 `POST /api/v1/path-mappings/auto-detect` 支持搬家后一键自动找回并接通；② `user.db` 平滑由 v5 自动升级至 v6（含多用户管理、分库授权与五大能力开关），并按红队全接口复核补齐 `suggest`、`/api/user/search/smart`、`facets/{top,kind}` 分库硬过滤及 `/api/v1/search/expand` 方法名修复，全部既有契约 100% 向后兼容。
+
+### Fixed (多用户 RBAC 红队全接口复核 4 项收口)
+- **搜索联想与兼容智能搜索补齐分库硬过滤 (`server/domains/search_stats_tier.py`, `server/api/v1/m35_router.py`, `server/compat/m35_compat.py`)**：`GET /api/v1/suggest`、`GET /api/user/suggest` 与 `GET /api/user/search/smart` 接入 `resolve_allowed_library_keys`，受限账号不再通过搜索联想或兼容智能搜索看到未授权媒体库影片、演员或标签。
+- **分类与热门标签接口补齐分库硬过滤 (`server/domains/query_builder.py`, `server/domains/discovery.py`, `server/api/v1/m35_router.py`, `server/compat/m35_compat.py`)**：`GET /api/v1/facets/top`、`GET /api/v1/facets/{kind}`、`GET /api/user/facets/{kind}` 及对应 `facet/media` 全部按 `allowed_library_keys` 过滤，杜绝私人库独有标签与系列泄露。
+- **修复 `GET /api/v1/search/expand` 500 崩溃 (`server/api/v1/m35_router.py`, `server/domains/search_stats_tier.py`, `server/compat/m35_compat.py`)**：修正误调用 `expand_query` 为 `expand_search` 并同步接入 `allowed_library_keys` 分库过滤。
+- **固定新片飞轮单测确定性 (`tests/test_auto_ingest_pipeline.py`)**：在 `run_incremental_local_scans` 与 `drain_sync()` 前先停后台 worker 消除偶发竞态，并在 `tests/test_multi_user_rbac.py` 补全上述分库与 `expand` 回归断言。
 
 ### Added (搬家向导影片盘路径智能抽检与自动接通)
 - **前置样本抽检与自动寻址 (`server/db/migrate_v3.py`, `server/api/v1/router.py`, `apps/web/{index.html,app.js}`)**：

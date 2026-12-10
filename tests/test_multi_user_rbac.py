@@ -83,11 +83,19 @@ def _seed_two_libraries(tmp_path: Path, client: TestClient, admin_headers: dict[
     alpha_item = client.get("/api/v1/catalog/items/ALPHA-001", headers=admin_headers).json()
     beta_item = client.get("/api/v1/catalog/items/BETA-002", headers=admin_headers).json()
 
-    # Attach posters explicitly so /media/thumb/{item_id} returns 200 for authorized users
+    # Attach posters & distinct library-specific tags/series/actors for strict facet/suggest leak tests
     ctx = client.app.state.ctx
     with ctx.db.catalog_db() as cconn:
-        cconn.execute("UPDATE catalog_items SET poster_path = ?, fanart_path = ? WHERE canonical_key = 'ALPHA-001'", (str(alpha_jpg), str(alpha_jpg)))
-        cconn.execute("UPDATE catalog_items SET poster_path = ?, fanart_path = ? WHERE canonical_key = 'BETA-002'", (str(beta_jpg), str(beta_jpg)))
+        cconn.execute(
+            "UPDATE catalog_items SET poster_path = ?, fanart_path = ?, tags_json = ?, series = ?, actors_json = ? "
+            "WHERE canonical_key = 'ALPHA-001'",
+            (str(alpha_jpg), str(alpha_jpg), '["公开标签"]', "公开系列", '["公开演员"]'),
+        )
+        cconn.execute(
+            "UPDATE catalog_items SET poster_path = ?, fanart_path = ?, tags_json = ?, series = ?, actors_json = ? "
+            "WHERE canonical_key = 'BETA-002'",
+            (str(beta_jpg), str(beta_jpg), '["私密专属标签"]', "私密系列", '["私密演员"]'),
+        )
 
     return {
         "lib_alpha_id": lib_id_map["lib-alpha"],
@@ -337,11 +345,56 @@ def test_library_scoping_and_capability_switches_hard_enforcement(tmp_path: Path
             for it in home_data.get(bucket) or []:
                 assert it.get("canonical_key") != "BETA-002"
 
-        # Smart 3D Search & Shorts feed strictly filtered
+        # Smart 3D Search (v1 + compat), Suggest (v1 + compat), Facets (top + v1 + compat) & Search Expand strictly filtered
         s_beta = client.get("/api/v1/search/smart?q=BETA", headers=kid_hdrs).json()
         assert s_beta["films"] == []
         s_alpha = client.get("/api/v1/search/smart?q=ALPHA", headers=kid_hdrs).json()
         assert [f["canonical_key"] for f in s_alpha["films"]] == ["ALPHA-001"]
+
+        compat_s_beta = client.get("/api/user/search/smart?q=BETA", headers=kid_hdrs).json()
+        assert compat_s_beta["films"] == []
+        compat_s_alpha = client.get("/api/user/search/smart?q=ALPHA", headers=kid_hdrs).json()
+        assert [f["canonical_key"] for f in compat_s_alpha["films"]] == ["ALPHA-001"]
+
+        # Suggest (v1 & compat): restricted user cannot see BETA films or private-only tags/series/actors
+        for sug_path in ("/api/v1/suggest", "/api/user/suggest"):
+            sug_beta = client.get(f"{sug_path}?q=BETA&types=film,tag,series,actor", headers=kid_hdrs).json()
+            assert sug_beta["items"] == []
+            sug_priv = client.get(f"{sug_path}?q=私密&types=film,tag,series,actor", headers=kid_hdrs).json()
+            assert sug_priv["items"] == []
+            sug_alpha = client.get(f"{sug_path}?q=ALPHA&types=film", headers=kid_hdrs).json()
+            assert [it["canonical_key"] for it in sug_alpha["items"]] == ["ALPHA-001"]
+            # Admin CAN still see BETA via suggest
+            sug_adm = client.get(f"{sug_path}?q=BETA&types=film", headers=admin_hdrs).json()
+            assert [it["canonical_key"] for it in sug_adm["items"]] == ["BETA-002"]
+
+        # Facets (top + v1 + compat): private-only tags & series MUST NOT leak to restricted user
+        top_tags = [x["name"] for x in client.get("/api/v1/facets/top?kind=tag", headers=kid_hdrs).json()["items"]]
+        assert "公开标签" in top_tags
+        assert "私密专属标签" not in top_tags
+        for f_path in ("/api/v1/facets/tag", "/api/user/facets/tag"):
+            f_names = [x["name"] for x in client.get(f_path, headers=kid_hdrs).json()["items"]]
+            assert "公开标签" in f_names
+            assert "私密专属标签" not in f_names
+        for s_path in ("/api/v1/facets/series", "/api/user/facets/series"):
+            s_names = [x["name"] for x in client.get(s_path, headers=kid_hdrs).json()["items"]]
+            assert "公开系列" in s_names
+            assert "私密系列" not in s_names
+        # Admin sees private facets
+        adm_tags = [x["name"] for x in client.get("/api/v1/facets/tag", headers=admin_hdrs).json()["items"]]
+        assert "私密专属标签" in adm_tags
+
+        # Search expand (v1 + compat): 200 OK (no 500 crash!) AND zero private tag/series leakage
+        for exp_path in ("/api/v1/search/expand", "/api/user/search/expand"):
+            r_exp_priv = client.get(f"{exp_path}?q=私密", headers=kid_hdrs)
+            assert r_exp_priv.status_code == 200, r_exp_priv.text
+            assert r_exp_priv.json()["matched"] == []
+            r_exp_pub = client.get(f"{exp_path}?q=公开", headers=kid_hdrs)
+            assert r_exp_pub.status_code == 200
+            assert any(m["target"] == "公开标签" for m in r_exp_pub.json()["matched"])
+            r_exp_adm = client.get(f"{exp_path}?q=私密", headers=admin_hdrs)
+            assert r_exp_adm.status_code == 200
+            assert any(m["target"] == "私密专属标签" for m in r_exp_adm.json()["matched"])
 
         shorts = client.get("/api/v1/shorts/feed?limit=10", headers=kid_hdrs).json()["items"]
         assert all(it["canonical_key"] == "ALPHA-001" for it in shorts)

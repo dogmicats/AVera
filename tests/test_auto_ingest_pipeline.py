@@ -298,6 +298,9 @@ def test_flywheel_end_to_end_four_stages(tmp_path: Path) -> None:
         )
         assert r_want.status_code == 200
 
+        # Stop background worker before deterministic drain_sync() so it cannot race and steal jobs under parallel load
+        ctx.ingest_pipeline.stop_worker()
+
         # Trigger automatic incremental local scan (synchronously drained for deterministic assertions)
         scan_out = ctx.ingest_pipeline.run_incremental_local_scans(force=True, start_async=False)
         assert scan_out["ok"] is True

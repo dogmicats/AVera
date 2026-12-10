@@ -321,13 +321,17 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 kind, sort_by=(sort_by or sort or "count"), order=order, search=(search or q), favorite=fav_flag,
                 include_hidden=include_hidden, rating=rating, offset=offset, limit=limit, seed=seed,
                 user_id=principal.user_id, sign_fn=_sign_fn(ctx),
+                allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/facets/{kind}/{fid}/media")
     def compat_facet_media(kind: str, fid: int, request: Request, name: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_facet_media(kind, fid, name=name, params=dict(request.query_params), user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+        return ctx.discovery.get_facet_media(
+            kind, fid, name=name, params=dict(request.query_params), user_id=principal.user_id, sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/facets/{kind}/{fid}/tags")
     def compat_facet_tags(kind: str, fid: int, name: str = "", limit: int = 16, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1080,7 +1084,14 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/suggest")
     def compat_suggest(q: str = "", types: str = "film", per: int = 6, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         tlist = [t.strip() for t in types.split(",") if t.strip()]
-        return ctx.search_stats_tier.suggest(q, types=tlist, per=per, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+        return ctx.search_stats_tier.suggest(
+            q,
+            types=tlist,
+            per=per,
+            user_id=principal.user_id,
+            sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/search/history")
     def compat_sh_get(limit: int = 20, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1134,7 +1145,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/search/expand")
     def compat_expand(q: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.search_stats_tier.expand_search(q, user_id=principal.user_id)
+        return ctx.search_stats_tier.expand_search(
+            q,
+            user_id=principal.user_id,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.post("/names/check")
     async def compat_names_check(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1456,7 +1471,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         dropped = [x.strip() for x in drop_chips.split(",") if x.strip()]
-        return ctx.search_curate.smart_search(q, limit=limit, user_id=principal.user_id, drop_chips=dropped)
+        return ctx.search_curate.smart_search(
+            q,
+            limit=limit,
+            user_id=principal.user_id,
+            drop_chips=dropped,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/ai/visual-channels")
     def compat_ai_vchannels(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

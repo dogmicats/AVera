@@ -154,9 +154,14 @@ class SearchStatsTierService:
         with self.db.catalog_db() as cconn:
             s1 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),''), COALESCE(MAX(id),0) FROM catalog_items").fetchone()
             s2 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM actors").fetchone()
-            sig = (int(s1[0]), str(s1[1]), int(s1[2]), int(s2[0]), str(s2[1]))
+            s3 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(id),0) FROM catalog_sources").fetchone()
+            sig = (int(s1[0]), str(s1[1]), int(s1[2]), int(s2[0]), str(s2[1]), int(s3[0]), int(s3[1]))
             if self._suggest_sig == sig and self._suggest_cache is not None:
                 return self._suggest_cache
+
+            item_libs: dict[int, set[str]] = {}
+            for sr in cconn.execute("SELECT item_id, library_key FROM catalog_sources").fetchall():
+                item_libs.setdefault(int(sr["item_id"]), set()).add(str(sr["library_key"] or ""))
 
             films: list[dict[str, Any]] = []
             counts_by_kind: dict[str, Counter[str]] = {
@@ -171,32 +176,37 @@ class SearchStatsTierService:
                 "actors_json, tags_json, series, studio, director "
                 "FROM catalog_items ORDER BY release_date DESC, id DESC"
             ).fetchall():
-                acts = json.loads(r["actors_json"] or "[]")
-                tags = json.loads(r["tags_json"] or "[]")
+                iid = int(r["id"])
+                acts = [str(a) for a in json.loads(r["actors_json"] or "[]") if a]
+                tags = [str(t) for t in json.loads(r["tags_json"] or "[]") if t]
                 for a in acts:
-                    if a:
-                        counts_by_kind["actor"][str(a)] += 1
+                    counts_by_kind["actor"][a] += 1
                 for t in tags:
-                    if t:
-                        counts_by_kind["tag"][str(t)] += 1
+                    counts_by_kind["tag"][t] += 1
                 for col in ("series", "studio", "director"):
                     v = str(r[col] or "").strip()
                     if v:
                         counts_by_kind[col][v] += 1
                 num_u = str(r["number"] or "").upper()
                 films.append({
-                    "id": int(r["id"]),
+                    "id": iid,
                     "canonical_key": str(r["canonical_key"]),
                     "number": str(r["number"] or r["canonical_key"]),
                     "num_c": num_u.replace("-", ""),
                     "title": str(r["title"] or ""),
                     "title_l": norm_query(str(r["title"] or "")).lower(),
-                    "actors_l": norm_query(" ".join(str(x) for x in acts)).lower(),
+                    "actors": acts,
+                    "tags": tags,
+                    "series": str(r["series"] or "").strip(),
+                    "studio": str(r["studio"] or "").strip(),
+                    "director": str(r["director"] or "").strip(),
+                    "actors_l": norm_query(" ".join(acts)).lower(),
                     "series_l": norm_query(str(r["series"] or "")).lower(),
                     "studio_l": norm_query(str(r["studio"] or "")).lower(),
-                    "tags_l": norm_query(" ".join(str(x) for x in tags)).lower(),
+                    "tags_l": norm_query(" ".join(tags)).lower(),
                     "release": str(r["release_date"] or ""),
                     "has_poster": bool(r["poster_path"]),
+                    "libs": item_libs.get(iid, set()),
                 })
             # P1-11: Real actors primary key, gender & avatar_path map
             actors_by_name: dict[str, dict[str, Any]] = {}
@@ -298,6 +308,7 @@ class SearchStatsTierService:
         per: int = 6,
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         raw = (q or "").strip()
         if not raw:
@@ -332,9 +343,28 @@ class SearchStatsTierService:
         totals: dict[str, int] = {}
 
         snap = self._suggest_snapshot()
-        all_films = snap["films"]
-        counts_by_kind = snap["counts"]
         actors_by_name = snap["actors_by_name"]
+        if allowed_library_keys is None:
+            all_films = snap["films"]
+            counts_by_kind = snap["counts"]
+        else:
+            all_films = [f for f in snap["films"] if f.get("libs") and (f["libs"] & allowed_library_keys)]
+            counts_by_kind = {
+                "actor": Counter(),
+                "tag": Counter(),
+                "series": Counter(),
+                "studio": Counter(),
+                "director": Counter(),
+            }
+            for f in all_films:
+                for a in f.get("actors") or []:
+                    counts_by_kind["actor"][a] += 1
+                for t in f.get("tags") or []:
+                    counts_by_kind["tag"][t] += 1
+                for col in ("series", "studio", "director"):
+                    v = f.get(col) or ""
+                    if v:
+                        counts_by_kind[col][v] += 1
 
         if "film" in kinds:
             film_lim = 14 if kinds == ["film"] else 10
@@ -602,13 +632,32 @@ class SearchStatsTierService:
         builtin_active = any(ba == a and (not target.strip() or bt == target.strip()) for ba, _, bt in self._builtin_aliases)
         return {"ok": True, "removed": cur.rowcount, "builtin_still_active": builtin_active}
 
-    def expand_search(self, q: str, *, user_id: int = 1) -> dict[str, Any]:
+    def expand_search(
+        self,
+        q: str,
+        *,
+        user_id: int = 1,
+        allowed_library_keys: set[str] | None = None,
+    ) -> dict[str, Any]:
         raw = (q or "").strip()
         if not raw:
             return {"q": "", "matched": [], "missing": [], "total": 0}
         qn = norm_query(raw)
         ql = qn.lower()
-        ecounts = self._entity_counts()
+        if allowed_library_keys is None:
+            ecounts = self._entity_counts()
+        else:
+            ecounts = Counter()
+            if allowed_library_keys:
+                snap = self._suggest_snapshot()
+                for f in snap["films"]:
+                    if not (f.get("libs") and (f["libs"] & allowed_library_keys)):
+                        continue
+                    for t in f.get("tags") or []:
+                        ecounts[("tag", t)] += 1
+                    ser = f.get("series") or ""
+                    if ser:
+                        ecounts[("series", ser)] += 1
         matched = [
             {"kind": k, "target": t, "films": cnt}
             for (k, t), cnt in sorted(ecounts.items(), key=lambda kv: -kv[1])

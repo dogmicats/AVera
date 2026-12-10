@@ -310,8 +310,13 @@ class UnifiedQueryBuilder:
         q: str = "",
         limit: int = 20,
         user_id: int = 1,
+        allowed_library_keys: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Return top-N high-frequency facet suggestions (default Top-20) excluding hidden facets."""
+        if kind not in ("tag", "actor", "series", "studio", "publisher", "director", "prefix"):
+            raise BadFilterError(f"不支持的分类维度：{kind}")
+        if allowed_library_keys is not None and len(allowed_library_keys) == 0:
+            return []
         lim = max(1, min(int(limit or 20), 60))
         q_low = norm_query(q).lower() if q else ""
         with self.db.user_db() as uconn:
@@ -324,30 +329,47 @@ class UnifiedQueryBuilder:
             }
         counts: Counter[str] = Counter()
         with self.db.catalog_db() as cconn:
+            allowed_ids: set[int] | None = None
+            if allowed_library_keys is not None:
+                lkeys = sorted(allowed_library_keys)
+                ph = ",".join("?" * len(lkeys))
+                allowed_ids = {
+                    int(r["item_id"])
+                    for r in cconn.execute(
+                        f"SELECT DISTINCT item_id FROM catalog_sources WHERE library_key IN ({ph})",
+                        tuple(lkeys),
+                    ).fetchall()
+                }
             if kind == "tag":
-                for r in cconn.execute("SELECT tags_json FROM catalog_items"):
+                for r in cconn.execute("SELECT id, tags_json FROM catalog_items"):
+                    if allowed_ids is not None and int(r["id"]) not in allowed_ids:
+                        continue
                     for t in json.loads(r["tags_json"] or "[]"):
                         ts = str(t).strip()
                         if ts:
                             counts[ts] += 1
             elif kind == "actor":
-                for r in cconn.execute("SELECT actors_json FROM catalog_items"):
+                for r in cconn.execute("SELECT id, actors_json FROM catalog_items"):
+                    if allowed_ids is not None and int(r["id"]) not in allowed_ids:
+                        continue
                     for a in json.loads(r["actors_json"] or "[]"):
                         as_ = str(a).strip()
                         if as_:
                             counts[as_] += 1
             elif kind in ("series", "studio", "publisher", "director"):
-                for r in cconn.execute(f"SELECT {kind} AS v FROM catalog_items WHERE {kind} != ''"):
+                for r in cconn.execute(f"SELECT id, {kind} AS v FROM catalog_items WHERE {kind} != ''"):
+                    if allowed_ids is not None and int(r["id"]) not in allowed_ids:
+                        continue
                     vs = str(r["v"]).strip()
                     if vs:
                         counts[vs] += 1
             elif kind == "prefix":
-                for r in cconn.execute("SELECT number FROM catalog_items WHERE number != ''"):
+                for r in cconn.execute("SELECT id, number FROM catalog_items WHERE number != ''"):
+                    if allowed_ids is not None and int(r["id"]) not in allowed_ids:
+                        continue
                     m = re.match(r"^\s*([A-Za-z][A-Za-z0-9]{1,11})[\s_-]", str(r["number"]))
                     if m:
                         counts[m.group(1).upper()] += 1
-            else:
-                raise BadFilterError(f"不支持的分类维度：{kind}")
 
         # Union virtual facets (meta_override + self_facets) for series & tag
         if kind in ("series", "tag"):

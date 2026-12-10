@@ -109,7 +109,13 @@ def build_m35_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
-            items = ctx.query_builder.top_facet_suggestions(kind, q=q, limit=limit, user_id=principal.user_id)
+            items = ctx.query_builder.top_facet_suggestions(
+                kind,
+                q=q,
+                limit=limit,
+                user_id=principal.user_id,
+                allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+            )
             return {"ok": True, "kind": kind, "items": items}
         except BadFilterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -157,6 +163,7 @@ def build_m35_router() -> APIRouter:
                 seed=seed,
                 user_id=principal.user_id,
                 sign_fn=_sign_fn(ctx),
+                allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -177,6 +184,7 @@ def build_m35_router() -> APIRouter:
             params=dict(request.query_params),
             user_id=principal.user_id,
             sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
         )
 
     @router.get("/facets/{kind}/{facet_id}/tags")
@@ -707,7 +715,14 @@ def build_m35_router() -> APIRouter:
     @router.get("/suggest")
     def v1_suggest(q: str = "", types: str = "film", per: int = 6, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         tlist = [t.strip() for t in types.split(",") if t.strip()]
-        return ctx.search_stats_tier.suggest(q, types=tlist, per=per, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+        return ctx.search_stats_tier.suggest(
+            q,
+            types=tlist,
+            per=per,
+            user_id=principal.user_id,
+            sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/search/history")
     def v1_shist_get(limit: int = 20, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1046,7 +1061,11 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/search/expand")
     def v1_search_expand(q: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.search_stats_tier.expand_query(q, user_id=principal.user_id)
+        return ctx.search_stats_tier.expand_search(
+            q,
+            user_id=principal.user_id,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     # Full /api/v1/subtitles/* parity (P1-7)
     @router.get("/subtitles/captcha")

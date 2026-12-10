@@ -130,10 +130,26 @@ class DiscoveryDomainService:
         self,
         kind: str,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Aggregate catalog_items into facet buckets keyed by canonical facet name."""
+        if allowed_library_keys is not None and len(allowed_library_keys) == 0:
+            return {}
         buckets: dict[str, dict[str, Any]] = {}
         with self.db.catalog_db() as cconn:
+            allowed_ids: set[int] | None = None
+            if allowed_library_keys is not None:
+                lkeys = sorted(allowed_library_keys)
+                ph = ",".join("?" * len(lkeys))
+                allowed_ids = {
+                    int(r["item_id"])
+                    for r in cconn.execute(
+                        f"SELECT DISTINCT item_id FROM catalog_sources WHERE library_key IN ({ph})",
+                        tuple(lkeys),
+                    ).fetchall()
+                }
+                if not allowed_ids:
+                    return {}
             rows = cconn.execute(
                 "SELECT id, canonical_key, number, tags_json, series, studio, publisher, director, "
                 "release_date, updated_at, poster_path FROM catalog_items ORDER BY release_date DESC, id DESC"
@@ -141,6 +157,8 @@ class DiscoveryDomainService:
 
         for r in rows:
             iid = int(r["id"])
+            if allowed_ids is not None and iid not in allowed_ids:
+                continue
             tags = json.loads(r["tags_json"] or "[]")
             if kind in ("tag", "user_tag"):
                 names = [str(t).strip() for t in tags if str(t).strip()]
@@ -214,12 +232,13 @@ class DiscoveryDomainService:
         seed: int = 0,
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         if kind not in FACET_KINDS:
             raise ValueError(f"不支持的分类类型：{kind}")
         lim = max(1, min(int(limit or 40), 500))
         off = max(0, int(offset or 0))
-        buckets = self._collect_native_facets(kind, sign_fn=sign_fn)
+        buckets = self._collect_native_facets(kind, sign_fn=sign_fn, allowed_library_keys=allowed_library_keys)
 
         with self.db.user_db() as uconn:
             hidden_keys = {
@@ -375,6 +394,7 @@ class DiscoveryDomainService:
         params: dict[str, Any] | None = None,
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         p = dict(params or {})
         resolved_name = self.resolve_facet_name(kind, facet_id, explicit_name=name)
@@ -405,7 +425,13 @@ class DiscoveryDomainService:
             qparams["facet_kind"] = "tag"
             qparams["facet_name"] = resolved_name
 
-        res = self.qb.query_items(qparams, user_id=user_id, sign_fn=sign_fn, card_style="compat")
+        res = self.qb.query_items(
+            qparams,
+            user_id=user_id,
+            sign_fn=sign_fn,
+            card_style="compat",
+            allowed_library_keys=allowed_library_keys,
+        )
         with self.db.user_db() as uconn:
             r_row = uconn.execute(
                 "SELECT stars FROM facet_rating WHERE user_id = ? AND kind = ? AND facet_key IN (?, ?)",
