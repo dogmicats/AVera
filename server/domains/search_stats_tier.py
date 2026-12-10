@@ -1874,6 +1874,14 @@ class SearchStatsTierService:
         play_b2, play_n2 = self._dir_stats(self.assets_dir / "play_cache")
         photos_b1, photos_n1 = self._dir_stats(self.assets_dir / "photos")
         photos_b2, photos_n2 = self._dir_stats(self.assets_dir / "actors")
+        stills_b, stills_n = self._dir_stats(self.assets_dir / "stills")
+        posters_b, posters_n = self._dir_stats(self.assets_dir / "posters")
+        img_proxy_b, img_proxy_n = self._dir_stats(self.assets_dir / "img_proxy_cache")
+        thumbs_b, thumbs_n = self._dir_stats(self.assets_dir / "thumbs")
+        frames_b, frames_n = self._dir_stats(self.assets_dir / "frames")
+        backup_b, backup_n = self._dir_stats(self.backups_dir)
+        sub_b, sub_n = self._dir_stats(self.assets_dir / "subtitles")
+        db_b, db_n = self._dir_stats(self.db.db_dir)
 
         specs: list[dict[str, Any]] = [
             {
@@ -1958,13 +1966,14 @@ class SearchStatsTierService:
             },
             {
                 "key": "posters",
-                "label": "AVera 刮削本地海报",
-                "path": self.assets_dir / "posters",
+                "label": "AVera 刮削本地海报与剧照",
+                "bytes": posters_b + stills_b,
+                "files": posters_n + stills_n,
                 "cleanable": False,
                 "risk_level": "protected",
-                "origin": "AVera 刮削引擎与人脸精修落盘的本地高清封面",
-                "desc": "AVera 刮削与精修落盘的本地海报（受保护不可误清）",
-                "clean_consequence": "受保护锁定：保障刮削成果离线可用。",
+                "origin": "AVera 刮削引擎与人脸精修落盘的本地高清 WebP 封面与剧照",
+                "desc": "AVera 刮削与精修落盘的本地海报与剧照（受保护不可误清）",
+                "clean_consequence": "受保护锁定：保障刮削成果与视觉向量化离线可用。",
                 "clean_label": "核心受保护",
             },
             {
@@ -2048,8 +2057,72 @@ class SearchStatsTierService:
             free_mb = round(shutil.disk_usage(self.assets_dir).free / 1048576.0, 1)
         except OSError:
             free_mb = 0.0
+        # 4 ultra-clean user-facing groups (zero developer folder jargon!)
+        media_art_b = res_split["ref_bytes"] + res_split["cache_bytes"] + posters_b + stills_b
+        media_art_n = res_split["ref_files"] + res_split["cache_files"] + posters_n + stills_n
+        temp_cache_b = (play_b1 + play_b2) + thumbs_b + img_proxy_b + frames_b
+        temp_cache_n = (play_n1 + play_n2) + thumbs_n + img_proxy_n + frames_n
+        core_personal_b = db_b + sub_b + (photos_b1 + photos_b2)
+        core_personal_n = db_n + sub_n + (photos_n1 + photos_n2)
+        # Estimate lossless WebP + orphan/dup slimming savings (~70% on uncompressed legacy resources > 50 MB)
+        est_slim_save_mb = round((res_split["cache_bytes"] * 0.72 + res_split["ref_bytes"] * 0.55) / 1048576.0, 1)
+
+        groups = [
+            {
+                "key": "media_art",
+                "icon": "🖼️",
+                "label": "影片封面与剧照库",
+                "used_mb": round(media_art_b / 1048576.0, 2),
+                "files": media_art_n,
+                "risk_level": "protected",
+                "action": "slim",
+                "action_label": "一键无损瘦身（不删有效剧照）",
+                "est_save_mb": est_slim_save_mb,
+                "desc": "全部影片竖版海报、横版封面与全部唯一剧照统一存放在本地硬盘，详情页 0 毫秒秒开、断网零废图，且直接供剧照向量化与视觉频道本地读取。",
+                "consequence": "永久受保护防误删；如需腾出空间，点「一键无损瘦身」自动清理历史孤图与多源重复图，并把老旧大体积 JPEG 原地转为高清 WebP（不删任何有效剧照、不影响向量化）。",
+            },
+            {
+                "key": "temp_cache",
+                "icon": "⚡",
+                "label": "浏览与播片临时缓存",
+                "used_mb": round(temp_cache_b / 1048576.0, 2),
+                "files": temp_cache_n,
+                "risk_level": "safe",
+                "action": "clean_temp",
+                "action_label": "清空全部临时缓存",
+                "desc": "包含网盘播片预读块、界面小缩略图、远程图片代理缓存与进度条预览帧，全部受容量上限自动管控。",
+                "consequence": "随时可安全清空，零数据丢失；清完后下次浏览或播放会自动按需重新生成。",
+            },
+            {
+                "key": "backup",
+                "icon": "📦",
+                "label": "自动热备快照",
+                "used_mb": round(backup_b / 1048576.0, 2),
+                "files": backup_n,
+                "risk_level": "low",
+                "action": "clean_backup",
+                "action_label": "清理旧热备快照",
+                "desc": "系统定时生成的数据库热备与导入前回滚压缩包。",
+                "consequence": "清空后不影响当前片库与任何观影记录，仅无法一键回滚到已删旧快照。",
+            },
+            {
+                "key": "core_personal",
+                "icon": "🔒",
+                "label": "个人核心数据",
+                "used_mb": round(core_personal_b / 1048576.0, 2),
+                "files": core_personal_n,
+                "risk_level": "protected",
+                "action": "none",
+                "action_label": "永久锁定保护",
+                "desc": "影片索引库、收藏、评分、播放进度、AI 剧情章节、外挂字幕与自传写真集。",
+                "consequence": "最高级别永久锁定保护，严禁任何清理任务删除。",
+            },
+        ]
+
         report = {
             "ok": True,
+            "groups": groups,
+            "est_slim_save_mb": est_slim_save_mb,
             "kinds": kinds,
             "total_mb": round(tot_b / 1048576.0, 2),
             "reclaimable_mb": round(reclaimable_b / 1048576.0, 2),
@@ -2086,7 +2159,7 @@ class SearchStatsTierService:
     def clean_storage(self, key: str, *, age_days: int | None = None) -> dict[str, Any]:
         if key in ("db", "photos", "posters", "subtitles", "legacy_resources_posters"):
             raise PermissionError(f"{key} 为受保护数据目录，拒绝清理")
-        if key not in ("play", "img", "img_proxy", "frames", "backup", "stale-play", "legacy_resources_cache"):
+        if key not in ("play", "img", "img_proxy", "frames", "backup", "stale-play", "legacy_resources_cache", "temp_cache"):
             raise ValueError(f"未知存储类别：{key}")
         if age_days is not None and key != "play":
             raise PermissionError(f"{key} 不支持自定义按天清理参数")
@@ -2149,7 +2222,15 @@ class SearchStatsTierService:
             }
 
         roots: list[Path]
-        if key == "play":
+        if key == "temp_cache":
+            roots = [
+                self.assets_dir / "play-cache",
+                self.assets_dir / "play_cache",
+                self.assets_dir / "thumbs",
+                self.assets_dir / "img_proxy_cache",
+                self.assets_dir / "frames",
+            ]
+        elif key == "play":
             roots = [self.assets_dir / "play-cache", self.assets_dir / "play_cache"]
         elif key == "img":
             roots = [self.assets_dir / "thumbs"]

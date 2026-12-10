@@ -123,3 +123,85 @@ class TriageInboxService:
                 (ck, now, triage_id),
             )
         return {"ok": True, "triage_id": triage_id, "canonical_key": ck, "item_id": item_id, "title": title}
+
+    def batch_action(self, ids: list[int], action: str) -> dict[str, Any]:
+        """Batch-process triage inbox items (`ignore` | `non_standard` | `retry` | `purge_sidecars`)."""
+        from server.providers.local_dir import is_sidecar_video_file, purge_misclassified_sidecar_items
+
+        act = (action or "").strip().lower()
+        if act not in ("ignore", "non_standard", "retry", "purge_sidecars"):
+            raise ValueError(f"不支持的批量动作：{action}")
+
+        now = utc_now_iso()
+        if act == "purge_sidecars":
+            purged_inbox = 0
+            with self.db.catalog_db() as conn:
+                rows = conn.execute(
+                    "SELECT id, file_path FROM scrape_triage_inbox WHERE status IN ('red', 'yellow')"
+                ).fetchall()
+                for r in rows:
+                    fp = str(r["file_path"] or "")
+                    if fp and is_sidecar_video_file(Path(fp)):
+                        conn.execute(
+                            "UPDATE scrape_triage_inbox SET status='ignored', updated_at=? WHERE id=?",
+                            (now, int(r["id"])),
+                        )
+                        purged_inbox += 1
+            cat_purge = purge_misclassified_sidecar_items(self.db)
+            return {
+                "ok": True,
+                "action": act,
+                "processed": purged_inbox + int(cat_purge["removed_items"]),
+                "purged_inbox": purged_inbox,
+                "purged_catalog_sources": int(cat_purge["removed_sources"]),
+                "purged_catalog_items": int(cat_purge["removed_items"]),
+            }
+
+        clean_ids = [int(i) for i in ids if int(i) > 0]
+        if not clean_ids:
+            return {"ok": True, "action": act, "processed": 0, "succeeded": 0, "failed": 0}
+
+        if act == "ignore":
+            with self.db.catalog_db() as conn:
+                ph = ",".join("?" * len(clean_ids))
+                cur = conn.execute(
+                    f"UPDATE scrape_triage_inbox SET status='ignored', updated_at=? WHERE id IN ({ph})",
+                    (now, *clean_ids),
+                )
+                n = cur.rowcount
+            return {"ok": True, "action": act, "processed": n, "succeeded": n, "failed": 0}
+
+        succeeded = 0
+        failed = 0
+        for tid in clean_ids:
+            try:
+                if act == "non_standard":
+                    self.mark_non_standard(tid)
+                    succeeded += 1
+                elif act == "retry":
+                    with self.db.catalog_db() as conn:
+                        row = conn.execute("SELECT file_path, guessed_number, library_key FROM scrape_triage_inbox WHERE id = ?", (tid,)).fetchone()
+                    if not row:
+                        failed += 1
+                        continue
+                    num = str(row["guessed_number"] or "").strip() or Path(str(row["file_path"] or "")).stem
+                    res = self.engine.scrape_number(
+                        num,
+                        file_path=str(row["file_path"] or ""),
+                        library_key=str(row["library_key"] or ""),
+                        use_cache=False,
+                        persist=True,
+                    )
+                    if res.get("ok"):
+                        succeeded += 1
+                    else:
+                        failed += 1
+            except Exception:
+                failed += 1
+        return {
+            "ok": True,
+            "action": act,
+            "processed": len(clean_ids),
+            "succeeded": succeeded,
+            "failed": failed,
+        }

@@ -566,5 +566,153 @@ def test_legacy_list_posters_smart_slim_migration_and_consequence_storage_cleanu
         assert (settings.assets_dir / "resources" / "1a" / "1aba3e53ae8f6180.jpg").is_file()
 
 
+def test_sidecar_exclusion_cloud_skip_actor_gender_triage_batch_and_webp_slimmer(tmp_path: Path) -> None:
+    """Verify: (1) behind the scenes/fanart1.mp4 excluded + batch purge; (2) cloud scan skips known files;
+    (3) actor gender/birthday/aliases migrated; (4) lossless WebP slimmer keeps ALL unique stills & updates refs."""
+    import json
+    import time
+    from PIL import Image
+
+    # 1. Media folder with real movie + Emby behind the scenes/fanart1.mp4 + *-trailer.mp4
+    media_root = tmp_path / "media_cloud"
+    (media_root / "SSIS-555" / "behind the scenes").mkdir(parents=True)
+    (media_root / "SSIS-555" / "SSIS-555.mp4").write_bytes(b"MAIN-MOVIE")
+    (media_root / "SSIS-555" / "behind the scenes" / "fanart1.mp4").write_bytes(b"SIDECAR-CLIP")
+    (media_root / "SSIS-555" / "SSIS-555-trailer.mp4").write_bytes(b"TRAILER-CLIP")
+
+    # 2. Legacy DB with actors (male/female/unknown + birthday + aliases) & real JPEG resources
+    legacy_dir = tmp_path / "legacy_full_check"
+    legacy_dir.mkdir(parents=True)
+    db_path = legacy_dir / "amane.db"
+    lconn = sqlite3.connect(str(db_path))
+    lconn.executescript(
+        """
+        CREATE TABLE libraries (id INTEGER PRIMARY KEY, name TEXT, path TEXT, link_mode TEXT);
+        CREATE TABLE metadata (
+            id INTEGER PRIMARY KEY, number TEXT, title TEXT, plot TEXT, actors TEXT, tags TEXT,
+            poster_urls TEXT, thumb_urls TEXT, extrafanart_urls TEXT, scores TEXT, release TEXT, runtime INTEGER
+        );
+        CREATE TABLE media_files (
+            id INTEGER PRIMARY KEY, metadata_id INTEGER, library_id INTEGER, path TEXT, size INTEGER,
+            duration INTEGER, definition TEXT, mosaic TEXT, has_subtitle_in_name INTEGER, has_external_subtitle INTEGER
+        );
+        CREATE TABLE actors (
+            id INTEGER PRIMARY KEY, name TEXT, gender TEXT, birthday TEXT, height INTEGER, cup TEXT, image_urls TEXT, provider_ids TEXT
+        );
+        CREATE TABLE actor_aliases (id INTEGER PRIMARY KEY, actor_id INTEGER, alias TEXT);
+        CREATE TABLE resources (id INTEGER PRIMARY KEY, url TEXT, file_path TEXT, size INTEGER);
+        """
+    )
+    lconn.execute("INSERT INTO libraries VALUES (1, '网盘库', ?, 'LOCAL')", (str(media_root).replace("\\", "/"),))
+    lconn.execute(
+        "INSERT INTO metadata VALUES (1, 'SSIS-555', '测试电影', '', ?, '[]', ?, ?, ?, '{}', '2024-01-01', 120)",
+        (
+            json.dumps(["女优甲", "男优乙"]),
+            json.dumps(["/api/resources/11aa22bb33cc44dd"]),
+            json.dumps(["https://pics.dmm.co.jp/cover.jpg"]),
+            json.dumps({
+                "dmm": ["https://pics.dmm.co.jp/s1.jpg", "https://pics.dmm.co.jp/s2.jpg"],
+                "javdb": ["https://c0.jdbstatic.com/dup1.jpg", "https://c0.jdbstatic.com/dup2.jpg"],
+            }),
+        ),
+    )
+    lconn.execute("INSERT INTO media_files VALUES (1, 1, 1, ?, 1000, 7200, '1080p', 'CENSORED', 0, 0)", (str(media_root / "SSIS-555" / "SSIS-555.mp4").replace("\\", "/"),))
+    lconn.execute("INSERT INTO actors VALUES (1, '女优甲', 'FEMALE', '1999-05-01', 160, 'E', '[]', '{}')")
+    lconn.execute("INSERT INTO actors VALUES (2, '男优乙', 'MALE', '1988-02-02', 175, '', '[]', '{}')")
+    lconn.execute("INSERT INTO actors VALUES (3, '神秘丙', 'UNKNOWN', '', 0, '', '[]', '{}')")
+    lconn.execute("INSERT INTO actor_aliases VALUES (1, 1, '甲别名')")
+    lconn.execute("INSERT INTO resources VALUES (1, 'derived:crop', '11/11aa22bb33cc44dd.jpg', 50000)")
+    lconn.execute("INSERT INTO resources VALUES (2, 'https://pics.dmm.co.jp/s1.jpg', '22/2200112233445566.jpg', 50000)")
+    lconn.execute("INSERT INTO resources VALUES (3, 'https://pics.dmm.co.jp/s2.jpg', '33/3300112233445566.jpg', 50000)")
+    lconn.execute("INSERT INTO resources VALUES (4, 'https://c0.jdbstatic.com/dup1.jpg', '44/4400112233445566.jpg', 50000)")
+    lconn.commit()
+    lconn.close()
+
+    # Create real high-entropy uncompressed JPEGs so WebP transcoding genuinely shrinks them!
+    res_src = legacy_dir / "resources"
+    for rel, col in (
+        ("11/11aa22bb33cc44dd.jpg", (210, 80, 120)),
+        ("22/2200112233445566.jpg", (60, 140, 200)),
+        ("33/3300112233445566.jpg", (100, 180, 90)),
+        ("44/4400112233445566.jpg", (240, 200, 40)),  # redundant duplicate from 2nd site -> must be pruned!
+    ):
+        fp = res_src / Path(rel)
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        img = Image.new("RGB", (1600, 1200), col)
+        img.save(fp, format="JPEG", quality=98)
+
+    settings = _make_settings(tmp_path)
+    settings.legacy_amane_dir = str(legacy_dir)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        hdrs = _login_admin(client)
+
+        # Full migration imports actors with real genders + all resources
+        r_mig = client.post(
+            "/api/v1/migration/run",
+            json={"legacy_dir": str(legacy_dir), "resources_mode": "all", "async_mode": False},
+            headers=hdrs,
+        )
+        assert r_mig.status_code == 200, r_mig.text
+        with app.state.ctx.db.catalog_db() as cconn:
+            gmap = {r["canonical_name"]: (r["gender"], r["birthday"]) for r in cconn.execute("SELECT canonical_name, gender, birthday FROM actors").fetchall()}
+            assert gmap["女优甲"] == ("female", "1999-05-01")
+            assert gmap["男优乙"] == ("male", "1988-02-02")
+            assert gmap["神秘丙"] == ("unknown", "")
+
+        # Scan the cloud library -> sidecar clips skipped, known file skipped without re-opening NFO!
+        r_scan = client.post("/api/v1/libraries/lib-1/scan", headers=hdrs)
+        assert r_scan.status_code == 200, r_scan.text
+        sdata = r_scan.json()
+        assert sdata["is_cloud_mount"] is True
+        assert sdata["skipped_sidecar_files"] >= 1
+        assert sdata["skipped_existing_cloud"] == 1
+        with app.state.ctx.db.catalog_db() as cconn:
+            assert cconn.execute("SELECT COUNT(*) FROM catalog_items WHERE canonical_key LIKE 'FANART%'").fetchone()[0] == 0
+
+        # Triage batch ignore & purge_sidecars
+        with app.state.ctx.db.catalog_db() as cconn:
+            cconn.execute(
+                "INSERT INTO scrape_triage_inbox(file_path, library_key, status, reason_code, reason_human, impact_scope, created_at, updated_at) "
+                "VALUES('/m/behind the scenes/fanart9.mp4', 'lib-1', 'red', 'no_num', 'no', 'item', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z'), "
+                "('/m/mystery_video.mp4', 'lib-1', 'red', 'no_num', 'no', 'item', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')"
+            )
+            tids = [int(r[0]) for r in cconn.execute("SELECT id FROM scrape_triage_inbox ORDER BY id").fetchall()]
+        r_ps = client.post("/api/v1/triage/batch", json={"ids": [], "action": "purge_sidecars"}, headers=hdrs)
+        assert r_ps.status_code == 200 and r_ps.json()["purged_inbox"] == 1
+        r_ig = client.post("/api/v1/triage/batch", json={"ids": [tids[1]], "action": "ignore"}, headers=hdrs)
+        assert r_ig.status_code == 200 and r_ig.json()["succeeded"] == 1
+
+        # Lossless WebP Slimmer: keeps poster + ALL 2 unique DMM stills (converted to .webp), removes redundant 2nd-site dup!
+        r_slim = client.post("/api/v1/storage/slim/start", headers=hdrs)
+        assert r_slim.status_code == 200, r_slim.text
+        slim_done = None
+        for _ in range(100):
+            p = client.get("/api/v1/storage/slim/progress", headers=hdrs).json()["progress"]
+            if not p["running"]:
+                slim_done = p
+                break
+            time.sleep(0.05)
+        assert slim_done is not None and slim_done["status"] == "completed", slim_done
+        assert slim_done["orphans_removed"] == 1  # redundant 44/ dup removed
+        assert slim_done["transcoded_files"] == 3  # poster + s1 + s2 converted to crisp WebP!
+        assert (settings.assets_dir / "resources" / "11" / "11aa22bb33cc44dd.webp").is_file()
+        assert (settings.assets_dir / "resources" / "22" / "2200112233445566.webp").is_file()
+        assert (settings.assets_dir / "resources" / "33" / "3300112233445566.webp").is_file()
+        assert not (settings.assets_dir / "resources" / "44" / "4400112233445566.jpg").exists()
+
+        with app.state.ctx.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT poster_path, extrafanart_json FROM catalog_items WHERE canonical_key = 'SSIS-555'").fetchone()
+            assert row["poster_path"].endswith("11aa22bb33cc44dd.webp")
+            stills = json.loads(row["extrafanart_json"])
+            assert len(stills) == 2 and all(s.endswith(".webp") for s in stills)
+
+        # Storage 4 clean groups + temp_cache clean
+        st_rep = client.get("/api/v1/storage", headers=hdrs).json()
+        assert [g["key"] for g in st_rep["groups"]] == ["media_art", "temp_cache", "backup", "core_personal"]
+        assert client.post("/api/v1/storage/clean", json={"key": "temp_cache"}, headers=hdrs).status_code == 200
+
+
+
 
 

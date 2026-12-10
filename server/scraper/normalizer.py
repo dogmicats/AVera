@@ -168,14 +168,32 @@ class CanonicalNormalizer:
         poster_url = select_best_image_url(poster_candidates, placeholders)
         fanart_url = select_best_image_url(fanart_candidates, placeholders)
 
+        # Single-best-source extrafanart selection: keeps ALL unique stills from the best source
+        # (ZERO count cap, ZERO 3x multi-site bloat!).
         stills_all: list[str] = []
+        best_still_lists: list[list[str]] = []
         for s in (prio.get("extrafanart") or list(records_by_source.keys())):
             rec = records_by_source.get(s)
-            if not rec:
+            if not rec or not rec.extrafanart:
                 continue
+            cleaned_src: list[str] = []
+            https_keys = {u[8:] for u in rec.extrafanart if u and u.startswith("https://")}
             for u in rec.extrafanart:
-                if u and u not in stills_all and select_best_image_url([u], placeholders):
-                    stills_all.append(u)
+                if not u:
+                    continue
+                if u.startswith("http://") and u[7:] in https_keys:
+                    continue
+                if u not in cleaned_src and select_best_image_url([u], placeholders):
+                    cleaned_src.append(u)
+            if cleaned_src:
+                best_still_lists.append(cleaned_src)
+        if best_still_lists:
+            chosen = best_still_lists[0]
+            if len(chosen) <= 2:
+                richest = max(best_still_lists, key=len)
+                if len(richest) >= 4:
+                    chosen = richest
+            stills_all = chosen
 
         # Stage 5: Combine and denoise tags + Tier 2 brand-specific giga_tags
         raw_tags: list[str] = []

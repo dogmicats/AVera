@@ -285,11 +285,73 @@ class ScraperEngine:
 
         try:
             crop_res = smart_crop_poster(raw_path, posters_dir)
-            crop_res["raw_fanart_path"] = str(raw_path)
+            from server.media.media_optimizer import transcode_image_to_webp
+
+            fanart_webp = posters_dir / f"fanart_{safe_key}.webp"
+            ok_w, final_fanart, _, _ = transcode_image_to_webp(raw_path, fanart_webp, max_edge=1280, quality=82)
+            if ok_w and final_fanart.is_file():
+                raw_path.unlink(missing_ok=True)
+                crop_res["raw_fanart_path"] = str(final_fanart)
+            else:
+                crop_res["raw_fanart_path"] = str(raw_path)
             crop_res["source_url"] = used_url
             return crop_res
         except Exception:
             return {"ok": False, "raw_fanart_path": str(raw_path), "output_path": str(raw_path), "source_url": used_url}
+
+    def _localize_stills_webp(self, canonical_key: str, still_urls: list[str]) -> list[str]:
+        """Download ALL deduplicated stills from the single best source as crisp local WebP (0ms offline + CLIP ready)."""
+        if not self.assets_dir or self._transport is not None or not still_urls:
+            return list(still_urls)
+        from server.media.media_optimizer import transcode_image_to_webp
+
+        safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", canonical_key)
+        prefix = (safe_key[:2] if len(safe_key) >= 2 else "00").lower()
+        out_dir = self.assets_dir / "stills" / prefix
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        localized: list[str] = []
+        for idx, u in enumerate(still_urls, 1):
+            if not u:
+                continue
+            if not u.startswith(("http://", "https://")):
+                localized.append(u)
+                continue
+            dst_webp = out_dir / f"{safe_key}_{idx:02d}.webp"
+            if dst_webp.is_file() and dst_webp.stat().st_size > 100:
+                localized.append(str(dst_webp).replace("\\", "/"))
+                continue
+            parsed = urlparse(u)
+            referer = f"{parsed.scheme}://{parsed.netloc}/"
+            if "jdbstatic.com" in parsed.netloc:
+                referer = "https://javdb.com/"
+            elif "javbus" in parsed.netloc:
+                referer = "https://www.javbus.com/"
+            _eff, proxy = self.proxy_router.resolve(u, channel="scraper_proxy")
+            kwargs: dict[str, Any] = {
+                "timeout": 10.0,
+                "follow_redirects": True,
+                "headers": {"User-Agent": BROWSER_UA, "Referer": referer},
+            }
+            if proxy:
+                kwargs["proxy"] = proxy
+            tmp_raw = out_dir / f".{safe_key}_{idx:02d}.raw.jpg"
+            try:
+                with httpx.Client(**kwargs) as client:
+                    resp = client.get(u)
+                if resp.status_code == 200 and len(resp.content) >= 2000:
+                    ct = (resp.headers.get("content-type") or "").lower()
+                    if "image" in ct or resp.content[:3] in (b"\xff\xd8\xff", b"\x89PN", b"RIF"):
+                        tmp_raw.write_bytes(resp.content)
+                        ok_w, final_p, _, _ = transcode_image_to_webp(tmp_raw, dst_webp, max_edge=1280, quality=80)
+                        tmp_raw.unlink(missing_ok=True)
+                        if ok_w and final_p.is_file():
+                            localized.append(str(final_p).replace("\\", "/"))
+                            continue
+            except Exception:
+                tmp_raw.unlink(missing_ok=True)
+            localized.append(u)
+        return localized
 
     def _compute_completeness(self, merged: NormalizedMetadata, canonical_key: str) -> tuple[str, dict[str, str], dict[str, str]]:
         tier0_ok = bool(merged.number and merged.title)
@@ -454,6 +516,30 @@ class ScraperEngine:
                         "UPDATE scrape_triage_inbox SET status='resolved', resolved_canonical_key=?, updated_at=? WHERE file_path=?",
                         (ck, now, file_path),
                     )
+            # Localize ALL single-best-source stills to crisp local WebP asynchronously (keeps Tier 0 < 3s!)
+            if self.assets_dir and self._transport is None and merged.extrafanart and item_id > 0:
+                import threading
+
+                stills_snapshot = list(merged.extrafanart)
+
+                def _bg_localize_stills(c_key: str, iid: int, urls: list[str]) -> None:
+                    try:
+                        loc = self._localize_stills_webp(c_key, urls)
+                        if loc and loc != urls:
+                            with self.db.catalog_db() as c2:
+                                c2.execute(
+                                    "UPDATE catalog_items SET extrafanart_json = ?, updated_at = ? WHERE id = ?",
+                                    (json.dumps(loc, ensure_ascii=False), utc_now_iso(), iid),
+                                )
+                    except Exception:
+                        pass
+
+                threading.Thread(
+                    target=_bg_localize_stills,
+                    args=(ck, item_id, stills_snapshot),
+                    name=f"avera-still-webp-{ck}",
+                    daemon=True,
+                ).start()
 
         elapsed_ms = int(round((time.perf_counter() - t_start) * 1000))
         return {

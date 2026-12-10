@@ -934,6 +934,28 @@ def build_m35_router() -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.post("/storage/slim/start")
+    def v1_storage_slim_start(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Start background refresh-proof lossless local media slimming (orphan/dup removal + WebP transcode)."""
+        return ctx.media_slimmer.start_async(on_done=ctx.search_stats_tier.invalidate_storage_cache)
+
+    @router.get("/storage/slim/progress")
+    def v1_storage_slim_progress(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, "progress": ctx.media_slimmer.get_progress()}
+
+    @router.post("/storage/slim/cancel")
+    def v1_storage_slim_cancel(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.media_slimmer.cancel()
+
     @router.get("/cast/tokens")
     def v1_cast_tokens(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         return {"ok": True, "data": {"items": ctx.search_stats_tier.list_cast_tokens(user_id=principal.user_id)}}

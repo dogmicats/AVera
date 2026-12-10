@@ -37,6 +37,7 @@ from server.ingest.sniffer import ResourceSnifferService
 from server.mcp.server import AveraMCPServer
 from server.media.housekeeping import HousekeepingService
 from server.media.signing import MediaSigner
+from server.media.media_optimizer import MediaSlimmerService
 from server.media.streaming import CloudBlockCache
 from server.media.thumbs import THUMB_ASSET_VERSION, ThumbnailPipeline
 from server.network.discovery import LanDiscoveryService
@@ -81,6 +82,9 @@ class AppContext:
         )
         self.backup = BackupManager(self.db, settings.backups_dir, retention=settings.backup_retention)
         self.migration = LegacyMigrationEngine(self.db, settings.assets_dir, self.path_mapper)
+        self.media_slimmer = MediaSlimmerService(
+            self.db, settings.assets_dir, legacy_amane_dir=settings.legacy_amane_dir
+        )
 
         self.local_provider = LocalDirProvider(self.db, sandbox_limit=settings.sandbox_limit)
         self.emby_provider = EmbyJellyfinProvider(self.db, self.proxy_router, self.path_mapper)

@@ -871,9 +871,18 @@ def build_v1_router() -> APIRouter:
         eff_limit = limit or ctx.settings.sandbox_limit
 
         if provider in ("local", "strm"):
+            is_cloud = provider == "strm" or bool(cfg.get("is_cloud_mount", False))
+            prev_mtimes = ctx.ingest_pipeline._load_dir_mtimes(library_key) if is_cloud else None
             res = ctx.local_provider.scan_library(
-                library_key, lib["root_path"], provider_name=provider, limit=eff_limit
+                library_key,
+                lib["root_path"],
+                provider_name=provider,
+                limit=eff_limit,
+                prev_dir_mtimes=prev_mtimes if prev_mtimes else None,
+                is_cloud_mount=is_cloud,
             )
+            if res.get("ok") and res.get("dir_mtimes"):
+                ctx.ingest_pipeline._save_dir_mtimes(library_key, res["dir_mtimes"])
             enq = ctx.ingest_pipeline.enqueue_from_scan(res)
             res["pipeline_enqueued"] = int(enq["enqueued"])
             return res

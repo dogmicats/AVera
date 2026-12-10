@@ -191,7 +191,7 @@
             <div class="dim">只会把旧版里更新的播放进度、新收藏和新评分合过来，绝不覆盖你在 AVera 里更晚的记录，可反复执行。</div>
           </div>
           <div class="row-actions tight">
-            <button id="btn-mig-repair-posters" class="glass-btn" title="几秒补齐已迁影片的本地裁切海报与横图，不重搬文件">修复已迁封面挂接</button>
+            <button id="btn-mig-repair-posters" class="glass-btn" title="2 秒补齐已迁影片的本地裁切海报、横图与全部演员男女/生日/头像，不重搬文件">修复已迁封面与演员资料</button>
             <button id="btn-mig-inc" class="glass-btn">同步旧版最新记录</button>
           </div>
         </div>
@@ -249,7 +249,23 @@
         <!-- Connected sources strip -->
         <div id="lib-list-wrap" class="sub-block">
           <div class="sub-title">已接入的片源</div>
+          <div class="dim" style="font-size: 12px; margin-bottom: 8px;">说明：从旧版搬家过来的影片已自动挂好视频文件，无需手动扫描；只有当你往目录里<strong>新放入影片</strong>、想立刻发现入库时再点按钮（新发现的无 NFO 影片会自动进入下方后台刮削流水线）。网盘库默认跳过已入库文件以防风控。</div>
           <div id="lib-list" class="chip-list"></div>
+        </div>
+
+        <!-- Live Automation & Scraping Pipeline Visibility Bar -->
+        <div id="lib-pipeline-box" class="step-box" style="margin: 12px 0;">
+          <div class="section-head" style="margin-bottom: 6px;">
+            <div>
+              <div class="label-strong">⚡ 后台自动刮削与加工流水线（实时可见）</div>
+              <div id="lib-pipeline-summary" class="dim" style="font-size: 12px;">正在读取后台任务队列…</div>
+            </div>
+            <div class="row-actions tight" style="margin-top: 0;">
+              <button id="btn-pipeline-refresh" class="glass-btn">刷新队列</button>
+              <button id="btn-pipeline-goto-triage" class="glass-btn hidden">去处理异常</button>
+            </div>
+          </div>
+          <div id="lib-pipeline-recent" class="pipeline-recent-list"></div>
         </div>
 
         <!-- Live On-Demand Scrape Bar + Catalog Search -->
@@ -295,7 +311,17 @@
         </div>
 
         <div class="sub-block">
-          <div class="sub-title">② 待处理收件箱（每条附原因、影响与 3 秒纠偏）</div>
+          <div class="section-head" style="margin-bottom: 8px;">
+            <div class="sub-title" style="margin: 0;">② 待处理收件箱（支持多选批量处理 &amp; 一键清理误扫花絮）</div>
+            <button id="btn-triage-purge-sidecars" class="glass-btn" title="自动清理 behind the scenes / fanart*.mp4 / *-trailer.* 等附属短片">🧹 一键清理误扫花絮/短片</button>
+          </div>
+          <div id="triage-batch-bar" class="triage-batch-bar hidden">
+            <label class="chk-inline"><input id="triage-select-all" type="checkbox" /> 全选当前</label>
+            <span id="triage-selected-count" class="dim" style="font-size: 12px;">已选 0 项</span>
+            <button id="btn-triage-batch-retry" class="glass-btn" disabled>批量重新刮削</button>
+            <button id="btn-triage-batch-nonstd" class="glass-btn" disabled>批量标为私藏</button>
+            <button id="btn-triage-batch-ignore" class="glass-btn" disabled>批量忽略</button>
+          </div>
           <div id="triage-msg" class="inline-notice hidden"></div>
           <div id="triage-list" class="triage-list"></div>
         </div>
@@ -562,19 +588,48 @@
           </div>
         </div>
 
-        <!-- Block C: Full Consequence-Aware Storage & Safe Cleanup -->
+        <!-- Block C: Ultra-Clean 4-Block Storage Management + One-Click Lossless WebP Slimmer -->
         <div class="step-box" style="margin-top: 16px;">
           <div class="section-head" style="margin-bottom: 10px;">
             <div>
-              <div class="label-strong">③ 磁盘空间全量账本与安全瘦身</div>
-              <div class="dim">把所有缓存与旧版搬家图包全部摆到明面上——每一项都写明<strong>文件来源</strong>与<strong>清理后果</strong>，核心海报/字幕/写真/数据库永久锁定防误删。</div>
+              <div class="label-strong">③ 磁盘空间管理与一键无损瘦身</div>
+              <div class="dim">只分 4 个大白话维度，告别复杂目录名。<strong>海报与全部剧照永久存在本地硬盘</strong>，断网秒开、直接供剧照向量化使用。</div>
             </div>
             <div class="row-actions tight">
-              <button id="btn-storage-refresh" class="glass-btn">刷新空间统计</button>
-              <button id="btn-hk-run" class="glass-btn">例行维护整理</button>
+              <button id="btn-storage-refresh" class="glass-btn">刷新空间</button>
+              <button id="btn-hk-run" class="glass-btn">例行维护</button>
             </div>
           </div>
+
           <div id="storage-summary" class="stat-grid"></div>
+
+          <!-- Hero Lossless Slimming Card -->
+          <div id="slim-hero-card" class="storage-kind-card reclaimable-hi" style="margin-top: 12px;">
+            <div class="storage-kind-head">
+              <div class="storage-kind-title">
+                <strong>✨ 一键无损瘦身（清历史孤图 + 去多源重复 + 原地转高清 WebP）</strong>
+                <span id="slim-est-pill" class="safe-pill">预计可省空间计算中…</span>
+              </div>
+              <div class="row-actions tight" style="margin-top: 0;">
+                <button id="btn-slim-start" class="btn-primary avera-cta-primary">开始无损瘦身</button>
+                <button id="btn-slim-cancel" class="glass-btn hidden">安全暂停</button>
+              </div>
+            </div>
+            <div class="storage-kind-consequence">
+              <strong>零视觉损失承诺：</strong>保留全部海报、横图与每一部片的<strong>全部唯一剧照（不限量）</strong>，只清掉无人引用的垃圾文件与多站重复副本，并把大体积 JPEG 原地转为高清 WebP——<strong>不影响剧照向量化、视觉频道或离线秒开</strong>，空间可压到原来的 1/5 左右。
+            </div>
+            <div id="slim-progress-box" class="mig-progress-box hidden" style="margin-top: 8px;">
+              <div class="mig-progress-head">
+                <span id="slim-progress-label" class="mig-progress-label">正在准备…</span>
+                <span id="slim-progress-meta" class="mig-progress-meta">0% · 0.0s</span>
+              </div>
+              <div class="mig-progress-track">
+                <div id="slim-progress-fill" class="mig-progress-fill" style="width: 0%"></div>
+              </div>
+              <div id="slim-progress-detail" class="dim" style="margin-top: 6px; font-size: 12px;"></div>
+            </div>
+          </div>
+
           <div id="hk-msg" class="inline-notice hidden" style="margin-top: 10px;"></div>
           <div id="storage-kinds-list" class="storage-kinds-list"></div>
         </div>

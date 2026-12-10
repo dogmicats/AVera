@@ -901,7 +901,7 @@
         });
         showNotice(
           "mig-inline-msg",
-          `✓ 封面挂接修复完成：补齐竖版海报 ${res.repaired_posters || 0} 部 · 横图封面 ${res.repaired_fanart || 0} 部 · 去重剧照 ${res.repaired_stills || 0} 部！现在去「片库与接入」即可看到完整海报墙。`,
+          `✓ 修复完成：补齐竖版海报 ${res.repaired_posters || 0} 部 · 横图封面 ${res.repaired_fanart || 0} 部 · 单源去重剧照 ${res.repaired_stills || 0} 部 · 校准演员性别与资料 ${res.repaired_actors || 0} 位！现在去「片库与接入」即可看到完整海报墙与准确男女演员。`,
           false
         );
         loadCatalog();
@@ -1410,26 +1410,126 @@
 
           const scanBtn = document.createElement("button");
           scanBtn.className = "glass-btn";
-          scanBtn.textContent = "立即扫描";
+          const isCloudLib = lib.provider === "strm" || Boolean(lib.is_cloud_mount);
+          const scanLabel = isCloudLib ? "☁️ 温和增量扫描" : "扫描新增影片";
+          scanBtn.textContent = scanLabel;
+          scanBtn.title = isCloudLib
+            ? "网盘防风控模式：仅扫描新增文件，自动跳过已入库文件不读 NFO"
+            : "检查该文件夹里新放入的视频文件，新片会自动进入后台刮削流水线";
           scanBtn.addEventListener("click", async () => {
+            if (isCloudLib) {
+              const okCloud = window.confirm(
+                `「${lib.name}」为网盘挂载库：搬家过来的旧片已经自动挂接完成，无需手动扫描。\n\n仅在你刚往网盘新传了影片时才需要点此按钮（将自动跳过已入库文件并温和限速，防触发网盘风控）。确定继续？`
+              );
+              if (!okCloud) return;
+            }
             scanBtn.textContent = "扫描中…";
+            scanBtn.disabled = true;
             try {
               const sres = await api(`/libraries/${encodeURIComponent(lib.library_key)}/scan`, { method: "POST" });
-              setStatus("lib-msg", `✓ 扫描完成：识别 ${sres.items_upserted || sres.items_synced || sres.items_imported || 0} 部影片。`, false);
+              const newN = (sres.new_canonical_keys || []).length;
+              const enqN = Number(sres.pipeline_enqueued || 0);
+              const skipSidecar = Number(sres.skipped_sidecar_files || 0);
+              const skipCloud = Number(sres.skipped_existing_cloud || 0);
+              const extras = [];
+              if (enqN > 0) extras.push(`已推入后台刮削流水线 ${enqN} 部`);
+              if (skipCloud > 0) extras.push(`网盘防风控跳过已入库 ${skipCloud} 部`);
+              if (skipSidecar > 0) extras.push(`自动过滤花絮/短片 ${skipSidecar} 份`);
+              const extraTxt = extras.length ? `（${extras.join(" · ")}）` : "";
+              setStatus(
+                "lib-msg",
+                `✓ 扫描完成：新增发现 ${newN} 部、共核对 ${sres.items_upserted || sres.items_synced || sres.items_imported || 0} 部影片${extraTxt}。`,
+                false
+              );
               await loadCatalog();
+              await loadIngestPipelineStatus();
             } catch (err) {
               setStatus("lib-msg", `扫描失败：${err.message}`, true);
             } finally {
-              scanBtn.textContent = "立即扫描";
+              scanBtn.textContent = scanLabel;
+              scanBtn.disabled = false;
             }
           });
           chip.appendChild(scanBtn);
         }
         container.appendChild(chip);
       }
+      loadIngestPipelineStatus();
     } catch (err) {
       setStatus("lib-msg", err.message, true);
     }
+  }
+
+  let pipelinePollTimer = null;
+
+  async function loadIngestPipelineStatus() {
+    const sumEl = $("lib-pipeline-summary");
+    const recEl = $("lib-pipeline-recent");
+    const gotoBtn = $("btn-pipeline-goto-triage");
+    if (!sumEl || currentRole !== "admin") return;
+    try {
+      const st = await api("/ingest/pipeline/status");
+      const q = st.queue || {};
+      const queued = Number(q.queued || 0);
+      const running = Number(q.running || 0);
+      const done = Number(q.done || 0);
+      const failed = Number(q.failed || 0);
+      const today = st.today || {};
+      const triageOpen = Number(today.triage_open || 0);
+      const active = queued > 0 || running > 0;
+
+      const stageState = active
+        ? `🟢 正在后台处理（处理中 ${running} 部 · 排队 ${queued} 部）`
+        : "⚪ 当前空闲待命（新片入库后自动启动：刮削封面 → 本地预热 → 补中字 → AI 章节）";
+      sumEl.textContent = `${stageState} ｜ 已完成 ${done} 部 · 今日自动刮削 ${today.auto_scraped || 0} 部 · 补字幕 ${today.auto_subtitled || 0} 部${triageOpen > 0 ? ` · 待处理异常 ${triageOpen} 条` : ""}`;
+
+      if (gotoBtn) {
+        gotoBtn.classList.toggle("hidden", triageOpen <= 0 && failed <= 0);
+        gotoBtn.textContent = `去处理异常（${Math.max(triageOpen, failed)}）`;
+      }
+
+      if (recEl) {
+        recEl.textContent = "";
+        const jobs = (st.recent_jobs || []).slice(0, 8);
+        const stageCn = {
+          queued: "排队等待",
+          stage1_scrape: "第1棒·刮削",
+          stage2_warmup: "第2棒·本地预热",
+          stage3_subtitle: "第3棒·找字幕",
+          stage4_ai: "第4棒·AI补译/章节",
+          done: "已完成",
+          failed: "待处理",
+        };
+        for (const j of jobs) {
+          const pill = document.createElement("span");
+          const isAct = j.status === "running" || j.status === "queued";
+          pill.className = `pipeline-job-pill${isAct ? " active" : ""}`;
+          const stTxt = stageCn[j.current_stage] || stageCn[j.status] || j.status;
+          pill.textContent = `${j.canonical_key || "新片"} · ${stTxt}`;
+          if (j.last_error) pill.title = j.last_error;
+          recEl.appendChild(pill);
+        }
+      }
+
+      if (active && !pipelinePollTimer) {
+        pipelinePollTimer = setInterval(loadIngestPipelineStatus, 3000);
+      } else if (!active && pipelinePollTimer) {
+        clearInterval(pipelinePollTimer);
+        pipelinePollTimer = null;
+      }
+    } catch {
+      sumEl.textContent = "后台流水线状态暂未就绪。";
+    }
+  }
+
+  const btnPipeRef = $("btn-pipeline-refresh");
+  if (btnPipeRef) btnPipeRef.addEventListener("click", () => loadIngestPipelineStatus());
+  const btnPipeGoto = $("btn-pipeline-goto-triage");
+  if (btnPipeGoto) {
+    btnPipeGoto.addEventListener("click", () => {
+      switchTab("scraper");
+      loadScraperPanel();
+    });
   }
 
   async function loadCatalog() {
@@ -1665,7 +1765,7 @@
     }
   });
 
-  // --- Tab 4: Real Backup List + Download/Upload Restore + Rollback + Consequence-Aware Storage ---
+  // --- Tab 4: Real Backup List + Download/Upload Restore + Rollback + 4-Block Storage & Lossless Slimmer ---
 
   function formatStorageMb(mb) {
     const val = Math.max(0, Number(mb || 0));
@@ -1674,23 +1774,95 @@
     return `${val.toFixed(2)} MB`;
   }
 
+  let slimPollTimer = null;
+
+  function renderSlimProgress(prog) {
+    const box = $("slim-progress-box");
+    const fill = $("slim-progress-fill");
+    const lbl = $("slim-progress-label");
+    const meta = $("slim-progress-meta");
+    const det = $("slim-progress-detail");
+    const bStart = $("btn-slim-start");
+    const bCancel = $("btn-slim-cancel");
+    if (!box || !prog) return;
+    if (prog.status === "idle" && !prog.running) {
+      box.classList.add("hidden");
+      if (bStart) bStart.disabled = false;
+      if (bCancel) bCancel.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    const pct = Math.max(0, Math.min(100, Number(prog.percent || 0)));
+    if (fill) fill.style.width = `${pct}%`;
+    if (lbl) lbl.textContent = prog.phase_label || "正在瘦身…";
+    if (meta) meta.textContent = `${pct}% · 已耗时 ${formatDurationShort(prog.elapsed_sec)}`;
+    if (det) det.textContent = prog.detail || "";
+    if (bStart) {
+      bStart.disabled = Boolean(prog.running);
+      bStart.textContent = prog.status === "cancelled" || prog.status === "interrupted" ? "继续无损瘦身" : "开始无损瘦身";
+    }
+    if (bCancel) bCancel.classList.toggle("hidden", !prog.running);
+  }
+
+  function startSlimPolling() {
+    if (slimPollTimer) clearInterval(slimPollTimer);
+    const tick = async () => {
+      try {
+        const res = await api("/storage/slim/progress");
+        const prog = res && res.progress;
+        if (!prog) return;
+        renderSlimProgress(prog);
+        if (!prog.running) {
+          clearInterval(slimPollTimer);
+          slimPollTimer = null;
+          if (prog.status === "completed") {
+            showNotice("hk-msg", `✓ ${prog.detail || "无损瘦身已完成！"}`, false);
+            loadStorageReport();
+          } else if (prog.status === "failed") {
+            showNotice("hk-msg", `无损瘦身出错：${prog.error || "未知错误"}`, true);
+          }
+        }
+      } catch {}
+    };
+    tick();
+    slimPollTimer = setInterval(tick, 600);
+  }
+
+  async function restoreSlimProgressOnLoad() {
+    try {
+      const res = await api("/storage/slim/progress");
+      const prog = res && res.progress;
+      if (!prog || prog.status === "idle") return;
+      renderSlimProgress(prog);
+      if (prog.running) startSlimPolling();
+    } catch {}
+  }
+
   function renderStorageReport(rep) {
     const sumEl = $("storage-summary");
     const listEl = $("storage-kinds-list");
+    const estPill = $("slim-est-pill");
     if (!sumEl || !listEl || !rep) return;
+
+    const groups = rep.groups || [];
+    const mediaGrp = groups.find((g) => g.key === "media_art");
+    const tempGrp = groups.find((g) => g.key === "temp_cache");
+    const estSave = Number(rep.est_slim_save_mb || 0);
+    if (estPill) {
+      estPill.textContent = estSave >= 20 ? `预计可无损省出约 ${formatStorageMb(estSave)}` : "当前图库空间已很精简";
+    }
+
     renderStatCards(sumEl, [
       { label: "AVera 总占用", value: formatStorageMb(rep.total_mb) },
-      { label: "可安全一键释放", value: formatStorageMb(rep.reclaimable_mb) },
-      { label: "受保护核心资产", value: formatStorageMb(rep.protected_mb) },
+      { label: "封面与剧照库", value: formatStorageMb(mediaGrp ? mediaGrp.used_mb : 0) },
+      { label: "可清临时缓存", value: formatStorageMb(tempGrp ? tempGrp.used_mb : 0) },
       { label: "当前磁盘剩余", value: formatStorageMb(rep.free_mb) },
     ]);
 
     listEl.textContent = "";
-    const kinds = rep.kinds || [];
-    for (const k of kinds) {
+    for (const g of groups) {
       const card = document.createElement("div");
-      const isBigReclaim = k.cleanable && k.risk_level === "safe" && Number(k.used_mb || 0) >= 50;
-      card.className = `storage-kind-card${isBigReclaim ? " reclaimable-hi" : ""}`;
+      card.className = "storage-kind-card";
 
       const head = document.createElement("div");
       head.className = "storage-kind-head";
@@ -1698,48 +1870,45 @@
       const titleWrap = document.createElement("div");
       titleWrap.className = "storage-kind-title";
       const nm = document.createElement("strong");
-      nm.textContent = k.label || k.key;
+      nm.textContent = `${g.icon || ""} ${g.label}`;
       const sz = document.createElement("span");
       sz.className = "storage-kind-size";
-      sz.textContent = `${formatStorageMb(k.used_mb)} · ${(k.files || 0).toLocaleString()} 份`;
+      sz.textContent = `${formatStorageMb(g.used_mb)} · ${(g.files || 0).toLocaleString()} 份`;
       const pill = document.createElement("span");
       pill.className = "safe-pill";
       pill.textContent =
-        k.risk_level === "safe"
-          ? "🟢 安全可清（无损）"
-          : k.risk_level === "low"
+        g.risk_level === "safe"
+          ? "🟢 随时可清（无损）"
+          : g.risk_level === "low"
             ? "🟡 按需清理"
-            : "🔒 核心受保护";
+            : "🔒 永久受保护";
       titleWrap.appendChild(nm);
       titleWrap.appendChild(sz);
       titleWrap.appendChild(pill);
       head.appendChild(titleWrap);
 
-      if (k.cleanable) {
+      if (g.action === "clean_temp" || g.action === "clean_backup") {
+        const cleanKey = g.action === "clean_temp" ? "temp_cache" : "backup";
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = isBigReclaim ? "btn-primary avera-cta-primary" : "glass-btn";
-        btn.textContent = k.clean_label || "清理此项";
-        btn.disabled = Number(k.files || 0) === 0;
+        btn.className = "glass-btn";
+        btn.textContent = g.action_label || "清理";
+        btn.disabled = Number(g.files || 0) === 0;
         btn.addEventListener("click", async () => {
           const ok = window.confirm(
-            `确认清理「${k.label}」（当前占用 ${formatStorageMb(k.used_mb)}，共 ${k.files} 份文件）？\n\n清理后果：${k.clean_consequence || k.desc}`
+            `确认清理「${g.label}」（当前占用 ${formatStorageMb(g.used_mb)}）？\n\n${g.consequence}`
           );
           if (!ok) return;
           btn.disabled = true;
-          showNotice("hk-msg", `正在安全清理「${k.label}」，请稍候…`, false);
+          showNotice("hk-msg", `正在清理「${g.label}」…`, false);
           try {
             const res = await api("/storage/clean", {
               method: "POST",
-              body: JSON.stringify({ key: k.key }),
+              body: JSON.stringify({ key: cleanKey }),
             });
-            const extraProt =
-              res.preserved_protected_files !== undefined
-                ? `（已自动跳过并保护 ${res.preserved_protected_files.toLocaleString()} 张正在使用的核心海报）`
-                : "";
             showNotice(
               "hk-msg",
-              `✓ 清理完成：从「${k.label}」移除 ${(res.removed || 0).toLocaleString()} 份文件，释放 ${formatStorageMb(res.freed_mb)}${extraProt}。`,
+              `✓ 清理完成：已移除 ${(res.removed || 0).toLocaleString()} 份文件，释放 ${formatStorageMb(res.freed_mb)}。`,
               false
             );
             if (res.report) renderStorageReport(res.report);
@@ -1753,14 +1922,14 @@
       }
       card.appendChild(head);
 
-      const orig = document.createElement("div");
-      orig.className = "storage-kind-meta";
-      orig.textContent = `来源：${k.origin || k.desc || ""}`;
-      card.appendChild(orig);
+      const descEl = document.createElement("div");
+      descEl.className = "storage-kind-meta";
+      descEl.textContent = g.desc || "";
+      card.appendChild(descEl);
 
       const cons = document.createElement("div");
       cons.className = "storage-kind-consequence";
-      cons.textContent = `清理后果：${k.clean_consequence || k.desc || ""}`;
+      cons.textContent = `说明：${g.consequence || ""}`;
       card.appendChild(cons);
 
       listEl.appendChild(card);
@@ -1772,6 +1941,39 @@
       const rep = await api("/storage");
       renderStorageReport(rep);
     } catch {}
+    restoreSlimProgressOnLoad();
+  }
+
+  const btnSlimStart = $("btn-slim-start");
+  if (btnSlimStart) {
+    btnSlimStart.addEventListener("click", async () => {
+      const ok = window.confirm(
+        "开始「一键无损瘦身」？\n\n• 会保留全部影片海报、横图与每一部片的全部唯一剧照（不限量）\n• 只清理无人引用的历史孤图与多站重复副本，并将旧 JPEG 原地转为高清 WebP\n• 后台持续运行，刷新页面不中断，不影响剧照向量化与离线秒开"
+      );
+      if (!ok) return;
+      btnSlimStart.disabled = true;
+      showNotice("hk-msg", "", false);
+      try {
+        const res = await api("/storage/slim/start", { method: "POST" });
+        if (res && res.progress) renderSlimProgress(res.progress);
+        startSlimPolling();
+      } catch (err) {
+        btnSlimStart.disabled = false;
+        showNotice("hk-msg", `启动瘦身失败：${err.message}`, true);
+      }
+    });
+  }
+
+  const btnSlimCancel = $("btn-slim-cancel");
+  if (btnSlimCancel) {
+    btnSlimCancel.addEventListener("click", async () => {
+      btnSlimCancel.disabled = true;
+      try {
+        await api("/storage/slim/cancel", { method: "POST" });
+      } finally {
+        btnSlimCancel.disabled = false;
+      }
+    });
   }
 
   async function loadBackupPanel() {
@@ -1964,6 +2166,81 @@
       const tWrap = $("triage-list");
       tWrap.textContent = "";
       const items = tRes.items || [];
+      const selectedTriageIds = new Set();
+      const batchBar = $("triage-batch-bar");
+      const selAllChk = $("triage-select-all");
+      const selCntEl = $("triage-selected-count");
+      const bRetry = $("btn-triage-batch-retry");
+      const bNonStd = $("btn-triage-batch-nonstd");
+      const bIgnore = $("btn-triage-batch-ignore");
+
+      const updateBatchBar = () => {
+        const n = selectedTriageIds.size;
+        if (selCntEl) selCntEl.textContent = `已选 ${n} 项`;
+        if (bRetry) bRetry.disabled = n === 0;
+        if (bNonStd) bNonStd.disabled = n === 0;
+        if (bIgnore) bIgnore.disabled = n === 0;
+        if (selAllChk) selAllChk.checked = items.length > 0 && n === items.length;
+      };
+
+      if (batchBar) batchBar.classList.toggle("hidden", items.length === 0);
+      if (selAllChk) {
+        selAllChk.checked = false;
+        selAllChk.onchange = () => {
+          selectedTriageIds.clear();
+          tWrap.querySelectorAll("input.triage-row-chk").forEach((el) => {
+            el.checked = selAllChk.checked;
+            if (selAllChk.checked) selectedTriageIds.add(Number(el.dataset.tid));
+          });
+          updateBatchBar();
+        };
+      }
+      const runBatch = async (action, label) => {
+        const ids = Array.from(selectedTriageIds);
+        if (!ids.length) return;
+        showNotice("triage-msg", `正在批量执行「${label}」（${ids.length} 项）…`, false);
+        try {
+          const bres = await api("/triage/batch", {
+            method: "POST",
+            body: JSON.stringify({ ids, action }),
+          });
+          showNotice(
+            "triage-msg",
+            `✓ 批量「${label}」完成：成功 ${bres.succeeded || 0} 项${bres.failed ? ` · 未命中 ${bres.failed} 项` : ""}。`,
+            false
+          );
+          await loadScraperPanel();
+          await loadCatalog();
+        } catch (err) {
+          showNotice("triage-msg", `批量操作失败：${err.message}`, true);
+        }
+      };
+      if (bRetry) bRetry.onclick = () => runBatch("retry", "重新刮削");
+      if (bNonStd) bNonStd.onclick = () => runBatch("non_standard", "标为私藏");
+      if (bIgnore) bIgnore.onclick = () => runBatch("ignore", "忽略");
+
+      const bPurgeSidecars = $("btn-triage-purge-sidecars");
+      if (bPurgeSidecars) {
+        bPurgeSidecars.onclick = async () => {
+          showNotice("triage-msg", "正在清理误扫的附属花絮与预告短片（绝不碰任何正片）…", false);
+          try {
+            const pres = await api("/triage/batch", {
+              method: "POST",
+              body: JSON.stringify({ ids: [], action: "purge_sidecars" }),
+            });
+            showNotice(
+              "triage-msg",
+              `✓ 清理完成：收件箱移除 ${pres.purged_inbox || 0} 条，片库移除误扫假条目 ${pres.purged_catalog_items || 0} 部（${pres.purged_catalog_sources || 0} 个附属短片源）。`,
+              false
+            );
+            await loadScraperPanel();
+            await loadCatalog();
+          } catch (err) {
+            showNotice("triage-msg", `清理失败：${err.message}`, true);
+          }
+        };
+      }
+
       if (!items.length) {
         const em = document.createElement("div");
         em.className = "empty-state";
@@ -1975,12 +2252,25 @@
         card.className = "triage-item";
         const head = document.createElement("div");
         head.className = "triage-head";
+        const leftWrap = document.createElement("label");
+        leftWrap.className = "chk-inline";
+        const rowChk = document.createElement("input");
+        rowChk.type = "checkbox";
+        rowChk.className = "triage-row-chk";
+        rowChk.dataset.tid = String(it.id);
+        rowChk.addEventListener("change", () => {
+          if (rowChk.checked) selectedTriageIds.add(Number(it.id));
+          else selectedTriageIds.delete(Number(it.id));
+          updateBatchBar();
+        });
         const fname = document.createElement("strong");
         fname.textContent = it.file_path.split(/[\\/]/).pop() || it.file_path;
+        leftWrap.appendChild(rowChk);
+        leftWrap.appendChild(fname);
         const badge = document.createElement("span");
         badge.className = "safe-pill";
         badge.textContent = it.status === "red" ? "待人工纠偏" : "备源暂代";
-        head.appendChild(fname);
+        head.appendChild(leftWrap);
         head.appendChild(badge);
         card.appendChild(head);
 

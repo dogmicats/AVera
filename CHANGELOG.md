@@ -3,9 +3,14 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-10 19:34
+## [0.3.5-m3.5.1] - 2026-12-10 19:56
 
-> 影响前序版本：① 修复旧版 Amane 搬家解析只按 JSON 字典拆 `poster_urls`/`thumb_urls`、漏兼容真实 JSON 列表及 `/api/resources/<hash>` 导致大量旧片封面为空的严重缺陷；新增 `resources_mode="referenced_only"` 智能精简搬运（默认推荐，仅搬片库核心引用海报 ~0.9 GB，省掉 15+ GB 外网剧照预缓存与 1.8 GB 孤立垃圾）及 `POST /api/v1/migration/repair-posters` 2 秒补齐已迁片库封面；② 全面升级 `GET /api/v1/storage` 空间账本（由 6 类扩至全资产 11 类，纳入旧版迁入资源图包、外网图片代理缓存、刮削海报与外挂字幕，并修正 `play-cache` 目录名），自动把 `assets/resources` 按片库引用拆为「受保护核心海报」与「可一键释放冗余旧图缓存」，每类附带清晰 `origin` 与 `clean_consequence` 说明并在 Web「备份与清理」页提供可视化空间账本与后果确认清理；③ 断点续传升级为已完成阶段 + 已完成图片分片双级直跳并补齐 `subtitle_version`/`llm_usage_log` 去重；④ 清理 `deploy/.env.example` 默认密码并在 `ensure_initial_admin` 拦截占位符密码。
+> 影响前序版本：① 统一「不限剧照数量 + 单源最优去重 + 高清 WebP 本地落盘」图片架构并同时吸收进 AVera 刮削引擎（`normalizer.py` / `engine.py`）、旧版搬家与无损瘦身引擎（`server/media/media_optimizer.py`），新增 `POST /api/v1/storage/slim/{start,progress,cancel}`（清孤图 + 去多源重复 + 原地转 WebP 并同步更新 `catalog_items` 与 `still_embeddings`/`still_attrs` 引用，零丢图、零影响向量化）；② 「空间管理」UI 彻底收口为 4 项人话总览（`groups`: 影片封面与剧照库 / 浏览与播片临时缓存 / 自动热备快照 / 个人核心数据）+ 一键无损瘦身进度条；③ 扫盘器（`local_dir.py`）屏蔽 Emby/Kodi 标准附属花絮目录（`behind the scenes`/`extrafanart`/`trailers`/`extras` 等）与 `fanart*.mp4`/`*-trailer.*` 短片，并为网盘挂载库启用跳过已入库文件免读 `.nfo` + 温和限速防风控，在片库页新增后台自动刮削流水线实时状态面板与清晰的「扫描新增影片 / 温和增量扫描」说明；④ 待处理收件箱新增多选批量操作（`POST /api/v1/triage/batch`：批量重刮/私藏/忽略 + 一键清理误扫花絮短片）；⑤ 修复旧版搬家漏导 `amane.db` `actors`/`actor_aliases` 导致全部演员丢失男女（全变 `female`）、生日、头像与三围资料的问题（`repair-posters` 与 `import_catalog` 同步修复）。
+
+### Added & Fixed (统一 WebP 本地化瘦身、4 块极简空间管理、扫盘防误入与网盘防风控、收件箱批量、演员性别修复)
+- **统一单源去重（不限剧照数）+ 高清 WebP 本地化 + 无损瘦身 (`server/media/media_optimizer.py`, `server/scraper/{normalizer,engine}.py`, `server/domains/search_stats_tier.py`, `server/api/v1/m35_router.py`, `server/context.py`)**：刮削与搬家均选单一最优源完整保留全部唯一剧照（不截断、不 3 倍重复），新刮削封面/横图/剧照自动落盘本地 WebP；`MediaSlimmerService` 后台持久化执行孤图/重复图清理与原地 WebP 压缩并原子刷新全部片库与视觉向量引用；`storage_report()` 新增 4 块用户向 `groups` 与 `temp_cache` 一键清空。
+- **扫盘屏蔽花絮目录、网盘防风控、流水线实时可见与收件箱批量 (`server/providers/local_dir.py`, `server/scraper/triage.py`, `server/api/v1/{router,m2_router}.py`, `server/ingest/pipeline.py`, `apps/web/{index.html,styles.css,app.js}`)**：屏蔽 `IGNORED_SUBDIR_NAMES` 与 `_SIDECAR_VIDEO_STEM_RE` 并新增 `purge_misclassified_sidecar_items()`；网盘库扫描跳过已入库路径免读 `.nfo` 与 `stat`；片库页新增后台自动刮削流水线实时队列面板；收件箱新增全选批量重刮/私藏/忽略与一键清理误扫短片。
+- **完整迁移旧版演员性别、生日、头像与别名 (`server/providers/legacy_amane.py`)**：`LegacyAmaneProvider._sync_legacy_actors()` 从旧 `amane.db` 同步 `actors` 与 `actor_aliases`（`female`/`male`/`unknown`、生日、头像、三围简介、外部 ID），在全量导入与 2 秒修复接口中同步生效；重导 `packages/api-schema/openapi-v1.json`（450 paths）并补齐端到端单测。
 
 ### Fixed & Added (旧版海报列表解析修复、智能精简图包搬运与全量空间账本/安全瘦身)
 - **修复旧版列表格式封面/横图与 `/api/resources/` 映射 (`server/providers/legacy_amane.py`, `server/context.py`, `server/db/migrate_v3.py`, `server/api/v1/router.py`)**：

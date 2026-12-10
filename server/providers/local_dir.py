@@ -10,6 +10,8 @@ Guardrails enforced:
 from __future__ import annotations
 
 import os
+import re
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +27,91 @@ VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".ts", ".m2ts", ".flv", ".
 SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sub"}
 POSTER_CANDIDATES = ("poster.jpg", "poster.png", "poster.webp", "folder.jpg")
 FANART_CANDIDATES = ("fanart.jpg", "fanart.png", "fanart.webp", "backdrop.jpg")
+
+# Standard Emby/Jellyfin/Kodi/NAS sidecar & system directories that NEVER contain main feature films
+IGNORED_SUBDIR_NAMES = {
+    ".avera_recycle",
+    "@eadir",
+    "#recycle",
+    "$recycle.bin",
+    ".trash",
+    ".trash-1000",
+    ".git",
+    "behind the scenes",
+    "extrafanart",
+    "extrathumbs",
+    "trailers",
+    "trailer",
+    "extras",
+    "extra",
+    "featurettes",
+    "interviews",
+    "deleted scenes",
+    "scenes",
+    "shorts",
+    "backdrops",
+    "theme-music",
+    "theme-video",
+    "sample",
+    "samples",
+    "metadata",
+    "bdmv",
+    "certificate",
+}
+
+_SIDECAR_VIDEO_STEM_RE = re.compile(
+    r"^(?:fanart\d*|backdrop\d*|trailer\d*|.*[-_\s]trailer\d*|sample\d*|.*[-_\s]sample\d*|theme\d*|preview\d*)$",
+    re.I,
+)
+
+
+def is_ignored_subdir(dirname: str) -> bool:
+    low = (dirname or "").strip().lower()
+    return not low or low.startswith(".") or low in IGNORED_SUBDIR_NAMES
+
+
+def is_sidecar_video_file(file_path: Path) -> bool:
+    """Return True for Emby/Kodi sidecar clips (e.g. behind the scenes/fanart1.mp4, *-trailer.mp4)."""
+    for part in file_path.parts[:-1]:
+        if part.strip().lower() in IGNORED_SUBDIR_NAMES:
+            return True
+    stem = file_path.stem.strip()
+    if stem and _SIDECAR_VIDEO_STEM_RE.match(stem):
+        return True
+    return False
+
+
+def purge_misclassified_sidecar_items(db: DatabaseManager) -> dict[str, int]:
+    """Safely remove bogus sources/items previously scanned from behind-the-scenes / trailers / fanart*.mp4."""
+    removed_sources = 0
+    removed_items = 0
+    with db.catalog_db() as conn:
+        rows = conn.execute(
+            "SELECT id, item_id, file_path FROM catalog_sources WHERE provider IN ('local', 'strm') AND file_path != ''"
+        ).fetchall()
+        bad_src_ids: list[int] = []
+        affected_item_ids: set[int] = set()
+        for r in rows:
+            fp = str(r["file_path"] or "")
+            if fp and is_sidecar_video_file(Path(fp)):
+                bad_src_ids.append(int(r["id"]))
+                affected_item_ids.add(int(r["item_id"]))
+        for sid in bad_src_ids:
+            conn.execute("DELETE FROM catalog_sources WHERE id = ?", (sid,))
+            removed_sources += 1
+        for iid in affected_item_ids:
+            rem = conn.execute("SELECT COUNT(*) FROM catalog_sources WHERE item_id = ?", (iid,)).fetchone()[0]
+            if rem == 0:
+                cur = conn.execute(
+                    "DELETE FROM catalog_items WHERE id = ? AND legacy_metadata_id IS NULL",
+                    (iid,),
+                )
+                if cur.rowcount > 0:
+                    removed_items += 1
+                    conn.execute("DELETE FROM item_actors WHERE item_id = ?", (iid,))
+                    conn.execute("DELETE FROM item_completeness WHERE item_id = ?", (iid,))
+                    conn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (iid,))
+    return {"removed_sources": removed_sources, "removed_items": removed_items}
 
 
 def parse_nfo_file(nfo_path: Path) -> dict[str, Any]:
@@ -229,6 +316,7 @@ class LocalDirProvider:
         limit: int | None = None,
         subpath: str = "",
         prev_dir_mtimes: dict[str, int] | None = None,
+        is_cloud_mount: bool = False,
     ) -> dict[str, Any]:
         root = Path(root_path)
         effective_limit = limit if limit is not None else self.sandbox_limit
@@ -292,16 +380,18 @@ class LocalDirProvider:
             scan_root = cand_res
             is_targeted = True
 
-        # Collect candidate video files (with optional directory mtime diff acceleration)
+        # Collect candidate video files (with optional directory mtime diff acceleration & cloud-safe throttling)
         dir_mtimes: dict[str, int] = {}
         skipped_unchanged_dirs = 0
+        skipped_sidecar_files = 0
         video_files: list[Path] = []
         if is_targeted and scan_root.is_file():
-            if scan_root.suffix.lower() in VIDEO_EXTS:
+            if scan_root.suffix.lower() in VIDEO_EXTS and not is_sidecar_video_file(scan_root):
                 video_files = [scan_root]
         elif scan_root.is_dir():
+            walked_dirs = 0
             for cur_dir, subdirs, files in os.walk(scan_root):
-                subdirs[:] = sorted(d for d in subdirs if d != ".avera_recycle")
+                subdirs[:] = sorted(d for d in subdirs if not is_ignored_subdir(d))
                 dp = Path(cur_dir)
                 norm_dir = canonical_source_path(dp)
                 try:
@@ -314,15 +404,23 @@ class LocalDirProvider:
                     if prev_mt is not None and prev_mt == cur_mtime:
                         skipped_unchanged_dirs += 1
                         continue
+                walked_dirs += 1
+                if is_cloud_mount and walked_dirs > 1 and walked_dirs % 25 == 0:
+                    # Gentle anti-ban pacing on rclone / CloudDrive2 FUSE mounts
+                    time.sleep(0.02)
                 for fname in sorted(files):
                     fp = dp / fname
                     if fp.suffix.lower() in VIDEO_EXTS:
+                        if is_sidecar_video_file(fp):
+                            skipped_sidecar_files += 1
+                            continue
                         video_files.append(fp)
 
         seen_paths: set[str] = set()
         scanned = 0
         strm_count = 0
         affix_rule_hits = 0
+        skipped_existing_cloud = 0
         items_seen: set[int] = set()
         new_canonical_keys: list[str] = []
         non_standard_keys: list[str] = []
@@ -332,9 +430,39 @@ class LocalDirProvider:
         dir_cache: dict[Path, _DirSnapshot] = {}
 
         with self.db.catalog_db() as conn:
+            known_cloud_sources: dict[str, tuple[int, int, int]] = {}
+            if is_cloud_mount:
+                for kr in conn.execute(
+                    "SELECT id, item_id, external_id, is_online FROM catalog_sources WHERE library_key = ?",
+                    (library_key,),
+                ).fetchall():
+                    known_cloud_sources[str(kr["external_id"] or "")] = (
+                        int(kr["id"]),
+                        int(kr["item_id"]),
+                        int(kr["is_online"] or 0),
+                    )
+
             for file_path in video_files:
-                if ".avera_recycle" in file_path.parts:
+                if is_sidecar_video_file(file_path):
+                    skipped_sidecar_files += 1
                     continue
+                norm_path = canonical_source_path(file_path)
+                # Cloud-mount zero-risk fast path: NEVER open .nfo or stat() already-known files!
+                if is_cloud_mount and norm_path in known_cloud_sources:
+                    src_id, known_iid, was_online = known_cloud_sources[norm_path]
+                    seen_paths.add(norm_path)
+                    items_seen.add(known_iid)
+                    skipped_existing_cloud += 1
+                    scanned += 1
+                    if not was_online:
+                        conn.execute(
+                            "UPDATE catalog_sources SET is_online = 1, updated_at = ? WHERE id = ?",
+                            (now, src_id),
+                        )
+                    if effective_limit > 0 and scanned >= effective_limit:
+                        break
+                    continue
+
                 if not file_path.is_file():
                     continue
                 ext = file_path.suffix.lower()
@@ -469,10 +597,10 @@ class LocalDirProvider:
                 items_seen.add(item_id)
                 scanned += 1
 
-            # Mark previously known files offline ONLY on full non-targeted, non-mtime-skipped scans
+            # Mark previously known files offline ONLY on full non-targeted, non-mtime-skipped, non-cloud scans
             marked_offline = 0
             mount_protected = 0
-            if effective_limit == 0 and not is_targeted and prev_dir_mtimes is None:
+            if effective_limit == 0 and not is_targeted and prev_dir_mtimes is None and not is_cloud_mount:
                 existing_rows = conn.execute(
                     "SELECT id, file_path FROM catalog_sources WHERE library_key = ? AND is_online = 1",
                     (library_key,),
@@ -499,6 +627,7 @@ class LocalDirProvider:
             "library_key": library_key,
             "root_online": True,
             "mount_status": "healthy",
+            "is_cloud_mount": is_cloud_mount,
             "scanned": scanned,
             "items_upserted": len(items_seen),
             "marked_offline": marked_offline,
@@ -510,4 +639,6 @@ class LocalDirProvider:
             "new_entries": new_entries,
             "dir_mtimes": dir_mtimes,
             "skipped_unchanged_dirs": skipped_unchanged_dirs,
+            "skipped_sidecar_files": skipped_sidecar_files,
+            "skipped_existing_cloud": skipped_existing_cloud,
         }

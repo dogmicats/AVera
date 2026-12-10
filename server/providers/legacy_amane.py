@@ -167,19 +167,10 @@ def _pick_first_url(raw: Any) -> str:
 
 
 def _flatten_extrafanart(raw: Any) -> list[str]:
-    """Flatten dict or list extrafanart URLs and deduplicate http:// vs https:// duplicates."""
-    raw_urls = _all_urls(raw)
-    https_keys = {u[8:] for u in raw_urls if u.startswith("https://")}
-    urls: list[str] = []
-    seen: set[str] = set()
-    for u in raw_urls:
-        # Drop redundant http:// copy when exact https:// URL already exists (common in DMM legacy records)
-        if u.startswith("http://") and u[7:] in https_keys:
-            continue
-        if u not in seen:
-            seen.add(u)
-            urls.append(u)
-    return urls
+    """Select ALL unique stills from the single best source (no count cap, no 3x multi-site duplication)."""
+    from server.media.media_optimizer import pick_single_best_stills
+
+    return pick_single_best_stills(raw)
 
 
 def _resolve_legacy_image_ref(
@@ -253,6 +244,110 @@ class LegacyAmaneProvider:
         self.path_mapper = path_mapper or PathMapper()
         self.assets_dir = Path(assets_dir) if assets_dir is not None else None
 
+    def _sync_legacy_actors(
+        self,
+        lconn: sqlite3.Connection,
+        cconn: sqlite3.Connection,
+        tables: set[str],
+        stem_to_rel: dict[str, str],
+        url_to_rel: dict[str, str],
+        referenced_rels: set[str],
+        now: str,
+    ) -> int:
+        """Import full actor profiles (gender, birthday, avatar, aliases, BWH/bio/provider_ids) from legacy amane.db."""
+        if "actors" not in tables:
+            return 0
+        acols = {r[1] for r in lconn.execute("PRAGMA table_info(actors)").fetchall()}
+        if "name" not in acols:
+            return 0
+
+        aliases_by_aid: dict[int, list[str]] = {}
+        if "actor_aliases" in tables:
+            try:
+                aacols = {r[1] for r in lconn.execute("PRAGMA table_info(actor_aliases)").fetchall()}
+                al_col = "alias" if "alias" in aacols else ("name" if "name" in aacols else "")
+                if al_col and "actor_id" in aacols:
+                    for ar in lconn.execute(f"SELECT actor_id, {al_col} AS al FROM actor_aliases"):
+                        if ar["al"]:
+                            aliases_by_aid.setdefault(int(ar["actor_id"]), []).append(str(ar["al"]).strip())
+            except Exception:
+                pass
+
+        synced = 0
+        for ar in lconn.execute("SELECT * FROM actors"):
+            name = str(ar["name"] or "").strip()
+            if not name:
+                continue
+            aid = int(ar["id"]) if "id" in acols else 0
+            raw_gender = str(ar["gender"] or "").strip().lower() if "gender" in acols else ""
+            if raw_gender in ("male", "m", "男"):
+                gender = "male"
+            elif raw_gender in ("female", "f", "女"):
+                gender = "female"
+            elif raw_gender in ("unknown", "other", ""):
+                gender = "unknown" if raw_gender else "female"
+            else:
+                gender = raw_gender
+
+            birthday = str(ar["birthday"] or "").strip() if "birthday" in acols else ""
+            raw_avatar = _pick_first_url(ar["image_urls"]) if "image_urls" in acols else ""
+            avatar_path = _resolve_legacy_image_ref(
+                raw_avatar,
+                assets_dir=self.assets_dir,
+                stem_to_rel=stem_to_rel,
+                url_to_rel=url_to_rel,
+                referenced_rels=referenced_rels,
+                prefer_local_for_http=True,
+            )
+
+            bio: dict[str, Any] = {}
+            for k in ("birthplace", "height", "bust", "waist", "hip", "cup", "overview", "tagline"):
+                if k in acols and ar[k] is not None and str(ar[k]).strip() != "":
+                    bio[k] = ar[k]
+            if "provider_ids" in acols and ar["provider_ids"]:
+                pids = _json_dict(ar["provider_ids"])
+                if pids:
+                    bio["provider_ids"] = pids
+
+            aliases = sorted(set(aliases_by_aid.get(aid, [])))
+            existing = cconn.execute(
+                "SELECT id, aliases_json, birthday, gender, avatar_path, bio_json FROM actors WHERE canonical_name = ?",
+                (name,),
+            ).fetchone()
+            if existing:
+                old_aliases = set(_json_list(existing["aliases_json"]))
+                merged_aliases = sorted(old_aliases | set(aliases))
+                old_bio = _json_dict(existing["bio_json"])
+                merged_bio = {**bio, **old_bio}
+                cconn.execute(
+                    "UPDATE actors SET aliases_json = ?, birthday = ?, gender = ?, avatar_path = ?, bio_json = ?, updated_at = ? WHERE id = ?",
+                    (
+                        json.dumps(merged_aliases, ensure_ascii=False),
+                        birthday or str(existing["birthday"] or ""),
+                        gender,
+                        avatar_path or str(existing["avatar_path"] or ""),
+                        json.dumps(merged_bio, ensure_ascii=False),
+                        now,
+                        int(existing["id"]),
+                    ),
+                )
+            else:
+                cconn.execute(
+                    "INSERT INTO actors(canonical_name, aliases_json, birthday, gender, avatar_path, bio_json, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (
+                        name,
+                        json.dumps(aliases, ensure_ascii=False),
+                        birthday,
+                        gender,
+                        avatar_path,
+                        json.dumps(bio, ensure_ascii=False),
+                        now,
+                    ),
+                )
+            synced += 1
+        return synced
+
     def import_catalog(
         self,
         amane_db_path: Path,
@@ -321,6 +416,7 @@ class LegacyAmaneProvider:
         legacy_lib_map: dict[int, dict[str, Any]] = {}
         created_libraries: list[dict[str, Any]] = []
         referenced_resource_rels: set[str] = set()
+        actors_synced = 0
 
         with self.db.catalog_db() as cconn:
             # 1:1 preserve legacy multi-library grouping as native local/strm libraries
@@ -531,11 +627,18 @@ class LegacyAmaneProvider:
                     )
                     comments_imported += 1
 
+            # Sync full actor profiles (gender male/female/unknown, birthday, avatar, aliases, BWH/bio)
+            with open_legacy_ro(amane_db_path) as lconn_a:
+                actors_synced = self._sync_legacy_actors(
+                    lconn_a, cconn, tables, stem_to_rel, url_to_rel, referenced_resource_rels, now
+                )
+
         return {
             "ok": True,
             "items_imported": items_imported,
             "sources_imported": sources_imported,
             "comments_imported": comments_imported,
+            "actors_synced": actors_synced,
             "libraries_created": len(created_libraries),
             "libraries": created_libraries,
             "promoted_to_native": promote_to_native,
@@ -640,10 +743,16 @@ class LegacyAmaneProvider:
                     set_sql = ", ".join(f"{k} = ?" for k in updates)
                     cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), int(row["id"])))
 
+            with open_legacy_ro(amane_db_path) as lconn_a:
+                repaired_actors = self._sync_legacy_actors(
+                    lconn_a, cconn, tables, stem_to_rel, url_to_rel, referenced_rels, now
+                )
+
         return {
             "ok": True,
             "repaired_posters": repaired_posters,
             "repaired_fanart": repaired_fanart,
             "repaired_stills": repaired_stills,
+            "repaired_actors": repaired_actors,
             "referenced_resource_rels": sorted(referenced_rels),
         }

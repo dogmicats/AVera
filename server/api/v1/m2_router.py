@@ -47,6 +47,11 @@ class TriageNonStdPayload(BaseModel):
     title: str = ""
 
 
+class TriageBatchPayload(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    action: str = Field(pattern="^(ignore|non_standard|retry|purge_sidecars)$")
+
+
 class SmartCropPayload(BaseModel):
     source_path: str
 
@@ -289,6 +294,18 @@ def build_m2_router() -> APIRouter:
     ) -> dict[str, Any]:
         items = ctx.triage.list_items(status=status)
         return {"items": items, "total": len(items)}
+
+    @router.post("/triage/batch")
+    def triage_batch(
+        payload: TriageBatchPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Batch triage actions: ignore, non_standard, retry, or purge_sidecars."""
+        try:
+            return ctx.triage.batch_action(payload.ids, payload.action)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/triage/{triage_id}/fix")
     def triage_fix(

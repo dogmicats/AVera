@@ -3364,6 +3364,50 @@
         }
       }
     },
+    "/api/v1/triage/batch": {
+      "post": {
+        "tags": [
+          "v1-m2-scraper"
+        ],
+        "summary": "Triage Batch",
+        "description": "Batch triage actions: ignore, non_standard, retry, or purge_sidecars.",
+        "operationId": "triage_batch_api_v1_triage_batch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriageBatchPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Triage Batch Api V1 Triage Batch Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/triage/{triage_id}/fix": {
       "post": {
         "tags": [
@@ -12642,6 +12686,76 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response V1 Storage Clean Api V1 Storage Clean Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/storage/slim/start": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Storage Slim Start",
+        "description": "Start background refresh-proof lossless local media slimming (orphan/dup removal + WebP transcode).",
+        "operationId": "v1_storage_slim_start_api_v1_storage_slim_start_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Storage Slim Start Api V1 Storage Slim Start Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/storage/slim/progress": {
+      "get": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Storage Slim Progress",
+        "operationId": "v1_storage_slim_progress_api_v1_storage_slim_progress_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Storage Slim Progress Api V1 Storage Slim Progress Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/storage/slim/cancel": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Storage Slim Cancel",
+        "operationId": "v1_storage_slim_cancel_api_v1_storage_slim_cancel_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Storage Slim Cancel Api V1 Storage Slim Cancel Post"
                 }
               }
             }
@@ -24206,6 +24320,27 @@
         },
         "type": "object",
         "title": "TranslateBackfillPayload"
+      },
+      "TriageBatchPayload": {
+        "properties": {
+          "ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Ids"
+          },
+          "action": {
+            "type": "string",
+            "pattern": "^(ignore|non_standard|retry|purge_sidecars)$",
+            "title": "Action"
+          }
+        },
+        "type": "object",
+        "required": [
+          "action"
+        ],
+        "title": "TriageBatchPayload"
       },
       "TriageFixPayload": {
         "properties": {

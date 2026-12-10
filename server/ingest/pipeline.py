@@ -937,11 +937,18 @@ class AutoIngestPipeline:
         provider = str(lib["provider"] or "local")
         if provider not in ("local", "strm"):
             raise ValueError(f"媒体库类型 {provider} 不支持目录通知扫描")
+        cfg = {}
+        try:
+            cfg = json.loads(lib["config_json"] or "{}") if "config_json" in lib.keys() else {}
+        except Exception:
+            cfg = {}
+        is_cloud = provider == "strm" or bool(cfg.get("is_cloud_mount", False))
         sres = self.local_provider.scan_library(
             library_key,
             lib["root_path"],
             provider_name=provider,
             subpath=subpath,
+            is_cloud_mount=is_cloud,
         )
         enq = self.enqueue_from_scan(sres, start_async=start_async)
         return {
