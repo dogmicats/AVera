@@ -13,6 +13,7 @@ from server.auth import AuthPrincipal
 from server.compat.m35_compat import require_user_or_cast
 from server.context import AppContext
 from server.domains.query_builder import BadFilterError
+from server.rbac import assert_can_cast, assert_can_edit_meta, assert_item_allowed, resolve_allowed_library_keys
 
 
 def _parse_age_days_strict(body: dict[str, Any]) -> int | None:
@@ -440,7 +441,13 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/banners")
     def v1_banners(limit: int = 12, day: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.build_banners(limit=limit, day=day, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+        return ctx.discovery.build_banners(
+            limit=limit,
+            day=day,
+            user_id=principal.user_id,
+            sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     # --- M3.5b: Highlights, Preview, Annotations, Comments, Stills, Covers, Streams & Subtitle Workbench ---
 
@@ -569,25 +576,31 @@ def build_m35_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/cover/{canonical_key}")
-    async def v1_upload_cover(canonical_key: str, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    async def v1_upload_cover(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(principal)
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         body = await request.json()
         try:
-            return {"ok": True, "data": ctx.media_exp.upload_item_cover(canonical_key, str(body.get("data") or ""), str(body.get("ext") or ""), user_id=_admin.user_id)}
+            return {"ok": True, "data": ctx.media_exp.upload_item_cover(canonical_key, str(body.get("data") or ""), str(body.get("ext") or ""), user_id=principal.user_id)}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.delete("/cover/{canonical_key}")
-    def v1_delete_cover(canonical_key: str, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return {"ok": True, "data": ctx.media_exp.delete_item_cover(canonical_key, user_id=_admin.user_id)}
+    def v1_delete_cover(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(principal)
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        return {"ok": True, "data": ctx.media_exp.delete_item_cover(canonical_key, user_id=principal.user_id)}
 
     @router.post("/cover/{canonical_key}/gif")
-    async def v1_cover_gif(canonical_key: str, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    async def v1_cover_gif(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(principal)
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         try:
             body = await request.json()
         except Exception:
             body = {}
         try:
-            return {"ok": True, "data": ctx.media_exp.build_item_cover_gif(canonical_key, count=int(body.get("count") or 6), duration=int(body.get("duration") or 700), width=int(body.get("width") or 320), user_id=_admin.user_id)}
+            return {"ok": True, "data": ctx.media_exp.build_item_cover_gif(canonical_key, count=int(body.get("count") or 6), duration=int(body.get("duration") or 700), width=int(body.get("width") or 320), user_id=principal.user_id)}
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -614,7 +627,8 @@ def build_m35_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/streams/{canonical_key}")
-    def v1_streams(canonical_key: str, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def v1_streams(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         return ctx.media_exp.list_streams(canonical_key, sign_play_fn=_sign_play_fn(ctx))
 
     @router.get("/stream-choice/{canonical_key}")
@@ -911,6 +925,7 @@ def build_m35_router() -> APIRouter:
 
     @router.post("/cast/tokens")
     async def v1_cast_token_create(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_cast(principal)
         try:
             body = await request.json()
         except Exception:
@@ -998,7 +1013,9 @@ def build_m35_router() -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.get("/cast/cover/{canonical_key}")
-    def v1_cast_cover(canonical_key: str, _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+    def v1_cast_cover(canonical_key: str, principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        if principal.auth_mode not in ("signed", "cast"):
+            assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         with ctx.db.catalog_db() as cconn:
             row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
         if not row:
@@ -1074,7 +1091,9 @@ def build_m35_router() -> APIRouter:
         return ctx.subtitles.auto_cancel_task(int((body or {}).get("id") or 0))
 
     @router.get("/subtitles/owned")
-    def v1_sub_owned(canonical_key: str = "", _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def v1_sub_owned(canonical_key: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        if canonical_key:
+            assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         return ctx.subtitles.list_owned(canonical_key)
 
     @router.delete("/subtitles/owned")

@@ -21,6 +21,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import quote
 
 from fastapi import HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
@@ -225,6 +226,7 @@ def direct_play_response(
     request: Request,
     *,
     cloud_cache: CloudBlockCache | None = None,
+    as_attachment: bool = False,
 ) -> Response:
     _ensure_playable_file(file_path)
 
@@ -235,7 +237,10 @@ def direct_play_response(
     range_header = request.headers.get("range")
     is_head = request.method.upper() == "HEAD"
 
-    extra_hdrs = {"X-AVera-Play-Cache": "cloud-4m-block"} if cloud_cache is not None else {}
+    extra_hdrs: dict[str, str] = {"X-AVera-Play-Cache": "cloud-4m-block"} if cloud_cache is not None else {}
+    if as_attachment:
+        safe_name = quote(file_path.name)
+        extra_hdrs["Content-Disposition"] = f"attachment; filename*=UTF-8''{safe_name}"
 
     if range_header:
         start, end = parse_byte_range(range_header, file_size)

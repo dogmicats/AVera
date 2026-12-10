@@ -1074,6 +1074,28 @@ CREATE TABLE IF NOT EXISTS pool_channels (
 );
 """
 
+# Safe idempotent ALTER TABLE columns ensured before USER_SCHEMA_V6 indexes run
+USER_SCHEMA_V6_COLUMNS: list[tuple[str, str, str]] = [
+    ("users", "display_name", "TEXT NOT NULL DEFAULT ''"),
+    ("users", "avatar_url", "TEXT NOT NULL DEFAULT ''"),
+    ("users", "is_disabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "hidden_on_login", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "allowed_library_ids_json", "TEXT"),
+    ("users", "can_download", "INTEGER NOT NULL DEFAULT 1"),
+    ("users", "can_use_ai", "INTEGER NOT NULL DEFAULT 1"),
+    ("users", "ai_daily_budget_usd", "REAL"),
+    ("users", "can_cast", "INTEGER NOT NULL DEFAULT 1"),
+    ("users", "can_edit_meta", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "max_concurrent_sessions", "INTEGER NOT NULL DEFAULT 0"),
+    ("llm_usage_log", "user_id", "INTEGER NOT NULL DEFAULT 1"),
+]
+
+USER_SCHEMA_V6 = """
+UPDATE users SET can_edit_meta = 1 WHERE role = 'admin';
+CREATE INDEX IF NOT EXISTS idx_users_active_role ON users(role, is_disabled);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_user_date ON llm_usage_log(user_id, created_at);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
@@ -1085,4 +1107,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (3, "M3.5 self_facets, banner_ok, img_dims, name_pinyin, subtitle workbench queue/tasks, QR login, user preferences", USER_SCHEMA_V3),
     (4, "Auto-Ingest Flywheel persistent pipeline queue, daily digest ledger & dir mtime cache", USER_SCHEMA_V4),
     (5, "Subscription Pool per-channel dispatch_mode & auto_push_filters config", USER_SCHEMA_V5),
+    (6, "Emby-grade multi-user profile, library scoping, capability switches & per-user LLM budget tracking", USER_SCHEMA_V6),
 ]

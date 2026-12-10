@@ -12,8 +12,8 @@
 | `packages/api-schema/` | `openapi-v1.json`、`golden/compat_golden.json`、`schemas/plugin-manifest.schema.json` |
 | `server/config.py` | 冷热目录解耦、冻结常量、`cors_allowed_origins`、`trusted_proxies`、`PathMapper`、四通道 `ProxyRouter`、密钥掩码 |
 | `server/context.py` | `AppContext` 装配、统一 `public_image_url()`、`sign_media_urls()`、`sign_trailer_urls()` 与每日定时热备/保洁 |
-| `server/auth.py` | Session Cookie + 精确 Netloc CSRF/Origin、禁 `?token=`、IP 5 错 429（含过期清零）、范围令牌最小权限（`mcp:read`/`userscript`）、会话安全列表与吊销 |
-| `server/db/schema.py` & `connection.py` | 物理双库 `catalog.db` / `user.db`（WAL + `busy_timeout=10000` + 启动 `PRAGMA quick_check`）、`user.db` v5（含新片飞轮队列/每日成果台账/目录 `mtime` 表与订阅池分池策略表 `pool_channels`）与升级前强制热快照保护 |
+| `server/auth.py` & `server/rbac.py` | Emby 级多用户管理与 RBAC（昵称/头像/停用即刻踢下线/登录选人隐藏与外网自动隐藏/最后管理员硬保护/并发会话限制/用户自助改密）、服务端硬分库过滤与五大能力开关拦截（下载/AI+日预算/投屏/编辑元数据/并发会话）、Session Cookie + 精确 Netloc CSRF/Origin、禁 `?token=`、IP 5 错 429 |
+| `server/db/schema.py` & `connection.py` | 物理双库 `catalog.db` / `user.db`（WAL + `busy_timeout=10000` + 启动 `PRAGMA quick_check`）、`user.db` v6（安全幂等 `ALTER TABLE` 兼容升级 `users` 11 项新列与 `llm_usage_log.user_id`）与升级前强制热快照保护 |
 | `server/db/canonical.py` & `text_norm.py` | `canonical_key` / 多版本 / 分片解析（`-C` 永不误判 `CD3`）、四字典 CJK 归一与 `avera_rel` |
 | `server/db/backup.py` | SQLite 在线热备、三类快照留存上限清理、11 类用户资产表全量可携带导入/选择性 `replace`/非破坏回滚 |
 | `server/db/migrate_v3.py` | 旧版 Amane 三步无痛迁移引擎（含多库转正、`translations.db` 兼容与旧分面 ID 反查真实名称） |

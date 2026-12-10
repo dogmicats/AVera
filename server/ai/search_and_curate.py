@@ -144,9 +144,19 @@ class SearchAndCurateService:
         limit: int = 30,
         user_id: int = 1,
         drop_chips: list[str] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """3D Hybrid Recall (Structured Filters ∩ RRF(Metadata/Plot + Visual Channel))."""
         qspec = self.parse_natural_query(raw_query, drop_chips=drop_chips)
+        if allowed_library_keys is not None and len(allowed_library_keys) == 0:
+            return {
+                "ok": True,
+                "query": qspec,
+                "parsed_chips": qspec.get("parsed_chips", []),
+                "films": [],
+                "stills": [],
+                "total": 0,
+            }
 
         with self.db.user_db() as uconn:
             watched_cks = {
@@ -238,16 +248,18 @@ class SearchAndCurateService:
                 ]
 
             vtags_by_item: dict[int, tuple[list[str], bool]] = {}
+            libs_by_item: dict[int, set[str]] = {}
             if items:
                 id_list = [int(x["id"]) for x in items]
                 for i in range(0, len(id_list), 500):
                     chunk = id_list[i : i + 500]
                     ph = ",".join("?" for _ in chunk)
                     for s in cconn.execute(
-                        f"SELECT item_id, version_tags_json, has_external_sub FROM catalog_sources WHERE item_id IN ({ph})",
+                        f"SELECT item_id, library_key, version_tags_json, has_external_sub FROM catalog_sources WHERE item_id IN ({ph})",
                         tuple(chunk),
                     ).fetchall():
                         iid = int(s["item_id"])
+                        libs_by_item.setdefault(iid, set()).add(str(s["library_key"] or ""))
                         prev_tags, prev_sub = vtags_by_item.get(iid, ([], False))
                         prev_tags.extend(json.loads(s["version_tags_json"] or "[]"))
                         vtags_by_item[iid] = (prev_tags, prev_sub or bool(s["has_external_sub"]))
@@ -257,6 +269,8 @@ class SearchAndCurateService:
         for it in items:
             ck = it["canonical_key"]
             iid = int(it["id"])
+            if allowed_library_keys is not None and not (libs_by_item.get(iid, set()) & allowed_library_keys):
+                continue
             if qspec["unwatched"] and ck in watched_cks:
                 continue
             rel = str(it["release_date"] or "")
@@ -431,8 +445,11 @@ class SearchAndCurateService:
         explore_ratio: float | None = None,
         date_iso: str = "",
         user_id: int = 1,
+        allowed_library_keys: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Inherited legacy logic.py:4316 daily recommender fused with AVera dual-axis taste (Plot × Visual)."""
+        if allowed_library_keys is not None and len(allowed_library_keys) == 0:
+            return []
         day = date_iso or dt.date.today().isoformat()
         with self.db.user_db() as uconn:
             favs = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,)).fetchall()}
@@ -458,6 +475,19 @@ class SearchAndCurateService:
                 ck_weight[ck] += float(sc)
 
         with self.db.catalog_db() as cconn:
+            allowed_item_ids: set[int] | None = None
+            if allowed_library_keys is not None:
+                lkeys = sorted(allowed_library_keys)
+                ph = ",".join("?" * len(lkeys))
+                allowed_item_ids = {
+                    int(r["item_id"])
+                    for r in cconn.execute(
+                        f"SELECT DISTINCT item_id FROM catalog_sources WHERE library_key IN ({ph})",
+                        tuple(lkeys),
+                    ).fetchall()
+                }
+                if not allowed_item_ids:
+                    return []
             all_rows = [
                 dict(r)
                 for r in cconn.execute(
@@ -465,6 +495,7 @@ class SearchAndCurateService:
                     "release_date, scores_json, poster_path, fanart_path, extrafanart_json, updated_at "
                     "FROM catalog_items ORDER BY id DESC"
                 ).fetchall()
+                if allowed_item_ids is None or int(r["id"]) in allowed_item_ids
             ]
 
         actor_w: Counter[str] = Counter()

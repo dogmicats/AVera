@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-from server.auth import AuthPrincipal
+from server.auth import AuthPrincipal, is_lan_ip
 from server.config import DEFAULT_PORT, FINISH_RATIO, MDNS_SERVICE_TYPE, VERSION, ProxyChannelsConfig
 from server.context import AppContext
 from server.db.canonical import normalize_number
@@ -26,6 +26,14 @@ from server.media.cloud_guard import is_library_cloud_mount, looks_like_cloud_mo
 from server.media.streaming import direct_play_response, web_remux_response
 from server.media.thumbs import THUMB_ASSET_VERSION
 from server.providers.base import canonical_source_path, compute_marks
+from server.rbac import (
+    assert_can_cast,
+    assert_can_download,
+    assert_can_edit_meta,
+    assert_item_allowed,
+    assert_source_allowed,
+    resolve_allowed_library_keys,
+)
 
 
 def get_ctx(request: Request) -> AppContext:
@@ -103,6 +111,57 @@ class CreateUserPayload(BaseModel):
     username: str
     password: str = Field(min_length=6)
     role: str = "viewer"
+    display_name: str = ""
+    avatar_url: str = ""
+    is_disabled: bool = False
+    hidden_on_login: bool = False
+    allowed_library_ids: list[str | int] | None = None
+    can_download: bool = True
+    can_use_ai: bool = True
+    ai_daily_budget_usd: float | None = None
+    can_cast: bool = True
+    can_edit_meta: bool | None = None
+    max_concurrent_sessions: int = 0
+
+
+class UpdateUserPayload(BaseModel):
+    role: str | None = None
+    display_name: str | None = None
+    avatar_url: str | None = None
+    is_disabled: bool | None = None
+    hidden_on_login: bool | None = None
+    allowed_library_ids: list[str | int] | None = None
+    can_download: bool | None = None
+    can_use_ai: bool | None = None
+    ai_daily_budget_usd: float | None = None
+    can_cast: bool | None = None
+    can_edit_meta: bool | None = None
+    max_concurrent_sessions: int | None = None
+
+
+class ResetPasswordPayload(BaseModel):
+    new_password: str = Field(min_length=6)
+    revoke_sessions: bool = True
+
+
+class DisableUserPayload(BaseModel):
+    disabled: bool = True
+
+
+class SelfProfilePayload(BaseModel):
+    display_name: str | None = None
+    avatar_url: str | None = None
+
+
+class SelfPasswordPayload(BaseModel):
+    old_password: str
+    new_password: str = Field(min_length=6)
+
+
+class AuthSettingsPayload(BaseModel):
+    hide_users_on_wan: bool | None = None
+    hide_all_public_users: bool | None = None
+    session_limit_policy: str | None = None
 
 
 class ScopedTokenPayload(BaseModel):
@@ -272,6 +331,7 @@ def build_v1_router() -> APIRouter:
                 "subscription_pool": True,
                 "mcp_server": True,
                 "ai_experience": True,
+                "multi_user_rbac": True,
                 "sandbox_mode": ctx.settings.sandbox_mode,
             },
             "plugins": ctx.plugins.capabilities_summary(),
@@ -320,6 +380,8 @@ def build_v1_router() -> APIRouter:
             "csrf_token": res["csrf_token"],
             "bearer_token": res["session_id"],
             "expires_at": res["expires_at"],
+            "evicted_sessions": res.get("evicted_sessions", 0),
+            "session_notice": res.get("session_notice", ""),
         }
 
     @router.post("/auth/logout")
@@ -335,13 +397,16 @@ def build_v1_router() -> APIRouter:
 
     @router.get("/auth/me")
     def auth_me(principal: AuthPrincipal = Depends(require_user)) -> dict[str, Any]:
-        return {
-            "user_id": principal.user_id,
-            "username": principal.username,
-            "role": principal.role,
-            "auth_mode": principal.auth_mode,
-            "csrf_token": principal.csrf_token,
-        }
+        return principal.to_me_dict()
+
+    @router.get("/auth/public-users")
+    def auth_public_users(
+        request: Request,
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Zero-login user picker: returns ONLY enabled & non-hidden users' minimal public fields."""
+        lan = is_lan_ip(client_ip_of(request))
+        return ctx.auth.list_public_users(is_lan=lan)
 
     @router.post("/auth/users")
     def auth_create_user(
@@ -350,10 +415,167 @@ def build_v1_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
-            user = ctx.auth.create_user(payload.username, payload.password, role=payload.role)
+            user = ctx.auth.create_user(
+                payload.username,
+                payload.password,
+                role=payload.role,
+                display_name=payload.display_name,
+                avatar_url=payload.avatar_url,
+                is_disabled=payload.is_disabled,
+                hidden_on_login=payload.hidden_on_login,
+                allowed_library_ids=payload.allowed_library_ids,
+                can_download=payload.can_download,
+                can_use_ai=payload.can_use_ai,
+                ai_daily_budget_usd=payload.ai_daily_budget_usd,
+                can_cast=payload.can_cast,
+                can_edit_meta=payload.can_edit_meta,
+                max_concurrent_sessions=payload.max_concurrent_sessions,
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "user": user}
+
+    # --- Emby-grade Multi-User Management & Self-Service (DESIGN_CLIENTS_PARITY.md §4.2.1) ---
+
+    @router.get("/users")
+    def admin_list_users(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"items": ctx.auth.list_users()}
+
+    @router.post("/users")
+    def admin_create_user(
+        payload: CreateUserPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        import sqlite3 as _sqlite3
+
+        try:
+            user = ctx.auth.create_user(
+                payload.username,
+                payload.password,
+                role=payload.role,
+                display_name=payload.display_name,
+                avatar_url=payload.avatar_url,
+                is_disabled=payload.is_disabled,
+                hidden_on_login=payload.hidden_on_login,
+                allowed_library_ids=payload.allowed_library_ids,
+                can_download=payload.can_download,
+                can_use_ai=payload.can_use_ai,
+                ai_daily_budget_usd=payload.ai_daily_budget_usd,
+                can_cast=payload.can_cast,
+                can_edit_meta=payload.can_edit_meta,
+                max_concurrent_sessions=payload.max_concurrent_sessions,
+            )
+        except _sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="用户名已存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "user": user}
+
+    @router.put("/users/me/profile")
+    def user_update_my_profile(
+        payload: SelfProfilePayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.auth.update_own_profile(
+            principal.user_id,
+            display_name=payload.display_name,
+            avatar_url=payload.avatar_url,
+        )
+
+    @router.post("/users/me/password")
+    def user_change_my_password(
+        payload: SelfPasswordPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.auth.change_own_password(
+            principal.user_id,
+            old_password=payload.old_password,
+            new_password=payload.new_password,
+            keep_session_id=principal.session_id,
+        )
+
+    @router.get("/users/{user_id}")
+    def admin_get_user(
+        user_id: int,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        user = ctx.auth.get_user(user_id)
+        if not user:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        return {"user": user}
+
+    @router.patch("/users/{user_id}")
+    def admin_update_user(
+        user_id: int,
+        payload: UpdateUserPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        patch = {k: getattr(payload, k) for k in payload.model_fields_set}
+        user = ctx.auth.update_user(user_id, patch)
+        return {"ok": True, "user": user}
+
+    @router.delete("/users/{user_id}")
+    def admin_delete_user(
+        user_id: int,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.auth.delete_user(user_id)
+
+    @router.post("/users/{user_id}/reset-password")
+    def admin_reset_user_password(
+        user_id: int,
+        payload: ResetPasswordPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.auth.reset_password(
+            user_id,
+            payload.new_password,
+            revoke_sessions=payload.revoke_sessions,
+        )
+
+    @router.post("/users/{user_id}/disable")
+    def admin_disable_user(
+        user_id: int,
+        payload: DisableUserPayload | None = None,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = payload or DisableUserPayload(disabled=True)
+        return ctx.auth.set_disabled(user_id, disabled=body.disabled)
+
+    @router.get("/admin/sessions")
+    def admin_list_sessions(
+        active_only: bool = Query(default=True),
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"items": ctx.auth.list_admin_sessions(active_only=active_only)}
+
+    @router.get("/admin/auth-settings")
+    def admin_get_auth_settings(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, "settings": ctx.auth.get_auth_settings()}
+
+    @router.put("/admin/auth-settings")
+    def admin_update_auth_settings(
+        payload: AuthSettingsPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        patch = {k: getattr(payload, k) for k in payload.model_fields_set}
+        return {"ok": True, "settings": ctx.auth.update_auth_settings(patch)}
 
     @router.get("/auth/sessions")
     def auth_sessions(
@@ -366,10 +588,11 @@ def build_v1_router() -> APIRouter:
     @router.delete("/auth/sessions/{session_id}")
     def auth_revoke_session(
         session_id: str,
-        _admin: AuthPrincipal = Depends(require_admin),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        ok = ctx.auth.revoke_session(session_id)
+        owner_uid = None if principal.role == "admin" else principal.user_id
+        ok = ctx.auth.revoke_session(session_id, owner_user_id=owner_uid)
         if not ok:
             raise HTTPException(status_code=404, detail="Session not found")
         return {"ok": True, "revoked": True}
@@ -510,14 +733,17 @@ def build_v1_router() -> APIRouter:
 
     @router.get("/libraries")
     def list_libraries(
-        _user: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
         with ctx.db.catalog_db() as conn:
             rows = conn.execute("SELECT * FROM libraries ORDER BY id ASC").fetchall()
         out = []
         for r in rows:
             d = dict(r)
+            if allowed_libs is not None and str(d.get("library_key") or "") not in allowed_libs:
+                continue
             cfg = json.loads(d.pop("config_json", "{}") or "{}")
             # Never echo api_key plaintext
             if "api_key" in cfg and cfg["api_key"]:
@@ -692,11 +918,13 @@ def build_v1_router() -> APIRouter:
         qp["limit"] = str(limit)
         qp["offset"] = str(offset)
 
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
         qres = ctx.query_builder.query_items(
             qp,
             user_id=principal.user_id,
             sign_fn=lambda iid: ctx.sign_media_urls(iid),
             card_style="v1",
+            allowed_library_keys=allowed_libs,
         )
         base_items = qres["items"]
         item_ids = [int(x["id"]) for x in base_items]
@@ -765,6 +993,8 @@ def build_v1_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
         with ctx.db.catalog_db() as cconn:
             r = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
             if not r:
@@ -775,6 +1005,7 @@ def build_v1_router() -> APIRouter:
                     "SELECT * FROM catalog_sources WHERE item_id = ? ORDER BY is_online DESC, id ASC",
                     (r["id"],),
                 ).fetchall()
+                if allowed_libs is None or str(s["library_key"] or "") in allowed_libs
             ]
             ext_comments = [
                 dict(c)
@@ -902,25 +1133,32 @@ def build_v1_router() -> APIRouter:
         if not cks:
             return {"results": results}
 
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
         ph = ",".join("?" * len(cks))
         with ctx.db.catalog_db() as cconn:
             owned_rows = cconn.execute(
                 f"SELECT id, canonical_key FROM catalog_items WHERE canonical_key IN ({ph})", tuple(cks)
             ).fetchall()
-            owned_ids = {r["canonical_key"]: int(r["id"]) for r in owned_rows}
+            raw_owned_ids = {r["canonical_key"]: int(r["id"]) for r in owned_rows}
+            owned_ids: dict[str, int] = {}
             vtags_by_ck: dict[str, list[str]] = {}
             ext_sub_by_ck: dict[str, bool] = {}
-            if owned_ids:
-                iph = ",".join("?" * len(owned_ids))
-                id_to_ck = {v: k for k, v in owned_ids.items()}
+            if raw_owned_ids:
+                iph = ",".join("?" * len(raw_owned_ids))
+                id_to_ck = {v: k for k, v in raw_owned_ids.items()}
                 for s in cconn.execute(
-                    f"SELECT item_id, version_tags_json, has_external_sub, is_online FROM catalog_sources WHERE item_id IN ({iph})",
-                    tuple(owned_ids.values()),
+                    f"SELECT item_id, library_key, version_tags_json, has_external_sub, is_online FROM catalog_sources WHERE item_id IN ({iph})",
+                    tuple(raw_owned_ids.values()),
                 ):
+                    if allowed_libs is not None and str(s["library_key"] or "") not in allowed_libs:
+                        continue
                     ck = id_to_ck[int(s["item_id"])]
+                    owned_ids[ck] = int(s["item_id"])
                     vtags_by_ck.setdefault(ck, []).extend(json.loads(s["version_tags_json"] or "[]"))
                     if s["has_external_sub"]:
                         ext_sub_by_ck[ck] = True
+                if allowed_libs is None:
+                    owned_ids = raw_owned_ids
 
         with ctx.db.user_db() as uconn:
             tombs = {
@@ -1073,10 +1311,12 @@ def build_v1_router() -> APIRouter:
     def put_meta_override(
         canonical_key: str,
         payload: MetaOverridePayload,
-        principal: AuthPrincipal = Depends(require_admin),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         """Manual metadata edit: persists override AND automatically locks edited fields in catalog_items."""
+        assert_can_edit_meta(principal)
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         now = utc_now_iso()
         with ctx.db.user_db() as uconn:
             uconn.execute(
@@ -1122,14 +1362,14 @@ def build_v1_router() -> APIRouter:
         ctx: AppContext,
         *,
         ct: str = "",
-    ) -> None:
+    ) -> AuthPrincipal | None:
         if exp > 0 and sig:
             if ctx.signer.verify(resource_path, exp, sig):
-                return
+                return None
             raise HTTPException(status_code=403, detail="Media URL signature expired or invalid")
         if ct and ctx.search_stats_tier.validate_cast_token(ct):
-            return
-        ctx.auth.authenticate_request(request, enforce_csrf=False)
+            return None
+        return ctx.auth.authenticate_request(request, enforce_csrf=False)
 
     @router.get("/media/play/{source_id}")
     @router.head("/media/play/{source_id}", include_in_schema=False)
@@ -1138,12 +1378,20 @@ def build_v1_router() -> APIRouter:
         request: Request,
         mode: str = Query(default="direct"),
         start: float = Query(default=0.0, ge=0.0),
+        download: bool = Query(default=False),
+        dl: bool = Query(default=False),
         exp: int = Query(default=0),
         sig: str = Query(default=""),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
         resource_path = f"/api/v1/media/play/{source_id}?mode={mode}"
-        _authorize_media(request, resource_path, exp, sig, ctx)
+        principal = _authorize_media(request, resource_path, exp, sig, ctx)
+        if download or dl:
+            if principal is None:
+                principal = ctx.auth.authenticate_request(request, enforce_csrf=False)
+            assert_can_download(principal)
+        if principal is not None:
+            assert_source_allowed(ctx, principal, source_id)
         with ctx.db.catalog_db() as cconn:
             src = cconn.execute("SELECT * FROM catalog_sources WHERE id = ?", (source_id,)).fetchone()
         if not src:
@@ -1176,7 +1424,7 @@ def build_v1_router() -> APIRouter:
             return RedirectResponse(url=stream_url, status_code=302)
         is_cloud = is_library_cloud_mount(ctx.db, str(src["library_key"] or ""))
         cloud_cache = ctx.play_cache if is_cloud else None
-        if mode == "remux":
+        if mode == "remux" and not (download or dl):
             return web_remux_response(
                 file_path,
                 request,
@@ -1185,7 +1433,36 @@ def build_v1_router() -> APIRouter:
                 is_cloud_mount=is_cloud,
                 cloud_cache=cloud_cache,
             )
-        return direct_play_response(file_path, request, cloud_cache=cloud_cache)
+        return direct_play_response(
+            file_path,
+            request,
+            cloud_cache=cloud_cache,
+            as_attachment=bool(download or dl),
+        )
+
+    @router.get("/media/download/{source_id}")
+    @router.head("/media/download/{source_id}", include_in_schema=False)
+    def download_media(
+        source_id: int,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        """Original media file download endpoint guarded by `can_download` & library scoping."""
+        assert_can_download(principal)
+        assert_source_allowed(ctx, principal, source_id)
+        with ctx.db.catalog_db() as cconn:
+            src = cconn.execute("SELECT * FROM catalog_sources WHERE id = ?", (source_id,)).fetchone()
+        if not src:
+            raise HTTPException(status_code=404, detail="Media source not found")
+        if int(src["is_online"]) == 0:
+            raise HTTPException(status_code=404, detail="Media source is currently offline (cold drive unmounted)")
+        if int(src["is_strm"]) == 1 and str(src["stream_ref"] or "").startswith(("http://", "https://")):
+            return RedirectResponse(url=str(src["stream_ref"]), status_code=302)
+        file_path = ctx.resolve_local_media_path(src["file_path"]) if str(src["file_path"] or "").strip() else Path("")
+        is_cloud = is_library_cloud_mount(ctx.db, str(src["library_key"] or ""))
+        cloud_cache = ctx.play_cache if is_cloud else None
+        return direct_play_response(file_path, request, cloud_cache=cloud_cache, as_attachment=True)
 
     _ALLOWED_IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}
 
@@ -1343,7 +1620,9 @@ def build_v1_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
         resource_path = f"/api/v1/media/thumb/{item_id}?tier={tier}&v={v}"
-        _authorize_media(request, resource_path, exp, sig, ctx)
+        principal = _authorize_media(request, resource_path, exp, sig, ctx)
+        if principal is not None:
+            assert_item_allowed(ctx, principal, item_id=item_id)
         with ctx.db.catalog_db() as cconn:
             row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
         if not row:
@@ -1381,6 +1660,11 @@ def build_v1_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        assert_can_cast(principal)
+        assert_item_allowed(ctx, principal, canonical_key=payload.canonical_key)
+        if payload.source_id:
+            assert_source_allowed(ctx, principal, payload.source_id)
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
         with ctx.db.catalog_db() as cconn:
             item = cconn.execute(
                 "SELECT id FROM catalog_items WHERE canonical_key = ?", (payload.canonical_key,)
@@ -1388,12 +1672,16 @@ def build_v1_router() -> APIRouter:
             if not item:
                 raise HTTPException(status_code=404, detail="Item not found")
             if payload.source_id:
-                src = cconn.execute("SELECT id FROM catalog_sources WHERE id = ?", (payload.source_id,)).fetchone()
+                src = cconn.execute("SELECT id, library_key FROM catalog_sources WHERE id = ?", (payload.source_id,)).fetchone()
             else:
-                src = cconn.execute(
-                    "SELECT id FROM catalog_sources WHERE item_id = ? AND is_online = 1 ORDER BY id ASC LIMIT 1",
+                src_rows = cconn.execute(
+                    "SELECT id, library_key FROM catalog_sources WHERE item_id = ? AND is_online = 1 ORDER BY id ASC",
                     (item["id"],),
-                ).fetchone()
+                ).fetchall()
+                src = next(
+                    (s for s in src_rows if allowed_libs is None or str(s["library_key"] or "") in allowed_libs),
+                    None,
+                )
         if not src:
             raise HTTPException(status_code=404, detail="No online source available for cast")
         ttl = max(60, min(payload.ttl_sec, 86400))

@@ -426,6 +426,7 @@ class UnifiedQueryBuilder:
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
         card_style: str = "compat",  # "compat" | "v1"
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """Execute unified multi-dimensional catalog query across catalog.db + user.db."""
         q_raw = str(params.get("q") or params.get("search") or "").strip()
@@ -527,8 +528,10 @@ class UnifiedQueryBuilder:
                         for r in uconn.execute("SELECT canonical_key FROM history WHERE user_id = ? AND position > 0", (user_id,))
                     }
 
-        # Short-circuit if cross-DB intersection is already empty
-        if allowed_cks is not None and len(allowed_cks) == 0:
+        # Short-circuit if cross-DB intersection or user library scope is already empty
+        if (allowed_cks is not None and len(allowed_cks) == 0) or (
+            allowed_library_keys is not None and len(allowed_library_keys) == 0
+        ):
             return {
                 "items": [],
                 "total": 0,
@@ -645,6 +648,10 @@ class UnifiedQueryBuilder:
                     want_ns = 1 if str(non_std_raw).lower() in ("1", "true", "yes") else 0
                     if int(r["is_non_standard"] or 0) != want_ns:
                         continue
+
+                # User-level library RBAC hard scope (server-side enforcement)
+                if allowed_library_keys is not None and not (sinfo["libs"] & allowed_library_keys):
+                    continue
 
                 # Multi-library AND semantics (inherits core/filters.py)
                 if req_lib_keys and not all(lk in sinfo["libs"] for lk in req_lib_keys):

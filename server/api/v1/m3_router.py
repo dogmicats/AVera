@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from server.api.v1.router import get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
 from server.context import AppContext
+from server.rbac import assert_can_use_ai, assert_item_allowed, resolve_allowed_library_keys
 
 
 class StoryRequest(BaseModel):
@@ -174,9 +175,10 @@ def build_m3_router() -> APIRouter:
     def ai_get_palette(
         canonical_key: str,
         force: bool = Query(default=False),
-        _user: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         return ctx.palettes.get_or_extract(canonical_key, force=force)
 
     @router.post("/ai/palette/warm")
@@ -192,9 +194,10 @@ def build_m3_router() -> APIRouter:
     @router.get("/ai/subtitles/{canonical_key}")
     def ai_list_subtitles(
         canonical_key: str,
-        _user: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         items = ctx.subtitles.discover_subtitles(canonical_key)
         return {"ok": True, "canonical_key": canonical_key, "items": items}
 
@@ -218,17 +221,20 @@ def build_m3_router() -> APIRouter:
     def ai_analyze_chapters(
         canonical_key: str,
         force: bool = Query(default=False),
-        _admin: AuthPrincipal = Depends(require_admin),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.subtitles.analyze_chapters(canonical_key, force=force)
+        assert_can_use_ai(ctx, principal)
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        return ctx.subtitles.analyze_chapters(canonical_key, force=force, user_id=principal.user_id)
 
     @router.get("/ai/chapters/{canonical_key}")
     def ai_get_chapters(
         canonical_key: str,
-        _user: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         res = ctx.subtitles.get_chapters(canonical_key)
         return {"ok": True, "available": res is not None, "data": res}
 
@@ -236,11 +242,13 @@ def build_m3_router() -> APIRouter:
     def ai_story_mode(
         canonical_key: str,
         payload: StoryRequest,
-        _user: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        assert_can_use_ai(ctx, principal)
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         return ctx.subtitles.get_or_generate_story(
-            canonical_key, style=payload.style, regenerate=payload.regenerate
+            canonical_key, style=payload.style, regenerate=payload.regenerate, user_id=principal.user_id
         )
 
     # --- 3. Shorts (刷一刷) Invisible 4-Tier Wave Warming & Inline Cues ---
@@ -278,6 +286,7 @@ def build_m3_router() -> APIRouter:
             pyear_to=pyear_to,
             pmin_score=pmin_score,
             pstate=pstate,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
         )
 
     @router.post("/shorts/feedback")
@@ -377,7 +386,13 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         dropped = [x.strip() for x in drop_chips.split(",") if x.strip()]
-        return ctx.search_curate.search_3d(q, limit=limit, user_id=principal.user_id, drop_chips=dropped)
+        return ctx.search_curate.search_3d(
+            q,
+            limit=limit,
+            user_id=principal.user_id,
+            drop_chips=dropped,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.post("/search/smart")
     async def search_smart_post(
@@ -398,6 +413,7 @@ def build_m3_router() -> APIRouter:
             limit=max(1, min(100, int(body.get("limit") or 30))),
             user_id=principal.user_id,
             drop_chips=dropped,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
         )
 
     @router.get("/search/recommendations")

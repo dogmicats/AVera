@@ -21,6 +21,7 @@ from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
 from server.domains.query_builder import BadFilterError
 from server.providers.base import compute_marks
+from server.rbac import assert_item_allowed, resolve_allowed_library_keys
 
 
 def _item_card(row: sqlite3.Row, ctx: AppContext, marks: list[str] | None = None) -> dict[str, Any]:
@@ -111,7 +112,7 @@ def _resolve_item_row(conn: sqlite3.Connection, item_id: int) -> sqlite3.Row | N
 def build_compat_router() -> APIRouter:
     router = APIRouter(prefix="/api/user", tags=["compat-legacy"])
 
-    def _list_libraries_with_counts(cconn) -> list[dict[str, Any]]:
+    def _list_libraries_with_counts(cconn, allowed_libs: set[str] | None = None) -> list[dict[str, Any]]:
         cnt_map = {
             str(r["library_key"]): int(r["cnt"])
             for r in cconn.execute(
@@ -127,15 +128,17 @@ def build_compat_router() -> APIRouter:
                 "count": cnt_map.get(str(r["library_key"]), 0),
             }
             for r in cconn.execute("SELECT id, library_key, name, provider FROM libraries ORDER BY id")
+            if allowed_libs is None or str(r["library_key"] or "") in allowed_libs
         ]
 
     @router.get("/config")
     def compat_config(
-        _user: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
         with ctx.db.catalog_db() as cconn:
-            libs = _list_libraries_with_counts(cconn)
+            libs = _list_libraries_with_counts(cconn, allowed_libs)
         return {
             "version": VERSION,
             "playback_source": "avera.local",
@@ -146,11 +149,12 @@ def build_compat_router() -> APIRouter:
 
     @router.get("/libraries")
     def compat_libraries(
-        _user: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
         with ctx.db.catalog_db() as cconn:
-            libs = _list_libraries_with_counts(cconn)
+            libs = _list_libraries_with_counts(cconn, allowed_libs)
         return {"items": libs}
 
     @router.get("/home")
@@ -160,10 +164,23 @@ def build_compat_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         qp = dict(request.query_params)
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
         with ctx.db.catalog_db() as cconn:
-            latest = cconn.execute("SELECT * FROM catalog_items ORDER BY updated_at DESC, id DESC LIMIT 12").fetchall()
+            libs = _list_libraries_with_counts(cconn, allowed_libs)
+            if allowed_libs is None:
+                latest = cconn.execute("SELECT * FROM catalog_items ORDER BY updated_at DESC, id DESC LIMIT 12").fetchall()
+            elif len(allowed_libs) == 0:
+                latest = []
+            else:
+                lkeys = sorted(allowed_libs)
+                ph = ",".join("?" * len(lkeys))
+                latest = cconn.execute(
+                    f"SELECT DISTINCT ci.* FROM catalog_items ci "
+                    f"JOIN catalog_sources cs ON cs.item_id = ci.id "
+                    f"WHERE cs.library_key IN ({ph}) ORDER BY ci.updated_at DESC, ci.id DESC LIMIT 12",
+                    tuple(lkeys),
+                ).fetchall()
             latest_marks = _marks_map_for_ids(cconn, [int(r["id"]) for r in latest])
-            libs = _list_libraries_with_counts(cconn)
             # P1-11: Per-library latest shelf rows for HarmonyOS home page
             lib_rows: list[dict[str, Any]] = []
             for lib in libs:
@@ -192,6 +209,18 @@ def build_compat_router() -> APIRouter:
             cks = [r["canonical_key"] for r in cw_rows]
             with ctx.db.catalog_db() as cconn:
                 by_ck = _fetch_cards_by_cks(cconn, cks, ctx)
+                if allowed_libs is not None and by_ck:
+                    cw_ids = [int(v["id"]) for v in by_ck.values()]
+                    ph = ",".join("?" * len(cw_ids))
+                    ok_ids = {
+                        int(s["item_id"])
+                        for s in cconn.execute(
+                            f"SELECT DISTINCT item_id, library_key FROM catalog_sources WHERE item_id IN ({ph})",
+                            tuple(cw_ids),
+                        ).fetchall()
+                        if str(s["library_key"] or "") in allowed_libs
+                    }
+                    by_ck = {k: v for k, v in by_ck.items() if int(v["id"]) in ok_ids}
             for hr in cw_rows:
                 base = by_ck.get(hr["canonical_key"])
                 if base:
@@ -206,7 +235,12 @@ def build_compat_router() -> APIRouter:
 
         # Verified daily banners + real daily recommendations (respecting saved preset & explore_ratio)
         dcfg = ctx.discovery.get_daily_config(user_id=principal.user_id)
-        banners_res = ctx.discovery.build_banners(limit=12, user_id=principal.user_id, sign_fn=lambda iid: ctx.sign_media_urls(iid))
+        banners_res = ctx.discovery.build_banners(
+            limit=12,
+            user_id=principal.user_id,
+            sign_fn=lambda iid: ctx.sign_media_urls(iid),
+            allowed_library_keys=allowed_libs,
+        )
         banners = banners_res["items"]
         banner_cks = {str(b["canonical_key"]) for b in banners}
 
@@ -216,6 +250,7 @@ def build_compat_router() -> APIRouter:
             limit=6,
             user_id=principal.user_id,
             sign_fn=lambda iid: ctx.sign_media_urls(iid),
+            allowed_library_keys=allowed_libs,
         )
 
         daily_recs = ctx.search_curate.build_daily_recommendations(
@@ -223,6 +258,7 @@ def build_compat_router() -> APIRouter:
             limit=12,
             preset=dcfg["preset"],
             explore_ratio=dcfg["explore_ratio"],
+            allowed_library_keys=allowed_libs,
         )
         daily_cards: list[dict[str, Any]] = []
         if daily_recs:
@@ -267,6 +303,7 @@ def build_compat_router() -> APIRouter:
                 user_id=principal.user_id,
                 sign_fn=lambda iid: ctx.sign_media_urls(iid),
                 card_style="compat",
+                allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
             )
         except BadFilterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -284,11 +321,18 @@ def build_compat_router() -> APIRouter:
             row = _resolve_item_row(cconn, item_id)
             if not row:
                 raise HTTPException(status_code=404, detail="条目不存在")
-            srcs = cconn.execute(
-                "SELECT id, file_path, file_size, duration_sec, version_tags_json, has_external_sub, is_online "
-                "FROM catalog_sources WHERE item_id = ? ORDER BY id ASC",
-                (row["id"],),
-            ).fetchall()
+        assert_item_allowed(ctx, principal, item_id=int(row["id"]))
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
+        with ctx.db.catalog_db() as cconn:
+            srcs = [
+                s
+                for s in cconn.execute(
+                    "SELECT id, library_key, file_path, file_size, duration_sec, version_tags_json, has_external_sub, is_online "
+                    "FROM catalog_sources WHERE item_id = ? ORDER BY id ASC",
+                    (row["id"],),
+                ).fetchall()
+                if allowed_libs is None or str(s["library_key"] or "") in allowed_libs
+            ]
         ck = row["canonical_key"]
         raw_vtags = {t for s in srcs for t in json.loads(s["version_tags_json"] or "[]")}
         marks = compute_marks(raw_vtags, has_external_sub=any(bool(s["has_external_sub"]) for s in srcs))

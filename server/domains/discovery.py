@@ -1643,6 +1643,7 @@ class DiscoveryDomainService:
         day: str = "",
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """Verified wide daily banners (`w >= 720, ratio >= 1.25`) powered by 128KB header probe."""
         lim = max(1, min(int(limit or 12), 24))
@@ -1654,6 +1655,7 @@ class DiscoveryDomainService:
             explore_ratio=dcfg["explore_ratio"],
             date_iso=day_s,
             user_id=user_id,
+            allowed_library_keys=allowed_library_keys,
         )
         if not recs:
             return {"day": day_s, "items": []}
@@ -1714,8 +1716,11 @@ class DiscoveryDomainService:
         limit: int = 6,
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Home hero free-pool filter (`plib/ptag/pactor/pyear_from/pyear_to/pmin_score/pstate` or legacy `pool`)."""
+        if allowed_library_keys is not None and len(allowed_library_keys) == 0:
+            return []
         plib = _parse_str_csv(str(params.get("plib") or ""))
         ptag = _parse_str_csv(str(params.get("ptag") or ""))
         pactor = str(params.get("pactor") or "").strip()
@@ -1743,10 +1748,12 @@ class DiscoveryDomainService:
             lib_id_map = {str(r["id"]): str(r["library_key"]) for r in cconn.execute("SELECT id, library_key FROM libraries")}
             plib_keys = {lib_id_map.get(x, x) for x in plib}
             item_libs: dict[int, set[str]] = {}
-            if plib_keys:
+            if plib_keys or allowed_library_keys is not None:
                 for s in cconn.execute("SELECT item_id, library_key FROM catalog_sources"):
                     item_libs.setdefault(int(s["item_id"]), set()).add(str(s["library_key"]))
             rows = [dict(r) for r in cconn.execute("SELECT * FROM catalog_items ORDER BY RANDOM() LIMIT 240").fetchall()]
+            if allowed_library_keys is not None:
+                rows = [r for r in rows if item_libs.get(int(r["id"]), set()) & allowed_library_keys]
 
         excl = exclude_cks or set()
         cutoff_90d = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=90)).isoformat()
@@ -1756,6 +1763,8 @@ class DiscoveryDomainService:
             if ck in excl or ck in state_deny:
                 continue
             if state_allow is not None and ck not in state_allow:
+                continue
+            if allowed_library_keys is not None and not (item_libs.get(int(r["id"]), set()) & allowed_library_keys):
                 continue
             if plib_keys and not (item_libs.get(int(r["id"]), set()) & plib_keys):
                 continue

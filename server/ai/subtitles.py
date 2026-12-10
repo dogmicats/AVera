@@ -592,7 +592,14 @@ class SubtitlePlotService:
         summary = f"{canonical_key} 共解析 {len(cues)} 条对白，划分为 {len(merged)} 个连续章节。"
         return {"summary": summary, "ai_tags": ["剧情铺陈"], "candidate_tags": [], "chapters": merged}
 
-    def analyze_chapters(self, canonical_key: str, *, force: bool = False, ignore_window: bool = True) -> dict[str, Any]:
+    def analyze_chapters(
+        self,
+        canonical_key: str,
+        *,
+        force: bool = False,
+        ignore_window: bool = True,
+        user_id: int = 1,
+    ) -> dict[str, Any]:
         """Split subtitle into exact-ms chapters via line-number indexing (0 timestamp hallucination)."""
         cues, sha, analysis_only = self.load_cues(canonical_key)
         now = utc_now_iso()
@@ -655,6 +662,8 @@ class SubtitlePlotService:
                     pool="backfill",
                     max_tokens=1536,
                     ignore_window=ignore_window,
+                    item_key=canonical_key,
+                    user_id=user_id,
                 )
                 raw_json = re.search(r"\{[\s\S]*\}", res.get("text") or "")
                 if raw_json:
@@ -763,6 +772,7 @@ class SubtitlePlotService:
         *,
         style: str = "cinematic",
         regenerate: bool = False,
+        user_id: int = 1,
     ) -> dict[str, Any]:
         """Lazy Visual Light-Novel Story Mode: generates 5-8 glass storyboard pages on first click & caches permanently."""
         if not regenerate:
@@ -809,6 +819,8 @@ class SubtitlePlotService:
                     pool="light",
                     max_tokens=1024,
                     ignore_window=True,
+                    item_key=canonical_key,
+                    user_id=user_id,
                 )
                 m = re.search(r"\[[\s\S]*\]", res.get("text") or "")
                 if m:

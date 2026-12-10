@@ -26,6 +26,7 @@ from server.db.connection import utc_now_iso
 from server.domains.query_builder import BadFilterError
 from server.media.cloud_guard import is_library_cloud_mount
 from server.media.streaming import direct_play_response
+from server.rbac import assert_can_cast, assert_can_edit_meta, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
 
 
 def _sign_fn(ctx: AppContext):
@@ -134,7 +135,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.discovery.build_banners(limit=limit, day=day, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+        return ctx.discovery.build_banners(
+            limit=limit,
+            day=day,
+            user_id=principal.user_id,
+            sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/recommend")
     def compat_recommend(
@@ -142,7 +149,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        recs = ctx.search_curate.build_daily_recommendations(limit=limit, user_id=principal.user_id)
+        recs = ctx.search_curate.build_daily_recommendations(
+            limit=limit,
+            user_id=principal.user_id,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
         return {"items": recs}
 
     @router.get("/shorts")
@@ -176,6 +187,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             pyear_to=pyear_to,
             pmin_score=pmin_score,
             pstate=pstate,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
         )
         items = []
         for it in feed.get("items") or []:
@@ -252,15 +264,19 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return {"ok": True, "data": {"id": cid, "fields": res["fields"], "cover": res["cover"]}}
 
     @router.put("/meta_override/{item_id}")
-    async def compat_meta_put(item_id: int, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    async def compat_meta_put(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(principal)
         cid, ck = resolve_ck_by_id(ctx, item_id)
-        res = ctx.discovery.put_meta_override(ck, await request.json(), user_id=_admin.user_id)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
+        res = ctx.discovery.put_meta_override(ck, await request.json(), user_id=principal.user_id)
         return {"ok": True, "data": {"id": cid, "fields": res["fields"], "cover": res["cover"]}}
 
     @router.delete("/meta_override/{item_id}")
-    def compat_meta_del(item_id: int, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_meta_del(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_edit_meta(principal)
         _, ck = resolve_ck_by_id(ctx, item_id)
-        return {"ok": True, "data": ctx.discovery.delete_meta_override(ck, user_id=_admin.user_id)}
+        assert_item_allowed(ctx, principal, canonical_key=ck)
+        return {"ok": True, "data": ctx.discovery.delete_meta_override(ck, user_id=principal.user_id)}
 
     # --- Facets & Virtual Facets ---
 
@@ -780,8 +796,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     # --- Streams, Play (HMAC / Cast Token), Stream Choice & PlayCache ---
 
     @router.get("/streams/{source}/{item_id}")
-    def compat_streams(source: str, item_id: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        _, ck = resolve_ck_by_id(ctx, item_id)
+    def compat_streams(source: str, item_id: int, principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        if principal.auth_mode not in ("signed", "cast"):
+            assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
         return ctx.media_exp.list_streams(ck, source_label=source, sign_play_fn=_sign_play_fn(ctx))
 
     @router.get("/play/{source}/{item_id}")
@@ -791,11 +809,16 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         item_id: int,
         request: Request,
         key: str = "",
-        _user: AuthPrincipal = Depends(require_user_or_cast),
+        principal: AuthPrincipal = Depends(require_user_or_cast),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
-        cid, _ck = resolve_ck_by_id(ctx, item_id)
+        cid, ck = resolve_ck_by_id(ctx, item_id)
         sid = int(key[1:]) if (key.startswith("f") and key[1:].isdigit()) else 0
+        if principal.auth_mode not in ("signed", "cast"):
+            if sid > 0:
+                assert_source_allowed(ctx, principal, sid)
+            else:
+                assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
         with ctx.db.catalog_db() as cconn:
             if sid > 0:
                 src = cconn.execute("SELECT * FROM catalog_sources WHERE id = ?", (sid,)).fetchone()
@@ -1299,6 +1322,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.post("/cast/token")
     async def compat_cast_tok_create(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_cast(principal)
         try:
             body = await request.json()
         except Exception:
@@ -1312,11 +1336,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.post("/cast/link")
     async def compat_cast_link(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_can_cast(principal)
         body = await request.json()
         mid = int((body or {}).get("mid") or 0)
         if mid <= 0:
             raise HTTPException(status_code=422, detail="mid 必填")
         cid, ck = resolve_ck_by_id(ctx, mid)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
         with ctx.db.catalog_db() as cconn:
             row = cconn.execute("SELECT number, title FROM catalog_items WHERE id = ?", (cid,)).fetchone()
         source = str(body.get("source") or "avera.local")[:32]

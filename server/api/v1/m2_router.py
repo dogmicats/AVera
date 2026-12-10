@@ -13,6 +13,7 @@ from server.ai.llm_core import LLMConfig
 from server.api.v1.router import get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
 from server.context import AppContext
+from server.rbac import assert_can_use_ai, assert_item_allowed
 from server.scraper.cropper import smart_crop_poster
 from server.scraper.rule_packs import RulePackValidationError
 
@@ -426,9 +427,10 @@ def build_m2_router() -> APIRouter:
     @router.post("/translate/backfill")
     def translate_backfill(
         payload: TranslateBackfillPayload,
-        _admin: AuthPrincipal = Depends(require_admin),
+        principal: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        assert_can_use_ai(ctx, principal)
         return ctx.translator.backfill_batch(limit=payload.limit, ignore_window=payload.ignore_window)
 
     # --- Trailer On-Demand Streaming Proxy (Hidden by default via trailers.enabled=false) ---
@@ -451,7 +453,8 @@ def build_m2_router() -> APIRouter:
         elif ct and ctx.search_stats_tier.validate_cast_token(ct):
             authorized = True
         if not authorized:
-            ctx.auth.authenticate_request(request, enforce_csrf=False)
+            principal = ctx.auth.authenticate_request(request, enforce_csrf=False)
+            assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         return ctx.trailers.stream_trailer(canonical_key, i, request)
 
     # --- Smart Quality Upgrade & Recoverable Recycle Bin ---

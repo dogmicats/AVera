@@ -93,8 +93,11 @@ class ShortsWaveEngine:
         pyear_to: int = 0,
         pmin_score: float = 0.0,
         pstate: str = "",
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """Build an ordered Shorts clip stream with inline subtitle cues, signed media URLs & ambient palette."""
+        if allowed_library_keys is not None and len(allowed_library_keys) == 0:
+            return {"ok": True, "items": [], "pace": pace, "show_heat_ui": False}
         rng = random.Random(seed or None)
         clip_dur_sec = max(5, min(60, int(dur_sec or 15)))
         clip_dur_ms = clip_dur_sec * 1000
@@ -114,6 +117,8 @@ class ShortsWaveEngine:
             lib_filter = {x.strip() for x in (plib or "").split(",") if x.strip()}
             for s in cconn.execute(src_sql).fetchall():
                 lkey = str(s["library_key"] or "")
+                if allowed_library_keys is not None and lkey not in allowed_library_keys:
+                    continue
                 if not allow_cloud and lkey in cloud_libs:
                     continue
                 if lib_filter and lkey not in lib_filter:

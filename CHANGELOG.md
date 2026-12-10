@@ -3,9 +3,21 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-09 23:21
+## [0.3.5-m3.5.1] - 2026-12-10 08:57
 
-> 影响前序版本：① 修复 `deploy/Dockerfile` 在全平台因 `setuptools` flat-layout 多顶层目录与缺失 `AGENTS.md` 导致构建必败的 P0 阻断；② 旧版迁移支持独立缩略图资源目录挂载（`AVERA_LEGACY_RESOURCES_DIR` / `legacy_resources_dir`）、`:ro` 挂载下 WAL 模式 `user.db` 自动临时快照副本安全读取（完整回放 `-wal`，根治缺 `-shm` 报错与 `immutable=1` 时序脆弱点），以及 `GET /api/v1/migration/auto-detect` 免手填容器路径自动识别（检测到挂载卷后前端默认折叠路径输入框，空请求体直接干跑/迁移）；③ 同步包含局域网自动发现（`UDP 8781` + mDNS + `/api/v1/discover`）、新片飞轮、订阅池分池自动推送/批量决策、增强插件宿主与 MCP 17 项工具，向后 100% 兼容既有契约。
+> 影响前序版本：① `user.db` 平滑由 v5 自动升级至 v6（升级前自动热备快照，并通过幂等 `ALTER TABLE` 兼容已有库）：为 `users` 增量补齐 `display_name`/`avatar_url`/`is_disabled`/`hidden_on_login`/`allowed_library_ids_json`/`can_download`/`can_use_ai`/`ai_daily_budget_usd`/`can_cast`/`can_edit_meta`/`max_concurrent_sessions` 11 列，为 `llm_usage_log` 补齐 `user_id`；② `GET /api/v1/auth/me` 增补完整昵称、头像、分库范围与能力开关字段，`DELETE /api/v1/auth/sessions/{session_id}` 允许普通用户吊销自己名下设备（管理员可吊销任意设备），`PUT /api/v1/user/meta-override/{ck}` 与封面编辑接口改为允许显式开启 `can_edit_meta=1` 且具对应库权限的用户执行；③ 所有既有 `/api/v1/auth/users` 与 `/api/v1/*`、`/api/user/*` 契约保持 100% 向后兼容；同步保留本批次前序 NAS Docker 迁移修复、局域网自动发现、新片飞轮、订阅池与 MCP 插件能力。
+
+### Added (Emby 级多用户管理、分库授权与细粒度能力开关 · DESIGN_CLIENTS_PARITY.md §4.2.1)
+- **平滑用户模型扩展与按用户预算追踪 (`server/db/schema.py`, `server/db/connection.py`, `server/ai/llm_core.py`)**：
+  - 新增 `USER_SCHEMA_V6_COLUMNS` 幂等列校验与 `USER_SCHEMA_V6` 索引迁移，兼容既有 `user.db`（自动将已有 `admin` 的 `can_edit_meta` 置 `1`）；`LLMCore.chat_complete` 与 `_log_usage` 支持按 `user_id` 记账并新增 `today_user_cost_usd()` 支撑个人 AI 日消费上限硬拦截。
+- **完整多用户管理、自助服务与免登录选人 (`server/auth.py`, `server/api/v1/router.py`)**：
+  - 管理员接口：`GET/POST /api/v1/users`、`GET/PATCH/DELETE /api/v1/users/{id}`、`POST /api/v1/users/{id}/reset-password`、`POST /api/v1/users/{id}/disable`（停用即刻吊销该用户全部 `device_sessions`/`scoped_tokens`/`cast_tokens`）、`GET /api/v1/admin/sessions`（全服活跃设备视图，严禁泄露明文 `session_id`）、`GET/PUT /api/v1/admin/auth-settings`（`hide_users_on_wan` 默认开启、`hide_all_public_users`、`session_limit_policy`）。
+  - **最后管理员硬保护**：强制拒绝删除、停用或降级全服最后一位启用状态 `admin`（返回 `409`）。
+  - 自助与选人接口：`PUT /api/v1/users/me/profile`、`POST /api/v1/users/me/password`（验旧密 + 新密 ≥6 位）、`GET /api/v1/auth/me`（全量能力开关）、`GET /api/v1/auth/public-users`（仅返回启用且未隐藏用户的 `{id, username, display_name, avatar_url}`，外网来源默认自动隐藏，零泄露敏感元信息）。
+- **全链路服务端硬执行 (`server/rbac.py`, `server/api/v1/{router,m2_router,m3_router,m35_router}.py`, `server/compat/{router,m35_compat}.py`, `server/domains/{query_builder,discovery}.py`, `server/ai/{search_and_curate,shorts,subtitles}.py`, `server/media/streaming.py`)**：
+  - **分库硬过滤**：支持按 `library_key` 或数字 `libraries.id` 配置 `allowed_library_ids`，统一硬过滤片库列表、影片查询、首页（含继续观看/横幅/自由池/每日推荐）、三维搜片、刷一刷、批量查重、详情、播放/下载、缩略图与字幕接口，越权直访一律返 `403`。
+  - **五大能力开关硬拦截**：新增 `GET /api/v1/media/download/{source_id}` 与 `?download=1` 受 `can_download` 拦截（`403`）；消费型 AI 任务（轻小说故事、剧情拆解、批量补译）受 `can_use_ai`（`403`）与 `ai_daily_budget_usd`（`429`）双重拦截；投屏链接与口令受 `can_cast` 拦截（`403`）；`can_edit_meta=1` 放行授权库内元数据与封面编辑；`max_concurrent_sessions > 0` 在登录建会话超限时自动踢出最早会话并返回显式提示（或按策略返 `429` 拒绝）。
+  - 新增端到端集成测试 `tests/test_multi_user_rbac.py`（5 组全覆盖用例）并重导同步 `packages/api-schema/openapi-v1.json`（440 paths）。
 
 ### Fixed (真实 NAS Docker 部署与迁移 4 项实锤问题修复)
 - **修复 `Dockerfile` 全平台构建阻断 (`pyproject.toml`, `deploy/Dockerfile`)**：补充 `[tool.setuptools.packages.find] include = ["server*"]` 并 `COPY pyproject.toml VERSION AGENTS.md /app/`，实测隔离目录 `pip wheel --no-deps` 成功打出 `avera_server-0.3.5-py3-none-any.whl`。

@@ -276,13 +276,24 @@ class LLMCore:
             "by_task_type": [dict(r) for r in rows],
         }
 
-    def _log_usage(self, task_type: str, tok_in: int, tok_out: int, status: str, note: str = "") -> float:
+    def today_user_cost_usd(self, user_id: int) -> float:
+        today_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        with self.db.user_db() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(cost), 0) AS cost FROM llm_usage_log WHERE user_id = ? AND created_at LIKE ?",
+                (int(user_id), f"{today_prefix}%"),
+            ).fetchone()
+        return round(float(row["cost"] or 0.0), 6) if row else 0.0
+
+    def _log_usage(
+        self, task_type: str, tok_in: int, tok_out: int, status: str, note: str = "", *, user_id: int = 1
+    ) -> float:
         cost = (tok_in / 1_000_000.0) * self.cfg.price_in_per_m + (tok_out / 1_000_000.0) * self.cfg.price_out_per_m
         with self.db.user_db() as conn:
             conn.execute(
-                "INSERT INTO llm_usage_log(task_type, model, tok_in, tok_out, cost, status, note, created_at) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (task_type, self.cfg.model, tok_in, tok_out, round(cost, 6), status, note[:200], utc_now_iso()),
+                "INSERT INTO llm_usage_log(user_id, task_type, model, tok_in, tok_out, cost, status, note, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (int(user_id), task_type, self.cfg.model, tok_in, tok_out, round(cost, 6), status, note[:200], utc_now_iso()),
             )
         return cost
 
@@ -296,6 +307,7 @@ class LLMCore:
         max_tokens: int = 1024,
         ignore_window: bool = False,
         item_key: str = "",
+        user_id: int = 1,
     ) -> dict[str, Any]:
         # Fuse #7: emergency pause
         if self.cfg.paused:
@@ -375,25 +387,25 @@ class LLMCore:
                         body.pop("thinking", None)
                         resp = client.post(url, headers=headers, json=body)
             except httpx.HTTPError as exc:
-                self._handle_transient_error(task_type, est_in, f"Network error: {exc}")
+                self._handle_transient_error(task_type, est_in, f"Network error: {exc}", user_id=user_id)
                 raise LLMFuseTrippedError(f"LLM 请求网络异常：{exc}") from exc
 
             # Fuse #3: 401/402/403 -> immediate global trip on strike 1 (0 retries!)
             if resp.status_code in (401, 402, 403):
                 self._circuit_tripped = True
                 self._trip_reason = f"鉴权或余额异常 HTTP {resp.status_code}，已立即全局停机（0 重试）"
-                self._log_usage(task_type, est_in, 0, f"http_{resp.status_code}", self._trip_reason)
+                self._log_usage(task_type, est_in, 0, f"http_{resp.status_code}", self._trip_reason, user_id=user_id)
                 raise LLMFuseTrippedError(self._trip_reason)
 
             if resp.status_code >= 400:
-                self._handle_transient_error(task_type, est_in, f"HTTP {resp.status_code}")
+                self._handle_transient_error(task_type, est_in, f"HTTP {resp.status_code}", user_id=user_id)
                 raise LLMFuseTrippedError(f"LLM 返回错误 HTTP {resp.status_code}")
 
             try:
                 data = resp.json()
                 raw_text = str(data["choices"][0]["message"]["content"] or "")
             except Exception as exc:
-                self._handle_transient_error(task_type, est_in, f"Malformed JSON: {exc}")
+                self._handle_transient_error(task_type, est_in, f"Malformed JSON: {exc}", user_id=user_id)
                 raise LLMFuseTrippedError(f"LLM 响应格式异常：{exc}") from exc
 
             clean_text = THINK_TAG_RE.sub("", raw_text).strip()
@@ -402,7 +414,7 @@ class LLMCore:
             tok_out = int(u.get("completion_tokens") or estimate_tokens(clean_text))
             self._consecutive_errors = 0
             note_tag = f"ck:{item_key}" if item_key else ""
-            cost = self._log_usage(task_type, tok_in, tok_out, "ok", note_tag)
+            cost = self._log_usage(task_type, tok_in, tok_out, "ok", note_tag, user_id=user_id)
             return {
                 "text": clean_text,
                 "tok_in": tok_in,
@@ -410,9 +422,9 @@ class LLMCore:
                 "cost_usd": cost,
             }
 
-    def _handle_transient_error(self, task_type: str, est_in: int, reason: str) -> None:
+    def _handle_transient_error(self, task_type: str, est_in: int, reason: str, *, user_id: int = 1) -> None:
         self._consecutive_errors += 1
         if self._consecutive_errors >= 3:
             self._circuit_tripped = True
             self._trip_reason = f"连续 3 次异常触发三振熔断：{reason}"
-        self._log_usage(task_type, est_in, 0, "error", reason)
+        self._log_usage(task_type, est_in, 0, "error", reason, user_id=user_id)

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Iterator
 
 from server.config import SQLITE_BUSY_TIMEOUT_MS
-from server.db.schema import CATALOG_MIGRATIONS, USER_MIGRATIONS
+from server.db.schema import CATALOG_MIGRATIONS, USER_MIGRATIONS, USER_SCHEMA_V6_COLUMNS
 from server.db.text_norm import rel_score
 
 
@@ -103,6 +103,25 @@ class DatabaseManager:
         finally:
             conn.close()
 
+    @staticmethod
+    def _ensure_table_columns(conn: sqlite3.Connection, specs: list[tuple[str, str, str]]) -> None:
+        """Idempotently add missing columns via ALTER TABLE without breaking existing databases."""
+        by_table: dict[str, set[str]] = {}
+        for table, col_name, col_def in specs:
+            if table not in by_table:
+                tbl_exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                ).fetchone()
+                if not tbl_exists:
+                    by_table[table] = set()
+                    continue
+                by_table[table] = {
+                    str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+            if by_table[table] and col_name not in by_table[table]:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+                by_table[table].add(col_name)
+
     def init_and_migrate(
         self,
         catalog_migrations: list[tuple[int, str, str]] | None = None,
@@ -116,6 +135,9 @@ class DatabaseManager:
         usr_ver = self._run_migrations(
             self.user_path, "user", user_migrations or USER_MIGRATIONS
         )
+        if usr_ver >= 6:
+            with self.user_db() as uconn:
+                self._ensure_table_columns(uconn, USER_SCHEMA_V6_COLUMNS)
         return {"catalog_version": cat_ver, "user_version": usr_ver}
 
     def _current_version(self, db_path: Path) -> int:
@@ -156,6 +178,8 @@ class DatabaseManager:
         _configure_connection(conn)
         try:
             for ver, note, sql in pending:
+                if db_label == "user" and ver == 6:
+                    self._ensure_table_columns(conn, USER_SCHEMA_V6_COLUMNS)
                 conn.executescript(sql)
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_migrations(version, applied_at, note) VALUES(?,?,?)",
