@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -8,6 +8,7 @@ import {
   FolderPlus,
   Hash,
   Heart,
+  Play,
   Plus,
   Search,
   SkipForward,
@@ -205,7 +206,7 @@ export const SeriesByTagsPanel: React.FC = () => {
 };
 
 /* =========================================================================
- * 3. 划卡选片 & 划卡选演员（继承旧仓 MediaSwipePage & ActorSwipePage）
+ * 3. 划卡盲盒（支持键盘 ← 跳过 / ↑ 稍后再看 / → 收藏 / Enter 进详情 + 立体叠卡视觉）
  * ========================================================================= */
 export const SwipeDiscoveryPanel: React.FC = () => {
   const navigate = useNavigate();
@@ -227,13 +228,56 @@ export const SwipeDiscoveryPanel: React.FC = () => {
   const mediaList = mediaRes?.items ?? [];
   const actorList = actorRes?.items ?? [];
   const curMedia = mediaList[idx % Math.max(1, mediaList.length)];
+  const nextMedia = mediaList[(idx + 1) % Math.max(1, mediaList.length)];
   const curActor = actorList[idx % Math.max(1, actorList.length)];
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (kind === 'media' && curMedia) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setIdx((i) => i + 1);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          void toggleWatchLater(curMedia.id, true).then(() => {
+            pushToast(`${curMedia.number} 已加入稍后再看`, 'accent');
+            setIdx((i) => i + 1);
+          });
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          void toggleFavorite(curMedia.id, true).then(() => {
+            pushToast(`${curMedia.number} 已收藏 ♥`, 'accent');
+            setIdx((i) => i + 1);
+          });
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          navigate(`/item/${curMedia.id}`);
+        }
+      } else if (kind === 'actor' && curActor) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setIdx((i) => i + 1);
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          void toggleActorFavorite(curActor.id).then(() => {
+            pushToast(`已收藏演员 ${curActor.name} ♥`, 'accent');
+            setIdx((i) => i + 1);
+          });
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          navigate(`/actors/${curActor.id}`);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [kind, curMedia, curActor, navigate, pushToast]);
+
   return (
-    <div className="space-y-5">
-      <div className="flex items-center justify-between">
-        <SectionHeader title="划卡随心选" subtitle="像翻盲盒一样轻松发现下一部想看的影片或演员" />
-        <div className="flex gap-1.5">
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light">
           <GlassCapsule size="sm" active={kind === 'media'} onClick={() => { setKind('media'); setIdx(0); }}>
             <Flame className="w-3.5 h-3.5" /> 划卡选片
           </GlassCapsule>
@@ -241,63 +285,106 @@ export const SwipeDiscoveryPanel: React.FC = () => {
             <Users className="w-3.5 h-3.5" /> 划卡选演员
           </GlassCapsule>
         </div>
+        <span className="text-[11px] text-[var(--text-faint)] font-mono hidden sm:inline">
+          ← 跳过 · ↑ 稍后再看 · → 收藏 · Enter 详情
+        </span>
       </div>
 
       {kind === 'media' && curMedia ? (
-        <div className="max-w-lg mx-auto glass-card edge-light p-5 space-y-4">
-          <div
-            onClick={() => navigate(`/item/${curMedia.id}`)}
-            className="relative aspect-[16/10] rounded-2xl overflow-hidden bg-black/50 cursor-pointer"
-          >
-            <img
-              src={transport.resolveMediaUrl(curMedia.fanart || curMedia.poster)}
-              alt={curMedia.title}
-              className="w-full h-full object-cover"
-            />
-            <div className="absolute top-2.5 left-2.5">
-              <MarkBadges marks={curMedia.marks} hasChapters={curMedia.has_chapters} size="sm" />
+        <div className="relative max-w-xl mx-auto pt-3 pb-4">
+          {/* 立体叠卡背影（下一部预告轮廓） */}
+          {nextMedia && nextMedia.id !== curMedia.id ? (
+            <div className="absolute inset-x-6 top-0 bottom-7 rounded-3xl overflow-hidden border border-white/10 bg-[#15121B] scale-[0.95] opacity-55 pointer-events-none">
+              {(nextMedia.fanart || nextMedia.poster) ? (
+                <img
+                  src={transport.resolveMediaUrl(nextMedia.fanart || nextMedia.poster)}
+                  alt=""
+                  className="w-full h-full object-cover blur-[2px] opacity-40"
+                />
+              ) : null}
             </div>
-          </div>
-          <div className="space-y-1">
-            <div className="text-xs font-bold text-[var(--ink)]">{curMedia.number}</div>
-            <div className="text-base font-bold text-white line-clamp-2">{curMedia.title}</div>
-            <div className="text-xs text-[var(--text-dim)]">{(curMedia.actors || []).join(' · ')}</div>
-          </div>
-          <div className="flex items-center justify-center gap-3 pt-1">
-            <GlassCapsule size="md" onClick={() => setIdx((i) => i + 1)}>
-              <SkipForward className="w-4 h-4" /> 下一部
-            </GlassCapsule>
-            <GlassCapsule
-              size="md"
-              onClick={async () => {
-                await toggleWatchLater(curMedia.id, true);
-                pushToast(`${curMedia.number} 已加入稍后再看`, 'accent');
-                setIdx((i) => i + 1);
-              }}
+          ) : null}
+
+          <div className="relative glass-card edge-light p-5 space-y-4 shadow-[0_24px_60px_rgba(0,0,0,0.6)]">
+            <div
+              onClick={() => navigate(`/item/${curMedia.id}`)}
+              className="relative aspect-[16/10] rounded-2xl overflow-hidden bg-black/50 cursor-pointer group"
             >
-              <Clock className="w-4 h-4" /> 稍后再看
-            </GlassCapsule>
-            <PrimaryCta
-              size="md"
-              onClick={async () => {
-                await toggleFavorite(curMedia.id, true);
-                pushToast(`${curMedia.number} 已收藏 ♥`, 'accent');
-                setIdx((i) => i + 1);
-              }}
-            >
-              <Heart className="w-4 h-4 fill-current" /> 收藏
-            </PrimaryCta>
+              {(curMedia.fanart || curMedia.poster) ? (
+                <img
+                  src={transport.resolveMediaUrl(curMedia.fanart || curMedia.poster)}
+                  alt={curMedia.title}
+                  className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-500"
+                />
+              ) : (
+                <div className="w-full h-full flex items-center justify-center text-2xl font-bold text-white/25 font-mono">
+                  {curMedia.number}
+                </div>
+              )}
+              <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
+              <div className="absolute top-3 left-3">
+                <MarkBadges marks={curMedia.marks} hasChapters={curMedia.has_chapters} size="sm" />
+              </div>
+              <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between gap-2">
+                <span className="px-2.5 py-0.5 rounded-full bg-black/65 backdrop-blur-md text-xs font-bold text-[var(--ink)] tabular-nums border border-white/15">
+                  {curMedia.number}
+                </span>
+                <span className="text-[11px] text-white/75">点击封面查看详情 →</span>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="text-base font-bold text-white line-clamp-2 leading-snug">{curMedia.title}</div>
+              {(curMedia.actors?.length || curMedia.studio) ? (
+                <div className="text-xs text-[var(--text-dim)] truncate">
+                  {[...(curMedia.actors || []), curMedia.studio].filter(Boolean).join(' · ')}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              <GlassCapsule size="md" onClick={() => setIdx((i) => i + 1)}>
+                <SkipForward className="w-4 h-4" /> 跳过
+              </GlassCapsule>
+              <GlassCapsule size="md" onClick={() => navigate(`/play/${curMedia.id}`)}>
+                <Play className="w-4 h-4 fill-current text-[var(--ink)]" /> 立即播放
+              </GlassCapsule>
+              <GlassCapsule
+                size="md"
+                onClick={async () => {
+                  await toggleWatchLater(curMedia.id, true);
+                  pushToast(`${curMedia.number} 已加入稍后再看`, 'accent');
+                  setIdx((i) => i + 1);
+                }}
+              >
+                <Clock className="w-4 h-4" /> 稍后再看
+              </GlassCapsule>
+              <PrimaryCta
+                size="md"
+                onClick={async () => {
+                  await toggleFavorite(curMedia.id, true);
+                  pushToast(`${curMedia.number} 已收藏 ♥`, 'accent');
+                  setIdx((i) => i + 1);
+                }}
+              >
+                <Heart className="w-4 h-4 fill-current" /> 收藏
+              </PrimaryCta>
+            </div>
           </div>
         </div>
       ) : kind === 'actor' && curActor ? (
-        <div className="max-w-sm mx-auto glass-card edge-light p-6 text-center space-y-4">
+        <div className="max-w-sm mx-auto glass-card edge-light p-6 text-center space-y-4 shadow-[0_24px_60px_rgba(0,0,0,0.55)]">
           <div
             onClick={() => navigate(`/actors/${curActor.id}`)}
-            className="w-44 h-44 mx-auto rounded-full overflow-hidden border-2 border-[var(--accent-2)] bg-black/40 cursor-pointer"
+            className="w-44 h-44 mx-auto rounded-full overflow-hidden border-2 border-[var(--accent-2)] bg-black/40 cursor-pointer shadow-xl"
           >
             {curActor.image || curActor.avatar ? (
               <img src={transport.resolveMediaUrl(curActor.image || curActor.avatar)} alt={curActor.name} className="w-full h-full object-cover" />
-            ) : null}
+            ) : (
+              <div className="w-full h-full flex items-center justify-center text-3xl font-bold text-white/30">
+                {curActor.name.slice(0, 1)}
+              </div>
+            )}
           </div>
           <div>
             <div className="text-lg font-bold text-white">{curActor.name}</div>
