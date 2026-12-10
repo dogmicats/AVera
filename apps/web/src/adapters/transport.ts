@@ -86,6 +86,14 @@ class TransportAdapterImpl {
     } catch {
       // ignore storage errors
     }
+    // 桌面端绝不能落入 Web 相对路径 proxy 模式（tauri.localhost 无同源后端）
+    if (isTauriRuntime() && base.mode === 'proxy') {
+      base.mode = 'direct';
+      if (!base.serverBase || base.serverBase === '.') {
+        base.serverBase = 'http://127.0.0.1:8780';
+        base.userBase = base.serverBase;
+      }
+    }
     // Web 端始终安全优先：绝不从 localStorage 读明文 token
     return base;
   }

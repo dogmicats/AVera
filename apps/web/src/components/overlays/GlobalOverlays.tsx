@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  ArrowLeft,
+  ArrowRight,
   BookOpen,
   Check,
   ChevronLeft,
@@ -14,7 +16,6 @@ import {
   Play,
   Plus,
   QrCode,
-  Radar,
   RefreshCw,
   Search,
   Server,
@@ -24,7 +25,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { isTauriRuntime, transport, type ConnectionMode } from '@/adapters/transport';
+import { isTauriRuntime, transport } from '@/adapters/transport';
 import type { DiscoveredServer } from '@/adapters/desktop';
 import { formatMs } from '@/adapters/player';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
@@ -682,9 +683,9 @@ const QuickTagModal: React.FC = () => {
 };
 
 /* =========================================================================
- * AVera 登录与服务器连接门户
- * - Web：HttpOnly Cookie + X-AVera-CSRF + 手机扫码授权登录
- * - Desktop：系统钥匙串 Bearer + LAN / WAN 双线智能切换 + 手机扫码登录
+ * AVera 登录门户（Emby 级极简两步流程 · 零工程黑话）
+ * - Web：直达成员头像选人登录（可选手机扫码 / 手动输入隐藏账号）
+ * - Desktop：未连服时先「选择服务器」（自动发现点选即下一步），连服后直达「成员头像登录」
  * ========================================================================= */
 const ConnectServerModal: React.FC = () => {
   const {
@@ -703,18 +704,25 @@ const ConnectServerModal: React.FC = () => {
   } = useApp();
 
   const isDesktop = isTauriRuntime();
-  const [authTab, setAuthTab] = useState<'password' | 'qr' | 'network'>('password');
+  const [step, setStep] = useState<'login' | 'server' | 'qr'>('login');
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
-  const [mode, setMode] = useState<ConnectionMode>(transportCfg.mode);
-  const [serverBase, setServerBase] = useState(transportCfg.serverBase);
-  const [wanBase, setWanBase] = useState(transportCfg.wanBase);
+  const [serverBase, setServerBase] = useState(
+    transportCfg.serverBase && transportCfg.serverBase !== '.'
+      ? transportCfg.serverBase
+      : 'http://127.0.0.1:8780',
+  );
+  const [wanBase, setWanBase] = useState(transportCfg.wanBase || '');
   const [serverId, setServerId] = useState(transportCfg.serverId || '');
+  const [activeServerName, setActiveServerName] = useState('');
+  const [manualAddrOpen, setManualAddrOpen] = useState(false);
+  const [wanFieldOpen, setWanFieldOpen] = useState(Boolean(transportCfg.wanBase));
+
   const [lanServers, setLanServers] = useState<DiscoveredServer[]>([]);
   const [scanningLan, setScanningLan] = useState(false);
   const [lanScannedOnce, setLanScannedOnce] = useState(false);
 
-  // Emby 级零登录用户头像选择器状态
+  // Emby 级成员头像选择器状态
   const [publicUsers, setPublicUsers] = useState<PublicLoginUser[]>([]);
   const [publicUsersHiddenReason, setPublicUsersHiddenReason] = useState('');
   const [loadingUsers, setLoadingUsers] = useState(false);
@@ -752,40 +760,65 @@ const ConnectServerModal: React.FC = () => {
     }
   }, [setupRequired]);
 
-  const runLanScan = async (forceSubnet = false) => {
+  const runLanScan = useCallback(async (forceSubnet = false) => {
     setScanningLan(true);
     try {
       const found = await transport.discoverLanServers(forceSubnet);
       setLanServers(found);
       setLanScannedOnce(true);
+      if (found.length === 0) {
+        setManualAddrOpen(true);
+      }
+      const matched = found.find(
+        (s) =>
+          (serverId && s.server_id === serverId) ||
+          s.url.replace(/\/+$/, '') === serverBase.replace(/\/+$/, ''),
+      );
+      if (matched?.server_name) setActiveServerName(matched.server_name);
     } catch {
       setLanScannedOnce(true);
+      setManualAddrOpen(true);
     } finally {
       setScanningLan(false);
     }
-  };
+  }, [serverBase, serverId]);
 
   useEffect(() => {
-    setMode(transportCfg.mode);
-    setServerBase(transportCfg.serverBase);
-    setWanBase(transportCfg.wanBase);
+    const cleanBase =
+      transportCfg.serverBase && transportCfg.serverBase !== '.'
+        ? transportCfg.serverBase
+        : 'http://127.0.0.1:8780';
+    setServerBase(cleanBase);
+    setWanBase(transportCfg.wanBase || '');
     setServerId(transportCfg.serverId || '');
-    if (connectModalOpen) {
-      if (isDesktop || transportCfg.mode === 'direct') {
-        void runLanScan(false);
-      }
-      if (!setupRequired) {
-        void loadPublicUsers();
-      }
-    }
-  }, [transportCfg, connectModalOpen, isDesktop, setupRequired, loadPublicUsers]);
+    if (transportCfg.wanBase) setWanFieldOpen(true);
+  }, [transportCfg]);
 
-  const applyDiscoveredServer = async (srv: DiscoveredServer, switchToPassword = true) => {
-    // 严格遵守红线：点选局域网服务绝不覆写用户已手动填写的 WAN 地址
+  useEffect(() => {
+    if (!connectModalOpen) return;
+    setPassword('');
+    if (isDesktop) {
+      void runLanScan(false);
+      // 桌面端连不上服务器时自动进入「选择服务器」步骤，否则直达「登录账号」
+      if (!connected && !setupRequired && connectionError) {
+        setStep('server');
+      } else {
+        setStep('login');
+      }
+    } else {
+      setStep('login');
+    }
+    if (!setupRequired) {
+      void loadPublicUsers();
+    }
+  }, [connectModalOpen, isDesktop, setupRequired]);
+
+  const selectDiscoveredServer = async (srv: DiscoveredServer) => {
+    // 严格遵守红线：点选局域网服务器绝不覆写用户手填的外网地址
     const nextWan = wanBase.trim() || srv.wan_url || '';
-    setMode('direct');
     setServerBase(srv.url);
     setServerId(srv.server_id);
+    setActiveServerName(srv.server_name);
     if (!wanBase.trim() && srv.wan_url) setWanBase(srv.wan_url);
     transport.setConfig({
       mode: 'direct',
@@ -793,30 +826,55 @@ const ConnectServerModal: React.FC = () => {
       wanBase: nextWan,
       serverId: srv.server_id,
     });
-    await connectServer({
+    const ok = await connectServer({
       mode: 'direct',
       serverBase: srv.url,
       wanBase: nextWan,
       serverId: srv.server_id,
     });
-    await loadPublicUsers();
-    if (switchToPassword) setAuthTab('password');
+    if (!ok) {
+      await loadPublicUsers();
+      setStep('login');
+    }
+  };
+
+  const handleManualServerConnect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = serverBase.trim() || 'http://127.0.0.1:8780';
+    const nextWan = wanBase.trim();
+    setActiveServerName('');
+    transport.setConfig({
+      mode: 'direct',
+      serverBase: cleaned,
+      wanBase: nextWan,
+      serverId: '',
+    });
+    const ok = await connectServer({
+      mode: 'direct',
+      serverBase: cleaned,
+      wanBase: nextWan,
+      serverId: '',
+    });
+    if (!ok) {
+      await loadPublicUsers();
+      setStep('login');
+    }
   };
 
   const startQrSession = async () => {
     setQrStatus('pending');
-    setQrMsg('等待手机端 AVera App 输入或扫码确认…');
+    setQrMsg('在手机端 AVera 扫码或输入上方 6 位短码即可登录');
     try {
       const res = await transport.createQrLogin();
       setQrCode(res.code || '');
     } catch (e) {
       setQrStatus('error');
-      setQrMsg(e instanceof Error ? e.message : '生成扫码会话失败，请检查服务器连接');
+      setQrMsg(e instanceof Error ? e.message : '暂时无法生成配对码，请检查服务器连接');
     }
   };
 
   useEffect(() => {
-    if (!connectModalOpen || authTab !== 'qr') return;
+    if (!connectModalOpen || step !== 'qr') return;
     if (!qrCode) {
       void startQrSession();
       return;
@@ -826,12 +884,12 @@ const ConnectServerModal: React.FC = () => {
         const res = await transport.pollQrLogin(qrCode);
         if (res.status === 'approved') {
           setQrStatus('approved');
-          setQrMsg('手机端已确认授权，正在进入 AVera…');
+          setQrMsg('手机端已确认，正在进入 AVera…');
           window.clearInterval(timer);
           await completeQrLogin(res.bearer_token || res.token);
         } else if (res.status === 'expired') {
           setQrStatus('expired');
-          setQrMsg('配对码已过期，请点击刷新重新生成');
+          setQrMsg('配对码已过期，点下方按钮重新获取');
           window.clearInterval(timer);
         }
       } catch {
@@ -839,14 +897,14 @@ const ConnectServerModal: React.FC = () => {
       }
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [connectModalOpen, authTab, qrCode, completeQrLogin]);
+  }, [connectModalOpen, step, qrCode, completeQrLogin]);
 
   if (!connectModalOpen) return null;
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!username.trim() || password.length < 6) return;
-    if (mode === 'direct') {
+    if (isDesktop) {
       transport.setConfig({
         mode: 'direct',
         serverBase: serverBase.trim() || 'http://127.0.0.1:8780',
@@ -864,10 +922,17 @@ const ConnectServerModal: React.FC = () => {
     setPassword('');
   };
 
+  const selectedPublicUser = publicUsers.find((u) => u.username === username);
+  const showAvatarPicker = !setupRequired && publicUsers.length > 0 && !manualUserInput;
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/78 backdrop-blur-md flex items-center justify-center p-4">
-      <div className="w-full max-w-lg rounded-3xl glass-bar edge-light p-6 space-y-5 shadow-2xl">
-        <div className="flex items-center justify-between">
+    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
+      <div
+        data-testid="avera-login-modal"
+        className="w-full max-w-[440px] rounded-3xl glass-bar edge-light p-6 sm:p-7 space-y-5 shadow-[0_28px_80px_rgba(0,0,0,0.75)]"
+      >
+        {/* 顶部品牌区：干净清爽，只有关闭按钮（已登录时）或返回上一步 */}
+        <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
             <img
               src={isDesktop ? './app-icon.png' : './logo.png'}
@@ -875,122 +940,278 @@ const ConnectServerModal: React.FC = () => {
                 (e.currentTarget as HTMLImageElement).src = './app-icon.png';
               }}
               alt="AVera"
-              className="w-10 h-10 rounded-xl shadow-lg"
+              className="w-11 h-11 rounded-2xl shadow-lg shrink-0"
             />
             <div>
-              <h3 className="text-base font-bold text-white">
-                {setupRequired ? '首次启动 · 创建 AVera 管理员' : '登录 AVera 私人影音库'}
+              <h3 className="text-lg font-bold text-white leading-tight">
+                {step === 'server'
+                  ? '选择服务器'
+                  : step === 'qr'
+                    ? '手机扫码登录'
+                    : setupRequired
+                      ? '创建管理员账号'
+                      : '欢迎回到 AVera'}
               </h3>
-              <p className="text-xs text-[var(--text-dim)]">
-                {isDesktop
-                  ? '支持局域网自动发现与双线直连'
-                  : '选择成员快速登录，或扫码授权进入'}
+              <p className="text-xs text-[var(--text-dim)] mt-0.5">
+                {step === 'server'
+                  ? '点一下局域网中的服务器，或手动输入地址'
+                  : step === 'qr'
+                    ? '用已登录的手机端确认授权，免输密码'
+                    : setupRequired
+                      ? '首次使用，设置管理员用户名与密码'
+                      : showAvatarPicker
+                        ? '点选你的头像并输入密码即可进入'
+                        : '输入你的账号与密码进入影音库'}
               </p>
             </div>
           </div>
           {connected ? (
-            <button type="button" onClick={closeConnectModal} className="p-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer">
+            <button
+              type="button"
+              onClick={closeConnectModal}
+              aria-label="关闭"
+              className="p-1.5 rounded-full text-[var(--text-dim)] hover:text-white hover:bg-white/10 cursor-pointer transition-colors"
+            >
               <X className="w-4 h-4" />
             </button>
           ) : null}
         </div>
 
-        <div className="flex flex-wrap gap-2">
-          <GlassCapsule size="sm" active={authTab === 'password'} onClick={() => setAuthTab('password')}>
-            <ShieldCheck className="w-3.5 h-3.5" /> {setupRequired ? '初始化管理员' : '账号密码登录'}
-          </GlassCapsule>
-          {!setupRequired ? (
-            <GlassCapsule
-              size="sm"
-              active={authTab === 'qr'}
-              onClick={() => {
-                setAuthTab('qr');
-                setQrCode('');
-              }}
-            >
-              <QrCode className="w-3.5 h-3.5" /> 手机扫码 / 短码授权
-            </GlassCapsule>
-          ) : null}
-          <GlassCapsule size="sm" active={authTab === 'network'} onClick={() => setAuthTab('network')}>
-            <Radar className="w-3.5 h-3.5" /> 局域网嗅探与地址
-          </GlassCapsule>
-        </div>
+        {/* =================================================================
+         * Step 1：桌面端「选择服务器」（零术语，点选即连并自动进入登录）
+         * ================================================================= */}
+        {step === 'server' ? (
+          <div className="space-y-4 text-xs" data-testid="login-step-server">
+            {/* 自动发现的局域网服务器列表 */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[var(--text-dim)] flex items-center gap-1.5">
+                  <Wifi className={`w-3.5 h-3.5 text-[var(--ink)] ${scanningLan ? 'animate-pulse' : ''}`} />
+                  {scanningLan ? '正在查找局域网中的服务器…' : '局域网中的服务器'}
+                </span>
+                <button
+                  type="button"
+                  disabled={scanningLan}
+                  onClick={() => void runLanScan(false)}
+                  className="text-[11px] text-[var(--ink)] hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                >
+                  <RefreshCw className={`w-3 h-3 ${scanningLan ? 'animate-spin' : ''}`} /> 重新查找
+                </button>
+              </div>
 
-        {authTab === 'password' ? (
-          <form onSubmit={(e) => void handlePasswordSubmit(e)} className="space-y-3 text-xs">
-            {/* 桌面端 / 直连模式：顶部展示自动嗅探到的局域网服务器，点选即连 */}
-            {(isDesktop || mode === 'direct') && (lanServers.length > 0 || scanningLan) ? (
-              <div className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-[var(--ink)] flex items-center gap-1.5">
-                    <Wifi className={`w-3.5 h-3.5 ${scanningLan ? 'animate-pulse' : ''}`} />
-                    {scanningLan ? '正在自动嗅探局域网 AVera 服务器…' : `已发现 ${lanServers.length} 台局域网服务器（点选切换）`}
-                  </span>
+              {lanServers.length > 0 ? (
+                <div className="space-y-2 max-h-48 overflow-y-auto pr-0.5">
+                  {lanServers.map((srv) => {
+                    const isCurrent = serverBase.replace(/\/+$/, '') === srv.url.replace(/\/+$/, '');
+                    return (
+                      <button
+                        key={srv.server_id}
+                        type="button"
+                        onClick={() => void selectDiscoveredServer(srv)}
+                        className={[
+                          'w-full p-3.5 rounded-2xl border text-left flex items-center justify-between gap-3 transition-all cursor-pointer group',
+                          isCurrent
+                            ? 'bg-[rgba(var(--accent-rgb),0.16)] border-[rgba(var(--ink-rgb),0.6)]'
+                            : 'bg-white/[0.04] border-white/10 hover:bg-white/[0.08] hover:border-white/20',
+                        ].join(' ')}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span className="w-9 h-9 rounded-xl bg-[var(--soft)] text-[var(--ink)] flex items-center justify-center shrink-0">
+                            <Server className="w-4 h-4" />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="font-bold text-sm text-white truncate">{srv.server_name}</div>
+                            <div className="text-[11px] text-[var(--text-dim)] font-mono truncate mt-0.5">{srv.url}</div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300 tabular-nums">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                            {srv.latency_ms}ms
+                          </span>
+                          <ArrowRight className="w-4 h-4 text-white/50 group-hover:text-white group-hover:translate-x-0.5 transition-all" />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] text-center space-y-2">
+                  <div className="text-[var(--text-dim)]">
+                    {scanningLan
+                      ? '正在搜索同一网络下的 AVera 服务器…'
+                      : lanScannedOnce
+                        ? '暂未自动发现服务器'
+                        : '点击上方重新查找'}
+                  </div>
+                  {isDesktop && !scanningLan ? (
+                    <button
+                      type="button"
+                      onClick={() => void runLanScan(true)}
+                      className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                    >
+                      没找到？扩大范围再搜一次
+                    </button>
+                  ) : null}
+                </div>
+              )}
+
+              {isDesktop && lanServers.length > 0 && !scanningLan ? (
+                <div className="text-right">
                   <button
                     type="button"
-                    onClick={() => void runLanScan(false)}
-                    disabled={scanningLan}
-                    className="text-[11px] text-[var(--text-dim)] hover:text-white cursor-pointer disabled:opacity-40"
+                    onClick={() => void runLanScan(true)}
+                    className="text-[11px] text-[var(--text-faint)] hover:text-white cursor-pointer"
                   >
-                    刷新
+                    不是这台？扩大范围查找
                   </button>
                 </div>
-                {lanServers.length > 0 ? (
-                  <div className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
-                    {lanServers.map((srv) => {
-                      const active = serverBase.replace(/\/+$/, '') === srv.url.replace(/\/+$/, '');
-                      return (
-                        <button
-                          key={srv.server_id}
-                          type="button"
-                          onClick={() => void applyDiscoveredServer(srv, true)}
-                          className={[
-                            'w-full px-3 py-2 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors cursor-pointer',
-                            active
-                              ? 'bg-[rgba(var(--accent-rgb),0.18)] border-[rgba(var(--ink-rgb),0.55)]'
-                              : 'bg-black/25 border-white/10 hover:bg-white/[0.07]',
-                          ].join(' ')}
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-semibold text-white truncate">{srv.server_name}</span>
-                              {srv.version ? <span className="text-[10px] text-[var(--text-faint)]">v{srv.version}</span> : null}
-                              {srv.sandbox_mode ? (
-                                <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 text-[10px]">沙盒</span>
-                              ) : null}
-                            </div>
-                            <div className="text-[10px] text-[var(--text-dim)] font-mono truncate">{srv.url}</div>
-                          </div>
-                          <div className="shrink-0 text-right">
-                            <span className="text-[10px] text-emerald-300 tabular-nums">{srv.latency_ms}ms</span>
-                            <div className="text-[9px] text-[var(--text-faint)]">
-                              {srv.via === 'udp' ? 'UDP 广播' : srv.via === 'http-subnet' ? '网段探测' : '直连'}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
+              ) : null}
+            </div>
+
+            {/* 手动输入服务器地址（默认折叠，搜不到时自动展开） */}
+            <div className="pt-2 border-t border-[var(--stroke)] space-y-3">
+              <button
+                type="button"
+                onClick={() => setManualAddrOpen((v) => !v)}
+                className="w-full flex items-center justify-between text-xs font-medium text-[var(--text-dim)] hover:text-white cursor-pointer"
+              >
+                <span>手动输入服务器地址</span>
+                <span className="text-[11px] text-[var(--ink)]">{manualAddrOpen ? '收起' : '展开'}</span>
+              </button>
+
+              {manualAddrOpen ? (
+                <form onSubmit={(e) => void handleManualServerConnect(e)} className="space-y-3">
+                  <div>
+                    <label className="block text-[11px] text-[var(--text-dim)] mb-1">服务器地址</label>
+                    <input
+                      value={serverBase}
+                      onChange={(e) => setServerBase(e.target.value)}
+                      placeholder="例如 http://192.168.1.10:8780"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
+                    />
                   </div>
-                ) : null}
+
+                  {wanFieldOpen ? (
+                    <div>
+                      <label className="block text-[11px] text-[var(--text-dim)] mb-1">
+                        外网备用地址（可选，出门在外自动切换）
+                      </label>
+                      <input
+                        value={wanBase}
+                        onChange={(e) => setWanBase(e.target.value)}
+                        placeholder="https://avera.example.com"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
+                      />
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setWanFieldOpen(true)}
+                      className="text-[11px] text-[var(--text-faint)] hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      + 添加外网备用地址（出门在外也能自动连回家）
+                    </button>
+                  )}
+
+                  <PrimaryCta size="md" type="submit" disabled={connecting} className="w-full justify-center">
+                    {connecting ? '正在连接…' : '连接服务器'}
+                  </PrimaryCta>
+                </form>
+              ) : null}
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-[var(--stroke)] text-[11px]">
+              <button
+                type="button"
+                onClick={() => setStep('login')}
+                className="text-[var(--text-dim)] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" /> 返回登录
+              </button>
+              <button
+                type="button"
+                onClick={enterDemoMode}
+                className="text-[var(--text-faint)] hover:text-white cursor-pointer"
+              >
+                先离线预览界面
+              </button>
+            </div>
+          </div>
+        ) : step === 'qr' ? (
+          /* =================================================================
+           * Step 3：手机扫码 / 6位短码登录
+           * ================================================================= */
+          <div className="space-y-5 text-center py-1" data-testid="login-step-qr">
+            <div className="p-6 rounded-2xl bg-white/[0.04] border border-[var(--stroke-hi)] flex flex-col items-center gap-3">
+              <QrCode className="w-12 h-12 text-[var(--ink)]" />
+              <div className="text-3xl font-bold tracking-[0.3em] text-white font-mono">
+                {qrCode || '------'}
+              </div>
+              <div className="text-xs text-[var(--text-dim)] leading-relaxed">
+                {qrMsg || '在手机端 AVera 扫码或输入上方 6 位短码确认即可登录'}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-center gap-2">
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  setQrCode('');
+                  void startQrSession();
+                }}
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> 刷新短码
+              </GlassCapsule>
+              {qrStatus === 'error' && isDesktop ? (
+                <GlassCapsule size="sm" onClick={() => setStep('server')}>
+                  切换服务器
+                </GlassCapsule>
+              ) : null}
+            </div>
+
+            <div className="pt-2 border-t border-[var(--stroke)] flex justify-center">
+              <button
+                type="button"
+                onClick={() => setStep('login')}
+                className="text-xs text-[var(--text-dim)] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" /> 返回账号密码登录
+              </button>
+            </div>
+          </div>
+        ) : (
+          /* =================================================================
+           * Step 2：登录账号（Emby 成员头像直选 + 密码，零多余干扰）
+           * ================================================================= */
+          <form onSubmit={(e) => void handlePasswordSubmit(e)} className="space-y-4 text-xs" data-testid="login-step-password">
+            {/* 桌面端顶部极简当前服务器条（一眼知道连的是哪台，点一下切换） */}
+            {isDesktop ? (
+              <div className="px-3.5 py-2.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      connectionError ? 'bg-amber-400' : 'bg-emerald-400'
+                    }`}
+                  />
+                  <span className="text-white font-medium truncate">
+                    {activeServerName || serverBase.replace(/^https?:\/\//, '')}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStep('server')}
+                  className="text-[11px] text-[var(--ink)] hover:underline shrink-0 cursor-pointer"
+                >
+                  切换服务器
+                </button>
               </div>
             ) : null}
-            {/* Emby 级零登录用户头像选择器（仅展示局域网非隐藏且启用账号，随时可切换手动输入隐藏账号） */}
-            {!setupRequired && publicUsers.length > 0 && !manualUserInput ? (
+
+            {/* Emby 成员头像墙 OR 手动输入用户名 */}
+            {showAvatarPicker ? (
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-[var(--text-dim)]">选择要登录的成员</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setManualUserInput(true);
-                      setUsername('');
-                    }}
-                    className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
-                  >
-                    手动输入其他账号
-                  </button>
-                </div>
-                <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-40 overflow-y-auto pr-0.5">
+                <div className="grid grid-cols-3 gap-2.5 max-h-44 overflow-y-auto pr-0.5">
                   {publicUsers.map((u) => {
                     const selected = username === u.username;
                     const label = u.display_name || u.username;
@@ -1005,17 +1226,17 @@ const ConnectServerModal: React.FC = () => {
                           window.setTimeout(() => passwordInputRef.current?.focus(), 20);
                         }}
                         className={[
-                          'flex flex-col items-center gap-1.5 p-2.5 rounded-2xl border transition-all cursor-pointer',
+                          'flex flex-col items-center gap-2 p-3 rounded-2xl border transition-all cursor-pointer',
                           selected
-                            ? 'bg-[rgba(var(--accent-rgb),0.18)] border-[rgba(var(--ink-rgb),0.65)] shadow-lg'
-                            : 'bg-white/[0.04] border-white/10 hover:bg-white/[0.08]',
+                            ? 'bg-[rgba(var(--accent-rgb),0.18)] border-[rgba(var(--ink-rgb),0.7)] shadow-lg'
+                            : 'bg-white/[0.03] border-white/10 hover:bg-white/[0.07]',
                         ].join(' ')}
                       >
                         <div
                           className={[
-                            'w-12 h-12 rounded-full overflow-hidden flex items-center justify-center text-base font-bold border-2 transition-all',
+                            'w-14 h-14 rounded-full overflow-hidden flex items-center justify-center text-lg font-bold border-2 transition-all',
                             selected
-                              ? 'border-[var(--ink)] bg-[var(--accent)] text-[var(--on-accent)]'
+                              ? 'border-[var(--ink)] bg-[var(--accent)] text-[var(--on-accent)] scale-105'
                               : 'border-white/15 bg-white/[0.08] text-white',
                           ].join(' ')}
                         >
@@ -1029,15 +1250,27 @@ const ConnectServerModal: React.FC = () => {
                             <span>{initial}</span>
                           )}
                         </div>
-                        <span className="text-xs font-medium text-white truncate max-w-full">{label}</span>
+                        <span className="text-xs font-semibold text-white truncate max-w-full">{label}</span>
                       </button>
                     );
                   })}
                 </div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualUserInput(true);
+                      setUsername('');
+                    }}
+                    className="text-[11px] text-[var(--text-dim)] hover:text-[var(--ink)] cursor-pointer"
+                  >
+                    手动输入其他账号
+                  </button>
+                </div>
               </div>
             ) : (
-              <div>
-                <div className="flex items-center justify-between gap-2 mb-1">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
                   <label className="text-[var(--text-dim)]">用户名</label>
                   {!setupRequired && publicUsers.length > 0 ? (
                     <button
@@ -1053,15 +1286,15 @@ const ConnectServerModal: React.FC = () => {
                   ) : null}
                 </div>
                 {!setupRequired && publicUsersHiddenReason === 'wan_auto_hidden' ? (
-                  <div className="mb-2 px-3 py-1.5 rounded-xl bg-white/[0.04] border border-white/10 text-[11px] text-[var(--text-dim)]">
-                    当前为公网访问，已自动隐藏成员头像列表，请直接输入账号登录。
+                  <div className="px-3 py-1.5 rounded-xl bg-white/[0.04] border border-white/10 text-[11px] text-[var(--text-dim)]">
+                    公网访问已自动隐藏成员列表，请手动输入账号登录。
                   </div>
                 ) : !setupRequired && publicUsersHiddenReason === 'globally_hidden' ? (
-                  <div className="mb-2 px-3 py-1.5 rounded-xl bg-white/[0.04] border border-white/10 text-[11px] text-[var(--text-dim)]">
-                    管理员已关闭头像选择，请手动输入账号密码。
+                  <div className="px-3 py-1.5 rounded-xl bg-white/[0.04] border border-white/10 text-[11px] text-[var(--text-dim)]">
+                    管理员已关闭头像选择，请手动输入账号。
                   </div>
                 ) : loadingUsers ? (
-                  <div className="mb-1.5 text-[10px] text-[var(--text-faint)]">正在获取成员列表…</div>
+                  <div className="text-[11px] text-[var(--text-faint)]">正在加载成员…</div>
                 ) : null}
                 <input
                   autoFocus
@@ -1072,10 +1305,12 @@ const ConnectServerModal: React.FC = () => {
                 />
               </div>
             )}
+
+            {/* 密码框 */}
             <div>
-              <label className="block text-[var(--text-dim)] mb-1">
-                {!setupRequired && publicUsers.length > 0 && !manualUserInput
-                  ? `密码（正在登录 ${publicUsers.find((u) => u.username === username)?.display_name || username}）`
+              <label className="block text-[var(--text-dim)] mb-1.5">
+                {showAvatarPicker
+                  ? `密码 · ${selectedPublicUser?.display_name || username}`
                   : '密码（至少 6 位）'}
               </label>
               <input
@@ -1087,184 +1322,58 @@ const ConnectServerModal: React.FC = () => {
                 className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
               />
             </div>
+
             {connectionError ? (
-              <div className="p-3 rounded-xl bg-[rgba(255,90,90,0.12)] border border-[rgba(255,90,90,0.3)] text-xs text-[var(--danger)]">
-                {connectionError}
+              <div className="p-3 rounded-xl bg-[rgba(255,90,90,0.12)] border border-[rgba(255,90,90,0.3)] text-xs text-[var(--danger)] flex items-center justify-between gap-2">
+                <span>{connectionError}</span>
+                {isDesktop ? (
+                  <button
+                    type="button"
+                    onClick={() => setStep('server')}
+                    className="underline shrink-0 text-white cursor-pointer"
+                  >
+                    切换服务器
+                  </button>
+                ) : null}
               </div>
             ) : null}
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--stroke)]">
-              <GlassCapsule size="sm" onClick={enterDemoMode}>
+
+            {/* 唯一醒目主按钮 */}
+            <PrimaryCta
+              size="md"
+              type="submit"
+              disabled={connecting || !username.trim() || password.length < 6}
+              className="w-full justify-center"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              {connecting ? '正在验证…' : setupRequired ? '创建管理员并进入' : '安全登录'}
+            </PrimaryCta>
+
+            {/* 底部极简次级操作行 */}
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--stroke)] text-[11px]">
+              {!setupRequired ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQrCode('');
+                    setStep('qr');
+                  }}
+                  className="text-[var(--text-dim)] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <QrCode className="w-3.5 h-3.5 text-[var(--ink)]" /> 手机扫码登录
+                </button>
+              ) : (
+                <span />
+              )}
+              <button
+                type="button"
+                onClick={enterDemoMode}
+                className="text-[var(--text-faint)] hover:text-white cursor-pointer"
+              >
                 离线预览 UI
-              </GlassCapsule>
-              <PrimaryCta size="sm" type="submit" disabled={connecting || password.length < 6}>
-                <ShieldCheck className="w-3.5 h-3.5" />
-                {connecting ? '验证中…' : setupRequired ? '创建管理员并进入' : '安全登录'}
-              </PrimaryCta>
+              </button>
             </div>
           </form>
-        ) : authTab === 'qr' ? (
-          <div className="space-y-4 text-center py-2">
-            <div className="inline-flex flex-col items-center gap-2 px-8 py-5 rounded-2xl bg-white/[0.04] border border-[var(--stroke-hi)]">
-              <QrCode className="w-14 h-14 text-[var(--ink)]" />
-              <div className="text-3xl font-bold tracking-[0.28em] text-white font-mono">
-                {qrCode || '------'}
-              </div>
-              <div className="text-[11px] text-[var(--text-dim)]">{qrMsg || '请使用已登录的 AVera 手机端扫码或输入上方 6 位短码确认'}</div>
-            </div>
-            <div className="flex justify-center gap-2">
-              <GlassCapsule
-                size="sm"
-                onClick={() => {
-                  setQrCode('');
-                  void startQrSession();
-                }}
-              >
-                <RefreshCw className="w-3.5 h-3.5" /> 刷新配对码
-              </GlassCapsule>
-              {qrStatus === 'error' ? (
-                <GlassCapsule size="sm" onClick={() => setAuthTab('network')}>
-                  检查服务地址
-                </GlassCapsule>
-              ) : null}
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-3 text-xs">
-            <div className="flex gap-2">
-              <GlassCapsule
-                size="sm"
-                active={mode === 'proxy'}
-                onClick={() => {
-                  setMode('proxy');
-                  setServerBase('.');
-                }}
-              >
-                Web 同源相对路径 (./api/v1)
-              </GlassCapsule>
-              <GlassCapsule
-                size="sm"
-                active={mode === 'direct'}
-                onClick={() => {
-                  setMode('direct');
-                  if (serverBase === '.') setServerBase('http://127.0.0.1:8780');
-                }}
-              >
-                Desktop / 直连双线
-              </GlassCapsule>
-            </div>
-            {mode === 'direct' ? (
-              <>
-                {/* 零配置局域网服务器嗅探区 */}
-                <div className="p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="font-semibold text-white flex items-center gap-1.5">
-                      <Radar className={`w-4 h-4 text-[var(--ink)] ${scanningLan ? 'animate-spin' : ''}`} />
-                      局域网服务器嗅探
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <GlassCapsule size="sm" disabled={scanningLan} onClick={() => void runLanScan(false)}>
-                        <RefreshCw className={`w-3 h-3 ${scanningLan ? 'animate-spin' : ''}`} />
-                        {scanningLan ? '嗅探中…' : '快速嗅探'}
-                      </GlassCapsule>
-                      {isDesktop ? (
-                        <GlassCapsule size="sm" disabled={scanningLan} onClick={() => void runLanScan(true)}>
-                          深度扫 /24 网段
-                        </GlassCapsule>
-                      ) : null}
-                    </div>
-                  </div>
-                  {lanServers.length === 0 ? (
-                    <div className="text-[11px] text-[var(--text-faint)]">
-                      {scanningLan
-                        ? '正在并发发送 UDP 8781 广播与网段探测…'
-                        : lanScannedOnce
-                          ? '未扫到局域网服务（如 Docker bridge 未映射 UDP 8781，可点「深度扫 /24 网段」或在下方手填地址）。'
-                          : '点击「快速嗅探」自动发现同一局域网中的 AVera 服务器，零手输点选即连。'}
-                    </div>
-                  ) : (
-                    <div className="space-y-1.5 max-h-44 overflow-y-auto">
-                      {lanServers.map((srv) => {
-                        const active = serverBase.replace(/\/+$/, '') === srv.url.replace(/\/+$/, '');
-                        return (
-                          <button
-                            key={srv.server_id}
-                            type="button"
-                            onClick={() => void applyDiscoveredServer(srv, false)}
-                            className={[
-                              'w-full px-3 py-2.5 rounded-xl border text-left flex items-center justify-between gap-2 cursor-pointer transition-colors',
-                              active
-                                ? 'bg-[rgba(var(--accent-rgb),0.18)] border-[rgba(var(--ink-rgb),0.55)]'
-                                : 'bg-black/25 border-white/10 hover:bg-white/[0.08]',
-                            ].join(' ')}
-                          >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="font-bold text-white">{srv.server_name}</span>
-                                {srv.version ? <span className="text-[10px] text-[var(--ink)]">v{srv.version}</span> : null}
-                                {srv.sandbox_mode ? <span className="px-1.5 rounded bg-amber-500/20 text-amber-300 text-[10px]">沙盒</span> : null}
-                                {srv.setup_required ? <span className="px-1.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px]">待初始化</span> : null}
-                                {srv.wan_url ? <span className="px-1.5 rounded bg-sky-500/20 text-sky-300 text-[10px]">含公网地址</span> : null}
-                              </div>
-                              <div className="text-[11px] font-mono text-[var(--text-dim)] truncate mt-0.5">{srv.url}</div>
-                            </div>
-                            <div className="shrink-0 text-right">
-                              <div className="text-[11px] font-semibold text-emerald-300 tabular-nums">{srv.latency_ms}ms</div>
-                              <div className="text-[10px] text-[var(--text-faint)]">
-                                {srv.via === 'udp' ? 'UDP 8781' : srv.via === 'http-subnet' ? '/24 兜底' : 'HTTP'}
-                              </div>
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                <div>
-                  <label className="block text-[var(--text-dim)] mb-1">局域网直连地址（LAN，在家优先毫秒直连）</label>
-                  <input
-                    value={serverBase}
-                    onChange={(e) => setServerBase(e.target.value)}
-                    placeholder="http://127.0.0.1:8780"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[var(--text-dim)] mb-1">公网反代/域名备用地址（WAN，出门自动无感切换；选局域网时不会被覆盖）</label>
-                  <input
-                    value={wanBase}
-                    onChange={(e) => setWanBase(e.target.value)}
-                    placeholder="https://avera.example.com（可选）"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
-                  />
-                </div>
-              </>
-            ) : (
-              <div className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] text-[var(--text-dim)] leading-relaxed">
-                当前采用相对路径 <code className="text-[var(--ink)]">./api/v1/*</code>，天然适配同源 `:8780` 与任意子路径反向代理（如 `/avera/`），零 CORS、零 URL `?token=`。
-              </div>
-            )}
-            <div className="flex justify-end gap-2 pt-2 border-t border-[var(--stroke)]">
-              <PrimaryCta
-                size="sm"
-                disabled={connecting}
-                onClick={async () => {
-                  const ok = await connectServer({
-                    mode,
-                    serverBase: mode === 'proxy' ? '.' : serverBase.trim() || 'http://127.0.0.1:8780',
-                    wanBase: mode === 'proxy' ? '' : wanBase.trim(),
-                    serverId: mode === 'proxy' ? '' : serverId,
-                  });
-                  if (!ok) {
-                    await loadPublicUsers();
-                    setAuthTab('password');
-                  }
-                }}
-              >
-                <Server className="w-3.5 h-3.5" /> {connecting ? '测通中…' : '保存并测通连接'}
-              </PrimaryCta>
-            </div>
-          </div>
         )}
       </div>
     </div>
