@@ -441,6 +441,15 @@ class MediaSlimmerService:
                 f_cur = str(r["fanart_path"] or "").strip()
                 p_new = _resolve_if_local_resource(p_cur) if ("poster" not in locks) else p_cur
                 f_new = _resolve_if_local_resource(f_cur) if ("fanart" not in locks) else f_cur
+                # Even for locked fields, if a prior run already replaced .jpg -> .webp on disk, heal the extension!
+                if "poster" in locks and p_cur and not p_cur.startswith(("http://", "https://")):
+                    sp = Path(p_cur)
+                    if sp.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp") and not sp.is_file() and sp.with_suffix(".webp").is_file():
+                        p_new = str(sp.with_suffix(".webp")).replace("\\", "/")
+                if "fanart" in locks and f_cur and not f_cur.startswith(("http://", "https://")):
+                    sp = Path(f_cur)
+                    if sp.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp") and not sp.is_file() and sp.with_suffix(".webp").is_file():
+                        f_new = str(sp.with_suffix(".webp")).replace("\\", "/")
                 if p_new and p_new != p_cur:
                     updates["poster_path"] = p_new
                 if f_new and f_new != f_cur:
@@ -475,7 +484,17 @@ class MediaSlimmerService:
                     for rr in uconn.execute(f"SELECT {col} FROM {tbl} WHERE {col} != ''").fetchall():
                         v = str(rr[0] or "").strip()
                         if v and not v.startswith(("http://", "https://")):
-                            keep_abs_paths.add(_norm_abs(Path(v)))
+                            vp = Path(v)
+                            keep_abs_paths.add(_norm_abs(vp))
+                            if vp.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp"):
+                                wp = vp.with_suffix(".webp")
+                                if wp.is_file():
+                                    keep_abs_paths.add(_norm_abs(wp))
+                                    if not vp.is_file():
+                                        try:
+                                            uconn.execute(f"UPDATE {tbl} SET {col} = ? WHERE {col} = ?", (str(wp).replace("\\", "/"), v))
+                                        except Exception:
+                                            pass
                 except Exception:
                     pass
 
