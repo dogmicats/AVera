@@ -261,6 +261,7 @@ class MigrationPayload(BaseModel):
     user_db_path: str = ""
     translations_db_path: str = ""
     link_mode: str = "copy"
+    include_resources: bool = True
     path_mappings: list[dict[str, Any]] = Field(default_factory=list)
     media_search_roots: list[str] = Field(default_factory=list)
     async_mode: bool = False
@@ -1898,8 +1899,89 @@ def build_v1_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        """Real-time progress snapshot for async dry-run / full / incremental migration."""
+        """Real-time persistent progress snapshot for dry-run / full / incremental migration."""
         return {"ok": True, "progress": ctx.migration.get_progress()}
+
+    @router.post("/migration/cancel")
+    def migration_cancel(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Safely pause/cancel a running migration at the next checkpoint without losing completed data."""
+        return ctx.migration.cancel_job()
+
+    def _serialize_mig_params(payload: MigrationPayload) -> dict[str, Any]:
+        return {
+            "legacy_dir": payload.legacy_dir,
+            "legacy_user_dir": payload.legacy_user_dir,
+            "legacy_resources_dir": payload.legacy_resources_dir,
+            "user_db_path": payload.user_db_path,
+            "translations_db_path": payload.translations_db_path,
+            "link_mode": payload.link_mode,
+            "include_resources": bool(payload.include_resources),
+            "path_mappings": list(payload.path_mappings or []),
+            "media_search_roots": list(payload.media_search_roots or []),
+        }
+
+    def _start_migration_run(
+        payload: MigrationPayload,
+        admin: AuthPrincipal,
+        ctx: AppContext,
+        *,
+        incremental: bool,
+    ) -> dict[str, Any]:
+        from server.db.migrate_v3 import apply_confirmed_path_mappings
+
+        legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
+        mode = "incremental" if incremental else "full"
+
+        def _exec() -> dict[str, Any]:
+            applied_map = None
+            if payload.path_mappings:
+                applied_map = apply_confirmed_path_mappings(
+                    ctx.db, ctx.path_mapper, payload.path_mappings, remap_existing=False
+                )
+                ctx.reload_path_mappings()
+            res = ctx.migration.migrate(
+                legacy_p,
+                legacy_user_dir=legacy_user_p,
+                legacy_resources_dir=legacy_res_p,
+                user_db_path=user_db_p,
+                translations_db_path=trans_db_p,
+                incremental=incremental,
+                link_mode=payload.link_mode,
+                include_resources=payload.include_resources,
+                user_id=admin.user_id,
+            )
+            if applied_map is not None:
+                res["applied_path_mappings"] = applied_map
+            return res
+
+        if payload.async_mode:
+            return ctx.migration.start_async_job(
+                mode, _exec, request_params=_serialize_mig_params(payload)
+            )
+        return _exec()
+
+    @router.post("/migration/resume")
+    def migration_resume(
+        payload: MigrationPayload | None = None,
+        admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Resume an interrupted/paused migration using its saved parameters (skips already-migrated items/files)."""
+        cur = ctx.migration.get_progress()
+        if cur.get("running"):
+            return {"ok": True, "accepted": True, "already_running": True, "progress": cur}
+        saved = cur.get("request_params") or {}
+        merged = dict(saved)
+        if payload is not None:
+            raw = payload.model_dump(exclude_unset=True)
+            merged.update(raw)
+        merged["async_mode"] = True
+        eff = MigrationPayload(**merged)
+        is_inc = cur.get("mode") == "incremental"
+        return _start_migration_run(eff, admin, ctx, incremental=is_inc)
 
     @router.post("/migration/verify-media-path")
     def migration_verify_media_path(
@@ -1935,10 +2017,9 @@ def build_v1_router() -> APIRouter:
             )
 
         if payload.async_mode:
-            started = ctx.migration.start_async_job("dry_run", _exec)
-            if not started.get("ok"):
-                raise HTTPException(status_code=409, detail="已有搬家检查或迁移任务正在运行，请等待当前进度完成。")
-            return started
+            return ctx.migration.start_async_job(
+                "dry_run", _exec, request_params=_serialize_mig_params(payload)
+            )
         return _exec()
 
     @router.post("/migration/run")
@@ -1947,35 +2028,7 @@ def build_v1_router() -> APIRouter:
         admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        from server.db.migrate_v3 import apply_confirmed_path_mappings
-
-        legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
-
-        def _exec() -> dict[str, Any]:
-            applied_map = None
-            if payload.path_mappings:
-                applied_map = apply_confirmed_path_mappings(ctx.db, ctx.path_mapper, payload.path_mappings, remap_existing=False)
-                ctx.reload_path_mappings()
-            res = ctx.migration.migrate(
-                legacy_p,
-                legacy_user_dir=legacy_user_p,
-                legacy_resources_dir=legacy_res_p,
-                user_db_path=user_db_p,
-                translations_db_path=trans_db_p,
-                incremental=False,
-                link_mode=payload.link_mode,
-                user_id=admin.user_id,
-            )
-            if applied_map is not None:
-                res["applied_path_mappings"] = applied_map
-            return res
-
-        if payload.async_mode:
-            started = ctx.migration.start_async_job("full", _exec)
-            if not started.get("ok"):
-                raise HTTPException(status_code=409, detail="已有搬家检查或迁移任务正在运行，请等待当前进度完成。")
-            return started
-        return _exec()
+        return _start_migration_run(payload, admin, ctx, incremental=False)
 
     @router.post("/migration/incremental")
     def migration_incremental(
@@ -1983,31 +2036,7 @@ def build_v1_router() -> APIRouter:
         admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        from server.db.migrate_v3 import apply_confirmed_path_mappings
-
-        legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
-
-        def _exec() -> dict[str, Any]:
-            if payload.path_mappings:
-                apply_confirmed_path_mappings(ctx.db, ctx.path_mapper, payload.path_mappings, remap_existing=False)
-                ctx.reload_path_mappings()
-            return ctx.migration.migrate(
-                legacy_p,
-                legacy_user_dir=legacy_user_p,
-                legacy_resources_dir=legacy_res_p,
-                user_db_path=user_db_p,
-                translations_db_path=trans_db_p,
-                incremental=True,
-                link_mode=payload.link_mode,
-                user_id=admin.user_id,
-            )
-
-        if payload.async_mode:
-            started = ctx.migration.start_async_job("incremental", _exec)
-            if not started.get("ok"):
-                raise HTTPException(status_code=409, detail="已有搬家检查或迁移任务正在运行，请等待当前进度完成。")
-            return started
-        return _exec()
+        return _start_migration_run(payload, admin, ctx, incremental=True)
 
     # --- Backup, Portable Restore & Housekeeping (Admin) ---
 

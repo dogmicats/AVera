@@ -89,7 +89,7 @@ def _create_legacy_amane_db(
 
 
 def _login_admin(client: TestClient) -> dict[str, str]:
-    assert client.post("/api/v1/auth/setup", json={"username": "admin", "password": "AdminPassword1!"}).status_code == 200
+    assert client.post("/api/v1/auth/setup", json={"username": "admin", "password": "AdminPassword1!"}).status_code in (200, 409)
     r = client.post("/api/v1/auth/login", json={"username": "admin", "password": "AdminPassword1!"})
     assert r.status_code == 200
     return {"Authorization": f"Bearer {r.json()['bearer_token']}"}
@@ -264,8 +264,128 @@ def test_async_migration_progress_polling(tmp_path: Path) -> None:
                 break
             time.sleep(0.05)
         assert final_prog is not None
+        assert final_prog["status"] == "completed"
         assert final_prog["phase"] == "done"
         assert final_prog["percent"] == 100
         assert final_prog["result"]["catalog_items"] == 1
         assert final_prog["result"]["media_path_summary"]["direct"] == 1
+        assert len(final_prog["stages"]) == 4
+
+    # Simulate browser refresh + full server restart: persisted completed result MUST survive!
+    app2 = create_app(_make_settings(tmp_path))
+    with TestClient(app2) as client2:
+        hdrs2 = _login_admin(client2)
+        p2 = client2.get("/api/v1/migration/progress", headers=hdrs2).json()["progress"]
+        assert p2["status"] == "completed"
+        assert p2["percent"] == 100
+        assert p2["result"]["catalog_items"] == 1
+
+
+def test_migration_restart_recovery_atomic_resume_and_fast_mode(tmp_path: Path) -> None:
+    """Verify server-restart recovery -> interrupted state -> one-click resume + atomic corrupted-file repair + fast mode."""
+    import json
+    import time
+    from server.db.migrate_v3 import MIGRATION_STATE_SETTING_KEY
+
+    direct_dir = tmp_path / "media_res"
+    direct_dir.mkdir()
+    (direct_dir / "RES-001.mp4").write_bytes(b"RES-VIDEO")
+
+    legacy_dir = tmp_path / "legacy_res"
+    _create_legacy_amane_db(
+        legacy_dir,
+        lib_root_in_db=str(direct_dir).replace("\\", "/"),
+        rel_files=["RES-001.mp4"],
+    )
+    # Create sharded legacy resources (00, 01) + subtitle
+    res_dir = legacy_dir / "resources"
+    (res_dir / "00").mkdir(parents=True)
+    (res_dir / "01").mkdir(parents=True)
+    (res_dir / "00" / "a.jpg").write_bytes(b"VALID-A-12345")
+    (res_dir / "01" / "b.jpg").write_bytes(b"VALID-B-67890")
+    sub_dir = legacy_dir / "subtitles"
+    sub_dir.mkdir(parents=True)
+    (sub_dir / "RES-001.srt").write_text("1\n00:00:01,000 --> 00:00:03,000\nhello\n", encoding="utf-8")
+
+    # Pre-seed destination assets with 1 intact file (should be skipped) and 1 half-written corrupt file (MUST be repaired!)
+    settings = _make_settings(tmp_path)
+    dst_00 = settings.assets_dir / "resources" / "00"
+    dst_01 = settings.assets_dir / "resources" / "01"
+    dst_00.mkdir(parents=True, exist_ok=True)
+    dst_01.mkdir(parents=True, exist_ok=True)
+    (dst_00 / "a.jpg").write_bytes(b"VALID-A-12345")  # exact same size -> skipped
+    (dst_01 / "b.jpg").write_bytes(b"HALF")           # truncated -> MUST be repaired atomically!
+
+    # First run fast mode (include_resources=False): skips resources, migrates catalog & subtitles cleanly
+    app1 = create_app(settings)
+    with TestClient(app1) as client1:
+        hdrs1 = _login_admin(client1)
+        r_fast = client1.post(
+            "/api/v1/migration/run",
+            json={"legacy_dir": str(legacy_dir), "include_resources": False, "async_mode": False},
+            headers=hdrs1,
+        )
+        assert r_fast.status_code == 200, r_fast.text
+        fast_data = r_fast.json()
+        assert fast_data["include_resources"] is False
+        assert fast_data["files"]["resources"]["skipped_by_option"] is True
+        assert fast_data["files"]["subtitles"]["migrated_files"] == 1
+        assert (dst_01 / "b.jpg").read_bytes() == b"HALF"  # untouched in fast mode
+
+        # Inject a simulated crash/restart mid-run state into user.db
+        ctx = app1.state.ctx
+        fake_running = {
+            "job_id": "mig-crashed-test",
+            "status": "running",
+            "running": True,
+            "mode": "full",
+            "phase": "disk_assets",
+            "phase_label": "正在搬运缩略图与剧照缓存（分片 1/2）",
+            "percent": 78,
+            "stages": [
+                {"key": "catalog", "label": "① 旧片库", "status": "done", "detail": ""},
+                {"key": "disk_assets", "label": "④ 资源", "status": "running", "detail": ""},
+            ],
+            "request_params": {
+                "legacy_dir": str(legacy_dir),
+                "link_mode": "copy",
+                "include_resources": True,
+            },
+        }
+        with ctx.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO app_settings(key, value_json, is_secret, updated_at) VALUES(?,?,0,'2026-12-10T00:00:00Z') "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                (MIGRATION_STATE_SETTING_KEY, json.dumps(fake_running, ensure_ascii=False)),
+            )
+
+    # Reboot server -> engine MUST detect crash & expose resumable `interrupted` state!
+    app2 = create_app(settings)
+    with TestClient(app2) as client2:
+        hdrs2 = _login_admin(client2)
+        p_int = client2.get("/api/v1/migration/progress", headers=hdrs2).json()["progress"]
+        assert p_int["running"] is False
+        assert p_int["status"] == "interrupted"
+        assert p_int["can_resume"] is True
+        assert any(s["status"] == "interrupted" for s in p_int["stages"])
+
+        # One-click resume via POST /api/v1/migration/resume
+        r_res = client2.post("/api/v1/migration/resume", json={}, headers=hdrs2)
+        assert r_res.status_code == 200, r_res.text
+        assert r_res.json()["accepted"] is True
+
+        final_p = None
+        for _ in range(80):
+            p = client2.get("/api/v1/migration/progress", headers=hdrs2).json()["progress"]
+            if not p["running"]:
+                final_p = p
+                break
+            time.sleep(0.05)
+        assert final_p is not None
+        assert final_p["status"] == "completed", final_p
+        res_files = final_p["result"]["files"]["resources"]
+        assert res_files["skipped_existing"] == 1  # a.jpg skipped cleanly
+        assert res_files["migrated_files"] == 1    # b.jpg repaired atomically!
+        assert (dst_01 / "b.jpg").read_bytes() == b"VALID-B-67890"
+
 

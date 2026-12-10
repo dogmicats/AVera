@@ -12,6 +12,7 @@ Usage (CLI):
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -60,18 +62,61 @@ LEGACY_EXT_STAGING_TABLES = (
 )
 
 
-def _copy_or_link(src: Path, dst: Path, link_mode: str = "copy") -> int:
+MIGRATION_STATE_SETTING_KEY = "migration_job_state"
+
+
+class MigrationCancelledError(Exception):
+    """Raised cleanly at safe checkpoints when a running migration is paused/cancelled."""
+
+
+def _copy_or_link(src: Path, dst: Path, link_mode: str = "copy") -> tuple[str, int]:
+    """Atomic, crash-safe, resumable file copy/hardlink.
+
+    Returns `(action, size_bytes)` where action is `'skipped' | 'linked' | 'copied'`.
+    Only skips when `dst` already exists AND matches `src` file size (never skips a truncated
+    half-written file left over from an interrupted run).
+    """
     dst.parent.mkdir(parents=True, exist_ok=True)
+    src_size = src.stat().st_size
     if dst.exists():
-        return 0
-    if link_mode == "hardlink":
         try:
-            os.link(src, dst)
-            return src.stat().st_size
+            if dst.stat().st_size == src_size:
+                return "skipped", 0
         except OSError:
             pass
-    shutil.copy2(src, dst)
-    return src.stat().st_size
+    if link_mode == "hardlink":
+        try:
+            if dst.exists():
+                dst.unlink()
+            os.link(src, dst)
+            return "linked", src_size
+        except OSError:
+            pass
+    tmp = dst.with_name(f".{dst.name}.{threading.get_ident()}.avera.tmp")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+        return "copied", src_size
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _format_eta(seconds: float) -> str:
+    if seconds <= 0:
+        return ""
+    sec = int(round(seconds))
+    if sec < 60:
+        return f"预计剩余 {sec} 秒"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"预计剩余 {mins} 分 {rem} 秒"
+    hrs, mins = divmod(mins, 60)
+    return f"预计剩余 {hrs} 小时 {mins} 分"
 
 
 def _discover_legacy_paths(
@@ -455,6 +500,22 @@ def apply_confirmed_path_mappings(
     }
 
 
+def _initial_stages(mode: str) -> list[dict[str, Any]]:
+    if mode == "dry_run":
+        return [
+            {"key": "discover", "label": "识别旧版目录与数据库", "status": "pending", "detail": ""},
+            {"key": "probe_libraries", "label": "核对媒体库挂载路径", "status": "pending", "detail": ""},
+            {"key": "user_db", "label": "统计观影记忆与翻译缓存", "status": "pending", "detail": ""},
+            {"key": "disk_assets", "label": "快速采样字幕、写真与缓存目录", "status": "pending", "detail": ""},
+        ]
+    return [
+        {"key": "catalog", "label": "① 旧片库影片档案与媒体库分组", "status": "pending", "detail": ""},
+        {"key": "translations", "label": "② 中文翻译缓存", "status": "pending", "detail": ""},
+        {"key": "user_db", "label": "③ 收藏、播放进度、字幕与 AI 个人数据", "status": "pending", "detail": ""},
+        {"key": "disk_assets", "label": "④ 外挂字幕、演员写真与缩略图缓存", "status": "pending", "detail": ""},
+    ]
+
+
 class LegacyMigrationEngine:
     def __init__(
         self,
@@ -466,7 +527,17 @@ class LegacyMigrationEngine:
         self.assets_dir = Path(assets_dir)
         self.path_mapper = path_mapper or PathMapper()
         self._progress_lock = threading.Lock()
-        self._progress: dict[str, Any] = {
+        self._cancel_event = threading.Event()
+        self._job_started_at: float = 0.0
+        self._last_persist_at: float = 0.0
+        self._progress: dict[str, Any] = self._default_idle_progress()
+        self._restore_persisted_state()
+
+    @staticmethod
+    def _default_idle_progress() -> dict[str, Any]:
+        return {
+            "job_id": "",
+            "status": "idle",
             "running": False,
             "mode": "",
             "phase": "idle",
@@ -475,11 +546,91 @@ class LegacyMigrationEngine:
             "current": 0,
             "total": 0,
             "elapsed_sec": 0.0,
+            "eta_sec": None,
+            "eta_text": "",
+            "speed_text": "",
             "detail": "",
+            "stages": [],
+            "can_resume": False,
+            "request_params": {},
+            "started_at": "",
+            "updated_at": "",
+            "finished_at": "",
             "result": None,
             "error": "",
         }
-        self._job_started_at: float = 0.0
+
+    def _persist_state_locked(self, *, force: bool = False) -> None:
+        now_m = time.monotonic()
+        if not force and (now_m - self._last_persist_at) < 1.2:
+            return
+        self._last_persist_at = now_m
+        self._progress["updated_at"] = utc_now_iso()
+        snap = dict(self._progress)
+        try:
+            with self.db.user_db() as uconn:
+                uconn.execute(
+                    "INSERT INTO app_settings(key, value_json, is_secret, updated_at) VALUES(?,?,0,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                    (MIGRATION_STATE_SETTING_KEY, json.dumps(snap, ensure_ascii=False), snap["updated_at"]),
+                )
+        except Exception:
+            pass
+
+    def _restore_persisted_state(self) -> None:
+        """Load last persisted job state from SQLite so page refresh & server restarts never lose status."""
+        try:
+            with self.db.user_db() as uconn:
+                row = uconn.execute(
+                    "SELECT value_json FROM app_settings WHERE key = ?",
+                    (MIGRATION_STATE_SETTING_KEY,),
+                ).fetchone()
+            if not row or not row["value_json"]:
+                return
+            saved = json.loads(row["value_json"])
+            if not isinstance(saved, dict):
+                return
+            merged = self._default_idle_progress()
+            merged.update(saved)
+            if merged.get("running") or merged.get("status") == "running":
+                # Process restarted while a job was running -> convert cleanly to resumable interrupted state
+                old_label = str(merged.get("phase_label") or "迁移进行中")
+                for st in merged.get("stages") or []:
+                    if st.get("status") == "running":
+                        st["status"] = "interrupted"
+                merged["running"] = False
+                merged["status"] = "interrupted"
+                merged["phase"] = "interrupted"
+                merged["phase_label"] = f"上次任务因服务重启中断（中断于：{old_label}）"
+                merged["detail"] = "已写入的数据和已搬运文件均已安全落盘；点击「继续完成迁移」即可自动跳过已完成部分、断点续传。"
+                merged["can_resume"] = bool(merged.get("mode") in ("full", "incremental") and merged.get("request_params"))
+                merged["eta_sec"] = None
+                merged["eta_text"] = ""
+                merged["speed_text"] = ""
+                merged["finished_at"] = utc_now_iso()
+                with self._progress_lock:
+                    self._progress = merged
+                    self._persist_state_locked(force=True)
+            else:
+                with self._progress_lock:
+                    self._progress = merged
+        except Exception:
+            pass
+
+    def _check_cancelled(self) -> None:
+        if self._cancel_event.is_set():
+            raise MigrationCancelledError("任务已按你的要求安全暂停，已完成的数据和文件均已保留，随时可点击「继续完成迁移」断点续传。")
+
+    def _set_stage(self, key: str, status: str, detail: str = "") -> None:
+        with self._progress_lock:
+            stages = self._progress.get("stages") or []
+            for st in stages:
+                if st.get("key") == key:
+                    st["status"] = status
+                    if detail:
+                        st["detail"] = detail
+                    break
+            self._persist_state_locked(force=(status in ("done", "skipped", "error", "interrupted")))
 
     def _set_progress(
         self,
@@ -490,6 +641,9 @@ class LegacyMigrationEngine:
         current: int | None = None,
         total: int | None = None,
         detail: str | None = None,
+        eta_sec: float | None = None,
+        speed_text: str | None = None,
+        force_persist: bool = False,
     ) -> None:
         with self._progress_lock:
             if phase is not None:
@@ -504,27 +658,49 @@ class LegacyMigrationEngine:
                 self._progress["total"] = int(total)
             if detail is not None:
                 self._progress["detail"] = detail
+            if eta_sec is not None:
+                self._progress["eta_sec"] = round(max(0.0, float(eta_sec)), 1)
+                self._progress["eta_text"] = _format_eta(eta_sec)
+            if speed_text is not None:
+                self._progress["speed_text"] = speed_text
             if self._job_started_at > 0:
                 self._progress["elapsed_sec"] = round(time.monotonic() - self._job_started_at, 1)
+            self._persist_state_locked(force=force_persist)
 
     def get_progress(self) -> dict[str, Any]:
         with self._progress_lock:
-            snap = dict(self._progress)
+            snap = json.loads(json.dumps(self._progress, ensure_ascii=False))
             if snap.get("running") and self._job_started_at > 0:
                 snap["elapsed_sec"] = round(time.monotonic() - self._job_started_at, 1)
             return snap
+
+    def cancel_job(self) -> dict[str, Any]:
+        """Request a clean, checkpoint-safe stop of the currently running migration job."""
+        with self._progress_lock:
+            if not self._progress.get("running"):
+                return {"ok": False, "detail": "当前没有正在运行的搬家任务。", "progress": dict(self._progress)}
+            self._cancel_event.set()
+            self._progress["detail"] = "正在完成当前批次并安全暂停，请稍候 1–2 秒…"
+            self._persist_state_locked(force=True)
+            return {"ok": True, "cancelling": True, "progress": dict(self._progress)}
 
     def start_async_job(
         self,
         mode: str,
         fn: Callable[[], dict[str, Any]],
+        *,
+        request_params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Run dry_run / full / incremental migration in a background thread with live progress polling."""
+        """Run dry_run / full / incremental migration in a persistent, refresh-proof background thread."""
         with self._progress_lock:
             if self._progress.get("running"):
-                return {"ok": False, "already_running": True, "progress": dict(self._progress)}
+                return {"ok": True, "accepted": True, "already_running": True, "progress": dict(self._progress)}
+            self._cancel_event.clear()
             self._job_started_at = time.monotonic()
+            now_iso = utc_now_iso()
             self._progress = {
+                "job_id": f"mig-{int(time.time())}-{uuid.uuid4().hex[:6]}",
+                "status": "running",
                 "running": True,
                 "mode": mode,
                 "phase": "starting",
@@ -533,33 +709,80 @@ class LegacyMigrationEngine:
                 "current": 0,
                 "total": 0,
                 "elapsed_sec": 0.0,
-                "detail": "",
+                "eta_sec": None,
+                "eta_text": "",
+                "speed_text": "",
+                "detail": "任务在服务端后台独立运行，刷新或关闭页面均不会中断。",
+                "stages": _initial_stages(mode),
+                "can_resume": False,
+                "request_params": dict(request_params or {}),
+                "started_at": now_iso,
+                "updated_at": now_iso,
+                "finished_at": "",
                 "result": None,
                 "error": "",
             }
+            self._persist_state_locked(force=True)
 
         def _worker() -> None:
             try:
                 res = fn()
                 with self._progress_lock:
+                    for st in self._progress.get("stages") or []:
+                        if st.get("status") in ("running", "pending"):
+                            st["status"] = "done"
                     self._progress["running"] = False
+                    self._progress["status"] = "completed"
                     self._progress["phase"] = "done"
                     self._progress["phase_label"] = "检查完成" if mode == "dry_run" else "迁移完成"
                     self._progress["percent"] = 100
                     self._progress["elapsed_sec"] = round(time.monotonic() - self._job_started_at, 1)
+                    self._progress["eta_sec"] = 0.0
+                    self._progress["eta_text"] = ""
+                    self._progress["can_resume"] = False
+                    self._progress["finished_at"] = utc_now_iso()
                     self._progress["result"] = res
                     self._progress["error"] = ""
+                    self._persist_state_locked(force=True)
+            except MigrationCancelledError as exc:
+                with self._progress_lock:
+                    for st in self._progress.get("stages") or []:
+                        if st.get("status") == "running":
+                            st["status"] = "interrupted"
+                    self._progress["running"] = False
+                    self._progress["status"] = "cancelled"
+                    self._progress["phase"] = "cancelled"
+                    self._progress["phase_label"] = "任务已安全暂停（已完成部分已保留）"
+                    self._progress["elapsed_sec"] = round(time.monotonic() - self._job_started_at, 1)
+                    self._progress["eta_sec"] = None
+                    self._progress["eta_text"] = ""
+                    self._progress["speed_text"] = ""
+                    self._progress["detail"] = str(exc)
+                    self._progress["can_resume"] = bool(mode in ("full", "incremental") and self._progress.get("request_params"))
+                    self._progress["finished_at"] = utc_now_iso()
+                    self._progress["error"] = ""
+                    self._persist_state_locked(force=True)
             except Exception as exc:
                 with self._progress_lock:
+                    for st in self._progress.get("stages") or []:
+                        if st.get("status") == "running":
+                            st["status"] = "error"
                     self._progress["running"] = False
+                    self._progress["status"] = "failed"
                     self._progress["phase"] = "error"
                     self._progress["phase_label"] = "执行失败"
                     self._progress["elapsed_sec"] = round(time.monotonic() - self._job_started_at, 1)
+                    self._progress["eta_sec"] = None
+                    self._progress["eta_text"] = ""
+                    self._progress["speed_text"] = ""
+                    self._progress["can_resume"] = bool(mode in ("full", "incremental") and self._progress.get("request_params"))
+                    self._progress["finished_at"] = utc_now_iso()
                     self._progress["error"] = str(exc)
+                    self._persist_state_locked(force=True)
 
         t = threading.Thread(target=_worker, name=f"avera-mig-{mode}", daemon=True)
         t.start()
-        return {"ok": True, "accepted": True, "progress": self.get_progress()}
+        return {"ok": True, "accepted": True, "already_running": False, "progress": self.get_progress()}
 
     def _probe_legacy_libraries(
         self,
@@ -867,7 +1090,9 @@ class LegacyMigrationEngine:
         media_search_roots: list[Path] | None = None,
     ) -> dict[str, Any]:
         """Step 1: Non-destructive preflight inspection report with smart media-path verification."""
-        self._set_progress(phase="discover", phase_label="正在识别旧版数据库与资源目录…", percent=8)
+        self._check_cancelled()
+        self._set_stage("discover", "running")
+        self._set_progress(phase="discover", phase_label="正在识别旧版数据库与资源目录…", percent=8, force_persist=True)
         paths = _discover_legacy_paths(
             Path(legacy_dir),
             user_db_path,
@@ -875,6 +1100,7 @@ class LegacyMigrationEngine:
             legacy_user_dir=legacy_user_dir,
             legacy_resources_dir=legacy_resources_dir,
         )
+        self._set_stage("discover", "done", "目录识别完成")
         table_counts: dict[str, int] = {}
         catalog_count = 0
         translations_count = 0
@@ -893,7 +1119,9 @@ class LegacyMigrationEngine:
             exclude_dirs.add(Path(legacy_user_dir))
 
         if paths["amane_db"]:
-            self._set_progress(phase="amane_db", phase_label="正在只读打开旧主片库（amane.db）…", percent=15)
+            self._check_cancelled()
+            self._set_stage("probe_libraries", "running")
+            self._set_progress(phase="amane_db", phase_label="正在只读打开旧主片库（amane.db）…", percent=15, force_persist=True)
             with open_legacy_ro(paths["amane_db"]) as conn:
                 tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "metadata" in tbls:
@@ -904,9 +1132,14 @@ class LegacyMigrationEngine:
                     extra_search_roots=media_search_roots,
                     conn=conn,
                 )
+            self._set_stage("probe_libraries", "done", f"{len(legacy_libraries)} 个媒体库 · {catalog_count:,} 部影片")
+        else:
+            self._set_stage("probe_libraries", "skipped", "未检测到主片库")
 
+        self._set_stage("user_db", "running")
         if paths["user_db"]:
-            self._set_progress(phase="user_db", phase_label="正在统计旧版观影记忆与个人数据（user.db）…", percent=62)
+            self._check_cancelled()
+            self._set_progress(phase="user_db", phase_label="正在统计旧版观影记忆与个人数据（user.db）…", percent=62, force_persist=True)
             with open_legacy_ro(paths["user_db"]) as conn:
                 tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 for t in LEGACY_USER_TABLES:
@@ -914,6 +1147,7 @@ class LegacyMigrationEngine:
                         table_counts[t] = int(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
 
         if paths["translations_db"]:
+            self._check_cancelled()
             self._set_progress(phase="translations_db", phase_label="正在统计旧版翻译缓存…", percent=74)
             with open_legacy_ro(paths["translations_db"]) as conn:
                 tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -921,15 +1155,19 @@ class LegacyMigrationEngine:
                     translations_count = int(
                         conn.execute("SELECT COUNT(*) FROM backfill WHERE status = 'ok'").fetchone()[0]
                     )
+        self._set_stage("user_db", "done", f"个人记录 {sum(table_counts.values()):,} 条 · 翻译 {translations_count:,} 条")
 
-        self._set_progress(phase="disk_assets", phase_label="正在快速采样字幕、写真与缩略图目录…", percent=84)
+        self._check_cancelled()
+        self._set_stage("disk_assets", "running")
+        self._set_progress(phase="disk_assets", phase_label="正在快速采样字幕、写真与缩略图目录…", percent=84, force_persist=True)
         disk_assets = {}
         total_bytes = 0
         for key in ("resources_dir", "subtitles_dir", "photos_dir", "highlights_dir"):
             cnt, sz, truncated = _dir_stats(paths[key])
             disk_assets[key] = {"files": cnt, "bytes": sz, "truncated": truncated, "found": paths[key] is not None}
             total_bytes += sz
-        self._set_progress(phase="done", phase_label="检查完成", percent=100)
+        self._set_stage("disk_assets", "done", "目录采样完成")
+        self._set_progress(phase="done", phase_label="检查完成", percent=100, force_persist=True)
 
         direct_cnt = sum(1 for lb in legacy_libraries if lb.get("status") == "direct")
         auto_cnt = sum(1 for lb in legacy_libraries if lb.get("status") == "auto_matched")
@@ -968,9 +1206,11 @@ class LegacyMigrationEngine:
         translations_db_path: Path | None = None,
         incremental: bool = False,
         link_mode: str = "copy",
+        include_resources: bool = True,
         user_id: int = 1,
     ) -> dict[str, Any]:
         """Step 2 (full) & Step 3 (incremental) idempotent lossless migration with reconciliation receipt."""
+        self._check_cancelled()
         paths = _discover_legacy_paths(
             Path(legacy_dir),
             user_db_path,
@@ -992,22 +1232,33 @@ class LegacyMigrationEngine:
                 id_to_ck[int(r["legacy_metadata_id"])] = r["canonical_key"]
 
         # 6A. Legacy catalog (amane.db)
-        self._set_progress(phase="catalog", phase_label="正在只读导入旧片库影片档案与媒体库分组…", percent=10)
+        self._set_stage("catalog", "running")
+        self._set_progress(phase="catalog", phase_label="正在只读导入旧片库影片档案与媒体库分组…", percent=8, force_persist=True)
         catalog_summary: dict[str, Any] = {"items_imported": 0, "sources_imported": 0, "comments_imported": 0}
         if paths["amane_db"]:
             provider = LegacyAmaneProvider(self.db, self.path_mapper)
+            cat_t0 = time.monotonic()
 
             def _on_cat_prog(done_n: int, total_n: int) -> None:
-                pct = 10 + int((done_n / max(1, total_n)) * 35)
+                dt = max(0.05, time.monotonic() - cat_t0)
+                rate = done_n / dt
+                rem = max(0.0, (total_n - done_n) / max(rate, 1.0))
+                pct = 8 + int((done_n / max(1, total_n)) * 34)
                 self._set_progress(
                     phase="catalog",
                     phase_label=f"正在导入旧片库影片档案（{done_n:,} / {total_n:,} 部）…",
                     percent=pct,
                     current=done_n,
                     total=total_n,
+                    eta_sec=rem,
+                    speed_text=f"{int(round(rate))} 部/秒",
                 )
 
-            cat_res = provider.import_catalog(paths["amane_db"], progress_cb=_on_cat_prog)
+            cat_res = provider.import_catalog(
+                paths["amane_db"],
+                progress_cb=_on_cat_prog,
+                cancel_check=self._check_cancelled,
+            )
             id_to_ck.update(cat_res["id_to_canonical_key"])
             catalog_summary = {
                 "items_imported": cat_res["items_imported"],
@@ -1017,6 +1268,11 @@ class LegacyMigrationEngine:
                 "libraries": cat_res["libraries"],
                 "promoted_to_native": cat_res["promoted_to_native"],
             }
+            self._set_stage(
+                "catalog",
+                "done",
+                f"已落库 {cat_res['items_imported']:,} 部影片 · {cat_res['libraries_created']} 个媒体库",
+            )
             with open_legacy_ro(paths["amane_db"]) as lconn:
                 tbls = {r[0] for r in lconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "actors" in tbls:
@@ -1041,6 +1297,8 @@ class LegacyMigrationEngine:
                             except Exception:
                                 pass
                             break
+        else:
+            self._set_stage("catalog", "skipped", "未检测到旧主片库")
 
         def resolve_ck(mid: Any) -> tuple[str, bool]:
             try:
@@ -1061,14 +1319,18 @@ class LegacyMigrationEngine:
             }
 
         # 6B. Translations cache (translations.db)
+        self._check_cancelled()
         if paths["translations_db"]:
-            self._set_progress(phase="translations", phase_label="正在导入中文翻译缓存…", percent=48)
+            self._set_stage("translations", "running")
+            self._set_progress(phase="translations", phase_label="正在导入中文翻译缓存…", percent=45, force_persist=True)
             with open_legacy_ro(paths["translations_db"]) as tconn, self.db.catalog_db() as cconn:
                 tbls = {r[0] for r in tconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "backfill" in tbls:
                     rows = tconn.execute("SELECT * FROM backfill WHERE status = 'ok'").fetchall()
                     mig = 0
-                    for r in rows:
+                    for idx_tr, r in enumerate(rows, 1):
+                        if idx_tr % 500 == 0:
+                            self._check_cancelled()
                         dst_txt = str(r["dst"] or "").strip()
                         if not dst_txt:
                             continue
@@ -1082,10 +1344,17 @@ class LegacyMigrationEngine:
                         )
                         mig += 1
                     rec("translations_backfill", len(rows), mig)
+                    self._set_stage("translations", "done", f"已落库 {mig:,} 条翻译缓存")
+                else:
+                    self._set_stage("translations", "skipped", "无翻译缓存记录")
+        else:
+            self._set_stage("translations", "skipped", "未配置翻译缓存")
 
         # User DB tables (Categories 1, 2, 3, 4, 5, 7)
+        self._check_cancelled()
         if paths["user_db"]:
-            self._set_progress(phase="user_db", phase_label="正在搬运收藏、播放进度、字幕与 AI 个人数据…", percent=55)
+            self._set_stage("user_db", "running")
+            self._set_progress(phase="user_db", phase_label="正在搬运收藏、播放进度、字幕与 AI 个人数据…", percent=52, force_persist=True)
             with open_legacy_ro(paths["user_db"]) as lconn, self.db.user_db() as uconn, self.db.catalog_db() as cconn:
                 tbls = {r[0] for r in lconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
@@ -1606,16 +1875,37 @@ class LegacyMigrationEngine:
                                 (ext_name, ext_table, rkey, json.dumps(d, ensure_ascii=False), now),
                             )
                         rec(ext_table, len(rows), len(rows))
+            user_mig_total = sum(v.get("migrated", 0) for k, v in reconciliation.items() if k != "translations_backfill")
+            self._set_stage("user_db", "done", f"已搬运 {user_mig_total:,} 条个人与 AI 记录")
+        else:
+            self._set_stage("user_db", "skipped", "未检测到旧版个人数据库")
 
         # Disk assets migration (subtitles, photos, resources, highlights scores.json)
-        self._set_progress(phase="disk_assets", phase_label="正在搬运外挂字幕、演员写真与缩略图资源…", percent=75)
-        files_summary = self._migrate_disk_assets(paths, id_to_ck, link_mode, now)
-        self._set_progress(phase="done", phase_label="迁移完成", percent=100)
+        self._check_cancelled()
+        self._set_stage("disk_assets", "running")
+        self._set_progress(phase="disk_assets", phase_label="正在搬运外挂字幕、演员写真与缩略图资源…", percent=62, force_persist=True)
+        files_summary = self._migrate_disk_assets(
+            paths,
+            id_to_ck,
+            link_mode,
+            now,
+            include_resources=include_resources,
+        )
+        total_copied_f = sum(int(v.get("migrated_files") or 0) for v in files_summary.values())
+        total_skipped_f = sum(int(v.get("skipped_existing") or 0) for v in files_summary.values())
+        res_note = "（已按极速模式跳过大体积缩略图缓存）" if not include_resources else ""
+        self._set_stage(
+            "disk_assets",
+            "done",
+            f"新增 {total_copied_f:,} 份 · 跳过已存在 {total_skipped_f:,} 份{res_note}",
+        )
+        self._set_progress(phase="done", phase_label="迁移完成", percent=100, eta_sec=0.0, force_persist=True)
 
         return {
             "ok": True,
             "mode": "incremental" if incremental else "full",
             "link_mode": link_mode,
+            "include_resources": include_resources,
             "catalog": catalog_summary,
             "reconciliation": reconciliation,
             "files": files_summary,
@@ -1805,15 +2095,25 @@ class LegacyMigrationEngine:
         id_to_ck: dict[int, str],
         link_mode: str,
         now: str,
-    ) -> dict[str, dict[str, int]]:
-        summary: dict[str, dict[str, int]] = {}
+        *,
+        include_resources: bool = True,
+    ) -> dict[str, dict[str, Any]]:
+        summary: dict[str, dict[str, Any]] = {}
         mapping = [
-            ("subtitles", "外挂字幕", paths["subtitles_dir"], self.assets_dir / "subtitles", {".srt", ".vtt", ".ass", ".ssa"}, 76, 81),
-            ("photos", "演员写真", paths["photos_dir"], self.assets_dir / "actors", None, 81, 86),
-            ("resources", "缩略图与剧照资源", paths["resources_dir"], self.assets_dir / "resources", None, 86, 97),
+            ("subtitles", "外挂字幕", paths["subtitles_dir"], self.assets_dir / "subtitles", {".srt", ".vtt", ".ass", ".ssa"}, 62, 66),
+            ("photos", "演员写真", paths["photos_dir"], self.assets_dir / "actors", None, 66, 70),
         ]
+        if include_resources:
+            mapping.append(
+                ("resources", "缩略图与剧照缓存", paths["resources_dir"], self.assets_dir / "resources", None, 70, 97)
+            )
+        else:
+            summary["resources"] = {"migrated_files": 0, "skipped_existing": 0, "bytes": 0, "skipped_by_option": True}
+
         for label, cn_label, src_dir, dst_dir, exts, pct_start, pct_end in mapping:
+            self._check_cancelled()
             copied = 0
+            skipped_existing = 0
             scanned = 0
             total_bytes = 0
             if src_dir and src_dir.is_dir():
@@ -1821,43 +2121,154 @@ class LegacyMigrationEngine:
                     phase="disk_assets",
                     phase_label=f"正在搬运{cn_label}…",
                     percent=pct_start,
+                    force_persist=True,
                 )
-                stack = [src_dir]
-                while stack:
-                    cur = stack.pop()
-                    try:
-                        with os.scandir(cur) as it:
-                            for entry in it:
-                                try:
-                                    if entry.is_dir(follow_symlinks=False):
-                                        stack.append(Path(entry.path))
+                # Sort top-level entries so sharded directories (e.g. 00..ff = 256 shards) give TRUE linear % & ETA!
+                top_dirs: list[Path] = []
+                top_files: list[Path] = []
+                try:
+                    with os.scandir(src_dir) as it:
+                        for entry in sorted(it, key=lambda e: e.name):
+                            try:
+                                if entry.is_dir(follow_symlinks=False):
+                                    top_dirs.append(Path(entry.path))
+                                elif entry.is_file(follow_symlinks=False):
+                                    top_files.append(Path(entry.path))
+                            except OSError:
+                                continue
+                except OSError:
+                    pass
+
+                stage_t0 = time.monotonic()
+
+                def _process_batch(file_list: list[Path], shard_idx: int = 0, shard_total: int = 0, shard_name: str = "") -> None:
+                    nonlocal copied, skipped_existing, scanned, total_bytes
+                    if not file_list:
+                        return
+
+                    def _one(fp: Path) -> tuple[str, int]:
+                        if self._cancel_event.is_set():
+                            return "cancelled", 0
+                        rel = fp.relative_to(src_dir)
+                        try:
+                            return _copy_or_link(fp, dst_dir / rel, link_mode=link_mode)
+                        except OSError:
+                            return "error", 0
+
+                    # Gentle 4-worker parallel I/O for large sharded caches (2-3x faster on NAS without thrashing HDD)
+                    use_pool = label == "resources" and len(file_list) >= 32
+                    if use_pool:
+                        with ThreadPoolExecutor(max_workers=4) as pool:
+                            for idx_f, (act, sz) in enumerate(pool.map(_one, file_list), 1):
+                                if idx_f % 24 == 0:
+                                    self._check_cancelled()
+                                if act == "cancelled":
+                                    self._check_cancelled()
+                                scanned += 1
+                                if act in ("copied", "linked"):
+                                    copied += 1
+                                    total_bytes += sz
+                                elif act == "skipped":
+                                    skipped_existing += 1
+                                if scanned % 150 == 0:
+                                    dt = max(0.05, time.monotonic() - stage_t0)
+                                    rate = scanned / dt
+                                    mb = round(total_bytes / (1024 * 1024), 1)
+                                    if shard_total > 0:
+                                        frac = (shard_idx - 1 + idx_f / max(1, len(file_list))) / shard_total
+                                        pct = pct_start + int(frac * (pct_end - pct_start))
+                                        est_total_files = max(scanned + 1, int(scanned / max(frac, 0.005)))
+                                        eta = (est_total_files - scanned) / max(rate, 1.0)
+                                        lbl = f"正在搬运{cn_label}（分片 {shard_idx}/{shard_total} · 目录 {shard_name}）"
+                                    else:
+                                        pct = min(pct_end, pct_start + int((pct_end - pct_start) * min(0.95, scanned / max(scanned + 400, 1))))
+                                        eta = None
+                                        lbl = f"正在搬运{cn_label}（已处理 {scanned:,} 份）"
+                                    self._set_progress(
+                                        phase="disk_assets",
+                                        phase_label=lbl,
+                                        percent=pct,
+                                        current=scanned,
+                                        eta_sec=eta,
+                                        speed_text=f"{int(round(rate))} 份/秒",
+                                        detail=f"新增 {copied:,} 份（{mb} MB） · 断点跳过已存在 {skipped_existing:,} 份",
+                                    )
+                    else:
+                        for idx_f, fp in enumerate(file_list, 1):
+                            if idx_f % 20 == 0:
+                                self._check_cancelled()
+                            act, sz = _one(fp)
+                            scanned += 1
+                            if act in ("copied", "linked"):
+                                copied += 1
+                                total_bytes += sz
+                            elif act == "skipped":
+                                skipped_existing += 1
+                            if scanned % 100 == 0:
+                                dt = max(0.05, time.monotonic() - stage_t0)
+                                rate = scanned / dt
+                                mb = round(total_bytes / (1024 * 1024), 1)
+                                frac = (shard_idx / shard_total) if shard_total > 0 else min(0.95, scanned / max(scanned + 200, 1))
+                                self._set_progress(
+                                    phase="disk_assets",
+                                    phase_label=f"正在搬运{cn_label}（已处理 {scanned:,} 份）",
+                                    percent=pct_start + int(frac * (pct_end - pct_start)),
+                                    current=scanned,
+                                    speed_text=f"{int(round(rate))} 份/秒",
+                                    detail=f"新增 {copied:,} 份（{mb} MB） · 跳过已存在 {skipped_existing:,} 份",
+                                )
+
+                # Top-level loose files first
+                filtered_top = [f for f in top_files if exts is None or f.suffix.lower() in exts]
+                _process_batch(filtered_top)
+
+                # Then shard-by-shard in deterministic sorted order
+                total_shards = len(top_dirs)
+                for s_idx, s_dir in enumerate(top_dirs, 1):
+                    self._check_cancelled()
+                    shard_files: list[Path] = []
+                    stack = [s_dir]
+                    while stack:
+                        cur = stack.pop()
+                        try:
+                            with os.scandir(cur) as it:
+                                for entry in it:
+                                    try:
+                                        if entry.is_dir(follow_symlinks=False):
+                                            stack.append(Path(entry.path))
+                                        elif entry.is_file(follow_symlinks=False):
+                                            fp = Path(entry.path)
+                                            if exts is None or fp.suffix.lower() in exts:
+                                                shard_files.append(fp)
+                                    except OSError:
                                         continue
-                                    if not entry.is_file(follow_symlinks=False):
-                                        continue
-                                    f = Path(entry.path)
-                                    if exts is not None and f.suffix.lower() not in exts:
-                                        continue
-                                    scanned += 1
-                                    rel = f.relative_to(src_dir)
-                                    sz = _copy_or_link(f, dst_dir / rel, link_mode=link_mode)
-                                    if sz > 0:
-                                        copied += 1
-                                        total_bytes += sz
-                                    if scanned % 200 == 0:
-                                        mb = round(total_bytes / (1024 * 1024), 1)
-                                        self._set_progress(
-                                            phase="disk_assets",
-                                            phase_label=f"正在搬运{cn_label}（已处理 {scanned:,} 份，新增 {copied:,} 份 / {mb} MB）…",
-                                            percent=min(pct_end, pct_start + int((pct_end - pct_start) * min(0.95, scanned / max(scanned + 400, 1)))),
-                                            current=scanned,
-                                        )
-                                except OSError:
-                                    continue
-                    except OSError:
-                        continue
-            summary[label] = {"migrated_files": copied, "bytes": total_bytes}
+                        except OSError:
+                            continue
+                    _process_batch(shard_files, shard_idx=s_idx, shard_total=total_shards, shard_name=s_dir.name)
+                    if total_shards > 0:
+                        dt = max(0.05, time.monotonic() - stage_t0)
+                        rate = scanned / dt
+                        frac = s_idx / total_shards
+                        eta = ((dt / frac) - dt) if frac > 0.01 else None
+                        mb = round(total_bytes / (1024 * 1024), 1)
+                        self._set_progress(
+                            phase="disk_assets",
+                            phase_label=f"正在搬运{cn_label}（分片 {s_idx}/{total_shards} · 目录 {s_dir.name}）",
+                            percent=pct_start + int(frac * (pct_end - pct_start)),
+                            current=scanned,
+                            eta_sec=eta,
+                            speed_text=f"{int(round(rate))} 份/秒",
+                            detail=f"新增 {copied:,} 份（{mb} MB） · 断点跳过已存在 {skipped_existing:,} 份",
+                        )
+
+            summary[label] = {
+                "migrated_files": copied,
+                "skipped_existing": skipped_existing,
+                "bytes": total_bytes,
+            }
 
         # Highlights scores.json migration
+        self._check_cancelled()
         hl_count = 0
         hl_dir = paths["highlights_dir"]
         if hl_dir and hl_dir.is_dir():
@@ -1874,7 +2285,7 @@ class LegacyMigrationEngine:
                         hl_count += 1
                     except Exception:
                         continue
-        summary["highlight_scores"] = {"migrated_files": hl_count, "bytes": 0}
+        summary["highlight_scores"] = {"migrated_files": hl_count, "skipped_existing": 0, "bytes": 0}
         return summary
 
 

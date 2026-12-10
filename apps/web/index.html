@@ -19,6 +19,7 @@
       </div>
     </div>
     <div class="topbar-actions">
+      <button id="global-mig-pill" class="mig-global-pill hidden" type="button" title="点击查看搬家进度"></button>
       <select id="theme-picker" class="glass-select" aria-label="宝石主题">
         <option value="rose">蔷薇 · Rose</option>
         <option value="violet">暮紫 · Violet</option>
@@ -134,12 +135,20 @@
                   <option value="hardlink">硬链接（同磁盘零额外占空间）</option>
                 </select>
               </label>
+              <label>旧版缩略图缓存（amane-resources）
+                <select id="mig-include-resources" class="glass-select">
+                  <option value="1">完整搬运（含全部旧缓存，支持后台与断点续传）</option>
+                  <option value="0">极速模式（跳过大体积旧缓存，核心数据与字幕秒级完成）</option>
+                </select>
+              </label>
             </div>
           </details>
 
           <div class="row-actions">
             <button id="btn-mig-dry" class="btn-primary avera-cta-primary">① 先检查旧数据（只看不改）</button>
             <button id="btn-mig-run" class="glass-btn" disabled>② 确认无误，开始迁移</button>
+            <button id="btn-mig-resume" class="btn-primary avera-cta-primary hidden">继续完成迁移（断点续传）</button>
+            <button id="btn-mig-cancel" class="glass-btn hidden">安全暂停</button>
             <button id="btn-mig-go-lib" class="glass-btn hidden">去片库看看迁移结果 →</button>
           </div>
           <div id="mig-progress-box" class="mig-progress-box hidden" aria-live="polite">
@@ -151,6 +160,8 @@
               <div id="mig-progress-fill" class="mig-progress-fill" style="width: 0%"></div>
             </div>
             <div id="mig-progress-detail" class="dim" style="margin-top: 6px; font-size: 12px;"></div>
+            <ul id="mig-progress-stages" class="mig-stage-list"></ul>
+            <div id="mig-progress-tip" class="mig-progress-tip"></div>
           </div>
           <div id="mig-inline-msg" class="inline-notice hidden"></div>
         </div>

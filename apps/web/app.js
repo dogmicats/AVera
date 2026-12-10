@@ -157,6 +157,8 @@
       loadPoolPanel();
     } else if (target === "ai") {
       loadAiPanel();
+    } else if (target === "migration" && currentRole === "admin") {
+      if (!migPollTimer) restoreMigrationStateOnLoad();
     } else if (target === "ecosystem" && currentRole === "admin") {
       loadEcosystemPanel();
     }
@@ -197,6 +199,7 @@
       document.querySelectorAll('.tab[data-admin="1"]').forEach((t) => t.classList.remove("hidden"));
       switchTab("migration");
       loadMigrationAutoDetect();
+      restoreMigrationStateOnLoad();
       loadProxies();
       loadBackupPanel();
     }
@@ -256,7 +259,13 @@
         }
       }
     } catch {
-      showAuth(false);
+      if (migPollTimer) {
+      clearInterval(migPollTimer);
+      migPollTimer = null;
+    }
+    const gpill = $("global-mig-pill");
+    if (gpill) gpill.classList.add("hidden");
+    showAuth(false);
     }
   }
 
@@ -289,6 +298,12 @@
       await api("/auth/logout", { method: "POST" });
     } catch {}
     csrfToken = "";
+    if (migPollTimer) {
+      clearInterval(migPollTimer);
+      migPollTimer = null;
+    }
+    const gpill = $("global-mig-pill");
+    if (gpill) gpill.classList.add("hidden");
     showAuth(false);
   });
 
@@ -494,17 +509,41 @@
         if (banner) banner.classList.add("hidden");
         if (details) details.open = true;
       }
-      // If a migration / dry-run job is already running in background, resume its live progress bar immediately
-      const pRes = await api("/migration/progress");
-      if (pRes && pRes.progress && pRes.progress.running) {
-        startMigrationProgressPolling();
-      }
     } catch {
       migAutoReady = false;
     }
   }
 
   let migPollTimer = null;
+  let migPollErrors = 0;
+
+  function formatDurationShort(sec) {
+    const s = Math.max(0, Number(sec || 0));
+    if (s < 60) return `${s.toFixed(1)}s`;
+    const m = Math.floor(s / 60);
+    const rem = Math.round(s % 60);
+    return `${m}分${rem}秒`;
+  }
+
+  function updateGlobalMigPill(prog) {
+    const pill = $("global-mig-pill");
+    if (!pill) return;
+    if (!prog || prog.status === "idle") {
+      pill.classList.add("hidden");
+      return;
+    }
+    if (prog.running) {
+      const pct = Math.max(0, Math.min(100, Number(prog.percent || 0)));
+      const eta = prog.eta_text ? ` · ${prog.eta_text}` : "";
+      pill.textContent = `${prog.mode === "dry_run" ? "检查中" : "搬家进行中"} ${pct}%${eta}`;
+      pill.classList.remove("hidden");
+    } else if (prog.status === "interrupted" || prog.status === "cancelled") {
+      pill.textContent = "⏸ 搬家已暂停 · 点击断点续传";
+      pill.classList.remove("hidden");
+    } else {
+      pill.classList.add("hidden");
+    }
+  }
 
   function renderMigProgress(prog) {
     const box = $("mig-progress-box");
@@ -512,22 +551,99 @@
     const lbl = $("mig-progress-label");
     const meta = $("mig-progress-meta");
     const det = $("mig-progress-detail");
+    const stagesUl = $("mig-progress-stages");
+    const tip = $("mig-progress-tip");
     if (!box || !prog) return;
+    updateGlobalMigPill(prog);
+    if (prog.status === "idle" && !prog.running) {
+      box.classList.add("hidden");
+      return;
+    }
     box.classList.remove("hidden");
     const pct = Math.max(0, Math.min(100, Number(prog.percent || 0)));
     if (fill) fill.style.width = `${pct}%`;
     if (lbl) lbl.textContent = prog.phase_label || "正在处理…";
-    if (meta) meta.textContent = `${pct}% · 已耗时 ${Number(prog.elapsed_sec || 0).toFixed(1)}s`;
+    const metaParts = [`${pct}%`, `已耗时 ${formatDurationShort(prog.elapsed_sec)}`];
+    if (prog.running && prog.speed_text) metaParts.push(prog.speed_text);
+    if (prog.running && prog.eta_text) metaParts.push(prog.eta_text);
+    if (meta) meta.textContent = metaParts.join(" · ");
     if (det) det.textContent = prog.detail || "";
+
+    if (stagesUl) {
+      stagesUl.textContent = "";
+      const iconMap = {
+        pending: "○",
+        running: "◉",
+        done: "✓",
+        skipped: "–",
+        interrupted: "⏸",
+        error: "✕",
+      };
+      for (const st of prog.stages || []) {
+        const li = document.createElement("li");
+        li.className = `mig-stage-item ${st.status || "pending"}`;
+        const icon = iconMap[st.status] || "○";
+        const extra = st.detail ? `（${st.detail}）` : "";
+        li.textContent = `${icon} ${st.label}${extra}`;
+        stagesUl.appendChild(li);
+      }
+    }
+
+    if (tip) {
+      if (prog.running) {
+        tip.textContent = "✓ 任务在服务端后台独立运行，放心刷新网页、切换标签页或关闭浏览器，随时回来继续看进度。";
+      } else if (prog.status === "interrupted" || prog.status === "cancelled") {
+        tip.textContent = "已完成的数据和文件已安全保存，点击「继续完成迁移（断点续传）」将自动跳过已完成部分。";
+      } else if (prog.status === "completed") {
+        tip.textContent = prog.finished_at ? `任务已安全完成（刷新页面也会保留这份结果清单）。` : "";
+      } else {
+        tip.textContent = "";
+      }
+    }
+
+    const bCancel = $("btn-mig-cancel");
+    const bResume = $("btn-mig-resume");
+    if (bCancel) bCancel.classList.toggle("hidden", !prog.running);
+    if (bResume) {
+      const showResume = !prog.running && Boolean(prog.can_resume) && (prog.status === "interrupted" || prog.status === "cancelled" || prog.status === "failed");
+      bResume.classList.toggle("hidden", !showResume);
+    }
   }
 
   function setMigButtonsBusy(busy) {
     const bDry = $("btn-mig-dry");
     const bRun = $("btn-mig-run");
     const bInc = $("btn-mig-inc");
+    const bRes = $("btn-mig-resume");
     if (bDry) bDry.disabled = busy;
     if (bInc) bInc.disabled = busy;
+    if (bRes) bRes.disabled = busy;
     if (bRun && busy) bRun.disabled = true;
+  }
+
+  async function restoreMigrationStateOnLoad() {
+    try {
+      const pRes = await api("/migration/progress");
+      const prog = pRes && pRes.progress;
+      if (!prog || prog.status === "idle") return;
+      renderMigProgress(prog);
+      if (prog.running) {
+        startMigrationProgressPolling();
+      } else if (prog.status === "completed" && prog.result) {
+        setMigButtonsBusy(false);
+        renderMigrationResult(prog.result);
+      } else if (prog.status === "interrupted" || prog.status === "cancelled") {
+        setMigButtonsBusy(false);
+        showNotice(
+          "mig-inline-msg",
+          prog.detail || "上次迁移中途暂停或因服务重启中断，已完成部分已安全落盘，点「继续完成迁移（断点续传）」即可接着跑完。",
+          false
+        );
+      } else if (prog.status === "failed") {
+        setMigButtonsBusy(false);
+        showNotice("mig-inline-msg", `上次任务未完成：${prog.error || "未知错误"}`, true);
+      }
+    } catch {}
   }
 
   function renderMigrationResult(res) {
@@ -628,10 +744,12 @@
 
   function startMigrationProgressPolling() {
     if (migPollTimer) clearInterval(migPollTimer);
+    migPollErrors = 0;
     setMigButtonsBusy(true);
     const pollOnce = async () => {
       try {
         const data = await api("/migration/progress");
+        migPollErrors = 0;
         const prog = data && data.progress;
         if (!prog) return;
         renderMigProgress(prog);
@@ -639,21 +757,30 @@
           clearInterval(migPollTimer);
           migPollTimer = null;
           setMigButtonsBusy(false);
-          if (prog.phase === "error") {
+          if (prog.status === "failed" || prog.phase === "error") {
             showNotice("mig-inline-msg", `无法执行：${prog.error || "未知错误"}`, true);
+          } else if (prog.status === "cancelled" || prog.status === "interrupted") {
+            showNotice(
+              "mig-inline-msg",
+              prog.detail || "任务已安全暂停，随时可点击「继续完成迁移（断点续传）」。",
+              false
+            );
           } else if (prog.result) {
             renderMigrationResult(prog.result);
           }
         }
       } catch (err) {
-        clearInterval(migPollTimer);
-        migPollTimer = null;
-        setMigButtonsBusy(false);
-        showNotice("mig-inline-msg", `读取进度失败：${err.message}`, true);
+        migPollErrors += 1;
+        if (migPollErrors >= 10) {
+          clearInterval(migPollTimer);
+          migPollTimer = null;
+          setMigButtonsBusy(false);
+          showNotice("mig-inline-msg", `暂时连接不上服务端（${err.message}），任务仍在后台运行，稍后刷新页面即可自动恢复进度。`, true);
+        }
       }
     };
     pollOnce();
-    migPollTimer = setInterval(pollOnce, 350);
+    migPollTimer = setInterval(pollOnce, 500);
   }
 
   async function runMigration(endpoint) {
@@ -662,26 +789,31 @@
       showNotice("mig-inline-msg", "请先填写「① 旧版 Amane 主库数据目录」，再点击检查。", true);
       return;
     }
+    const incResEl = $("mig-include-resources");
     const body = {
       legacy_dir: legacyDir,
       legacy_user_dir: $("mig-legacy-user-dir").value.trim(),
       legacy_resources_dir: $("mig-legacy-res-dir") ? $("mig-legacy-res-dir").value.trim() : "",
       translations_db_path: $("mig-trans-db").value.trim(),
       link_mode: $("mig-link-mode").value,
+      include_resources: incResEl ? incResEl.value !== "0" : true,
       path_mappings: endpoint === "/migration/dry-run" ? [] : getConfirmedMigPathMappings(),
       async_mode: true,
     };
     showNotice("mig-inline-msg", "", false);
-    renderMigProgress({ percent: 3, phase_label: "正在启动任务…", elapsed_sec: 0, detail: "" });
+    renderMigProgress({ running: true, status: "running", percent: 3, phase_label: "正在启动后台任务…", elapsed_sec: 0, detail: "" });
     setMigButtonsBusy(true);
     try {
       const res = await api(endpoint, { method: "POST", body: JSON.stringify(body) });
       if (res && res.accepted) {
+        if (res.already_running) {
+          showNotice("mig-inline-msg", "检测到后台已有搬家任务正在执行，已自动接回实时进度。", false);
+        }
         if (res.progress) renderMigProgress(res.progress);
         startMigrationProgressPolling();
       } else {
         setMigButtonsBusy(false);
-        renderMigProgress({ percent: 100, phase_label: "已完成", elapsed_sec: 0, detail: "" });
+        renderMigProgress({ running: false, status: "completed", percent: 100, phase_label: "已完成", elapsed_sec: 0, detail: "" });
         renderMigrationResult(res);
       }
     } catch (err) {
@@ -693,6 +825,53 @@
   $("btn-mig-dry").addEventListener("click", () => runMigration("/migration/dry-run"));
   $("btn-mig-run").addEventListener("click", () => runMigration("/migration/run"));
   $("btn-mig-inc").addEventListener("click", () => runMigration("/migration/incremental"));
+
+  const btnMigCancel = $("btn-mig-cancel");
+  if (btnMigCancel) {
+    btnMigCancel.addEventListener("click", async () => {
+      btnMigCancel.disabled = true;
+      try {
+        const res = await api("/migration/cancel", { method: "POST" });
+        if (res && res.progress) renderMigProgress(res.progress);
+        showNotice("mig-inline-msg", "正在安全保存当前进度并暂停，请稍候 1–2 秒…", false);
+      } catch (err) {
+        showNotice("mig-inline-msg", `暂停失败：${err.message}`, true);
+      } finally {
+        btnMigCancel.disabled = false;
+      }
+    });
+  }
+
+  const btnMigResume = $("btn-mig-resume");
+  if (btnMigResume) {
+    btnMigResume.addEventListener("click", async () => {
+      showNotice("mig-inline-msg", "", false);
+      setMigButtonsBusy(true);
+      try {
+        const incResEl = $("mig-include-resources");
+        const res = await api("/migration/resume", {
+          method: "POST",
+          body: JSON.stringify({
+            include_resources: incResEl ? incResEl.value !== "0" : true,
+          }),
+        });
+        if (res && res.progress) renderMigProgress(res.progress);
+        startMigrationProgressPolling();
+      } catch (err) {
+        setMigButtonsBusy(false);
+        showNotice("mig-inline-msg", `继续执行失败：${err.message}`, true);
+      }
+    });
+  }
+
+  const globalMigPill = $("global-mig-pill");
+  if (globalMigPill) {
+    globalMigPill.addEventListener("click", () => {
+      switchTab("migration");
+      const box = $("mig-progress-box");
+      if (box) box.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
 
   // --- Tab 2: Libraries & Standard Film Cards ---
 

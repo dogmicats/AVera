@@ -2395,7 +2395,7 @@
           "v1"
         ],
         "summary": "Migration Progress",
-        "description": "Real-time progress snapshot for async dry-run / full / incremental migration.",
+        "description": "Real-time persistent progress snapshot for dry-run / full / incremental migration.",
         "operationId": "migration_progress_api_v1_migration_progress_get",
         "responses": {
           "200": {
@@ -2406,6 +2406,81 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Migration Progress Api V1 Migration Progress Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/migration/cancel": {
+      "post": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Migration Cancel",
+        "description": "Safely pause/cancel a running migration at the next checkpoint without losing completed data.",
+        "operationId": "migration_cancel_api_v1_migration_cancel_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Migration Cancel Api V1 Migration Cancel Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/migration/resume": {
+      "post": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Migration Resume",
+        "description": "Resume an interrupted/paused migration using its saved parameters (skips already-migrated items/files).",
+        "operationId": "migration_resume_api_v1_migration_resume_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MigrationPayload"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Migration Resume Api V1 Migration Resume Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -23168,6 +23243,11 @@
             "type": "string",
             "title": "Link Mode",
             "default": "copy"
+          },
+          "include_resources": {
+            "type": "boolean",
+            "title": "Include Resources",
+            "default": true
           },
           "path_mappings": {
             "items": {

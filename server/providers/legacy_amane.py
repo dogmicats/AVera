@@ -162,6 +162,7 @@ class LegacyAmaneProvider:
         limit: int = 0,
         promote_to_native: bool = True,
         progress_cb: Any = None,
+        cancel_check: Any = None,
     ) -> dict[str, Any]:
         """Read legacy amane.db strictly read-only and absorb into catalog.db.
 
@@ -279,6 +280,8 @@ class LegacyAmaneProvider:
 
             total_meta = len(meta_rows)
             for r in meta_rows:
+                if callable(cancel_check) and (items_imported % 100 == 0):
+                    cancel_check()
                 mid = int(r["id"])
                 raw_num = str(r["number"] or "").strip() if "number" in meta_cols else ""
                 ck = normalize_number(raw_num) if raw_num else f"LEGACY-ID-{mid}"
@@ -313,6 +316,8 @@ class LegacyAmaneProvider:
                     legacy_metadata_id=mid,
                 )
                 items_imported += 1
+                if items_imported % 500 == 0:
+                    cconn.commit()
                 if callable(progress_cb) and (items_imported == 1 or items_imported % 150 == 0 or items_imported == total_meta):
                     progress_cb(items_imported, total_meta)
 

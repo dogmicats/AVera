@@ -3,9 +3,16 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-10 18:47
+## [0.3.5-m3.5.1] - 2026-12-10 19:00
 
-> 影响前序版本：① 修复搬家第一步干跑预检（`POST /api/v1/migration/dry-run`）在真实 NAS 十万级缩略图资源目录（`amane-resources`）下因无上限递归 `rglob` 卡死数分钟的性能缺陷，改用 0.45 秒 / 2000 文件有界快速采样且 `amane.db` 合并为单次只读打开（真机实测从数分钟降至约 2 秒完成）；② 新增 `GET /api/v1/migration/progress` 与异步模式（`async_mode=true`），搬家向导第一步检查、第二步全量迁移与第三步增量同步全程显示实时进度条、当前阶段与已耗时（刷新页面可自动续看进度，避免大库迁移长连接超时）。
+> 影响前序版本：① 搬家向导任务状态由纯内存升级为 SQLite 持久化状态机（`app_settings.migration_job_state`）——无论刷新网页、切换标签页、多标签重入还是服务/容器重启，任务进度、4 阶段清单与最终对账报告都不会丢失；若任务在服务重启时中断，启动自动标记为 `interrupted` 并提供一键断点续传（`POST /api/v1/migration/resume`）与安全暂停（`POST /api/v1/migration/cancel`）；② 磁盘资源搬运改为原子临时文件替换（`.avera.tmp` → `os.replace`）+ 精确大小比对防半截损坏文件跳过，对 256 分片十万级 `amane-resources` 目录启用 4 线程并行 I/O、真实分片线性进度/速率/ETA，并提供 `include_resources`（完整搬运 vs 极速跳过大体积缩略图缓存）选项；③ 搬家第一步干跑预检（`POST /api/v1/migration/dry-run`）改用 0.45 秒 / 2000 文件有界快速采样且 `amane.db` 单次只读打开（真机实测从数分钟降至几秒完成）。
+
+### Fixed & Added (搬家任务防刷新丢失、断点续传、分片并行搬运与安全暂停)
+- **SQLite 持久化状态机、重启自动恢复与安全暂停/续传 (`server/db/migrate_v3.py`, `server/providers/legacy_amane.py`, `server/api/v1/router.py`)**：
+  - 将 `LegacyMigrationEngine` 进度、4 阶段时间轴、速度/ETA、请求参数与结果报告节流持久化至 `user.db` `app_settings`（key `migration_job_state`）；服务重启时自动将未完成 `running` 态转为可续传 `interrupted` 态；
+  - 新增 `POST /api/v1/migration/cancel`（在批次与文件检查点优雅停止，且 `import_catalog` 每 500 部提交防丢进度）与 `POST /api/v1/migration/resume`（复用原参数跳过已迁数据与同大小文件）；重复发起 `async_mode=true` 自动接回进行中的任务而非报 409；
+  - `_copy_or_link()` 升级为大小校验 + `.avera.tmp` 原子替换防中断损坏；`_migrate_disk_assets()` 按顶层分片目录排序并启用 4 线程并行复制与线性分片 ETA，新增 `include_resources` 极速选项；新增重启恢复、原子修复损坏文件与极速模式集成测试（`tests/test_smart_migration_paths.py`）并重导 `packages/api-schema/openapi-v1.json`（445 paths）。
+- **Web 搬家向导刷新无损恢复与全站进度胶囊 (`apps/web/{index.html,styles.css,app.js}`)**：页面刷新、重新登录或切回搬家页自动恢复进行中/已完成/已暂停/已中断状态与结果报告；顶部栏新增全站悬浮进度胶囊（切到片库或其他标签也可随时看百分比并一键跳转回来）；进度卡片新增 4 阶段状态清单、速率与预计剩余时间、安全暂停与断点续传按钮及旧缩略图缓存策略选择器，轮询遇瞬时网络抖动支持连续 10 次重试不中断。
 
 ### Fixed & Added (搬家预检秒级加速与全流程实时进度条)
 - **消除 NAS 大目录干跑卡顿 (`server/db/migrate_v3.py`, `server/providers/legacy_amane.py`)**：`_dir_stats()` 改用有界 `os.scandir`（上限 2,000 文件 / 0.45s 时间预算，超限标 `truncated: true` 秒返）；`dry_run()` 复用单次 `open_legacy_ro(amane.db)` 连接且每库抽检 3 样本、2 命中即快速放行；`_default_media_mount_roots()` 自动兼容 `/media2` 等多挂载根。
