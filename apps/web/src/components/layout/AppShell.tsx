@@ -17,7 +17,6 @@ import {
   Pin,
   Radar,
   Search,
-  Server,
   Settings,
   SlidersHorizontal,
   Tag,
@@ -29,7 +28,7 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { THEME_PALETTES } from '@/design/palettes';
 import { DEFAULT_SHORTCUTS, eventMatchesShortcut, formatShortcutLabel } from '@/design/shortcuts';
-import { isTauriRuntime } from '@/adapters/transport';
+import { isTauriRuntime, transport } from '@/adapters/transport';
 import { desktopBridge } from '@/adapters/desktop';
 import { useApp } from '@/state/appStore';
 import { setMyRating, toggleFavorite, toggleWatchLater } from '@/api/client';
@@ -402,29 +401,42 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
             {/* 右侧快捷控制区 */}
             <div className="tauri-no-drag flex items-center gap-2 shrink-0 relative">
-              {/* 连接状态胶囊 */}
+              {/* 连接状态与成员头像胶囊 */}
               <button
                 type="button"
                 onClick={openConnectModal}
-                title="AVera 服务器连接与账号设置"
-                className="hidden sm:inline-flex items-center gap-1.5 h-9 px-3 rounded-full glass-capsule text-xs cursor-pointer"
+                title="切换账号或调整服务器连接"
+                className="hidden sm:inline-flex items-center gap-2 h-9 pl-2 pr-3 rounded-full glass-capsule text-xs cursor-pointer"
               >
-                <span
-                  className={[
-                    'w-2 h-2 rounded-full',
-                    transportCfg.mode === 'demo'
-                      ? 'bg-[var(--gold)]'
-                      : connected
-                        ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
-                        : 'bg-[var(--danger)]',
-                  ].join(' ')}
-                />
-                <Server className="w-3.5 h-3.5 opacity-80" />
-                <span>
+                {connected && authUser ? (
+                  <span className="w-5 h-5 rounded-full overflow-hidden bg-[var(--accent)] text-[var(--on-accent)] text-[10px] font-bold flex items-center justify-center shrink-0">
+                    {authUser.avatar_url ? (
+                      <img
+                        src={transport.resolveMediaUrl(authUser.avatar_url)}
+                        alt={authUser.display_name || authUser.username}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      (authUser.display_name || authUser.username || 'U').slice(0, 1).toUpperCase()
+                    )}
+                  </span>
+                ) : (
+                  <span
+                    className={[
+                      'w-2 h-2 rounded-full ml-1',
+                      transportCfg.mode === 'demo'
+                        ? 'bg-[var(--gold)]'
+                        : connected
+                          ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
+                          : 'bg-[var(--danger)]',
+                    ].join(' ')}
+                  />
+                )}
+                <span className="max-w-[96px] truncate">
                   {transportCfg.mode === 'demo'
                     ? '离线预览'
                     : connected
-                      ? authUser?.username || '已连接'
+                      ? authUser?.display_name || authUser?.username || '已连接'
                       : '未登录'}
                 </span>
               </button>
@@ -555,7 +567,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               </GlassIconButton>
 
               {/* 右上角齿轮管理控制台（仅管理员可见） */}
-              {(!capabilities || capabilities.role === 'admin') ? (
+              {connected && authUser?.role === 'admin' ? (
                 <GlassIconButton
                   round
                   active={location.pathname === '/admin'}

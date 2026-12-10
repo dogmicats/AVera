@@ -103,12 +103,12 @@ class TransportAdapterImpl {
     return this.cfg.token;
   }
 
-  /** 局域网零配置自动发现（Desktop 走原生 UDP 8781 + /24 并发兜底；Web 探测同源与本机端口） */
+  /** 局域网零配置自动发现（Desktop 走原生 UDP 8781 + /24 并发兜底；Web 仅探测同源 ./api/v1/discover 避免跨源 CORS 噪音） */
   async discoverLanServers(forceSubnet = false): Promise<DiscoveredServer[]> {
     if (isTauriRuntime()) {
       return desktopBridge.lanDiscover(forceSubnet, forceSubnet ? 1200 : 1000);
     }
-    const candidates = ['.', 'http://127.0.0.1:8780'];
+    const candidates = ['.'];
     const found: DiscoveredServer[] = [];
     const seen = new Set<string>();
     await Promise.all(
@@ -459,13 +459,22 @@ class TransportAdapterImpl {
   async login(
     username: string,
     password: string,
-  ): Promise<{ ok: boolean; user: AuthUser; csrf_token: string; bearer_token?: string }> {
+  ): Promise<{
+    ok: boolean;
+    user: AuthUser;
+    csrf_token: string;
+    bearer_token?: string;
+    evicted_sessions?: number;
+    session_notice?: string;
+  }> {
     const isDesktop = isTauriRuntime();
     const res = await this.request<{
       ok: boolean;
       user: AuthUser;
       csrf_token: string;
       bearer_token?: string;
+      evicted_sessions?: number;
+      session_notice?: string;
     }>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({

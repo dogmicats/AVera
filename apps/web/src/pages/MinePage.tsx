@@ -55,6 +55,7 @@ import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
 import { AppearancePrefsPanel } from '@/components/settings/AppearancePrefsPanel';
+import { AccountSelfServicePanel } from '@/components/settings/AccountSelfServicePanel';
 import { StatsAndReportView } from '@/components/mine/StatsAndReportView';
 import { TierListView } from '@/components/mine/TierListView';
 import { LIKED_SHORTS_META_KEY, type LikedShortRecord } from '@/pages/ShortsPage';
@@ -686,9 +687,10 @@ export const MinePage: React.FC = () => {
       {/* 7. 14 项统计报表 & 可视化年度观影报告 */}
       {tab === 'stats' ? <StatsAndReportView calendar={calendar} /> : null}
 
-      {/* 8. 外观、卡片展示标题模板、投屏口令 & 版本更新 */}
+      {/* 8. 个人账号安全、外观偏好、投屏口令 & 版本更新 */}
       {tab === 'appearance' ? (
         <div className="space-y-6">
+          <AccountSelfServicePanel />
           <AppearancePrefsPanel />
 
           <section className="glass-card p-6 space-y-4">

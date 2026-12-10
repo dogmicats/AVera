@@ -306,28 +306,32 @@ export const PluginsAndMcpPanel: React.FC = () => {
             }
           />
           <div className="space-y-2 max-h-64 overflow-y-auto">
-            {sessions.map((s) => (
-              <div key={s.session_id} className="px-3.5 py-2.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-2 text-xs">
-                <div className="min-w-0">
-                  <div className="font-semibold text-white truncate">
-                    {s.device_name} <span className="text-[10px] text-[var(--ink)]">({s.device_type})</span>
+            {sessions.map((s) => {
+              const refKey = s.session_ref || s.session_id || '';
+              return (
+                <div key={refKey} className="px-3.5 py-2.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-white truncate">
+                      {s.device_name} <span className="text-[10px] text-[var(--ink)]">({s.device_type})</span>
+                    </div>
+                    <div className="text-[11px] text-[var(--text-faint)]">
+                      {s.display_name || s.username} · IP {s.ip} · {s.created_at?.slice(0, 16)}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-[var(--text-faint)]">
-                    {s.username} · IP {s.ip} · {s.created_at?.slice(0, 16)}
-                  </div>
+                  <GlassCapsule
+                    size="sm"
+                    onClick={async () => {
+                      if (!refKey) return;
+                      await revokeAuthSession(refKey);
+                      pushToast(`已吊销设备会话：${s.device_name}`, 'accent');
+                      await refetchSessions();
+                    }}
+                  >
+                    <Trash2 className="w-3 h-3" /> 吊销
+                  </GlassCapsule>
                 </div>
-                <GlassCapsule
-                  size="sm"
-                  onClick={async () => {
-                    await revokeAuthSession(s.session_id);
-                    pushToast(`已吊销设备会话：${s.device_name}`, 'accent');
-                    await refetchSessions();
-                  }}
-                >
-                  <Trash2 className="w-3 h-3" /> 吊销
-                </GlassCapsule>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </div>

@@ -67,6 +67,7 @@ import {
   NetworkAndScraperAdvanced,
 } from '@/components/admin/ScraperQualityOrganizerPanels';
 import { BackupAndStoragePanel, PluginsAndMcpPanel } from '@/components/admin/PluginsMcpBackupPanels';
+import { UsersAndSessionsPanel } from '@/components/admin/UsersAndSessionsPanel';
 
 type AdminTab = 'overview' | 'library' | 'ai' | 'system';
 
@@ -82,6 +83,7 @@ const TAB_ALIASES: Record<string, AdminTab> = {
   llm: 'ai',
   subtitles: 'ai',
   system: 'system',
+  users: 'system',
   plugins: 'system',
   backup: 'system',
 };
@@ -678,6 +680,7 @@ const SystemAndSecurityTab: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      <UsersAndSessionsPanel />
       <PluginsAndMcpPanel />
       <BackupAndStoragePanel />
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -47,11 +47,12 @@ import {
   toggleFavorite,
   toggleWatchLater,
 } from '@/api/client';
+import { fetchPublicUsers } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { LightboxModal } from './LightboxModal';
 import { MiniPlayerBar } from './MiniPlayerBar';
-import type { SmartSearchResponse } from '@/types/amane';
+import type { PublicLoginUser, SmartSearchResponse } from '@/types/amane';
 
 export const GlobalOverlays: React.FC = () => {
   const { toasts, bossMode, toggleBossMode } = useApp();
@@ -713,9 +714,43 @@ const ConnectServerModal: React.FC = () => {
   const [scanningLan, setScanningLan] = useState(false);
   const [lanScannedOnce, setLanScannedOnce] = useState(false);
 
+  // Emby 级零登录用户头像选择器状态
+  const [publicUsers, setPublicUsers] = useState<PublicLoginUser[]>([]);
+  const [publicUsersHiddenReason, setPublicUsersHiddenReason] = useState('');
+  const [loadingUsers, setLoadingUsers] = useState(false);
+  const [manualUserInput, setManualUserInput] = useState(false);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
+
   const [qrCode, setQrCode] = useState('');
   const [qrStatus, setQrStatus] = useState<'idle' | 'pending' | 'approved' | 'expired' | 'error'>('idle');
   const [qrMsg, setQrMsg] = useState('');
+
+  const loadPublicUsers = useCallback(async () => {
+    if (setupRequired || transport.isDemoMode()) {
+      setPublicUsers([]);
+      setPublicUsersHiddenReason('');
+      return;
+    }
+    setLoadingUsers(true);
+    try {
+      const res = await fetchPublicUsers();
+      setPublicUsers(res.items);
+      setPublicUsersHiddenReason(res.hidden_reason);
+      if (res.items.length > 0) {
+        setManualUserInput(false);
+        setUsername((prev) =>
+          res.items.some((u) => u.username === prev) ? prev : res.items[0].username,
+        );
+      } else {
+        setManualUserInput(true);
+      }
+    } catch {
+      setPublicUsers([]);
+      setPublicUsersHiddenReason('');
+    } finally {
+      setLoadingUsers(false);
+    }
+  }, [setupRequired]);
 
   const runLanScan = async (forceSubnet = false) => {
     setScanningLan(true);
@@ -735,10 +770,15 @@ const ConnectServerModal: React.FC = () => {
     setServerBase(transportCfg.serverBase);
     setWanBase(transportCfg.wanBase);
     setServerId(transportCfg.serverId || '');
-    if (connectModalOpen && (isDesktop || transportCfg.mode === 'direct')) {
-      void runLanScan(false);
+    if (connectModalOpen) {
+      if (isDesktop || transportCfg.mode === 'direct') {
+        void runLanScan(false);
+      }
+      if (!setupRequired) {
+        void loadPublicUsers();
+      }
     }
-  }, [transportCfg, connectModalOpen, isDesktop]);
+  }, [transportCfg, connectModalOpen, isDesktop, setupRequired, loadPublicUsers]);
 
   const applyDiscoveredServer = async (srv: DiscoveredServer, switchToPassword = true) => {
     // 严格遵守红线：点选局域网服务绝不覆写用户已手动填写的 WAN 地址
@@ -759,6 +799,7 @@ const ConnectServerModal: React.FC = () => {
       wanBase: nextWan,
       serverId: srv.server_id,
     });
+    await loadPublicUsers();
     if (switchToPassword) setAuthTab('password');
   };
 
@@ -842,8 +883,8 @@ const ConnectServerModal: React.FC = () => {
               </h3>
               <p className="text-xs text-[var(--text-dim)]">
                 {isDesktop
-                  ? '凭证存入系统原生钥匙串 · 支持 LAN/WAN 自动切换'
-                  : 'HttpOnly 安全会话 + X-AVera-CSRF · 兼容任意子路径反代'}
+                  ? '支持局域网自动发现与双线直连'
+                  : '选择成员快速登录，或扫码授权进入'}
               </p>
             </div>
           </div>
@@ -933,21 +974,112 @@ const ConnectServerModal: React.FC = () => {
                 ) : null}
               </div>
             ) : null}
-            <div>
-              <label className="block text-[var(--text-dim)] mb-1">用户名</label>
-              <input
-                autoFocus
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="admin"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
-              />
-            </div>
+            {/* Emby 级零登录用户头像选择器（仅展示局域网非隐藏且启用账号，随时可切换手动输入隐藏账号） */}
+            {!setupRequired && publicUsers.length > 0 && !manualUserInput ? (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[var(--text-dim)]">选择要登录的成员</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualUserInput(true);
+                      setUsername('');
+                    }}
+                    className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    手动输入其他账号
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-40 overflow-y-auto pr-0.5">
+                  {publicUsers.map((u) => {
+                    const selected = username === u.username;
+                    const label = u.display_name || u.username;
+                    const initial = label.slice(0, 1).toUpperCase();
+                    return (
+                      <button
+                        key={u.id}
+                        type="button"
+                        data-testid={`login-user-card-${u.username}`}
+                        onClick={() => {
+                          setUsername(u.username);
+                          window.setTimeout(() => passwordInputRef.current?.focus(), 20);
+                        }}
+                        className={[
+                          'flex flex-col items-center gap-1.5 p-2.5 rounded-2xl border transition-all cursor-pointer',
+                          selected
+                            ? 'bg-[rgba(var(--accent-rgb),0.18)] border-[rgba(var(--ink-rgb),0.65)] shadow-lg'
+                            : 'bg-white/[0.04] border-white/10 hover:bg-white/[0.08]',
+                        ].join(' ')}
+                      >
+                        <div
+                          className={[
+                            'w-12 h-12 rounded-full overflow-hidden flex items-center justify-center text-base font-bold border-2 transition-all',
+                            selected
+                              ? 'border-[var(--ink)] bg-[var(--accent)] text-[var(--on-accent)]'
+                              : 'border-white/15 bg-white/[0.08] text-white',
+                          ].join(' ')}
+                        >
+                          {u.avatar_url ? (
+                            <img
+                              src={transport.resolveMediaUrl(u.avatar_url)}
+                              alt={label}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <span>{initial}</span>
+                          )}
+                        </div>
+                        <span className="text-xs font-medium text-white truncate max-w-full">{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="text-[var(--text-dim)]">用户名</label>
+                  {!setupRequired && publicUsers.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManualUserInput(false);
+                        setUsername(publicUsers[0].username);
+                      }}
+                      className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                    >
+                      返回头像选择
+                    </button>
+                  ) : null}
+                </div>
+                {!setupRequired && publicUsersHiddenReason === 'wan_auto_hidden' ? (
+                  <div className="mb-2 px-3 py-1.5 rounded-xl bg-white/[0.04] border border-white/10 text-[11px] text-[var(--text-dim)]">
+                    当前为公网访问，已自动隐藏成员头像列表，请直接输入账号登录。
+                  </div>
+                ) : !setupRequired && publicUsersHiddenReason === 'globally_hidden' ? (
+                  <div className="mb-2 px-3 py-1.5 rounded-xl bg-white/[0.04] border border-white/10 text-[11px] text-[var(--text-dim)]">
+                    管理员已关闭头像选择，请手动输入账号密码。
+                  </div>
+                ) : loadingUsers ? (
+                  <div className="mb-1.5 text-[10px] text-[var(--text-faint)]">正在获取成员列表…</div>
+                ) : null}
+                <input
+                  autoFocus
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="admin"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--ink)]"
+                />
+              </div>
+            )}
             <div>
               <label className="block text-[var(--text-dim)] mb-1">
-                密码（至少 6 位；连续错 5 次锁定 15 分钟防暴破）
+                {!setupRequired && publicUsers.length > 0 && !manualUserInput
+                  ? `密码（正在登录 ${publicUsers.find((u) => u.username === username)?.display_name || username}）`
+                  : '密码（至少 6 位）'}
               </label>
               <input
+                ref={passwordInputRef}
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -1116,14 +1248,18 @@ const ConnectServerModal: React.FC = () => {
               <PrimaryCta
                 size="sm"
                 disabled={connecting}
-                onClick={() =>
-                  void connectServer({
+                onClick={async () => {
+                  const ok = await connectServer({
                     mode,
                     serverBase: mode === 'proxy' ? '.' : serverBase.trim() || 'http://127.0.0.1:8780',
                     wanBase: mode === 'proxy' ? '' : wanBase.trim(),
                     serverId: mode === 'proxy' ? '' : serverId,
-                  })
-                }
+                  });
+                  if (!ok) {
+                    await loadPublicUsers();
+                    setAuthTab('password');
+                  }
+                }}
               >
                 <Server className="w-3.5 h-3.5" /> {connecting ? '测通中…' : '保存并测通连接'}
               </PrimaryCta>

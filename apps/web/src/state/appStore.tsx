@@ -67,6 +67,7 @@ interface AppContextValue {
   capabilities: ServerCapabilities | null;
   mpvInfo: NativeMpvInfo | null;
   connectServer: (cfg?: Partial<TransportConfig>) => Promise<boolean>;
+  refreshAuthMe: () => Promise<AuthUser | null>;
   loginWithPassword: (username: string, password: string) => Promise<boolean>;
   setupInitialAdmin: (username: string, password: string) => Promise<boolean>;
   completeQrLogin: (bearerToken?: string) => Promise<boolean>;
@@ -349,7 +350,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (transport.isDemoMode()) {
           const caps = await transport.fetchCapabilities();
           setCapabilities(caps);
-          setAuthUser({ username: 'preview', role: 'admin' });
+          setAuthUser({
+            id: 1,
+            username: 'preview',
+            display_name: '预览体验',
+            role: 'admin',
+            can_download: true,
+            can_use_ai: true,
+            can_cast: true,
+            can_edit_meta: true,
+          });
           setSetupRequired(false);
           setConnected(true);
           setConnectModalOpen(false);
@@ -400,13 +410,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [hydrateCloudPrefs, qc],
   );
 
+  const refreshAuthMe = useCallback(async (): Promise<AuthUser | null> => {
+    if (transport.isDemoMode()) return authUser;
+    try {
+      const me = await transport.fetchMe();
+      setAuthUser(me);
+      setCapabilities((prev) => (prev ? { ...prev, role: me.role === 'admin' ? 'admin' : 'viewer' } : prev));
+      return me;
+    } catch {
+      return null;
+    }
+  }, [authUser]);
+
   const loginWithPassword = useCallback(
     async (username: string, password: string): Promise<boolean> => {
       setConnectionError('');
       setConnecting(true);
       try {
         await transport.probeBestRoute();
-        await transport.login(username, password);
+        const res = await transport.login(username, password);
+        if (res.session_notice) {
+          pushToast(res.session_notice, 'accent');
+        }
         return await connectServer({});
       } catch (err) {
         if (err instanceof TransportError && err.status === 429) {
@@ -419,7 +444,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setConnecting(false);
       }
     },
-    [connectServer],
+    [connectServer, pushToast],
   );
 
   const setupInitialAdmin = useCallback(
@@ -573,6 +598,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       capabilities,
       mpvInfo,
       connectServer,
+      refreshAuthMe,
       loginWithPassword,
       setupInitialAdmin,
       completeQrLogin,
@@ -631,6 +657,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       capabilities,
       mpvInfo,
       connectServer,
+      refreshAuthMe,
       loginWithPassword,
       setupInitialAdmin,
       completeQrLogin,

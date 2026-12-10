@@ -88,7 +88,11 @@ export const DetailPage: React.FC = () => {
   const metaId = Number(id || 0);
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { openTagModal, openLightbox, pushToast, capabilities, cloudPrefs } = useApp();
+  const { openTagModal, openLightbox, pushToast, capabilities, cloudPrefs, authUser } = useApp();
+  const isAdmin = !authUser || authUser.role === 'admin';
+  const canCast = isAdmin || authUser?.can_cast !== false;
+  const canEditMeta = isAdmin || authUser?.can_edit_meta === true;
+  const canUseAi = isAdmin || authUser?.can_use_ai !== false;
 
   const [tab, setTab] = useState<DetailTab>('overview');
   const [commentText, setCommentText] = useState('');
@@ -258,7 +262,7 @@ export const DetailPage: React.FC = () => {
         </GlassIconButton>
 
         <div className="absolute top-4 right-4 z-20 flex flex-wrap items-center gap-2">
-          {canonicalKey && !transport.isDemoMode() ? (
+          {canEditMeta && canonicalKey && !transport.isDemoMode() ? (
             <GlassCapsule
               size="sm"
               edgeLight
@@ -279,7 +283,7 @@ export const DetailPage: React.FC = () => {
               <RefreshCw className={`w-3.5 h-3.5 ${rescrapeLoading ? 'animate-spin' : ''}`} /> 刷新信息
             </GlassCapsule>
           ) : null}
-          {canonicalKey && !transport.isDemoMode() ? (
+          {canEditMeta && canonicalKey && !transport.isDemoMode() ? (
             <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium glass-capsule edge-light cursor-pointer">
               <Upload className="w-3.5 h-3.5" /> 换封面
               <input
@@ -304,7 +308,7 @@ export const DetailPage: React.FC = () => {
               />
             </label>
           ) : null}
-          {detail.poster_is_custom && canonicalKey ? (
+          {canEditMeta && detail.poster_is_custom && canonicalKey ? (
             <GlassCapsule
               size="sm"
               onClick={async () => {
@@ -319,9 +323,11 @@ export const DetailPage: React.FC = () => {
           <GlassCapsule size="sm" edgeLight onClick={() => setSubModalOpen(true)}>
             <Subtitles className="w-3.5 h-3.5 text-[var(--ink)]" /> 字幕管理
           </GlassCapsule>
-          <GlassCapsule size="sm" edgeLight onClick={() => setEditModalOpen(true)}>
-            <Edit3 className="w-3.5 h-3.5" /> 编辑元数据
-          </GlassCapsule>
+          {canEditMeta ? (
+            <GlassCapsule size="sm" edgeLight onClick={() => setEditModalOpen(true)}>
+              <Edit3 className="w-3.5 h-3.5" /> 编辑元数据
+            </GlassCapsule>
+          ) : null}
         </div>
 
         <div className="relative z-10 w-full p-6 md:p-9 flex flex-col md:flex-row gap-6 items-end">
@@ -422,7 +428,7 @@ export const DetailPage: React.FC = () => {
                 <FolderPlus className="w-4 h-4" /> 清单
               </GlassCapsule>
 
-              {!transport.isDemoMode() ? (
+              {canCast && !transport.isDemoMode() ? (
                 <GlassCapsule size="md" disabled={castLoading} onClick={() => void handleCreateCastLink()}>
                   <Cast className="w-4 h-4 text-[var(--ink)]" /> {castLoading ? '生成中…' : '投屏直链'}
                 </GlassCapsule>
@@ -739,7 +745,18 @@ export const DetailPage: React.FC = () => {
                 <Sparkles className="w-3.5 h-3.5" /> 「只看剧情」自动跳播
               </PrimaryCta>
             </div>
-            <GlassCapsule size="sm" onClick={() => void handleAnalyze()} disabled={analyzing}>
+            <GlassCapsule
+              size="sm"
+              title={canUseAi ? undefined : '当前账号未开启 AI 功能'}
+              onClick={() => {
+                if (!canUseAi) {
+                  pushToast('当前账号未开启 AI 拆解权限，请联系管理员', 'danger');
+                  return;
+                }
+                void handleAnalyze();
+              }}
+              disabled={analyzing || !canUseAi}
+            >
               <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
               {analyzing ? '拆解中…' : chapters?.chapters?.length ? '重新拆解章节' : '立即 AI 拆解章节'}
             </GlassCapsule>

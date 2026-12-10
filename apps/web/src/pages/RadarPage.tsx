@@ -7,19 +7,23 @@ import {
   Flame,
   Layers,
   Magnet,
+  Plus,
   Radar as RadarIcon,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   ThumbsDown,
   ThumbsUp,
   X,
+  Zap,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { fetchRadar, setRadarItemState, toggleRadarFollow, triggerRadarSync } from '@/api/client';
 import {
   batchDecidePoolItems,
+  createOrUpdatePoolChannel,
   decidePoolItem,
   fetchPoolChannels,
   fetchPoolItems,
@@ -27,6 +31,7 @@ import {
   restoreTombstone,
   sniffLinksForItem,
   updatePoolChannel,
+  type PoolChannelConfig,
   type PoolItem,
 } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
@@ -41,13 +46,22 @@ import {
 
 type MainMode = 'pool_wall' | 'pool_swipe' | 'tombstones' | 'radar';
 
-const CHANNEL_FILTERS = [
-  { key: '', label: '全部来源' },
-  { key: 'actor_radar', label: '演员雷达' },
-  { key: 'userscript_import', label: '油猴导入' },
-  { key: 'rss', label: 'RSS 订阅' },
-  { key: 'manual', label: '手工添加' },
+const FALLBACK_CHANNELS: PoolChannelConfig[] = [
+  { channel: 'actor_radar', name: '演员发售雷达', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
+  { channel: 'userscript', name: '油猴伴侣导入', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
+  { channel: 'rss', name: 'RSS 订阅流', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
+  { channel: 'javdb_watchlist', name: 'JavDB 想看片单', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
+  { channel: 'manual', name: '手动加入', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
 ];
+
+const STATE_LABELS: Record<string, string> = {
+  new: '待审',
+  upgrade_available: '可洗版',
+  wanted: '已想看',
+  deferred: '已延后',
+  tombstoned: '已入墓碑',
+  owned_sufficient: '库存满足',
+};
 
 const RADAR_TABS = [
   { key: 'all', label: '全部追踪' },
@@ -60,14 +74,33 @@ const RADAR_TABS = [
 
 export const RadarPage: React.FC = () => {
   const navigate = useNavigate();
-  const { pushToast } = useApp();
+  const { pushToast, authUser, capabilities } = useApp();
+  const isAdmin = !authUser || authUser.role === 'admin';
   const [mode, setMode] = useState<MainMode>('pool_wall');
   const [channel, setChannel] = useState('');
   const [stateFilter, setStateFilter] = useState('');
   const [swipeIdx, setSwipeIdx] = useState(0);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [batchActionSpec, setBatchActionSpec] = useState('');
   const [batchBusy, setBatchBusy] = useState(false);
   const [sniffedMap, setSniffedMap] = useState<Record<string, Array<{ uri: string; kind?: string; label?: string; size_text?: string }>>>({});
+
+  // Custom sub-pool creation & channel policy drawer state
+  const [createPoolOpen, setCreatePoolOpen] = useState(false);
+  const [newPoolSlug, setNewPoolSlug] = useState('');
+  const [newPoolName, setNewPoolName] = useState('');
+  const [newPoolMode, setNewPoolMode] = useState<'manual_review' | 'auto_push'>('manual_review');
+  const [newPoolInterval, setNewPoolInterval] = useState('0');
+  const [creatingPool, setCreatingPool] = useState(false);
+
+  const [policyOpen, setPolicyOpen] = useState(false);
+  const [policyEnabled, setPolicyEnabled] = useState(true);
+  const [policyInterval, setPolicyInterval] = useState('0');
+  const [policyBlocked, setPolicyBlocked] = useState('');
+  const [policySkipComp, setPolicySkipComp] = useState(true);
+  const [policyRequireLinks, setPolicyRequireLinks] = useState(false);
+  const [policyMaxPerRun, setPolicyMaxPerRun] = useState('20');
+  const [savingPolicy, setSavingPolicy] = useState(false);
 
   // Actor radar state
   const [radarTab, setRadarTab] = useState('all');
@@ -80,11 +113,31 @@ export const RadarPage: React.FC = () => {
     enabled: !transport.isDemoMode() && (mode === 'pool_wall' || mode === 'pool_swipe'),
   });
 
-  const { data: poolChannels = [], refetch: refetchChannels } = useQuery({
+  const { data: poolChannelsRaw = [], refetch: refetchChannels } = useQuery({
     queryKey: ['v1-pool-channels'],
     queryFn: fetchPoolChannels,
-    enabled: !transport.isDemoMode() && mode === 'pool_wall',
+    enabled: !transport.isDemoMode() && (mode === 'pool_wall' || mode === 'pool_swipe'),
   });
+
+  const poolChannels: PoolChannelConfig[] = poolChannelsRaw.length > 0 ? poolChannelsRaw : FALLBACK_CHANNELS;
+  const activeChannelObj = channel ? poolChannels.find((c) => c.channel === channel) : undefined;
+  const poolPluginActions = (capabilities?.plugins?.actions || []).filter(
+    (a) => !a.requires_admin || isAdmin,
+  );
+
+  useEffect(() => {
+    if (!activeChannelObj) {
+      setPolicyOpen(false);
+      return;
+    }
+    const f = activeChannelObj.auto_push_filters || {};
+    setPolicyEnabled(Boolean(activeChannelObj.enabled));
+    setPolicyInterval(String(activeChannelObj.poll_interval_minutes ?? 0));
+    setPolicyBlocked(Array.isArray(f.blocked_keywords) ? f.blocked_keywords.join(', ') : '');
+    setPolicySkipComp(Boolean(f.skip_compilations ?? true));
+    setPolicyRequireLinks(Boolean(f.require_links ?? false));
+    setPolicyMaxPerRun(String(f.max_per_run ?? 20));
+  }, [activeChannelObj]);
 
   const toggleSelectPoolId = (id: number) =>
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -93,13 +146,17 @@ export const RadarPage: React.FC = () => {
     if (selectedIds.length === 0) return;
     setBatchBusy(true);
     try {
-      await batchDecidePoolItems({ item_ids: selectedIds, decision });
+      await batchDecidePoolItems({
+        item_ids: selectedIds,
+        decision,
+        trigger_action: decision === 'want' && batchActionSpec ? batchActionSpec : undefined,
+      });
       pushToast(
         `已批量处理 ${selectedIds.length} 条（${decision === 'want' ? '标为想看' : decision === 'tombstone' ? '忽略并记入墓碑' : '延后'}）`,
         'accent',
       );
       setSelectedIds([]);
-      await refetchPool();
+      await Promise.all([refetchPool(), refetchChannels()]);
     } catch (e) {
       pushToast(e instanceof Error ? e.message : '批量处理失败', 'danger');
     } finally {
@@ -124,18 +181,19 @@ export const RadarPage: React.FC = () => {
   const currentSwipe = swipeCandidates[swipeIdx % Math.max(1, swipeCandidates.length)];
 
   const handleDecision = async (item: PoolItem, decision: 'wanted' | 'ignored' | 'skipped') => {
+    const label = item.number || item.canonical_key;
     try {
       await decidePoolItem(item.id, decision);
       pushToast(
         decision === 'wanted'
-          ? `${item.number} 已标为想看 ★`
+          ? `${label} 已标为想看 ★`
           : decision === 'ignored'
-            ? `${item.number} 已忽略并记入永久墓碑`
-            : `已跳过 ${item.number}`,
+            ? `${label} 已忽略并记入永久墓碑`
+            : `已跳过 ${label}`,
         decision === 'wanted' ? 'accent' : 'info',
       );
       setSwipeIdx((i) => i + 1);
-      await refetchPool();
+      await Promise.all([refetchPool(), refetchChannels()]);
     } catch (e) {
       pushToast(e instanceof Error ? e.message : '审片操作失败', 'danger');
     }
@@ -214,62 +272,339 @@ export const RadarPage: React.FC = () => {
       {mode === 'pool_wall' ? (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap gap-1.5">
-              {CHANNEL_FILTERS.map((ch) => (
-                <GlassCapsule key={ch.key || 'all'} size="sm" active={channel === ch.key} onClick={() => setChannel(ch.key)}>
-                  {ch.label}
+            {/* 动态分池切换栏（内置 5 池 + 任意自定义子池 + 实时待审角标） */}
+            <div className="flex flex-wrap items-center gap-1.5" data-testid="pool-channels-bar">
+              <GlassCapsule
+                size="sm"
+                active={channel === ''}
+                onClick={() => {
+                  setChannel('');
+                  setSelectedIds([]);
+                }}
+              >
+                全部子池
+              </GlassCapsule>
+              {poolChannels.map((ch) => {
+                const pending = Number(ch.pending_count ?? 0);
+                const isAuto = ch.dispatch_mode === 'auto_push';
+                return (
+                  <GlassCapsule
+                    key={ch.channel}
+                    size="sm"
+                    active={channel === ch.channel}
+                    onClick={() => {
+                      setChannel(ch.channel);
+                      setSelectedIds([]);
+                    }}
+                    className={!ch.enabled ? 'opacity-55' : ''}
+                  >
+                    {isAuto ? <Zap className="w-3 h-3 text-amber-300" /> : null}
+                    <span>{ch.name || ch.channel}</span>
+                    {pending > 0 ? (
+                      <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-white/15 tabular-nums">
+                        {pending}
+                      </span>
+                    ) : null}
+                  </GlassCapsule>
+                );
+              })}
+              {isAdmin && !transport.isDemoMode() ? (
+                <GlassCapsule
+                  size="sm"
+                  active={createPoolOpen}
+                  onClick={() => setCreatePoolOpen((v) => !v)}
+                  data-testid="btn-create-subpool"
+                >
+                  <Plus className="w-3.5 h-3.5 text-[var(--ink)]" /> 新建子池
                 </GlassCapsule>
-              ))}
+              ) : null}
             </div>
+
             <div className="flex flex-wrap gap-1.5">
               {[
-                { key: '', label: '全部状态' },
-                { key: 'pending', label: '待审' },
+                { key: '', label: '全部活跃' },
+                { key: 'new', label: '待审新作' },
+                { key: 'upgrade_available', label: '可洗版' },
                 { key: 'wanted', label: '已想看' },
+                { key: 'deferred', label: '已延后' },
               ].map((st) => (
                 <GlassCapsule key={st.key || 'all'} size="sm" active={stateFilter === st.key} onClick={() => setStateFilter(st.key)}>
                   {st.label}
                 </GlassCapsule>
               ))}
-              <GlassCapsule size="sm" onClick={() => void refetchPool()}>
+              {poolItems.length > 0 ? (
+                <GlassCapsule
+                  size="sm"
+                  onClick={() =>
+                    setSelectedIds((prev) =>
+                      prev.length === poolItems.length ? [] : poolItems.map((x) => x.id),
+                    )
+                  }
+                >
+                  {selectedIds.length === poolItems.length ? '取消全选' : '全选本页'}
+                </GlassCapsule>
+              ) : null}
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  void refetchPool();
+                  void refetchChannels();
+                }}
+              >
                 <RefreshCw className="w-3.5 h-3.5" />
               </GlassCapsule>
             </div>
           </div>
 
-          {/* 当前频道分池策略（人工审片 / 自动推送） */}
-          {channel && poolChannels.find((c) => c.channel === channel) ? (
+          {/* 管理员新建自定义订阅子池表单 */}
+          {createPoolOpen && isAdmin ? (
+            <form
+              data-testid="create-subpool-form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const rawSlug = newPoolSlug.trim().toLowerCase();
+                if (!rawSlug) {
+                  pushToast('请填写子池标识（如 custom:s1_4k）', 'danger');
+                  return;
+                }
+                const slug = rawSlug.includes(':') ? rawSlug : `custom:${rawSlug}`;
+                setCreatingPool(true);
+                try {
+                  await createOrUpdatePoolChannel({
+                    channel: slug,
+                    name: newPoolName.trim() || slug,
+                    enabled: true,
+                    dispatch_mode: newPoolMode,
+                    poll_interval_minutes: Math.max(0, Number(newPoolInterval) || 0),
+                  });
+                  pushToast(`自定义子池「${newPoolName.trim() || slug}」已创建`, 'accent');
+                  setNewPoolSlug('');
+                  setNewPoolName('');
+                  setNewPoolMode('manual_review');
+                  setNewPoolInterval('0');
+                  setCreatePoolOpen(false);
+                  await refetchChannels();
+                  setChannel(slug);
+                } catch (err) {
+                  pushToast(err instanceof Error ? err.message : '创建子池失败', 'danger');
+                } finally {
+                  setCreatingPool(false);
+                }
+              }}
+              className="p-4 rounded-2xl bg-black/30 border border-[rgba(var(--ink-rgb),0.4)] space-y-3 text-xs"
+            >
+              <div className="font-semibold text-white">新建自定义订阅子池</div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                <input
+                  value={newPoolSlug}
+                  onChange={(e) => setNewPoolSlug(e.target.value)}
+                  placeholder="子池标识（如 s1_4k）"
+                  className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                />
+                <input
+                  value={newPoolName}
+                  onChange={(e) => setNewPoolName(e.target.value)}
+                  placeholder="显示名称（如 S1 4K 精选）"
+                  className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                />
+                <select
+                  value={newPoolMode}
+                  onChange={(e) => setNewPoolMode(e.target.value as 'manual_review' | 'auto_push')}
+                  className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                >
+                  <option value="manual_review" className="bg-[#161215]">人工审片（先看卡再决定）</option>
+                  <option value="auto_push" className="bg-[#161215]">自动推送（命中规则免审直推）</option>
+                </select>
+                <input
+                  type="number"
+                  min={0}
+                  max={10080}
+                  value={newPoolInterval}
+                  onChange={(e) => setNewPoolInterval(e.target.value)}
+                  placeholder="轮询间隔分钟（0=手动）"
+                  className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <GlassCapsule size="sm" onClick={() => setCreatePoolOpen(false)}>取消</GlassCapsule>
+                <PrimaryCta size="sm" type="submit" disabled={creatingPool || !newPoolSlug.trim()}>
+                  {creatingPool ? '创建中…' : '创建子池'}
+                </PrimaryCta>
+              </div>
+            </form>
+          ) : null}
+
+          {/* 当前子池分池策略 + 过滤规则配置（manual_review / auto_push + auto_push_filters） */}
+          {activeChannelObj ? (
             (() => {
-              const chObj = poolChannels.find((c) => c.channel === channel)!;
+              const chObj = activeChannelObj;
               const isAuto = chObj.dispatch_mode === 'auto_push';
               return (
-                <div className="px-4 py-2.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="text-[var(--text-dim)]">
-                    当前来源策略：<strong className="text-white">{chObj.name || chObj.channel}</strong> ·{' '}
-                    {isAuto ? '命中优选规则自动推送' : '全部进入人工审片墙'}
-                  </span>
-                  <GlassCapsule
-                    size="sm"
-                    active={isAuto}
-                    onClick={async () => {
-                      const nextMode = isAuto ? 'manual_review' : 'auto_push';
-                      await updatePoolChannel(chObj.channel, { dispatch_mode: nextMode });
-                      pushToast(`已切换为「${nextMode === 'auto_push' ? '自动推送' : '人工审片'}」模式`, 'accent');
-                      await refetchChannels();
-                    }}
-                  >
-                    {isAuto ? '切换回人工审片' : '开启自动推送'}
-                  </GlassCapsule>
+                <div className="rounded-2xl bg-white/[0.04] border border-[var(--stroke)] overflow-hidden text-xs" data-testid="channel-policy-bar">
+                  <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-[var(--text-dim)]">
+                      <strong className="text-white">{chObj.name || chObj.channel}</strong>
+                      <span className="font-mono text-[10px] text-[var(--text-faint)]">{chObj.channel}</span>
+                      <span
+                        className={[
+                          'px-2 py-0.5 rounded-full text-[10px]',
+                          chObj.enabled ? 'bg-emerald-500/15 text-emerald-300' : 'bg-white/10 text-[var(--text-faint)]',
+                        ].join(' ')}
+                      >
+                        {chObj.enabled ? '启用中' : '已暂停'}
+                      </span>
+                      <span>·</span>
+                      <span>{isAuto ? '⚡ 自动推送模式' : '人工审片模式'}</span>
+                      {chObj.poll_interval_minutes ? (
+                        <span className="text-[11px] text-[var(--text-faint)]">· 每 {chObj.poll_interval_minutes} 分钟轮询</span>
+                      ) : null}
+                    </div>
+                    {isAdmin ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <GlassCapsule
+                          size="sm"
+                          active={isAuto}
+                          onClick={async () => {
+                            const nextMode = isAuto ? 'manual_review' : 'auto_push';
+                            await updatePoolChannel(chObj.channel, { dispatch_mode: nextMode });
+                            pushToast(`「${chObj.name || chObj.channel}」已切换为${nextMode === 'auto_push' ? '自动推送' : '人工审片'}`, 'accent');
+                            await refetchChannels();
+                          }}
+                        >
+                          <Zap className="w-3 h-3" /> {isAuto ? '切回人工审片' : '开启自动推送'}
+                        </GlassCapsule>
+                        <GlassCapsule size="sm" active={policyOpen} onClick={() => setPolicyOpen((v) => !v)}>
+                          <SlidersHorizontal className="w-3 h-3" /> 过滤与推送规则
+                        </GlassCapsule>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {policyOpen && isAdmin ? (
+                    <div className="px-4 py-3.5 border-t border-[var(--stroke)] bg-black/25 space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-[11px] text-[var(--text-faint)] mb-1">屏蔽关键词（逗号分隔）</label>
+                          <input
+                            value={policyBlocked}
+                            onChange={(e) => setPolicyBlocked(e.target.value)}
+                            placeholder="VR, 合集, BEST, 总集篇"
+                            className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-[var(--text-faint)] mb-1">单次自动推送上限</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={200}
+                            value={policyMaxPerRun}
+                            onChange={(e) => setPolicyMaxPerRun(e.target.value)}
+                            className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-[var(--text-faint)] mb-1">轮询间隔（分钟，0=不自动轮询）</label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={10080}
+                            value={policyInterval}
+                            onChange={(e) => setPolicyInterval(e.target.value)}
+                            className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-4">
+                          <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-dim)]">
+                            <input
+                              type="checkbox"
+                              checked={policyEnabled}
+                              onChange={(e) => setPolicyEnabled(e.target.checked)}
+                              className="accent-[var(--accent)]"
+                            />
+                            启用该子池
+                          </label>
+                          <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-dim)]">
+                            <input
+                              type="checkbox"
+                              checked={policySkipComp}
+                              onChange={(e) => setPolicySkipComp(e.target.checked)}
+                              className="accent-[var(--accent)]"
+                            />
+                            自动跳过合集/精选
+                          </label>
+                          <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-dim)]">
+                            <input
+                              type="checkbox"
+                              checked={policyRequireLinks}
+                              onChange={(e) => setPolicyRequireLinks(e.target.checked)}
+                              className="accent-[var(--accent)]"
+                            />
+                            仅当嗅探到资源链接时才自动推送
+                          </label>
+                        </div>
+                        <PrimaryCta
+                          size="sm"
+                          disabled={savingPolicy}
+                          onClick={async () => {
+                            setSavingPolicy(true);
+                            try {
+                              const kws = policyBlocked
+                                .split(/[,，\n]/)
+                                .map((s) => s.trim())
+                                .filter(Boolean);
+                              await updatePoolChannel(chObj.channel, {
+                                enabled: policyEnabled,
+                                poll_interval_minutes: Math.max(0, Number(policyInterval) || 0),
+                                auto_push_filters: {
+                                  blocked_keywords: kws,
+                                  skip_compilations: policySkipComp,
+                                  require_links: policyRequireLinks,
+                                  max_per_run: Math.max(1, Number(policyMaxPerRun) || 20),
+                                },
+                              });
+                              pushToast(`子池「${chObj.name || chObj.channel}」规则已保存`, 'accent');
+                              await refetchChannels();
+                              setPolicyOpen(false);
+                            } catch (err) {
+                              pushToast(err instanceof Error ? err.message : '保存规则失败', 'danger');
+                            } finally {
+                              setSavingPolicy(false);
+                            }
+                          }}
+                        >
+                          {savingPolicy ? '保存中…' : '保存子池规则'}
+                        </PrimaryCta>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               );
             })()
           ) : null}
 
-          {/* 多选批量审片条（batch-decide） */}
+          {/* 多选批量审片条（batch-decide + 可选插件联动） */}
           {selectedIds.length > 0 ? (
             <div className="px-4 py-2.5 rounded-2xl bg-[rgba(var(--accent-rgb),0.16)] border border-[rgba(var(--ink-rgb),0.45)] flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-white">已勾选 {selectedIds.length} 条订阅项</span>
               <div className="flex flex-wrap items-center gap-1.5">
+                {poolPluginActions.length > 0 ? (
+                  <select
+                    value={batchActionSpec}
+                    onChange={(e) => setBatchActionSpec(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-full bg-black/40 border border-white/15 text-white text-[11px]"
+                    title="标为想看后顺带触发的扩展动作"
+                  >
+                    <option value="" className="bg-[#161215]">仅标想看（不触发插件）</option>
+                    {poolPluginActions.map((a) => (
+                      <option key={`${a.plugin_id}:${a.id}`} value={`${a.plugin_id}:${a.id}`} className="bg-[#161215]">
+                        标想看 + {a.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
                 <PrimaryCta size="sm" disabled={batchBusy} onClick={() => void handleBatchDecide('want')}>
                   批量标想看
                 </PrimaryCta>
@@ -320,7 +655,9 @@ export const RadarPage: React.FC = () => {
                             {it.source_channel}
                           </span>
                         </div>
-                        <span className="text-[11px] text-[var(--text-faint)]">{it.state}</span>
+                        <span className="text-[11px] text-[var(--text-faint)]">
+                          {STATE_LABELS[it.state] || it.state}
+                        </span>
                       </div>
 
                       <div className="text-sm font-semibold text-white line-clamp-2">{it.title || it.number || it.canonical_key}</div>

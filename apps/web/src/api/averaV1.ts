@@ -1,5 +1,10 @@
 import { transport } from '@/adapters/transport';
-import type { CloudUserPreferences } from '@/types/amane';
+import type {
+  AdminUserRecord,
+  AuthSecuritySettings,
+  CloudUserPreferences,
+  PublicLoginUser,
+} from '@/types/amane';
 
 /* =========================================================================
  * AVera Official `/api/v1/*` Complete Typed Client
@@ -479,12 +484,18 @@ export async function fetchPoolItems(params: {
 
 export async function decidePoolItem(
   itemId: number,
-  decision: 'wanted' | 'ignored' | 'skipped' | 'deferred',
+  decision: 'want' | 'tombstone' | 'defer' | 'wanted' | 'ignored' | 'skipped' | 'deferred',
   reason = '',
 ): Promise<Record<string, unknown>> {
+  const mapped: 'want' | 'tombstone' | 'defer' =
+    decision === 'wanted' || decision === 'want'
+      ? 'want'
+      : decision === 'ignored' || decision === 'tombstone'
+        ? 'tombstone'
+        : 'defer';
   return transport.request(`/api/v1/pool/items/${itemId}/decide`, {
     method: 'POST',
-    body: JSON.stringify({ decision, reason }),
+    body: JSON.stringify({ decision: mapped, reason }),
   });
 }
 
@@ -589,16 +600,23 @@ export async function fetchMcpInfo(): Promise<Record<string, unknown>> {
 }
 
 export interface DeviceSessionItem {
-  session_id: string;
+  session_ref: string;
+  session_id?: string;
   user_id: number;
   username?: string;
+  display_name?: string;
+  avatar_url?: string;
   role?: string;
   device_name: string;
   device_type: string;
   ip: string;
+  user_agent?: string;
   created_at: string;
   last_seen_at?: string;
   expires_at?: string;
+  revoked_at?: string;
+  is_active?: boolean;
+  is_disabled?: boolean;
 }
 
 export async function fetchAuthSessions(): Promise<DeviceSessionItem[]> {
@@ -606,8 +624,149 @@ export async function fetchAuthSessions(): Promise<DeviceSessionItem[]> {
   return Array.isArray(res.items) ? res.items : [];
 }
 
-export async function revokeAuthSession(sessionId: string): Promise<void> {
-  await transport.request(`/api/v1/auth/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+export async function revokeAuthSession(sessionRef: string): Promise<void> {
+  await transport.request(`/api/v1/auth/sessions/${encodeURIComponent(sessionRef)}`, { method: 'DELETE' });
+}
+
+// --- 9b. Emby-Grade Multi-User Auth Picker, Admin RBAC & Self-Service ---
+export async function fetchPublicUsers(): Promise<{
+  items: PublicLoginUser[];
+  hidden_reason: string;
+}> {
+  const res = await transport.request<{ items?: PublicLoginUser[]; hidden_reason?: string }>(
+    '/api/v1/auth/public-users',
+    { timeoutMs: 5000 },
+  );
+  return {
+    items: Array.isArray(res.items) ? res.items : [],
+    hidden_reason: String(res.hidden_reason || ''),
+  };
+}
+
+export async function fetchAdminUsers(): Promise<AdminUserRecord[]> {
+  const res = await transport.request<{ items?: AdminUserRecord[] }>('/api/v1/users');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function createAdminUser(payload: {
+  username: string;
+  password: string;
+  role?: 'admin' | 'viewer';
+  display_name?: string;
+  avatar_url?: string;
+  is_disabled?: boolean;
+  hidden_on_login?: boolean;
+  allowed_library_ids?: string[] | null;
+  can_download?: boolean;
+  can_use_ai?: boolean;
+  ai_daily_budget_usd?: number | null;
+  can_cast?: boolean;
+  can_edit_meta?: boolean;
+  max_concurrent_sessions?: number;
+}): Promise<AdminUserRecord> {
+  const res = await transport.request<{ ok?: boolean; user: AdminUserRecord }>('/api/v1/users', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return res.user;
+}
+
+export async function updateAdminUser(
+  userId: number,
+  patch: Partial<{
+    role: 'admin' | 'viewer';
+    display_name: string;
+    avatar_url: string;
+    is_disabled: boolean;
+    hidden_on_login: boolean;
+    allowed_library_ids: string[] | null;
+    can_download: boolean;
+    can_use_ai: boolean;
+    ai_daily_budget_usd: number | null;
+    can_cast: boolean;
+    can_edit_meta: boolean;
+    max_concurrent_sessions: number;
+  }>,
+): Promise<AdminUserRecord> {
+  const res = await transport.request<{ ok?: boolean; user: AdminUserRecord }>(`/api/v1/users/${userId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+  return res.user;
+}
+
+export async function deleteAdminUser(userId: number): Promise<void> {
+  await transport.request(`/api/v1/users/${userId}`, { method: 'DELETE' });
+}
+
+export async function resetAdminUserPassword(
+  userId: number,
+  newPassword: string,
+  revokeSessions = true,
+): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/users/${userId}/reset-password`, {
+    method: 'POST',
+    body: JSON.stringify({ new_password: newPassword, revoke_sessions: revokeSessions }),
+  });
+}
+
+export async function setAdminUserDisabled(userId: number, disabled: boolean): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/users/${userId}/disable`, {
+    method: 'POST',
+    body: JSON.stringify({ disabled }),
+  });
+}
+
+export async function fetchAdminSessions(activeOnly = true): Promise<DeviceSessionItem[]> {
+  const res = await transport.request<{ items?: DeviceSessionItem[] }>(
+    `/api/v1/admin/sessions?active_only=${activeOnly ? 'true' : 'false'}`,
+  );
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchAuthSettings(): Promise<AuthSecuritySettings> {
+  const res = await transport.request<{ ok?: boolean; settings?: AuthSecuritySettings }>('/api/v1/admin/auth-settings');
+  return (
+    res.settings || {
+      hide_users_on_wan: true,
+      hide_all_public_users: false,
+      session_limit_policy: 'evict_oldest',
+    }
+  );
+}
+
+export async function updateAuthSettings(patch: Partial<AuthSecuritySettings>): Promise<AuthSecuritySettings> {
+  const res = await transport.request<{ ok?: boolean; settings?: AuthSecuritySettings }>('/api/v1/admin/auth-settings', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+  return (
+    res.settings || {
+      hide_users_on_wan: true,
+      hide_all_public_users: false,
+      session_limit_policy: 'evict_oldest',
+    }
+  );
+}
+
+export async function updateMyProfile(payload: {
+  display_name?: string;
+  avatar_url?: string;
+}): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/users/me/profile', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function changeMyPassword(
+  oldPassword: string,
+  newPassword: string,
+): Promise<{ ok: boolean; revoked_other_sessions?: number }> {
+  return transport.request('/api/v1/users/me/password', {
+    method: 'POST',
+    body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+  });
 }
 
 export async function createScopedToken(
@@ -884,15 +1043,34 @@ export interface LanDiscoveryAdminStatus {
   local_ipv4s?: string[];
 }
 
+function normalizeLanDiscoveryStatus(raw: Record<string, unknown>): LanDiscoveryAdminStatus {
+  const cfg = (raw.config && typeof raw.config === 'object' ? raw.config : raw) as Record<string, unknown>;
+  const rt = (raw.runtime && typeof raw.runtime === 'object' ? raw.runtime : {}) as Record<string, unknown>;
+  return {
+    enabled: cfg.enabled !== false,
+    server_id: String(cfg.server_id || ''),
+    server_name: String(cfg.server_name || 'AVera Server'),
+    advertise_url: String(cfg.advertise_url || ''),
+    wan_url: String(cfg.wan_url || ''),
+    share_wan_url: Boolean(cfg.share_wan_url),
+    udp_port: Number(rt.udp_bound_port ?? cfg.udp_port ?? 8781),
+    mdns_active: Boolean(rt.mdns_running ?? cfg.mdns_active),
+    udp_active: Boolean(rt.udp_running ?? cfg.udp_active),
+    local_ipv4s: Array.isArray(rt.local_ips) ? (rt.local_ips as string[]) : Array.isArray(cfg.local_ipv4s) ? (cfg.local_ipv4s as string[]) : [],
+  };
+}
+
 export async function fetchLanDiscoveryConfig(): Promise<LanDiscoveryAdminStatus> {
-  return transport.request<LanDiscoveryAdminStatus>('/api/v1/network/discovery');
+  const raw = await transport.request<Record<string, unknown>>('/api/v1/network/discovery');
+  return normalizeLanDiscoveryStatus(raw);
 }
 
 export async function updateLanDiscoveryConfig(patch: Partial<LanDiscoveryAdminStatus>): Promise<LanDiscoveryAdminStatus> {
-  return transport.request<LanDiscoveryAdminStatus>('/api/v1/network/discovery', {
+  const raw = await transport.request<Record<string, unknown>>('/api/v1/network/discovery', {
     method: 'PUT',
     body: JSON.stringify(patch),
   });
+  return normalizeLanDiscoveryStatus(raw);
 }
 
 // --- 15. Auto-Ingest 4-Stage Flywheel (`GET/PUT /api/v1/ingest/pipeline/*`) ---
@@ -934,6 +1112,7 @@ export async function fetchIngestPipelineStatus(limit = 20): Promise<Record<stri
 export interface PoolChannelConfig {
   channel: string;
   name?: string;
+  is_builtin?: boolean;
   enabled: boolean;
   dispatch_mode: 'manual_review' | 'auto_push' | string;
   poll_interval_minutes?: number;
@@ -943,12 +1122,25 @@ export interface PoolChannelConfig {
     max_per_run?: number;
     require_links?: boolean;
   };
+  counts?: Record<string, number>;
+  pending_count?: number;
+  wanted_count?: number;
+  updated_at?: string;
 }
 
 export async function fetchPoolChannels(): Promise<PoolChannelConfig[]> {
   const res = await transport.request<{ items?: PoolChannelConfig[]; channels?: PoolChannelConfig[] }>('/api/v1/pool/channels');
   const list = res.items ?? res.channels;
   return Array.isArray(list) ? list : [];
+}
+
+export async function createOrUpdatePoolChannel(
+  payload: Partial<PoolChannelConfig> & { channel: string },
+): Promise<{ ok: boolean; channel: PoolChannelConfig }> {
+  return transport.request('/api/v1/pool/channels', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function updatePoolChannel(channel: string, patch: Partial<PoolChannelConfig>): Promise<Record<string, unknown>> {

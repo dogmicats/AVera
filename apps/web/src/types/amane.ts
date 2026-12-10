@@ -74,8 +74,52 @@ export interface AuthUser {
   user_id?: number;
   username: string;
   role: 'admin' | 'viewer' | string;
+  display_name?: string;
+  avatar_url?: string;
+  is_disabled?: boolean;
+  hidden_on_login?: boolean;
+  allowed_library_ids?: string[] | null;
+  can_download?: boolean;
+  can_use_ai?: boolean;
+  ai_daily_budget_usd?: number | null;
+  can_cast?: boolean;
+  can_edit_meta?: boolean;
+  max_concurrent_sessions?: number;
   auth_mode?: string;
   csrf_token?: string;
+}
+
+export interface PublicLoginUser {
+  id: number;
+  username: string;
+  display_name: string;
+  avatar_url: string;
+}
+
+export interface AdminUserRecord {
+  id: number;
+  username: string;
+  role: 'admin' | 'viewer' | string;
+  display_name: string;
+  avatar_url: string;
+  is_disabled: boolean;
+  hidden_on_login: boolean;
+  allowed_library_ids: string[] | null;
+  can_download: boolean;
+  can_use_ai: boolean;
+  ai_daily_budget_usd: number | null;
+  can_cast: boolean;
+  can_edit_meta: boolean;
+  max_concurrent_sessions: number;
+  active_sessions: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface AuthSecuritySettings {
+  hide_users_on_wan: boolean;
+  hide_all_public_users: boolean;
+  session_limit_policy: 'evict_oldest' | 'reject';
 }
 
 export type CardTitleField =
