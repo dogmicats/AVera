@@ -1,0 +1,334 @@
+"""Smart Groups, Privacy Isolation & Multi-Type Media Classification API router."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from server.api.v1.router import (
+    AuthPrincipal,
+    get_ctx,
+    require_admin,
+    require_admin_or_curate,
+    require_user,
+    resolve_allowed_library_keys,
+)
+from server.context import AppContext
+from server.media.classifier import CONTENT_TYPE_META, normalize_content_type
+
+
+class SmartGroupCreatePayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    group_key: str = ""
+    icon: str = "📁"
+    pinned: bool = True
+    sort_order: int = 0
+    visibility_mode: str = Field(default="normal", pattern="^(normal|hide_home|private)$")
+    view_mode: str = Field(default="auto", pattern="^(auto|poster_2x3|landscape_16x9|shorts_9x16)$")
+    default_sort: str = "recent"
+    filter: dict[str, Any] = Field(default_factory=dict)
+    include_keys: list[str] = Field(default_factory=list)
+    exclude_keys: list[str] = Field(default_factory=list)
+
+
+class SmartGroupUpdatePayload(BaseModel):
+    name: str | None = None
+    icon: str | None = None
+    pinned: bool | None = None
+    sort_order: int | None = None
+    visibility_mode: str | None = None
+    view_mode: str | None = None
+    default_sort: str | None = None
+    filter: dict[str, Any] | None = None
+    include_keys: list[str] | None = None
+    exclude_keys: list[str] | None = None
+
+
+class GroupPreviewPayload(BaseModel):
+    filter: dict[str, Any] = Field(default_factory=dict)
+
+
+class GroupItemMemberPayload(BaseModel):
+    canonical_key: str = Field(..., min_length=1)
+    remove: bool = False
+
+
+class ApplyRecommendationsPayload(BaseModel):
+    group_keys: list[str] = Field(default_factory=list)
+
+
+class BatchReclassifyPayload(BaseModel):
+    canonical_keys: list[str] = Field(..., min_length=1)
+    content_type: str = Field(..., min_length=1)
+    lock: bool = True
+
+
+class PromoteItemPayload(BaseModel):
+    target_number: str = Field(..., min_length=2, max_length=64)
+    scrape_now: bool = False
+
+
+def build_groups_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1", tags=["v1-smart-groups"])
+
+    @router.get("/catalog/content-types")
+    def list_content_types(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Return the 7 canonical content types with live counts (respecting private isolation & RBAC)."""
+        hidden_ids = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
+        counts: dict[str, int] = {k: 0 for k in CONTENT_TYPE_META}
+        with ctx.db.catalog_db() as cconn:
+            allowed_iids: set[int] | None = None
+            if allowed_libs is not None:
+                if not allowed_libs:
+                    allowed_iids = set()
+                else:
+                    lks = sorted(allowed_libs)
+                    ph = ",".join("?" * len(lks))
+                    allowed_iids = {
+                        int(r["item_id"])
+                        for r in cconn.execute(
+                            f"SELECT DISTINCT item_id FROM catalog_sources WHERE library_key IN ({ph})",
+                            tuple(lks),
+                        ).fetchall()
+                    }
+            for r in cconn.execute("SELECT id, content_type FROM catalog_items").fetchall():
+                iid = int(r["id"])
+                if iid in hidden_ids:
+                    continue
+                if allowed_iids is not None and iid not in allowed_iids:
+                    continue
+                ct = normalize_content_type(r["content_type"] or "") or "jav"
+                counts[ct] = counts.get(ct, 0) + 1
+        items = [
+            {
+                "key": k,
+                **meta,
+                "count": int(counts.get(k, 0)),
+            }
+            for k, meta in CONTENT_TYPE_META.items()
+        ]
+        return {"items": items, "total": sum(counts.values())}
+
+    @router.get("/groups")
+    def list_groups(
+        include_previews: bool = Query(default=True),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
+        items = ctx.smart_groups.list_groups(
+            include_previews=include_previews,
+            sign_fn=lambda iid: ctx.sign_media_urls(iid),
+            allowed_library_keys=allowed_libs,
+        )
+        return {"items": items, "total": len(items)}
+
+    @router.post("/groups")
+    def create_group(
+        payload: SmartGroupCreatePayload,
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            g = ctx.smart_groups.create_group(
+                name=payload.name,
+                group_key=payload.group_key,
+                icon=payload.icon,
+                pinned=payload.pinned,
+                sort_order=payload.sort_order,
+                visibility_mode=payload.visibility_mode,
+                view_mode=payload.view_mode,
+                default_sort=payload.default_sort,
+                filter_spec=payload.filter,
+                include_keys=payload.include_keys,
+                exclude_keys=payload.exclude_keys,
+                user_id=principal.user_id,
+            )
+            return {"ok": True, "group": g}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/groups/preview")
+    def preview_group_filter(
+        payload: GroupPreviewPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        allowed_libs = resolve_allowed_library_keys(ctx, principal)
+        return ctx.smart_groups.preview_filter(
+            payload.filter,
+            user_id=principal.user_id,
+            sign_fn=lambda iid: ctx.sign_media_urls(iid),
+            allowed_library_keys=allowed_libs,
+        )
+
+    @router.get("/groups/recommendations")
+    def recommend_groups(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        recs = ctx.smart_groups.recommend_starter_groups(
+            user_id=principal.user_id,
+            sign_fn=lambda iid: ctx.sign_media_urls(iid),
+        )
+        return {"items": recs, "total": len(recs)}
+
+    @router.post("/groups/apply-recommendations")
+    def apply_group_recommendations(
+        payload: ApplyRecommendationsPayload,
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.smart_groups.apply_recommendations(payload.group_keys, user_id=principal.user_id)
+
+    @router.post("/groups/recompute")
+    def recompute_all_groups(
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.smart_groups.recompute_all(user_id=principal.user_id)
+
+    @router.put("/groups/{group_key}")
+    def update_group(
+        group_key: str,
+        payload: SmartGroupUpdatePayload,
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            g = ctx.smart_groups.update_group(
+                group_key,
+                name=payload.name,
+                icon=payload.icon,
+                pinned=payload.pinned,
+                sort_order=payload.sort_order,
+                visibility_mode=payload.visibility_mode,
+                view_mode=payload.view_mode,
+                default_sort=payload.default_sort,
+                filter_spec=payload.filter,
+                include_keys=payload.include_keys,
+                exclude_keys=payload.exclude_keys,
+                user_id=principal.user_id,
+            )
+            return {"ok": True, "group": g}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/groups/{group_key}")
+    def delete_group(
+        group_key: str,
+        _admin: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.smart_groups.delete_group(group_key)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/groups/{group_key}/pin-item")
+    def pin_item_to_group(
+        group_key: str,
+        payload: GroupItemMemberPayload,
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.smart_groups.pin_or_exclude_item(
+                group_key,
+                payload.canonical_key,
+                mode="unpin" if payload.remove else "pin",
+                user_id=principal.user_id,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/groups/{group_key}/exclude-item")
+    def exclude_item_from_group(
+        group_key: str,
+        payload: GroupItemMemberPayload,
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.smart_groups.pin_or_exclude_item(
+                group_key,
+                payload.canonical_key,
+                mode="unexclude" if payload.remove else "exclude",
+                user_id=principal.user_id,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/catalog/reclassify-auto")
+    def reclassify_catalog_auto(
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Auto-classify all unlocked items into the 7 canonical content types & backfill rel_path."""
+        return ctx.smart_groups.reclassify_auto(user_id=principal.user_id)
+
+    @router.post("/catalog/items/batch-reclassify")
+    def batch_reclassify_items(
+        payload: BatchReclassifyPayload,
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.smart_groups.batch_reclassify(
+                payload.canonical_keys,
+                payload.content_type,
+                lock=payload.lock,
+                user_id=principal.user_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/catalog/items/{canonical_key}/promote")
+    def promote_catalog_item(
+        canonical_key: str,
+        payload: PromoteItemPayload,
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Promote a non-standard clip/item into a normalized JAV number (merges cleanly if already owned)."""
+        try:
+            res = ctx.smart_groups.promote_item_to_number(
+                canonical_key,
+                payload.target_number,
+                user_id=principal.user_id,
+            )
+            if payload.scrape_now and res.get("ok") and not res.get("merged"):
+                try:
+                    res["scrape_result"] = ctx.scraper.scrape_number(res["canonical_key"], persist=True)
+                except Exception as exc:
+                    res["scrape_error"] = str(exc)[:200]
+            return res
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/catalog/items/{canonical_key}/episodes")
+    def get_item_episodes(
+        canonical_key: str,
+        _principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.smart_groups.list_episodes(
+            canonical_key,
+            sign_fn=lambda iid: ctx.sign_media_urls(iid),
+        )
+
+    return router

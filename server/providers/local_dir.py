@@ -19,6 +19,15 @@ from typing import Any
 
 from server.db.canonical import parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.media.classifier import (
+    build_non_standard_canonical_key,
+    classify_media_item,
+    extract_cn_code,
+    infer_dir_default_content_type,
+    normalize_content_type,
+    parse_episode_info,
+)
+from server.media.fingerprint import compute_oshash, compute_rel_path, probe_video_meta
 from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
 from server.providers.fs_probe import PathState, probe_path
 from server.scraper.affix_learner import AffixLearner
@@ -317,6 +326,7 @@ class LocalDirProvider:
         subpath: str = "",
         prev_dir_mtimes: dict[str, int] | None = None,
         is_cloud_mount: bool = False,
+        default_content_type: str = "",
     ) -> dict[str, Any]:
         root = Path(root_path)
         effective_limit = limit if limit is not None else self.sandbox_limit
@@ -421,6 +431,8 @@ class LocalDirProvider:
         strm_count = 0
         affix_rule_hits = 0
         skipped_existing_cloud = 0
+        healed_moved_files = 0
+        deduped_oshash_copies = 0
         items_seen: set[int] = set()
         new_canonical_keys: list[str] = []
         non_standard_keys: list[str] = []
@@ -430,6 +442,23 @@ class LocalDirProvider:
         dir_cache: dict[Path, _DirSnapshot] = {}
 
         with self.db.catalog_db() as conn:
+            # Resolve library-level default_content_type if caller did not explicitly pass one
+            lib_default_ct = normalize_content_type(default_content_type)
+            if not lib_default_ct:
+                lrow = conn.execute(
+                    "SELECT name, config_json FROM libraries WHERE library_key = ?",
+                    (library_key,),
+                ).fetchone()
+                if lrow:
+                    try:
+                        import json as _json
+                        lcfg = _json.loads(lrow["config_json"] or "{}")
+                        lib_default_ct = normalize_content_type(lcfg.get("default_content_type", ""))
+                    except Exception:
+                        lib_default_ct = ""
+                    if not lib_default_ct:
+                        lib_default_ct = infer_dir_default_content_type(str(root), str(lrow["name"] or ""))
+
             known_cloud_sources: dict[str, tuple[int, int, int]] = {}
             if is_cloud_mount:
                 for kr in conn.execute(
@@ -447,6 +476,7 @@ class LocalDirProvider:
                     skipped_sidecar_files += 1
                     continue
                 norm_path = canonical_source_path(file_path)
+                rel_path = compute_rel_path(file_path, root)
                 # Cloud-mount zero-risk fast path: NEVER open .nfo or stat() already-known files!
                 if is_cloud_mount and norm_path in known_cloud_sources:
                     src_id, known_iid, was_online = known_cloud_sources[norm_path]
@@ -472,13 +502,18 @@ class LocalDirProvider:
                     break
 
                 is_strm = ext == ".strm"
+                oshash = ""
+                video_width = 0
+                video_height = 0
+                probed_duration = 0
+                probed_orientation = ""
                 if is_strm:
                     strm_count += 1
                     try:
                         stream_ref = file_path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0]
                     except Exception:
                         stream_ref = ""
-                    # Strict zero-risk policy: NEVER ffprobe or fetch remote bytes for .strm
+                    # Strict zero-risk policy: NEVER compute OSHash, ffprobe, or fetch remote bytes for .strm
                     file_size = 0
                     media_info: dict[str, Any] = {"strm_zero_probe": True}
                 else:
@@ -488,6 +523,9 @@ class LocalDirProvider:
                     except OSError:
                         file_size = 0
                     media_info = {"container": ext.lstrip(".")}
+                    # OSHash fast fingerprint ONLY on local physical drives (STRICTLY skipped on cloud mounts!)
+                    if not is_cloud_mount:
+                        oshash = compute_oshash(file_path)
 
                 parent_snap = _scan_dir_once(file_path.parent, dir_cache)
                 nfo_path = _find_companion_nfo(file_path, parent_snap)
@@ -507,12 +545,115 @@ class LocalDirProvider:
                 if has_sub and "中字" not in vtags:
                     vtags.append("中字")
 
-                norm_path = canonical_source_path(file_path)
                 source_provider = "strm" if is_strm else ("local" if provider_name in ("local", "strm") else provider_name)
 
+                # --- Directory-independent Move / Rename Survival via OSHash (local files only) ---
+                # If this exact local file (same oshash) already existed under another path that is now gone,
+                # heal catalog_sources.file_path in-place so ALL favorites/history/ratings/locks/group pins survive 100%!
+                healed_item_id: int | None = None
+                healed_ck: str = ""
+                if oshash and not is_cloud_mount and not is_strm:
+                    already_here = conn.execute(
+                        "SELECT id FROM catalog_sources WHERE provider = ? AND external_id = ?",
+                        (source_provider, norm_path),
+                    ).fetchone()
+                    if not already_here:
+                        prev_srcs = conn.execute(
+                            "SELECT cs.id, cs.item_id, cs.file_path, cs.library_key, ci.canonical_key, ci.is_non_standard "
+                            "FROM catalog_sources cs JOIN catalog_items ci ON ci.id = cs.item_id "
+                            "WHERE cs.oshash = ? AND cs.provider = ? ORDER BY cs.id ASC",
+                            (oshash, source_provider),
+                        ).fetchall()
+                        for ps in prev_srcs:
+                            old_fp = str(ps["file_path"] or "")
+                            ps_ck = str(ps["canonical_key"] or "")
+                            ps_ns = int(ps["is_non_standard"] or 0)
+                            # Never merge two distinct explicit standard JAV numbers even if test/stub bytes match
+                            if not identity.is_non_standard and ps_ns == 0 and ps_ck != identity.canonical_key:
+                                continue
+                            if old_fp and canonical_source_path(old_fp) != norm_path:
+                                old_probe = probe_path(old_fp)
+                                if old_probe.state == PathState.MISSING:
+                                    # Confirmed move or rename! Heal in-place.
+                                    conn.execute(
+                                        "UPDATE catalog_sources SET library_key = ?, file_path = ?, external_id = ?, "
+                                        "rel_path = ?, is_online = 1, file_size = ?, updated_at = ? WHERE id = ?",
+                                        (library_key, norm_path, norm_path, rel_path, int(file_size or 0), now, int(ps["id"])),
+                                    )
+                                    healed_item_id = int(ps["item_id"])
+                                    healed_ck = str(ps["canonical_key"])
+                                    healed_moved_files += 1
+                                    break
+                                else:
+                                    # Byte-identical duplicate copy sitting alongside the original -> bind to same Work!
+                                    healed_item_id = int(ps["item_id"])
+                                    healed_ck = str(ps["canonical_key"])
+                                    deduped_oshash_copies += 1
+                                    break
+
+                if healed_item_id is not None and healed_moved_files > 0 and conn.execute(
+                    "SELECT id FROM catalog_sources WHERE provider = ? AND external_id = ?",
+                    (source_provider, norm_path),
+                ).fetchone():
+                    seen_paths.add(norm_path)
+                    items_seen.add(healed_item_id)
+                    scanned += 1
+                    continue
+
+                # Lightweight local ffprobe ONLY for local non-cloud unscraped non-standard files (gets duration & portrait/landscape!)
+                if not is_cloud_mount and not is_strm and identity.is_non_standard and not has_nfo and file_size >= 16_384:
+                    pmeta = probe_video_meta(file_path, timeout_sec=3.0)
+                    probed_duration = int(pmeta.get("duration_sec") or 0)
+                    video_width = int(pmeta.get("width") or 0)
+                    video_height = int(pmeta.get("height") or 0)
+                    probed_orientation = str(pmeta.get("orientation") or "")
+                    if video_width and video_height:
+                        media_info["width"] = video_width
+                        media_info["height"] = video_height
+
+                duration_sec = int(nfo.get("runtime_sec") or 0) or probed_duration
+
+                # 4-Level Content-Type Classifier (7 canonical types + 3-lane anti-inbox-flood routing)
+                cls = classify_media_item(
+                    file_path=str(file_path),
+                    filename=file_path.name,
+                    number=identity.number,
+                    is_non_standard=identity.is_non_standard,
+                    dir_default_type=lib_default_ct,
+                    duration_sec=duration_sec,
+                    orientation=probed_orientation,
+                    studio=str(nfo.get("studio") or ""),
+                    tags=list(nfo.get("tags") or []),
+                    has_nfo=has_nfo,
+                )
+                cn_code = extract_cn_code(file_path.stem) if cls.content_type == "cn" else ""
+
+                # Determine canonical_key (anti-collision for non-standard files; reuse healed Work if byte-identical copy)
+                if healed_item_id is not None and healed_ck:
+                    eff_ck = healed_ck
+                    eff_number = identity.number
+                elif identity.is_non_standard:
+                    eff_ck = build_non_standard_canonical_key(
+                        filename=file_path.name,
+                        parent_dir=str(file_path.parent),
+                        oshash=oshash,
+                        content_type=cls.content_type,
+                        cn_code=cn_code,
+                    )
+                    eff_number = cn_code or file_path.stem[:64]
+                else:
+                    eff_ck = identity.canonical_key
+                    eff_number = identity.number
+
+                # Parse anime/comic multi-episode grouping when applicable
+                ep_group_key = cls.episode_group_key
+                ep_no = cls.episode_no
+                if not ep_group_key and cls.content_type in ("anime", "comic_3d", "cn", "western") and (identity.is_non_standard or cls.content_type == "anime"):
+                    _stitle, ep_no, ep_group_key = parse_episode_info(file_path.name, str(file_path.parent))
+
                 existing_row = conn.execute(
-                    "SELECT id, title FROM catalog_items WHERE canonical_key = ?",
-                    (identity.canonical_key,),
+                    "SELECT id, title, locked_fields_json, content_type FROM catalog_items WHERE canonical_key = ?",
+                    (eff_ck,),
                 ).fetchone()
                 existing_source = conn.execute(
                     "SELECT id FROM catalog_sources WHERE provider = ? AND external_id = ?",
@@ -521,10 +662,14 @@ class LocalDirProvider:
                 is_new_item = existing_row is None
                 is_new_source = existing_source is None
 
-                # Distinguish NFO instant absorb (complete) vs bare video (pending_scrape) vs dirty filename (triage)
-                if identity.is_non_standard:
+                # 3-Lane Ingest Routing:
+                # - Lane A: Standard JAV/FC2 with NFO -> complete
+                # - Lane B: Standard JAV/FC2 without NFO -> pending_scrape
+                # - Lane C: Clear non-JAV (anime/cn/western/comic_3d/clip) -> complete (NO JAV scrape, NO triage spam!)
+                # - Only genuine ambiguous / dirty-named JAV suspects (cls.should_triage=True) -> triage!
+                if cls.should_triage:
                     t0_status = "triage"
-                elif has_nfo:
+                elif has_nfo or not cls.should_scrape_jav:
                     t0_status = "complete"
                 else:
                     t0_status = "pending_scrape"
@@ -533,10 +678,13 @@ class LocalDirProvider:
                 resolved_title = nfo.get("title") or (
                     "" if (existing_row and str(existing_row["title"] or "").strip()) else file_path.stem
                 )
+                has_meta_flag = bool(
+                    nfo.get("plot") or nfo.get("actors") or nfo.get("studio") or nfo.get("release_date")
+                )
                 item_id = upsert_catalog_item(
                     conn,
-                    canonical_key=identity.canonical_key,
-                    number=identity.number,
+                    canonical_key=eff_ck,
+                    number=eff_number,
                     title=resolved_title,
                     original_title=nfo.get("original_title", ""),
                     plot=nfo.get("plot", ""),
@@ -547,13 +695,20 @@ class LocalDirProvider:
                     publisher=nfo.get("publisher", ""),
                     director=nfo.get("director", ""),
                     release_date=nfo.get("release_date", ""),
-                    runtime_sec=int(nfo.get("runtime_sec") or 0),
+                    runtime_sec=duration_sec,
+                    content_type=cls.content_type,
                     poster_path=poster,
                     fanart_path=fanart,
                     extrafanart=stills,
                     scores=nfo.get("scores") or {},
                     is_non_standard=identity.is_non_standard,
                     tier0_status=t0_status,
+                    media_orientation=probed_orientation,
+                    episode_group_key=ep_group_key,
+                    episode_no=ep_no,
+                    classification_confidence=cls.confidence,
+                    classification_reason=cls.reason,
+                    has_metadata=has_meta_flag,
                 )
 
                 seen_paths.add(norm_path)
@@ -569,17 +724,21 @@ class LocalDirProvider:
                     is_strm=is_strm,
                     disc_part=identity.disc_part,
                     file_size=file_size,
-                    duration_sec=int(nfo.get("runtime_sec") or 0),
+                    duration_sec=duration_sec,
                     version_tags=vtags,
                     media_info=media_info,
                     has_external_sub=has_sub,
+                    oshash=oshash,
+                    rel_path=rel_path,
+                    video_width=video_width,
+                    video_height=video_height,
                 )
                 if is_new_item or is_new_source:
-                    ck = identity.canonical_key
+                    ck = eff_ck
                     if ck not in seen_new_cks:
                         seen_new_cks.add(ck)
                         new_canonical_keys.append(ck)
-                        if identity.is_non_standard:
+                        if cls.should_triage:
                             non_standard_keys.append(ck)
                         src_cnt = int(
                             conn.execute("SELECT COUNT(*) FROM catalog_sources WHERE item_id = ?", (item_id,)).fetchone()[0]
@@ -590,7 +749,9 @@ class LocalDirProvider:
                             "library_key": library_key,
                             "file_path": norm_path,
                             "has_nfo": has_nfo,
-                            "is_non_standard": bool(identity.is_non_standard),
+                            "is_non_standard": bool(cls.should_triage),
+                            "content_type": cls.content_type,
+                            "needs_jav_scrape": bool(cls.should_scrape_jav),
                             "is_strm": is_strm,
                             "source_count": src_cnt,
                         })
@@ -641,4 +802,6 @@ class LocalDirProvider:
             "skipped_unchanged_dirs": skipped_unchanged_dirs,
             "skipped_sidecar_files": skipped_sidecar_files,
             "skipped_existing_cloud": skipped_existing_cloud,
+            "healed_moved_files": healed_moved_files,
+            "deduped_oshash_copies": deduped_oshash_copies,
         }

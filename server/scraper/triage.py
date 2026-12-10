@@ -205,3 +205,274 @@ class TriageInboxService:
             "succeeded": succeeded,
             "failed": failed,
         }
+
+    # ------------------------------------------------------------------
+    # Smart Pattern Clustering (Anti-Inbox-Flooding)
+    # ------------------------------------------------------------------
+
+    def list_clusters(self) -> dict[str, Any]:
+        """Group open triage inbox items by common ad prefix or parent folder for 1-click batch resolution."""
+        import re as _re
+
+        items = self.list_items(status="open")
+        prefix_groups: dict[str, list[dict[str, Any]]] = {}
+        folder_groups: dict[str, list[dict[str, Any]]] = {}
+
+        prefix_re = _re.compile(r"^(\[[^\]]{2,32}\]|[a-z0-9.-]+\.(?:com|cc|net|org|tv|me|xyz|vip|top)[-_@\s]+)", _re.I)
+
+        for it in items:
+            fp_raw = str(it.get("file_path") or "")
+            p = Path(fp_raw) if fp_raw else None
+            fname = p.name if p else ""
+            if fname:
+                m = prefix_re.match(fname)
+                if m:
+                    pref = m.group(1).strip()
+                    prefix_groups.setdefault(pref, []).append(it)
+            if p and str(p.parent) not in ("", "."):
+                parent_str = str(p.parent).replace("\\", "/")
+                folder_groups.setdefault(parent_str, []).append(it)
+
+        clusters: list[dict[str, Any]] = []
+        for pref, members in sorted(prefix_groups.items(), key=lambda kv: -len(kv[1])):
+            if len(members) >= 2:
+                clusters.append({
+                    "cluster_type": "prefix",
+                    "cluster_key": pref,
+                    "title": f"疑似广告前缀「{pref}」",
+                    "count": len(members),
+                    "triage_ids": [int(x["id"]) for x in members],
+                    "sample_files": [Path(str(x["file_path"])).name for x in members[:4]],
+                    "recommended_action": "learn_prefix_and_rescrape",
+                    "recommended_label": "记住此广告前缀并批量重刮",
+                })
+
+        for folder, members in sorted(folder_groups.items(), key=lambda kv: -len(kv[1])):
+            if len(members) >= 2:
+                short_name = Path(folder).name or folder
+                clusters.append({
+                    "cluster_type": "folder",
+                    "cluster_key": folder,
+                    "library_key": str(members[0].get("library_key") or ""),
+                    "title": f"同目录「{short_name}」",
+                    "count": len(members),
+                    "triage_ids": [int(x["id"]) for x in members],
+                    "sample_files": [Path(str(x["file_path"])).name for x in members[:4]],
+                    "recommended_action": "reclassify",
+                    "recommended_label": "整批归类为里番/小视频/国产并移出收件箱",
+                })
+
+        return {"ok": True, "open_total": len(items), "clusters": clusters}
+
+    def resolve_cluster(
+        self,
+        *,
+        cluster_type: str,
+        cluster_key: str,
+        action: str,
+        content_type: str = "",
+        set_dir_default: bool = False,
+        triage_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a 1-click clustered batch resolution (`reclassify` | `learn_prefix_and_rescrape` | `ignore`)."""
+        from server.media.classifier import build_non_standard_canonical_key, normalize_content_type
+        from server.providers.base import canonical_source_path
+
+        act = (action or "").strip().lower()
+        if act not in ("reclassify", "learn_prefix_and_rescrape", "ignore"):
+            raise ValueError(f"不支持的聚类动作：{action}")
+
+        # Resolve target triage items
+        open_items = self.list_items(status="open")
+        id_set = {int(i) for i in (triage_ids or []) if int(i) > 0}
+        targets: list[dict[str, Any]] = []
+        for it in open_items:
+            if id_set:
+                if int(it["id"]) in id_set:
+                    targets.append(it)
+            elif cluster_type == "prefix":
+                fname = Path(str(it.get("file_path") or "")).name
+                if fname.lower().startswith(cluster_key.lower()):
+                    targets.append(it)
+            elif cluster_type == "folder":
+                parent_str = str(Path(str(it.get("file_path") or "")).parent).replace("\\", "/")
+                if parent_str == cluster_key.replace("\\", "/"):
+                    targets.append(it)
+
+        if not targets:
+            return {"ok": True, "processed": 0, "succeeded": 0, "failed": 0, "action": act}
+
+        if act == "ignore":
+            return self.batch_action([int(t["id"]) for t in targets], "ignore")
+
+        if act == "learn_prefix_and_rescrape":
+            # Add learned prefix rule and re-parse + re-scrape each file in cluster
+            learned_rule: dict[str, Any] | None = None
+            try:
+                learned_rule = self.engine.affix.add_rule(
+                    cluster_key,
+                    "prefix",
+                    Path(str(targets[0].get("file_path") or "")).name,
+                )
+            except Exception:
+                pass
+            succeeded = 0
+            failed = 0
+            resolved_keys: list[str] = []
+            now = utc_now_iso()
+            for t in targets:
+                fp = str(t.get("file_path") or "")
+                lkey = str(t.get("library_key") or "")
+                ident, _hits = self.engine.affix.parse_with_learned_rules(fp)
+                if not ident.is_non_standard and ident.number:
+                    res = self.engine.scrape_number(
+                        ident.number,
+                        file_path=fp,
+                        library_key=lkey,
+                        use_cache=True,
+                        persist=True,
+                    )
+                    if res.get("ok"):
+                        succeeded += 1
+                        resolved_keys.append(ident.canonical_key)
+                        continue
+                    # Even if offline/unscraped, record cleaned canonical identity so user isn't stuck
+                    with self.db.catalog_db() as conn:
+                        iid = upsert_catalog_item(
+                            conn,
+                            canonical_key=ident.canonical_key,
+                            number=ident.number,
+                            title=Path(fp).stem,
+                            content_type="jav",
+                            is_non_standard=False,
+                            tier0_status="pending_scrape",
+                        )
+                        norm_p = canonical_source_path(fp)
+                        upsert_catalog_source(
+                            conn,
+                            item_id=iid,
+                            provider="local",
+                            library_key=lkey or "local",
+                            file_path=norm_p,
+                            external_id=norm_p,
+                            is_online=True,
+                            version_tags=ident.version_tags,
+                        )
+                        conn.execute(
+                            "UPDATE scrape_triage_inbox SET status='resolved', resolved_canonical_key=?, updated_at=? WHERE id=?",
+                            (ident.canonical_key, now, int(t["id"])),
+                        )
+                    succeeded += 1
+                    resolved_keys.append(ident.canonical_key)
+                else:
+                    failed += 1
+            return {
+                "ok": True,
+                "action": act,
+                "learned_rule": learned_rule,
+                "processed": len(targets),
+                "succeeded": succeeded,
+                "failed": failed,
+                "resolved_canonical_keys": resolved_keys,
+            }
+
+        # act == "reclassify"
+        norm_ct = normalize_content_type(content_type)
+        if not norm_ct:
+            raise ValueError("reclassify 必须指定合法的 content_type（如 anime/cn/western/comic_3d/clip/jav/fc2）")
+
+        now = utc_now_iso()
+        succeeded = 0
+        resolved_keys = []
+        lib_keys_seen: set[str] = set()
+        with self.db.catalog_db() as conn:
+            for t in targets:
+                fp = str(t.get("file_path") or "")
+                lkey = str(t.get("library_key") or "")
+                if lkey:
+                    lib_keys_seen.add(lkey)
+                norm_p = canonical_source_path(fp)
+                # Find existing item bound to this file_path, or create cleanly
+                srow = conn.execute(
+                    "SELECT cs.item_id, ci.canonical_key, ci.locked_fields_json "
+                    "FROM catalog_sources cs JOIN catalog_items ci ON ci.id = cs.item_id "
+                    "WHERE cs.file_path = ? OR cs.external_id = ? LIMIT 1",
+                    (norm_p, norm_p),
+                ).fetchone()
+                if srow:
+                    iid = int(srow["item_id"])
+                    ck = str(srow["canonical_key"])
+                    locked = set(json.loads(srow["locked_fields_json"] or "[]"))
+                    locked.add("content_type")
+                    conn.execute(
+                        "UPDATE catalog_items SET content_type = ?, locked_fields_json = ?, "
+                        "classification_confidence = 'high', classification_reason = 'triage_cluster_reclassify', "
+                        "updated_at = ? WHERE id = ?",
+                        (norm_ct, json.dumps(sorted(locked)), now, iid),
+                    )
+                    conn.execute(
+                        "INSERT INTO item_completeness(item_id, tier0_status, updated_at) VALUES(?, 'complete', ?) "
+                        "ON CONFLICT(item_id) DO UPDATE SET tier0_status='complete', updated_at=excluded.updated_at",
+                        (iid, now),
+                    )
+                else:
+                    p_obj = Path(fp)
+                    ck = build_non_standard_canonical_key(
+                        filename=p_obj.name,
+                        parent_dir=str(p_obj.parent),
+                        content_type=norm_ct,
+                    )
+                    title = p_obj.stem or ck
+                    iid = upsert_catalog_item(
+                        conn,
+                        canonical_key=ck,
+                        number=title[:64],
+                        title=title,
+                        content_type=norm_ct,
+                        is_non_standard=True,
+                        tier0_status="complete",
+                        classification_confidence="high",
+                        classification_reason="triage_cluster_reclassify",
+                    )
+                    conn.execute(
+                        "UPDATE catalog_items SET locked_fields_json = ? WHERE id = ?",
+                        (json.dumps(["content_type"]), iid),
+                    )
+                    upsert_catalog_source(
+                        conn,
+                        item_id=iid,
+                        provider="local",
+                        library_key=lkey or "private",
+                        file_path=norm_p,
+                        external_id=norm_p,
+                        is_online=True,
+                    )
+                conn.execute(
+                    "UPDATE scrape_triage_inbox SET status='non_standard', resolved_canonical_key=?, updated_at=? WHERE id=?",
+                    (ck, now, int(t["id"])),
+                )
+                resolved_keys.append(ck)
+                succeeded += 1
+
+            # Optionally save directory default content_type on the library for future auto-classification
+            if set_dir_default and lib_keys_seen:
+                for lk in lib_keys_seen:
+                    lrow = conn.execute("SELECT config_json FROM libraries WHERE library_key = ?", (lk,)).fetchone()
+                    if lrow:
+                        cfg = json.loads(lrow["config_json"] or "{}")
+                        cfg["default_content_type"] = norm_ct
+                        conn.execute(
+                            "UPDATE libraries SET config_json = ?, updated_at = ? WHERE library_key = ?",
+                            (json.dumps(cfg, ensure_ascii=False), now, lk),
+                        )
+
+        return {
+            "ok": True,
+            "action": act,
+            "content_type": norm_ct,
+            "set_dir_default": bool(set_dir_default),
+            "processed": len(targets),
+            "succeeded": succeeded,
+            "failed": 0,
+            "resolved_canonical_keys": resolved_keys,
+        }

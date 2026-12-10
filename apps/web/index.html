@@ -53,13 +53,13 @@
     <div id="console-root" class="hidden">
       <div id="role-banner" class="banner hidden"></div>
       <nav class="tabs avera-edge-light" role="tablist">
-        <button class="tab active" data-tab="migration" data-admin="1">搬家与上手</button>
-        <button class="tab" data-tab="catalog">片库与媒体库</button>
-        <button class="tab" data-tab="libraries" data-admin="1">资源库管理</button>
-        <button class="tab" data-tab="scraper" data-admin="1">刮削与纠偏</button>
+        <button class="tab active" data-tab="migration" data-admin="1">搬家</button>
+        <button class="tab" data-tab="catalog">片库</button>
+        <button class="tab" data-tab="libraries" data-admin="1">接入</button>
+        <button class="tab" data-tab="scraper" data-admin="1">刮削</button>
         <button class="tab" data-tab="quality" data-admin="1">洗版与补译</button>
         <button class="tab" data-tab="caretaker" data-admin="1">自治管家</button>
-        <button class="tab" data-tab="pool">订阅池与滑卡</button>
+        <button class="tab" data-tab="pool">订阅池</button>
         <button class="tab" data-tab="ai">AI 策展</button>
         <button class="tab" data-tab="ecosystem" data-admin="1">插件与 MCP</button>
         <button class="tab" data-tab="network" data-admin="1">网络与路径</button>
@@ -70,53 +70,33 @@
       <section id="tab-migration" class="panel card avera-edge-light">
         <div class="section-head">
           <div>
-            <h2>从你正在用的工具无痛切入 AVera</h2>
-            <p class="dim">无论你之前用 Emby / Jellyfin、Amane-Harmony、上游原版 Amane，还是 MDCx / JavSP / Kodi 本地 NFO，都可以<strong>全程只读、零改动原数据</strong>快速接入。<br />用得顺手直接转正，用不习惯随时回原工具继续用，零试错成本。</p>
+            <h2>无痛迁入 AVera</h2>
+            <p class="dim">选你现在用的工具，全程只读不改原文件，不顺手随时退回。</p>
           </div>
-          <span class="safe-pill">🔒 100% 只读保护 · 随时可退回原工具</span>
-        </div>
-
-        <!-- Crystal-clear 4-Layer AVera Architecture Banner: 片库 / 媒体库 / 资源库 / 片单 -->
-        <div class="concept-strip">
-          <div class="concept-card">
-            <div class="concept-title">🎬 片库（全部作品总库）</div>
-            <div class="concept-sub">你拥有的全部作品档案总览（元数据 + 收藏/评分/进度/字幕/AI 章节）；<strong>不像 Emby 数据跟着文件走</strong>，换盘洗版绝不丢记录。</div>
-          </div>
-          <div class="concept-card">
-            <div class="concept-title">🗂️ 媒体库（作品 + 资源 + 分类）</div>
-            <div class="concept-sub">沿袭 Emby/Amane 习惯的一级分栏（如本地JAV/破解/GIGA），支持<strong>自建并严格指定只收哪些文件夹</strong>，或合并多盘与叠加规则。</div>
-          </div>
-          <div class="concept-card">
-            <div class="concept-title">💾 资源库（底层存储与接入源）</div>
-            <div class="concept-sub">管理硬盘目录、网盘挂载、<code>.strm</code> 与 Emby 连接；视频资源统一挂在作品档案下，<strong>同时接 Emby 和本地目录零冲突更完整</strong>。</div>
-          </div>
-          <div class="concept-card">
-            <div class="concept-title">📑 片单（个人主题清单）</div>
-            <div class="concept-sub">沿袭旧版「清单」定位，按主题/心情自由收藏作品（如「周末必看」），完全独立于磁盘路径。</div>
-          </div>
+          <span class="safe-pill">🔒 100% 只读保护</span>
         </div>
 
         <!-- 5 Clear User Identity Cards covering the full JAV ecosystem -->
         <div class="onboard-grid" id="onboard-source-cards" role="tablist" aria-label="选择你的旧平台">
           <button type="button" class="onboard-card active" data-onboard="amane_harmony">
-            <div class="onboard-title">🌸 Amane-Harmony 用户</div>
-            <div class="onboard-sub">双库完整搬家：主片库 + 观影记忆、字幕、AI 章节、轻小说与高清图库（边搬边省 75% 空间）</div>
+            <div class="onboard-title">🌸 Amane-Harmony</div>
+            <div class="onboard-sub">片库 + 观影记忆 + 字幕/AI/图库（边搬边省空间）</div>
           </button>
           <button type="button" class="onboard-card" data-onboard="amane_upstream">
-            <div class="onboard-title">🗂️ 上游原版 Amane 用户</div>
-            <div class="onboard-sub">仅迁移主片库、媒体库分组、演员性别资料与本地裁切封面，无需填写观影库</div>
+            <div class="onboard-title">🗂️ 原版 Amane</div>
+            <div class="onboard-sub">迁移主片库、演员资料与本地封面</div>
           </button>
           <button type="button" class="onboard-card" data-onboard="emby_jellyfin">
-            <div class="onboard-title">🎬 Emby / Jellyfin（含 MetaTube）</div>
-            <div class="onboard-sub">可只勾选成人/JAV 媒体库防混入正经电影；支持「仅同步多年观影记忆」避免与本地库重复</div>
+            <div class="onboard-title">🎬 Emby / Jellyfin</div>
+            <div class="onboard-sub">精准勾选成人库 · 可仅同步多年收藏与进度</div>
           </button>
           <button type="button" class="onboard-card" data-onboard="local_nfo">
-            <div class="onboard-title">📁 MDCx / JavSP / Kodi / NFO 本地库</div>
-            <div class="onboard-sub">直读硬盘或 115/CD2 网盘影片旁的 .nfo 与本地封面，秒级只读接管，零改动原盘</div>
+            <div class="onboard-title">📁 本地目录 / NFO</div>
+            <div class="onboard-sub">直读 MDCx / JavSP / Kodi 或裸视频文件夹</div>
           </button>
           <button type="button" class="onboard-card" data-onboard="other_tools">
-            <div class="onboard-title">🧩 JavBoss / Stash / 其它工具</div>
-            <div class="onboard-sub">支持本地目录直连或通过浏览器油猴伴侣把收藏/心愿清单无损同步进 AVera</div>
+            <div class="onboard-title">🧩 Stash / 其它</div>
+            <div class="onboard-sub">本地目录直连 + 油猴导入心愿单</div>
           </button>
         </div>
 
@@ -329,72 +309,123 @@
         </div>
       </section>
 
-      <!-- Tab 2A: Catalog (All Films) + Media Libraries (Category Views) + Playlists (Personal Lists) -->
+      <!-- Tab 2A: Minimalist First-Principles Catalog (Groups + Visual Chip Filters = 1 Universal Concept) -->
       <section id="tab-catalog" class="panel card avera-edge-light hidden">
         <div class="section-head">
           <div>
-            <h2>片库与媒体库</h2>
-            <p class="dim"><strong>片库</strong>展示全部作品档案；按<strong>媒体库</strong>可快速切分浏览不同分类（含自建指定文件夹媒体库）；<strong>片单</strong>用于个人主题收藏清单，不绑定任何磁盘路径。</p>
+            <h2>片库</h2>
+            <p class="dim">点选标签筛选，随时一键存为分组。</p>
           </div>
           <div class="row-actions tight">
-            <button id="btn-cat-goto-vlib" class="btn-primary avera-cta-primary" data-admin-only="1">+ 自建媒体库</button>
-            <button id="btn-cat-goto-libs" class="glass-btn" data-admin-only="1">管理资源库 →</button>
-            <button id="btn-cat-refresh" class="glass-btn">刷新片库</button>
+            <button id="btn-grp-recommend" class="glass-btn" data-admin-only="1">✨ 推荐分组</button>
+            <button id="btn-grp-manage-toggle" class="glass-btn" data-admin-only="1">⚙️ 管理分组</button>
+            <button id="btn-cat-goto-libs" class="glass-btn" data-admin-only="1">接入硬盘/网盘</button>
+            <button id="btn-cat-refresh" class="glass-btn">刷新</button>
           </div>
         </div>
 
-        <!-- Media Libraries Switcher Bar (Works like Emby/Amane top-level category libraries!) -->
-        <div class="sub-block" style="margin-top: 10px;">
-          <div class="sub-title" style="margin: 0 0 6px;">🗂️ 媒体库分栏（作品数据 + 资源 + 分类）</div>
-          <div id="cat-libraries-bar" class="chip-list"></div>
+        <!-- Pinned Smart Groups Bar -->
+        <div class="group-bar-wrap">
+          <div id="cat-groups-bar" class="chip-list group-pills"></div>
         </div>
 
-        <!-- Playlists (Personal Lists — formerly "清单", decoupled from physical disk paths) -->
-        <div class="sub-block" style="margin-top: 10px;">
-          <div class="section-head" style="margin-bottom: 6px;">
-            <div class="sub-title" style="margin: 0;">📑 我的片单（个人主题清单 · 不绑定硬盘路径）</div>
+        <!-- Inline Recommendations / Manage Drawer (collapsed by default) -->
+        <div id="grp-recommend-box" class="step-box hidden" style="margin: 10px 0;">
+          <div class="section-head" style="margin-bottom: 8px;">
+            <div class="label-strong">✨ 按你的片库自动推荐（只列有片的，零空分组）</div>
             <div class="row-actions tight" style="margin-top: 0;">
-              <input id="coll-new-name" type="text" placeholder="新片单名称（如：周末必看 / 剧情神作）" style="width: 220px; padding: 6px 10px;" />
-              <button id="btn-coll-create" class="glass-btn">+ 新建片单</button>
+              <button id="btn-grp-apply-recs" class="btn-primary avera-cta-primary">一键生成勾选分组</button>
+              <button id="btn-grp-close-recs" class="glass-btn">收起</button>
             </div>
           </div>
-          <div id="cat-collections-bar" class="chip-list"></div>
+          <div id="grp-recommend-list" class="rec-group-grid"></div>
         </div>
 
-        <!-- Live On-Demand Scrape Bar + Catalog Search -->
-        <div class="live-scrape-bar">
-          <input id="live-scrape-input" type="text" placeholder="现场盲测：输入任意真番号立即外网刮削（如 SSIS-406 / GIGP-73 / SIRO-5000 / 010123-001）" />
-          <button id="btn-live-scrape" class="btn-primary avera-cta-primary">⚡ 立即刮削</button>
+        <div id="grp-manage-box" class="step-box hidden" style="margin: 10px 0;">
+          <div class="section-head" style="margin-bottom: 8px;">
+            <div class="label-strong">⚙️ 全部分组（含未置顶与私密分组）</div>
+            <button id="btn-grp-close-manage" class="glass-btn">收起</button>
+          </div>
+          <div id="grp-manage-list" class="library-card-grid"></div>
         </div>
-        <div id="live-scrape-msg" class="inline-notice hidden"></div>
 
-        <!-- Catalog search & grid -->
+        <!-- 3-Row Visual Chip Filter Bar (Dyslexia-friendly: Icons + Counts, Zero Text Walls) -->
+        <div id="cat-visual-filters" class="visual-filter-box">
+          <div class="vf-row">
+            <span class="vf-label">类型</span>
+            <div id="vf-types" class="chip-list vf-chips"></div>
+          </div>
+          <div class="vf-row">
+            <span class="vf-label">目录</span>
+            <div id="cat-libraries-bar" class="chip-list vf-chips"></div>
+          </div>
+          <div class="vf-row">
+            <span class="vf-label">特征</span>
+            <div id="vf-features" class="chip-list vf-chips"></div>
+          </div>
+          <div id="vf-save-bar" class="vf-save-bar hidden">
+            <span id="vf-match-summary" class="label-strong">当前匹配 0 部</span>
+            <div class="row-actions tight" style="margin-top: 0;">
+              <button id="btn-vf-clear" type="button" class="glass-btn">清空筛选</button>
+              <button id="btn-vf-save-group" type="button" class="btn-primary avera-cta-primary">💾 存为分组</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Search + Quick Scrape + View Ratio -->
         <div class="search-bar">
-          <input id="cat-search" type="search" placeholder="搜番号、标题、演员或标签（支持简繁与日文汉字，例如：三上 / 葵司 / SSIS406）" />
+          <input id="cat-search" type="search" placeholder="搜番号、标题、演员或标签…" />
+          <select id="cat-view-mode" class="glass-select" style="width: 128px; flex: none;" aria-label="卡片比例">
+            <option value="auto">📐 自动比例</option>
+            <option value="poster_2x3">竖版 2:3</option>
+            <option value="landscape_16x9">横屏 16:9</option>
+            <option value="shorts_9x16">竖屏 9:16</option>
+          </select>
           <button id="btn-cat-search" class="glass-btn">搜索</button>
         </div>
+
         <details class="adv-box" style="margin: 0 0 12px;">
-          <summary>卡片展示标题自定义（默认：番号 · 翻译标题 · 演员）</summary>
-          <div id="title-tpl-preview" class="inline-notice" style="margin: 8px 0;"></div>
-          <div id="title-tpl-list" class="tpl-list"></div>
-          <div class="row-actions tight">
-            <button id="btn-tpl-reset" type="button" class="glass-btn">恢复默认（番号 + 翻译标题 + 演员）</button>
+          <summary>更多工具（现场刮削 · 片单 · 标题自定义）</summary>
+          <div class="live-scrape-bar" style="margin-top: 10px;">
+            <input id="live-scrape-input" type="text" placeholder="输入真番号立即刮削（如 SSIS-406 / GIGP-73）" />
+            <button id="btn-live-scrape" class="btn-primary avera-cta-primary">⚡ 立即刮削</button>
+          </div>
+          <div id="live-scrape-msg" class="inline-notice hidden"></div>
+
+          <div class="sub-block" style="margin-top: 10px;">
+            <div class="section-head" style="margin-bottom: 6px;">
+              <div class="sub-title" style="margin: 0;">📑 个人片单</div>
+              <div class="row-actions tight" style="margin-top: 0;">
+                <input id="coll-new-name" type="text" placeholder="新片单名称" style="width: 180px; padding: 6px 10px;" />
+                <button id="btn-coll-create" class="glass-btn">+ 新建</button>
+              </div>
+            </div>
+            <div id="cat-collections-bar" class="chip-list"></div>
+          </div>
+
+          <div class="sub-block" style="margin-top: 10px;">
+            <div id="title-tpl-preview" class="inline-notice" style="margin: 6px 0;"></div>
+            <div id="title-tpl-list" class="tpl-list"></div>
+            <div class="row-actions tight">
+              <button id="btn-tpl-reset" type="button" class="glass-btn">恢复默认标题</button>
+            </div>
           </div>
         </details>
+
         <div id="cat-filter-strip" class="chip-list hidden"></div>
-        <div id="cat-grid" class="catalog-grid"></div>
+        <div id="cat-grid" class="catalog-grid" data-view-mode="poster_2x3"></div>
       </section>
 
-      <!-- Tab 2B: Resource Libraries (Paths / Cloud / Emby) + Custom Emby-Style Media Libraries -->
+      <!-- Tab 2B: Storage Mounts (Local / Cloud / Emby) -->
       <section id="tab-libraries" class="panel card avera-edge-light hidden">
         <div class="section-head">
           <div>
-            <h2>资源库与媒体库配置</h2>
-            <p class="dim"><strong>资源库</strong>管理真实硬盘目录、网盘挂载、<code>.strm</code> 与 Emby 连接；<strong>自建媒体库</strong>支持像 Emby 一样<strong>严格指定只收录哪些文件夹</strong>，也可合并多资源库或叠加自动分类规则。移除任何库都绝不删原盘文件与个人记录。</p>
+            <h2>接入目录与片源</h2>
+            <p class="dim">只读接入硬盘、网盘或 Emby；可为目录指定默认内容类型作保底。</p>
           </div>
           <div class="row-actions tight">
-            <button id="btn-toggle-add-lib" class="btn-primary avera-cta-primary" data-admin-only="1">+ 添加资源库</button>
-            <button id="btn-toggle-add-vlib" class="glass-btn" data-admin-only="1">+ 自建媒体库（指定文件夹/规则）</button>
+            <button id="btn-toggle-add-lib" class="btn-primary avera-cta-primary" data-admin-only="1">+ 添加目录 / 片源</button>
+            <button id="btn-reclassify-all" class="glass-btn" data-admin-only="1">🏷️ 自动归类存量影片</button>
             <button id="btn-lib-refresh" class="glass-btn">刷新</button>
           </div>
         </div>
@@ -431,6 +462,19 @@
               <select id="lib-emby-sync-mode" class="glass-select">
                 <option value="memory_only">仅同步元数据与多年观影记忆（推荐：与本地资源库天生互补，100% 零重复）</option>
                 <option value="full">同步观影记忆并保留为远端播放源（同本地物理文件自动优先本地去重）</option>
+              </select>
+            </label>
+            <label id="lib-default-ctype-wrap">
+              <span>目录默认内容类型（保底兜底）</span>
+              <select id="lib-default-ctype" class="glass-select">
+                <option value="">✨ 自动识别（推荐）</option>
+                <option value="jav">🇯🇵 JAV</option>
+                <option value="fc2">📹 FC2</option>
+                <option value="anime">🎨 里番</option>
+                <option value="cn">🇨🇳 国产</option>
+                <option value="western">🌍 欧美</option>
+                <option value="comic_3d">🧊 3D / 漫剧</option>
+                <option value="clip">📱 小视频 / 私藏</option>
               </select>
             </label>
           </div>
@@ -557,9 +601,10 @@
 
         <div class="sub-block">
           <div class="section-head" style="margin-bottom: 8px;">
-            <div class="sub-title" style="margin: 0;">② 待处理收件箱（支持多选批量处理 &amp; 一键清理误扫花絮）</div>
-            <button id="btn-triage-purge-sidecars" class="glass-btn" title="自动清理 behind the scenes / fanart*.mp4 / *-trailer.* 等附属短片">🧹 一键清理误扫花絮/短片</button>
+            <div class="sub-title" style="margin: 0;">② 待处理收件箱（自动聚类一键批处理）</div>
+            <button id="btn-triage-purge-sidecars" class="glass-btn" title="自动清理 behind the scenes / fanart*.mp4 / *-trailer.* 等附属短片">🧹 清理误扫花絮</button>
           </div>
+          <div id="triage-clusters-wrap" class="cluster-grid hidden"></div>
           <div id="triage-batch-bar" class="triage-batch-bar hidden">
             <label class="chk-inline"><input id="triage-select-all" type="checkbox" /> 全选当前</label>
             <span id="triage-selected-count" class="dim" style="font-size: 12px;">已选 0 项</span>
@@ -1120,8 +1165,34 @@
             <div id="det-completeness" class="dim" style="font-size: 12px; margin-top: 6px;"></div>
           </div>
 
-          <details class="adv-box" open style="margin-top: 12px;">
-            <summary>人工修改并加锁（改后重刮绝不覆盖）</summary>
+          <div id="det-episodes-wrap" class="sub-block hidden">
+            <div class="sub-title">🎬 同系列剧集</div>
+            <div id="det-episodes-list" class="chip-list"></div>
+          </div>
+
+          <div class="step-box" style="margin-top: 10px; padding: 10px 12px;">
+            <div class="row-actions tight" style="margin-top: 0; align-items: center;">
+              <span class="dim" style="font-size: 12px;">类型：</span>
+              <select id="det-ctype-select" class="glass-select" style="width: 145px; padding: 6px 10px;">
+                <option value="jav">🇯🇵 JAV</option>
+                <option value="fc2">📹 FC2</option>
+                <option value="anime">🎨 里番</option>
+                <option value="cn">🇨🇳 国产</option>
+                <option value="western">🌍 欧美</option>
+                <option value="comic_3d">🧊 3D/漫剧</option>
+                <option value="clip">📱 小视频</option>
+              </select>
+              <button id="btn-det-set-ctype" type="button" class="glass-btn">保存类型并锁定</button>
+              <button id="btn-det-exclude-group" type="button" class="glass-btn hidden">🚫 踢出当前分组</button>
+            </div>
+            <div id="det-promote-row" class="row-actions tight hidden" style="margin-top: 8px;">
+              <input id="det-promote-input" type="text" placeholder="输入正式番号（如 SSIS-406）自动合并归档" style="width: 240px; padding: 6px 10px;" />
+              <button id="btn-det-promote" type="button" class="btn-primary avera-cta-primary">⬆️ 提升为正式番号</button>
+            </div>
+          </div>
+
+          <details class="adv-box" style="margin-top: 10px;">
+            <summary>人工修改标题/封面并加锁（改后重刮绝不覆盖）</summary>
             <div class="form-grid" style="margin-top: 8px;">
               <label class="span-2">自定义标题
                 <input id="det-edit-title" type="text" placeholder="修改标题后将自动上锁" />
@@ -1136,6 +1207,64 @@
               <span id="det-msg" class="status-msg"></span>
             </div>
           </details>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Save Filter as Smart Group Modal (Dyslexia-Friendly: Live Count + 4 Posters + 3 Simple Toggles) -->
+  <div id="save-group-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet avera-edge-light" style="max-width: 520px;">
+      <div class="modal-head">
+        <strong>💾 存为分组</strong>
+        <button id="btn-sgrp-close" type="button" class="glass-btn">关闭 ✕</button>
+      </div>
+      <div style="padding: 14px 18px 18px;">
+        <div id="sgrp-preview-strip" class="sgrp-preview-strip"></div>
+        <div id="sgrp-preview-count" class="label-strong" style="margin: 8px 0 12px;">实时匹配 0 部</div>
+        <div class="form-grid two-col" style="margin: 0;">
+          <label>分组名称
+            <input id="sgrp-name" type="text" placeholder="例如：我的里番 / 4K 中字" />
+          </label>
+          <label>图标
+            <select id="sgrp-icon" class="glass-select">
+              <option value="📁">📁 默认</option>
+              <option value="🇯🇵">🇯🇵 JAV</option>
+              <option value="🎨">🎨 里番</option>
+              <option value="🇨🇳">🇨🇳 国产</option>
+              <option value="🌍">🌍 欧美</option>
+              <option value="🧊">🧊 3D/漫剧</option>
+              <option value="📱">📱 小视频</option>
+              <option value="💬">💬 中字</option>
+              <option value="🔓">🔓 破解/无码</option>
+              <option value="✨">✨ 4K 精选</option>
+              <option value="❤️">❤️ 收藏</option>
+              <option value="🙈">🙈 私密</option>
+            </select>
+          </label>
+          <label>隐私可见性
+            <select id="sgrp-visibility" class="glass-select">
+              <option value="normal">👁️ 正常显示</option>
+              <option value="hide_home">🏠 不上首页推荐与统计</option>
+              <option value="private">🔒 完全私密（仅点开此分组可见）</option>
+            </select>
+          </label>
+          <label>卡片比例
+            <select id="sgrp-view-mode" class="glass-select">
+              <option value="auto">📐 自动匹配</option>
+              <option value="poster_2x3">竖版 2:3（JAV）</option>
+              <option value="landscape_16x9">横屏 16:9（里番/欧美）</option>
+              <option value="shorts_9x16">竖屏 9:16（小视频）</option>
+            </select>
+          </label>
+        </div>
+        <label class="inline-check" style="margin-top: 10px; font-size: 13px;">
+          <input id="sgrp-pinned" type="checkbox" checked />
+          <span>📌 置顶到片库顶部快捷栏</span>
+        </label>
+        <div class="row-actions" style="margin-top: 14px;">
+          <button id="btn-sgrp-confirm" type="button" class="btn-primary avera-cta-primary">确认保存分组</button>
+          <span id="sgrp-msg" class="status-msg"></span>
         </div>
       </div>
     </div>

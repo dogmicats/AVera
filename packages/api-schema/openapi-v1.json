@@ -3080,6 +3080,618 @@
         }
       }
     },
+    "/api/v1/catalog/content-types": {
+      "get": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "List Content Types",
+        "description": "Return the 7 canonical content types with live counts (respecting private isolation & RBAC).",
+        "operationId": "list_content_types_api_v1_catalog_content_types_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response List Content Types Api V1 Catalog Content Types Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/groups": {
+      "get": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "List Groups",
+        "operationId": "list_groups_api_v1_groups_get",
+        "parameters": [
+          {
+            "name": "include_previews",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Previews"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Groups Api V1 Groups Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Create Group",
+        "operationId": "create_group_api_v1_groups_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SmartGroupCreatePayload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Create Group Api V1 Groups Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/groups/preview": {
+      "post": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Preview Group Filter",
+        "operationId": "preview_group_filter_api_v1_groups_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupPreviewPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Preview Group Filter Api V1 Groups Preview Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/groups/recommendations": {
+      "get": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Recommend Groups",
+        "operationId": "recommend_groups_api_v1_groups_recommendations_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Recommend Groups Api V1 Groups Recommendations Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/groups/apply-recommendations": {
+      "post": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Apply Group Recommendations",
+        "operationId": "apply_group_recommendations_api_v1_groups_apply_recommendations_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyRecommendationsPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Apply Group Recommendations Api V1 Groups Apply Recommendations Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/groups/recompute": {
+      "post": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Recompute All Groups",
+        "operationId": "recompute_all_groups_api_v1_groups_recompute_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Recompute All Groups Api V1 Groups Recompute Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/groups/{group_key}": {
+      "put": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Update Group",
+        "operationId": "update_group_api_v1_groups__group_key__put",
+        "parameters": [
+          {
+            "name": "group_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Group Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SmartGroupUpdatePayload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Group Api V1 Groups  Group Key  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Delete Group",
+        "operationId": "delete_group_api_v1_groups__group_key__delete",
+        "parameters": [
+          {
+            "name": "group_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Group Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Group Api V1 Groups  Group Key  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/groups/{group_key}/pin-item": {
+      "post": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Pin Item To Group",
+        "operationId": "pin_item_to_group_api_v1_groups__group_key__pin_item_post",
+        "parameters": [
+          {
+            "name": "group_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Group Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupItemMemberPayload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Pin Item To Group Api V1 Groups  Group Key  Pin Item Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/groups/{group_key}/exclude-item": {
+      "post": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Exclude Item From Group",
+        "operationId": "exclude_item_from_group_api_v1_groups__group_key__exclude_item_post",
+        "parameters": [
+          {
+            "name": "group_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Group Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupItemMemberPayload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Exclude Item From Group Api V1 Groups  Group Key  Exclude Item Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/catalog/reclassify-auto": {
+      "post": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Reclassify Catalog Auto",
+        "description": "Auto-classify all unlocked items into the 7 canonical content types & backfill rel_path.",
+        "operationId": "reclassify_catalog_auto_api_v1_catalog_reclassify_auto_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Reclassify Catalog Auto Api V1 Catalog Reclassify Auto Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/catalog/items/batch-reclassify": {
+      "post": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Batch Reclassify Items",
+        "operationId": "batch_reclassify_items_api_v1_catalog_items_batch_reclassify_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchReclassifyPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Batch Reclassify Items Api V1 Catalog Items Batch Reclassify Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/catalog/items/{canonical_key}/promote": {
+      "post": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Promote Catalog Item",
+        "description": "Promote a non-standard clip/item into a normalized JAV number (merges cleanly if already owned).",
+        "operationId": "promote_catalog_item_api_v1_catalog_items__canonical_key__promote_post",
+        "parameters": [
+          {
+            "name": "canonical_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Canonical Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromoteItemPayload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Promote Catalog Item Api V1 Catalog Items  Canonical Key  Promote Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/catalog/items/{canonical_key}/episodes": {
+      "get": {
+        "tags": [
+          "v1-smart-groups"
+        ],
+        "summary": "Get Item Episodes",
+        "operationId": "get_item_episodes_api_v1_catalog_items__canonical_key__episodes_get",
+        "parameters": [
+          {
+            "name": "canonical_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Canonical Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Item Episodes Api V1 Catalog Items  Canonical Key  Episodes Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/scraper/run": {
       "post": {
         "tags": [
@@ -3512,6 +4124,74 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Triage List Api V1 Triage Inbox Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/triage/clusters": {
+      "get": {
+        "tags": [
+          "v1-m2-scraper"
+        ],
+        "summary": "Triage Clusters",
+        "description": "Smart pattern clusters (ad prefixes & parent folders) for 1-click batch triage.",
+        "operationId": "triage_clusters_api_v1_triage_clusters_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Triage Clusters Api V1 Triage Clusters Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/triage/cluster-resolve": {
+      "post": {
+        "tags": [
+          "v1-m2-scraper"
+        ],
+        "summary": "Triage Cluster Resolve",
+        "description": "1-click batch resolve a triage cluster (reclassify, learn prefix + rescrape, or ignore).",
+        "operationId": "triage_cluster_resolve_api_v1_triage_cluster_resolve_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriageClusterResolvePayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Triage Cluster Resolve Api V1 Triage Cluster Resolve Post"
                 }
               }
             }
@@ -22486,6 +23166,19 @@
         ],
         "title": "AffixRulePayload"
       },
+      "ApplyRecommendationsPayload": {
+        "properties": {
+          "group_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Group Keys"
+          }
+        },
+        "type": "object",
+        "title": "ApplyRecommendationsPayload"
+      },
       "AuthSettingsPayload": {
         "properties": {
           "hide_users_on_wan": {
@@ -22670,6 +23363,34 @@
           "items"
         ],
         "title": "BackupImportPayload"
+      },
+      "BatchReclassifyPayload": {
+        "properties": {
+          "canonical_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Canonical Keys"
+          },
+          "content_type": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Content Type"
+          },
+          "lock": {
+            "type": "boolean",
+            "title": "Lock",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "canonical_keys",
+          "content_type"
+        ],
+        "title": "BatchReclassifyPayload"
       },
       "Body_ai_upload_subtitle_api_v1_ai_subtitles__canonical_key__upload_post": {
         "properties": {
@@ -22956,6 +23677,36 @@
         },
         "type": "object",
         "title": "EmbyPreviewViewsPayload"
+      },
+      "GroupItemMemberPayload": {
+        "properties": {
+          "canonical_key": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Canonical Key"
+          },
+          "remove": {
+            "type": "boolean",
+            "title": "Remove",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "canonical_key"
+        ],
+        "title": "GroupItemMemberPayload"
+      },
+      "GroupPreviewPayload": {
+        "properties": {
+          "filter": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Filter"
+          }
+        },
+        "type": "object",
+        "title": "GroupPreviewPayload"
       },
       "HTTPValidationError": {
         "properties": {
@@ -24082,6 +24833,26 @@
         "type": "object",
         "title": "PoolImportPayload"
       },
+      "PromoteItemPayload": {
+        "properties": {
+          "target_number": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 2,
+            "title": "Target Number"
+          },
+          "scrape_now": {
+            "type": "boolean",
+            "title": "Scrape Now",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "target_number"
+        ],
+        "title": "PromoteItemPayload"
+      },
       "ProxyTestPayload": {
         "properties": {
           "channel": {
@@ -24484,6 +25255,200 @@
         ],
         "title": "SmartCropPayload"
       },
+      "SmartGroupCreatePayload": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "group_key": {
+            "type": "string",
+            "title": "Group Key",
+            "default": ""
+          },
+          "icon": {
+            "type": "string",
+            "title": "Icon",
+            "default": "📁"
+          },
+          "pinned": {
+            "type": "boolean",
+            "title": "Pinned",
+            "default": true
+          },
+          "sort_order": {
+            "type": "integer",
+            "title": "Sort Order",
+            "default": 0
+          },
+          "visibility_mode": {
+            "type": "string",
+            "pattern": "^(normal|hide_home|private)$",
+            "title": "Visibility Mode",
+            "default": "normal"
+          },
+          "view_mode": {
+            "type": "string",
+            "pattern": "^(auto|poster_2x3|landscape_16x9|shorts_9x16)$",
+            "title": "View Mode",
+            "default": "auto"
+          },
+          "default_sort": {
+            "type": "string",
+            "title": "Default Sort",
+            "default": "recent"
+          },
+          "filter": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Filter"
+          },
+          "include_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Include Keys"
+          },
+          "exclude_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Exclude Keys"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "SmartGroupCreatePayload"
+      },
+      "SmartGroupUpdatePayload": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "icon": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Icon"
+          },
+          "pinned": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pinned"
+          },
+          "sort_order": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sort Order"
+          },
+          "visibility_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Visibility Mode"
+          },
+          "view_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "View Mode"
+          },
+          "default_sort": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Sort"
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filter"
+          },
+          "include_keys": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Include Keys"
+          },
+          "exclude_keys": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exclude Keys"
+          }
+        },
+        "type": "object",
+        "title": "SmartGroupUpdatePayload"
+      },
       "SniffIngestPayload": {
         "properties": {
           "canonical_key": {
@@ -24568,6 +25533,49 @@
           "action"
         ],
         "title": "TriageBatchPayload"
+      },
+      "TriageClusterResolvePayload": {
+        "properties": {
+          "cluster_type": {
+            "type": "string",
+            "pattern": "^(prefix|folder)$",
+            "title": "Cluster Type"
+          },
+          "cluster_key": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Cluster Key"
+          },
+          "action": {
+            "type": "string",
+            "pattern": "^(reclassify|learn_prefix_and_rescrape|ignore)$",
+            "title": "Action"
+          },
+          "content_type": {
+            "type": "string",
+            "title": "Content Type",
+            "default": ""
+          },
+          "set_dir_default": {
+            "type": "boolean",
+            "title": "Set Dir Default",
+            "default": false
+          },
+          "triage_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Triage Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "cluster_type",
+          "cluster_key",
+          "action"
+        ],
+        "title": "TriageClusterResolvePayload"
       },
       "TriageFixPayload": {
         "properties": {

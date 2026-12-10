@@ -265,10 +265,17 @@ class SearchAndCurateService:
                         vtags_by_item[iid] = (prev_tags, prev_sub or bool(s["has_external_sub"]))
 
         # Structured filter + text/plot scoring
+        private_hidden_ids = (
+            self.smart_groups.get_hidden_item_ids(scope="catalog")
+            if getattr(self, "smart_groups", None) is not None
+            else set()
+        )
         text_scored: list[tuple[float, dict[str, Any], dict[str, Any] | None]] = []
         for it in items:
             ck = it["canonical_key"]
             iid = int(it["id"])
+            if iid in private_hidden_ids:
+                continue
             if allowed_library_keys is not None and not (libs_by_item.get(iid, set()) & allowed_library_keys):
                 continue
             if qspec["unwatched"] and ck in watched_cks:
@@ -488,14 +495,21 @@ class SearchAndCurateService:
                 }
                 if not allowed_item_ids:
                     return []
+            home_hidden_ids = (
+                self.smart_groups.get_hidden_item_ids(scope="home")
+                if getattr(self, "smart_groups", None) is not None
+                else set()
+            )
             all_rows = [
                 dict(r)
                 for r in cconn.execute(
-                    "SELECT id, canonical_key, number, title, actors_json, tags_json, studio, series, "
+                    "SELECT id, canonical_key, number, title, content_type, actors_json, tags_json, studio, series, "
                     "release_date, scores_json, poster_path, fanart_path, extrafanart_json, updated_at "
                     "FROM catalog_items ORDER BY id DESC"
                 ).fetchall()
-                if allowed_item_ids is None or int(r["id"]) in allowed_item_ids
+                if (allowed_item_ids is None or int(r["id"]) in allowed_item_ids)
+                and int(r["id"]) not in home_hidden_ids
+                and str(r["content_type"] or "").strip().lower() != "clip"
             ]
 
         actor_w: Counter[str] = Counter()

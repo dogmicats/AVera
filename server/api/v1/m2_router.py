@@ -52,6 +52,15 @@ class TriageBatchPayload(BaseModel):
     action: str = Field(pattern="^(ignore|non_standard|retry|purge_sidecars)$")
 
 
+class TriageClusterResolvePayload(BaseModel):
+    cluster_type: str = Field(..., pattern="^(prefix|folder)$")
+    cluster_key: str = Field(..., min_length=1)
+    action: str = Field(..., pattern="^(reclassify|learn_prefix_and_rescrape|ignore)$")
+    content_type: str = ""
+    set_dir_default: bool = False
+    triage_ids: list[int] = Field(default_factory=list)
+
+
 class SmartCropPayload(BaseModel):
     source_path: str
 
@@ -294,6 +303,40 @@ def build_m2_router() -> APIRouter:
     ) -> dict[str, Any]:
         items = ctx.triage.list_items(status=status)
         return {"items": items, "total": len(items)}
+
+    @router.get("/triage/clusters")
+    def triage_clusters(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Smart pattern clusters (ad prefixes & parent folders) for 1-click batch triage."""
+        return ctx.triage.list_clusters()
+
+    @router.post("/triage/cluster-resolve")
+    def triage_cluster_resolve(
+        payload: TriageClusterResolvePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """1-click batch resolve a triage cluster (reclassify, learn prefix + rescrape, or ignore)."""
+        try:
+            res = ctx.triage.resolve_cluster(
+                cluster_type=payload.cluster_type,
+                cluster_key=payload.cluster_key,
+                action=payload.action,
+                content_type=payload.content_type,
+                set_dir_default=payload.set_dir_default,
+                triage_ids=payload.triage_ids,
+            )
+            if hasattr(ctx, "smart_groups") and res.get("resolved_canonical_keys"):
+                for ck in res["resolved_canonical_keys"]:
+                    try:
+                        ctx.smart_groups.recompute_item_by_ck(ck)
+                    except Exception:
+                        pass
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/triage/batch")
     def triage_batch(

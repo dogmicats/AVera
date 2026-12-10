@@ -1096,9 +1096,58 @@ CREATE INDEX IF NOT EXISTS idx_users_active_role ON users(role, is_disabled);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_user_date ON llm_usage_log(user_id, created_at);
 """
 
+# Safe idempotent ALTER TABLE columns ensured before CATALOG_SCHEMA_V3 indexes run
+CATALOG_SCHEMA_V3_COLUMNS: list[tuple[str, str, str]] = [
+    ("catalog_items", "media_orientation", "TEXT NOT NULL DEFAULT ''"),
+    ("catalog_items", "episode_group_key", "TEXT NOT NULL DEFAULT ''"),
+    ("catalog_items", "episode_no", "TEXT NOT NULL DEFAULT ''"),
+    ("catalog_items", "classification_confidence", "TEXT NOT NULL DEFAULT 'high'"),
+    ("catalog_items", "classification_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("catalog_items", "has_metadata", "INTEGER NOT NULL DEFAULT 1"),
+    ("catalog_sources", "oshash", "TEXT NOT NULL DEFAULT ''"),
+    ("catalog_sources", "rel_path", "TEXT NOT NULL DEFAULT ''"),
+    ("catalog_sources", "video_width", "INTEGER NOT NULL DEFAULT 0"),
+    ("catalog_sources", "video_height", "INTEGER NOT NULL DEFAULT 0"),
+]
+
+CATALOG_SCHEMA_V3 = """
+CREATE TABLE IF NOT EXISTS smart_groups (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_key          TEXT NOT NULL UNIQUE,
+    name               TEXT NOT NULL,
+    icon               TEXT NOT NULL DEFAULT '📁',
+    filter_json        TEXT NOT NULL DEFAULT '{}',
+    include_keys_json  TEXT NOT NULL DEFAULT '[]',
+    exclude_keys_json  TEXT NOT NULL DEFAULT '[]',
+    pinned             INTEGER NOT NULL DEFAULT 1,
+    visibility_mode    TEXT NOT NULL DEFAULT 'normal',   -- normal | hide_home | private
+    view_mode          TEXT NOT NULL DEFAULT 'auto',     -- auto | poster_2x3 | landscape_16x9 | shorts_9x16
+    default_sort       TEXT NOT NULL DEFAULT 'release',
+    sort_order         INTEGER NOT NULL DEFAULT 100,
+    owner_user_id      INTEGER NOT NULL DEFAULT 0,
+    is_system_preset   INTEGER NOT NULL DEFAULT 0,
+    item_count         INTEGER NOT NULL DEFAULT 0,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_members (
+    group_id           INTEGER NOT NULL REFERENCES smart_groups(id) ON DELETE CASCADE,
+    item_id            INTEGER NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+    membership_source  TEXT NOT NULL DEFAULT 'rule',     -- rule | pinned
+    PRIMARY KEY (group_id, item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_group_members_item ON group_members(item_id);
+CREATE INDEX IF NOT EXISTS idx_catalog_sources_oshash ON catalog_sources(oshash);
+CREATE INDEX IF NOT EXISTS idx_catalog_items_ctype ON catalog_items(content_type);
+CREATE INDEX IF NOT EXISTS idx_catalog_items_epgroup ON catalog_items(episode_group_key);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
+    (3, "Unified Media Chassis V2: oshash fingerprints, 7-type classifier, multi-episode groups & materialized smart_groups", CATALOG_SCHEMA_V3),
 ]
 
 USER_MIGRATIONS: list[tuple[int, str, str]] = [

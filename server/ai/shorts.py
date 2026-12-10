@@ -106,6 +106,11 @@ class ShortsWaveEngine:
         from server.media.cloud_guard import get_cloud_mount_scope
 
         cloud_libs, _cloud_roots = get_cloud_mount_scope(self.db)
+        home_hidden_ids = (
+            self.smart_groups.get_hidden_item_ids(scope="home")
+            if getattr(self, "smart_groups", None) is not None
+            else set()
+        )
         with self.db.catalog_db() as cconn:
             src_sql = (
                 "SELECT id, item_id, library_key, is_online, is_strm, version_tags_json, duration_sec "
@@ -116,6 +121,9 @@ class ShortsWaveEngine:
             src_map: dict[int, dict[str, Any]] = {}
             lib_filter = {x.strip() for x in (plib or "").split(",") if x.strip()}
             for s in cconn.execute(src_sql).fetchall():
+                iid_s = int(s["item_id"])
+                if iid_s in home_hidden_ids:
+                    continue
                 lkey = str(s["library_key"] or "")
                 if allowed_library_keys is not None and lkey not in allowed_library_keys:
                     continue

@@ -3,9 +3,22 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-10 22:04
+## [0.3.5-m3.5.1] - 2026-12-11 03:00
 
-> 影响前序版本：① 正式定型「**片库**（全库总览）/ **媒体库**（作品数据+资源+分类，支持自建指定文件夹与规则）/ **资源库**（底层硬盘/网盘/Emby 路径与连接）/ **片单**（个人主题清单）」四层命名与控制台布局；② 新增 `provider="virtual"` 自建媒体库引擎与 `POST /api/v1/libraries/inspect-subfolders`，支持像 Emby 一样严格限定只收录指定文件夹内的影片（防 `/GIGA` 误匹配 `/GIGA2`），也支持合并多资源库、叠加番号前缀/版本/厂牌/标签自动归类规则，并支持把底层大盘设为纯资源库（`show_as_media_library=false`），同时原生兼容所有端查询与多用户分库授权；③ 修复 Emby 选库 UI 复选框纵向错位、修复每个 Emby 库都误显示 `1 部`（改读真实 `TotalRecordCount`）与 `旧JAV` 中文紧贴未自动勾选的问题。
+> 影响前序版本：① 底层媒体底盘升级至 `catalog.db` V3（幂等 `ALTER TABLE` + `smart_groups` / `group_members` 物化索引），全量接入 **OSHash 64 位本地内容指纹**（仅限本地盘，网盘挂载与 `.strm` 严格零字节读取）、**7 大标准内容类型分类器**（`jav`/`fc2`/`anime`/`cn`/`western`/`comic_3d`/`clip`）、**Anitomy 风格多集关联**与**无冲突非标 Key**；② 前端「片库」收敛为第一性原理单一概念——**筛选即分组（Saved-Filter `分组`）**：顶部置顶分组条 + 3 行图标化筛选胶囊（类型 / 目录 / 特征）+ 实时计数预览一键「存为分组」（支持相对路径 `{library_key, rel_prefix}` 抗换盘、手工钉入/永久踢出、`normal`/`hide_home`/`private` 三级隐身与 Deny > Allow 硬隔离、2:3/16:9/9:16 自适应卡片比例）+ 零空分组「智能推荐分组」；③ 异常分诊收件箱升级为**三通道入库防刷屏 + 按广告前缀/同目录聚类一键批处理**；短片 `clip` 自动排除在长片观影统计、首页每日推荐与洗版查重之外；④ 详情弹窗补齐一键改类型并锁定、非标小视频「提升为正式番号」（撞已入库作品自动无损合并零重复卡片）、同系列多集切换与一键踢出当前分组；「搬家」页精简掉冗长概念文字墙。
+
+### Added & Fixed (第一性原理统一媒体底盘 V2：OSHash 抗改名移动、7 大内容类型、物化智能分组与隐私隔离、聚类分诊与极简重做)
+- **数据模型与指纹/分类内核 (`server/db/{schema,connection}.py`, `server/media/{fingerprint,classifier}.py`, `server/providers/{base,local_dir}.py`, `server/scraper/cropper.py`, `server/ingest/pipeline.py`)**：
+  - `catalog.db` 升至 V3：为 `catalog_items` 增补 `media_orientation`/`episode_group_key`/`episode_no`/`classification_confidence`/`classification_reason`/`has_metadata`，为 `catalog_sources` 增补 `oshash`/`rel_path`/`video_width`/`video_height`，新增 `smart_groups` 与 `group_members` 物化索引表；
+  - `fingerprint.py` 实现本地高速 64 位 `compute_oshash()`（自动跳过全零空壳文件与网盘/STRM）、`compute_rel_path()`、旋转感知 `probe_video_meta()` 与无封面本地片 20% 非黑帧自动抽图 `extract_smart_frame_poster()`；`local_dir.py` 接入搬家/改名原地自愈（`healed_moved_files`）与字节完全相同副本归并（`deduped_oshash_copies`），同时严格禁止合并不同显式标准番号；
+  - `classifier.py` 实现四级优先级 7 类型分类器（锁定 > 目录 `default_content_type` 保底 > 无目录依赖固有特征与 OVA/剧集解析 > 防收件箱刷屏智能分流），清晰非 JAV 内容直通入库不打扰 JAV 刮削与收件箱；`smart_crop_poster()` 增加 `allow_dvd_spine_lock` 参数避免误切里番/欧美/国产封面。
+- **物化智能分组、Deny > Allow 隐私隔离与聚类分诊 (`server/domains/smart_groups.py`, `server/domains/{query_builder,search_stats_tier}.py`, `server/ai/{search_and_curate,shorts}.py`, `server/scraper/{quality,triage}.py`, `server/api/v1/{groups_router,m2_router,router}.py`, `server/context.py`, `server/app.py`)**：
+  - 新增 `SmartGroupService` 与 `/api/v1/groups*`、`/api/v1/catalog/content-types`、`/api/v1/catalog/reclassify-auto`、`/api/v1/catalog/items/batch-reclassify`、`/api/v1/catalog/items/{ck}/promote`、`/api/v1/catalog/items/{ck}/episodes` 接口；文件夹筛选以 `{library_key, rel_prefix}` 存储，彻底抗换盘/改挂载根；
+  - `private` 分组在片库列表、搜索联想、热门标签、三维智能搜片、每日推荐、首页横幅、刷一刷与统计中执行 Deny > Allow 硬隔离；`hide_home` 与 `clip` 短片不污染长片统计、每日推荐与洗版查重；
+  - `TriageInboxService` 新增 `list_clusters()` 与 `resolve_cluster()`（`GET /api/v1/triage/clusters` & `POST /api/v1/triage/cluster-resolve`），按广告前缀与父目录聚合一键批量学习重刮或整批改归类并记住目录默认类型。
+- **极简去文字墙 Web UI 与 12 场景对抗回归 (`apps/web/{index.html,styles.css,app.js}`, `tests/test_unified_media_chassis_v2.py`, `packages/api-schema/openapi-v1.json`)**：
+  - 「片库」页全面改为「顶部置顶分组条 + 3 行图标化筛选（类型/目录/特征）+ 实时计数 4 封面预览一键存为分组 + 零空分组推荐 + 2:3/16:9/9:16 自适应网格」；「接入」页新增目录默认类型下拉与存量一键自动归类；「刮削」页新增聚类批处理卡片；详情弹窗新增改类型加锁、提升正式番号合并、踢出分组与多集列表；
+  - 新增 `tests/test_unified_media_chassis_v2.py` 完整覆盖 12 类刁钻用户场景（全仓 91/91 `pytest` 通过），重导 OpenAPI（467 paths）。
 
 ### Added & Fixed (四层「片库/媒体库/资源库/片单」定型、Emby 原生手感自建指定文件夹/规则媒体库)
 - **自建媒体库引擎与一级子目录探测 (`server/domains/query_builder.py`, `server/api/v1/router.py`, `packages/api-schema/openapi-v1.json`)**：`_catalog_snapshot()` 新增 `_matches_virtual_library()` 实时计算所有 `provider="virtual"` 自建媒体库归属并附带 `library_item_counts()`（版本戳含 `libraries.updated_at` 修改即生效）；`GET /api/v1/libraries` 新增 `role=all|media|resource` 过滤与 `is_virtual`/`is_resource`/`show_as_media_library` 字段；新增 `POST /api/v1/libraries/inspect-subfolders` 供一键挑子文件夹；重导 OpenAPI 并补齐端到端单测（`tests/test_smart_migration_paths.py`）。

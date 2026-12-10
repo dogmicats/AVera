@@ -213,6 +213,9 @@
       loadBackupPanel();
     }
     loadLibraries();
+    loadSmartGroups();
+    loadContentTypeChips();
+    renderFeatureFilterChips();
     loadCollections();
     loadCatalog();
     loadPathMappings();
@@ -1166,6 +1169,7 @@
       if ($("lib-emby-sync-mode")) $("lib-emby-sync-mode").value = cfg.sync_mode || "memory_only";
       if ($("lib-emby-jav-only")) $("lib-emby-jav-only").checked = cfg.only_jav_pattern !== false;
       if ($("lib-show-as-media")) $("lib-show-as-media").checked = lib.show_as_media_library !== false;
+      if ($("lib-default-ctype")) $("lib-default-ctype").value = cfg.default_content_type || "";
       $("btn-lib-add").textContent = "保存修改";
     } else {
       if (titleEl) titleEl.textContent = "添加资源库（全程默认只读，绝不改动原盘文件）";
@@ -1178,6 +1182,7 @@
       if ($("lib-emby-sync-mode")) $("lib-emby-sync-mode").value = "memory_only";
       if ($("lib-emby-jav-only")) $("lib-emby-jav-only").checked = true;
       if ($("lib-show-as-media")) $("lib-show-as-media").checked = true;
+      if ($("lib-default-ctype")) $("lib-default-ctype").value = "";
       $("btn-lib-add").textContent = "保存资源库";
     }
     box.classList.remove("hidden");
@@ -1607,6 +1612,33 @@
       posterWrap.appendChild(ph);
     }
 
+    const ctBadges = {
+      fc2: "📹 FC2",
+      anime: "🎨 里番",
+      cn: "🇨🇳 国产",
+      western: "🌍 欧美",
+      comic_3d: "🧊 3D/漫剧",
+      clip: "📱 小视频",
+    };
+    const ctKey = String(it.content_type || "jav").toLowerCase();
+    if (ctBadges[ctKey] || it.episode_no) {
+      const cb = document.createElement("span");
+      cb.className = "item-ctype-badge";
+      cb.textContent = [ctBadges[ctKey] || "", it.episode_no || ""].filter(Boolean).join(" · ");
+      posterWrap.appendChild(cb);
+    }
+    if (it.runtime_sec && Number(it.runtime_sec) > 0) {
+      const rt = Number(it.runtime_sec);
+      const mins = Math.floor(rt / 60);
+      const secs = rt % 60;
+      const db = document.createElement("span");
+      db.className = "item-dur-badge";
+      db.textContent = mins >= 60
+        ? `${Math.floor(mins / 60)}:${String(mins % 60).padStart(2, "0")}:${String(secs).padStart(2, "0")}`
+        : `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+      posterWrap.appendChild(db);
+    }
+
     const hist = it.history;
     if (hist && hist.duration > 0 && hist.position > 0) {
       const pct = Math.min(100, Math.max(2, Math.round((hist.position / hist.duration) * 100)));
@@ -1775,6 +1807,38 @@
 
       $("det-edit-title").value = it.title || "";
       $("det-edit-cover").value = "";
+      if ($("det-ctype-select")) $("det-ctype-select").value = (it.content_type || "jav").toLowerCase();
+      if ($("det-promote-row")) {
+        const showPromote = Boolean(it.is_non_standard) || (it.content_type || "") === "clip";
+        $("det-promote-row").classList.toggle("hidden", !showPromote);
+        if ($("det-promote-input")) $("det-promote-input").value = "";
+      }
+      if ($("btn-det-exclude-group")) {
+        $("btn-det-exclude-group").classList.toggle("hidden", !activeGroupKey);
+      }
+      const epWrap = $("det-episodes-wrap");
+      const epList = $("det-episodes-list");
+      if (epWrap && epList) {
+        epWrap.classList.add("hidden");
+        epList.textContent = "";
+        if (it.episode_group_key) {
+          try {
+            const epRes = await api(`/catalog/items/${encodeURIComponent(canonicalKey)}/episodes`);
+            const eps = epRes.episodes || [];
+            if (eps.length >= 2) {
+              epWrap.classList.remove("hidden");
+              for (const ep of eps) {
+                const b = document.createElement("button");
+                b.type = "button";
+                b.className = `chip clickable${ep.is_current ? " active-coll" : ""}`;
+                b.textContent = ep.episode_no || ep.number || ep.title;
+                b.addEventListener("click", () => openFilmDetail(ep.canonical_key));
+                epList.appendChild(b);
+              }
+            }
+          } catch {}
+        }
+      }
     } catch (err) {
       $("det-title").textContent = `加载失败：${err.message}`;
     }
@@ -1828,6 +1892,72 @@
     }
   });
 
+  if ($("btn-det-set-ctype")) {
+    $("btn-det-set-ctype").addEventListener("click", async () => {
+      if (!currentDetailKey) return;
+      const nextCt = $("det-ctype-select").value;
+      try {
+        await api("/catalog/items/batch-reclassify", {
+          method: "POST",
+          body: JSON.stringify({ canonical_keys: [currentDetailKey], content_type: nextCt, lock: true }),
+        });
+        setStatus("det-msg", `✓ 已改归类并加锁（后续扫库永不覆盖）。`, false);
+        await openFilmDetail(currentDetailKey);
+        loadContentTypeChips();
+        loadSmartGroups();
+        loadCatalog();
+      } catch (err) {
+        setStatus("det-msg", err.message, true);
+      }
+    });
+  }
+
+  if ($("btn-det-promote")) {
+    $("btn-det-promote").addEventListener("click", async () => {
+      if (!currentDetailKey) return;
+      const num = $("det-promote-input").value.trim();
+      if (!num) {
+        setStatus("det-msg", "请输入正式番号（如 SSIS-406）。", true);
+        return;
+      }
+      try {
+        const res = await api(`/catalog/items/${encodeURIComponent(currentDetailKey)}/promote`, {
+          method: "POST",
+          body: JSON.stringify({ target_number: num, scrape_now: false }),
+        });
+        const msg = res.merged
+          ? `✓ 已无损合并进已有作品 ${res.canonical_key}（零重复卡片）。`
+          : `✓ 已提升为正式番号 ${res.canonical_key}。`;
+        setStatus("det-msg", msg, false);
+        currentDetailKey = res.canonical_key;
+        await openFilmDetail(res.canonical_key);
+        loadContentTypeChips();
+        loadSmartGroups();
+        loadCatalog();
+      } catch (err) {
+        setStatus("det-msg", err.message, true);
+      }
+    });
+  }
+
+  if ($("btn-det-exclude-group")) {
+    $("btn-det-exclude-group").addEventListener("click", async () => {
+      if (!currentDetailKey || !activeGroupKey) return;
+      try {
+        await api(`/groups/${encodeURIComponent(activeGroupKey)}/exclude-item`, {
+          method: "POST",
+          body: JSON.stringify({ canonical_key: currentDetailKey, remove: false }),
+        });
+        setStatus("det-msg", "✓ 已从当前分组永久踢出（不会再自动回来）。", false);
+        $("film-detail-modal").classList.add("hidden");
+        loadSmartGroups();
+        loadCatalog();
+      } catch (err) {
+        setStatus("det-msg", err.message, true);
+      }
+    });
+  }
+
   $("btn-live-scrape").addEventListener("click", async () => {
     const raw = $("live-scrape-input").value.trim();
     if (!raw) {
@@ -1872,10 +2002,13 @@
     const allBtn = document.createElement("button");
     allBtn.type = "button";
     allBtn.className = `chip clickable${!activeLibraryKey ? " active-coll" : ""}`;
-    allBtn.textContent = "全部片库";
+    allBtn.textContent = "全部目录";
     allBtn.addEventListener("click", () => {
       activeLibraryKey = "";
       activeLibraryName = "";
+      activeGroupKey = "";
+      activeGroupObj = null;
+      renderSmartGroupsBar();
       renderCatalogLibrariesBar(cachedLibraries);
       loadCatalog();
     });
@@ -1886,11 +2019,19 @@
       btn.type = "button";
       const isAct = activeLibraryKey === lb.library_key;
       btn.className = `chip clickable${isAct ? " active-coll" : ""}`;
-      const prefix = lb.is_virtual || lb.provider === "virtual" ? "🗂️ " : "";
-      btn.textContent = `${prefix}${lb.name || lb.library_key}（${lb.item_count || 0}）`;
+      const prefix = lb.is_cloud_mount ? "☁️ " : (lb.provider === "emby" || lb.provider === "jellyfin" ? "🎬 " : "💾 ");
+      btn.textContent = `${prefix}${lb.name || lb.library_key} (${lb.item_count || 0})`;
       btn.addEventListener("click", () => {
-        activeLibraryKey = lb.library_key;
-        activeLibraryName = lb.name || lb.library_key;
+        if (activeLibraryKey === lb.library_key) {
+          activeLibraryKey = "";
+          activeLibraryName = "";
+        } else {
+          activeLibraryKey = lb.library_key;
+          activeLibraryName = lb.name || lb.library_key;
+        }
+        activeGroupKey = "";
+        activeGroupObj = null;
+        renderSmartGroupsBar();
         renderCatalogLibrariesBar(cachedLibraries);
         loadCatalog();
       });
@@ -2208,6 +2349,455 @@
   let catLoadSeq = 0;
   let activeCollectionId = 0;
   let activeCollectionName = "";
+  let activeGroupKey = "";
+  let activeGroupObj = null;
+  let cachedGroups = [];
+  let activeContentTypes = new Set();
+  let activeFeatureKeys = new Set();
+
+  const FEATURE_CHIPS = [
+    { key: "sub", label: "💬 中字", apply: (f) => { (f.marks = f.marks || []).push("中字"); } },
+    { key: "4k", label: "✨ 4K", apply: (f) => { (f.marks = f.marks || []).push("4K"); } },
+    { key: "cracked", label: "🔓 破解", apply: (f) => { (f.mosaics = f.mosaics || []).push("CRACKED"); } },
+    { key: "uncensored", label: "🚫 无码", apply: (f) => { (f.mosaics = f.mosaics || []).push("UNCENSORED", "LEAKED"); } },
+    { key: "fav", label: "❤️ 收藏", apply: (f) => { f.state = "fav"; } },
+    { key: "rated", label: "⭐ 4星+", apply: (f) => { f.state = "rated"; } },
+    { key: "unwatched", label: "🆕 未看", apply: (f) => { f.state = "unwatched"; } },
+    { key: "short", label: "⏱️ 短片", apply: (f) => { f.duration_bucket = "short"; } },
+    { key: "nometa", label: "🎞️ 无简介", apply: (f) => { f.has_metadata = false; } },
+  ];
+
+  function buildCurrentVisualFilter() {
+    const flt = {};
+    if (activeContentTypes.size > 0) flt.content_types = Array.from(activeContentTypes);
+    if (activeLibraryKey) flt.folder_scopes = [{ library_key: activeLibraryKey, rel_prefix: "" }];
+    for (const fc of FEATURE_CHIPS) {
+      if (activeFeatureKeys.has(fc.key)) fc.apply(flt);
+    }
+    const qVal = $("cat-search") ? $("cat-search").value.trim() : "";
+    if (qVal) flt.q = qVal;
+    if (activeActorFilter) flt.actor = activeActorFilter;
+    return flt;
+  }
+
+  function hasAnyVisualFilter() {
+    const qVal = $("cat-search") ? $("cat-search").value.trim() : "";
+    return Boolean(
+      activeContentTypes.size > 0 ||
+      activeFeatureKeys.size > 0 ||
+      activeLibraryKey ||
+      activeActorFilter ||
+      qVal
+    );
+  }
+
+  function renderFeatureFilterChips() {
+    const wrap = $("vf-features");
+    if (!wrap) return;
+    wrap.textContent = "";
+    for (const fc of FEATURE_CHIPS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `chip clickable${activeFeatureKeys.has(fc.key) ? " active-coll" : ""}`;
+      btn.textContent = fc.label;
+      btn.addEventListener("click", () => {
+        if (activeFeatureKeys.has(fc.key)) activeFeatureKeys.delete(fc.key);
+        else activeFeatureKeys.add(fc.key);
+        activeGroupKey = "";
+        activeGroupObj = null;
+        renderFeatureFilterChips();
+        renderSmartGroupsBar();
+        loadCatalog();
+      });
+      wrap.appendChild(btn);
+    }
+  }
+
+  async function loadContentTypeChips() {
+    const wrap = $("vf-types");
+    if (!wrap) return;
+    try {
+      const res = await api("/catalog/content-types");
+      wrap.textContent = "";
+      for (const ct of res.items || []) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const isAct = activeContentTypes.has(ct.key);
+        btn.className = `chip clickable${isAct ? " active-coll" : ""}`;
+        btn.textContent = `${ct.icon} ${ct.label}${ct.count > 0 ? ` (${ct.count})` : ""}`;
+        btn.addEventListener("click", () => {
+          if (activeContentTypes.has(ct.key)) activeContentTypes.delete(ct.key);
+          else activeContentTypes.add(ct.key);
+          activeGroupKey = "";
+          activeGroupObj = null;
+          loadContentTypeChips();
+          renderSmartGroupsBar();
+          loadCatalog();
+        });
+        wrap.appendChild(btn);
+      }
+    } catch {}
+  }
+
+  function renderSmartGroupsBar() {
+    const bar = $("cat-groups-bar");
+    if (!bar) return;
+    bar.textContent = "";
+
+    const allBtn = document.createElement("button");
+    allBtn.type = "button";
+    const isAll = !activeGroupKey && !hasAnyVisualFilter();
+    allBtn.className = `chip clickable${isAll ? " active-coll" : ""}`;
+    allBtn.textContent = "🏠 全部";
+    allBtn.addEventListener("click", () => {
+      activeGroupKey = "";
+      activeGroupObj = null;
+      activeLibraryKey = "";
+      activeLibraryName = "";
+      activeContentTypes.clear();
+      activeFeatureKeys.clear();
+      activeActorFilter = "";
+      if ($("cat-search")) $("cat-search").value = "";
+      renderSmartGroupsBar();
+      renderFeatureFilterChips();
+      renderCatalogLibrariesBar(cachedLibraries);
+      loadContentTypeChips();
+      loadCatalog();
+    });
+    bar.appendChild(allBtn);
+
+    for (const g of cachedGroups) {
+      if (!g.pinned) continue;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isAct = activeGroupKey === g.group_key;
+      btn.className = `chip clickable${isAct ? " active-coll" : ""}`;
+      const visIcon = g.visibility_mode === "private" ? " 🔒" : (g.visibility_mode === "hide_home" ? " 🙈" : "");
+      btn.textContent = `${g.icon || "📁"} ${g.name} (${g.item_count || 0})${visIcon}`;
+      btn.addEventListener("click", () => {
+        activeGroupKey = g.group_key;
+        activeGroupObj = g;
+        activeLibraryKey = "";
+        activeLibraryName = "";
+        activeContentTypes.clear();
+        activeFeatureKeys.clear();
+        renderSmartGroupsBar();
+        renderFeatureFilterChips();
+        renderCatalogLibrariesBar(cachedLibraries);
+        loadContentTypeChips();
+        loadCatalog();
+      });
+      bar.appendChild(btn);
+    }
+
+    // Manage drawer list (all groups including unpinned & private)
+    const mList = $("grp-manage-list");
+    if (mList) {
+      mList.textContent = "";
+      if (!cachedGroups.length) {
+        const d = document.createElement("div");
+        d.className = "dim";
+        d.style.fontSize = "12px";
+        d.textContent = "还没有保存任何分组。点上方「✨ 推荐分组」或任选几个筛选标签点「💾 存为分组」即可秒建。";
+        mList.appendChild(d);
+      } else {
+        for (const g of cachedGroups) {
+          const card = document.createElement("div");
+          card.className = "library-card";
+          const hd = document.createElement("div");
+          hd.className = "library-card-head";
+          const nm = document.createElement("strong");
+          nm.textContent = `${g.icon || "📁"} ${g.name}（${g.item_count || 0} 部）`;
+          const pill = document.createElement("span");
+          pill.className = "safe-pill";
+          pill.textContent =
+            g.visibility_mode === "private"
+              ? "🔒 完全私密"
+              : g.visibility_mode === "hide_home"
+                ? "🙈 不上首页"
+                : g.pinned ? "📌 已置顶" : "未置顶";
+          hd.appendChild(nm);
+          hd.appendChild(pill);
+          card.appendChild(hd);
+
+          const acts = document.createElement("div");
+          acts.className = "library-card-actions";
+          const openBtn = document.createElement("button");
+          openBtn.className = "glass-btn";
+          openBtn.textContent = "进入";
+          openBtn.addEventListener("click", () => {
+            activeGroupKey = g.group_key;
+            activeGroupObj = g;
+            $("grp-manage-box").classList.add("hidden");
+            renderSmartGroupsBar();
+            loadCatalog();
+          });
+          acts.appendChild(openBtn);
+
+          if (currentRole === "admin") {
+            const pinBtn = document.createElement("button");
+            pinBtn.className = "glass-btn";
+            pinBtn.textContent = g.pinned ? "取消置顶" : "📌 置顶";
+            pinBtn.addEventListener("click", async () => {
+              await api(`/groups/${encodeURIComponent(g.group_key)}`, {
+                method: "PUT",
+                body: JSON.stringify({ pinned: !g.pinned }),
+              });
+              loadSmartGroups();
+            });
+            acts.appendChild(pinBtn);
+
+            const delBtn = document.createElement("button");
+            delBtn.className = "glass-btn danger-ghost";
+            delBtn.textContent = "删除";
+            delBtn.addEventListener("click", async () => {
+              if (!window.confirm(`删除分组「${g.name}」？（绝不影响任何影片和硬盘文件）`)) return;
+              await api(`/groups/${encodeURIComponent(g.group_key)}`, { method: "DELETE" });
+              if (activeGroupKey === g.group_key) {
+                activeGroupKey = "";
+                activeGroupObj = null;
+              }
+              await loadSmartGroups();
+              loadCatalog();
+            });
+            acts.appendChild(delBtn);
+          }
+          card.appendChild(acts);
+          mList.appendChild(card);
+        }
+      }
+    }
+  }
+
+  async function loadSmartGroups() {
+    try {
+      const res = await api("/groups");
+      cachedGroups = res.items || [];
+      if (activeGroupKey) {
+        activeGroupObj = cachedGroups.find((x) => x.group_key === activeGroupKey) || null;
+      }
+      renderSmartGroupsBar();
+    } catch {}
+  }
+
+  if ($("btn-grp-manage-toggle")) {
+    $("btn-grp-manage-toggle").addEventListener("click", () => {
+      $("grp-recommend-box").classList.add("hidden");
+      $("grp-manage-box").classList.toggle("hidden");
+      loadSmartGroups();
+    });
+  }
+  if ($("btn-grp-close-manage")) {
+    $("btn-grp-close-manage").addEventListener("click", () => $("grp-manage-box").classList.add("hidden"));
+  }
+  if ($("btn-grp-close-recs")) {
+    $("btn-grp-close-recs").addEventListener("click", () => $("grp-recommend-box").classList.add("hidden"));
+  }
+  if ($("btn-grp-recommend")) {
+    $("btn-grp-recommend").addEventListener("click", async () => {
+      const box = $("grp-recommend-box");
+      $("grp-manage-box").classList.add("hidden");
+      box.classList.remove("hidden");
+      const list = $("grp-recommend-list");
+      list.textContent = "正在分析你的片库…";
+      try {
+        const res = await api("/groups/recommendations");
+        const recs = res.items || [];
+        list.textContent = "";
+        if (!recs.length) {
+          list.textContent = "✓ 推荐的常用分组你都已建齐，或当前片库为空。";
+          return;
+        }
+        for (const r of recs) {
+          const lbl = document.createElement("label");
+          lbl.className = "rec-group-card";
+          const top = document.createElement("div");
+          top.style.display = "flex";
+          top.style.alignItems = "center";
+          top.style.gap = "8px";
+          const chk = document.createElement("input");
+          chk.type = "checkbox";
+          chk.value = r.group_key;
+          chk.checked = true;
+          const nm = document.createElement("strong");
+          nm.textContent = `${r.icon || "📁"} ${r.name}（${r.item_count} 部）`;
+          top.appendChild(chk);
+          top.appendChild(nm);
+          lbl.appendChild(top);
+          const sub = document.createElement("div");
+          sub.className = "dim";
+          sub.style.fontSize = "12px";
+          sub.textContent = r.reason || "";
+          lbl.appendChild(sub);
+          list.appendChild(lbl);
+        }
+      } catch (err) {
+        list.textContent = `获取推荐失败：${err.message}`;
+      }
+    });
+  }
+  if ($("btn-grp-apply-recs")) {
+    $("btn-grp-apply-recs").addEventListener("click", async () => {
+      const keys = Array.from(
+        document.querySelectorAll('#grp-recommend-list input[type="checkbox"]:checked')
+      ).map((c) => c.value);
+      if (!keys.length) return;
+      await api("/groups/apply-recommendations", {
+        method: "POST",
+        body: JSON.stringify({ group_keys: keys }),
+      });
+      $("grp-recommend-box").classList.add("hidden");
+      await loadSmartGroups();
+      loadCatalog();
+    });
+  }
+
+  if ($("btn-vf-clear")) {
+    $("btn-vf-clear").addEventListener("click", () => {
+      activeContentTypes.clear();
+      activeFeatureKeys.clear();
+      activeLibraryKey = "";
+      activeLibraryName = "";
+      activeActorFilter = "";
+      activeGroupKey = "";
+      activeGroupObj = null;
+      if ($("cat-search")) $("cat-search").value = "";
+      renderFeatureFilterChips();
+      renderSmartGroupsBar();
+      renderCatalogLibrariesBar(cachedLibraries);
+      loadContentTypeChips();
+      loadCatalog();
+    });
+  }
+
+  if ($("btn-vf-save-group")) {
+    $("btn-vf-save-group").addEventListener("click", async () => {
+      const modal = $("save-group-modal");
+      const flt = buildCurrentVisualFilter();
+      setStatus("sgrp-msg", "", false);
+      // Suggest crisp default group name
+      const parts = [];
+      const ctNames = { jav: "JAV", fc2: "FC2", anime: "里番", cn: "国产", western: "欧美", comic_3d: "3D漫剧", clip: "小视频" };
+      for (const ct of activeContentTypes) parts.push(ctNames[ct] || ct);
+      if (activeLibraryName) parts.push(activeLibraryName);
+      for (const fc of FEATURE_CHIPS) {
+        if (activeFeatureKeys.has(fc.key)) parts.push(fc.label.replace(/^[^\u4e00-\u9fa5A-Za-z0-9]+/, ""));
+      }
+      if ($("cat-search") && $("cat-search").value.trim()) parts.push($("cat-search").value.trim());
+      $("sgrp-name").value = parts.join(" · ") || "我的分组";
+      modal.classList.remove("hidden");
+      $("sgrp-preview-count").textContent = "正在计算实时匹配数量…";
+      const strip = $("sgrp-preview-strip");
+      strip.textContent = "";
+      try {
+        const prev = await api("/groups/preview", {
+          method: "POST",
+          body: JSON.stringify({ filter: flt }),
+        });
+        $("sgrp-preview-count").textContent = `实时匹配 ${prev.total || 0} 部（新入库匹配影片将自动同步进来）`;
+        for (const u of prev.sample_posters || []) {
+          const img = document.createElement("img");
+          img.src = u.startsWith("/") ? `.${u}` : u;
+          img.alt = "";
+          strip.appendChild(img);
+        }
+      } catch (err) {
+        $("sgrp-preview-count").textContent = `预览失败：${err.message}`;
+      }
+    });
+  }
+  if ($("btn-sgrp-close")) {
+    $("btn-sgrp-close").addEventListener("click", () => $("save-group-modal").classList.add("hidden"));
+  }
+  if ($("save-group-modal")) {
+    $("save-group-modal").addEventListener("click", (e) => {
+      if (e.target === $("save-group-modal")) $("save-group-modal").classList.add("hidden");
+    });
+  }
+  if ($("btn-sgrp-confirm")) {
+    $("btn-sgrp-confirm").addEventListener("click", async () => {
+      const name = $("sgrp-name").value.trim();
+      if (!name) {
+        setStatus("sgrp-msg", "请填写分组名称。", true);
+        return;
+      }
+      try {
+        const res = await api("/groups", {
+          method: "POST",
+          body: JSON.stringify({
+            name,
+            icon: $("sgrp-icon").value,
+            pinned: $("sgrp-pinned").checked,
+            visibility_mode: $("sgrp-visibility").value,
+            view_mode: $("sgrp-view-mode").value,
+            filter: buildCurrentVisualFilter(),
+          }),
+        });
+        $("save-group-modal").classList.add("hidden");
+        activeGroupKey = res.group ? res.group.group_key : "";
+        activeGroupObj = res.group || null;
+        activeContentTypes.clear();
+        activeFeatureKeys.clear();
+        activeLibraryKey = "";
+        activeLibraryName = "";
+        await loadSmartGroups();
+        renderFeatureFilterChips();
+        renderCatalogLibrariesBar(cachedLibraries);
+        loadContentTypeChips();
+        loadCatalog();
+      } catch (err) {
+        setStatus("sgrp-msg", err.message, true);
+      }
+    });
+  }
+
+  if ($("cat-view-mode")) {
+    $("cat-view-mode").addEventListener("change", () => applyAdaptiveGridViewMode());
+  }
+
+  function applyAdaptiveGridViewMode() {
+    const grid = $("cat-grid");
+    if (!grid) return;
+    const sel = $("cat-view-mode") ? $("cat-view-mode").value : "auto";
+    let mode = sel;
+    if (mode === "auto") {
+      if (activeGroupObj && activeGroupObj.view_mode && activeGroupObj.view_mode !== "auto") {
+        mode = activeGroupObj.view_mode;
+      } else if (activeContentTypes.size === 1 && activeContentTypes.has("clip")) {
+        mode = "shorts_9x16";
+      } else if (
+        activeContentTypes.size > 0 &&
+        Array.from(activeContentTypes).every((x) => ["anime", "western", "comic_3d"].includes(x))
+      ) {
+        mode = "landscape_16x9";
+      } else {
+        mode = "poster_2x3";
+      }
+    }
+    grid.setAttribute("data-view-mode", mode);
+  }
+
+  if ($("btn-reclassify-all")) {
+    $("btn-reclassify-all").addEventListener("click", async () => {
+      const btn = $("btn-reclassify-all");
+      btn.disabled = true;
+      setStatus("lib-msg", "正在按内容特征与目录自动归类全部存量影片（约 2 秒）…", false);
+      try {
+        const res = await api("/catalog/reclassify-auto", { method: "POST" });
+        const summary = Object.entries(res.by_content_type || {})
+          .map(([k, v]) => `${k}:${v}`)
+          .join(" · ");
+        setStatus("lib-msg", `✓ 已自动归类 ${res.updated_items || 0} 部影片（${summary}），并刷新全部分组。`, false);
+        loadContentTypeChips();
+        loadSmartGroups();
+        loadCatalog();
+      } catch (err) {
+        setStatus("lib-msg", err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
 
   async function loadCollections() {
     const bar = $("cat-collections-bar");
@@ -2283,25 +2873,45 @@
   async function loadCatalog() {
     const seq = ++catLoadSeq;
     const grid = $("cat-grid");
-    const q = encodeURIComponent($("cat-search").value.trim());
-    const actorParam = activeActorFilter ? `&actor=${encodeURIComponent(activeActorFilter)}` : "";
-    const collParam = activeCollectionId > 0 ? `&collection_id=${activeCollectionId}` : "";
-    const libParam = activeLibraryKey ? `&library_key=${encodeURIComponent(activeLibraryKey)}` : "";
+    const qs = new URLSearchParams();
+    qs.set("limit", "60");
+    const qRaw = $("cat-search") ? $("cat-search").value.trim() : "";
+    if (qRaw) qs.set("q", qRaw);
+    if (activeGroupKey) {
+      qs.set("group_key", activeGroupKey);
+    } else {
+      if (activeActorFilter) qs.set("actor", activeActorFilter);
+      if (activeCollectionId > 0) qs.set("collection_id", String(activeCollectionId));
+      if (activeLibraryKey) qs.set("library_key", activeLibraryKey);
+      if (activeContentTypes.size > 0) qs.set("content_types", Array.from(activeContentTypes).join(","));
+      const flt = buildCurrentVisualFilter();
+      if (flt.marks && flt.marks.length) qs.set("marks", flt.marks.join(","));
+      if (flt.mosaics && flt.mosaics.length) qs.set("mosaic", flt.mosaics.join(","));
+      if (flt.state) qs.set("state", flt.state);
+      if (flt.duration_bucket) qs.set("duration_bucket", flt.duration_bucket);
+      if (flt.has_metadata === false) qs.set("has_metadata", "0");
+    }
+
+    applyAdaptiveGridViewMode();
+
+    const saveBar = $("vf-save-bar");
+    if (saveBar) saveBar.classList.toggle("hidden", Boolean(activeGroupKey) || !hasAnyVisualFilter());
+
     const fStrip = $("cat-filter-strip");
     fStrip.textContent = "";
-    const hasFilter = Boolean(activeActorFilter || activeCollectionId > 0 || activeLibraryKey);
+    const hasFilter = Boolean(activeActorFilter || activeCollectionId > 0 || activeGroupKey);
     fStrip.classList.toggle("hidden", !hasFilter);
-    if (activeLibraryKey) {
-      const chL = document.createElement("span");
-      chL.className = "chip clickable";
-      chL.textContent = `当前媒体库：${activeLibraryName || activeLibraryKey}  ✕`;
-      chL.addEventListener("click", () => {
-        activeLibraryKey = "";
-        activeLibraryName = "";
-        renderCatalogLibrariesBar(cachedLibraries);
+    if (activeGroupKey && activeGroupObj) {
+      const chG = document.createElement("span");
+      chG.className = "chip clickable active-coll";
+      chG.textContent = `当前分组：${activeGroupObj.icon || "📁"} ${activeGroupObj.name}  ✕`;
+      chG.addEventListener("click", () => {
+        activeGroupKey = "";
+        activeGroupObj = null;
+        renderSmartGroupsBar();
         loadCatalog();
       });
-      fStrip.appendChild(chL);
+      fStrip.appendChild(chG);
     }
     if (activeActorFilter) {
       const ch = document.createElement("span");
@@ -2326,8 +2936,11 @@
       fStrip.appendChild(ch2);
     }
     try {
-      const res = await api(`/catalog/items?limit=60&q=${q}${actorParam}${collParam}${libParam}`);
+      const res = await api(`/catalog/items?${qs.toString()}`);
       if (seq !== catLoadSeq) return;
+      if ($("vf-match-summary")) {
+        $("vf-match-summary").textContent = `当前匹配 ${res.total || 0} 部`;
+      }
       grid.textContent = "";
       lastCatalogItems = res.items || [];
       renderTitleTemplateEditor();
@@ -2337,11 +2950,11 @@
       if (!(res.items || []).length) {
         const empty = document.createElement("div");
         empty.className = "empty-state";
-        empty.textContent = activeCollectionId > 0
-          ? "这个片单里暂时还没有影片。"
-          : $("cat-search").value.trim()
-            ? "没有找到匹配影片，请尝试换个关键词或编号。"
-            : "片库暂时是空的：切到「媒体库」添加本地/网盘/Emby 媒体库，或切到「搬家与上手」一键导入即可看到影片。";
+        empty.textContent = activeGroupKey
+          ? "这个分组里暂时还没有匹配的影片。"
+          : qRaw || hasAnyVisualFilter()
+            ? "没有找到匹配影片，换个筛选条件试试。"
+            : "片库暂时是空的：切到「接入」挂载目录，或切到「搬家」一键导入。";
         grid.appendChild(empty);
       }
     } catch (err) {
@@ -2370,6 +2983,7 @@
       return;
     }
     const showAsMedia = $("lib-show-as-media") ? $("lib-show-as-media").checked : true;
+    const defaultCtype = $("lib-default-ctype") ? $("lib-default-ctype").value : "";
     const config = meta.needsEmby
       ? {
           base_url: root,
@@ -2378,9 +2992,13 @@
           sync_mode: syncMode,
           only_jav_pattern: onlyJav,
           show_as_media_library: showAsMedia,
+          ...(defaultCtype ? { default_content_type: defaultCtype } : {}),
           ...(pickedViews.length ? { selected_view_ids: pickedViews } : {}),
         }
-      : { show_as_media_library: showAsMedia };
+      : {
+          show_as_media_library: showAsMedia,
+          default_content_type: defaultCtype,
+        };
     try {
       if (editingLibraryKey) {
         await api(`/libraries/${encodeURIComponent(editingLibraryKey)}`, {
@@ -2969,12 +3587,106 @@
 
   async function loadScraperPanel() {
     try {
-      const [hRes, tRes, aRes] = await Promise.all([
+      const [hRes, tRes, cRes, aRes] = await Promise.all([
         api("/scraper/sources/health"),
         api("/triage/inbox?status=open"),
+        api("/triage/clusters").catch(() => ({ clusters: [] })),
         api("/scraper/affixes"),
       ]);
       $("rule-pack-pill").textContent = `规则包 v${hRes.rule_pack_version || "内置"}`;
+
+      // Render Smart Pattern Clusters above individual triage items (Anti-Inbox-Flood!)
+      const cWrap = $("triage-clusters-wrap");
+      if (cWrap) {
+        cWrap.textContent = "";
+        const clusters = (cRes && cRes.clusters) || [];
+        cWrap.classList.toggle("hidden", !clusters.length);
+        for (const cl of clusters) {
+          const card = document.createElement("div");
+          card.className = "cluster-card";
+          const title = document.createElement("strong");
+          title.textContent = `${cl.title} · ${cl.count} 个文件`;
+          const samples = document.createElement("div");
+          samples.className = "dim";
+          samples.style.fontSize = "12px";
+          samples.textContent = `示例：${(cl.sample_files || []).slice(0, 3).join(" / ")}`;
+          card.appendChild(title);
+          card.appendChild(samples);
+
+          const row = document.createElement("div");
+          row.className = "row-actions tight";
+          row.style.marginTop = "4px";
+          if (cl.cluster_type === "prefix") {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn-primary avera-cta-primary";
+            btn.textContent = `记住「${cl.cluster_key}」并批量重刮`;
+            btn.addEventListener("click", async () => {
+              btn.disabled = true;
+              const r = await api("/triage/cluster-resolve", {
+                method: "POST",
+                body: JSON.stringify({
+                  cluster_type: "prefix",
+                  cluster_key: cl.cluster_key,
+                  action: "learn_prefix_and_rescrape",
+                  triage_ids: cl.triage_ids,
+                }),
+              });
+              showNotice("triage-msg", `✓ 已记住广告前缀并批量处理 ${r.succeeded || 0}/${r.processed || 0} 个文件。`, false);
+              await loadScraperPanel();
+              loadCatalog();
+            });
+            row.appendChild(btn);
+          } else {
+            const sel = document.createElement("select");
+            sel.className = "glass-select";
+            sel.style.width = "130px";
+            sel.style.padding = "5px 8px";
+            for (const [k, lb] of [["anime", "🎨 里番"], ["clip", "📱 小视频"], ["cn", "🇨🇳 国产"], ["comic_3d", "🧊 3D/漫剧"], ["western", "🌍 欧美"]]) {
+              const op = document.createElement("option");
+              op.value = k;
+              op.textContent = lb;
+              sel.appendChild(op);
+            }
+            const chkLbl = document.createElement("label");
+            chkLbl.className = "inline-check";
+            chkLbl.style.fontSize = "12px";
+            const chk = document.createElement("input");
+            chk.type = "checkbox";
+            chk.checked = true;
+            chkLbl.appendChild(chk);
+            chkLbl.appendChild(document.createTextNode("记住此目录"));
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn-primary avera-cta-primary";
+            btn.textContent = "一键整批归类移出";
+            btn.addEventListener("click", async () => {
+              btn.disabled = true;
+              const r = await api("/triage/cluster-resolve", {
+                method: "POST",
+                body: JSON.stringify({
+                  cluster_type: "folder",
+                  cluster_key: cl.cluster_key,
+                  action: "reclassify",
+                  content_type: sel.value,
+                  set_dir_default: chk.checked,
+                  triage_ids: cl.triage_ids,
+                }),
+              });
+              showNotice("triage-msg", `✓ 已整批归类 ${r.succeeded || 0} 个文件并移出收件箱。`, false);
+              await loadScraperPanel();
+              loadContentTypeChips();
+              loadSmartGroups();
+              loadCatalog();
+            });
+            row.appendChild(sel);
+            row.appendChild(chkLbl);
+            row.appendChild(btn);
+          }
+          card.appendChild(row);
+          cWrap.appendChild(card);
+        }
+      }
 
       const healthBySrc = {};
       for (const h of hRes.health || []) healthBySrc[h.source_id] = h;

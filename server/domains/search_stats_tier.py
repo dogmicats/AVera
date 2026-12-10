@@ -344,11 +344,20 @@ class SearchStatsTierService:
 
         snap = self._suggest_snapshot()
         actors_by_name = snap["actors_by_name"]
-        if allowed_library_keys is None:
+        private_hidden_ids = (
+            self.smart_groups.get_hidden_item_ids(scope="catalog")
+            if getattr(self, "smart_groups", None) is not None
+            else set()
+        )
+        if allowed_library_keys is None and not private_hidden_ids:
             all_films = snap["films"]
             counts_by_kind = snap["counts"]
         else:
-            all_films = [f for f in snap["films"] if f.get("libs") and (f["libs"] & allowed_library_keys)]
+            all_films = [
+                f for f in snap["films"]
+                if f["id"] not in private_hidden_ids
+                and (allowed_library_keys is None or (f.get("libs") and (f["libs"] & allowed_library_keys)))
+            ]
             counts_by_kind = {
                 "actor": Counter(),
                 "tag": Counter(),
@@ -738,8 +747,18 @@ class SearchStatsTierService:
     def rebuild_stats(self, *, user_id: int = 1) -> dict[str, Any]:
         """Exact legacy rebuild_stats(): <0.5s dup, >1800s jump, <=0 rewind, 0.95 finish, 20-bucket heat."""
         cutoff = (dt.date.today() - dt.timedelta(days=STATS_KEEP_DAYS)).isoformat()
+        hidden_stats_cks = (
+            self.smart_groups.get_hidden_canonical_keys(scope="stats")
+            if getattr(self, "smart_groups", None) is not None
+            else set()
+        )
         with self.db.catalog_db() as cconn:
-            known_cks = {str(r[0]) for r in cconn.execute("SELECT canonical_key FROM catalog_items")}
+            known_cks = {
+                str(r["canonical_key"])
+                for r in cconn.execute("SELECT canonical_key, content_type FROM catalog_items")
+                if str(r["content_type"] or "").strip().lower() != "clip"
+                and str(r["canonical_key"]) not in hidden_stats_cks
+            }
 
         quality = {"samples": 0, "dropped": 0, "unknown": 0, "dup": 0, "jump": 0, "rewind": 0}
         daily_acc: dict[tuple[str, str, str], dict[str, Any]] = {}

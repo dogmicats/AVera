@@ -1060,11 +1060,17 @@ def build_v1_router() -> APIRouter:
                 limit=eff_limit,
                 prev_dir_mtimes=prev_mtimes if prev_mtimes else None,
                 is_cloud_mount=is_cloud,
+                default_content_type=str(cfg.get("default_content_type") or ""),
             )
             if res.get("ok") and res.get("dir_mtimes"):
                 ctx.ingest_pipeline._save_dir_mtimes(library_key, res["dir_mtimes"])
             enq = ctx.ingest_pipeline.enqueue_from_scan(res)
             res["pipeline_enqueued"] = int(enq["enqueued"])
+            try:
+                if res.get("new_canonical_keys") or res.get("healed_moved_files"):
+                    ctx.smart_groups.recompute_all()
+            except Exception:
+                pass
             return res
         if provider in ("emby", "jellyfin"):
             return ctx.emby_provider.sync_library(
@@ -1319,6 +1325,11 @@ def build_v1_router() -> APIRouter:
             "director": r["director"],
             "release_date": r["release_date"],
             "runtime_sec": int(r["runtime_sec"] or 0),
+            "content_type": str(r["content_type"] or "jav") if "content_type" in r.keys() else "jav",
+            "media_orientation": str(r["media_orientation"] or "") if "media_orientation" in r.keys() else "",
+            "episode_group_key": str(r["episode_group_key"] or "") if "episode_group_key" in r.keys() else "",
+            "episode_no": str(r["episode_no"] or "") if "episode_no" in r.keys() else "",
+            "has_metadata": bool(r["has_metadata"]) if "has_metadata" in r.keys() else bool(r["plot"] or r["studio"]),
             "scores": json.loads(r["scores_json"] or "{}"),
             "extrafanart": signed_stills,
             "stills": signed_stills,
@@ -1859,9 +1870,10 @@ def build_v1_router() -> APIRouter:
         if principal is not None:
             assert_item_allowed(ctx, principal, item_id=item_id)
         with ctx.db.catalog_db() as cconn:
-            row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
+            row = cconn.execute("SELECT poster_path, fanart_path, content_type FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Item not found")
+        item_ct = str(row["content_type"] or "").strip().lower()
         raw_poster = str(row["poster_path"] or "").strip()
         raw_fanart = str(row["fanart_path"] or "").strip()
         candidates = [(raw_poster, False), (raw_fanart, True)]
@@ -1904,6 +1916,7 @@ def build_v1_router() -> APIRouter:
                     img_path,
                     ctx.settings.assets_dir / "posters",
                     filename_prefix="v3_temp_poster_",
+                    allow_dvd_spine_lock=(item_ct in ("", "jav")),
                 )
                 cropped_p = Path(str(cres.get("output_path") or ""))
                 if cropped_p.is_file():

@@ -167,6 +167,7 @@ def smart_crop_poster(
     *,
     aspect_ratio: float = TARGET_POSTER_ASPECT,
     filename_prefix: str = "",
+    allow_dvd_spine_lock: bool = True,
 ) -> dict[str, object]:
     """Crop a landscape cover image into a portrait 2:3 poster centered on the detected face."""
     src = Path(src_path)
@@ -174,7 +175,8 @@ def smart_crop_poster(
         raise FileNotFoundError(f"Source cover not found: {src}")
 
     dst_dir.mkdir(parents=True, exist_ok=True)
-    sig = hashlib.sha256(f"{src.resolve()}|{src.stat().st_size}".encode("utf-8")).hexdigest()[:16]
+    mode_tag = "dvd" if allow_dvd_spine_lock else "free"
+    sig = hashlib.sha256(f"{src.resolve()}|{src.stat().st_size}|{mode_tag}".encode("utf-8")).hexdigest()[:16]
     prefix = filename_prefix or f"v{POSTER_CROP_VERSION}_poster_"
     out_path = dst_dir / f"{prefix}{sig}.webp"
     if out_path.is_file() and out_path.stat().st_size > 200:
@@ -207,7 +209,7 @@ def smart_crop_poster(
             crop_w = min(w, max(1, int(round(h * aspect_ratio))))
             left = int(round(center_x * w - crop_w / 2.0))
             # For standard DVD jackets, never let the left edge cross the spine (< 0.525 * w)
-            if 1.40 <= ratio <= 1.56 and center_x >= 0.55:
+            if allow_dvd_spine_lock and 1.40 <= ratio <= 1.56 and center_x >= 0.55:
                 min_front_left = max(0, min(w - crop_w, int(round(w * 0.525))))
                 left = max(min_front_left, min(w - crop_w, left))
             else:

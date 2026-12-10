@@ -107,9 +107,10 @@ class QualityVersionManager:
 
         with self.db.catalog_db() as conn:
             multi_items = conn.execute(
-                "SELECT ci.id, ci.canonical_key, ci.title, COUNT(cs.id) AS src_n "
+                "SELECT ci.id, ci.canonical_key, ci.title, ci.content_type, COUNT(cs.id) AS src_n "
                 "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id = ci.id "
-                "WHERE cs.is_online = 1 GROUP BY ci.id HAVING COUNT(cs.id) >= 2 ORDER BY ci.id DESC"
+                "WHERE cs.is_online = 1 AND COALESCE(LOWER(ci.content_type), '') NOT IN ('clip', 'anime') "
+                "GROUP BY ci.id HAVING COUNT(cs.id) >= 2 ORDER BY ci.id DESC"
             ).fetchall()
 
             for item in multi_items:

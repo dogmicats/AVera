@@ -31,6 +31,7 @@ from server.domains.media_experience import MediaExperienceDomainService
 from server.domains.preferences_qr import PreferencesAndQRService
 from server.domains.query_builder import UnifiedQueryBuilder
 from server.domains.search_stats_tier import SearchStatsTierService
+from server.domains.smart_groups import SmartGroupService
 from server.ingest.pipeline import AutoIngestPipeline
 from server.ingest.pool import SubscriptionPoolService
 from server.ingest.sniffer import ResourceSnifferService
@@ -163,7 +164,8 @@ class AppContext:
         self.mcp = AveraMCPServer(self)
 
         # M3.5 Unified Domain Services (canonical_key-centered, shared by /api/v1/* and /api/user/*)
-        self.query_builder = UnifiedQueryBuilder(self.db)
+        self.smart_groups = SmartGroupService(self.db)
+        self.query_builder = UnifiedQueryBuilder(self.db, smart_groups=self.smart_groups)
         self.discovery = DiscoveryDomainService(
             self.db,
             settings.assets_dir,
@@ -192,11 +194,15 @@ class AppContext:
             self.search_curate,
             self.shorts,
             self.query_builder,
+            self.smart_groups,
             self.discovery,
             self.media_exp,
             self.search_stats_tier,
         ):
             setattr(svc, "image_url_fn", self.public_image_url)
+        # Wire smart_groups privacy & anti-pollution hooks across search/stats/recs/shorts/ingest
+        for svc in (self.search_stats_tier, self.search_curate, self.shorts, self.ingest_pipeline):
+            setattr(svc, "smart_groups", self.smart_groups)
         # Wire scraper + signer into caretaker & search_curate for real jobs (P0-8)
         setattr(self.caretaker, "scraper", self.scraper)
         setattr(self.caretaker, "proxy_router", self.proxy_router)

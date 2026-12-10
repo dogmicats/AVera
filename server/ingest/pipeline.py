@@ -418,6 +418,12 @@ class AutoIngestPipeline:
                 results,
                 finished=(final_state == "done"),
             )
+            sg = getattr(self, "smart_groups", None)
+            if sg is not None:
+                try:
+                    sg.recompute_item_by_ck(canonical_key, user_id=user_id)
+                except Exception:
+                    pass
             return {"ok": True, "canonical_key": canonical_key, "stage": stage, "state": final_state, "results": results}
         except Exception as exc:
             last_error = str(exc)[:300]
@@ -497,7 +503,7 @@ class AutoIngestPipeline:
 
         with self.db.catalog_db() as cconn:
             item = cconn.execute(
-                "SELECT id, number, is_non_standard FROM catalog_items WHERE canonical_key = ?", (ck,)
+                "SELECT id, number, is_non_standard, content_type FROM catalog_items WHERE canonical_key = ?", (ck,)
             ).fetchone()
             comp = (
                 cconn.execute("SELECT tier0_status FROM item_completeness WHERE item_id = ?", (int(item["id"]),)).fetchone()
@@ -506,9 +512,11 @@ class AutoIngestPipeline:
             )
         number = str(item["number"]) if item else ck
         t0_status = str(comp["tier0_status"]) if comp else ""
+        content_type = str(item["content_type"] or "").strip().lower() if item else ""
+        is_non_jav_direct = content_type in ("anime", "cn", "western", "comic_3d", "clip")
 
-        if is_ns or (item and int(item["is_non_standard"] or 0) == 1):
-            # Dirty/non-standard filename directly routed into Scrape Triage Inbox
+        if is_ns:
+            # Dirty/ambiguous JAV filename directly routed into Scrape Triage Inbox
             self.scraper._record_triage(
                 file_path=fp or f"nonstd://{ck}",
                 library_key=lkey,
@@ -525,6 +533,10 @@ class AutoIngestPipeline:
             )
             out["triage_routed"] = True
             self._bump_daily(triage_routed=1)
+        elif is_non_jav_direct:
+            # Lane C: Clear non-JAV content (anime/cn/western/comic_3d/clip) — skip JAV scraper & skip triage!
+            out["non_jav_direct"] = True
+            out["content_type"] = content_type
         elif not has_nfo and t0_status != "complete":
             # Bare video without NFO -> instant Tier 0 scrape
             try:
@@ -630,10 +642,45 @@ class AutoIngestPipeline:
         out: dict[str, Any] = {
             "palette_ok": False,
             "banner_ok": False,
+            "frame_poster_ok": False,
             "local_subtitles": 0,
             "embedded_sub_extracted": False,
             "cloud_guarded": is_cloud or is_strm,
         }
+
+        # 0. Auto non-black frame thumbnail for unscraped local videos missing poster_path (STRICTLY skipped on cloud/strm!)
+        if not is_cloud and not is_strm:
+            try:
+                from server.media.fingerprint import extract_smart_frame_poster
+                with self.db.catalog_db() as cconn:
+                    prow = cconn.execute(
+                        "SELECT id, poster_path, runtime_sec FROM catalog_items WHERE canonical_key = ?",
+                        (ck,),
+                    ).fetchone()
+                    src_fp = str(job.get("file_path") or "")
+                    if prow and not str(prow["poster_path"] or "").strip():
+                        if not src_fp:
+                            srow = cconn.execute(
+                                "SELECT file_path FROM catalog_sources WHERE item_id = ? AND is_online = 1 AND is_strm = 0 LIMIT 1",
+                                (int(prow["id"]),),
+                            ).fetchone()
+                            src_fp = str(srow["file_path"]) if srow else ""
+                        if src_fp and Path(src_fp).is_file() and Path(src_fp).stat().st_size >= 16_384:
+                            frame_dir = self.db.db_dir.parent / "assets" / "frame_posters"
+                            out_frame = frame_dir / f"{int(prow['id'])}_frame.webp"
+                            fres = extract_smart_frame_poster(
+                                src_fp,
+                                out_frame,
+                                duration_sec=int(prow["runtime_sec"] or 0),
+                            )
+                            if fres.get("ok") and fres.get("output_path"):
+                                cconn.execute(
+                                    "UPDATE catalog_items SET poster_path = ?, updated_at = ? WHERE id = ?",
+                                    (str(fres["output_path"]), utc_now_iso(), int(prow["id"])),
+                                )
+                                out["frame_poster_ok"] = True
+            except Exception:
+                pass
 
         # 1. OKLCH Dynamic Ambient Palette (<3ms)
         try:

@@ -17,6 +17,8 @@ from typing import Any, Callable
 
 from server.db.connection import DatabaseManager
 from server.db.text_norm import norm_query
+from server.media.classifier import normalize_content_type
+from server.media.fingerprint import compute_rel_path
 from server.providers.base import compute_marks
 
 _SQLITE_IN_BATCH = 500
@@ -195,8 +197,9 @@ def _matches_virtual_library(row: dict[str, Any], sinfo: dict[str, Any], cfg: di
 class UnifiedQueryBuilder:
     """Shared filter/sort/overlay engine for AVera `/api/v1/*` and `/api/user/*`."""
 
-    def __init__(self, db: DatabaseManager) -> None:
+    def __init__(self, db: DatabaseManager, smart_groups: Any = None) -> None:
         self.db = db
+        self.smart_groups = smart_groups
         self.image_url_fn: Callable[[str], str] | None = None
         self._snap_sig: tuple[Any, ...] | None = None
         self._snap_cache: dict[str, Any] | None = None
@@ -221,8 +224,9 @@ class UnifiedQueryBuilder:
             if self._snap_sig == sig and self._snap_cache is not None:
                 return self._snap_cache
 
-            lib_rows = [dict(r) for r in cconn.execute("SELECT id, library_key, provider, config_json FROM libraries")]
+            lib_rows = [dict(r) for r in cconn.execute("SELECT id, library_key, provider, root_path, config_json FROM libraries")]
             lib_id_to_key = {int(r["id"]): str(r["library_key"]) for r in lib_rows}
+            lib_roots = {str(r["library_key"]): str(r.get("root_path") or "") for r in lib_rows}
             virtual_libs: list[tuple[str, dict[str, Any]]] = []
             for lr in lib_rows:
                 if str(lr.get("provider") or "") == "virtual":
@@ -238,22 +242,27 @@ class UnifiedQueryBuilder:
 
             src_info: dict[int, dict[str, Any]] = {}
             for s in cconn.execute(
-                "SELECT item_id, library_key, file_path, is_online, version_tags_json, has_external_sub, media_info_json "
+                "SELECT item_id, library_key, file_path, rel_path, duration_sec, is_online, version_tags_json, has_external_sub, media_info_json "
                 "FROM catalog_sources"
             ):
                 iid = int(s["item_id"])
                 slot = src_info.setdefault(
                     iid,
-                    {"libs": set(), "base_libs": set(), "paths": set(), "count": 0, "online": False, "vtags": set(), "has_sub": False, "mosaics": set()},
+                    {"libs": set(), "base_libs": set(), "paths": set(), "lib_rels": [], "max_duration": 0, "count": 0, "online": False, "vtags": set(), "has_sub": False, "mosaics": set()},
                 )
                 slot["count"] += 1
-                if s["library_key"]:
-                    lk_s = str(s["library_key"])
+                lk_s = str(s["library_key"] or "")
+                if lk_s:
                     slot["libs"].add(lk_s)
                     slot["base_libs"].add(lk_s)
                 fp_norm = _norm_folder_prefix(str(s["file_path"] or ""))
                 if fp_norm:
                     slot["paths"].add(fp_norm)
+                rp_s = str(s["rel_path"] or "").strip().replace("\\", "/").strip("/").lower()
+                if not rp_s and lk_s in lib_roots and s["file_path"]:
+                    rp_s = compute_rel_path(str(s["file_path"]), lib_roots[lk_s]).strip("/").lower()
+                slot["lib_rels"].append((lk_s, rp_s))
+                slot["max_duration"] = max(slot["max_duration"], int(s["duration_sec"] or 0))
                 if s["is_online"]:
                     slot["online"] = True
                 vtags = json.loads(s["version_tags_json"] or "[]")
@@ -449,6 +458,11 @@ class UnifiedQueryBuilder:
                 )
             }
         counts: Counter[str] = Counter()
+        private_hidden_ids = (
+            self.smart_groups.get_hidden_item_ids(scope="catalog")
+            if self.smart_groups is not None
+            else set()
+        )
         with self.db.catalog_db() as cconn:
             allowed_ids: set[int] | None = None
             if allowed_library_keys is not None:
@@ -463,6 +477,8 @@ class UnifiedQueryBuilder:
                 }
             if kind == "tag":
                 for r in cconn.execute("SELECT id, tags_json FROM catalog_items"):
+                    if int(r["id"]) in private_hidden_ids:
+                        continue
                     if allowed_ids is not None and int(r["id"]) not in allowed_ids:
                         continue
                     for t in json.loads(r["tags_json"] or "[]"):
@@ -471,6 +487,8 @@ class UnifiedQueryBuilder:
                             counts[ts] += 1
             elif kind == "actor":
                 for r in cconn.execute("SELECT id, actors_json FROM catalog_items"):
+                    if int(r["id"]) in private_hidden_ids:
+                        continue
                     if allowed_ids is not None and int(r["id"]) not in allowed_ids:
                         continue
                     for a in json.loads(r["actors_json"] or "[]"):
@@ -479,6 +497,8 @@ class UnifiedQueryBuilder:
                             counts[as_] += 1
             elif kind in ("series", "studio", "publisher", "director"):
                 for r in cconn.execute(f"SELECT id, {kind} AS v FROM catalog_items WHERE {kind} != ''"):
+                    if int(r["id"]) in private_hidden_ids:
+                        continue
                     if allowed_ids is not None and int(r["id"]) not in allowed_ids:
                         continue
                     vs = str(r["v"]).strip()
@@ -486,6 +506,8 @@ class UnifiedQueryBuilder:
                         counts[vs] += 1
             elif kind == "prefix":
                 for r in cconn.execute("SELECT id, number FROM catalog_items WHERE number != ''"):
+                    if int(r["id"]) in private_hidden_ids:
+                        continue
                     if allowed_ids is not None and int(r["id"]) not in allowed_ids:
                         continue
                     m = re.match(r"^\s*([A-Za-z][A-Za-z0-9]{1,11})[\s_-]", str(r["number"]))
@@ -732,6 +754,63 @@ class UnifiedQueryBuilder:
 
         mosaic_vals = [m.upper() for m in _parse_str_csv(str(params.get("mosaic") or ""), max_items=6)]
         ctype_vals = [c.upper() for c in _parse_str_csv(str(params.get("ctype") or ""), max_items=10)]
+        content_types_filter = [
+            normalize_content_type(c)
+            for c in _parse_str_csv(str(params.get("content_types") or params.get("content_type") or ""), max_items=10)
+            if normalize_content_type(c)
+        ]
+        req_marks_filter = _parse_str_csv(str(params.get("marks") or ""), max_items=8)
+        orientation_filter = str(params.get("orientation") or "").strip().lower()
+        duration_bucket = str(params.get("duration_bucket") or "").strip().lower()
+        has_metadata_raw = params.get("has_metadata")
+        ep_group_filter = str(params.get("episode_group_key") or "").strip()
+
+        # Folder scopes (JSON array or CSV `lib_key:rel_prefix`) — immune to host mount path moves
+        folder_scopes_parsed: list[tuple[str, str]] = []
+        raw_fscopes = params.get("folder_scopes")
+        if raw_fscopes:
+            fscope_items: list[Any] = []
+            if isinstance(raw_fscopes, str):
+                s_fs = raw_fscopes.strip()
+                if s_fs.startswith("["):
+                    try:
+                        fscope_items = json.loads(s_fs)
+                    except Exception:
+                        fscope_items = []
+                else:
+                    fscope_items = [x.strip() for x in s_fs.split(",") if x.strip()]
+            elif isinstance(raw_fscopes, list):
+                fscope_items = raw_fscopes
+            for sc in fscope_items:
+                if isinstance(sc, dict):
+                    lk = str(sc.get("library_key") or "").strip()
+                    rp = str(sc.get("rel_prefix") or "").strip().replace("\\", "/").strip("/").lower()
+                    if lk or rp:
+                        folder_scopes_parsed.append((lk, rp))
+                elif isinstance(sc, str) and sc.strip():
+                    if ":" in sc:
+                        lk, rp = sc.split(":", 1)
+                        folder_scopes_parsed.append((lk.strip(), rp.strip().replace("\\", "/").strip("/").lower()))
+                    else:
+                        folder_scopes_parsed.append((sc.strip(), ""))
+
+        # Smart Group materialized membership & Deny > Allow privacy isolation
+        active_group_key = str(params.get("group_key") or "").strip()
+        group_member_ids: set[int] | None = None
+        if active_group_key and self.smart_groups is not None:
+            grp_meta, g_ids = self.smart_groups.get_group_member_ids(active_group_key)
+            if grp_meta is None:
+                group_member_ids = set()
+            else:
+                group_member_ids = g_ids
+        exclude_home_hidden = str(params.get("exclude_home_hidden") or "").strip().lower() in ("1", "true", "yes")
+        privacy_hidden_ids: set[int] = set()
+        if self.smart_groups is not None:
+            privacy_hidden_ids = self.smart_groups.get_hidden_item_ids(
+                scope="home" if exclude_home_hidden else "catalog",
+                active_group_key=active_group_key,
+            )
+
         sub_raw = str(params.get("sub") or params.get("has_subtitle") or "").strip().lower()
         multi_raw = str(params.get("multi") or "").strip()
         online_only = str(params.get("online_only") or "").strip().lower() in ("1", "true", "yes")
@@ -777,13 +856,18 @@ class UnifiedQueryBuilder:
             for r in rows:
                 ck = str(r["canonical_key"])
                 iid = int(r["id"])
+                # Privacy Deny > Allow hard exclusion (unless explicitly viewing that exact private group)
+                if iid in privacy_hidden_ids:
+                    continue
+                if group_member_ids is not None and iid not in group_member_ids:
+                    continue
                 if allowed_cks is not None and ck not in allowed_cks:
                     continue
                 if ck in excluded_cks:
                     continue
 
                 sinfo = src_info.get(iid) or {
-                    "libs": set(), "count": 0, "online": False, "vtags": set(), "has_sub": False, "mosaics": set()
+                    "libs": set(), "base_libs": set(), "lib_rels": [], "max_duration": 0, "count": 0, "online": False, "vtags": set(), "has_sub": False, "mosaics": set()
                 }
                 if online_only and not sinfo["online"]:
                     continue
@@ -798,6 +882,63 @@ class UnifiedQueryBuilder:
 
                 # Multi-library AND semantics (inherits core/filters.py)
                 if req_lib_keys and not all(lk in sinfo["libs"] for lk in req_lib_keys):
+                    continue
+
+                # Relative Folder Scopes (OR across scopes — immune to mount path moves)
+                if folder_scopes_parsed:
+                    src_pairs = sinfo.get("lib_rels") or []
+                    base_libs = sinfo.get("base_libs") or sinfo.get("libs") or set()
+                    hit_fs = False
+                    for req_lk, req_rp in folder_scopes_parsed:
+                        if not req_rp:
+                            if req_lk and req_lk in base_libs:
+                                hit_fs = True
+                                break
+                        else:
+                            for s_lk, s_rp in src_pairs:
+                                if req_lk and s_lk != req_lk:
+                                    continue
+                                if s_rp == req_rp or s_rp.startswith(req_rp + "/"):
+                                    hit_fs = True
+                                    break
+                            if hit_fs:
+                                break
+                    if not hit_fs:
+                        continue
+
+                # Canonical Content Types (7-type taxonomy)
+                if content_types_filter:
+                    item_ct = normalize_content_type(r.get("content_type") or "") or "jav"
+                    if item_ct not in content_types_filter:
+                        continue
+
+                # Marks filter (ALL required: 中字 / 4K / 破解 / 流出 / 无码)
+                if req_marks_filter:
+                    have_marks = set(compute_marks(sinfo["vtags"], has_external_sub=sinfo["has_sub"]))
+                    if not all(m in have_marks for m in req_marks_filter):
+                        continue
+
+                # Orientation / Duration bucket / Has metadata / Episode group
+                if orientation_filter and str(r.get("media_orientation") or "").strip().lower() != orientation_filter:
+                    continue
+                if duration_bucket:
+                    rt_s = int(r.get("runtime_sec") or sinfo.get("max_duration") or 0)
+                    if duration_bucket == "short" and not (0 < rt_s < 600):
+                        continue
+                    elif duration_bucket == "medium" and not (600 <= rt_s < 2700):
+                        continue
+                    elif duration_bucket == "feature" and not (2700 <= rt_s <= 9000):
+                        continue
+                    elif duration_bucket == "long" and not (rt_s > 9000):
+                        continue
+                if has_metadata_raw is not None and str(has_metadata_raw).strip() != "":
+                    want_hm = str(has_metadata_raw).strip().lower() in ("1", "true", "yes")
+                    item_hm = bool(r.get("has_metadata")) or bool(
+                        r.get("plot") or r.get("studio") or r.get("release_date")
+                    )
+                    if item_hm != want_hm:
+                        continue
+                if ep_group_filter and str(r.get("episode_group_key") or "").strip() != ep_group_filter:
                     continue
 
                 if prefix_raw and not str(r["number"] or "").upper().startswith(prefix_raw):
@@ -1076,7 +1217,12 @@ class UnifiedQueryBuilder:
                     "studio": r["studio"] or "",
                     "series": r["series"] or "",
                     "release_date": r["release_date"] or "",
-                    "runtime_sec": int(r["runtime_sec"] or 0),
+                    "runtime_sec": int(r["runtime_sec"] or sinfo.get("max_duration") or 0),
+                    "content_type": normalize_content_type(r.get("content_type") or "") or "jav",
+                    "media_orientation": str(r.get("media_orientation") or ""),
+                    "episode_group_key": str(r.get("episode_group_key") or ""),
+                    "episode_no": str(r.get("episode_no") or ""),
+                    "has_metadata": bool(r.get("has_metadata")) or bool(r.get("plot") or r.get("studio") or r.get("release_date")),
                     "scores": json.loads(r["scores_json"] or "{}"),
                     "score": e["score"],
                     "is_non_standard": bool(r["is_non_standard"]),

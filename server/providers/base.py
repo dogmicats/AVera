@@ -80,6 +80,12 @@ def upsert_catalog_item(
     is_non_standard: bool = False,
     legacy_metadata_id: int | None = None,
     tier0_status: str | None = None,
+    media_orientation: str = "",
+    episode_group_key: str = "",
+    episode_no: str = "",
+    classification_confidence: str = "high",
+    classification_reason: str = "",
+    has_metadata: bool | None = None,
 ) -> int:
     """Insert or update a catalog_items row without overwriting any locked_fields."""
     now = utc_now_iso()
@@ -87,6 +93,11 @@ def upsert_catalog_item(
         "SELECT * FROM catalog_items WHERE canonical_key = ?", (canonical_key,)
     ).fetchone()
 
+    eff_has_meta = (
+        (1 if has_metadata else 0)
+        if has_metadata is not None
+        else (1 if (plot or (actors and len(actors) > 0) or studio or release_date) else 0)
+    )
     incoming = {
         "number": number or canonical_key,
         "title": title,
@@ -107,6 +118,12 @@ def upsert_catalog_item(
         "scores_json": json.dumps(scores or {}, ensure_ascii=False),
         "trailer_urls_json": json.dumps(trailer_urls or [], ensure_ascii=False),
         "is_non_standard": 1 if is_non_standard else 0,
+        "media_orientation": media_orientation or "",
+        "episode_group_key": episode_group_key or "",
+        "episode_no": str(episode_no or ""),
+        "classification_confidence": str(classification_confidence or "high"),
+        "classification_reason": classification_reason or "",
+        "has_metadata": eff_has_meta,
     }
 
     locked_cols: set[str] = set()
@@ -118,8 +135,11 @@ def upsert_catalog_item(
                 actors_json, tags_json, studio, series, publisher, director,
                 release_date, runtime_sec, content_type, poster_path, fanart_path,
                 extrafanart_json, scores_json, trailer_urls_json, locked_fields_json,
-                is_non_standard, legacy_metadata_id, created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',?,?,?,?)
+                is_non_standard, legacy_metadata_id,
+                media_orientation, episode_group_key, episode_no,
+                classification_confidence, classification_reason, has_metadata,
+                created_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 canonical_key,
@@ -143,6 +163,12 @@ def upsert_catalog_item(
                 incoming["trailer_urls_json"],
                 incoming["is_non_standard"],
                 legacy_metadata_id,
+                incoming["media_orientation"],
+                incoming["episode_group_key"],
+                incoming["episode_no"],
+                incoming["classification_confidence"],
+                incoming["classification_reason"],
+                incoming["has_metadata"],
                 now,
                 now,
             ),
@@ -183,15 +209,19 @@ def upsert_catalog_item(
             "poster": "poster_path",
             "cover": "poster_path",
             "fanart": "fanart_path",
+            "content_type": "content_type",
         }
         locked_cols = {lock_col_map.get(f, f) for f in locked}
 
+        existing_keys = set(existing.keys())
         updates: dict[str, Any] = {}
         for col, val in incoming.items():
+            if col not in existing_keys:
+                continue
             if col in locked_cols:
                 continue
             # Preserve existing non-empty values when incoming is empty
-            if val in ("", "[]", "{}", 0) and existing[col] not in ("", "[]", "{}", 0, None):
+            if val in ("", "[]", "{}", 0, 0.0) and existing[col] not in ("", "[]", "{}", 0, 0.0, None):
                 continue
             updates[col] = val
 
@@ -269,6 +299,10 @@ def upsert_catalog_source(
     version_tags: list[str] | None = None,
     media_info: dict[str, Any] | None = None,
     has_external_sub: bool = False,
+    oshash: str = "",
+    rel_path: str = "",
+    video_width: int = 0,
+    video_height: int = 0,
 ) -> int:
     now = utc_now_iso()
     vtags_json = json.dumps(sorted(set(version_tags or [])), ensure_ascii=False)
@@ -278,8 +312,10 @@ def upsert_catalog_source(
         INSERT INTO catalog_sources(
             item_id, provider, external_id, library_key, file_path, stream_ref,
             is_online, is_strm, disc_part, file_size, duration_sec,
-            version_tags_json, media_info_json, has_external_sub, created_at, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            version_tags_json, media_info_json, has_external_sub,
+            oshash, rel_path, video_width, video_height,
+            created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(provider, library_key, file_path, external_id) DO UPDATE SET
             item_id=excluded.item_id,
             stream_ref=excluded.stream_ref,
@@ -291,6 +327,10 @@ def upsert_catalog_source(
             version_tags_json=excluded.version_tags_json,
             media_info_json=excluded.media_info_json,
             has_external_sub=excluded.has_external_sub,
+            oshash=CASE WHEN excluded.oshash != '' THEN excluded.oshash ELSE catalog_sources.oshash END,
+            rel_path=CASE WHEN excluded.rel_path != '' THEN excluded.rel_path ELSE catalog_sources.rel_path END,
+            video_width=CASE WHEN excluded.video_width > 0 THEN excluded.video_width ELSE catalog_sources.video_width END,
+            video_height=CASE WHEN excluded.video_height > 0 THEN excluded.video_height ELSE catalog_sources.video_height END,
             updated_at=excluded.updated_at
         """,
         (
@@ -308,6 +348,10 @@ def upsert_catalog_source(
             vtags_json,
             minfo_json,
             1 if has_external_sub else 0,
+            str(oshash or ""),
+            str(rel_path or ""),
+            int(video_width or 0),
+            int(video_height or 0),
             now,
             now,
         ),
