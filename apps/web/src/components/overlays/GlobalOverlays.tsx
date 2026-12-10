@@ -20,8 +20,11 @@ import {
   Search,
   Server,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Star,
+  Trash2,
+  Users,
   Wifi,
   X,
 } from 'lucide-react';
@@ -37,16 +40,24 @@ import {
   type ShortcutAction,
 } from '@/design/shortcuts';
 import {
+  addSearchAlias,
   createCollection,
+  deleteSearchHistory,
+  fetchBrowse,
   fetchChapters,
   fetchCollections,
   fetchItemDetail,
+  fetchSearchExpand,
   fetchSearchHistory,
   fetchSearchRecommendations,
+  fetchSearchSuggest,
+  recordSearchHistory,
   runSmartSearch,
   setItemCollections,
   toggleFavorite,
   toggleWatchLater,
+  type SearchExpandNearRow,
+  type SearchSuggestItem,
 } from '@/api/client';
 import { fetchPublicUsers } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
@@ -105,16 +116,61 @@ export const GlobalOverlays: React.FC = () => {
 };
 
 /* =========================================================================
- * Ctrl/Cmd + K 全局三维智能搜索浮层（影片 / 剧照瀑布流 / 桥段跳秒）
+ * Ctrl/Cmd + F 全局自然语言搜全库（对齐 3.0.1 实时多类联想 + 智能放宽 + 历史/同义词 + AVera 三维 AI 召回）
  * ========================================================================= */
+const SEARCH_KINDS: Array<{ key: SearchSuggestItem['kind']; label: string }> = [
+  { key: 'film', label: '影片' },
+  { key: 'actor', label: '演员' },
+  { key: 'tag', label: '标签' },
+  { key: 'series', label: '系列' },
+  { key: 'studio', label: '片商' },
+  { key: 'director', label: '导演' },
+];
+const SEARCH_SCOPE_KEY = 'avera_search_scope_v1';
+
+function searchKindLabel(kind: string): string {
+  return SEARCH_KINDS.find((k) => k.key === kind)?.label || '影片';
+}
+
+function searchTokenCount(q: string): number {
+  return q
+    .split(/[\s\-_/，,、]+/)
+    .map((x) => x.trim())
+    .filter(Boolean).length;
+}
+
 const SmartSearchModal: React.FC = () => {
   const navigate = useNavigate();
-  const { searchOpen, setSearchOpen } = useApp();
+  const qc = useQueryClient();
+  const { searchOpen, setSearchOpen, pushToast } = useApp();
   const [query, setQuery] = useState('');
+  const [scope, setScope] = useState<Array<SearchSuggestItem['kind']>>(() => {
+    try {
+      const saved = localStorage.getItem(SEARCH_SCOPE_KEY);
+      if (saved) {
+        const parsed = saved.split(',').filter((k): k is SearchSuggestItem['kind'] => SEARCH_KINDS.some((x) => x.key === k));
+        if (parsed.length > 0) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return SEARCH_KINDS.map((k) => k.key);
+  });
   const [dropChips, setDropChips] = useState<string[]>([]);
   const [activeTab, setActiveTab] = useState<'movies' | 'stills' | 'scenes'>('movies');
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<SmartSearchResponse | null>(null);
+  const [relaxedNotice, setRelaxedNotice] = useState<{ strictTotal: number; relaxedTotal: number } | null>(null);
+  const [entityHits, setEntityHits] = useState<SearchSuggestItem[]>([]);
+  const [nearRows, setNearRows] = useState<SearchExpandNearRow[]>([]);
+  const [nearMuted, setNearMuted] = useState('');
+  const [sugs, setSugs] = useState<SearchSuggestItem[]>([]);
+  const [sugTotals, setSugTotals] = useState<Record<string, number>>({});
+  const [sugLoading, setSugLoading] = useState(false);
+  const [sugError, setSugError] = useState('');
+  const [confirmClearHist, setConfirmClearHist] = useState(false);
+  const sugSeqRef = useRef(0);
+  const searchSeqRef = useRef(0);
 
   const { data: recs = [] } = useQuery({
     queryKey: ['search-recs'],
@@ -122,24 +178,136 @@ const SmartSearchModal: React.FC = () => {
     enabled: searchOpen,
   });
 
-  const { data: searchHistory = [] } = useQuery({
+  const { data: searchHistory = [], refetch: refetchHistory } = useQuery({
     queryKey: ['search-history'],
     queryFn: fetchSearchHistory,
     enabled: searchOpen,
   });
 
-  const executeSearch = async (q: string, drops: string[] = []) => {
+  const toggleScope = (key: SearchSuggestItem['kind']) => {
+    setScope((prev) => {
+      const has = prev.includes(key);
+      if (has && prev.length <= 1) {
+        pushToast('至少保留一项搜索范围', 'info');
+        return prev;
+      }
+      const next = has ? prev.filter((k) => k !== key) : [...prev, key];
+      try {
+        localStorage.setItem(SEARCH_SCOPE_KEY, next.join(','));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  // 3.0.1 实时联想：输入停顿 220ms 自动拉取影片 / 演员 / 标签 / 系列 / 片商 / 导演联想
+  useEffect(() => {
+    if (!searchOpen) return;
+    const trimmed = query.trim();
+    if (!trimmed || result) {
+      setSugs([]);
+      setSugTotals({});
+      setSugLoading(false);
+      setSugError('');
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      const seq = ++sugSeqRef.current;
+      setSugLoading(true);
+      setSugError('');
+      try {
+        const res = await fetchSearchSuggest(trimmed, scope, 4);
+        if (seq !== sugSeqRef.current) return;
+        setSugs(res.items);
+        setSugTotals(res.totals);
+      } catch (e) {
+        if (seq !== sugSeqRef.current) return;
+        setSugs([]);
+        setSugError(e instanceof Error ? e.message : '联想请求失败');
+      } finally {
+        if (seq === sugSeqRef.current) setSugLoading(false);
+      }
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [query, scope, searchOpen, result]);
+
+  const executeSearch = async (q: string, drops: string[] = [], forceStrict = false) => {
     const trimmed = q.trim();
     if (!trimmed) {
       setResult(null);
+      setEntityHits([]);
+      setNearRows([]);
+      setRelaxedNotice(null);
       return;
     }
+    const seq = ++searchSeqRef.current;
     setLoading(true);
+    setRelaxedNotice(null);
+    setNearRows([]);
+    setSugs([]);
+    void recordSearchHistory(trimmed).then(() => refetchHistory());
     try {
-      const res = await runSmartSearch(trimmed, drops);
-      setResult(res);
+      const entKinds = scope.filter((k) => k !== 'film');
+      const [smartRes, entRes] = await Promise.all([
+        scope.includes('film')
+          ? runSmartSearch(trimmed, drops)
+          : Promise.resolve<SmartSearchResponse>({ ok: true, q: trimmed, chips: [], movies: [], stills: [], scenes: [], chapters: [] }),
+        entKinds.length > 0 ? fetchSearchSuggest(trimmed, entKinds, 8).catch(() => ({ items: [], totals: {}, supported: [] })) : Promise.resolve({ items: [], totals: {}, supported: [] }),
+      ]);
+      if (seq !== searchSeqRef.current) return;
+
+      let finalRes = smartRes;
+      // 3.0.1 智能 OR 放宽：多词搜索严格命中 < 3 部时，自动试一次任一词命中
+      if (!forceStrict && scope.includes('film') && smartRes.movies.length < 3 && searchTokenCount(trimmed) >= 2 && drops.length === 0) {
+        try {
+          const wide = await fetchBrowse({ q: trimmed, qmode: 'or', limit: 36 });
+          if (seq !== searchSeqRef.current) return;
+          if ((wide.items?.length || 0) > smartRes.movies.length) {
+            finalRes = {
+              ...smartRes,
+              movies: wide.items,
+            };
+            setRelaxedNotice({ strictTotal: smartRes.movies.length, relaxedTotal: wide.total || wide.items.length });
+          }
+        } catch {
+          // keep strict results
+        }
+      }
+
+      setResult(finalRes);
+      setEntityHits(entRes.items);
+      if (finalRes.movies.length === 0 && finalRes.stills.length > 0) {
+        setActiveTab('stills');
+      } else if (finalRes.movies.length === 0 && (finalRes.scenes?.length || 0) > 0) {
+        setActiveTab('scenes');
+      } else {
+        setActiveTab('movies');
+      }
+
+      // 3.0.1 同义名漏算探测
+      if (finalRes.movies.length > 0 && nearMuted !== trimmed) {
+        void fetchSearchExpand(trimmed).then((rows) => {
+          if (seq === searchSeqRef.current) setNearRows(rows);
+        });
+      }
+    } catch (e) {
+      if (seq === searchSeqRef.current) {
+        pushToast(e instanceof Error ? e.message : '搜索失败，请稍后重试', 'danger');
+      }
     } finally {
-      setLoading(false);
+      if (seq === searchSeqRef.current) setLoading(false);
+    }
+  };
+
+  const openSuggestItem = (it: SearchSuggestItem) => {
+    setSearchOpen(false);
+    if (it.kind === 'film' && it.id) {
+      navigate(`/item/${it.id}`);
+    } else if (it.kind === 'actor' && it.id) {
+      navigate(`/actors/${it.id}`);
+    } else if (it.name) {
+      navigate(`/library?facetKind=${it.kind}&facetName=${encodeURIComponent(it.name)}`);
     }
   };
 
@@ -156,31 +324,64 @@ const SmartSearchModal: React.FC = () => {
 
   const chips = result?.chips ?? result?.parsed?.chip_objs ?? [];
   const scenes = result?.scenes ?? result?.chapters ?? [];
+  const groupedSugs = SEARCH_KINDS.map((k) => ({
+    ...k,
+    items: sugs.filter((s) => s.kind === k.key),
+    total: sugTotals[k.key] ?? sugs.filter((s) => s.kind === k.key).length,
+  })).filter((g) => g.items.length > 0);
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/72 backdrop-blur-md flex items-start justify-center pt-[7vh] px-4"
+      className="fixed inset-0 z-50 bg-black/74 backdrop-blur-md flex items-start justify-center pt-[6vh] px-4"
       onClick={() => setSearchOpen(false)}
     >
       <div
-        className="w-full max-w-4xl max-h-[82vh] flex flex-col rounded-3xl glass-bar edge-light overflow-hidden shadow-2xl"
+        className="w-full max-w-4xl max-h-[84vh] flex flex-col rounded-3xl bg-[#141016]/96 border border-[var(--stroke-hi)] edge-light overflow-hidden shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
+        {/* 顶部功能定位条：清晰区分「自然语言搜索」vs「结构化高级筛选」 */}
+        <div className="px-5 pt-3.5 pb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] bg-white/[0.02] border-b border-white/[0.05]">
+          <div className="flex items-center gap-2 text-[var(--text-dim)]">
+            <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] font-semibold">
+              自然语言搜全库
+            </span>
+            <span>直接说大白话、拼音首字母、番号或剧情画面；输入即联想直达</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setSearchOpen(false);
+              navigate('/advanced-filter');
+            }}
+            className="inline-flex items-center gap-1 text-[var(--ink)] hover:underline cursor-pointer shrink-0"
+          >
+            <SlidersHorizontal className="w-3 h-3" /> 需要按年份/人数/标签精准组合？去「高级筛选」→
+          </button>
+        </div>
+
         {/* 搜索输入栏 */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
             setDropChips([]);
-            void executeSearch(query, []);
+            void executeSearch(query, [], false);
           }}
-          className="px-5 py-4 border-b border-[var(--stroke)] flex items-center gap-3"
+          className="px-5 py-3.5 border-b border-[var(--stroke)] flex items-center gap-3"
         >
           <Search className="w-5 h-5 text-[var(--ink)] shrink-0" />
           <input
             autoFocus
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="用大白话搜影片、画面氛围或剧情桥段，如：雨夜剧情向高分中字…"
+            onChange={(e) => {
+              setQuery(e.target.value);
+              if (result) {
+                setResult(null);
+                setEntityHits([]);
+                setNearRows([]);
+                setRelaxedNotice(null);
+              }
+            }}
+            placeholder="试试：2024年后 未看过 中字、雨夜剧情高分、演员名/拼音首字母、番号…"
             className="flex-1 bg-transparent text-[15px] text-white placeholder:text-[var(--text-faint)] focus:outline-none"
           />
           {query ? (
@@ -190,7 +391,12 @@ const SmartSearchModal: React.FC = () => {
                 setQuery('');
                 setResult(null);
                 setDropChips([]);
+                setEntityHits([]);
+                setNearRows([]);
+                setRelaxedNotice(null);
+                setSugs([]);
               }}
+              aria-label="清空搜索词"
               className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -201,46 +407,61 @@ const SmartSearchModal: React.FC = () => {
           </PrimaryCta>
         </form>
 
-        {/* 白盒可删理解胶囊 + 三维结果 Tab */}
-        <div className="px-5 py-2.5 border-b border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 bg-black/20">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {chips.length > 0 ? (
-              chips.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  title="点击移除该理解条件并重新检索"
-                  onClick={() => {
-                    const nextDrops = [...dropChips, c.id];
-                    setDropChips(nextDrops);
-                    void executeSearch(query, nextDrops);
-                  }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.35)] hover:brightness-110 cursor-pointer"
-                >
-                  <span>{c.label}</span>
-                  <X className="w-3 h-3" />
-                </button>
-              ))
-            ) : (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-[var(--text-faint)] mr-1">猜你想搜：</span>
-                {recs.slice(0, 5).map((r) => (
-                  <button
-                    key={r}
-                    type="button"
-                    onClick={() => {
-                      setQuery(r);
-                      setDropChips([]);
-                      void executeSearch(r, []);
-                    }}
-                    className="px-2.5 py-1 rounded-full text-xs bg-white/[0.06] hover:bg-white/[0.12] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
-                  >
-                    {r}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+        {/* 搜索范围芯片（对齐 3.0.1 ALL_KINDS）+ 白盒理解胶囊 / 三维结果 Tab */}
+        <div className="px-5 py-2.5 border-b border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 bg-black/25">
+          {result ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {chips.length > 0 ? (
+                <>
+                  <span className="text-[11px] text-[var(--text-faint)] mr-0.5">AI 理解：</span>
+                  {chips.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      title="点击剔除该理解条件并重新搜索"
+                      onClick={() => {
+                        const nextDrops = [...dropChips, c.id];
+                        setDropChips(nextDrops);
+                        void executeSearch(query, nextDrops, false);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.35)] hover:brightness-110 cursor-pointer"
+                    >
+                      <span>{c.label}</span>
+                      <X className="w-3 h-3" />
+                    </button>
+                  ))}
+                  {dropChips.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDropChips([]);
+                        void executeSearch(query, [], false);
+                      }}
+                      className="text-[11px] text-[var(--text-dim)] hover:text-white underline ml-1 cursor-pointer"
+                    >
+                      恢复全部条件
+                    </button>
+                  ) : null}
+                </>
+              ) : (
+                <span className="text-[11px] text-[var(--text-dim)]">
+                  共命中 {result.movies.length} 部影片 · {result.stills.length} 张剧照 · {scenes.length} 段桥段
+                </span>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-[var(--text-faint)] mr-0.5">范围：</span>
+              {SEARCH_KINDS.map((k) => {
+                const on = scope.includes(k.key);
+                return (
+                  <GlassCapsule key={k.key} size="sm" active={on} onClick={() => toggleScope(k.key)}>
+                    {k.label}
+                  </GlassCapsule>
+                );
+              })}
+            </div>
+          )}
 
           {result ? (
             <div className="flex items-center gap-1">
@@ -257,122 +478,389 @@ const SmartSearchModal: React.FC = () => {
           ) : null}
         </div>
 
-        {/* 搜索结果主体 */}
-        <div className="flex-1 overflow-y-auto p-5">
+        {/* 3.0.1 智能放宽提示条 & 可能漏掉的同义名提示条 */}
+        {result && (relaxedNotice || nearRows.length > 0) ? (
+          <div className="px-5 py-2 border-b border-white/[0.06] bg-white/[0.02] space-y-1.5 text-xs">
+            {relaxedNotice ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-amber-200/90">
+                <span>
+                  严格同时匹配仅 {relaxedNotice.strictTotal} 部，已自动放宽为「任一词命中」找到 {relaxedNotice.relaxedTotal} 部
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void executeSearch(query, dropChips, true)}
+                  className="px-2.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-white cursor-pointer"
+                >
+                  改回严格匹配
+                </button>
+              </div>
+            ) : null}
+            {nearRows.map((nr) => (
+              <div key={`${nr.kind}-${nr.target}`} className="flex flex-wrap items-center justify-between gap-2 text-[var(--text-dim)]">
+                <span>
+                  库里还有 <strong className="text-white">「{nr.target}」</strong>（{nr.films} 部）没算进来，要一起算吗？
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await addSearchAlias(query.trim(), nr.target, nr.kind);
+                      setNearRows([]);
+                      pushToast(`已记住：「${query.trim()}」也包含「${nr.target}」`, 'accent');
+                      void qc.invalidateQueries({ queryKey: ['search-aliases'] });
+                      void executeSearch(query, dropChips, true);
+                    }}
+                    className="px-2.5 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] hover:brightness-110 cursor-pointer"
+                  >
+                    一起算
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNearMuted(query.trim());
+                      setNearRows([]);
+                    }}
+                    className="px-2 py-0.5 rounded-full bg-white/[0.06] text-[var(--text-faint)] hover:text-white cursor-pointer"
+                  >
+                    不是
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        {/* 搜索主体：1) 输入中实时联想 2) 空态推荐+历史 3) 三维结果 */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-5">
           {loading ? (
             <div className="py-16 text-center text-sm text-[var(--text-dim)]">
-              正在并行检索元数据、AI 剧情章节与 SigLIP 2 视觉语义索引…
+              正在并行检索影片元数据、AI 剧情桥段与视觉画面语义…
+            </div>
+          ) : !result && query.trim() ? (
+            /* 3.0.1 输入即联想态 */
+            <div className="space-y-4">
+              {sugLoading ? (
+                <div className="py-6 text-center text-xs text-[var(--text-dim)]">正在实时联想…</div>
+              ) : sugError ? (
+                <div className="py-6 text-center text-xs text-rose-300 space-y-2">
+                  <div>{sugError}</div>
+                  <GlassCapsule
+                    size="sm"
+                    onClick={() => {
+                      const qNow = query;
+                      setQuery('');
+                      window.requestAnimationFrame(() => setQuery(qNow));
+                    }}
+                  >
+                    重试联想
+                  </GlassCapsule>
+                </div>
+              ) : groupedSugs.length > 0 ? (
+                <>
+                  {groupedSugs.map((grp) => (
+                    <div key={grp.key} className="space-y-2">
+                      <div className="flex items-center justify-between text-[11px] text-[var(--text-faint)]">
+                        <span className="font-semibold text-[var(--text-dim)]">
+                          {grp.label}（共 {grp.total}）
+                        </span>
+                        {grp.key === 'film' && grp.total > grp.items.length ? (
+                          <button
+                            type="button"
+                            onClick={() => void executeSearch(query, [], false)}
+                            className="text-[var(--ink)] hover:underline cursor-pointer"
+                          >
+                            回车查看全部结果 →
+                          </button>
+                        ) : null}
+                      </div>
+                      {grp.key === 'film' ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {grp.items.map((it, i) => (
+                            <button
+                              key={`film-${it.id || i}`}
+                              type="button"
+                              onClick={() => openSuggestItem(it)}
+                              className="glass-card p-2.5 flex items-center gap-3 text-left hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-colors"
+                            >
+                              <div className="relative w-11 h-15 rounded-lg overflow-hidden bg-black/40 shrink-0 flex items-center justify-center">
+                                <Film className="w-4 h-4 text-[var(--text-faint)]" />
+                                {it.poster ? (
+                                  <img
+                                    src={transport.resolveMediaUrl(it.poster)}
+                                    alt=""
+                                    onError={(e) => {
+                                      e.currentTarget.style.display = 'none';
+                                    }}
+                                    className="absolute inset-0 w-full h-full object-cover"
+                                  />
+                                ) : null}
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-xs font-bold text-[var(--ink)] tabular-nums">{it.number || it.name}</span>
+                                  {it.tier === 1 ? (
+                                    <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 text-[10px]">精确</span>
+                                  ) : null}
+                                </div>
+                                <div className="text-xs text-white line-clamp-1 mt-0.5">{it.title || it.name}</div>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap gap-2">
+                          {grp.items.map((it, i) => (
+                            <button
+                              key={`${grp.key}-${it.id || it.name || i}`}
+                              type="button"
+                              onClick={() => openSuggestItem(it)}
+                              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/[0.06] hover:bg-white/[0.13] border border-[var(--stroke)] text-xs text-white transition-colors cursor-pointer"
+                            >
+                              {grp.key === 'actor' ? <Users className="w-3.5 h-3.5 text-[var(--ink)]" /> : null}
+                              <span>{it.name}</span>
+                              {it.count ? <span className="text-[11px] text-[var(--text-faint)] tabular-nums">{it.count} 部</span> : null}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between text-xs text-[var(--text-dim)]">
+                    <span>按 Enter 执行完整大白话搜全库（含剧照画风与剧情桥段）</span>
+                    <button
+                      type="button"
+                      onClick={() => void executeSearch(query, [], false)}
+                      className="text-[var(--ink)] hover:underline cursor-pointer"
+                    >
+                      搜「{query.trim()}」→
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="py-10 text-center space-y-2">
+                  <div className="text-xs text-[var(--text-dim)]">未找到直接联想，按 Enter 用 AI 自然语言搜全库与剧情桥段</div>
+                  <PrimaryCta size="sm" onClick={() => void executeSearch(query, [], false)}>
+                    用大白话搜索「{query.trim()}」
+                  </PrimaryCta>
+                </div>
+              )}
             </div>
           ) : !result ? (
-            <div className="py-10 text-center space-y-5">
-              <div className="space-y-1.5">
-                <div className="text-sm font-medium text-[var(--text-primary)]">
-                  输入番号、演员、标签，或直接描述场景与情绪
-                </div>
-                <p className="text-xs text-[var(--text-faint)]">
-                  支持精确番号直达、同义别名扩展、白盒条件剔除与带时间戳桥段跳秒
-                </p>
-              </div>
-              {searchHistory.length > 0 ? (
-                <div className="flex flex-wrap items-center justify-center gap-1.5 max-w-xl mx-auto">
-                  <span className="text-[11px] text-[var(--text-faint)] mr-1">最近搜索：</span>
-                  {searchHistory.slice(0, 8).map((h) => (
+            /* 空态：猜你想搜 + 服务端搜索历史（单删 + 二次确认清空） */
+            <div className="py-4 space-y-6">
+              <div className="space-y-2.5">
+                <div className="text-xs font-semibold text-[var(--text-dim)]">猜你想搜（点击即搜）</div>
+                <div className="flex flex-wrap gap-2">
+                  {(recs.length > 0 ? recs : ['2024年后 未看过 中字', '4K 破解', '暖光 剧情']).slice(0, 10).map((r) => (
                     <button
-                      key={h}
+                      key={r}
                       type="button"
                       onClick={() => {
-                        setQuery(h);
+                        setQuery(r);
                         setDropChips([]);
-                        void executeSearch(h, []);
+                        void executeSearch(r, [], false);
                       }}
-                      className="px-2.5 py-1 rounded-full text-xs bg-white/[0.06] hover:bg-white/[0.12] text-[var(--text-dim)] hover:text-white cursor-pointer"
+                      className="px-3 py-1.5 rounded-full text-xs bg-white/[0.06] hover:bg-white/[0.14] border border-[var(--stroke)] text-white/90 transition-colors cursor-pointer"
                     >
-                      {h}
+                      {r}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {searchHistory.length > 0 ? (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[var(--text-dim)]">最近搜索</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (!confirmClearHist) {
+                          setConfirmClearHist(true);
+                          window.setTimeout(() => setConfirmClearHist(false), 3000);
+                          return;
+                        }
+                        await deleteSearchHistory('');
+                        setConfirmClearHist(false);
+                        await refetchHistory();
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] text-[var(--text-faint)] hover:text-rose-300 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" /> {confirmClearHist ? '再点一次确认清空' : '清空历史'}
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {searchHistory.slice(0, 12).map((h) => (
+                      <div
+                        key={h}
+                        className="inline-flex items-center gap-1.5 pl-3 pr-2 py-1 rounded-full text-xs bg-white/[0.05] border border-[var(--stroke)] text-[var(--text-dim)] hover:text-white"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuery(h);
+                            setDropChips([]);
+                            void executeSearch(h, [], false);
+                          }}
+                          className="cursor-pointer"
+                        >
+                          {h}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`删除历史 ${h}`}
+                          onClick={async () => {
+                            await deleteSearchHistory(h);
+                            await refetchHistory();
+                          }}
+                          className="text-[var(--text-faint)] hover:text-rose-300 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="p-3.5 rounded-2xl bg-white/[0.03] border border-white/[0.06] text-[11px] text-[var(--text-dim)] flex flex-wrap items-center justify-between gap-2">
+                <span>支持直接输入「2024年后 未看过 中字」「暖光 职场」「演员名/拼音首字母」「精确番号」</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchOpen(false);
+                    navigate('/library');
+                  }}
+                  className="text-[var(--ink)] hover:underline cursor-pointer"
+                >
+                  或者前往片库按条件筛选 →
+                </button>
+              </div>
+            </div>
+          ) : (
+            /* 完整搜索结果：顶部实体直达条 + 三维 Tab */
+            <div className="space-y-4">
+              {entityHits.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-2 pb-3 border-b border-white/[0.06]">
+                  <span className="text-[11px] text-[var(--text-faint)] shrink-0">直达实体：</span>
+                  {entityHits.slice(0, 10).map((it, idx) => (
+                    <button
+                      key={`ent-${it.kind}-${it.id || it.name || idx}`}
+                      type="button"
+                      onClick={() => openSuggestItem(it)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-white/[0.07] hover:bg-white/[0.15] border border-[var(--stroke)] text-white cursor-pointer"
+                    >
+                      <span className="text-[10px] text-[var(--ink)]">{searchKindLabel(it.kind)}</span>
+                      <span>{it.name}</span>
+                      {it.count ? <span className="text-[10px] text-[var(--text-faint)] tabular-nums">{it.count}</span> : null}
                     </button>
                   ))}
                 </div>
               ) : null}
-            </div>
-          ) : activeTab === 'movies' ? (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
-              {result.movies.map((m) => (
-                <div
-                  key={m.id}
-                  onClick={() => {
-                    setSearchOpen(false);
-                    navigate(`/item/${m.id}`);
-                  }}
-                  className="glass-card p-2 cursor-pointer group"
-                >
-                  <div className="aspect-[116/164] rounded-lg overflow-hidden bg-black/40 mb-2 flex items-center justify-center">
-                    {(m.poster || m.fanart) ? (
+
+              {activeTab === 'movies' ? (
+                result.movies.length > 0 ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                    {result.movies.map((m) => (
+                      <div
+                        key={m.id}
+                        onClick={() => {
+                          setSearchOpen(false);
+                          navigate(`/item/${m.id}`);
+                        }}
+                        className="glass-card p-2 cursor-pointer group"
+                      >
+                        <div className="relative aspect-[116/164] rounded-lg overflow-hidden bg-black/40 mb-2 flex items-center justify-center">
+                          <span className="text-xs font-bold text-[var(--text-faint)]">{m.number}</span>
+                          {(m.poster || m.fanart) ? (
+                            <img
+                              src={transport.resolveMediaUrl(m.poster || m.fanart)}
+                              alt=""
+                              loading="lazy"
+                              onError={(e) => {
+                                e.currentTarget.style.display = 'none';
+                              }}
+                              className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                            />
+                          ) : null}
+                          {m.marks && m.marks.length > 0 ? (
+                            <div className="absolute top-1.5 left-1.5 z-10">
+                              <MarkBadges marks={m.marks} />
+                            </div>
+                          ) : null}
+                        </div>
+                        <div className="text-xs font-bold text-[var(--ink)] tabular-nums">{m.number}</div>
+                        <div className="text-xs text-[var(--text-primary)] line-clamp-1">{m.title}</div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="py-12 text-center space-y-2">
+                    <div className="text-sm text-white">没有找到完全匹配的影片</div>
+                    <div className="text-xs text-[var(--text-dim)]">
+                      可以点掉上方某个 AI 理解胶囊放宽条件，或改用「高级筛选」精确组合条件
+                    </div>
+                  </div>
+                )
+              ) : activeTab === 'stills' ? (
+                result.stills.length > 0 ? (
+                  <div className="columns-2 sm:columns-3 gap-3 space-y-3">
+                    {result.stills.map((s, idx) => (
+                      <div
+                        key={`${s.url}-${idx}`}
+                        onClick={() => {
+                          if (s.metadata_id > 0) {
+                            setSearchOpen(false);
+                            navigate(`/item/${s.metadata_id}`);
+                          }
+                        }}
+                        className="break-inside-avoid rounded-xl overflow-hidden border border-[var(--stroke)] cursor-pointer hover:border-[var(--ink)] transition-colors"
+                      >
+                        <img src={transport.resolveMediaUrl(s.url)} alt={s.number || ''} className="w-full block" />
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="py-12 text-center text-xs text-[var(--text-dim)]">当前查询暂无命中剧照</div>
+                )
+              ) : scenes.length > 0 ? (
+                <div className="space-y-2.5">
+                  {scenes.map((sc, idx) => (
+                    <div
+                      key={`${sc.metadata_id}-${sc.start_ms}-${idx}`}
+                      onClick={() => {
+                        setSearchOpen(false);
+                        navigate(`/play/${sc.metadata_id}?t=${Math.floor(sc.start_ms / 1000)}`);
+                      }}
+                      className="glass-card p-3 flex items-center gap-4 cursor-pointer"
+                    >
                       <img
-                        src={transport.resolveMediaUrl(m.poster || m.fanart)}
-                        alt={m.title}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        src={transport.resolveMediaUrl(sc.thumb || sc.poster)}
+                        alt={sc.number}
+                        className="w-32 aspect-video rounded-lg object-cover shrink-0 bg-black/50"
                       />
-                    ) : (
-                      <span className="text-xs font-bold text-[var(--text-faint)]">{m.number}</span>
-                    )}
-                  </div>
-                  <div className="text-xs font-bold text-[var(--ink)] tabular-nums">{m.number}</div>
-                  <div className="text-xs text-[var(--text-primary)] line-clamp-1">{m.title}</div>
-                </div>
-              ))}
-            </div>
-          ) : activeTab === 'stills' ? (
-            <div className="columns-2 sm:columns-3 gap-3 space-y-3">
-              {result.stills.map((s, idx) => (
-                <div
-                  key={`${s.url}-${idx}`}
-                  onClick={() => {
-                    setSearchOpen(false);
-                    navigate(`/item/${s.metadata_id}`);
-                  }}
-                  className="break-inside-avoid rounded-xl overflow-hidden border border-[var(--stroke)] cursor-pointer hover:border-[var(--ink)] transition-colors"
-                >
-                  <img src={transport.resolveMediaUrl(s.url)} alt={s.number || ''} className="w-full block" />
-                  {s.number ? (
-                    <div className="px-2.5 py-1.5 bg-[var(--card)] text-[11px] text-[var(--text-dim)] flex justify-between">
-                      <span className="font-semibold text-white">{s.number}</span>
-                      <span className="truncate ml-2">{s.title}</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-bold text-[var(--ink)] tabular-nums">{sc.number}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] text-[10px] font-semibold tabular-nums">
+                            {formatMs(sc.start_ms)}
+                          </span>
+                          <span className="text-xs font-semibold text-white truncate">{sc.chapter_title || sc.title}</span>
+                        </div>
+                        {sc.quote_text ? (
+                          <p className="text-xs text-[var(--gold)] mt-1 line-clamp-1">{sc.quote_text}</p>
+                        ) : null}
+                        <p className="text-[11px] text-[var(--text-dim)] mt-0.5 line-clamp-1">{sc.title}</p>
+                      </div>
+                      <Play className="w-4 h-4 text-[var(--ink)] shrink-0" />
                     </div>
-                  ) : null}
+                  ))}
                 </div>
-              ))}
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {scenes.map((sc, idx) => (
-                <div
-                  key={`${sc.metadata_id}-${sc.start_ms}-${idx}`}
-                  onClick={() => {
-                    setSearchOpen(false);
-                    navigate(`/play/${sc.metadata_id}?t=${Math.floor(sc.start_ms / 1000)}`);
-                  }}
-                  className="glass-card p-3 flex items-center gap-4 cursor-pointer"
-                >
-                  <img
-                    src={transport.resolveMediaUrl(sc.thumb || sc.poster)}
-                    alt={sc.number}
-                    className="w-32 aspect-video rounded-lg object-cover shrink-0 bg-black/50"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-bold text-[var(--ink)] tabular-nums">{sc.number}</span>
-                      <span className="px-1.5 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] text-[10px] font-semibold tabular-nums">
-                        {formatMs(sc.start_ms)}
-                      </span>
-                      <span className="text-xs font-semibold text-white truncate">{sc.chapter_title || sc.title}</span>
-                    </div>
-                    {sc.quote_text ? (
-                      <p className="text-xs text-[var(--gold)] mt-1 line-clamp-1">{sc.quote_text}</p>
-                    ) : null}
-                    <p className="text-[11px] text-[var(--text-dim)] mt-0.5 line-clamp-1">{sc.title}</p>
-                  </div>
-                  <Play className="w-4 h-4 text-[var(--ink)] shrink-0" />
+              ) : (
+                <div className="py-12 text-center text-xs text-[var(--text-dim)]">
+                  当前查询暂无命中 AI 剧情桥段（可在管理工作台开启剧情拆解）
                 </div>
-              ))}
+              )}
             </div>
           )}
         </div>

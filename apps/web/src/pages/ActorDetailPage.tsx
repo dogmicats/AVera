@@ -283,9 +283,12 @@ export const ActorDetailPage: React.FC = () => {
               <GlassCapsule
                 key={w.name}
                 onClick={() =>
-                  navigate(`/library?q=${encodeURIComponent(`${actor?.name || ''} ${w.name}`)}`, {
-                    state: { returnTo: `/actors/${actorId}`, returnLabel: `返回 ${actor?.name || '演员详情'}` },
-                  })
+                  navigate(
+                    `/library?facetKind=actor&facetName=${encodeURIComponent(actor?.name || '')}&tag=${encodeURIComponent(w.name)}`,
+                    {
+                      state: { returnTo: `/actors/${actorId}`, returnLabel: `返回 ${actor?.name || '演员详情'}` },
+                    },
+                  )
                 }
               >
                 <Shirt className="w-3.5 h-3.5 text-[var(--ink)]" />
@@ -311,9 +314,12 @@ export const ActorDetailPage: React.FC = () => {
                 key={b.year}
                 type="button"
                 onClick={() =>
-                  navigate(`/library?q=${encodeURIComponent(`${actor?.name || ''} ${b.year}`)}`, {
-                    state: { returnTo: `/actors/${actorId}`, returnLabel: `返回 ${actor?.name || '演员详情'}` },
-                  })
+                  navigate(
+                    `/library?facetKind=actor&facetName=${encodeURIComponent(actor?.name || '')}&yearFrom=${b.year}&yearTo=${b.year}`,
+                    {
+                      state: { returnTo: `/actors/${actorId}`, returnLabel: `返回 ${actor?.name || '演员详情'}` },
+                    },
+                  )
                 }
                 title={`${b.year} 年${b.age ? `（${b.age} 岁）` : ''} · ${b.count} 部作品`}
                 className="flex flex-col items-center gap-1 h-full justify-end min-w-[38px] group cursor-pointer"

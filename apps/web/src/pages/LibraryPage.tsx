@@ -8,6 +8,7 @@ import {
   BookmarkPlus,
   Columns3,
   Eye,
+  Filter,
   Grid2x2,
   LayoutGrid,
   List,
@@ -119,14 +120,17 @@ export const LibraryPage: React.FC = () => {
   const [multiOnly, setMultiOnly] = useState(false);
   const [onlineOnly, setOnlineOnly] = useState(false);
   const [qmode, setQmode] = useState<'and' | 'or'>('and');
-  const [yearFrom, setYearFrom] = useState('');
-  const [yearTo, setYearTo] = useState('');
-  const [prefix, setPrefix] = useState('');
+  const [yearFrom, setYearFrom] = useState(() => searchParams.get('yearFrom') || '');
+  const [yearTo, setYearTo] = useState(() => searchParams.get('yearTo') || '');
+  const [prefix, setPrefix] = useState(() => searchParams.get('prefix') || '');
   const [minScore, setMinScore] = useState(0);
   const [studio, setStudio] = useState('');
   const [series, setSeries] = useState('');
   const [director, setDirector] = useState('');
-  const [tagNames, setTagNames] = useState<string[]>([]);
+  const [tagNames, setTagNames] = useState<string[]>(() => {
+    const raw = searchParams.get('tag') || searchParams.get('tags') || '';
+    return raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  });
   const [ageBand, setAgeBand] = useState('');
   const [femaleN, setFemaleN] = useState<number[]>([]);
   const [femaleMin, setFemaleMin] = useState(0);
@@ -210,6 +214,11 @@ export const LibraryPage: React.FC = () => {
       setFacetKind('');
       setFacetName('');
     }
+    setYearFrom(searchParams.get('yearFrom') || '');
+    setYearTo(searchParams.get('yearTo') || '');
+    setPrefix(searchParams.get('prefix') || '');
+    const rawTag = searchParams.get('tag') || searchParams.get('tags') || '';
+    setTagNames(rawTag ? rawTag.split(',').map((s) => s.trim()).filter(Boolean) : []);
   }, [searchParams, savedViews]);
 
   // Eagle Alt+1/2/3/4 布局形态快捷键
@@ -562,9 +571,32 @@ export const LibraryPage: React.FC = () => {
             </span>
             {facetName ? (
               <GlassCapsule size="sm" onClick={() => { setFacetKind(''); setFacetName(''); setSearchParams({}); }}>
-                清除分类筛选 <X className="w-3 h-3" />
+                清除{facetKind === 'actor' ? '演员' : '分类'}筛选 <X className="w-3 h-3" />
               </GlassCapsule>
             ) : null}
+            {yearFrom || yearTo ? (
+              <GlassCapsule
+                size="sm"
+                active
+                onClick={() => {
+                  setYearFrom('');
+                  setYearTo('');
+                }}
+              >
+                {yearFrom && yearFrom === yearTo ? `${yearFrom} 年` : `${yearFrom || '…'}–${yearTo || '今'} 年`}
+                <X className="w-3 h-3" />
+              </GlassCapsule>
+            ) : null}
+            {tagNames.map((tn) => (
+              <GlassCapsule
+                key={`title-tag-${tn}`}
+                size="sm"
+                active
+                onClick={() => setTagNames((prev) => prev.filter((x) => x !== tn))}
+              >
+                标签：{tn} <X className="w-3 h-3" />
+              </GlassCapsule>
+            ))}
             {collectionId > 0 ? (
               <GlassCapsule size="sm" onClick={() => { setCollectionId(0); setSearchParams({}); }}>
                 退出清单视图 <X className="w-3 h-3" />
@@ -688,11 +720,11 @@ export const LibraryPage: React.FC = () => {
       <div className="glass-card p-4 space-y-3.5">
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex-1 min-w-[200px] max-w-sm">
-            <Search className="w-4 h-4 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <Filter className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               value={q}
               onChange={(e) => setQ(e.target.value)}
-              placeholder="筛选番号 / 标题 / 演员 / 标签…"
+              placeholder="列表内过滤关键词（自然语言找片请用顶栏）…"
               className="w-full pl-9 pr-8 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]"
             />
             {q ? (

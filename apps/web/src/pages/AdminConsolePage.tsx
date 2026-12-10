@@ -493,6 +493,32 @@ const AiAndSubtitlesTab: React.FC = () => {
     () => presets.find((p) => p.id === detectLlmPresetId(String(cfg?.base_url || ''), presets)) || null,
     [cfg?.base_url, presets],
   );
+  const activeProfileName = useMemo(() => {
+    const exactActive = profiles.find((p) => Boolean(p.active));
+    if (exactActive?.name) return String(exactActive.name);
+    const curUrl = String(cfg?.base_url || '').trim().replace(/\/+$/, '');
+    const curModel = String(cfg?.model || '').trim();
+    const matched = profiles.find(
+      (p) =>
+        String(p.base_url || '').trim().replace(/\/+$/, '') === curUrl &&
+        String(p.model || '').trim() === curModel,
+    );
+    return matched?.name ? String(matched.name) : '';
+  }, [profiles, cfg?.base_url, cfg?.model]);
+
+  const handleActivateSavedProfile = async (name: string) => {
+    if (!name) return;
+    try {
+      await activateLlmProfile(name);
+      setApiKey('');
+      setShowKey(false);
+      setTestState({ ok: null, msg: '' });
+      pushToast(`已切换至方案「${name}」`, 'accent');
+      await Promise.all([refetchCfg(), refetchProfiles()]);
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '切换方案失败', 'danger');
+    }
+  };
 
   const handleSelectPreset = (nextId: string) => {
     setPresetId(nextId);
@@ -548,6 +574,32 @@ const AiAndSubtitlesTab: React.FC = () => {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {profiles.length > 0 ? (
+            <select
+              aria-label="快捷切换已保存的 AI 方案"
+              value={activeProfileName}
+              onChange={(e) => {
+                if (e.target.value) void handleActivateSavedProfile(e.target.value);
+              }}
+              className="h-8 px-3 rounded-full bg-white/[0.08] border border-[var(--stroke-hi)] text-xs text-white focus:outline-none focus:border-[var(--accent)] cursor-pointer max-w-[240px]"
+            >
+              {!activeProfileName ? (
+                <option value="" className="bg-[#161215] text-white/75">
+                  切换已保存方案 ({profiles.length})…
+                </option>
+              ) : null}
+              {profiles.map((p, i) => {
+                const name = String(p.name || `方案-${i}`);
+                const masked = p.api_key_masked ? ` · ${String(p.api_key_masked)}` : p.has_api_key ? ' · 已存Key' : '';
+                return (
+                  <option key={name} value={name} className="bg-[#161215] text-white">
+                    {name}
+                    {masked}
+                  </option>
+                );
+              })}
+            </select>
+          ) : null}
           <GlassCapsule
             size="sm"
             active={paused}
@@ -569,6 +621,55 @@ const AiAndSubtitlesTab: React.FC = () => {
       {/* 按需展开的模型与多 Profile 配置区 */}
       {configOpen ? (
         <div className="glass-card p-6 space-y-5 text-xs border-[var(--stroke-hi)]">
+          {/* 已保存的 AI 方案下拉菜单（保存配置时自动沉淀，此处一键切换或删除） */}
+          {profiles.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2.5 pb-4 border-b border-white/[0.06]">
+              <label htmlFor="llm-saved-profile" className="font-medium text-white/90 shrink-0">
+                已保存的 AI 方案：
+              </label>
+              <select
+                id="llm-saved-profile"
+                value={activeProfileName}
+                onChange={(e) => {
+                  if (e.target.value) void handleActivateSavedProfile(e.target.value);
+                }}
+                className="flex-1 min-w-[220px] max-w-md px-3 py-2 rounded-xl bg-white/[0.07] border border-[var(--stroke-hi)] text-white focus:outline-none focus:border-[var(--accent)] cursor-pointer"
+              >
+                {!activeProfileName ? (
+                  <option value="" className="bg-[#161215] text-white/75">
+                    选择已保存方案一键加载 ({profiles.length} 个)…
+                  </option>
+                ) : null}
+                {profiles.map((p, i) => {
+                  const name = String(p.name || `方案-${i}`);
+                  const detail = [String(p.model || ''), p.api_key_masked ? String(p.api_key_masked) : '']
+                    .filter(Boolean)
+                    .join(' · ');
+                  return (
+                    <option key={name} value={name} className="bg-[#161215] text-white">
+                      {name}
+                      {detail && !name.includes(String(p.model || '')) ? ` (${detail})` : p.api_key_masked ? ` (${String(p.api_key_masked)})` : ''}
+                    </option>
+                  );
+                })}
+              </select>
+              {activeProfileName ? (
+                <GlassCapsule
+                  size="sm"
+                  onClick={async () => {
+                    await deleteLlmProfile(activeProfileName);
+                    pushToast(`已删除方案「${activeProfileName}」`, 'info');
+                    await refetchProfiles();
+                  }}
+                  title="删除当前选中的已保存方案"
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-rose-300" /> 删除该方案
+                </GlassCapsule>
+              ) : null}
+              <span className="text-[11px] text-[var(--text-faint)]">每次点「保存配置」都会自动更新到此处</span>
+            </div>
+          ) : null}
+
           {/* 第 1 步 + 第 2 步：选服务商自动填默认项，只需填写 API Key */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
@@ -718,23 +819,31 @@ const AiAndSubtitlesTab: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <input
+              value={profName}
+              onChange={(e) => setProfName(e.target.value)}
+              placeholder={`方案名称（可选，留空自动命名为「${activePreset && activePreset.id !== 'custom' ? `${activePreset.shortName} · ${model || activePreset.defaultModel}` : model || '自定义方案'}」）`}
+              className="flex-1 min-w-[220px] px-3 py-2 rounded-xl bg-white/[0.05] border border-[var(--stroke)] text-white placeholder:text-[var(--text-faint)]"
+            />
             <PrimaryCta
               size="sm"
               disabled={saving}
               onClick={async () => {
-                if (!baseUrl.trim()) {
+                const cleanUrl = baseUrl.trim();
+                const cleanModel = model.trim();
+                if (!cleanUrl) {
                   pushToast('请先选择 AI 服务商或填写接口地址', 'danger');
                   return;
                 }
-                if (!model.trim()) {
+                if (!cleanModel) {
                   pushToast('请先选择或填写模型名', 'danger');
                   return;
                 }
                 setSaving(true);
                 try {
                   const payload: Record<string, unknown> = {
-                    base_url: baseUrl.trim(),
-                    model: model.trim(),
+                    base_url: cleanUrl,
+                    model: cleanModel,
                     ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
                   };
                   if (activePreset && activePreset.id !== 'custom') {
@@ -743,10 +852,26 @@ const AiAndSubtitlesTab: React.FC = () => {
                     if (activePreset.disableThinking !== undefined) payload.disable_thinking = activePreset.disableThinking;
                   }
                   await saveV1LlmConfig(payload);
+                  // 自动沉淀到已保存方案列表（若已有同端点同模型方案则原地更新，否则自动命名新增）
+                  const existingSame = profiles.find(
+                    (p) =>
+                      String(p.base_url || '').trim().replace(/\/+$/, '') === cleanUrl.replace(/\/+$/, '') &&
+                      String(p.model || '').trim() === cleanModel,
+                  );
+                  const autoName =
+                    profName.trim() ||
+                    (existingSame?.name ? String(existingSame.name) : '') ||
+                    (activePreset && activePreset.id !== 'custom' ? `${activePreset.shortName} · ${cleanModel}` : cleanModel);
+                  await upsertLlmProfile({
+                    ...payload,
+                    name: autoName,
+                    activate: false,
+                  });
                   setApiKey('');
+                  setProfName('');
                   setShowKey(false);
-                  pushToast('模型配置已保存', 'accent');
-                  await refetchCfg();
+                  pushToast(`已保存并自动加入方案「${autoName}」`, 'accent');
+                  await Promise.all([refetchCfg(), refetchProfiles()]);
                 } catch (e) {
                   pushToast(e instanceof Error ? e.message : '保存失败，请检查配置', 'danger');
                 } finally {
@@ -798,50 +923,6 @@ const AiAndSubtitlesTab: React.FC = () => {
                 {testState.ok === true ? <CheckCircle2 className="w-3.5 h-3.5" /> : null}
                 {testState.msg}
               </span>
-            ) : null}
-          </div>
-
-          <div className="pt-3 border-t border-[var(--stroke)] space-y-2">
-            <div className="flex gap-2">
-              <input
-                value={profName}
-                onChange={(e) => setProfName(e.target.value)}
-                placeholder={`另存为方案名（如 ${activePreset?.shortName || 'DeepSeek'} / 本地 Ollama）`}
-                className="flex-1 px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-              />
-              <GlassCapsule
-                size="sm"
-                onClick={async () => {
-                  const finalName = profName.trim() || (activePreset && activePreset.id !== 'custom' ? activePreset.shortName : '');
-                  if (!finalName) {
-                    pushToast('请输入方案名', 'danger');
-                    return;
-                  }
-                  await upsertLlmProfile({ name: finalName, base_url: baseUrl.trim(), model: model.trim(), ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}) });
-                  setProfName('');
-                  pushToast(`已保存方案「${finalName}」`, 'accent');
-                  await refetchProfiles();
-                }}
-              >
-                <Plus className="w-3 h-3" /> 存为方案
-              </GlassCapsule>
-            </div>
-            {profiles.length > 0 ? (
-              <div className="flex flex-wrap gap-2">
-                {profiles.map((p, i) => {
-                  const name = String(p.name || `方案-${i}`);
-                  return (
-                    <div key={name} className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/[0.05] border border-[var(--stroke)]">
-                      <button type="button" onClick={async () => { await activateLlmProfile(name); pushToast(`已切至「${name}」`, 'accent'); await refetchCfg(); }} className="text-white hover:text-[var(--ink)] cursor-pointer">
-                        {name}
-                      </button>
-                      <button type="button" onClick={async () => { await deleteLlmProfile(name); await refetchProfiles(); }} className="text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer">
-                        ×
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
             ) : null}
           </div>
         </div>

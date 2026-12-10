@@ -461,7 +461,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               >
                 <span className="inline-flex items-center gap-2.5 min-w-0">
                   <Search className="w-4 h-4 text-[var(--ink)] shrink-0" />
-                  <span className="truncate">大白话搜全库 · 影片 / 剧照画风 / 剧情桥段…</span>
+                  <span className="truncate">大白话找片 · 剧情 / 氛围 / 演员 / 番号（自然语言搜索）…</span>
                 </span>
                 <kbd className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/10 text-white/80 border border-white/15 shrink-0">
                   {formatShortcutLabel(sc.search)}

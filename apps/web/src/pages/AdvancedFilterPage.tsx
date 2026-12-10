@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { RotateCcw, SlidersHorizontal, Sparkles, Users, X } from 'lucide-react';
+import { RotateCcw, Search, SlidersHorizontal, Sparkles, Users, X } from 'lucide-react';
 import { fetchActors, fetchBrowse, fetchCastFind, fetchClientConfig } from '@/api/client';
 import { fetchTopFacetSuggestions } from '@/api/averaV1';
+import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
 import type { ActorItem } from '@/types/amane';
@@ -10,6 +11,7 @@ import type { ActorItem } from '@/types/amane';
 const MARKS = ['中字', '无码', '破解', '流出'];
 
 export const AdvancedFilterPage: React.FC = () => {
+  const { setSearchOpen } = useApp();
   const [actorQuery, setActorQuery] = useState('');
   const [pickedActors, setPickedActors] = useState<ActorItem[]>([]);
   const [femaleN, setFemaleN] = useState<number[]>([]);
@@ -105,12 +107,22 @@ export const AdvancedFilterPage: React.FC = () => {
       <AmbientBackdrop />
 
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <h1 className="text-2xl font-bold text-white tracking-tight flex items-center gap-2">
-          <SlidersHorizontal className="w-6 h-6 text-[var(--ink)]" /> 高级筛选
-        </h1>
-        <GlassCapsule size="sm" onClick={resetAll}>
-          <RotateCcw className="w-3.5 h-3.5" /> 清空全部条件
-        </GlassCapsule>
+        <div className="space-y-1">
+          <h1 className="text-2xl font-bold text-white tracking-tight flex items-center gap-2">
+            <SlidersHorizontal className="w-6 h-6 text-[var(--ink)]" /> 高级筛选
+          </h1>
+          <p className="text-xs text-[var(--text-dim)]">
+            结构化精确组合条件（多演员共演、人数、年份、标签与片库）；想直接用大白话描述剧情或画面找片，请点右侧「自然语言搜全库」
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <GlassCapsule size="sm" onClick={() => setSearchOpen(true)}>
+            <Search className="w-3.5 h-3.5 text-[var(--ink)]" /> 切到自然语言搜全库
+          </GlassCapsule>
+          <GlassCapsule size="sm" onClick={resetAll}>
+            <RotateCcw className="w-3.5 h-3.5" /> 清空全部条件
+          </GlassCapsule>
+        </div>
       </div>
 
       {/* 条件组合面板 */}

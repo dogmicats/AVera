@@ -751,6 +751,33 @@ export async function toggleLikeStill(url: string, metadataId: number, liked: bo
   });
 }
 
+export interface SearchSuggestItem {
+  kind: 'film' | 'actor' | 'director' | 'tag' | 'series' | 'studio';
+  id?: number;
+  name?: string;
+  number?: string;
+  title?: string;
+  count?: number;
+  films?: number;
+  tier?: number;
+  poster?: string;
+  thumb?: string;
+  avatar?: string;
+}
+
+export interface SearchSuggestResult {
+  items: SearchSuggestItem[];
+  totals: Record<string, number>;
+  supported: string[];
+}
+
+export interface SearchExpandNearRow {
+  kind: string;
+  target: string;
+  films: number;
+  near?: string;
+}
+
 export async function runSmartSearch(q: string, dropChips: string[] = []): Promise<SmartSearchResponse> {
   if (demo()) return getDemoSmartSearch(q);
   const raw = await transport.request<Record<string, unknown>>('/api/v1/search/smart', {
@@ -759,21 +786,63 @@ export async function runSmartSearch(q: string, dropChips: string[] = []): Promi
     timeoutMs: 35000,
   });
   const rawMovies = (raw.movies ?? raw.films ?? []) as Array<Record<string, unknown>>;
+  const ckToId = new Map<string, number>();
+  const ckToNumber = new Map<string, string>();
+  const extractedScenes: SmartSearchResponse['scenes'] = [];
+
   const movies: MediaItem[] = rawMovies.map((m) => {
+    const id = Number(m.id ?? m.item_id ?? 0);
+    const number = String(m.number || m.canonical_key || '');
+    const ck = String(m.canonical_key || number || '');
+    if (ck && id > 0) {
+      ckToId.set(ck, id);
+      ckToNumber.set(ck, number);
+    }
     const urls = (m.urls as Record<string, string> | undefined) || {};
-    const poster = String(m.poster || urls.poster || urls.thumb || m.thumb || '');
+    const fallbackThumb = id > 0 ? `/api/v1/media/thumb/${id}?tier=thumb_sm&v=3` : '';
+    const poster = String(m.poster || urls.poster || urls.thumb || urls.thumb_sm || m.thumb || fallbackThumb);
     const fanart = String(m.fanart || urls.fanart || poster || '');
+
+    const mc = m.matched_chapter as Record<string, unknown> | null | undefined;
+    if (mc && id > 0) {
+      const jumpMs = Number(mc.jump_ms ?? mc.start_ms ?? 0);
+      extractedScenes.push({
+        metadata_id: id,
+        number,
+        title: String(m.title || number),
+        chapter_title: String(mc.title || ''),
+        quote_text: String(mc.quote_text || ''),
+        start_ms: jumpMs,
+        poster,
+        thumb: poster,
+      });
+    }
+
     return {
       ...(m as unknown as MediaItem),
-      id: Number(m.id ?? m.item_id ?? 0),
-      number: String(m.number || m.canonical_key || ''),
-      title: String(m.title || m.number || ''),
+      id,
+      number,
+      title: String(m.title || number || ''),
       poster,
       fanart,
     };
   });
-  const stills = (raw.stills ?? []) as StillItem[];
-  const scenes = (raw.scenes ?? raw.chapters ?? []) as SmartSearchResponse['scenes'];
+
+  const rawStills = (raw.stills ?? []) as Array<Record<string, unknown>>;
+  const stills: StillItem[] = rawStills.map((s) => {
+    const ck = String(s.canonical_key || '');
+    const mid = Number(s.metadata_id ?? s.item_id ?? s.id ?? (ck ? ckToId.get(ck) : 0) ?? 0);
+    return {
+      ...(s as unknown as StillItem),
+      url: String(s.url || s.image || ''),
+      metadata_id: mid,
+      number: String(s.number || (ck ? ckToNumber.get(ck) : '') || ck || ''),
+      title: String(s.title || ''),
+    };
+  });
+
+  const rawScenes = (raw.scenes ?? raw.chapters ?? []) as NonNullable<SmartSearchResponse['scenes']>;
+  const scenes = rawScenes.length > 0 ? rawScenes : extractedScenes || [];
   const parsed = raw.parsed as SmartSearchResponse['parsed'] | undefined;
   const rawChips = (raw.chips ?? raw.parsed_chips ?? parsed?.chip_objs ?? []) as Array<
     string | { id?: string; kind?: string; label?: string; text?: string; negated?: boolean }
@@ -795,11 +864,65 @@ export async function runSmartSearch(q: string, dropChips: string[] = []): Promi
     chips,
     movies,
     stills,
-    scenes: scenes ?? [],
-    chapters: scenes ?? [],
+    scenes,
+    chapters: scenes,
     relaxed_reason: typeof raw.relaxed_reason === 'string' ? raw.relaxed_reason : undefined,
     followups: Array.isArray(raw.followups) ? (raw.followups as string[]) : undefined,
   };
+}
+
+export async function fetchSearchSuggest(
+  q: string,
+  types: string[] = ['film', 'actor', 'director', 'tag', 'series', 'studio'],
+  per = 4,
+): Promise<SearchSuggestResult> {
+  const trimmed = q.trim();
+  if (!trimmed || demo()) {
+    return { items: [], totals: {}, supported: types };
+  }
+  const runOnce = async (t: string[]) => {
+    const sp = new URLSearchParams({ q: trimmed, types: t.join(','), per: String(per) });
+    const raw = await transport.request<Record<string, unknown>>(`/api/v1/suggest?${sp.toString()}`, { timeoutMs: 8000 });
+    const rawItems = Array.isArray(raw.items) ? (raw.items as Array<Record<string, unknown>>) : [];
+    const items: SearchSuggestItem[] = rawItems.map((it) => {
+      const kind = String(it.kind || it.type || 'film') as SearchSuggestItem['kind'];
+      const id = Number(it.id ?? it.item_id ?? it.metadata_id ?? 0) || undefined;
+      const urls = (it.urls as Record<string, string> | undefined) || {};
+      const poster = String(
+        it.poster ||
+          it.thumb ||
+          urls.thumb_sm ||
+          urls.thumb_md ||
+          (kind === 'film' && id ? `/api/v1/media/thumb/${id}?tier=thumb_sm&v=3` : ''),
+      );
+      return {
+        kind,
+        id,
+        name: String(it.name || it.label || it.title || ''),
+        number: it.number ? String(it.number) : undefined,
+        title: it.title ? String(it.title) : undefined,
+        count: Number(it.count ?? it.films ?? 0) || undefined,
+        films: Number(it.films ?? it.count ?? 0) || undefined,
+        tier: Number(it.tier ?? 2),
+        poster: poster || undefined,
+        thumb: poster || undefined,
+        avatar: it.avatar ? String(it.avatar) : undefined,
+      };
+    });
+    return {
+      items,
+      totals: (raw.totals && typeof raw.totals === 'object' ? (raw.totals as Record<string, number>) : {}) || {},
+      supported: Array.isArray(raw.supported) ? raw.supported.map(String) : t,
+    };
+  };
+  try {
+    return await runOnce(types);
+  } catch {
+    if (types.length > 1 && types.includes('film')) {
+      return await runOnce(['film']);
+    }
+    throw new Error('联想服务暂不可用');
+  }
 }
 
 export async function fetchSearchRecommendations(): Promise<string[]> {
@@ -812,15 +935,55 @@ export async function fetchSearchRecommendations(): Promise<string[]> {
       .map((x) => (typeof x === 'string' ? x : x.q || x.query || x.label || ''))
       .filter(Boolean);
   } catch {
-    return ['雨夜剧情向中字', '高分未看', '温泉旅馆'];
+    return ['2024年后 未看过 中字', '4K 破解', '暖光 剧情'];
   }
 }
 
 export async function fetchSearchHistory(): Promise<string[]> {
   if (demo()) return ['雨夜剧情', 'AMN-301', '温泉旅馆'];
   try {
-    const res = await transport.request<{ items?: Array<string | { q?: string; query?: string }> }>('/api/user/search/history');
+    const res = await transport.request<{ items?: Array<string | { q?: string; query?: string }> }>('/api/v1/search/history');
     return (res.items || []).map((x) => (typeof x === 'string' ? x : x.q || x.query || '')).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+export async function recordSearchHistory(q: string): Promise<void> {
+  const trimmed = q.trim();
+  if (!trimmed || demo()) return;
+  try {
+    await transport.request('/api/v1/search/history', {
+      method: 'POST',
+      body: JSON.stringify({ q: trimmed }),
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function deleteSearchHistory(q = ''): Promise<void> {
+  if (demo()) return;
+  const suffix = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
+  await transport.request(`/api/v1/search/history${suffix}`, { method: 'DELETE' });
+}
+
+export async function fetchSearchExpand(q: string): Promise<SearchExpandNearRow[]> {
+  const trimmed = q.trim();
+  if (!trimmed || demo()) return [];
+  try {
+    const res = await transport.request<{ missing?: Array<Record<string, unknown>> }>(
+      `/api/v1/search/expand?q=${encodeURIComponent(trimmed)}`,
+    );
+    return (Array.isArray(res.missing) ? res.missing : [])
+      .map((it) => ({
+        kind: String(it.kind || 'tag'),
+        target: String(it.target || ''),
+        films: Number(it.films || 0),
+        near: it.near ? String(it.near) : undefined,
+      }))
+      .filter((x) => x.target && x.films > 0)
+      .slice(0, 2);
   } catch {
     return [];
   }
