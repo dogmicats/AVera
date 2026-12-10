@@ -262,6 +262,7 @@ class MigrationPayload(BaseModel):
     translations_db_path: str = ""
     link_mode: str = "copy"
     include_resources: bool = True
+    resources_mode: str = ""  # "", "referenced_only", "all", "skip"
     path_mappings: list[dict[str, Any]] = Field(default_factory=list)
     media_search_roots: list[str] = Field(default_factory=list)
     async_mode: bool = False
@@ -1919,6 +1920,7 @@ def build_v1_router() -> APIRouter:
             "translations_db_path": payload.translations_db_path,
             "link_mode": payload.link_mode,
             "include_resources": bool(payload.include_resources),
+            "resources_mode": str(payload.resources_mode or ""),
             "path_mappings": list(payload.path_mappings or []),
             "media_search_roots": list(payload.media_search_roots or []),
         }
@@ -1955,6 +1957,7 @@ def build_v1_router() -> APIRouter:
                 incremental=incremental,
                 link_mode=payload.link_mode,
                 include_resources=payload.include_resources,
+                resources_mode=payload.resources_mode,
                 skip_stages=set(eff_skip_stages) if eff_skip_stages else None,
                 skip_resource_shards=set(eff_skip_shards) if eff_skip_shards else None,
                 user_id=admin.user_id,
@@ -2064,6 +2067,30 @@ def build_v1_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return _start_migration_run(payload, admin, ctx, incremental=False)
+
+    @router.post("/migration/repair-posters")
+    def migration_repair_posters(
+        payload: MigrationPayload | None = None,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Fast 2-second repair of legacy poster_path / fanart_path / deduplicated extrafanart for already-migrated items."""
+        from server.db.migrate_v3 import _discover_legacy_paths
+
+        eff = payload or MigrationPayload()
+        legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(eff, ctx)
+        paths = _discover_legacy_paths(
+            legacy_p,
+            user_db_p,
+            trans_db_p,
+            legacy_user_dir=legacy_user_p,
+            legacy_resources_dir=legacy_res_p,
+        )
+        if not paths.get("amane_db"):
+            raise HTTPException(status_code=400, detail="未找到旧版 amane.db，无法修正封面映射。")
+        res = ctx.legacy_provider.repair_legacy_media_urls(paths["amane_db"])
+        ctx.search_stats_tier.invalidate_storage_cache()
+        return res
 
     @router.post("/migration/incremental")
     def migration_incremental(

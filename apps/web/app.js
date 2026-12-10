@@ -807,14 +807,16 @@
       showNotice("mig-inline-msg", "请先填写「① 旧版 Amane 主库数据目录」，再点击检查。", true);
       return;
     }
-    const incResEl = $("mig-include-resources");
+    const resModeEl = $("mig-resources-mode");
+    const resMode = resModeEl ? resModeEl.value : "referenced_only";
     const body = {
       legacy_dir: legacyDir,
       legacy_user_dir: $("mig-legacy-user-dir").value.trim(),
       legacy_resources_dir: $("mig-legacy-res-dir") ? $("mig-legacy-res-dir").value.trim() : "",
       translations_db_path: $("mig-trans-db").value.trim(),
       link_mode: $("mig-link-mode").value,
-      include_resources: incResEl ? incResEl.value !== "0" : true,
+      include_resources: resMode !== "skip",
+      resources_mode: resMode,
       path_mappings: endpoint === "/migration/dry-run" ? [] : getConfirmedMigPathMappings(),
       async_mode: true,
     };
@@ -866,18 +868,47 @@
       showNotice("mig-inline-msg", "", false);
       setMigButtonsBusy(true);
       try {
-        const incResEl = $("mig-include-resources");
+        const resModeEl = $("mig-resources-mode");
+        const resMode = resModeEl ? resModeEl.value : "";
         const res = await api("/migration/resume", {
           method: "POST",
-          body: JSON.stringify({
-            include_resources: incResEl ? incResEl.value !== "0" : true,
-          }),
+          body: JSON.stringify(
+            resMode ? { resources_mode: resMode, include_resources: resMode !== "skip" } : {}
+          ),
         });
         if (res && res.progress) renderMigProgress(res.progress);
         startMigrationProgressPolling();
       } catch (err) {
         setMigButtonsBusy(false);
         showNotice("mig-inline-msg", `继续执行失败：${err.message}`, true);
+      }
+    });
+  }
+
+  const btnMigRepairPosters = $("btn-mig-repair-posters");
+  if (btnMigRepairPosters) {
+    btnMigRepairPosters.addEventListener("click", async () => {
+      btnMigRepairPosters.disabled = true;
+      showNotice("mig-inline-msg", "正在根据旧主库修复已迁影片的本地裁切海报与横图挂接（约 2 秒）…", false);
+      try {
+        const res = await api("/migration/repair-posters", {
+          method: "POST",
+          body: JSON.stringify({
+            legacy_dir: $("mig-legacy-dir").value.trim(),
+            legacy_user_dir: $("mig-legacy-user-dir").value.trim(),
+            legacy_resources_dir: $("mig-legacy-res-dir") ? $("mig-legacy-res-dir").value.trim() : "",
+          }),
+        });
+        showNotice(
+          "mig-inline-msg",
+          `✓ 封面挂接修复完成：补齐竖版海报 ${res.repaired_posters || 0} 部 · 横图封面 ${res.repaired_fanart || 0} 部 · 去重剧照 ${res.repaired_stills || 0} 部！现在去「片库与接入」即可看到完整海报墙。`,
+          false
+        );
+        loadCatalog();
+      } catch (err) {
+        showNotice("mig-inline-msg", `修复失败：${err.message}`, true);
+      } finally {
+        btnMigRepairPosters.disabled = false;
       }
     });
   }
@@ -1634,7 +1665,114 @@
     }
   });
 
-  // --- Tab 4: Real Backup List + Download/Upload Restore + Rollback + Cleanup ---
+  // --- Tab 4: Real Backup List + Download/Upload Restore + Rollback + Consequence-Aware Storage ---
+
+  function formatStorageMb(mb) {
+    const val = Math.max(0, Number(mb || 0));
+    if (val >= 1024) return `${(val / 1024).toFixed(2)} GB`;
+    if (val >= 10) return `${val.toFixed(1)} MB`;
+    return `${val.toFixed(2)} MB`;
+  }
+
+  function renderStorageReport(rep) {
+    const sumEl = $("storage-summary");
+    const listEl = $("storage-kinds-list");
+    if (!sumEl || !listEl || !rep) return;
+    renderStatCards(sumEl, [
+      { label: "AVera 总占用", value: formatStorageMb(rep.total_mb) },
+      { label: "可安全一键释放", value: formatStorageMb(rep.reclaimable_mb) },
+      { label: "受保护核心资产", value: formatStorageMb(rep.protected_mb) },
+      { label: "当前磁盘剩余", value: formatStorageMb(rep.free_mb) },
+    ]);
+
+    listEl.textContent = "";
+    const kinds = rep.kinds || [];
+    for (const k of kinds) {
+      const card = document.createElement("div");
+      const isBigReclaim = k.cleanable && k.risk_level === "safe" && Number(k.used_mb || 0) >= 50;
+      card.className = `storage-kind-card${isBigReclaim ? " reclaimable-hi" : ""}`;
+
+      const head = document.createElement("div");
+      head.className = "storage-kind-head";
+
+      const titleWrap = document.createElement("div");
+      titleWrap.className = "storage-kind-title";
+      const nm = document.createElement("strong");
+      nm.textContent = k.label || k.key;
+      const sz = document.createElement("span");
+      sz.className = "storage-kind-size";
+      sz.textContent = `${formatStorageMb(k.used_mb)} · ${(k.files || 0).toLocaleString()} 份`;
+      const pill = document.createElement("span");
+      pill.className = "safe-pill";
+      pill.textContent =
+        k.risk_level === "safe"
+          ? "🟢 安全可清（无损）"
+          : k.risk_level === "low"
+            ? "🟡 按需清理"
+            : "🔒 核心受保护";
+      titleWrap.appendChild(nm);
+      titleWrap.appendChild(sz);
+      titleWrap.appendChild(pill);
+      head.appendChild(titleWrap);
+
+      if (k.cleanable) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = isBigReclaim ? "btn-primary avera-cta-primary" : "glass-btn";
+        btn.textContent = k.clean_label || "清理此项";
+        btn.disabled = Number(k.files || 0) === 0;
+        btn.addEventListener("click", async () => {
+          const ok = window.confirm(
+            `确认清理「${k.label}」（当前占用 ${formatStorageMb(k.used_mb)}，共 ${k.files} 份文件）？\n\n清理后果：${k.clean_consequence || k.desc}`
+          );
+          if (!ok) return;
+          btn.disabled = true;
+          showNotice("hk-msg", `正在安全清理「${k.label}」，请稍候…`, false);
+          try {
+            const res = await api("/storage/clean", {
+              method: "POST",
+              body: JSON.stringify({ key: k.key }),
+            });
+            const extraProt =
+              res.preserved_protected_files !== undefined
+                ? `（已自动跳过并保护 ${res.preserved_protected_files.toLocaleString()} 张正在使用的核心海报）`
+                : "";
+            showNotice(
+              "hk-msg",
+              `✓ 清理完成：从「${k.label}」移除 ${(res.removed || 0).toLocaleString()} 份文件，释放 ${formatStorageMb(res.freed_mb)}${extraProt}。`,
+              false
+            );
+            if (res.report) renderStorageReport(res.report);
+          } catch (err) {
+            showNotice("hk-msg", `清理失败：${err.message}`, true);
+          } finally {
+            btn.disabled = false;
+          }
+        });
+        head.appendChild(btn);
+      }
+      card.appendChild(head);
+
+      const orig = document.createElement("div");
+      orig.className = "storage-kind-meta";
+      orig.textContent = `来源：${k.origin || k.desc || ""}`;
+      card.appendChild(orig);
+
+      const cons = document.createElement("div");
+      cons.className = "storage-kind-consequence";
+      cons.textContent = `清理后果：${k.clean_consequence || k.desc || ""}`;
+      card.appendChild(cons);
+
+      listEl.appendChild(card);
+    }
+  }
+
+  async function loadStorageReport() {
+    try {
+      const rep = await api("/storage");
+      renderStorageReport(rep);
+    } catch {}
+  }
 
   async function loadBackupPanel() {
     try {
@@ -1653,6 +1791,19 @@
       }
       $("btn-bk-rollback").classList.toggle("hidden", !rbRes.available);
     } catch {}
+    loadStorageReport();
+  }
+
+  const btnStorageRefresh = $("btn-storage-refresh");
+  if (btnStorageRefresh) {
+    btnStorageRefresh.addEventListener("click", async () => {
+      btnStorageRefresh.disabled = true;
+      try {
+        await loadStorageReport();
+      } finally {
+        btnStorageRefresh.disabled = false;
+      }
+    });
   }
 
   $("btn-bk-hot").addEventListener("click", async () => {
@@ -1730,18 +1881,19 @@
   });
 
   $("btn-hk-run").addEventListener("click", async () => {
-    setStatus("hk-msg", "正在清理…", false);
+    showNotice("hk-msg", "正在执行例行维护清理…", false);
     try {
       const res = await api("/housekeeping/run", { method: "POST" });
       const th = res.thumbs || {};
       const freedKb = ((th.freed_bytes || 0) / 1024).toFixed(1);
-      setStatus(
+      showNotice(
         "hk-msg",
-        `✓ 清理完成：清除旧版缩略图 ${th.stale_versions_purged || 0} 张、超限缓存 ${th.evicted_files || 0} 张（释放 ${freedKb} KB），数据库空间已整理。`,
+        `✓ 例行维护完成：清除旧版缩略图 ${th.stale_versions_purged || 0} 张、超限缓存 ${th.evicted_files || 0} 张（释放 ${freedKb} KB），数据库空间已整理。`,
         false
       );
+      loadStorageReport();
     } catch (err) {
-      setStatus("hk-msg", `清理失败：${err.message}`, true);
+      showNotice("hk-msg", `清理失败：${err.message}`, true);
     }
   });
 

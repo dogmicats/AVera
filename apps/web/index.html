@@ -135,10 +135,11 @@
                   <option value="hardlink">硬链接（同磁盘零额外占空间）</option>
                 </select>
               </label>
-              <label>旧版缩略图缓存（amane-resources）
-                <select id="mig-include-resources" class="glass-select">
-                  <option value="1">完整搬运（含全部旧缓存，支持后台与断点续传）</option>
-                  <option value="0">极速模式（跳过大体积旧缓存，核心数据与字幕秒级完成）</option>
+              <label>旧版图包搬运策略（amane-resources）
+                <select id="mig-resources-mode" class="glass-select">
+                  <option value="referenced_only" selected>智能精简（推荐：只搬片库核心海报，省掉十几 GB 重复剧照缓存）</option>
+                  <option value="all">完整搬运全部旧图包（含十几万张外网剧照原图，支持断点续传）</option>
+                  <option value="skip">极速跳过图包（仅搬片库、个人记录、字幕与写真）</option>
                 </select>
               </label>
             </div>
@@ -189,7 +190,10 @@
             <div class="label-strong">③ 试用期间还在旧版看片？随时同步最新记录</div>
             <div class="dim">只会把旧版里更新的播放进度、新收藏和新评分合过来，绝不覆盖你在 AVera 里更晚的记录，可反复执行。</div>
           </div>
-          <button id="btn-mig-inc" class="glass-btn">同步旧版最新记录</button>
+          <div class="row-actions tight">
+            <button id="btn-mig-repair-posters" class="glass-btn" title="几秒补齐已迁影片的本地裁切海报与横图，不重搬文件">修复已迁封面挂接</button>
+            <button id="btn-mig-inc" class="glass-btn">同步旧版最新记录</button>
+          </div>
         </div>
       </section>
 
@@ -558,14 +562,21 @@
           </div>
         </div>
 
-        <!-- Block C: Space Cleanup -->
-        <div class="sync-card">
-          <div>
-            <div class="label-strong">③ 磁盘缓存与空间整理</div>
-            <div class="dim">自动清理旧版和超限的封面缩略图、截断过大日志并整理数据库碎片，绝不动你的影片和观影记录。</div>
-            <div id="hk-msg" class="status-msg" style="margin-top: 6px;"></div>
+        <!-- Block C: Full Consequence-Aware Storage & Safe Cleanup -->
+        <div class="step-box" style="margin-top: 16px;">
+          <div class="section-head" style="margin-bottom: 10px;">
+            <div>
+              <div class="label-strong">③ 磁盘空间全量账本与安全瘦身</div>
+              <div class="dim">把所有缓存与旧版搬家图包全部摆到明面上——每一项都写明<strong>文件来源</strong>与<strong>清理后果</strong>，核心海报/字幕/写真/数据库永久锁定防误删。</div>
+            </div>
+            <div class="row-actions tight">
+              <button id="btn-storage-refresh" class="glass-btn">刷新空间统计</button>
+              <button id="btn-hk-run" class="glass-btn">例行维护整理</button>
+            </div>
           </div>
-          <button id="btn-hk-run" class="glass-btn">立即清理一次</button>
+          <div id="storage-summary" class="stat-grid"></div>
+          <div id="hk-msg" class="inline-notice hidden" style="margin-top: 10px;"></div>
+          <div id="storage-kinds-list" class="storage-kinds-list"></div>
         </div>
       </section>
 

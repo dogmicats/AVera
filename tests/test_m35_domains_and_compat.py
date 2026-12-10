@@ -439,11 +439,13 @@ def test_m35c_search_stats_tier_storage_cast_prefs_qr_and_dual_id(tmp_path: Path
     assert client.get("/api/user/tier/current", headers=hdr).json()["data"]["id"] == sid
     assert client.get("/api/user/tier/snapshots", headers=hdr).json()["data"]["total"] >= 1
 
-    # 5. Storage analysis (6 kinds + 409 guard on protected db/photos)
+    # 5. Storage analysis (full 11 kinds incl. legacy resources split + 409 guard on protected buckets)
     rep = client.get("/api/user/storage", headers=hdr).json()
-    assert len(rep["kinds"]) == 6
+    kind_keys = {k["key"] for k in rep["kinds"]}
+    assert {"play", "img", "img_proxy", "frames", "backup", "photos", "db", "legacy_resources_cache", "legacy_resources_posters"} <= kind_keys
     assert client.put("/api/user/storage", json={"key": "db", "mb": 100}, headers=hdr).status_code == 409
     assert client.post("/api/user/storage/clean", json={"key": "photos"}, headers=hdr).status_code == 409
+    assert client.post("/api/user/storage/clean", json={"key": "legacy_resources_posters"}, headers=hdr).status_code == 409
     assert client.put("/api/user/storage", json={"key": "play", "mb": 1024}, headers=hdr).json()["mb"] == 1024
 
     # 6. Cast tokens + ?ct= read-only cast auth + ?token= still rejected 401

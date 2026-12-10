@@ -3,9 +3,17 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-10 19:18
+## [0.3.5-m3.5.1] - 2026-12-10 19:34
 
-> 影响前序版本：① 断点续传（`POST /api/v1/migration/resume`）升级为**已完成阶段 + 已完成图片分片双级直跳**：持久化记录 `completed_stages` 与 `completed_shards`，中断续传时直接跳过已完成的片库/翻译/个人库阶段及全部已完成分片目录（零重复扫描），同时补齐 `subtitle_version` 与 `llm_usage_log` 幂等去重实现全表零重复；② 按 `docs/DESIGN_CLIENTS_PARITY.md §4.2.1` 第 1 条清理默认环境模板 `deploy/.env.example`，将 `AVERA_ADMIN_PASSWORD` 改为默认注释留空，并在 `AuthService.ensure_initial_admin()` 拦截明显占位符密码；③ 搬家向导任务状态升级为 SQLite 持久化状态机，刷新/切页/重启不丢进度与报告，并提供安全暂停、断点续传、分片并行搬运与极速模式选项；④ 搬家第一步干跑预检改用 0.45 秒有界采样（真机 10,710 部旧片 1–3 秒出清单）。
+> 影响前序版本：① 修复旧版 Amane 搬家解析只按 JSON 字典拆 `poster_urls`/`thumb_urls`、漏兼容真实 JSON 列表及 `/api/resources/<hash>` 导致大量旧片封面为空的严重缺陷；新增 `resources_mode="referenced_only"` 智能精简搬运（默认推荐，仅搬片库核心引用海报 ~0.9 GB，省掉 15+ GB 外网剧照预缓存与 1.8 GB 孤立垃圾）及 `POST /api/v1/migration/repair-posters` 2 秒补齐已迁片库封面；② 全面升级 `GET /api/v1/storage` 空间账本（由 6 类扩至全资产 11 类，纳入旧版迁入资源图包、外网图片代理缓存、刮削海报与外挂字幕，并修正 `play-cache` 目录名），自动把 `assets/resources` 按片库引用拆为「受保护核心海报」与「可一键释放冗余旧图缓存」，每类附带清晰 `origin` 与 `clean_consequence` 说明并在 Web「备份与清理」页提供可视化空间账本与后果确认清理；③ 断点续传升级为已完成阶段 + 已完成图片分片双级直跳并补齐 `subtitle_version`/`llm_usage_log` 去重；④ 清理 `deploy/.env.example` 默认密码并在 `ensure_initial_admin` 拦截占位符密码。
+
+### Fixed & Added (旧版海报列表解析修复、智能精简图包搬运与全量空间账本/安全瘦身)
+- **修复旧版列表格式封面/横图与 `/api/resources/` 映射 (`server/providers/legacy_amane.py`, `server/context.py`, `server/db/migrate_v3.py`, `server/api/v1/router.py`)**：
+  - `_pick_first_url()` 与 `_flatten_extrafanart()` 兼容 JSON 列表/字典/字符串并自动去重 DMM `http://` vs `https://` 重复剧照；结合旧 `amane.db` `resources` 表自动将 `/api/resources/<hash>` 解析至 `assets/resources/<rel>`；
+  - 新增 `resources_mode`（`referenced_only` | `all` | `skip`）与 `POST /api/v1/migration/repair-posters`（2 秒为已迁库补齐封面/横图并严格尊重 `locked_fields_json`），重导 `packages/api-schema/openapi-v1.json`（446 paths）。
+- **全量空间账本与后果透明安全清理 (`server/domains/search_stats_tier.py`, `apps/web/{index.html,styles.css,app.js}`)**：
+  - `storage_report()` 升级为 11 类全资产盘点（消除 20 GB 旧图包与 `img_proxy_cache` 隐身盲区，兼容 `play-cache` 目录），自动核对 `catalog_items` 与手工覆盖锁定核心引用海报（`legacy_resources_posters` 拒绝清理返回 `409`），其余冗余剧照与孤图归入 `legacy_resources_cache` 支持安全一键释放并自动清掉空分片目录；
+  - Web「备份与清理」页上线可视化空间账本（总占用 / 可安全一键释放 / 受保护核心 / 磁盘剩余 + 逐项来源与清理后果卡片 + 确认弹窗）；补齐端到端单测（`tests/test_smart_migration_paths.py`, `tests/test_m35_domains_and_compat.py`）。
 
 ### Added & Fixed (断点续传阶段/分片直跳与日志表零重复去重)
 - **阶段与分片级断点直跳 (`server/db/migrate_v3.py`, `server/api/v1/router.py`, `tests/test_smart_migration_paths.py`)**：持久化记录 `completed_stages` 与 `completed_shards`，`POST /api/v1/migration/resume` 针对同源全量迁移自动向 `migrate()` 传入 `skip_stages` 与 `skip_resource_shards`，已完成阶段 0 毫秒跳过、已完成图片分片免 `scandir`/`stat` 直接跳过，仅从中断分片继续并原子修复残缺文件；同步为 `subtitle_version` 与 `llm_usage_log` 补齐幂等查重，新增单测验证直跳与全表零重复。

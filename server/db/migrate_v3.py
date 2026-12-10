@@ -1232,15 +1232,20 @@ class LegacyMigrationEngine:
         incremental: bool = False,
         link_mode: str = "copy",
         include_resources: bool = True,
+        resources_mode: str = "",
         skip_stages: set[str] | None = None,
         skip_resource_shards: set[str] | None = None,
         user_id: int = 1,
     ) -> dict[str, Any]:
         """Step 2 (full) & Step 3 (incremental) idempotent lossless migration with reconciliation receipt."""
         self._check_cancelled()
+        eff_res_mode = (resources_mode or "").strip().lower()
+        if eff_res_mode not in ("referenced_only", "all", "skip"):
+            eff_res_mode = "all" if include_resources else "skip"
         skip_set = set(skip_stages or set()) if not incremental else set()
         skip_shards = set(skip_resource_shards or set())
         skipped_stages_applied: list[str] = []
+        referenced_resource_rels: set[str] = set()
         paths = _discover_legacy_paths(
             Path(legacy_dir),
             user_db_path,
@@ -1311,7 +1316,7 @@ class LegacyMigrationEngine:
         elif paths["amane_db"]:
             self._set_stage("catalog", "running")
             self._set_progress(phase="catalog", phase_label="正在只读导入旧片库影片档案与媒体库分组…", percent=8, force_persist=True)
-            provider = LegacyAmaneProvider(self.db, self.path_mapper)
+            provider = LegacyAmaneProvider(self.db, self.path_mapper, assets_dir=self.assets_dir)
             cat_t0 = time.monotonic()
 
             def _on_cat_prog(done_n: int, total_n: int) -> None:
@@ -1335,6 +1340,7 @@ class LegacyMigrationEngine:
                 cancel_check=self._check_cancelled,
             )
             id_to_ck.update(cat_res["id_to_canonical_key"])
+            referenced_resource_rels.update(cat_res.get("referenced_resource_rels") or [])
             catalog_summary = {
                 "items_imported": cat_res["items_imported"],
                 "sources_imported": cat_res["sources_imported"],
@@ -1976,6 +1982,16 @@ class LegacyMigrationEngine:
         else:
             self._set_stage("user_db", "skipped", "未检测到旧版个人数据库")
 
+        # If catalog stage was skipped on resume & smart mode requested, gather referenced resource paths from catalog.db
+        if eff_res_mode == "referenced_only" and not referenced_resource_rels:
+            res_prefix = str((self.assets_dir / "resources")).replace("\\", "/").rstrip("/") + "/"
+            with self.db.catalog_db() as cconn:
+                for row in cconn.execute("SELECT poster_path, fanart_path FROM catalog_items"):
+                    for val in (row["poster_path"], row["fanart_path"]):
+                        s = str(val or "").replace("\\", "/")
+                        if s.startswith(res_prefix):
+                            referenced_resource_rels.add(s[len(res_prefix):].lstrip("/"))
+
         # Disk assets migration (subtitles, photos, resources, highlights scores.json)
         self._check_cancelled()
         if "disk_assets" in skip_set:
@@ -1984,18 +2000,24 @@ class LegacyMigrationEngine:
             self._set_stage("disk_assets", "done", "已完成（断点续传跳过）")
         else:
             self._set_stage("disk_assets", "running")
-            self._set_progress(phase="disk_assets", phase_label="正在搬运外挂字幕、演员写真与缩略图资源…", percent=62, force_persist=True)
+            self._set_progress(phase="disk_assets", phase_label="正在搬运外挂字幕、演员写真与片库海报…", percent=62, force_persist=True)
             files_summary = self._migrate_disk_assets(
                 paths,
                 id_to_ck,
                 link_mode,
                 now,
-                include_resources=include_resources,
+                include_resources=(eff_res_mode != "skip"),
+                resources_mode=eff_res_mode,
+                referenced_resource_rels=referenced_resource_rels,
                 skip_resource_shards=skip_shards,
             )
             total_copied_f = sum(int(v.get("migrated_files") or 0) for v in files_summary.values())
             total_skipped_f = sum(int(v.get("skipped_existing") or 0) for v in files_summary.values())
-            res_note = "（已按极速模式跳过大体积缩略图缓存）" if not include_resources else ""
+            res_note = (
+                "（已按极速模式跳过大体积缩略图缓存）"
+                if eff_res_mode == "skip"
+                else ("（智能精简：仅搬核心引用海报，省去冗余剧照缓存）" if eff_res_mode == "referenced_only" else "")
+            )
             self._set_stage(
                 "disk_assets",
                 "done",
@@ -2007,7 +2029,8 @@ class LegacyMigrationEngine:
             "ok": True,
             "mode": "incremental" if incremental else "full",
             "link_mode": link_mode,
-            "include_resources": include_resources,
+            "include_resources": eff_res_mode != "skip",
+            "resources_mode": eff_res_mode,
             "skipped_stages": skipped_stages_applied,
             "catalog": catalog_summary,
             "reconciliation": reconciliation,
@@ -2214,20 +2237,81 @@ class LegacyMigrationEngine:
         now: str,
         *,
         include_resources: bool = True,
+        resources_mode: str = "all",
+        referenced_resource_rels: set[str] | None = None,
         skip_resource_shards: set[str] | None = None,
     ) -> dict[str, dict[str, Any]]:
         summary: dict[str, dict[str, Any]] = {}
         skip_shards = set(skip_resource_shards or set())
+        ref_rels = sorted(r for r in (referenced_resource_rels or set()) if r)
         mapping = [
             ("subtitles", "外挂字幕", paths["subtitles_dir"], self.assets_dir / "subtitles", {".srt", ".vtt", ".ass", ".ssa"}, 62, 66),
             ("photos", "演员写真", paths["photos_dir"], self.assets_dir / "actors", None, 66, 70),
         ]
-        if include_resources:
+        if resources_mode == "skip" or not include_resources:
+            summary["resources"] = {"migrated_files": 0, "skipped_existing": 0, "bytes": 0, "skipped_by_option": True, "mode": "skip"}
+        elif resources_mode == "referenced_only":
+            # Smart slim copy: copy ONLY the ~10k core posters/covers referenced by catalog_items (~0.9 GB, ~20s!)
+            res_src = paths["resources_dir"]
+            res_dst = self.assets_dir / "resources"
+            copied = 0
+            skipped_existing = 0
+            missing_refs = 0
+            total_bytes = 0
+            if res_src and res_src.is_dir() and ref_rels:
+                total_refs = len(ref_rels)
+                self._set_progress(
+                    phase="disk_assets",
+                    phase_label=f"正在智能精简搬运核心海报（共 {total_refs:,} 张，自动跳过冗余剧照缓存）…",
+                    percent=70,
+                    current=0,
+                    total=total_refs,
+                    force_persist=True,
+                )
+                t0 = time.monotonic()
+                for idx_r, rel in enumerate(ref_rels, 1):
+                    if idx_r % 30 == 0:
+                        self._check_cancelled()
+                    src_f = res_src / Path(rel)
+                    if not src_f.is_file():
+                        missing_refs += 1
+                        continue
+                    try:
+                        act, sz = _copy_or_link(src_f, res_dst / Path(rel), link_mode=link_mode)
+                        if act in ("copied", "linked"):
+                            copied += 1
+                            total_bytes += sz
+                        elif act == "skipped":
+                            skipped_existing += 1
+                    except OSError:
+                        continue
+                    if idx_r % 150 == 0 or idx_r == total_refs:
+                        dt = max(0.05, time.monotonic() - t0)
+                        rate = idx_r / dt
+                        eta = max(0.0, (total_refs - idx_r) / max(rate, 1.0))
+                        mb = round(total_bytes / (1024 * 1024), 1)
+                        self._set_progress(
+                            phase="disk_assets",
+                            phase_label=f"正在智能搬运核心海报（{idx_r:,} / {total_refs:,} 张）",
+                            percent=70 + int((idx_r / total_refs) * 27),
+                            current=idx_r,
+                            total=total_refs,
+                            eta_sec=eta,
+                            speed_text=f"{int(round(rate))} 张/秒",
+                            detail=f"新增 {copied:,} 张（{mb} MB） · 跳过已存在 {skipped_existing:,} 张（自动省掉冗余外网剧照缓存）",
+                        )
+            summary["resources"] = {
+                "migrated_files": copied,
+                "skipped_existing": skipped_existing,
+                "missing_refs": missing_refs,
+                "referenced_total": len(ref_rels),
+                "bytes": total_bytes,
+                "mode": "referenced_only",
+            }
+        else:
             mapping.append(
                 ("resources", "缩略图与剧照缓存", paths["resources_dir"], self.assets_dir / "resources", None, 70, 97)
             )
-        else:
-            summary["resources"] = {"migrated_files": 0, "skipped_existing": 0, "bytes": 0, "skipped_by_option": True}
 
         for label, cn_label, src_dir, dst_dir, exts, pct_start, pct_end in mapping:
             self._check_cancelled()

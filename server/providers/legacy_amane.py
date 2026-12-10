@@ -127,32 +127,131 @@ def _json_dict(raw: Any) -> dict[str, Any]:
         return {}
 
 
+def _all_urls(raw: Any) -> list[str]:
+    """Extract ordered URL/path candidates from JSON list, JSON dict, or raw string."""
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if x and str(x).strip()]
+    if isinstance(raw, dict):
+        out: list[str] = []
+        for v in raw.values():
+            if isinstance(v, str) and v.strip():
+                out.append(v.strip())
+            elif isinstance(v, list):
+                out.extend(str(x).strip() for x in v if x and str(x).strip())
+        return out
+    s = str(raw).strip()
+    if not s:
+        return []
+    if s[0] in "[{":
+        try:
+            parsed = json.loads(s)
+            return _all_urls(parsed)
+        except Exception:
+            pass
+    if s.startswith(("http://", "https://", "/")):
+        return [s]
+    return []
+
+
 def _pick_first_url(raw: Any) -> str:
-    d = _json_dict(raw)
-    for v in d.values():
-        if isinstance(v, str) and v:
-            return v
-        if isinstance(v, list) and v:
-            return str(v[0])
-    if isinstance(raw, str) and (raw.startswith("http") or raw.startswith("/")):
-        return raw
-    return ""
+    urls = _all_urls(raw)
+    if not urls:
+        return ""
+    # Prefer local /api/resources/ or local paths or https:// over plain http://
+    for u in urls:
+        if u.startswith("/api/resources/") or u.startswith("/media") or u.startswith("https://"):
+            return u
+    return urls[0]
 
 
 def _flatten_extrafanart(raw: Any) -> list[str]:
-    d = _json_dict(raw)
+    """Flatten dict or list extrafanart URLs and deduplicate http:// vs https:// duplicates."""
+    raw_urls = _all_urls(raw)
+    https_keys = {u[8:] for u in raw_urls if u.startswith("https://")}
     urls: list[str] = []
-    for v in d.values():
-        for u in _json_list(v):
-            if u not in urls:
-                urls.append(u)
+    seen: set[str] = set()
+    for u in raw_urls:
+        # Drop redundant http:// copy when exact https:// URL already exists (common in DMM legacy records)
+        if u.startswith("http://") and u[7:] in https_keys:
+            continue
+        if u not in seen:
+            seen.add(u)
+            urls.append(u)
     return urls
 
 
+def _resolve_legacy_image_ref(
+    raw_ref: str,
+    *,
+    assets_dir: Path | None,
+    stem_to_rel: dict[str, str],
+    url_to_rel: dict[str, str],
+    referenced_rels: set[str],
+    prefer_local_for_http: bool = False,
+) -> str:
+    """Resolve legacy `/api/resources/<hash>` (and optionally cached http URLs) into AVera local asset paths."""
+    u = (raw_ref or "").strip()
+    if not u:
+        return ""
+    if "/api/resources/" in u:
+        stem = u.split("/api/resources/")[-1].strip("/").split("?")[0]
+        if stem:
+            rel = stem_to_rel.get(stem)
+            if not rel:
+                ext = "" if "." in stem else ".jpg"
+                prefix = stem[:2] if len(stem) >= 2 else "00"
+                rel = f"{prefix}/{stem}{ext}"
+            referenced_rels.add(rel)
+            if assets_dir is not None:
+                return str((assets_dir / "resources" / rel)).replace("\\", "/")
+            return f"resources/{rel}"
+    if prefer_local_for_http and u in url_to_rel:
+        rel = url_to_rel[u]
+        referenced_rels.add(rel)
+        if assets_dir is not None:
+            return str((assets_dir / "resources" / rel)).replace("\\", "/")
+    return u
+
+
+def _load_legacy_resource_maps(lconn: sqlite3.Connection, tables: set[str]) -> tuple[dict[str, str], dict[str, str]]:
+    stem_to_rel: dict[str, str] = {}
+    url_to_rel: dict[str, str] = {}
+    if "resources" not in tables:
+        return stem_to_rel, url_to_rel
+    try:
+        cols = {r[1] for r in lconn.execute("PRAGMA table_info(resources)").fetchall()}
+        if "file_path" not in cols:
+            return stem_to_rel, url_to_rel
+        has_url = "url" in cols
+        sql = "SELECT url, file_path FROM resources WHERE file_path IS NOT NULL AND file_path != ''" if has_url else "SELECT '' AS url, file_path FROM resources WHERE file_path IS NOT NULL AND file_path != ''"
+        for rr in lconn.execute(sql):
+            fp = str(rr["file_path"] or "").strip().replace("\\", "/").lstrip("/")
+            if not fp:
+                continue
+            stem = Path(fp).stem
+            if stem and stem not in stem_to_rel:
+                stem_to_rel[stem] = fp
+            if has_url:
+                u = str(rr["url"] or "").strip()
+                if u and not u.startswith("derived:") and u not in url_to_rel:
+                    url_to_rel[u] = fp
+    except Exception:
+        pass
+    return stem_to_rel, url_to_rel
+
+
 class LegacyAmaneProvider:
-    def __init__(self, db: DatabaseManager, path_mapper: PathMapper | None = None) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        path_mapper: PathMapper | None = None,
+        assets_dir: Path | None = None,
+    ) -> None:
         self.db = db
         self.path_mapper = path_mapper or PathMapper()
+        self.assets_dir = Path(assets_dir) if assets_dir is not None else None
 
     def import_catalog(
         self,
@@ -217,8 +316,11 @@ class LegacyAmaneProvider:
                 for cm in lconn.execute("SELECT * FROM comments"):
                     comments_by_mid.setdefault(int(cm["metadata_id"]), []).append(cm)
 
+            stem_to_rel, url_to_rel = _load_legacy_resource_maps(lconn, tables)
+
         legacy_lib_map: dict[int, dict[str, Any]] = {}
         created_libraries: list[dict[str, Any]] = []
+        referenced_resource_rels: set[str] = set()
 
         with self.db.catalog_db() as cconn:
             # 1:1 preserve legacy multi-library grouping as native local/strm libraries
@@ -287,8 +389,24 @@ class LegacyAmaneProvider:
                 ck = normalize_number(raw_num) if raw_num else f"LEGACY-ID-{mid}"
                 id_to_ck[mid] = ck
 
-                poster = _pick_first_url(r["poster_urls"]) if "poster_urls" in meta_cols else ""
-                fanart = _pick_first_url(r["thumb_urls"]) if "thumb_urls" in meta_cols else ""
+                raw_poster = _pick_first_url(r["poster_urls"]) if "poster_urls" in meta_cols else ""
+                raw_fanart = _pick_first_url(r["thumb_urls"]) if "thumb_urls" in meta_cols else ""
+                poster = _resolve_legacy_image_ref(
+                    raw_poster,
+                    assets_dir=self.assets_dir,
+                    stem_to_rel=stem_to_rel,
+                    url_to_rel=url_to_rel,
+                    referenced_rels=referenced_resource_rels,
+                    prefer_local_for_http=True,
+                )
+                fanart = _resolve_legacy_image_ref(
+                    raw_fanart,
+                    assets_dir=self.assets_dir,
+                    stem_to_rel=stem_to_rel,
+                    url_to_rel=url_to_rel,
+                    referenced_rels=referenced_resource_rels,
+                    prefer_local_for_http=False,
+                )
                 stills = _flatten_extrafanart(r["extrafanart_urls"]) if "extrafanart_urls" in meta_cols else []
                 scores = _json_dict(r["scores"]) if "scores" in meta_cols else {}
                 runtime = int(r["runtime"] or 0) if "runtime" in meta_cols else 0
@@ -422,4 +540,110 @@ class LegacyAmaneProvider:
             "libraries": created_libraries,
             "promoted_to_native": promote_to_native,
             "id_to_canonical_key": id_to_ck,
+            "referenced_resource_rels": sorted(referenced_resource_rels),
+        }
+
+    def repair_legacy_media_urls(self, amane_db_path: Path) -> dict[str, Any]:
+        """Fast 2-second backfill of poster_path / fanart_path / deduplicated extrafanart for already-migrated items.
+
+        Strictly respects `locked_fields_json` and never overwrites non-empty posters unless they are broken `/api/resources/` refs.
+        """
+        if not amane_db_path.is_file():
+            raise FileNotFoundError(f"Legacy amane.db not found: {amane_db_path}")
+
+        with open_legacy_ro(amane_db_path) as lconn:
+            tables = {r[0] for r in lconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "metadata" not in tables:
+                return {"ok": True, "repaired_posters": 0, "repaired_fanart": 0, "referenced_resource_rels": []}
+            meta_cols = {r[1] for r in lconn.execute("PRAGMA table_info(metadata)").fetchall()}
+            stem_to_rel, url_to_rel = _load_legacy_resource_maps(lconn, tables)
+            select_cols = ["id", "number"]
+            for col in ("poster_urls", "thumb_urls", "extrafanart_urls"):
+                if col in meta_cols:
+                    select_cols.append(col)
+            meta_rows = lconn.execute(f"SELECT {', '.join(select_cols)} FROM metadata").fetchall()
+
+        referenced_rels: set[str] = set()
+        repaired_posters = 0
+        repaired_fanart = 0
+        repaired_stills = 0
+        now = utc_now_iso()
+
+        with self.db.catalog_db() as cconn:
+            existing = {
+                int(r["legacy_metadata_id"]): dict(r)
+                for r in cconn.execute(
+                    "SELECT id, canonical_key, legacy_metadata_id, poster_path, fanart_path, extrafanart_json, locked_fields_json "
+                    "FROM catalog_items WHERE legacy_metadata_id IS NOT NULL"
+                ).fetchall()
+            }
+            by_ck = {
+                str(r["canonical_key"]): dict(r)
+                for r in cconn.execute(
+                    "SELECT id, canonical_key, legacy_metadata_id, poster_path, fanart_path, extrafanart_json, locked_fields_json "
+                    "FROM catalog_items"
+                ).fetchall()
+            }
+            for r in meta_rows:
+                mid = int(r["id"])
+                raw_num = str(r["number"] or "").strip()
+                ck = normalize_number(raw_num) if raw_num else f"LEGACY-ID-{mid}"
+                row = existing.get(mid) or by_ck.get(ck)
+                if not row:
+                    continue
+                try:
+                    locks = set(json.loads(row["locked_fields_json"] or "[]"))
+                except Exception:
+                    locks = set()
+
+                updates: dict[str, Any] = {}
+                cur_p = str(row["poster_path"] or "").strip()
+                if "poster" not in locks and (not cur_p or cur_p.startswith("/api/resources/")):
+                    raw_p = _pick_first_url(r["poster_urls"]) if "poster_urls" in meta_cols else ""
+                    new_p = _resolve_legacy_image_ref(
+                        raw_p,
+                        assets_dir=self.assets_dir,
+                        stem_to_rel=stem_to_rel,
+                        url_to_rel=url_to_rel,
+                        referenced_rels=referenced_rels,
+                        prefer_local_for_http=True,
+                    )
+                    if new_p and new_p != cur_p:
+                        updates["poster_path"] = new_p
+                        repaired_posters += 1
+
+                cur_f = str(row["fanart_path"] or "").strip()
+                if "fanart" not in locks and (not cur_f or cur_f.startswith("/api/resources/")):
+                    raw_f = _pick_first_url(r["thumb_urls"]) if "thumb_urls" in meta_cols else ""
+                    new_f = _resolve_legacy_image_ref(
+                        raw_f,
+                        assets_dir=self.assets_dir,
+                        stem_to_rel=stem_to_rel,
+                        url_to_rel=url_to_rel,
+                        referenced_rels=referenced_rels,
+                        prefer_local_for_http=False,
+                    )
+                    if new_f and new_f != cur_f:
+                        updates["fanart_path"] = new_f
+                        repaired_fanart += 1
+
+                if "extrafanart_urls" in meta_cols and "extrafanart" not in locks:
+                    clean_stills = _flatten_extrafanart(r["extrafanart_urls"])
+                    if clean_stills:
+                        new_s_json = json.dumps(clean_stills, ensure_ascii=False)
+                        if new_s_json != (row["extrafanart_json"] or "[]"):
+                            updates["extrafanart_json"] = new_s_json
+                            repaired_stills += 1
+
+                if updates:
+                    updates["updated_at"] = now
+                    set_sql = ", ".join(f"{k} = ?" for k in updates)
+                    cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), int(row["id"])))
+
+        return {
+            "ok": True,
+            "repaired_posters": repaired_posters,
+            "repaired_fanart": repaired_fanart,
+            "repaired_stills": repaired_stills,
+            "referenced_resource_rels": sorted(referenced_rels),
         }

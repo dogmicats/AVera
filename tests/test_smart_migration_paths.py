@@ -433,4 +433,138 @@ def test_migration_log_tables_zero_duplicates_on_rerun(tmp_path: Path) -> None:
             assert conn.execute("SELECT COUNT(*) FROM llm_usage_log").fetchone()[0] == 1
 
 
+def test_legacy_list_posters_smart_slim_migration_and_consequence_storage_cleanup(tmp_path: Path) -> None:
+    """Verify JSON-list /api/resources/ posters, referenced_only slim copy, poster repair, and protected storage cleanup."""
+    import json
+
+    legacy_dir = tmp_path / "legacy_list_posters"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    db_path = legacy_dir / "amane.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE libraries (id INTEGER PRIMARY KEY, name TEXT, path TEXT, link_mode TEXT);
+        CREATE TABLE metadata (
+            id INTEGER PRIMARY KEY,
+            number TEXT,
+            title TEXT,
+            plot TEXT,
+            actors TEXT,
+            tags TEXT,
+            poster_urls TEXT,
+            thumb_urls TEXT,
+            extrafanart_urls TEXT,
+            scores TEXT,
+            release TEXT,
+            runtime INTEGER
+        );
+        CREATE TABLE media_files (
+            id INTEGER PRIMARY KEY,
+            metadata_id INTEGER,
+            library_id INTEGER,
+            path TEXT,
+            size INTEGER,
+            duration INTEGER,
+            definition TEXT,
+            mosaic TEXT,
+            has_subtitle_in_name INTEGER,
+            has_external_subtitle INTEGER
+        );
+        CREATE TABLE resources (
+            id INTEGER PRIMARY KEY,
+            url TEXT,
+            file_path TEXT,
+            size INTEGER
+        );
+        """
+    )
+    conn.execute("INSERT INTO libraries VALUES (1, '本地库', '/m', 'LOCAL')")
+    conn.execute(
+        "INSERT INTO metadata VALUES (1, 'IPZZ-037', '测试片', '', '[]', '[]', ?, ?, ?, '{}', '2023-05-10', 120)",
+        (
+            json.dumps(["/api/resources/1aba3e53ae8f6180"]),
+            json.dumps(["https://c0.jdbstatic.com/covers/65/65G8DK.jpg"]),
+            json.dumps({
+                "dmm": [
+                    "https://pics.dmm.co.jp/digital/video/ipzz00037/ipzz00037jp-1.jpg",
+                    "http://pics.dmm.co.jp/digital/video/ipzz00037/ipzz00037jp-1.jpg",
+                ]
+            }),
+        ),
+    )
+    conn.execute("INSERT INTO media_files VALUES (1, 1, 1, '/m/IPZZ-037.mp4', 1000, 7200, '1080p', 'CENSORED', 0, 0)")
+    conn.execute("INSERT INTO resources VALUES (1, 'derived:crop', '1a/1aba3e53ae8f6180.jpg', 1000)")
+    conn.execute("INSERT INTO resources VALUES (2, 'https://pics.dmm.co.jp/still1.jpg', 'bb/bb00112233445566.jpg', 5000)")
+    conn.commit()
+    conn.close()
+
+    res_src = legacy_dir / "resources"
+    (res_src / "1a").mkdir(parents=True)
+    (res_src / "bb").mkdir(parents=True)
+    (res_src / "1a" / "1aba3e53ae8f6180.jpg").write_bytes(b"CORE-POSTER-BYTES")
+    (res_src / "bb" / "bb00112233445566.jpg").write_bytes(b"X" * 4096)
+
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        hdrs = _login_admin(client)
+
+        # 1. Smart slim mode (`referenced_only`): copies ONLY the referenced poster, skips unreferenced still cache!
+        r_slim = client.post(
+            "/api/v1/migration/run",
+            json={"legacy_dir": str(legacy_dir), "resources_mode": "referenced_only", "async_mode": False},
+            headers=hdrs,
+        )
+        assert r_slim.status_code == 200, r_slim.text
+        slim_data = r_slim.json()
+        assert slim_data["resources_mode"] == "referenced_only"
+        assert slim_data["files"]["resources"]["migrated_files"] == 1
+        assert (settings.assets_dir / "resources" / "1a" / "1aba3e53ae8f6180.jpg").is_file()
+        assert not (settings.assets_dir / "resources" / "bb" / "bb00112233445566.jpg").exists()
+
+        # Verify poster_path resolved to local migrated file, fanart resolved to https, and http/https duplicate still deduped!
+        with app.state.ctx.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT poster_path, fanart_path, extrafanart_json FROM catalog_items WHERE canonical_key = 'IPZZ-037'").fetchone()
+            assert row["poster_path"].endswith("resources/1a/1aba3e53ae8f6180.jpg")
+            assert row["fanart_path"] == "https://c0.jdbstatic.com/covers/65/65G8DK.jpg"
+            assert json.loads(row["extrafanart_json"]) == ["https://pics.dmm.co.jp/digital/video/ipzz00037/ipzz00037jp-1.jpg"]
+
+            # Simulate an older migrated DB where poster_path was blank -> repair-posters fixes it in 1 call!
+            cconn.execute("UPDATE catalog_items SET poster_path = '', fanart_path = '' WHERE canonical_key = 'IPZZ-037'")
+
+        r_rep = client.post("/api/v1/migration/repair-posters", json={"legacy_dir": str(legacy_dir)}, headers=hdrs)
+        assert r_rep.status_code == 200, r_rep.text
+        assert r_rep.json()["repaired_posters"] == 1
+        assert r_rep.json()["repaired_fanart"] == 1
+
+        # 2. Drop an unreferenced legacy still into assets/resources & verify consequence-aware storage split + safe cleanup!
+        orphan_dir = settings.assets_dir / "resources" / "bb"
+        orphan_dir.mkdir(parents=True, exist_ok=True)
+        orphan_file = orphan_dir / "bb00112233445566.jpg"
+        orphan_file.write_bytes(b"O" * 8192)
+        app.state.ctx.search_stats_tier.invalidate_storage_cache()
+
+        st_rep = client.get("/api/v1/storage", headers=hdrs).json()
+        by_key = {k["key"]: k for k in st_rep["kinds"]}
+        assert by_key["legacy_resources_posters"]["files"] == 1
+        assert by_key["legacy_resources_posters"]["cleanable"] is False
+        assert by_key["legacy_resources_cache"]["files"] == 1
+        assert by_key["legacy_resources_cache"]["cleanable"] is True
+        assert by_key["legacy_resources_cache"]["origin"]
+        assert by_key["legacy_resources_cache"]["clean_consequence"]
+
+        # Protected poster bucket refuses cleanup (409)
+        assert client.post("/api/v1/storage/clean", json={"key": "legacy_resources_posters"}, headers=hdrs).status_code == 409
+
+        # Safe cleanup deletes ONLY the unreferenced still and preserves the referenced poster 100%!
+        r_clean = client.post("/api/v1/storage/clean", json={"key": "legacy_resources_cache"}, headers=hdrs)
+        assert r_clean.status_code == 200, r_clean.text
+        cdata = r_clean.json()
+        assert cdata["removed"] == 1
+        assert cdata["preserved_protected_files"] == 1
+        assert not orphan_file.exists()
+        assert (settings.assets_dir / "resources" / "1a" / "1aba3e53ae8f6180.jpg").is_file()
+
+
+
 

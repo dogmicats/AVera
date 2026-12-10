@@ -84,7 +84,7 @@ class AppContext:
 
         self.local_provider = LocalDirProvider(self.db, sandbox_limit=settings.sandbox_limit)
         self.emby_provider = EmbyJellyfinProvider(self.db, self.proxy_router, self.path_mapper)
-        self.legacy_provider = LegacyAmaneProvider(self.db, self.path_mapper)
+        self.legacy_provider = LegacyAmaneProvider(self.db, self.path_mapper, assets_dir=settings.assets_dir)
 
         # M2 Anti-Fragile Scraper, Triage Inbox, LLM Backfill Translator, Trailers, Quality Manager
         self.rule_packs = RulePackManager(self.db)

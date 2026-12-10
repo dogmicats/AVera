@@ -2443,7 +2443,7 @@
           "v1"
         ],
         "summary": "Migration Resume",
-        "description": "Resume an interrupted/paused migration using its saved parameters (skips already-migrated items/files).",
+        "description": "Resume an interrupted/paused migration, skipping already-completed stages & resource shards instantaneously.",
         "operationId": "migration_resume_api_v1_migration_resume_post",
         "requestBody": {
           "content": {
@@ -2601,6 +2601,57 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Migration Run Api V1 Migration Run Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/migration/repair-posters": {
+      "post": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Migration Repair Posters",
+        "description": "Fast 2-second repair of legacy poster_path / fanart_path / deduplicated extrafanart for already-migrated items.",
+        "operationId": "migration_repair_posters_api_v1_migration_repair_posters_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MigrationPayload"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Migration Repair Posters Api V1 Migration Repair Posters Post"
                 }
               }
             }
@@ -23248,6 +23299,11 @@
             "type": "boolean",
             "title": "Include Resources",
             "default": true
+          },
+          "resources_mode": {
+            "type": "string",
+            "title": "Resources Mode",
+            "default": ""
           },
           "path_mappings": {
             "items": {

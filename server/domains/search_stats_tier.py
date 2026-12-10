@@ -1715,57 +1715,312 @@ class SearchStatsTierService:
         return {"ok": True, "version": TIER_VERSION, "data": {"id": sid}}
 
     # ==================================================================
-    # 4. Storage Analysis (6 Kinds + stale-play), Cast Tokens, Crash & Manifest
+    # 4. Storage Analysis (Full Assets + Consequence-Aware Safe Cleanup), Cast Tokens, Crash & Manifest
     # ==================================================================
+
+    def invalidate_storage_cache(self) -> None:
+        self._storage_cache_at = 0.0
+        self._storage_cache_val = None
 
     @staticmethod
     def _dir_stats(path: Path) -> tuple[int, int]:
         if path.is_file():
-            return path.stat().st_size, 1
+            try:
+                return path.stat().st_size, 1
+            except OSError:
+                return 0, 0
         if not path.is_dir():
             return 0, 0
         total = 0
         cnt = 0
-        for p in path.rglob("*"):
-            if p.is_file():
-                try:
-                    total += p.stat().st_size
-                    cnt += 1
-                except OSError:
-                    pass
+        stack = [path]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_file(follow_symlinks=False):
+                                total += entry.stat(follow_symlinks=False).st_size
+                                cnt += 1
+                            elif entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
         return total, cnt
 
+    def _referenced_resource_keys(self) -> tuple[set[str], set[str]]:
+        """Collect every resource relative path & stem directly referenced by catalog posters/fanart or manual overrides."""
+        res_dir = self.assets_dir / "resources"
+        prefixes = {
+            str(res_dir).replace("\\", "/").rstrip("/") + "/",
+            "resources/",
+            "/resources/",
+        }
+        try:
+            prefixes.add(str(res_dir.resolve()).replace("\\", "/").rstrip("/") + "/")
+        except OSError:
+            pass
+
+        ref_rels: set[str] = set()
+        ref_stems: set[str] = set()
+
+        def _register(raw: Any) -> None:
+            s = str(raw or "").strip().replace("\\", "/")
+            if not s:
+                return
+            if "/api/resources/" in s:
+                stem = s.split("/api/resources/")[-1].strip("/").split("?")[0]
+                if stem:
+                    ref_stems.add(Path(stem).stem.lower())
+                return
+            for pref in prefixes:
+                if s.lower().startswith(pref.lower()):
+                    rel = s[len(pref):].lstrip("/")
+                    if rel:
+                        ref_rels.add(rel.lower())
+                        ref_stems.add(Path(rel).stem.lower())
+                    return
+
+        with self.db.catalog_db() as cconn:
+            for row in cconn.execute("SELECT poster_path, fanart_path FROM catalog_items"):
+                _register(row["poster_path"])
+                _register(row["fanart_path"])
+        with self.db.user_db() as uconn:
+            for row in uconn.execute("SELECT cover FROM meta_override WHERE cover != ''"):
+                _register(row["cover"])
+            for row in uconn.execute("SELECT url FROM cover_override WHERE url != ''"):
+                _register(row["url"])
+        return ref_rels, ref_stems
+
+    def _scan_legacy_resources_split(self) -> dict[str, int]:
+        """Split assets/resources into (protected referenced posters) vs (cleanable unreferenced still/orphan cache)."""
+        res_dir = self.assets_dir / "resources"
+        if not res_dir.is_dir():
+            return {"ref_bytes": 0, "ref_files": 0, "cache_bytes": 0, "cache_files": 0}
+        ref_rels, ref_stems = self._referenced_resource_keys()
+        ref_b = 0
+        ref_n = 0
+        cache_b = 0
+        cache_n = 0
+        base_str = str(res_dir).replace("\\", "/").rstrip("/") + "/"
+        stack = [res_dir]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            sz = entry.stat(follow_symlinks=False).st_size
+                            ep = entry.path.replace("\\", "/")
+                            rel = ep[len(base_str):].lower() if ep.startswith(base_str) else entry.name.lower()
+                            stem = Path(entry.name).stem.lower()
+                            if rel in ref_rels or stem in ref_stems:
+                                ref_b += sz
+                                ref_n += 1
+                            else:
+                                cache_b += sz
+                                cache_n += 1
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return {"ref_bytes": ref_b, "ref_files": ref_n, "cache_bytes": cache_b, "cache_files": cache_n}
+
     def _storage_budgets(self) -> dict[str, int]:
-        defaults = {"play": 2048, "img": 512, "frames": 2048, "backup": 512, "photos": 0, "db": 0}
+        defaults = {
+            "play": 2048,
+            "img": 512,
+            "img_proxy": 1024,
+            "frames": 2048,
+            "backup": 512,
+            "legacy_resources_cache": 0,
+            "legacy_resources_posters": 0,
+            "posters": 0,
+            "subtitles": 0,
+            "photos": 0,
+            "db": 0,
+        }
         with self.db.user_db() as uconn:
             row = uconn.execute("SELECT value_json FROM app_settings WHERE key = 'storage_budgets'").fetchone()
         if row:
             try:
                 saved = json.loads(row["value_json"] or "{}")
-                for k in ("play", "img", "frames", "backup"):
+                for k in ("play", "img", "img_proxy", "frames", "backup"):
                     if k in saved:
                         defaults[k] = int(saved[k])
             except Exception:
                 pass
         return defaults
 
-    def storage_report(self) -> dict[str, Any]:
+    def storage_report(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        cached_at = float(getattr(self, "_storage_cache_at", 0.0) or 0.0)
+        cached_val = getattr(self, "_storage_cache_val", None)
+        if not force_refresh and cached_val is not None and (time.monotonic() - cached_at) < 15.0:
+            return cached_val
+
         budgets = self._storage_budgets()
-        specs = [
-            ("play", "播片块缓存", self.assets_dir / "play_cache", True, "网盘 4MB 对齐落盘块缓存，可安全清理"),
-            ("img", "缩略图缓存", self.assets_dir / "thumbs", True, "多级 WebP 缩略图派生缓存，清理后按需再生"),
-            ("frames", "截帧与雪碧图", self.assets_dir / "frames", True, "亮点截帧与进度条预览图缓存"),
-            ("backup", "热备快照", self.backups_dir, True, "SQLite 热备与导入前回滚快照"),
-            ("photos", "自传封面与写真", self.assets_dir / "photos", False, "用户手动上传的封面与演员写真（受保护不可误清）"),
-            ("db", "核心数据库", self.db.db_dir, False, "catalog.db 与 user.db 核心数据（受保护不可误清）"),
+        res_split = self._scan_legacy_resources_split()
+
+        # Combine both play-cache (real Settings.play_cache_dir) and legacy play_cache dir
+        play_b1, play_n1 = self._dir_stats(self.assets_dir / "play-cache")
+        play_b2, play_n2 = self._dir_stats(self.assets_dir / "play_cache")
+        photos_b1, photos_n1 = self._dir_stats(self.assets_dir / "photos")
+        photos_b2, photos_n2 = self._dir_stats(self.assets_dir / "actors")
+
+        specs: list[dict[str, Any]] = [
+            {
+                "key": "legacy_resources_cache",
+                "label": "旧版搬家剧照与孤立缓存",
+                "bytes": res_split["cache_bytes"],
+                "files": res_split["cache_files"],
+                "cleanable": True,
+                "risk_level": "safe",
+                "origin": "来自旧版 Amane 的 amane-resources（旧版刮削时把全部外网剧照原图预存在本地，且旧版空间管理从未统计此目录）",
+                "desc": "未被任何影片封面直接引用的旧版外网剧照缓存与历史删片/重刮遗留孤图",
+                "clean_consequence": "零数据丢失，推荐清理：绝不碰已挂接的竖版海报、影片档案、字幕、收藏与播放进度；详情页剧照数据库保留原链接，点开时按需在线加载并自动受上限管控。",
+                "clean_label": "一键释放冗余旧图",
+            },
+            {
+                "key": "img_proxy",
+                "label": "外网图片代理缓存",
+                "path": self.assets_dir / "img_proxy_cache",
+                "cleanable": True,
+                "risk_level": "safe",
+                "origin": "浏览详情页剧照或远程封面时由 AVera 代理拉取并缓存的本地图片",
+                "desc": "受容量上限管控的远程图片代理缓存",
+                "clean_consequence": "无损可再生：清理后立即释放空间，下次打开对应影片剧照时自动重新拉取。",
+                "clean_label": "清理代理缓存",
+            },
+            {
+                "key": "img",
+                "label": "缩略图缓存",
+                "path": self.assets_dir / "thumbs",
+                "cleanable": True,
+                "risk_level": "safe",
+                "origin": "AVera 自动生成的多尺寸 WebP 卡片缩略图",
+                "desc": "多级 WebP 缩略图派生缓存，清理后按需再生",
+                "clean_consequence": "无损可再生：清理后首次翻阅片库会重新生成缩略图（略慢半秒），不丢失任何原图与封面。",
+                "clean_label": "清理缩略图缓存",
+            },
+            {
+                "key": "play",
+                "label": "播片块缓存",
+                "bytes": play_b1 + play_b2,
+                "files": play_n1 + play_n2,
+                "cleanable": True,
+                "risk_level": "safe",
+                "origin": "播放网盘挂载视频时的 4MB 分块预读缓存",
+                "desc": "网盘 4MB 对齐落盘块缓存，可安全清理",
+                "clean_consequence": "无损可再生：仅清除播放临时缓存块，绝不改动网盘或本地原视频文件。",
+                "clean_label": "清理播片缓存",
+            },
+            {
+                "key": "frames",
+                "label": "截帧与雪碧图",
+                "path": self.assets_dir / "frames",
+                "cleanable": True,
+                "risk_level": "low",
+                "origin": "进度条预览雪碧图与高光截帧预览图",
+                "desc": "亮点截帧与进度条预览图缓存",
+                "clean_consequence": "低影响可再生：亮点时间点记录仍在，但进度条雪碧图与截帧预览需在下次观看或后台巡检时重新提取。",
+                "clean_label": "清理截帧缓存",
+            },
+            {
+                "key": "backup",
+                "label": "热备快照",
+                "path": self.backups_dir,
+                "cleanable": True,
+                "risk_level": "low",
+                "origin": "定时自动热备与导入恢复前的回滚压缩包",
+                "desc": "SQLite 热备与导入前回滚快照",
+                "clean_consequence": "谨慎清理：清空后将无法一键回滚到旧热备快照，不影响当前运行中的片库与观影记录。",
+                "clean_label": "清理旧热备",
+            },
+            {
+                "key": "legacy_resources_posters",
+                "label": "旧版搬家核心海报（受保护）",
+                "bytes": res_split["ref_bytes"],
+                "files": res_split["ref_files"],
+                "cleanable": False,
+                "risk_level": "protected",
+                "origin": "旧版按人脸/书脊裁切保存且正被当前片库直接引用的竖版海报",
+                "desc": "被片库海报墙直接引用的旧版裁切封面（受保护不可误清）",
+                "clean_consequence": "受保护锁定：清理冗余旧图时会自动跳过这些文件，确保海报墙离线秒开。",
+                "clean_label": "核心受保护",
+            },
+            {
+                "key": "posters",
+                "label": "AVera 刮削本地海报",
+                "path": self.assets_dir / "posters",
+                "cleanable": False,
+                "risk_level": "protected",
+                "origin": "AVera 刮削引擎与人脸精修落盘的本地高清封面",
+                "desc": "AVera 刮削与精修落盘的本地海报（受保护不可误清）",
+                "clean_consequence": "受保护锁定：保障刮削成果离线可用。",
+                "clean_label": "核心受保护",
+            },
+            {
+                "key": "subtitles",
+                "label": "外挂与收藏字幕",
+                "path": self.assets_dir / "subtitles",
+                "cleanable": False,
+                "risk_level": "protected",
+                "origin": "搬家迁入或在线下载保存的 .srt / .ass / .vtt 字幕文件",
+                "desc": "影片外挂字幕资产（受保护不可误清）",
+                "clean_consequence": "受保护锁定：删除后需重新下载或匹配字幕。",
+                "clean_label": "核心受保护",
+            },
+            {
+                "key": "photos",
+                "label": "自传封面与写真",
+                "bytes": photos_b1 + photos_b2,
+                "files": photos_n1 + photos_n2,
+                "cleanable": False,
+                "risk_level": "protected",
+                "origin": "用户手动上传的封面与演员写真图集",
+                "desc": "用户手动上传的封面与演员写真（受保护不可误清）",
+                "clean_consequence": "受保护锁定：个人珍藏资产，严禁自动清理。",
+                "clean_label": "核心受保护",
+            },
+            {
+                "key": "db",
+                "label": "核心数据库",
+                "path": self.db.db_dir,
+                "cleanable": False,
+                "risk_level": "protected",
+                "origin": "AVera 片库档案库与个人观影记忆库",
+                "desc": "catalog.db 与 user.db 核心数据（受保护不可误清）",
+                "clean_consequence": "受保护锁定：保存全部影片索引、收藏、评分、进度与 AI 章节。",
+                "clean_label": "核心受保护",
+            },
         ]
+
         kinds = []
         tot_b = 0
         tot_f = 0
-        for key, label, path, cleanable, desc in specs:
-            used_b, files_n = self._dir_stats(path)
+        reclaimable_b = 0
+        protected_b = 0
+        for sp in specs:
+            if "bytes" in sp:
+                used_b = int(sp["bytes"])
+                files_n = int(sp["files"])
+            else:
+                used_b, files_n = self._dir_stats(sp["path"])
             tot_b += used_b
             tot_f += files_n
+            if sp["cleanable"] and sp["risk_level"] == "safe":
+                reclaimable_b += used_b
+            if not sp["cleanable"]:
+                protected_b += used_b
+            key = sp["key"]
             b_mb = budgets.get(key, 0)
             if b_mb <= 0:
                 status = "ok"
@@ -1777,32 +2032,41 @@ class SearchStatsTierService:
                 status = "ok"
             kinds.append({
                 "key": key,
-                "label": label,
+                "label": sp["label"],
                 "used_mb": round(used_b / 1048576.0, 2),
                 "files": files_n,
                 "budget_mb": b_mb,
                 "status": status,
-                "cleanable": cleanable,
-                "desc": desc,
+                "cleanable": sp["cleanable"],
+                "risk_level": sp["risk_level"],
+                "origin": sp["origin"],
+                "desc": sp["desc"],
+                "clean_consequence": sp["clean_consequence"],
+                "clean_label": sp["clean_label"],
             })
         try:
             free_mb = round(shutil.disk_usage(self.assets_dir).free / 1048576.0, 1)
         except OSError:
             free_mb = 0.0
-        return {
+        report = {
             "ok": True,
             "kinds": kinds,
             "total_mb": round(tot_b / 1048576.0, 2),
+            "reclaimable_mb": round(reclaimable_b / 1048576.0, 2),
+            "protected_mb": round(protected_b / 1048576.0, 2),
             "total_files": tot_f,
             "stale_play_mb": 0.0,
             "stale_play_dirs": [],
             "free_mb": free_mb,
         }
+        self._storage_cache_at = time.monotonic()
+        self._storage_cache_val = report
+        return report
 
     def update_storage_budget(self, key: str, mb: int) -> dict[str, Any]:
-        if key in ("db", "photos"):
+        if key in ("db", "photos", "posters", "subtitles", "legacy_resources_posters"):
             raise PermissionError(f"{key} 为受保护数据目录，不支持设置自动淘汰上限")
-        if key not in ("play", "img", "frames", "backup"):
+        if key not in ("play", "img", "img_proxy", "frames", "backup"):
             raise ValueError(f"未知存储类别：{key}")
         if mb < 0 or mb > 204800:
             raise ValueError("上限需在 0–204800 MB 之间")
@@ -1816,27 +2080,91 @@ class SearchStatsTierService:
         if key == "play" and self.play_cache is not None and mb > 0:
             self.play_cache.max_bytes = mb * 1048576
             self.play_cache.prune()
-        return {"ok": True, "key": key, "mb": int(mb), "settings": budgets, "report": self.storage_report()}
+        self.invalidate_storage_cache()
+        return {"ok": True, "key": key, "mb": int(mb), "settings": budgets, "report": self.storage_report(force_refresh=True)}
 
     def clean_storage(self, key: str, *, age_days: int | None = None) -> dict[str, Any]:
-        if key in ("db", "photos"):
+        if key in ("db", "photos", "posters", "subtitles", "legacy_resources_posters"):
             raise PermissionError(f"{key} 为受保护数据目录，拒绝清理")
-        if key not in ("play", "img", "frames", "backup", "stale-play"):
+        if key not in ("play", "img", "img_proxy", "frames", "backup", "stale-play", "legacy_resources_cache"):
             raise ValueError(f"未知存储类别：{key}")
         if age_days is not None and key != "play":
             raise PermissionError(f"{key} 不支持自定义按天清理参数")
-        target_map = {
-            "play": self.assets_dir / "play_cache",
-            "img": self.assets_dir / "thumbs",
-            "frames": self.assets_dir / "frames",
-            "backup": self.backups_dir,
-            "stale-play": self.assets_dir / "play_cache" / "_stale",
-        }
-        root = target_map[key]
+
         freed_b = 0
         removed = 0
+        preserved_refs = 0
         cutoff_ts = (time.time() - age_days * 86400) if (age_days is not None and age_days > 0) else None
-        if root.is_dir():
+
+        if key == "legacy_resources_cache":
+            res_dir = self.assets_dir / "resources"
+            ref_rels, ref_stems = self._referenced_resource_keys()
+            if res_dir.is_dir():
+                base_str = str(res_dir).replace("\\", "/").rstrip("/") + "/"
+                dirs_to_prune: list[Path] = []
+                stack = [res_dir]
+                while stack:
+                    cur = stack.pop()
+                    if cur != res_dir:
+                        dirs_to_prune.append(cur)
+                    try:
+                        with os.scandir(cur) as it:
+                            for entry in it:
+                                try:
+                                    if entry.is_dir(follow_symlinks=False):
+                                        stack.append(Path(entry.path))
+                                        continue
+                                    if not entry.is_file(follow_symlinks=False):
+                                        continue
+                                    ep = entry.path.replace("\\", "/")
+                                    rel = ep[len(base_str):].lower() if ep.startswith(base_str) else entry.name.lower()
+                                    stem = Path(entry.name).stem.lower()
+                                    if rel in ref_rels or stem in ref_stems:
+                                        preserved_refs += 1
+                                        continue
+                                    sz = entry.stat(follow_symlinks=False).st_size
+                                    os.unlink(entry.path)
+                                    freed_b += sz
+                                    removed += 1
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+                # Clean up empty shard directories bottom-up
+                for d in sorted(dirs_to_prune, key=lambda x: len(x.parts), reverse=True):
+                    try:
+                        d.rmdir()
+                    except OSError:
+                        pass
+            self.invalidate_storage_cache()
+            return {
+                "ok": True,
+                "key": key,
+                "freed_mb": round(freed_b / 1048576.0, 2),
+                "files": removed,
+                "removed": removed,
+                "preserved_protected_files": preserved_refs,
+                "mode": "unreferenced_only",
+                "report": self.storage_report(force_refresh=True),
+            }
+
+        roots: list[Path]
+        if key == "play":
+            roots = [self.assets_dir / "play-cache", self.assets_dir / "play_cache"]
+        elif key == "img":
+            roots = [self.assets_dir / "thumbs"]
+        elif key == "img_proxy":
+            roots = [self.assets_dir / "img_proxy_cache"]
+        elif key == "frames":
+            roots = [self.assets_dir / "frames"]
+        elif key == "backup":
+            roots = [self.backups_dir]
+        else:
+            roots = [self.assets_dir / "play-cache" / "_stale", self.assets_dir / "play_cache" / "_stale"]
+
+        for root in roots:
+            if not root.is_dir():
+                continue
             for p in list(root.rglob("*")):
                 if not p.is_file():
                     continue
@@ -1849,6 +2177,7 @@ class SearchStatsTierService:
                     removed += 1
                 except OSError:
                     pass
+        self.invalidate_storage_cache()
         return {
             "ok": True,
             "key": key,
@@ -1856,7 +2185,7 @@ class SearchStatsTierService:
             "files": removed,
             "removed": removed,
             "mode": "age" if cutoff_ts else "all",
-            "report": self.storage_report(),
+            "report": self.storage_report(force_refresh=True),
         }
 
     # --- Cast Tokens & Validation ---
