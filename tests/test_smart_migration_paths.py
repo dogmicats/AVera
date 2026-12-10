@@ -907,11 +907,15 @@ def test_actor_avatar_signing_slimmer_protection_fanart_fallback_emby_views_and_
             aid = int(cconn.execute("SELECT id FROM actors WHERE canonical_name='桃乃木かな'").fetchone()["id"])
             cconn.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?)", (iid1, aid))
 
-        # 1. Verify fanart-only item gets a non-empty signed poster & thumb renders 200; .jpg->.webp renders 200!
+        # 1. Verify fanart-only item gets a non-empty signed poster & thumb auto-crops to portrait (h > w); .jpg->.webp renders 200!
         cat_list = client.get("/api/v1/catalog/items", headers=hdrs).json()["items"]
         by_ck = {x["canonical_key"]: x for x in cat_list}
         assert by_ck["SSIS-900"]["poster"], "Empty poster_path MUST fall back to fanart_path!"
-        assert client.get(by_ck["SSIS-900"]["poster"]).status_code == 200
+        r_fan_thumb = client.get(by_ck["SSIS-900"]["poster"])
+        assert r_fan_thumb.status_code == 200
+        import io
+        with Image.open(io.BytesIO(r_fan_thumb.content)) as im_t:
+            assert im_t.height > im_t.width, f"Fanart fallback thumb must be cropped portrait, got {im_t.size}"
         assert client.get(by_ck["IPZZ-901"]["poster"]).status_code == 200
         det2 = client.get("/api/v1/catalog/items/IPZZ-901", headers=hdrs).json()
         assert client.get(det2["poster"]).status_code == 200
@@ -953,6 +957,7 @@ def test_actor_avatar_signing_slimmer_protection_fanart_fallback_emby_views_and_
                 return httpx.Response(200, json={"TotalRecordCount": 2, "Items": [
                     {
                         "Id": "e1", "Name": "SSIS-900", "Path": "/old_emby/SSIS-900.mp4",
+                        "Overview": "Emby 补充简介", "Studios": [{"Name": "S1"}],
                         "RunTimeTicks": 7200 * 10_000_000,
                         "UserData": {"IsFavorite": True, "Played": True, "PlayCount": 3, "PlaybackPositionTicks": 1800 * 10_000_000, "Rating": 9.0},
                     },
@@ -979,13 +984,16 @@ def test_actor_avatar_signing_slimmer_protection_fanart_fallback_emby_views_and_
             only_jav_pattern=True,
         )
         assert mres["matched_existing"] == 1
+        assert mres["metadata_enriched"] == 1
         assert mres["filtered_non_jav"] == 1
         assert mres["favorites_imported"] == 1
         assert mres["history_imported"] == 1
         assert mres["ratings_imported"] == 1
-        # Zero duplicate Emby sources created!
+        # Zero duplicate Emby sources created, AND missing plot/studio backfilled non-destructively!
         with ctx.db.catalog_db() as cconn:
             assert cconn.execute("SELECT COUNT(*) FROM catalog_sources WHERE provider='emby'").fetchone()[0] == 0
+            rr = cconn.execute("SELECT plot, studio FROM catalog_items WHERE canonical_key='SSIS-900'").fetchone()
+            assert rr["plot"] == "Emby 补充简介" and rr["studio"] == "S1"
 
         # 5. Verify Library Edit (rename) + Safe Delete (removes record, NEVER deletes disk video OR user favorites!)
         r_upd = client.put("/api/v1/libraries/lib-local-test", json={"name": "改名后的本地媒体库"}, headers=hdrs)

@@ -3,9 +3,14 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-10 20:36
+## [0.3.5-m3.5.1] - 2026-12-10 21:05
 
-> 影响前序版本：① 彻底修复桌面端/多端演员头像与大片影片封面打叉问题——`DiscoveryService` 全部 4 处演员接口（`list_actors` / `get_actor_detail` / `get_actor_co_actors` / `get_item_cast`）改为返回签名资产 URL 不再泄漏容器本地路径；`MediaSlimmerService` 阶段 1 补全保护并转码 `actors.avatar_path`（修复此前误把 2,139 张本地演员头像当孤图删除的缺陷）；`QueryBuilder` 与详情页对空 `poster_path` 自动回退 `fanart_path`；`/api/v1/media/asset` 与 `/api/v1/media/thumb/{id}` 支持 `.jpg`→`.webp` 透明回退与 `poster_path→fanart_path` 双重兜底；`repair_legacy_media_urls()` 自动从只读旧图包并行恢复缺失的本地演员头像与封面；② Emby / Jellyfin 桥接升级支持按库勾选（`POST /api/v1/libraries/emby/preview-views` 自动识别成人/JAV 媒体库与正经电影/剧集库）、混合库 `only_jav_pattern` 护栏，以及面向「Amane/MDCx/JavSP 管理本地文件 + Emby 播片」混合用户的 `sync_mode="memory_only"` 零重复观影记忆合并模式；③ 统一「片源」表述为「媒体库」，新增 `DELETE /api/v1/libraries/{key}`（只删记录绝不碰原盘视频与个人观影记忆）与 `PUT /api/v1/libraries/{key}` 全量编辑并在前端合流为统一「我的媒体库」增删改卡片，同时扩充 5 张全生态迁入卡片（覆盖 Amane-Harmony / 上游 Amane / Emby·Jellyfin·MetaTube / MDCx·JavSP·Kodi / JavBoss·Stash 等）。
+> 影响前序版本：① 控制台顶部将原本混在一起的「片库与接入」清晰拆分为「**片库与片单**（作品档案与纯元数据片单，不绑定硬盘路径）」与「**媒体库**（指向本地硬盘/网盘/Emby 视频资源的管理页）」，并在搬家页与媒体库页明确宣示「作品档案居中、资源挂在数据下」结构（同时接 Emby 与本地目录天生互补不冲突）；② 无竖版海报仅含横图的影片在缩略图渲染时自动走人脸感知临时竖版裁切（`v3_temp_poster_*.webp`），同时自治管家 `poster_audit` 优先调用刮削引擎为缺失竖版海报或临时裁切图的影片自动补齐官方高清竖版海报；③ Emby `memory_only` 模式在合并收藏/进度/评分之外同步无损补齐缺失元数据（简介/厂牌/发行日/标签/评分），绝不覆盖已有或锁定字段。
+
+### Added & Fixed (临时竖版裁切 + 刮削自动补齐官方海报、Emby 记忆与元数据互补、彻底拆分「片库与片单」与「媒体库」)
+- **两段式竖版海报补齐 (`server/scraper/cropper.py`, `server/api/v1/router.py`, `server/caretaker/service.py`)**：`smart_crop_poster()` 支持自定义前缀与哈希缓存命中秒返；`GET /api/v1/media/thumb/{item_id}` 对空 `poster_path` 回退 `fanart_path` 的竖版档位（`thumb_sm`/`thumb_md`）自动生成 `v3_temp_poster_*.webp` 临时人脸裁切图；`CaretakerService.run_job("poster_audit")` 优先巡检空海报与 `v3_temp_poster_` 影片，先调 `self.scraper.scrape_number()` 拉取官方原生竖版海报（`v3_official_poster_*.webp`）替换临时裁切，离线时回退临时裁切并持续等待后续自动升级。
+- **Emby 混用模式无损补齐元数据 (`server/providers/emby_jellyfin.py`)**：`sync_mode="memory_only"` 在零重复片源前提下额外非破坏性补全缺失的 `plot`/`studio`/`release_date`/`tags`/`scores`（严守 `locked_fields_json`）。
+- **厘清「片库（作品档案） / 媒体库（资源） / 片单（纯元数据集合）」控制台架构 (`apps/web/{index.html,styles.css,app.js}`)**：拆分 `#tab-catalog`（作品档案海报墙 + 顶部「我的片单」纯元数据集合浏览与新建）与 `#tab-libraries`（纯资源媒体库增删改与后台自动刮削流水线），新增三栏概念说明条明确解释 AVera「资源挂在数据下」与 Emby 的本质差异；补齐竖版裁切断言与 Emby 元数据补全单测（`tests/test_smart_migration_paths.py`）。
 
 ### Fixed & Added (根治桌面端演员/封面打叉、Emby 精准选库防混入与混合工作流去重、媒体库统一增删改)
 - **根治多端演员头像与影片封面打叉 (`server/domains/discovery.py`, `server/domains/query_builder.py`, `server/media/media_optimizer.py`, `server/providers/legacy_amane.py`, `server/api/v1/router.py`, `server/context.py`)**：全部演员头像字段统一经 `public_image_url()` 签名输出；`MediaSlimmerService` 保护并刷新 `actors.avatar_path`；`repair_legacy_media_urls()` 接入只读 `legacy_resources_dir` 多核恢复缺失本地演员头像与封面至 WebP；`query_builder.py` 与 `get_catalog_item` 对仅含 `fanart_path` 的影片自动回退展示封面；`/api/v1/media/asset`、`/api/v1/media/thumb/{id}` 与 `public_image_url` 增加 `.jpg`→`.webp` 透明兜底。

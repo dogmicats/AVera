@@ -147,6 +147,11 @@
     if (panel) panel.classList.remove("hidden");
     if (target === "backup" && currentRole === "admin") {
       loadBackupPanel();
+    } else if (target === "catalog") {
+      loadCollections();
+      loadCatalog();
+    } else if (target === "libraries" && currentRole === "admin") {
+      loadLibraries();
     } else if (target === "scraper" && currentRole === "admin") {
       loadScraperPanel();
     } else if (target === "quality" && currentRole === "admin") {
@@ -196,7 +201,7 @@
       $("btn-toggle-add-lib").classList.add("hidden");
       $("lib-admin-box").classList.add("hidden");
       document.querySelectorAll('.tab[data-admin="1"]').forEach((t) => t.classList.add("hidden"));
-      switchTab("libraries");
+      switchTab("catalog");
     } else {
       banner.classList.add("hidden");
       $("btn-toggle-add-lib").classList.remove("hidden");
@@ -208,6 +213,7 @@
       loadBackupPanel();
     }
     loadLibraries();
+    loadCollections();
     loadCatalog();
     loadPathMappings();
   }
@@ -257,7 +263,7 @@
       if (hashMatch) {
         const qVal = decodeURIComponent(hashMatch[1]);
         if (qVal && $("cat-search")) {
-          switchTab("libraries");
+          switchTab("catalog");
           $("cat-search").value = qVal;
           loadCatalog();
         }
@@ -459,12 +465,12 @@
         const sres = await api(`/libraries/${encodeURIComponent(slug)}/scan`, { method: "POST" });
         const summaryTxt =
           syncMode === "memory_only"
-            ? `✓ 已将 Emby 收藏（${sres.favorites_imported || 0}）与观影记录（${sres.history_imported || 0}）精准合并到已有 ${sres.matched_existing || 0} 部影片（零重复媒体库）！`
-            : `✓ 已同步 ${sres.items_synced || 0} 部影片、收藏 ${sres.favorites_imported || 0} 条、观影进度 ${sres.history_imported || 0} 条（本地同文件去重 ${sres.sources_deduped_local || 0} 份 · 过滤非 JAV ${sres.filtered_non_jav || 0} 部）！`;
+            ? `✓ 已将 Emby 收藏（${sres.favorites_imported || 0}）、观影进度（${sres.history_imported || 0}）与缺失元数据（${sres.metadata_enriched || 0} 部）精准合并到已有 ${sres.matched_existing || 0} 部作品档案（零重复媒体库）！`
+            : `✓ 已同步 ${sres.items_synced || 0} 部作品、收藏 ${sres.favorites_imported || 0} 条、观影进度 ${sres.history_imported || 0} 条（本地同文件去重 ${sres.sources_deduped_local || 0} 份 · 过滤非 JAV ${sres.filtered_non_jav || 0} 部）！`;
         setStatus("ob-emby-msg", summaryTxt, false);
         await loadLibraries();
         await loadCatalog();
-        switchTab("libraries");
+        switchTab("catalog");
       } catch (err) {
         setStatus("ob-emby-msg", `接入失败：${err.message}`, true);
       } finally {
@@ -506,7 +512,7 @@
         );
         await loadLibraries();
         await loadCatalog();
-        switchTab("libraries");
+        switchTab("catalog");
       } catch (err) {
         setStatus("ob-nfo-msg", `接入失败：${err.message}`, true);
       } finally {
@@ -525,7 +531,7 @@
   });
 
   $("btn-mig-go-lib").addEventListener("click", () => {
-    switchTab("libraries");
+    switchTab("catalog");
     loadCatalog();
   });
 
@@ -1872,16 +1878,83 @@
   }
 
   let catLoadSeq = 0;
+  let activeCollectionId = 0;
+  let activeCollectionName = "";
+
+  async function loadCollections() {
+    const bar = $("cat-collections-bar");
+    if (!bar) return;
+    try {
+      const res = await api("/collections");
+      const items = res.items || [];
+      bar.textContent = "";
+
+      const allChip = document.createElement("button");
+      allChip.type = "button";
+      allChip.className = `chip clickable${activeCollectionId === 0 ? " active-coll" : ""}`;
+      allChip.textContent = "全部作品档案";
+      allChip.addEventListener("click", () => {
+        activeCollectionId = 0;
+        activeCollectionName = "";
+        loadCollections();
+        loadCatalog();
+      });
+      bar.appendChild(allChip);
+
+      for (const c of items) {
+        const cid = Number(c.id || 0);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `chip clickable${activeCollectionId === cid ? " active-coll" : ""}`;
+        btn.textContent = `${c.name}（${c.count || 0}）`;
+        btn.addEventListener("click", () => {
+          activeCollectionId = cid;
+          activeCollectionName = c.name || "";
+          loadCollections();
+          loadCatalog();
+        });
+        bar.appendChild(btn);
+      }
+    } catch {}
+  }
+
+  const btnCollCreate = $("btn-coll-create");
+  if (btnCollCreate) {
+    btnCollCreate.addEventListener("click", async () => {
+      const inp = $("coll-new-name");
+      const name = inp ? inp.value.trim() : "";
+      if (!name) return;
+      try {
+        await api("/collections", { method: "POST", body: JSON.stringify({ name }) });
+        if (inp) inp.value = "";
+        await loadCollections();
+      } catch (err) {
+        showNotice("live-scrape-msg", `新建片单失败：${err.message}`, true);
+      }
+    });
+  }
+
+  const btnCatGotoLibs = $("btn-cat-goto-libs");
+  if (btnCatGotoLibs) btnCatGotoLibs.addEventListener("click", () => switchTab("libraries"));
+  const btnCatRefresh = $("btn-cat-refresh");
+  if (btnCatRefresh) {
+    btnCatRefresh.addEventListener("click", () => {
+      loadCollections();
+      loadCatalog();
+    });
+  }
 
   async function loadCatalog() {
     const seq = ++catLoadSeq;
     const grid = $("cat-grid");
     const q = encodeURIComponent($("cat-search").value.trim());
     const actorParam = activeActorFilter ? `&actor=${encodeURIComponent(activeActorFilter)}` : "";
+    const collParam = activeCollectionId > 0 ? `&collection_id=${activeCollectionId}` : "";
     const fStrip = $("cat-filter-strip");
     fStrip.textContent = "";
+    const hasFilter = Boolean(activeActorFilter || activeCollectionId > 0);
+    fStrip.classList.toggle("hidden", !hasFilter);
     if (activeActorFilter) {
-      fStrip.classList.remove("hidden");
       const ch = document.createElement("span");
       ch.className = "chip clickable";
       ch.textContent = `当前筛选演员：${activeActorFilter}  ✕`;
@@ -1890,11 +1963,21 @@
         loadCatalog();
       });
       fStrip.appendChild(ch);
-    } else {
-      fStrip.classList.add("hidden");
+    }
+    if (activeCollectionId > 0) {
+      const ch2 = document.createElement("span");
+      ch2.className = "chip clickable";
+      ch2.textContent = `当前片单：${activeCollectionName || `#${activeCollectionId}`}  ✕`;
+      ch2.addEventListener("click", () => {
+        activeCollectionId = 0;
+        activeCollectionName = "";
+        loadCollections();
+        loadCatalog();
+      });
+      fStrip.appendChild(ch2);
     }
     try {
-      const res = await api(`/catalog/items?limit=60&q=${q}${actorParam}`);
+      const res = await api(`/catalog/items?limit=60&q=${q}${actorParam}${collParam}`);
       if (seq !== catLoadSeq) return;
       grid.textContent = "";
       lastCatalogItems = res.items || [];
@@ -1905,9 +1988,11 @@
       if (!(res.items || []).length) {
         const empty = document.createElement("div");
         empty.className = "empty-state";
-        empty.textContent = $("cat-search").value.trim()
-          ? "没有找到匹配影片，请尝试换个关键词或编号。"
-          : "片库暂时是空的：点右上角「+ 接入新片源」，或切到「从旧版搬家」一键导入即可看到影片。";
+        empty.textContent = activeCollectionId > 0
+          ? "这个片单里暂时还没有影片。"
+          : $("cat-search").value.trim()
+            ? "没有找到匹配影片，请尝试换个关键词或编号。"
+            : "片库暂时是空的：切到「媒体库」添加本地/网盘/Emby 媒体库，或切到「搬家与上手」一键导入即可看到影片。";
         grid.appendChild(empty);
       }
     } catch (err) {

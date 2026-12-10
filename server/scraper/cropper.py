@@ -166,6 +166,7 @@ def smart_crop_poster(
     dst_dir: Path,
     *,
     aspect_ratio: float = TARGET_POSTER_ASPECT,
+    filename_prefix: str = "",
 ) -> dict[str, object]:
     """Crop a landscape cover image into a portrait 2:3 poster centered on the detected face."""
     src = Path(src_path)
@@ -174,7 +175,21 @@ def smart_crop_poster(
 
     dst_dir.mkdir(parents=True, exist_ok=True)
     sig = hashlib.sha256(f"{src.resolve()}|{src.stat().st_size}".encode("utf-8")).hexdigest()[:16]
-    out_path = dst_dir / f"v{POSTER_CROP_VERSION}_poster_{sig}.webp"
+    prefix = filename_prefix or f"v{POSTER_CROP_VERSION}_poster_"
+    out_path = dst_dir / f"{prefix}{sig}.webp"
+    if out_path.is_file() and out_path.stat().st_size > 200:
+        with Image.open(out_path) as existing_im:
+            ew, eh = existing_im.size
+        return {
+            "ok": True,
+            "output_path": str(out_path),
+            "crop_version": POSTER_CROP_VERSION,
+            "detector": "cached",
+            "subject_center_x": 0.5,
+            "crop_box": [0, 0, ew, eh],
+            "width": ew,
+            "height": eh,
+        }
 
     with Image.open(src) as img:
         w, h = img.size

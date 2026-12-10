@@ -1791,17 +1791,21 @@ def build_v1_router() -> APIRouter:
             row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Item not found")
-        candidates = [str(row["poster_path"] or "").strip(), str(row["fanart_path"] or "").strip()]
-        candidates = [c for c in dict.fromkeys(candidates) if c]
+        raw_poster = str(row["poster_path"] or "").strip()
+        raw_fanart = str(row["fanart_path"] or "").strip()
+        candidates = [(raw_poster, False), (raw_fanart, True)]
+        candidates = [(c, is_fb) for c, is_fb in candidates if c]
         if not candidates:
             raise HTTPException(status_code=404, detail="No poster image available")
         img_path: Path | None = None
+        used_fanart_fallback = False
         last_403 = False
-        for raw_img in candidates:
+        for raw_img, is_fb in candidates:
             if raw_img.startswith(("http://", "https://")):
                 cached = _fetch_remote_poster_to_cache(raw_img, ctx)
                 if cached is not None and cached.is_file():
                     img_path = cached
+                    used_fanart_fallback = is_fb
                     break
             else:
                 cand_p = ctx.resolve_local_media_path(raw_img)
@@ -1814,11 +1818,27 @@ def build_v1_router() -> APIRouter:
                     continue
                 if cand_p.is_file():
                     img_path = cand_p
+                    used_fanart_fallback = is_fb
                     break
         if img_path is None:
             if last_403:
                 raise HTTPException(status_code=403, detail="Image path outside allowed media/assets roots or unsupported type")
             raise HTTPException(status_code=404, detail="Poster image file not found")
+        # Temporary vertical smart-crop when displaying landscape fanart in vertical poster slots (thumb_sm / thumb_md)
+        if used_fanart_fallback and tier in ("thumb_sm", "thumb_md"):
+            try:
+                from server.scraper.cropper import smart_crop_poster
+
+                cres = smart_crop_poster(
+                    img_path,
+                    ctx.settings.assets_dir / "posters",
+                    filename_prefix="v3_temp_poster_",
+                )
+                cropped_p = Path(str(cres.get("output_path") or ""))
+                if cropped_p.is_file():
+                    img_path = cropped_p
+            except Exception:
+                pass
         rendered = ctx.thumbs.get_or_create(img_path, tier=tier)
         if v == THUMB_ASSET_VERSION and request.headers.get("if-none-match") == rendered.etag:
             return Response(status_code=304, headers={"ETag": rendered.etag, "Cache-Control": "private, max-age=86400"})

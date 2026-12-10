@@ -493,21 +493,25 @@ class CaretakerService:
             proxy_router = getattr(self, "proxy_router", None)
             with self.db.catalog_db() as cconn:
                 rows = cconn.execute(
-                    "SELECT id, canonical_key, poster_path, fanart_path, locked_fields_json FROM catalog_items "
-                    "WHERE id > ? ORDER BY CASE WHEN poster_path = '' OR poster_path LIKE 'http%' THEN 0 ELSE 1 END, id ASC LIMIT ?",
+                    "SELECT id, canonical_key, poster_path, fanart_path, locked_fields_json, is_non_standard FROM catalog_items "
+                    "WHERE id > ? ORDER BY CASE WHEN poster_path = '' OR poster_path LIKE '%v3_temp_poster_%' OR poster_path LIKE 'http%' THEN 0 ELSE 1 END, id ASC LIMIT ?",
                     (cursor, batch_size),
                 ).fetchall()
                 if not rows and cursor > 0:
                     cursor = 0
                     rows = cconn.execute(
-                        "SELECT id, canonical_key, poster_path, fanart_path, locked_fields_json FROM catalog_items "
-                        "ORDER BY CASE WHEN poster_path = '' OR poster_path LIKE 'http%' THEN 0 ELSE 1 END, id ASC LIMIT ?",
+                        "SELECT id, canonical_key, poster_path, fanart_path, locked_fields_json, is_non_standard FROM catalog_items "
+                        "ORDER BY CASE WHEN poster_path = '' OR poster_path LIKE '%v3_temp_poster_%' OR poster_path LIKE 'http%' THEN 0 ELSE 1 END, id ASC LIMIT ?",
                         (batch_size,),
                     ).fetchall()
             next_cursor = max((int(r["id"]) for r in rows), default=0)
             local_ok = 0
             polished_n = 0
+            scraped_official_n = 0
+            temp_cropped_n = 0
             needs_polish = 0
+            scraper_attempts = 0
+            max_scraper_attempts = 6
             for r in rows:
                 ck = str(r["canonical_key"])
                 p = str(r["poster_path"] or "").strip()
@@ -517,15 +521,76 @@ class CaretakerService:
                     if p:
                         local_ok += 1
                     continue
-                if p and not p.startswith(("http://", "https://")) and Path(p).is_file() and "v3_poster_" in Path(p).name:
+                is_temp_crop = "v3_temp_poster_" in Path(p).name if p else False
+                if p and not is_temp_crop and not p.startswith(("http://", "https://")) and Path(p).is_file() and (
+                    "v3_poster_" in Path(p).name or "v3_official_poster_" in Path(p).name
+                ):
                     local_ok += 1
                     continue
-                # Try cropping local poster/fanart OR downloading remote poster to local v3 crop
+
+                # Step A: If missing vertical poster OR currently using a temporary fanart crop, try AVera's own
+                # scraper first to backfill an official vertical poster (gentle batch cap)!
+                if (not p or is_temp_crop) and not int(r["is_non_standard"] or 0) and self.scraper is not None and scraper_attempts < max_scraper_attempts:
+                    scraper_attempts += 1
+                    try:
+                        sres = self.scraper.scrape_number(ck, use_cache=True, persist=False)
+                        off_url = str((sres.get("merged") or {}).get("poster_url") or "").strip() if sres.get("ok") else ""
+                        if off_url and off_url.startswith(("http://", "https://")):
+                            import httpx as _httpx
+                            from server.media.media_optimizer import WEBP_MAX_EDGE, WEBP_QUALITY, transcode_image_to_webp
+
+                            kw_s: dict[str, Any] = {"timeout": 10.0, "follow_redirects": True}
+                            if proxy_router is not None:
+                                _ch, px = proxy_router.resolve(off_url, channel="scraper_proxy")
+                                if px:
+                                    kw_s["proxy"] = px
+                            with _httpx.Client(**kw_s) as hc:
+                                resp = hc.get(off_url, headers={"User-Agent": "AVera/1.0"})
+                                if resp.status_code == 200 and len(resp.content) >= 512:
+                                    tmp_off = posters_dir / f"raw_off_{ck}.jpg"
+                                    tmp_off.write_bytes(resp.content)
+                                    try:
+                                        from PIL import Image as _PilImg
+
+                                        with _PilImg.open(tmp_off) as im_chk:
+                                            iw, ih = im_chk.size
+                                        if ih > iw:
+                                            # True official portrait poster -> save directly as lossless WebP!
+                                            dst_off = posters_dir / f"v3_official_poster_{ck}.webp"
+                                            ok_w, final_p, _o, _n = transcode_image_to_webp(
+                                                tmp_off, dst_off, max_edge=WEBP_MAX_EDGE, quality=WEBP_QUALITY
+                                            )
+                                            out_off = str(final_p) if ok_w and final_p.is_file() else ""
+                                        else:
+                                            cres_o = smart_crop_poster(tmp_off, posters_dir)
+                                            out_off = str(cres_o.get("output_path") or "")
+                                        if out_off and Path(out_off).is_file():
+                                            with self.db.catalog_db() as cconn:
+                                                cconn.execute(
+                                                    "UPDATE catalog_items SET poster_path = ?, updated_at = ? WHERE id = ?",
+                                                    (out_off, utc_now_iso(), int(r["id"])),
+                                                )
+                                            scraped_official_n += 1
+                                            polished_n += 1
+                                            local_ok += 1
+                                            details.append({"canonical_key": ck, "action": "official_poster_backfilled", "poster_path": Path(out_off).name})
+                                            continue
+                                    finally:
+                                        tmp_off.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+                # Step B: Temporary smart-crop fallback from local/remote fanart (marked v3_temp_poster_ when poster was empty
+                # so future scraper runs continue trying to upgrade it to an official vertical poster!)
                 src_file: Path | None = None
                 temp_dl: Path | None = None
-                cand_local = Path(p) if (p and not p.startswith(("http://", "https://"))) else (
+                cand_local = Path(p) if (p and not is_temp_crop and not p.startswith(("http://", "https://"))) else (
                     Path(fanart) if (fanart and not fanart.startswith(("http://", "https://"))) else None
                 )
+                if cand_local is not None and not cand_local.is_file() and cand_local.suffix.lower() in (".jpg", ".jpeg", ".png"):
+                    wp_c = cand_local.with_suffix(".webp")
+                    if wp_c.is_file():
+                        cand_local = wp_c
                 if cand_local is not None and cand_local.is_file():
                     src_file = cand_local
                 else:
@@ -549,7 +614,8 @@ class CaretakerService:
                             src_file = None
                 if src_file is not None and src_file.is_file():
                     try:
-                        cres = smart_crop_poster(src_file, posters_dir)
+                        use_temp_prefix = "v3_temp_poster_" if (not p or is_temp_crop) else ""
+                        cres = smart_crop_poster(src_file, posters_dir, filename_prefix=use_temp_prefix)
                         out_p = str(cres.get("output_path") or "")
                         if out_p and Path(out_p).is_file():
                             with self.db.catalog_db() as cconn:
@@ -558,8 +624,14 @@ class CaretakerService:
                                     (out_p, utc_now_iso(), int(r["id"])),
                                 )
                             polished_n += 1
+                            if use_temp_prefix:
+                                temp_cropped_n += 1
                             local_ok += 1
-                            details.append({"canonical_key": ck, "action": "v3_cropped", "poster_path": Path(out_p).name})
+                            details.append({
+                                "canonical_key": ck,
+                                "action": "temp_fanart_crop" if use_temp_prefix else "v3_cropped",
+                                "poster_path": Path(out_p).name,
+                            })
                             continue
                     except Exception:
                         pass
@@ -572,8 +644,15 @@ class CaretakerService:
                     needs_polish += 1
                     details.append({"canonical_key": ck, "status": "missing_local_crop"})
             affected = polished_n
-            summary = f"本批巡检 {len(rows)} 部：新精修落盘 {polished_n} 张 · 已就绪本地海报 {local_ok} 张 · 待补 {needs_polish} 张"
-            stats = {"polished": polished_n, "local_ok": local_ok, "needs_polish": needs_polish, "cursor_id": next_cursor}
+            summary = f"本批巡检 {len(rows)} 部：刮削补官方竖版 {scraped_official_n} 张 · 临时横图裁剪 {temp_cropped_n} 张 · 本地就绪 {local_ok} 张 · 待补 {needs_polish} 张"
+            stats = {
+                "polished": polished_n,
+                "scraped_official": scraped_official_n,
+                "temp_cropped": temp_cropped_n,
+                "local_ok": local_ok,
+                "needs_polish": needs_polish,
+                "cursor_id": next_cursor,
+            }
 
         elif job_id == "actor_dedupe":
             cands = self.scan_actor_dedupe_candidates()

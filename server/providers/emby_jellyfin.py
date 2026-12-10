@@ -226,6 +226,7 @@ class EmbyJellyfinProvider:
         filtered_non_jav = 0
         matched_existing = 0
         unmatched_memory_only = 0
+        metadata_enriched = 0
         favs_imported = 0
         hist_imported = 0
         ratings_imported = 0
@@ -301,6 +302,40 @@ class EmbyJellyfinProvider:
                         continue
                     matched_existing += 1
                     target_ck = matched_ck
+                    # Non-destructively backfill ONLY missing metadata fields from Emby (never overwrites existing or locked fields!)
+                    cur_item = cconn.execute(
+                        "SELECT plot, studio, release_date, tags_json, scores_json, locked_fields_json "
+                        "FROM catalog_items WHERE id = ?",
+                        (matched_iid,),
+                    ).fetchone()
+                    if cur_item:
+                        import json as _json
+
+                        locks = set(_json.loads(cur_item["locked_fields_json"] or "[]"))
+                        upd_m: dict[str, Any] = {}
+                        emby_plot = str(it.get("Overview") or "").strip()
+                        if emby_plot and not str(cur_item["plot"] or "").strip() and "plot" not in locks:
+                            upd_m["plot"] = emby_plot
+                        emby_studios = [s.get("Name", "") for s in (it.get("Studios") or []) if isinstance(s, dict) and s.get("Name")]
+                        if emby_studios and not str(cur_item["studio"] or "").strip() and "studio" not in locks:
+                            upd_m["studio"] = emby_studios[0]
+                        emby_rel = str(it.get("PremiereDate") or "")[:10]
+                        if emby_rel and not str(cur_item["release_date"] or "").strip() and "release_date" not in locks:
+                            upd_m["release_date"] = emby_rel
+                        if tags and "tags" not in locks:
+                            cur_tags = _json.loads(cur_item["tags_json"] or "[]")
+                            if not cur_tags:
+                                upd_m["tags_json"] = _json.dumps(tags, ensure_ascii=False)
+                        if it.get("CommunityRating"):
+                            cur_scores = _json.loads(cur_item["scores_json"] or "{}")
+                            if provider_name not in cur_scores:
+                                cur_scores[provider_name] = round(float(it["CommunityRating"]), 2)
+                                upd_m["scores_json"] = _json.dumps(cur_scores, ensure_ascii=False)
+                        if upd_m:
+                            upd_m["updated_at"] = now
+                            set_s = ", ".join(f"{k} = ?" for k in upd_m)
+                            cconn.execute(f"UPDATE catalog_items SET {set_s} WHERE id = ?", (*upd_m.values(), matched_iid))
+                            metadata_enriched += 1
                 else:
                     actors = [
                         p.get("Name", "").strip()
@@ -417,6 +452,7 @@ class EmbyJellyfinProvider:
             "items_synced": items_synced,
             "matched_existing": matched_existing,
             "unmatched_memory_only": unmatched_memory_only,
+            "metadata_enriched": metadata_enriched,
             "sources_deduped_local": sources_deduped_local,
             "filtered_non_jav": filtered_non_jav,
             "favorites_imported": favs_imported,
