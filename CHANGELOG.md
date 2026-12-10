@@ -3,9 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-10 19:00
+## [0.3.5-m3.5.1] - 2026-12-10 19:06
 
-> 影响前序版本：① 搬家向导任务状态由纯内存升级为 SQLite 持久化状态机（`app_settings.migration_job_state`）——无论刷新网页、切换标签页、多标签重入还是服务/容器重启，任务进度、4 阶段清单与最终对账报告都不会丢失；若任务在服务重启时中断，启动自动标记为 `interrupted` 并提供一键断点续传（`POST /api/v1/migration/resume`）与安全暂停（`POST /api/v1/migration/cancel`）；② 磁盘资源搬运改为原子临时文件替换（`.avera.tmp` → `os.replace`）+ 精确大小比对防半截损坏文件跳过，对 256 分片十万级 `amane-resources` 目录启用 4 线程并行 I/O、真实分片线性进度/速率/ETA，并提供 `include_resources`（完整搬运 vs 极速跳过大体积缩略图缓存）选项；③ 搬家第一步干跑预检（`POST /api/v1/migration/dry-run`）改用 0.45 秒 / 2000 文件有界快速采样且 `amane.db` 单次只读打开（真机实测从数分钟降至几秒完成）。
+> 影响前序版本：① 按 `docs/DESIGN_CLIENTS_PARITY.md §4.2.1` 第 1 条清理默认环境模板 `deploy/.env.example`，将 `AVERA_ADMIN_PASSWORD` 改为默认注释留空，并在 `AuthService.ensure_initial_admin()` 拦截明显占位符密码（如 `<SET_YOUR_PASSWORD>`、`<...>`、`changeme` 等），防止复制模板忘改时误跳过首次引导建号；② 搬家向导任务状态由纯内存升级为 SQLite 持久化状态机（`app_settings.migration_job_state`）——无论刷新网页、切换标签页、多标签重入还是服务/容器重启，任务进度、4 阶段清单与最终对账报告都不会丢失；若任务在服务重启时中断，启动自动标记为 `interrupted` 并提供一键断点续传（`POST /api/v1/migration/resume`）与安全暂停（`POST /api/v1/migration/cancel`）；③ 磁盘资源搬运改为原子临时文件替换（`.avera.tmp` → `os.replace`）+ 精确大小比对防半截损坏文件跳过，对 256 分片十万级 `amane-resources` 目录启用 4 线程并行 I/O、真实分片线性进度/速率/ETA，并提供 `include_resources`（完整搬运 vs 极速跳过大体积缩略图缓存）选项；④ 搬家第一步干跑预检（`POST /api/v1/migration/dry-run`）改用 0.45 秒 / 2000 文件有界快速采样且 `amane.db` 单次只读打开（真机实测从数分钟降至几秒完成）。
+
+### Fixed (首次启动引导防占位符密码绕过)
+- **清理 `.env.example` 与占位符密码拦截 (`deploy/.env.example`, `server/auth.py`, `tests/test_multi_user_rbac.py`)**：注释掉默认生效的 `AVERA_ADMIN_PASSWORD=<SET_YOUR_PASSWORD>` 并说明默认由首次打开界面引导创建首位管理员；`AuthService.ensure_initial_admin()` 忽略 `<...>` 尖括号占位符、常见模板词（`set_your_password`/`your_password`/`changeme` 等）与短于 6 位的值，并新增回归单测验证真实强密码仍支持无人值守初始化且永久锁死 `/api/v1/auth/setup`。
 
 ### Fixed & Added (搬家任务防刷新丢失、断点续传、分片并行搬运与安全暂停)
 - **SQLite 持久化状态机、重启自动恢复与安全暂停/续传 (`server/db/migrate_v3.py`, `server/providers/legacy_amane.py`, `server/api/v1/router.py`)**：

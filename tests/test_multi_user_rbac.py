@@ -558,3 +558,31 @@ def test_concurrent_sessions_self_service_and_admin_session_kick(tmp_path: Path)
         assert r_rst.status_code == 200
         assert client.get("/api/v1/auth/me", headers=h3).status_code == 401
         assert _login_bearer(client, "charlie", "AdminResetPass3!", "AfterReset")[0] == 200
+
+
+def test_initial_admin_ignores_placeholder_passwords(tmp_path: Path) -> None:
+    """DESIGN_CLIENTS_PARITY.md §4.2.1(1): placeholder AVERA_ADMIN_PASSWORD must never auto-create admin or skip setup wizard."""
+    for bad_pw in ("", "   ", "<SET_YOUR_PASSWORD>", "<YOUR_ADMIN_PASS>", "changeme", "short"):
+        sub = tmp_path / f"case_{abs(hash(bad_pw))}"
+        settings = _make_settings(sub)
+        settings.admin_password_init = bad_pw
+        app = create_app(settings)
+        with TestClient(app) as client:
+            st = client.get("/api/v1/auth/status").json()
+            assert st["setup_required"] is True, f"Placeholder {bad_pw!r} should NOT auto-create admin"
+            assert client.get("/api/v1/capabilities").json()["setup_required"] is True
+
+    # A genuine unattended-deploy password (>= 6 chars, non-placeholder) still bootstraps admin and locks /auth/setup
+    real_sub = tmp_path / "case_real"
+    real_settings = _make_settings(real_sub)
+    real_settings.admin_password_init = "RealStrongPassword9!"
+    app_real = create_app(real_settings)
+    with TestClient(app_real) as client_real:
+        assert client_real.get("/api/v1/auth/status").json()["setup_required"] is False
+        assert client_real.post(
+            "/api/v1/auth/setup",
+            json={"username": "hijack", "password": "HijackPassword1!"},
+        ).status_code == 409
+        code, _ = _login_bearer(client_real, "admin", "RealStrongPassword9!")
+        assert code == 200
+

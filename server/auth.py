@@ -267,8 +267,25 @@ class AuthService:
             row = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()
             return int(row["n"]) > 0
 
+    @staticmethod
+    def _is_placeholder_password(password: str) -> bool:
+        raw = (password or "").strip()
+        if len(raw) < 6:
+            return True
+        if raw.startswith("<") and raw.endswith(">"):
+            return True
+        low = raw.lower()
+        return low in {
+            "set_your_password",
+            "your_password",
+            "change_me",
+            "changeme",
+            "replace_me",
+            "placeholder",
+        }
+
     def ensure_initial_admin(self, password: str) -> bool:
-        if not password or self.has_any_user():
+        if self._is_placeholder_password(password) or self.has_any_user():
             return False
         self.create_user("admin", password, role="admin")
         return True
