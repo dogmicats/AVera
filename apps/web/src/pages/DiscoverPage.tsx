@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -7,18 +7,19 @@ import {
   BookOpen,
   ChevronRight,
   Clapperboard,
-  Dices,
+  Clock,
+  Compass,
   Flame,
   FolderPlus,
   Hash,
   Heart,
   Image as ImageIcon,
-  Info,
   Layers,
   Play,
   Plus,
   RefreshCw,
   Search,
+  SkipForward,
   Sparkles,
   Trash2,
   X,
@@ -43,8 +44,11 @@ import {
   fetchStillsGacha,
   fetchVisualChannels,
   fetchVisualChannelStills,
+  toggleFavorite,
   toggleLikeStill,
+  toggleWatchLater,
 } from '@/api/client';
+import { fetchTopFacetSuggestions, fetchVirtualFacets } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
 import {
@@ -73,12 +77,12 @@ const VIEW_TITLES: Record<Exclude<DiscoverView, 'hub'>, string> = {
   plot: '剧情桥段',
   analyzed: '已拆解影片',
   gallery: '视觉画廊',
-  gacha: '剧照抽卡',
+  gacha: '沉浸剧照抽卡',
   clips: '高光片段墙',
   prefix: '番号前缀字典',
   series_by_tag: '按标签找系列',
   swipe: '划卡盲盒',
-  self_facet: '自建分类',
+  self_facet: '自建虚拟分类',
 };
 
 const VALID_VIEWS = new Set<string>([
@@ -107,9 +111,11 @@ export const DiscoverPage: React.FC = () => {
   const [activePlotTagId, setActivePlotTagId] = useState<number>(() => Number(searchParams.get('tag') || 0));
   const [activeChannelId, setActiveChannelId] = useState<number>(0);
   const [gachaSeed, setGachaSeed] = useState(0);
-  const [heroIdx, setHeroIdx] = useState(0);
-  const [heroShuffleSeed, setHeroShuffleSeed] = useState(0);
-  const [diceSpinning, setDiceSpinning] = useState(false);
+  const [miniSwipeIdx, setMiniSwipeIdx] = useState(0);
+
+  const chapter1Ref = useRef<HTMLElement | null>(null);
+  const chapter2Ref = useRef<HTMLElement | null>(null);
+  const chapter3Ref = useRef<HTMLElement | null>(null);
 
   const [similarModal, setSimilarModal] = useState<{ source: StillItem; items: StillItem[]; loading: boolean } | null>(null);
   const [newChannelOpen, setNewChannelOpen] = useState(false);
@@ -136,16 +142,16 @@ export const DiscoverPage: React.FC = () => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // --- 数据源：大厅与子视图共享缓存，零重复请求 ---
+  // --- 数据源：大厅与子视图共享缓存 ---
   const { data: randomBrowse } = useQuery({
-    queryKey: ['discover-random-pool', heroShuffleSeed],
-    queryFn: () => fetchBrowse({ sort: 'random', limit: 24 }),
+    queryKey: ['discover-random-pool'],
+    queryFn: () => fetchBrowse({ sort: 'random', limit: 36 }),
     enabled: view === 'hub',
   });
 
   const { data: gachaStills = [], isFetching: gachaLoading } = useQuery({
     queryKey: ['stills-gacha', gachaSeed],
-    queryFn: () => fetchStillsGacha(view === 'gacha' ? 36 : 16),
+    queryFn: () => fetchStillsGacha(view === 'gacha' ? 36 : 18),
     enabled: view === 'hub' || view === 'gacha',
   });
 
@@ -179,20 +185,34 @@ export const DiscoverPage: React.FC = () => {
     enabled: view === 'hub' || view === 'clips',
   });
 
-  // 灵感聚焦池：优先带高质量横图/封面的随机佳作
-  const inspirationPool: MediaItem[] = useMemo(() => {
+  const { data: topTags = [] } = useQuery({
+    queryKey: ['discover-hub-top-tags'],
+    queryFn: () => fetchTopFacetSuggestions('tag', '', 6),
+    enabled: view === 'hub' && !transport.isDemoMode(),
+  });
+
+  const { data: virtualFacets = [] } = useQuery({
+    queryKey: ['v1-virtual-facets'],
+    queryFn: fetchVirtualFacets,
+    enabled: view === 'hub' && !transport.isDemoMode(),
+  });
+
+  const catalogPool: MediaItem[] = useMemo(() => {
     const items = randomBrowse?.items ?? [];
     const withArt = items.filter((m) => Boolean(m.fanart || m.poster));
     return withArt.length > 0 ? withArt : items;
   }, [randomBrowse]);
 
-  const activeHero: MediaItem | undefined =
-    inspirationPool[heroIdx % Math.max(1, inspirationPool.length)];
+  // 实时迷你划卡盲盒卡片
+  const swipeCard: MediaItem | undefined =
+    catalogPool[miniSwipeIdx % Math.max(1, catalogPool.length)];
+  const nextSwipeCard: MediaItem | undefined =
+    catalogPool[(miniSwipeIdx + 1) % Math.max(1, catalogPool.length)];
 
-  // 剧照拼图与一眼心动画廊源（无 extrafanart 时自动用库内高清剧照/横图优雅兜底）
-  const visualMosaicPool: StillItem[] = useMemo(() => {
+  // 纯图剧照池（无 extrafanart 时自动用库内横图/海报优雅兜底，零黑框）
+  const contactSheetStills: StillItem[] = useMemo(() => {
     if (gachaStills.length > 0) return gachaStills;
-    return inspirationPool
+    return catalogPool
       .filter((m) => Boolean(m.fanart || m.poster))
       .map((m) => ({
         url: (m.fanart || m.poster)!,
@@ -202,20 +222,42 @@ export const DiscoverPage: React.FC = () => {
         liked: Boolean(m.favorite),
         actors: m.actors,
       }));
-  }, [gachaStills, inspirationPool]);
+  }, [gachaStills, catalogPool]);
+
+  // 从库内真实片源提取 Top 番号前缀（用于「番号前缀字典」视觉卡片）
+  const topPrefixes = useMemo(() => {
+    const map = new Map<string, { prefix: string; count: number; art?: string }>();
+    for (const it of catalogPool) {
+      const m = (it.number || '').toUpperCase().match(/^([A-Z]{2,8})[-_\s]?\d/);
+      if (!m) continue;
+      const pfx = m[1];
+      const cur = map.get(pfx);
+      if (cur) {
+        cur.count += 1;
+      } else {
+        map.set(pfx, { prefix: pfx, count: 1, art: it.poster || it.fanart });
+      }
+    }
+    return [...map.values()].sort((a, b) => b.count - a.count).slice(0, 4);
+  }, [catalogPool]);
+
+  // 标签展示兜底（离线预览模式或空库也保持精致视觉）
+  const displayTopTags = useMemo(() => {
+    if (topTags.length > 0) return topTags.slice(0, 4).map((t) => t.name);
+    const freq = new Map<string, number>();
+    for (const it of catalogPool) {
+      for (const tg of it.tags || []) {
+        freq.set(tg, (freq.get(tg) || 0) + 1);
+      }
+    }
+    const derived = [...freq.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([name]) => name);
+    return derived.length > 0 ? derived : ['剧情', '中字', '高分', '单体'];
+  }, [topTags, catalogPool]);
 
   const visualChannels = channelsRes?.items ?? [];
-
-  const handleShuffleHero = () => {
-    setDiceSpinning(true);
-    window.setTimeout(() => setDiceSpinning(false), 420);
-    if (inspirationPool.length > 1 && heroIdx + 1 < Math.min(8, inspirationPool.length)) {
-      setHeroIdx((i) => i + 1);
-    } else {
-      setHeroIdx(0);
-      setHeroShuffleSeed((s) => s + 1);
-    }
-  };
 
   const openFindSimilar = async (still: StillItem) => {
     setSimilarModal({ source: still, items: [], loading: true });
@@ -227,414 +269,525 @@ export const DiscoverPage: React.FC = () => {
     }
   };
 
+  const scrollToRef = (ref: React.RefObject<HTMLElement | null>) => {
+    ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   return (
-    <div className="relative space-y-8 pb-10">
+    <div className="relative space-y-8 pb-12">
       <AmbientBackdrop
-        dominant={view === 'hub' ? activeHero?.palette?.dominant : undefined}
-        secondary={view === 'hub' ? activeHero?.palette?.secondary : undefined}
+        dominant={view === 'hub' ? swipeCard?.palette?.dominant : undefined}
+        secondary={view === 'hub' ? swipeCard?.palette?.secondary : undefined}
       />
 
       {/* ===================================================================
-       * Layer 0：发现大厅（映画级视觉策展 · 告别平铺胶囊罗列）
+       * Layer 0：发现 · 选片实验室（三章叙事引导 · 零首页Hero重复 · 全卡片视觉化）
        * =================================================================== */}
       {view === 'hub' ? (
-        <div className="space-y-9" data-testid="discover-editorial-hub">
-          {/* 顶部三联映画 Bento 视窗 */}
-          <section className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            {/* 左 7 列：此刻灵感 · 电影感主视窗 */}
-            <div className="lg:col-span-7 relative rounded-3xl overflow-hidden border border-[var(--stroke-hi)] min-h-[380px] md:min-h-[430px] flex flex-col justify-between shadow-[0_24px_64px_rgba(0,0,0,0.58)] group bg-[#120F18]">
-              {activeHero && (activeHero.fanart || activeHero.poster) ? (
-                <img
-                  key={activeHero.id}
-                  src={transport.resolveMediaUrl(activeHero.fanart || activeHero.poster)}
-                  alt={activeHero.title}
-                  className="absolute inset-0 w-full h-full object-cover transition-transform duration-700 group-hover:scale-[1.03]"
-                />
-              ) : (
-                <div
-                  className="absolute inset-0"
-                  style={{
-                    background:
-                      'radial-gradient(circle at 25% 25%, rgba(var(--accent-rgb), 0.34), transparent 58%), radial-gradient(circle at 80% 80%, rgba(var(--ink-rgb), 0.18), transparent 55%), #120F18',
-                  }}
-                />
-              )}
-              <div className="absolute inset-0 bg-gradient-to-r from-[#0B0B0F]/95 via-[#0B0B0F]/58 to-transparent" />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/30 to-transparent" />
+        <div className="space-y-10" data-testid="discover-editorial-hub">
+          {/* 顶部叙事引导头：一句话点明「想怎么选片，就怎么选片」 */}
+          <header className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pt-1">
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-[var(--ink)] uppercase">
+                <Compass className="w-3.5 h-3.5" /> 随心选片方式
+              </div>
+              <h1 className="text-2xl md:text-3xl font-bold text-white tracking-tight">
+                今晚，你想怎么挑片？
+              </h1>
+              <p className="text-xs md:text-[13px] text-[var(--text-dim)] max-w-2xl leading-relaxed">
+                不靠翻页硬找——你可以凭第一眼画面心动、像翻牌一样盲选、顺着光影氛围与一句台词入戏，或者按厂牌与标签交叉挖宝。
+              </p>
+            </div>
 
-              {/* 顶角灵感徽章 + 摇骰子换灵感 */}
-              <div className="relative z-10 p-5 md:p-6 flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/45 backdrop-blur-md border border-white/15 text-[11px] font-semibold text-[var(--ink)]">
-                  <Sparkles className="w-3.5 h-3.5" />
-                  {activeHero?.has_chapters
-                    ? '剧情精选 · 此刻灵感'
-                    : activeHero?.my_rating && activeHero.my_rating >= 5
-                      ? '五星私藏 · 此刻灵感'
-                      : '此刻灵感'}
-                </span>
-                <GlassCapsule size="sm" edgeLight onClick={handleShuffleHero}>
-                  <Dices className={`w-3.5 h-3.5 text-[var(--ink)] transition-transform duration-300 ${diceSpinning ? 'rotate-180' : ''}`} />
-                  换一个灵感
+            {/* 三章轻引导索引（帮用户一眼看懂全页脉络，点哪滚哪，绝非功能堆砌栏） */}
+            <nav className="flex flex-wrap items-center gap-1.5 shrink-0" aria-label="选片方式导览">
+              <button
+                type="button"
+                onClick={() => scrollToRef(chapter1Ref)}
+                className="px-3 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.11] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <span className="font-mono text-[10px] text-[var(--ink)]">01</span> 画面与直觉
+              </button>
+              <button
+                type="button"
+                onClick={() => scrollToRef(chapter2Ref)}
+                className="px-3 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.11] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <span className="font-mono text-[10px] text-[var(--ink)]">02</span> 氛围与台词
+              </button>
+              <button
+                type="button"
+                onClick={() => scrollToRef(chapter3Ref)}
+                className="px-3 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.11] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <span className="font-mono text-[10px] text-[var(--ink)]">03</span> 按线索挖宝
+              </button>
+            </nav>
+          </header>
+
+          {/* ===============================================================
+           * Chapter 01 · 凭第一眼画面与直觉（双核实时互动区 · 零重复首页 Hero）
+           * 左 7 列：6 格纯画面「剧照抽卡墙」实时可点可换
+           * 右 5 列：可直接在当前页翻牌的「划卡盲盒」立体叠卡
+           * =============================================================== */}
+          <section ref={chapter1Ref} className="grid grid-cols-1 lg:grid-cols-12 gap-5 scroll-mt-24">
+            {/* 左 7 列：沉浸剧照抽卡 · 实时 6 格纯图联系表 */}
+            <div className="lg:col-span-7 rounded-3xl glass-card edge-light p-4 md:p-5 flex flex-col justify-between gap-4 shadow-[0_24px_60px_rgba(0,0,0,0.48)]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-mono font-bold">
+                      01 · A
+                    </span>
+                    <h2 className="text-base font-bold text-white flex items-center gap-1.5">
+                      <ImageIcon className="w-4 h-4 text-[var(--ink)]" /> 凭第一眼画面挑片
+                    </h2>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-dim)] mt-0.5">
+                    隐藏番号与标题，只看剧照氛围——点中心动画面直接进详情
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <GlassCapsule size="sm" onClick={() => setGachaSeed((s) => s + 1)}>
+                    <RefreshCw className={`w-3.5 h-3.5 ${gachaLoading ? 'animate-spin' : ''}`} /> 换一墙
+                  </GlassCapsule>
+                  <PrimaryCta
+                    size="sm"
+                    data-testid="discover-portal-gacha"
+                    onClick={() => switchView('gacha')}
+                  >
+                    全屏抽卡墙 <ArrowUpRight className="w-3.5 h-3.5" />
+                  </PrimaryCta>
+                </div>
+              </div>
+
+              {/* 3x2 实时纯图剧照格 */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 flex-1">
+                {Array.from({ length: 6 }).map((_, idx) => {
+                  const s = contactSheetStills[idx];
+                  if (!s) {
+                    return (
+                      <div
+                        key={idx}
+                        onClick={() => switchView('gacha')}
+                        className="aspect-[16/11] rounded-2xl border border-white/[0.06] cursor-pointer"
+                        style={{
+                          background: `linear-gradient(135deg, rgba(var(--accent-rgb), ${0.12 + (idx % 3) * 0.05}), rgba(18,15,24,0.92))`,
+                        }}
+                      />
+                    );
+                  }
+                  return (
+                    <div
+                      key={`${s.url}-${idx}`}
+                      onClick={() => s.metadata_id && navigate(`/item/${s.metadata_id}`)}
+                      className="group relative aspect-[16/11] rounded-2xl overflow-hidden bg-[#1D1B24] cursor-pointer border border-white/[0.08] hover:border-[rgba(var(--ink-rgb),0.65)] transition-all"
+                    >
+                      <img
+                        src={transport.resolveMediaUrl(s.url)}
+                        alt=""
+                        loading="lazy"
+                        className="w-full h-full object-cover group-hover:scale-[1.06] transition-transform duration-500"
+                      />
+                      <div className="absolute top-2 right-2 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <button
+                          type="button"
+                          title="找类似画面"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void openFindSimilar(s);
+                          }}
+                          className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
+                        >
+                          <Search className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title="收藏剧照"
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            await toggleLikeStill(s.url, s.metadata_id, !s.liked);
+                            pushToast('剧照喜爱状态已更新', 'accent');
+                          }}
+                          className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
+                        >
+                          <Heart className={`w-3.5 h-3.5 ${s.liked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 右 5 列：实时可玩的「划卡盲盒」立体叠卡区 */}
+            <div className="lg:col-span-5 rounded-3xl glass-card edge-light p-4 md:p-5 flex flex-col justify-between gap-3.5 shadow-[0_24px_60px_rgba(0,0,0,0.48)] relative overflow-hidden">
+              <div
+                className="absolute -top-16 -right-16 w-56 h-56 rounded-full blur-3xl opacity-25 pointer-events-none"
+                style={{ backgroundColor: swipeCard?.palette?.dominant || 'var(--accent)' }}
+              />
+
+              <div className="relative z-10 flex items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-mono font-bold">
+                      01 · B
+                    </span>
+                    <h2 className="text-base font-bold text-white flex items-center gap-1.5">
+                      <Flame className="w-4 h-4 text-[var(--ink)]" /> 划卡盲盒
+                    </h2>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-dim)] mt-0.5">
+                    拿不定主意？直接在这里随手翻牌决定
+                  </p>
+                </div>
+                <GlassCapsule
+                  size="sm"
+                  data-testid="discover-portal-swipe"
+                  onClick={() => switchView('swipe')}
+                >
+                  全屏盲盒 <ArrowUpRight className="w-3.5 h-3.5" />
                 </GlassCapsule>
               </div>
 
-              {/* 底部电影信息与直达动作 */}
-              <div className="relative z-10 p-6 md:p-8 max-w-2xl space-y-3.5">
-                {activeHero ? (
-                  <>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] tabular-nums">
-                        {activeHero.number}
-                      </span>
-                      <MarkBadges
-                        marks={activeHero.marks}
-                        hasChapters={Boolean(activeHero.has_chapters)}
-                        isOffline={activeHero.is_online === false}
-                        size="sm"
-                      />
-                      {(activeHero.actors?.length || activeHero.studio) ? (
-                        <span className="text-xs text-white/75 truncate max-w-xs">
-                          {[...(activeHero.actors || []).slice(0, 2), activeHero.studio].filter(Boolean).join(' · ')}
-                        </span>
-                      ) : null}
-                    </div>
-
-                    <h1 className="text-2xl md:text-3xl font-bold text-white leading-tight line-clamp-2 pill-shadow-text">
-                      {activeHero.title}
-                    </h1>
-
-                    {activeHero.plot ? (
-                      <p className="text-xs md:text-sm text-white/70 line-clamp-2 leading-relaxed max-w-xl">
-                        {activeHero.plot}
-                      </p>
-                    ) : null}
-
-                    <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                      <PrimaryCta size="md" onClick={() => navigate(`/play/${activeHero.id}`)}>
-                        <Play className="w-4 h-4 fill-current" /> 立即播放
-                      </PrimaryCta>
-                      <GlassCapsule size="md" edgeLight onClick={() => navigate(`/item/${activeHero.id}`)}>
-                        <Info className="w-4 h-4" /> 查看详情
-                      </GlassCapsule>
-                      {activeHero.has_chapters || activeHero.has_story ? (
-                        <GlassCapsule size="md" onClick={() => navigate(`/story/${activeHero.id}`)}>
-                          <BookOpen className="w-4 h-4 text-[var(--ink)]" /> 视觉小说
-                        </GlassCapsule>
-                      ) : null}
-                    </div>
-
-                    {inspirationPool.length > 1 ? (
-                      <div className="flex items-center gap-1.5 pt-1">
-                        {inspirationPool.slice(0, 6).map((h, i) => (
-                          <button
-                            key={h.id}
-                            type="button"
-                            aria-label={`切换到 ${h.number}`}
-                            onClick={() => setHeroIdx(i)}
-                            className={[
-                              'h-1.5 rounded-full transition-all cursor-pointer',
-                              i === heroIdx % Math.min(6, inspirationPool.length)
-                                ? 'w-7 bg-[var(--accent-2)]'
-                                : 'w-2 bg-white/30 hover:bg-white/60',
-                            ].join(' ')}
-                          />
-                        ))}
-                      </div>
-                    ) : null}
-                  </>
-                ) : (
-                  <div className="space-y-3">
-                    <h1 className="text-2xl md:text-3xl font-bold text-white">探索你的私人片库</h1>
-                    <p className="text-xs text-[var(--text-dim)]">
-                      接入影片后，这里将自动呈现剧照灵感、划卡盲盒、光影画廊与剧情金句。
-                    </p>
-                    <PrimaryCta size="sm" onClick={() => navigate('/library')}>
-                      前往片库
-                    </PrimaryCta>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* 右 5 列：三大高视觉张力直达传送门 */}
-            <div className="lg:col-span-5 flex flex-col gap-4">
-              {/* 上方大图拼贴：沉浸剧照抽卡墙 */}
-              <button
-                type="button"
-                data-testid="discover-portal-gacha"
-                onClick={() => switchView('gacha')}
-                className="group relative flex-1 min-h-[214px] rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] bg-[#14111B] text-left cursor-pointer transition-all shadow-xl"
-              >
-                <div className="absolute inset-0 grid grid-cols-2 grid-rows-2 gap-1 p-1.5">
-                  {Array.from({ length: 4 }).map((_, i) => {
-                    const st = visualMosaicPool[i];
-                    return (
-                      <div key={i} className="rounded-xl overflow-hidden bg-white/[0.04]">
-                        {st?.url ? (
+              {swipeCard ? (
+                <div className="relative z-10 flex-1 flex flex-col justify-between gap-3 pt-2">
+                  {/* 立体叠卡主视觉 */}
+                  <div className="relative flex-1 min-h-[205px]">
+                    {nextSwipeCard && nextSwipeCard.id !== swipeCard.id ? (
+                      <div className="absolute inset-x-4 -top-2.5 bottom-3 rounded-2xl overflow-hidden border border-white/10 bg-[#171320] scale-[0.95] opacity-60 pointer-events-none">
+                        {(nextSwipeCard.fanart || nextSwipeCard.poster) ? (
                           <img
-                            src={transport.resolveMediaUrl(st.url)}
+                            src={transport.resolveMediaUrl(nextSwipeCard.fanart || nextSwipeCard.poster)}
                             alt=""
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                            className="w-full h-full object-cover blur-[2px] opacity-45"
                           />
-                        ) : (
-                          <div
-                            className="w-full h-full"
-                            style={{
-                              background: `linear-gradient(135deg, rgba(var(--accent-rgb), ${0.14 + i * 0.04}), rgba(20,17,27,0.9))`,
-                            }}
-                          />
-                        )}
+                        ) : null}
                       </div>
-                    );
-                  })}
-                </div>
-                <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F]/95 via-[#0B0B0F]/35 to-transparent pointer-events-none" />
-                <div className="absolute inset-x-5 bottom-4 flex items-end justify-between gap-2">
-                  <div>
-                    <div className="inline-flex items-center gap-1.5 text-base font-bold text-white pill-shadow-text">
-                      <ImageIcon className="w-4 h-4 text-[var(--ink)]" /> 沉浸剧照抽卡
-                    </div>
-                    <div className="text-xs text-white/70 mt-0.5">不看番号凭第一眼直觉挑片</div>
-                  </div>
-                  <span className="w-9 h-9 rounded-full bg-white/10 backdrop-blur-md border border-white/15 flex items-center justify-center text-white group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors">
-                    <ArrowUpRight className="w-4 h-4" />
-                  </span>
-                </div>
-              </button>
-
-              {/* 下方双联：划卡盲盒 + 视觉画廊 */}
-              <div className="grid grid-cols-2 gap-4 h-[196px]">
-                {/* 划卡盲盒：扇形叠卡预览 */}
-                <button
-                  type="button"
-                  data-testid="discover-portal-swipe"
-                  onClick={() => switchView('swipe')}
-                  className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] bg-[#14111B] p-4 flex flex-col justify-between text-left cursor-pointer transition-all shadow-xl"
-                >
-                  <div
-                    className="absolute inset-0 opacity-60 pointer-events-none"
-                    style={{
-                      background:
-                        'radial-gradient(circle at 50% 20%, rgba(var(--accent-rgb), 0.30), transparent 70%)',
-                    }}
-                  />
-                  {/* 三张微型扇形叠卡 */}
-                  <div className="relative h-24 flex items-center justify-center pt-1">
-                    {[-1, 0, 1].map((offset) => {
-                      const sample = inspirationPool[(heroIdx + offset + 2 + inspirationPool.length) % Math.max(1, inspirationPool.length)];
-                      const art = sample?.poster || sample?.fanart;
-                      const rot =
-                        offset === -1
-                          ? '-rotate-12 -translate-x-6 group-hover:-rotate-16 group-hover:-translate-x-8'
-                          : offset === 1
-                            ? 'rotate-12 translate-x-6 group-hover:rotate-16 group-hover:translate-x-8'
-                            : 'z-10 scale-105 group-hover:-translate-y-1';
-                      return (
-                        <div
-                          key={offset}
-                          className={`absolute w-14 aspect-[116/164] rounded-lg overflow-hidden border border-white/25 bg-[#1D1826] shadow-xl transition-transform duration-300 ${rot}`}
-                        >
-                          {art ? (
-                            <img src={transport.resolveMediaUrl(art)} alt="" className="w-full h-full object-cover" />
-                          ) : (
-                            <div className="w-full h-full bg-gradient-to-br from-[var(--soft)] to-black/60" />
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <div className="relative z-10 flex items-end justify-between gap-1">
-                    <div>
-                      <div className="text-sm font-bold text-white flex items-center gap-1">
-                        <Flame className="w-3.5 h-3.5 text-[var(--ink)]" /> 划卡盲盒
-                      </div>
-                      <div className="text-[11px] text-[var(--text-dim)]">影片 / 演员随心翻</div>
-                    </div>
-                    <ChevronRight className="w-4 h-4 text-white/60 group-hover:translate-x-0.5 transition-transform shrink-0" />
-                  </div>
-                </button>
-
-                {/* 视觉画廊：光影氛围入口 */}
-                <button
-                  type="button"
-                  data-testid="discover-portal-gallery"
-                  onClick={() => switchView('gallery')}
-                  className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] bg-[#14111B] p-4 flex flex-col justify-between text-left cursor-pointer transition-all shadow-xl"
-                >
-                  {visualChannels[0]?.covers?.[0] || visualChannels[0]?.cover ? (
-                    <img
-                      src={transport.resolveMediaUrl(visualChannels[0].covers?.[0] || visualChannels[0].cover)}
-                      alt=""
-                      className="absolute inset-0 w-full h-full object-cover opacity-45 group-hover:scale-105 transition-transform duration-500"
-                    />
-                  ) : (
-                    <div
-                      className="absolute inset-0"
-                      style={{
-                        background:
-                          'radial-gradient(circle at 20% 25%, rgba(126,98,232,0.35), transparent 60%), radial-gradient(circle at 85% 75%, rgba(217,83,130,0.3), transparent 60%)',
-                      }}
-                    />
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F]/95 via-[#0B0B0F]/45 to-transparent pointer-events-none" />
-                  <div className="relative z-10 flex items-center gap-1.5">
-                    {['#D95382', '#D4913B', '#7E62E8', '#2BA89C'].map((c) => (
-                      <span
-                        key={c}
-                        className="w-2.5 h-2.5 rounded-full border border-white/30 shadow"
-                        style={{ backgroundColor: c }}
-                      />
-                    ))}
-                    {visualChannels.length > 0 ? (
-                      <span className="ml-auto px-2 py-0.5 rounded-full bg-black/55 text-[10px] text-white/80 tabular-nums">
-                        {visualChannels.length} 频道
-                      </span>
                     ) : null}
-                  </div>
-                  <div className="relative z-10 flex items-end justify-between gap-1">
-                    <div>
-                      <div className="text-sm font-bold text-white flex items-center gap-1">
-                        <Layers className="w-3.5 h-3.5 text-[var(--ink)]" /> 视觉画廊
+
+                    <div
+                      onClick={() => navigate(`/item/${swipeCard.id}`)}
+                      className="relative h-full min-h-[205px] rounded-2xl overflow-hidden border border-[var(--stroke-hi)] bg-[#14111B] cursor-pointer group shadow-2xl"
+                    >
+                      {(swipeCard.fanart || swipeCard.poster) ? (
+                        <img
+                          key={swipeCard.id}
+                          src={transport.resolveMediaUrl(swipeCard.fanart || swipeCard.poster)}
+                          alt={swipeCard.title}
+                          className="w-full h-full object-cover group-hover:scale-[1.04] transition-transform duration-500"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center text-2xl font-bold font-mono text-white/25">
+                          {swipeCard.number}
+                        </div>
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F]/95 via-[#0B0B0F]/30 to-transparent" />
+                      <div className="absolute top-2.5 left-2.5">
+                        <MarkBadges marks={swipeCard.marks} hasChapters={swipeCard.has_chapters} size="xs" />
                       </div>
-                      <div className="text-[11px] text-white/70">按光影氛围逛片</div>
+                      <div className="absolute bottom-3 inset-x-3.5 space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-mono font-bold text-[var(--ink)]">{swipeCard.number}</span>
+                          <span className="text-white/65 truncate">
+                            {(swipeCard.actors || []).slice(0, 2).join(' · ')}
+                          </span>
+                        </div>
+                        <div className="text-sm font-bold text-white line-clamp-1 pill-shadow-text">
+                          {swipeCard.title}
+                        </div>
+                      </div>
                     </div>
-                    <ChevronRight className="w-4 h-4 text-white/60 group-hover:translate-x-0.5 transition-transform shrink-0" />
                   </div>
-                </button>
-              </div>
+
+                  {/* 原地即时翻牌动作条 */}
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      data-testid="discover-mini-swipe-skip"
+                      onClick={() => setMiniSwipeIdx((i) => i + 1)}
+                      className="h-9 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <SkipForward className="w-3.5 h-3.5" /> 换一张
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await toggleWatchLater(swipeCard.id, true);
+                        pushToast(`${swipeCard.number} 已加入稍后再看`, 'accent');
+                        setMiniSwipeIdx((i) => i + 1);
+                      }}
+                      className="h-9 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Clock className="w-3.5 h-3.5 text-[var(--ink)]" /> 稍后再看
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await toggleFavorite(swipeCard.id, true);
+                        pushToast(`${swipeCard.number} 已收藏 ♥`, 'accent');
+                        setMiniSwipeIdx((i) => i + 1);
+                      }}
+                      className="h-9 rounded-full cta-gem text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Heart className="w-3.5 h-3.5 fill-current" /> 收藏
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex-1 flex flex-col items-center justify-center text-center py-10 space-y-2">
+                  <Flame className="w-7 h-7 text-[var(--ink)] opacity-60" />
+                  <div className="text-xs text-[var(--text-dim)]">接入影片后即可在这里随手翻牌盲选</div>
+                </div>
+              )}
             </div>
           </section>
 
-          {/* 2. 一眼心动 · 沉浸纯图剧照带（零番号文字，点图直达影片详情） */}
-          {visualMosaicPool.length > 0 ? (
-            <section className="space-y-4">
-              <SectionHeader
-                title="一眼心动"
-                action={
-                  <div className="flex items-center gap-2">
-                    <GlassCapsule size="sm" onClick={() => setGachaSeed((s) => s + 1)}>
-                      <RefreshCw className={`w-3.5 h-3.5 ${gachaLoading ? 'animate-spin' : ''}`} /> 换一批
-                    </GlassCapsule>
-                    <GlassCapsule size="sm" onClick={() => switchView('gacha')}>
-                      全屏剧照墙 <ChevronRight className="w-3.5 h-3.5" />
-                    </GlassCapsule>
+          {/* ===============================================================
+           * Chapter 02 · 凭氛围、台词与高光入戏（全视觉大图三联卡 + 按需展开精选带）
+           * =============================================================== */}
+          <section ref={chapter2Ref} className="space-y-5 scroll-mt-24">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-mono font-bold">
+                    02
+                  </span>
+                  <h2 className="text-lg font-bold text-white">换个维度入戏</h2>
+                </div>
+                <p className="text-xs text-[var(--text-dim)] mt-0.5">
+                  按光影画风逛片、顺着一句戳心台词找桥段，或直接空降收藏过的高光瞬间
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {/* 卡片 A：视觉画廊（光影氛围） */}
+              <div
+                data-testid="discover-portal-gallery"
+                onClick={() => switchView('gallery')}
+                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+              >
+                {/* 2x2 氛围双色剧照背景 */}
+                <div className="absolute inset-0 grid grid-cols-2 gap-0.5 opacity-60">
+                  {[0, 1].map((i) => {
+                    const art =
+                      visualChannels[i]?.covers?.[0] ||
+                      visualChannels[i]?.cover ||
+                      contactSheetStills[i + 2]?.url;
+                    return art ? (
+                      <img
+                        key={i}
+                        src={transport.resolveMediaUrl(art)}
+                        alt=""
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
+                      />
+                    ) : (
+                      <div
+                        key={i}
+                        className="w-full h-full"
+                        style={{
+                          background:
+                            i === 0
+                              ? 'linear-gradient(135deg, rgba(217,83,130,0.34), #130F1A)'
+                              : 'linear-gradient(135deg, rgba(126,98,232,0.34), #130F1A)',
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+                <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/62 to-[#0B0B0F]/25" />
+
+                <div className="relative z-10 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {(visualChannels.length > 0
+                      ? visualChannels.slice(0, 4).map((c) => c.color_hint || '#D95382')
+                      : ['#D95382', '#D4913B', '#7E62E8', '#2BA89C']
+                    ).map((color, i) => (
+                      <span
+                        key={`${color}-${i}`}
+                        className="w-3 h-3 rounded-full border border-white/35 shadow"
+                        style={{ backgroundColor: color }}
+                      />
+                    ))}
                   </div>
-                }
-              />
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
-                {visualMosaicPool.slice(0, 8).map((s, idx) => (
-                  <div
-                    key={`${s.url}-${idx}`}
-                    onClick={() => s.metadata_id && navigate(`/item/${s.metadata_id}`)}
-                    className="group relative aspect-[16/10] rounded-2xl overflow-hidden bg-[#1D1B24] cursor-pointer border border-white/[0.06] hover:border-[rgba(var(--ink-rgb),0.5)] transition-all"
-                  >
-                    <img
-                      src={transport.resolveMediaUrl(s.url)}
-                      alt=""
-                      loading="lazy"
-                      className="w-full h-full object-cover group-hover:scale-[1.04] transition-transform duration-500"
-                    />
-                    <div className="absolute top-2 right-2 flex gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                      <button
-                        type="button"
-                        title="找类似画面"
+                  <span className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-white/85 border border-white/10">
+                    {visualChannels.length > 0 ? `${visualChannels.length} 个氛围频道` : '支持自定义画风'}
+                  </span>
+                </div>
+
+                <div className="relative z-10 space-y-2.5">
+                  <div>
+                    <h3 className="text-lg font-bold text-white flex items-center gap-2 pill-shadow-text">
+                      <Layers className="w-4 h-4 text-[var(--ink)]" /> 按光影画风逛片
+                    </h3>
+                    <p className="text-xs text-white/70 mt-0.5">
+                      霓虹雨夜、暖光胶片、清透日光——还能用一句话自建专属视觉频道
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(visualChannels.length > 0
+                      ? visualChannels.slice(0, 3).map((ch) => ({ id: ch.id, name: ch.name }))
+                      : [
+                          { id: 0, name: '霓虹雨夜' },
+                          { id: 0, name: '暖光胶片' },
+                          { id: 0, name: '自定义画风' },
+                        ]
+                    ).map((item, idx) => (
+                      <span
+                        key={`${item.name}-${idx}`}
                         onClick={(e) => {
-                          e.stopPropagation();
-                          void openFindSimilar(s);
+                          if (item.id > 0) {
+                            e.stopPropagation();
+                            setActiveChannelId(item.id);
+                            switchView('gallery');
+                          }
                         }}
-                        className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
+                        className="px-2.5 py-1 rounded-full bg-white/[0.10] hover:bg-white/[0.20] backdrop-blur-md text-[11px] text-white border border-white/15 transition-colors"
                       >
-                        <Search className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        title="收藏剧照"
-                        onClick={async (e) => {
-                          e.stopPropagation();
-                          await toggleLikeStill(s.url, s.metadata_id, !s.liked);
-                          pushToast('剧照喜爱状态已更新', 'accent');
-                        }}
-                        className="w-7 h-7 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/20 flex items-center justify-center cursor-pointer"
-                      >
-                        <Heart className={`w-3.5 h-3.5 ${s.liked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
-                      </button>
-                    </div>
+                        {item.name}
+                      </span>
+                    ))}
                   </div>
-                ))}
+                </div>
               </div>
-            </section>
-          ) : null}
 
-          {/* 3. 视觉画廊频道精选（仅在有视觉频道数据时优雅展开） */}
-          {visualChannels.length > 0 ? (
-            <section className="space-y-4">
-              <SectionHeader
-                title="视觉画廊"
-                badge={`${visualChannels.length} 个氛围频道`}
-                action={
-                  <div className="flex items-center gap-2">
-                    <GlassCapsule size="sm" onClick={() => setNewChannelOpen(true)}>
-                      <Plus className="w-3.5 h-3.5 text-[var(--ink)]" /> 新建频道
-                    </GlassCapsule>
-                    <GlassCapsule size="sm" onClick={() => switchView('gallery')}>
-                      全部频道 <ChevronRight className="w-3.5 h-3.5" />
-                    </GlassCapsule>
-                  </div>
-                }
-              />
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                {visualChannels.slice(0, 4).map((ch) => (
+              {/* 卡片 B：剧情桥段与视觉轻小说 */}
+              <div
+                data-testid="discover-portal-plot"
+                onClick={() => switchView(plotTags.length > 0 ? 'plot' : 'analyzed')}
+                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+              >
+                {plotTags[0]?.cover || plotTags[0]?.covers?.[0] || contactSheetStills[4]?.url ? (
+                  <img
+                    src={transport.resolveMediaUrl(
+                      plotTags[0]?.cover || plotTags[0]?.covers?.[0] || contactSheetStills[4]?.url,
+                    )}
+                    alt=""
+                    className="absolute inset-0 w-full h-full object-cover opacity-55 group-hover:scale-105 transition-transform duration-700"
+                  />
+                ) : (
                   <div
-                    key={ch.id}
-                    onClick={() => {
-                      setActiveChannelId(ch.id);
-                      switchView('gallery');
+                    className="absolute inset-0"
+                    style={{
+                      background:
+                        'radial-gradient(circle at 25% 25%, rgba(212,145,59,0.28), transparent 60%), #14111B',
                     }}
-                    className="glass-card overflow-hidden cursor-pointer group"
-                  >
-                    <div className="grid grid-cols-2 gap-0.5 aspect-[16/10] bg-black/40 overflow-hidden">
-                      {(ch.covers || (ch.cover ? [ch.cover] : [])).slice(0, 2).map((c, idx) => (
-                        <img
-                          key={idx}
-                          src={transport.resolveMediaUrl(c)}
-                          alt={ch.name}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                        />
-                      ))}
-                    </div>
-                    <div className="p-3.5 flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        {ch.color_hint ? (
-                          <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: ch.color_hint }} />
-                        ) : null}
-                        <span className="text-sm font-bold text-white truncate">{ch.name}</span>
-                      </div>
-                      <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">{ch.count || 0} 张</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-          ) : null}
+                  />
+                )}
+                <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/65 to-[#0B0B0F]/25" />
 
-          {/* 4. 剧情与金句切入（仅在有 AI 剧情桥段时展示，无数据时绝不留空框） */}
-          {plotTags.length > 0 ? (
-            <section className="space-y-4">
-              <SectionHeader
-                title="凭台词与桥段入戏"
-                badge={`${plotTags.length} 个桥段`}
-                action={
-                  <div className="flex items-center gap-2">
-                    <GlassCapsule size="sm" onClick={() => switchView('analyzed')}>
-                      <BookOpen className="w-3.5 h-3.5 text-[var(--ink)]" /> 已拆解影片
-                    </GlassCapsule>
-                    <GlassCapsule size="sm" onClick={() => switchView('plot')}>
-                      全部桥段 <ChevronRight className="w-3.5 h-3.5" />
-                    </GlassCapsule>
+                <div className="relative z-10 flex items-center justify-between gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-[var(--gold)] border border-amber-300/25 inline-flex items-center gap-1">
+                    <Sparkles className="w-3 h-3" />
+                    {plotTags.length > 0 ? `${plotTags.length} 个剧情桥段` : '剧情章节 · 轻小说'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      switchView('analyzed');
+                    }}
+                    className="px-2.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] text-white/90 cursor-pointer"
+                  >
+                    已拆解影片 →
+                  </button>
+                </div>
+
+                <div className="relative z-10 space-y-2.5">
+                  {plotTags[0]?.hook_quote ? (
+                    <div className="pl-2.5 border-l-2 border-[var(--gold)] text-xs text-[var(--gold)] italic line-clamp-1">
+                      {plotTags[0].hook_quote}
+                    </div>
+                  ) : null}
+                  <div>
+                    <h3 className="text-lg font-bold text-white flex items-center gap-2 pill-shadow-text">
+                      <BookOpen className="w-4 h-4 text-[var(--ink)]" /> 顺着桥段与台词入戏
+                    </h3>
+                    <p className="text-xs text-white/70 mt-0.5">
+                      按剧情桥段跳秒直达关键一幕，或用视觉轻小说模式先读故事再看正片
+                    </p>
                   </div>
-                }
-              />
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(plotTags.length > 0
+                      ? plotTags.slice(0, 3).map((t) => ({ id: t.id, name: t.name }))
+                      : [
+                          { id: 0, name: '久别重逢' },
+                          { id: 0, name: '高冷反差' },
+                          { id: 0, name: '视觉轻小说' },
+                        ]
+                    ).map((t, idx) => (
+                      <span
+                        key={`${t.name}-${idx}`}
+                        onClick={(e) => {
+                          if (t.id > 0) {
+                            e.stopPropagation();
+                            setActivePlotTagId(t.id);
+                            switchView('plot', { tag: String(t.id) });
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-full bg-white/[0.10] hover:bg-white/[0.20] backdrop-blur-md text-[11px] text-white border border-white/15 transition-colors"
+                      >
+                        # {t.name}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* 卡片 C：高光片段墙 */}
+              <div
+                data-testid="discover-portal-clips"
+                onClick={() => switchView('clips')}
+                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+              >
+                {clipPicks[0]?.url || contactSheetStills[5]?.url ? (
+                  <img
+                    src={transport.resolveMediaUrl(clipPicks[0]?.url || contactSheetStills[5]?.url)}
+                    alt=""
+                    className="absolute inset-0 w-full h-full object-cover opacity-55 group-hover:scale-105 transition-transform duration-700"
+                  />
+                ) : (
+                  <div
+                    className="absolute inset-0"
+                    style={{
+                      background:
+                        'radial-gradient(circle at 75% 25%, rgba(var(--accent-rgb),0.32), transparent 60%), #14111B',
+                    }}
+                  />
+                )}
+                <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/65 to-[#0B0B0F]/25" />
+
+                <div className="relative z-10 flex items-center justify-between gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-bold tabular-nums inline-flex items-center gap-1 shadow">
+                    <Play className="w-3 h-3 fill-current" />
+                    {clipPicks[0] ? formatMs(clipPicks[0].ms) : '秒级空降'}
+                  </span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-white/85 border border-white/10">
+                    {clipPicks.length > 0 ? `${clipPicks.length} 段高光` : '播放按 S 收藏'}
+                  </span>
+                </div>
+
+                <div className="relative z-10 space-y-2.5">
+                  <div>
+                    <h3 className="text-lg font-bold text-white flex items-center gap-2 pill-shadow-text">
+                      <Clapperboard className="w-4 h-4 text-[var(--ink)]" /> 空降高光片段墙
+                    </h3>
+                    <p className="text-xs text-white/70 mt-0.5">
+                      把平时截下的名场面汇成专属跳秒画廊，点一下直接落到最精彩的秒数
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-[var(--ink)] font-medium">
+                    <span>{clipPicks[0]?.number ? `最近收藏 · ${clipPicks[0].number}` : '随时随地一键直达高潮'}</span>
+                    <ArrowUpRight className="w-4 h-4 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 若已有真实剧情金句或视觉频道，顺手在下方露出 4 张直达精选，一键即达 */}
+            {plotTags.length > 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 pt-1">
                 {plotTags.slice(0, 4).map((tag) => (
                   <div
                     key={tag.id}
@@ -642,7 +795,7 @@ export const DiscoverPage: React.FC = () => {
                       setActivePlotTagId(tag.id);
                       switchView('plot', { tag: String(tag.id) });
                     }}
-                    className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all"
+                    className="group relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all"
                   >
                     {tag.cover || tag.covers?.[0] ? (
                       <img
@@ -654,10 +807,10 @@ export const DiscoverPage: React.FC = () => {
                       <div className="w-full h-full bg-[var(--card)]" />
                     )}
                     <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/35 to-transparent" />
-                    <div className="absolute bottom-3 inset-x-3.5 space-y-1">
-                      <div className="flex items-center justify-between">
-                        <span className="text-base font-bold text-white"># {tag.name}</span>
-                        <span className="text-xs text-[var(--ink)] tabular-nums">{tag.count || 0}</span>
+                    <div className="absolute bottom-2.5 inset-x-3 space-y-0.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-bold text-white"># {tag.name}</span>
+                        <span className="text-[var(--ink)] tabular-nums">{tag.count || 0}</span>
                       </div>
                       {tag.hook_quote ? (
                         <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
@@ -666,127 +819,238 @@ export const DiscoverPage: React.FC = () => {
                   </div>
                 ))}
               </div>
-            </section>
-          ) : null}
+            ) : null}
+          </section>
 
-          {/* 5. 高光片段精选（有收藏截帧时直接亮出可跳秒画廊） */}
-          {clipPicks.length > 0 ? (
-            <section className="space-y-4">
-              <SectionHeader
-                title="高光片段精选"
-                badge={`${clipPicks.length} 段`}
-                action={
-                  <GlassCapsule size="sm" onClick={() => switchView('clips')}>
-                    全部片段 <ChevronRight className="w-3.5 h-3.5" />
-                  </GlassCapsule>
-                }
-              />
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                {clipPicks.slice(0, 4).map((p, idx) => (
-                  <div
-                    key={`${p.metadata_id}-${p.ms}-${idx}`}
-                    onClick={() => navigate(`/play/${p.metadata_id || 0}?t=${Math.floor(p.t)}`)}
-                    className="glass-card overflow-hidden cursor-pointer group"
-                  >
-                    <div className="relative aspect-video bg-black/50">
-                      <img
-                        src={transport.resolveMediaUrl(p.url)}
-                        alt={p.number || ''}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                      />
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
-                      <span className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-bold tabular-nums inline-flex items-center gap-1">
-                        <Play className="w-3 h-3 fill-current" /> {formatMs(p.ms)}
-                      </span>
-                      {p.number ? (
-                        <span className="absolute bottom-2.5 right-2.5 text-xs font-bold text-white pill-shadow-text">
-                          {p.number}
-                        </span>
-                      ) : null}
-                    </div>
-                    {p.title ? <div className="p-3 text-xs text-white line-clamp-1">{p.title}</div> : null}
-                  </div>
-                ))}
+          {/* ===============================================================
+           * Chapter 03 · 按线索精准挖宝（全面视觉卡片化，彻底告别底部枯燥图标条！）
+           * =============================================================== */}
+          <section ref={chapter3Ref} className="space-y-5 scroll-mt-24" data-testid="discover-tools-dock">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-mono font-bold">
+                  03
+                </span>
+                <h2 className="text-lg font-bold text-white">按线索精准挖宝</h2>
               </div>
-            </section>
-          ) : null}
+              <p className="text-xs text-[var(--text-dim)] mt-0.5">
+                脑子里已经有个模糊方向？用番号厂牌、多标签交集或私人分类层直接锁片
+              </p>
+            </div>
 
-          {/* 6. 进阶探索工具坞（优雅收在底部，绝不喧宾夺主） */}
-          <section className="space-y-3.5">
-            <SectionHeader title="更多探索方式" />
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3" data-testid="discover-tools-dock">
-              {([
-                {
-                  viewKey: 'prefix' as const,
-                  icon: Hash,
-                  title: '番号前缀字典',
-                  hint: '按字母与厂牌速查',
-                },
-                {
-                  viewKey: 'series_by_tag' as const,
-                  icon: Search,
-                  title: '按标签找系列',
-                  hint: '多标签交集挖宝藏',
-                },
-                {
-                  viewKey: 'clips' as const,
-                  icon: Clapperboard,
-                  title: '高光片段墙',
-                  hint: clipPicks.length > 0 ? `${clipPicks.length} 段精彩跳秒` : '收藏片段一键空降',
-                },
-                {
-                  viewKey: 'analyzed' as const,
-                  icon: BookOpen,
-                  title: '剧情与轻小说',
-                  hint: plotTags.length > 0 ? `${plotTags.length} 个剧情桥段` : '已拆解章节影片',
-                },
-                {
-                  viewKey: 'self_facet' as const,
-                  icon: FolderPlus,
-                  title: '自建虚拟分类',
-                  hint: '专属个人标签归档',
-                },
-              ]).map((tool) => {
-                const Icon = tool.icon;
-                return (
-                  <button
-                    key={tool.viewKey}
-                    type="button"
-                    onClick={() => switchView(tool.viewKey)}
-                    className="group glass-card p-4 text-left flex flex-col justify-between gap-3 hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="w-9 h-9 rounded-xl bg-[var(--soft)] text-[var(--ink)] flex items-center justify-center group-hover:scale-105 transition-transform">
-                        <Icon className="w-4 h-4" />
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {/* 视觉卡 1：番号前缀字典（真实前缀海报底 + 杂志感大号等宽字标 + 快捷前缀直达） */}
+              <div
+                onClick={() => switchView('prefix')}
+                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+              >
+                <div className="absolute inset-0 grid grid-cols-3 gap-0.5 opacity-35">
+                  {[0, 1, 2].map((i) => {
+                    const art = topPrefixes[i]?.art || catalogPool[i]?.poster || catalogPool[i]?.fanart;
+                    return art ? (
+                      <img
+                        key={i}
+                        src={transport.resolveMediaUrl(art)}
+                        alt=""
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
+                      />
+                    ) : (
+                      <div
+                        key={i}
+                        className="w-full h-full"
+                        style={{
+                          background: `linear-gradient(160deg, rgba(var(--accent-rgb), ${0.18 + i * 0.06}), #120F18)`,
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+                <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/72 to-[#0B0B0F]/35" />
+
+                {/* 杂志感大号背景前缀水印 */}
+                <div className="relative z-10 flex items-start justify-between gap-2">
+                  <div className="font-mono text-2xl font-black tracking-widest text-white/20 select-none leading-none">
+                    {topPrefixes.length > 0
+                      ? topPrefixes.slice(0, 2).map((p) => p.prefix).join(' · ')
+                      : 'SSIS · SONE'}
+                  </div>
+                  <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
+                    <ArrowUpRight className="w-4 h-4" />
+                  </span>
+                </div>
+
+                <div className="relative z-10 space-y-2.5">
+                  <div>
+                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
+                      <Hash className="w-4 h-4 text-[var(--ink)]" /> 番号前缀字典
+                    </h3>
+                    <p className="text-xs text-white/65 mt-0.5">
+                      A–Z 厂牌系列字母索引，点击任意前缀直达全库筛选
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(topPrefixes.length > 0
+                      ? topPrefixes.map((p) => p.prefix)
+                      : ['SSIS', 'SONE', 'IPZZ']
+                    ).map((pfx) => (
+                      <span
+                        key={pfx}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          navigate(`/library?q=${encodeURIComponent(`${pfx}-`)}`);
+                        }}
+                        className="px-2.5 py-0.5 rounded-full bg-white/[0.10] hover:bg-[var(--accent)] hover:text-[var(--on-accent)] text-[11px] font-mono font-semibold text-white border border-white/15 transition-colors"
+                      >
+                        {pfx}
                       </span>
-                      <ChevronRight className="w-4 h-4 text-[var(--text-faint)] group-hover:text-white group-hover:translate-x-0.5 transition-all" />
-                    </div>
-                    <div>
-                      <div className="text-sm font-bold text-white">{tool.title}</div>
-                      <div className="text-[11px] text-[var(--text-dim)] mt-0.5 truncate">{tool.hint}</div>
-                    </div>
-                  </button>
-                );
-              })}
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* 视觉卡 2：按标签交叉找系列 */}
+              <div
+                onClick={() => switchView('series_by_tag')}
+                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+              >
+                <div className="absolute inset-0 grid grid-cols-2 gap-0.5 opacity-35">
+                  {[2, 3].map((i) => {
+                    const art = catalogPool[i]?.fanart || catalogPool[i]?.poster;
+                    return art ? (
+                      <img
+                        key={i}
+                        src={transport.resolveMediaUrl(art)}
+                        alt=""
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
+                      />
+                    ) : (
+                      <div
+                        key={i}
+                        className="w-full h-full"
+                        style={{
+                          background:
+                            i === 2
+                              ? 'linear-gradient(135deg, rgba(78,122,230,0.28), #120F18)'
+                              : 'linear-gradient(135deg, rgba(var(--accent-rgb),0.28), #120F18)',
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+                <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/72 to-[#0B0B0F]/35" />
+
+                <div className="relative z-10 flex items-start justify-between gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full bg-black/50 backdrop-blur-md text-[11px] text-[var(--ink)] border border-white/15">
+                    多标签交集
+                  </span>
+                  <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
+                    <ArrowUpRight className="w-4 h-4" />
+                  </span>
+                </div>
+
+                <div className="relative z-10 space-y-2.5">
+                  <div>
+                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
+                      <Search className="w-4 h-4 text-[var(--ink)]" /> 按标签找系列
+                    </h3>
+                    <p className="text-xs text-white/65 mt-0.5">
+                      勾选 2–3 个喜欢的标签，自动挖出命中率最高的宝藏系列合集
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {displayTopTags.map((tg) => (
+                      <span
+                        key={tg}
+                        className="px-2.5 py-0.5 rounded-full bg-white/[0.10] text-[11px] text-white/90 border border-white/15"
+                      >
+                        + {tg}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* 视觉卡 3：自建虚拟分类（斜切三海报个人私藏感） */}
+              <div
+                onClick={() => switchView('self_facet')}
+                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+              >
+                <div
+                  className="absolute inset-0 opacity-75 pointer-events-none"
+                  style={{
+                    background:
+                      'radial-gradient(circle at 80% 20%, rgba(var(--accent-rgb),0.26), transparent 55%), radial-gradient(circle at 15% 85%, rgba(43,168,156,0.22), transparent 55%)',
+                  }}
+                />
+                {/* 右上角斜切小海报叠加视觉 */}
+                <div className="relative z-10 flex items-start justify-between gap-2">
+                  <div className="flex items-center -space-x-3">
+                    {[0, 1, 2].map((i) => {
+                      const art = catalogPool[i + 4]?.poster || catalogPool[i]?.poster || catalogPool[i]?.fanart;
+                      return (
+                        <div
+                          key={i}
+                          className="w-10 h-14 rounded-lg overflow-hidden border border-white/25 bg-[#1D1826] shadow-lg group-hover:translate-x-0.5 transition-transform"
+                          style={{ transform: `rotate(${(i - 1) * 6}deg)` }}
+                        >
+                          {art ? (
+                            <img src={transport.resolveMediaUrl(art)} alt="" className="w-full h-full object-cover" />
+                          ) : (
+                            <div className="w-full h-full bg-gradient-to-br from-[var(--soft)] to-black/70" />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
+                    <ArrowUpRight className="w-4 h-4" />
+                  </span>
+                </div>
+
+                <div className="relative z-10 space-y-2.5">
+                  <div>
+                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
+                      <FolderPlus className="w-4 h-4 text-[var(--ink)]" /> 自建虚拟分类
+                    </h3>
+                    <p className="text-xs text-white/65 mt-0.5">
+                      不改原片 NFO，按你自己的审美维度打造私密标签、系列与厂牌
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(virtualFacets.length > 0
+                      ? virtualFacets.slice(0, 3).map((vf) => String(vf.name || ''))
+                      : ['私人私藏', '深夜氛围', '随时新建']
+                    )
+                      .filter(Boolean)
+                      .map((name, idx) => (
+                        <span
+                          key={`${name}-${idx}`}
+                          className="px-2.5 py-0.5 rounded-full bg-white/[0.10] text-[11px] text-white/90 border border-white/15"
+                        >
+                          {name}
+                        </span>
+                      ))}
+                  </div>
+                </div>
+              </div>
             </div>
           </section>
         </div>
       ) : (
         /* ===================================================================
-         * Layer 1：聚焦子视图（极简返回导航 + 专属操作，零多余胶囊）
+         * Layer 1：聚焦子视图（极简返回导航 + 当页专属操作，零多余胶囊）
          * =================================================================== */
         <div className="space-y-6" data-testid={`discover-subview-${view}`}>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <GlassCapsule size="sm" onClick={() => switchView('hub')}>
-                <ArrowLeft className="w-3.5 h-3.5" /> 发现大厅
+                <ArrowLeft className="w-3.5 h-3.5" /> 返回发现
               </GlassCapsule>
               <h1 className="text-xl font-bold text-white tracking-tight">
                 {VIEW_TITLES[view]}
               </h1>
             </div>
 
-            {/* 仅显示当前子视图最核心的 1-2 个上下文动作 */}
             <div className="flex items-center gap-2">
               {view === 'gacha' ? (
                 <GlassCapsule size="sm" edgeLight onClick={() => setGachaSeed((s) => s + 1)}>
