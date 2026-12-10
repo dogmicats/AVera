@@ -26,7 +26,7 @@ from server.db.connection import DatabaseManager, utc_now_iso
 from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
 
 _NSFW_LIB_HINT_RE = re.compile(
-    r"(?:^|[\s_\-/(\[])(?:jav|av|nsfw|adult|r18|18\+|fc2|giga|metatube|porn|xxx)(?:$|[\s_\-/)\]])"
+    r"(?<![a-z])(?:jav|av|nsfw|adult|r18|18\+|fc2|giga|metatube|porn|xxx)(?![a-z])"
     r"|(?:成人|日本电影|步兵|骑兵|破解|无码|有码|里番|福利|私人|小姐姐|学习资料|女优|暗黑|番号|片库)",
     re.I,
 )
@@ -114,18 +114,19 @@ class EmbyJellyfinProvider:
                 if not vid:
                     continue
                 cls = classify_emby_view(vname, ctype)
-                item_count = int(vw.get("ChildCount") or 0)
-                if item_count <= 0:
-                    try:
-                        cr = client.get(
-                            f"{base}/Users/{emby_uid}/Items",
-                            headers=headers,
-                            params={"ParentId": vid, "Recursive": "true", "IncludeItemTypes": "Movie,Video", "Limit": 0},
-                        )
-                        if cr.status_code == 200:
-                            item_count = int((cr.json() or {}).get("TotalRecordCount") or 0)
-                    except Exception:
-                        pass
+                # Note: Emby Views' ChildCount is the number of attached root folders (often 1!), NOT actual movie count.
+                # Always query TotalRecordCount with Limit=0 to get the true item count!
+                item_count = 0
+                try:
+                    cr = client.get(
+                        f"{base}/Users/{emby_uid}/Items",
+                        headers=headers,
+                        params={"ParentId": vid, "Recursive": "true", "IncludeItemTypes": "Movie,Video,Episode", "Limit": 0},
+                    )
+                    if cr.status_code == 200:
+                        item_count = int((cr.json() or {}).get("TotalRecordCount") or 0)
+                except Exception:
+                    item_count = int(vw.get("ChildCount") or 0)
                 views_out.append({
                     "id": vid,
                     "name": vname,

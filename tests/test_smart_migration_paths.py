@@ -947,12 +947,16 @@ def test_actor_avatar_signing_slimmer_protection_fanart_fallback_emby_views_and_
                 return httpx.Response(200, json=[{"Id": "u1", "Name": "owner"}])
             if path.endswith("/Views"):
                 return httpx.Response(200, json={"Items": [
-                    {"Id": "v-movies", "Name": "欧美正经电影", "CollectionType": "movies", "ChildCount": 500},
-                    {"Id": "v-tv", "Name": "美剧", "CollectionType": "tvshows", "ChildCount": 80},
-                    {"Id": "v-jav", "Name": "JAV 私人库", "CollectionType": "movies", "ChildCount": 2},
+                    {"Id": "v-movies", "Name": "欧美正经电影", "CollectionType": "movies", "ChildCount": 1},
+                    {"Id": "v-tv", "Name": "美剧", "CollectionType": "tvshows", "ChildCount": 1},
+                    {"Id": "v-jav", "Name": "旧JAV", "CollectionType": "movies", "ChildCount": 1},
                 ]})
             if path.endswith("/Items"):
                 pid = request.url.params.get("ParentId")
+                lim = request.url.params.get("Limit")
+                if lim == "0":
+                    cnt_map = {"v-movies": 500, "v-tv": 80, "v-jav": 3210}
+                    return httpx.Response(200, json={"TotalRecordCount": cnt_map.get(pid, 0), "Items": []})
                 assert pid == "v-jav", f"Must ONLY query selected view, got ParentId={pid}"
                 return httpx.Response(200, json={"TotalRecordCount": 2, "Items": [
                     {
@@ -972,7 +976,9 @@ def test_actor_avatar_signing_slimmer_protection_fanart_fallback_emby_views_and_
         vinfo = emby_p.list_views(base_url="http://emby.local:8096", api_key="k1")
         vmap = {v["id"]: v for v in vinfo["views"]}
         assert vmap["v-jav"]["suggested_nsfw"] is True
+        assert vmap["v-jav"]["item_count"] == 3210
         assert vmap["v-movies"]["suggested_nsfw"] is False
+        assert vmap["v-movies"]["item_count"] == 500
         assert vmap["v-tv"]["suggested_nsfw"] is False
 
         mres = emby_p.sync_library(
