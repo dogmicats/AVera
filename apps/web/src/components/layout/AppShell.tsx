@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { NavLink, useLocation, useNavigate } from 'react-router-dom';
+import { NavLink, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
 import {
   Bookmark,
+  ChevronLeft,
+  ChevronRight,
   Compass,
   EyeOff,
   Film,
@@ -56,6 +58,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const navigate = useNavigate();
   const location = useLocation();
+  const navType = useNavigationType();
   const qc = useQueryClient();
   const {
     themeKey,
@@ -89,9 +92,24 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const [paletteMenuOpen, setPaletteMenuOpen] = useState(false);
   const paletteMenuRef = useRef<HTMLDivElement | null>(null);
   const [pinnedTop, setPinnedTop] = useState(false);
+  const [histState, setHistState] = useState<{ idx: number; maxIdx: number }>(() => {
+    const idx = typeof window !== 'undefined' && typeof window.history.state?.idx === 'number' ? window.history.state.idx : 0;
+    return { idx, maxIdx: idx };
+  });
   const isDesktop = isTauriRuntime();
   const brandLogoSrc = isDesktop ? './app-icon.png' : './logo.png';
   const sc = prefs.shortcuts || DEFAULT_SHORTCUTS;
+
+  useEffect(() => {
+    const idx = typeof window !== 'undefined' && typeof window.history.state?.idx === 'number' ? window.history.state.idx : 0;
+    setHistState((prev) => ({
+      idx,
+      maxIdx: navType === 'PUSH' ? idx : Math.max(prev.maxIdx, idx),
+    }));
+  }, [location.key, navType]);
+
+  const canGoBack = histState.idx > 0;
+  const canGoForward = histState.idx < histState.maxIdx;
 
   // 主题菜单点界面任意空白处立即自动收起（绕开 header backdrop-filter 对 fixed 定位层的截断）
   useEffect(() => {
@@ -141,6 +159,20 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       }
 
       if (isTypingTarget(e.target)) return;
+
+      // 桌面级浏览器历史导航：Alt + ← 返回上一页，Alt + → 前进
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          if (canGoBack) navigate(-1);
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          if (canGoForward) navigate(1);
+          return;
+        }
+      }
 
       // QuickLook 快捷键接管
       if (quickLookItem) {
@@ -221,10 +253,13 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     bossMode,
+    canGoBack,
+    canGoForward,
     closeQuickLook,
     hoveredItem,
     hoveredList,
     location.pathname,
+    navigate,
     openQuickLook,
     openTagModal,
     paletteMenuOpen,
@@ -315,12 +350,12 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               </NavLink>
             ))}
 
-            {/* Stash Saved Views 快捷视图区 */}
+            {/* 常用筛选快捷入口区 */}
             {!railCollapsed && savedViews.length > 0 ? (
               <div className="pt-5 mt-4 border-t border-[var(--stroke)]">
                 <div className="px-3 mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-faint)]">
-                  <span>快捷视图</span>
-                  <span className="text-[10px] font-normal">本机</span>
+                  <span>常用筛选</span>
+                  <span className="text-[10px] font-normal">已保存</span>
                 </div>
                 <div className="space-y-0.5">
                   {savedViews.map((sv) => (
@@ -335,7 +370,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                       </span>
                       <button
                         type="button"
-                        title="移除快捷视图"
+                        title="删除该常用筛选"
                         onClick={(e) => {
                           e.stopPropagation();
                           removeSavedView(sv.id);
@@ -384,20 +419,55 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             }}
             className="sticky top-0 z-40 px-4 md:px-7 py-3 flex items-center justify-between gap-3 bg-gradient-to-b from-[#0B0B0F]/92 via-[#0B0B0F]/65 to-transparent backdrop-blur-md tauri-drag-region"
           >
-            {/* 全局 Ctrl/Cmd + K 三维智能搜索入口 */}
-            <button
-              type="button"
-              onClick={() => setSearchOpen(true)}
-              className="tauri-no-drag flex-1 max-w-xl h-10 px-3.5 rounded-full glass-bar edge-light-subtle edge-light flex items-center justify-between gap-3 text-left text-[13px] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
-            >
-              <span className="inline-flex items-center gap-2.5 min-w-0">
-                <Search className="w-4 h-4 text-[var(--ink)] shrink-0" />
-                <span className="truncate">大白话搜全库 · 影片 / 剧照画风 / 剧情桥段…</span>
-              </span>
-              <kbd className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/10 text-white/80 border border-white/15 shrink-0">
-                {formatShortcutLabel(sc.search)}
-              </kbd>
-            </button>
+            {/* 左侧：全局后退/前进历史导航 + 三维智能搜索入口 */}
+            <div className="tauri-no-drag flex items-center gap-2.5 flex-1 min-w-0 max-w-2xl">
+              <div className="inline-flex items-center p-0.5 rounded-full glass-bar edge-light-subtle edge-light shrink-0">
+                <button
+                  type="button"
+                  disabled={!canGoBack}
+                  onClick={() => navigate(-1)}
+                  title="返回上一页 (Alt+←)"
+                  aria-label="返回上一页"
+                  className={[
+                    'w-8 h-8 rounded-full flex items-center justify-center transition-colors',
+                    canGoBack
+                      ? 'text-white/85 hover:text-white hover:bg-white/12 cursor-pointer'
+                      : 'text-white/25 cursor-not-allowed',
+                  ].join(' ')}
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={!canGoForward}
+                  onClick={() => navigate(1)}
+                  title="前进到下一页 (Alt+→)"
+                  aria-label="前进到下一页"
+                  className={[
+                    'w-8 h-8 rounded-full flex items-center justify-center transition-colors',
+                    canGoForward
+                      ? 'text-white/85 hover:text-white hover:bg-white/12 cursor-pointer'
+                      : 'text-white/25 cursor-not-allowed',
+                  ].join(' ')}
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSearchOpen(true)}
+                className="flex-1 min-w-0 max-w-xl h-10 px-3.5 rounded-full glass-bar edge-light-subtle edge-light flex items-center justify-between gap-3 text-left text-[13px] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-2.5 min-w-0">
+                  <Search className="w-4 h-4 text-[var(--ink)] shrink-0" />
+                  <span className="truncate">大白话搜全库 · 影片 / 剧照画风 / 剧情桥段…</span>
+                </span>
+                <kbd className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/10 text-white/80 border border-white/15 shrink-0">
+                  {formatShortcutLabel(sc.search)}
+                </kbd>
+              </button>
+            </div>
 
             {/* 右侧快捷控制区 */}
             <div className="tauri-no-drag flex items-center gap-2 shrink-0 relative">

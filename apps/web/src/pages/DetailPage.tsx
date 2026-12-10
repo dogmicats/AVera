@@ -579,7 +579,11 @@ export const DetailPage: React.FC = () => {
                     <button
                       key={t}
                       type="button"
-                      onClick={() => navigate(`/library?facetKind=tag&facetName=${encodeURIComponent(t)}`)}
+                      onClick={() =>
+                        navigate(`/library?facetKind=tag&facetName=${encodeURIComponent(t)}`, {
+                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                        })
+                      }
                       className="px-2.5 py-1 rounded-full text-xs bg-white/[0.06] hover:bg-white/[0.14] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
                     >
                       {t}
@@ -599,7 +603,11 @@ export const DetailPage: React.FC = () => {
                       <GlassCapsule
                         key={name}
                         size="sm"
-                        onClick={() => navigate(`/library?facetKind=actor&facetName=${encodeURIComponent(name)}`)}
+                        onClick={() =>
+                          navigate(`/library?facetKind=actor&facetName=${encodeURIComponent(name)}`, {
+                            state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                          })
+                        }
                       >
                         {name}
                       </GlassCapsule>
@@ -611,7 +619,11 @@ export const DetailPage: React.FC = () => {
                     <span className="text-[var(--text-faint)]">系列</span>
                     <button
                       type="button"
-                      onClick={() => navigate(`/library?facetKind=series&facetName=${encodeURIComponent(detail.series || '')}`)}
+                      onClick={() =>
+                        navigate(`/library?facetKind=series&facetName=${encodeURIComponent(detail.series || '')}`, {
+                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                        })
+                      }
                       className="text-[var(--ink)] hover:underline cursor-pointer"
                     >
                       {detail.series}
@@ -623,7 +635,11 @@ export const DetailPage: React.FC = () => {
                     <span className="text-[var(--text-faint)]">制作商</span>
                     <button
                       type="button"
-                      onClick={() => navigate(`/library?facetKind=studio&facetName=${encodeURIComponent(detail.studio || '')}`)}
+                      onClick={() =>
+                        navigate(`/library?facetKind=studio&facetName=${encodeURIComponent(detail.studio || '')}`, {
+                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                        })
+                      }
                       className="text-white hover:text-[var(--ink)] cursor-pointer"
                     >
                       {detail.studio}
@@ -635,7 +651,11 @@ export const DetailPage: React.FC = () => {
                     <span className="text-[var(--text-faint)]">导演</span>
                     <button
                       type="button"
-                      onClick={() => navigate(`/library?facetKind=director&facetName=${encodeURIComponent(detail.director || '')}`)}
+                      onClick={() =>
+                        navigate(`/library?facetKind=director&facetName=${encodeURIComponent(detail.director || '')}`, {
+                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                        })
+                      }
                       className="text-white hover:text-[var(--ink)] cursor-pointer"
                     >
                       {detail.director}
@@ -661,7 +681,11 @@ export const DetailPage: React.FC = () => {
                     <button
                       key={fk}
                       type="button"
-                      onClick={() => navigate(`/library?facetKind=${fk}&facetName=${encodeURIComponent(blk.name)}`)}
+                      onClick={() =>
+                        navigate(`/library?facetKind=${fk}&facetName=${encodeURIComponent(blk.name)}`, {
+                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                        })
+                      }
                       className="glass-card p-4 text-left flex items-center justify-between gap-3 hover:border-[var(--ink)] cursor-pointer transition-colors"
                     >
                       <div className="min-w-0">

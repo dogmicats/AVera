@@ -828,6 +828,24 @@ export interface SavedView {
   collectionId?: number;
   facetKind?: string;
   facetName?: string;
+  watchState?: '' | 'unwatched' | 'watched' | 'fav' | 'rated';
+  watchLater?: boolean;
+  multiOnly?: boolean;
+  onlineOnly?: boolean;
+  qmode?: 'and' | 'or';
+  yearFrom?: string;
+  yearTo?: string;
+  prefix?: string;
+  minScore?: number;
+  studio?: string;
+  series?: string;
+  director?: string;
+  tagNames?: string[];
+  ageBand?: string;
+  femaleN?: number[];
+  femaleMin?: number;
+  maleN?: number[];
+  maleMin?: number;
 }
 
 export type LayoutMode = 'masonry' | 'justified' | 'grid' | 'list';

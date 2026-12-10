@@ -226,7 +226,11 @@ export const FacetsPage: React.FC = () => {
             return (
               <div
                 key={f.id}
-                onClick={() => navigate(`/library?facetKind=${kind}&facetName=${encodeURIComponent(f.name)}`)}
+                onClick={() =>
+                  navigate(`/library?facetKind=${kind}&facetName=${encodeURIComponent(f.name)}`, {
+                    state: { returnTo: '/facets', returnLabel: '返回分类' },
+                  })
+                }
                 className="group relative h-[112px] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] bg-[var(--card-hi)] cursor-pointer transition-all"
               >
                 {/* 铺满整条的海报墙（优先自定义封面，否则均分展示海报） */}
@@ -312,7 +316,11 @@ export const FacetsPage: React.FC = () => {
             return (
               <div
                 key={f.id}
-                onClick={() => navigate(`/library?facetKind=${kind}&facetName=${encodeURIComponent(f.name)}`)}
+                onClick={() =>
+                  navigate(`/library?facetKind=${kind}&facetName=${encodeURIComponent(f.name)}`, {
+                    state: { returnTo: '/facets', returnLabel: '返回分类' },
+                  })
+                }
                 className="group relative h-[118px] rounded-xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] bg-[var(--card-hi)] cursor-pointer transition-all"
               >
                 {/* 最多 3 张海报无缝并排铺满卡片 */}

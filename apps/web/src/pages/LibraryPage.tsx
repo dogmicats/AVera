@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDownUp,
+  ArrowLeft,
   BookmarkPlus,
   Columns3,
   Eye,
@@ -11,6 +12,7 @@ import {
   LayoutGrid,
   List,
   Play,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -20,7 +22,8 @@ import {
 } from 'lucide-react';
 import { COLOR_MOOD_SWATCHES } from '@/design/palettes';
 import { transport } from '@/adapters/transport';
-import { fetchBrowse, fetchCastFind, fetchClientConfig, toggleFavorite } from '@/api/client';
+import { fetchBrowse, fetchClientConfig, toggleFavorite } from '@/api/client';
+import { fetchTopFacetSuggestions } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
 import {
   AmbientBackdrop,
@@ -51,6 +54,23 @@ const AGE_BANDS: Array<{ key: string; label: string; min?: number; max?: number 
   { key: '36+', label: '36+ 岁', min: 36, max: 90 },
 ];
 
+const WATCH_STATES: Array<{ key: '' | 'unwatched' | 'watched' | 'fav' | 'rated'; label: string }> = [
+  { key: '', label: '全部' },
+  { key: 'unwatched', label: '未看过' },
+  { key: 'watched', label: '已看过' },
+  { key: 'fav', label: '已收藏' },
+  { key: 'rated', label: '高分 (≥4星)' },
+];
+
+const CURRENT_YEAR = new Date().getFullYear();
+const YEAR_PRESETS: Array<{ key: string; label: string; from: string; to: string }> = [
+  { key: 'all', label: '全部年份', from: '', to: '' },
+  { key: 'recent1', label: `${CURRENT_YEAR - 1}–${CURRENT_YEAR}`, from: String(CURRENT_YEAR - 1), to: '' },
+  { key: '2020+', label: '2020 后', from: '2020', to: '' },
+  { key: '2015-2019', label: '2015–2019', from: '2015', to: '2019' },
+  { key: 'pre2015', label: '2014 及以前', from: '', to: '2014' },
+];
+
 function useGridCols(layout: LayoutMode, densityPref: number): number {
   const [w, setW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1280));
   useEffect(() => {
@@ -76,9 +96,11 @@ function useGridCols(layout: LayoutMode, densityPref: number): number {
 
 export const LibraryPage: React.FC = () => {
   const navigate = useNavigate();
+  const location = useLocation();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs } = useApp();
+  const navState = (location.state as { returnTo?: string; returnLabel?: string } | null) || null;
 
   const [q, setQ] = useState(() => searchParams.get('q') || '');
   const [libraryIds, setLibraryIds] = useState<number[]>(() => {
@@ -92,12 +114,49 @@ export const LibraryPage: React.FC = () => {
   const [order, setOrder] = useState<'asc' | 'desc'>('desc');
   const [marks, setMarks] = useState<string[]>([]);
   const [minRating, setMinRating] = useState(0);
+  const [watchState, setWatchState] = useState<'' | 'unwatched' | 'watched' | 'fav' | 'rated'>('');
+  const [watchLaterOnly, setWatchLaterOnly] = useState(false);
   const [multiOnly, setMultiOnly] = useState(false);
+  const [onlineOnly, setOnlineOnly] = useState(false);
+  const [qmode, setQmode] = useState<'and' | 'or'>('and');
+  const [yearFrom, setYearFrom] = useState('');
+  const [yearTo, setYearTo] = useState('');
+  const [prefix, setPrefix] = useState('');
+  const [minScore, setMinScore] = useState(0);
+  const [studio, setStudio] = useState('');
+  const [series, setSeries] = useState('');
+  const [director, setDirector] = useState('');
+  const [tagNames, setTagNames] = useState<string[]>([]);
   const [ageBand, setAgeBand] = useState('');
   const [femaleN, setFemaleN] = useState<number[]>([]);
+  const [femaleMin, setFemaleMin] = useState(0);
+  const [maleN, setMaleN] = useState<number[]>([]);
+  const [maleMin, setMaleMin] = useState(0);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [savePopoverOpen, setSavePopoverOpen] = useState(false);
+  const [saveName, setSaveName] = useState('');
+  const savePopoverRef = useRef<HTMLDivElement | null>(null);
   const [colorMood, setColorMood] = useState('');
   const [layout, setLayout] = useState<LayoutMode>('grid');
+
+  // 点击外部或按 Escape 自动收起「保存当前筛选」浮层
+  useEffect(() => {
+    if (!savePopoverOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (savePopoverRef.current && !savePopoverRef.current.contains(e.target as Node)) {
+        setSavePopoverOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSavePopoverOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [savePopoverOpen]);
 
   // 应用 URL 参数 (?sv= / ?lib= / ?q= / ?collection= / ?facetKind=&facetName=)
   useEffect(() => {
@@ -105,30 +164,51 @@ export const LibraryPage: React.FC = () => {
     if (svId) {
       const sv = savedViews.find((x) => x.id === svId);
       if (sv) {
-        setLibraryIds(sv.libraryIds);
-        setSort(sv.sort);
-        setOrder(sv.order);
-        setMarks(sv.marks);
-        setMinRating(sv.minRating);
-        setColorMood(sv.colorMood);
-        setQ(sv.q);
+        setLibraryIds(sv.libraryIds || []);
+        setSort(sv.sort || 'recent');
+        setOrder(sv.order || 'desc');
+        setMarks(sv.marks || []);
+        setMinRating(sv.minRating || 0);
+        setColorMood(sv.colorMood || '');
+        setQ(sv.q || '');
         setCollectionId(sv.collectionId || 0);
         setFacetKind(sv.facetKind || '');
         setFacetName(sv.facetName || '');
+        setWatchState(sv.watchState || '');
+        setWatchLaterOnly(Boolean(sv.watchLater));
+        setMultiOnly(Boolean(sv.multiOnly));
+        setOnlineOnly(Boolean(sv.onlineOnly));
+        setQmode(sv.qmode || 'and');
+        setYearFrom(sv.yearFrom || '');
+        setYearTo(sv.yearTo || '');
+        setPrefix(sv.prefix || '');
+        setMinScore(sv.minScore || 0);
+        setStudio(sv.studio || '');
+        setSeries(sv.series || '');
+        setDirector(sv.director || '');
+        setTagNames(sv.tagNames || []);
+        setAgeBand(sv.ageBand || '');
+        setFemaleN(sv.femaleN || []);
+        setFemaleMin(sv.femaleMin || 0);
+        setMaleN(sv.maleN || []);
+        setMaleMin(sv.maleMin || 0);
       }
       return;
     }
     const lib = searchParams.get('lib');
-    if (lib) setLibraryIds([Number(lib)].filter(Boolean));
+    setLibraryIds(lib ? [Number(lib)].filter(Boolean) : []);
     const qs = searchParams.get('q');
-    if (qs !== null) setQ(qs);
+    setQ(qs || '');
     const col = searchParams.get('collection');
-    if (col) setCollectionId(Number(col) || 0);
+    setCollectionId(col ? Number(col) || 0 : 0);
     const fk = searchParams.get('facetKind');
     const fn = searchParams.get('facetName');
     if (fk && fn) {
       setFacetKind(fk);
       setFacetName(fn);
+    } else {
+      setFacetKind('');
+      setFacetName('');
     }
   }, [searchParams, savedViews]);
 
@@ -159,6 +239,13 @@ export const LibraryPage: React.FC = () => {
     queryFn: fetchClientConfig,
   });
 
+  const { data: hotTags = [] } = useQuery({
+    queryKey: ['lib-hot-tags'],
+    queryFn: () => fetchTopFacetSuggestions('tag', '', 14),
+    enabled: showAdvanced,
+    staleTime: 5 * 60 * 1000,
+  });
+
   const activeSwatch = COLOR_MOOD_SWATCHES.find((s) => s.id === colorMood);
   const activeAge = AGE_BANDS.find((a) => a.key === ageBand);
   const effectiveQuery = useMemo(() => {
@@ -167,7 +254,44 @@ export const LibraryPage: React.FC = () => {
     return '';
   }, [q, activeSwatch]);
 
-  const usingCastFind = femaleN.length > 0;
+  const advancedActiveCount = useMemo(() => {
+    let n = 0;
+    if (watchState) n += 1;
+    if (watchLaterOnly) n += 1;
+    if (multiOnly) n += 1;
+    if (onlineOnly) n += 1;
+    if (qmode === 'or') n += 1;
+    if (yearFrom.trim() || yearTo.trim()) n += 1;
+    if (prefix.trim()) n += 1;
+    if (minScore > 0) n += 1;
+    if (studio.trim()) n += 1;
+    if (series.trim()) n += 1;
+    if (director.trim()) n += 1;
+    if (tagNames.length > 0) n += tagNames.length;
+    if (ageBand) n += 1;
+    if (femaleN.length > 0 || femaleMin > 0) n += 1;
+    if (maleN.length > 0 || maleMin > 0) n += 1;
+    return n;
+  }, [
+    watchState,
+    watchLaterOnly,
+    multiOnly,
+    onlineOnly,
+    qmode,
+    yearFrom,
+    yearTo,
+    prefix,
+    minScore,
+    studio,
+    series,
+    director,
+    tagNames,
+    ageBand,
+    femaleN,
+    femaleMin,
+    maleN,
+    maleMin,
+  ]);
 
   const {
     data,
@@ -179,44 +303,70 @@ export const LibraryPage: React.FC = () => {
     queryKey: [
       'browse',
       {
-        usingCastFind,
-        femaleN,
         effectiveQuery,
+        qmode,
         sort,
         order,
         libraryIds,
         marks,
         minRating,
+        minScore,
+        watchState,
+        watchLaterOnly,
         multiOnly,
+        onlineOnly,
+        yearFrom,
+        yearTo,
+        prefix,
+        studio,
+        series,
+        director,
+        tagNames,
         ageBand,
+        femaleN,
+        femaleMin,
+        maleN,
+        maleMin,
         collectionId,
         facetKind,
         facetName,
       },
     ],
     initialPageParam: 0,
-    queryFn: ({ pageParam }) => {
-      if (usingCastFind) {
-        return fetchCastFind({ femaleN, limit: 48, offset: pageParam });
-      }
-      return fetchBrowse({
+    queryFn: ({ pageParam }) =>
+      fetchBrowse({
         limit: 48,
         offset: pageParam,
         q: effectiveQuery,
+        qmode,
         sort,
         order,
         libraryIds,
         marks,
         minRating,
-        multiVersion: multiOnly,
+        minScore: minScore > 0 ? minScore : undefined,
+        state: watchState || undefined,
+        watchLater: watchLaterOnly || undefined,
+        multiVersion: multiOnly || undefined,
+        onlineOnly: onlineOnly || undefined,
+        yearFrom: yearFrom.trim() || undefined,
+        yearTo: yearTo.trim() || undefined,
+        prefix: prefix.trim() || undefined,
+        studio: studio.trim() || undefined,
+        series: series.trim() || undefined,
+        director: director.trim() || undefined,
+        tagNames: tagNames.length > 0 ? tagNames : undefined,
         collectionId: collectionId > 0 ? collectionId : undefined,
         facetKind: facetKind || undefined,
         facetName: facetName || undefined,
         castAgeMin: activeAge?.min,
         castAgeMax: activeAge?.max,
         castAgeGender: activeAge?.min ? 'female' : undefined,
-      });
-    },
+        femaleN: femaleN.length > 0 ? femaleN : undefined,
+        femaleMin: femaleMin > 0 ? femaleMin : undefined,
+        maleN: maleN.length > 0 ? maleN : undefined,
+        maleMin: maleMin > 0 ? maleMin : undefined,
+      }),
     getNextPageParam: (lastPage) => {
       const next = (lastPage.offset || 0) + (lastPage.items?.length || 0);
       return next < (lastPage.total || 0) ? next : undefined;
@@ -255,18 +405,62 @@ export const LibraryPage: React.FC = () => {
     setLibraryIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   const toggleMark = (mk: string) =>
     setMarks((prev) => (prev.includes(mk) ? prev.filter((x) => x !== mk) : [...prev, mk]));
-  const toggleFemaleCount = (n: number) =>
+  const toggleFemaleCount = (n: number) => {
+    setFemaleMin(0);
     setFemaleN((prev) => (prev.includes(n) ? prev.filter((x) => x !== n) : [...prev, n]));
+  };
+  const toggleFemaleFourPlus = () => {
+    setFemaleN([]);
+    setFemaleMin((v) => (v === 4 ? 0 : 4));
+  };
+  const toggleMaleCount = (n: number) => {
+    setMaleMin(0);
+    setMaleN((prev) => (prev.includes(n) ? prev.filter((x) => x !== n) : [...prev, n]));
+  };
+  const toggleMaleThreePlus = () => {
+    setMaleN([]);
+    setMaleMin((v) => (v === 3 ? 0 : 3));
+  };
+  const toggleTagName = (t: string) =>
+    setTagNames((prev) => (prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t]));
 
-  const handleSaveView = () => {
-    const label =
-      window.prompt(
-        '给当前筛选组合起一个快捷视图名称（将固定到左侧导轨）：',
-        facetName || q || activeSwatch?.label || marks.join('+') || '我的常用筛选',
-      ) || '';
-    if (!label.trim()) return;
+  const currentFilterSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (q.trim()) parts.push(`关键词「${q.trim()}」`);
+    if (facetName) parts.push(facetName);
+    if (marks.length > 0) parts.push(marks.join('+'));
+    if (minRating > 0) parts.push(`≥${minRating}星`);
+    if (watchState) {
+      const ws = WATCH_STATES.find((x) => x.key === watchState);
+      if (ws) parts.push(ws.label);
+    }
+    if (watchLaterOnly) parts.push('稍后再看');
+    if (yearFrom || yearTo) parts.push(`${yearFrom || '…'}–${yearTo || '今'}年`);
+    if (prefix.trim()) parts.push(`${prefix.trim().toUpperCase()}前缀`);
+    if (studio.trim()) parts.push(studio.trim());
+    if (tagNames.length > 0) parts.push(tagNames.join('+'));
+    if (activeSwatch) parts.push(activeSwatch.label);
+    return parts;
+  }, [q, facetName, marks, minRating, watchState, watchLaterOnly, yearFrom, yearTo, prefix, studio, tagNames, activeSwatch]);
+
+  const openSaveFilterPopover = () => {
+    if (!savePopoverOpen) {
+      const suggested =
+        currentFilterSummary.slice(0, 2).join(' · ') ||
+        (sort === 'score' ? '高分精选' : '我的常用筛选');
+      setSaveName(suggested);
+    }
+    setSavePopoverOpen((v) => !v);
+  };
+
+  const confirmSaveView = () => {
+    const finalName = saveName.trim();
+    if (!finalName) {
+      pushToast('请先给这组筛选起个名字', 'danger');
+      return;
+    }
     addSavedView({
-      name: label.trim(),
+      name: finalName,
       libraryIds,
       sort,
       order,
@@ -277,7 +471,48 @@ export const LibraryPage: React.FC = () => {
       collectionId: collectionId || undefined,
       facetKind: facetKind || undefined,
       facetName: facetName || undefined,
+      watchState: watchState || undefined,
+      watchLater: watchLaterOnly || undefined,
+      multiOnly: multiOnly || undefined,
+      onlineOnly: onlineOnly || undefined,
+      qmode: qmode !== 'and' ? qmode : undefined,
+      yearFrom: yearFrom.trim() || undefined,
+      yearTo: yearTo.trim() || undefined,
+      prefix: prefix.trim() || undefined,
+      minScore: minScore > 0 ? minScore : undefined,
+      studio: studio.trim() || undefined,
+      series: series.trim() || undefined,
+      director: director.trim() || undefined,
+      tagNames: tagNames.length > 0 ? tagNames : undefined,
+      ageBand: ageBand || undefined,
+      femaleN: femaleN.length > 0 ? femaleN : undefined,
+      femaleMin: femaleMin > 0 ? femaleMin : undefined,
+      maleN: maleN.length > 0 ? maleN : undefined,
+      maleMin: maleMin > 0 ? maleMin : undefined,
     });
+    setSavePopoverOpen(false);
+    pushToast(`已保存「${finalName}」到左侧「常用筛选」`, 'accent');
+  };
+
+  const resetAdvancedOnly = () => {
+    setWatchState('');
+    setWatchLaterOnly(false);
+    setMultiOnly(false);
+    setOnlineOnly(false);
+    setQmode('and');
+    setYearFrom('');
+    setYearTo('');
+    setPrefix('');
+    setMinScore(0);
+    setStudio('');
+    setSeries('');
+    setDirector('');
+    setTagNames([]);
+    setAgeBand('');
+    setFemaleN([]);
+    setFemaleMin(0);
+    setMaleN([]);
+    setMaleMin(0);
   };
 
   const handleQuickFav = async (item: MediaItem) => {
@@ -292,9 +527,7 @@ export const LibraryPage: React.FC = () => {
     setLibraryIds([]);
     setMarks([]);
     setMinRating(0);
-    setMultiOnly(false);
-    setAgeBand('');
-    setFemaleN([]);
+    resetAdvancedOnly();
     setColorMood('');
     setCollectionId(0);
     setFacetKind('');
@@ -310,6 +543,17 @@ export const LibraryPage: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
+            {navState?.returnTo && navState?.returnLabel ? (
+              <GlassCapsule
+                size="sm"
+                active
+                onClick={() => navigate(navState.returnTo!)}
+                title="一步返回来源页面 (Alt+←)"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>{navState.returnLabel}</span>
+              </GlassCapsule>
+            ) : null}
             <h1 className="text-2xl font-bold text-white tracking-tight">
               {facetName ? `${facetName}` : collectionId > 0 ? `清单 #${collectionId}` : '媒体库'}
             </h1>
@@ -371,15 +615,72 @@ export const LibraryPage: React.FC = () => {
 
           <GlassCapsule
             size="sm"
-            active={showAdvanced || femaleN.length > 0 || Boolean(ageBand) || multiOnly}
+            active={showAdvanced || advancedActiveCount > 0}
             onClick={() => setShowAdvanced((v) => !v)}
+            title="展开更多筛选条件（年份、观看状态、标签叠加、阵容人数、片商系列等）"
           >
-            <SlidersHorizontal className="w-3.5 h-3.5" /> 进阶甄选
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>更多筛选</span>
+            {advancedActiveCount > 0 ? (
+              <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-[var(--accent)] text-[var(--on-accent)] tabular-nums">
+                {advancedActiveCount}
+              </span>
+            ) : null}
           </GlassCapsule>
 
-          <GlassCapsule size="sm" edgeLight onClick={handleSaveView}>
-            <BookmarkPlus className="w-3.5 h-3.5 text-[var(--ink)]" /> 固定视图
-          </GlassCapsule>
+          <div ref={savePopoverRef} className="relative">
+            <GlassCapsule
+              size="sm"
+              edgeLight
+              active={savePopoverOpen}
+              onClick={openSaveFilterPopover}
+              title="将当前筛选条件保存到左侧「常用筛选」，下次一键打开"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5 text-[var(--ink)]" /> 保存当前筛选
+            </GlassCapsule>
+
+            {savePopoverOpen ? (
+              <div className="absolute right-0 mt-2 w-80 p-4 rounded-2xl bg-[#161116]/96 backdrop-blur-2xl border border-[var(--stroke-hi)] edge-light z-50 space-y-3 shadow-2xl">
+                <div>
+                  <div className="text-xs font-semibold text-white">保存到左侧「常用筛选」</div>
+                  <div className="text-[11px] text-[var(--text-dim)] mt-0.5">
+                    把当前这套筛选条件存成快捷入口，以后随时一键切回。
+                  </div>
+                </div>
+                {currentFilterSummary.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {currentFilterSummary.slice(0, 6).map((tag) => (
+                      <span
+                        key={tag}
+                        className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.08] text-[var(--ink)] border border-[var(--stroke)]"
+                      >
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-[var(--text-faint)]">
+                    当前为默认排序视图（也可以先选几个筛选条件再保存）
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  <input
+                    autoFocus
+                    value={saveName}
+                    onChange={(e) => setSaveName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') confirmSaveView();
+                    }}
+                    placeholder="起个好记的名字，如：未看中字高分"
+                    className="flex-1 min-w-0 px-3 py-1.5 rounded-xl bg-white/[0.07] border border-[var(--stroke-hi)] text-xs text-white focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <PrimaryCta size="sm" onClick={confirmSaveView}>
+                    保存
+                  </PrimaryCta>
+                </div>
+              </div>
+            ) : null}
+          </div>
         </div>
       </div>
 
@@ -460,44 +761,241 @@ export const LibraryPage: React.FC = () => {
           </div>
         </div>
 
-        {/* 进阶甄选抽屉：出演年龄段 + 女优人数找共演 + 仅多版本 */}
+        {/* 多维更多筛选抽屉（观看状态 / 发行年份 / 评分与前缀 / 阵容与年龄 / 归属与标签叠加） */}
         {showAdvanced ? (
-          <div className="pt-3 border-t border-[var(--stroke)] flex flex-wrap items-center gap-3 text-xs">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[var(--text-faint)]">出演年龄：</span>
-              {AGE_BANDS.map((ab) => (
-                <GlassCapsule
-                  key={ab.key || 'all'}
-                  size="sm"
-                  active={ageBand === ab.key}
-                  onClick={() => setAgeBand(ab.key)}
-                >
-                  {ab.label}
+          <div className="pt-3.5 border-t border-[var(--stroke)] space-y-3 text-xs">
+            {/* 第 1 行：观看状态 + 资源条件 + 多词匹配 */}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[var(--text-faint)] shrink-0">观看状态：</span>
+                {WATCH_STATES.map((ws) => (
+                  <GlassCapsule
+                    key={ws.key || 'all'}
+                    size="sm"
+                    active={watchState === ws.key}
+                    onClick={() => setWatchState(ws.key)}
+                  >
+                    {ws.label}
+                  </GlassCapsule>
+                ))}
+                <GlassCapsule size="sm" active={watchLaterOnly} onClick={() => setWatchLaterOnly((v) => !v)}>
+                  稍后再看
                 </GlassCapsule>
-              ))}
+              </div>
+
+              <div className="h-4 w-px bg-[var(--stroke)] hidden lg:block" />
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[var(--text-faint)] shrink-0">资源：</span>
+                <GlassCapsule size="sm" active={multiOnly} onClick={() => setMultiOnly((v) => !v)}>
+                  仅多版本
+                </GlassCapsule>
+                <GlassCapsule size="sm" active={onlineOnly} onClick={() => setOnlineOnly((v) => !v)}>
+                  仅在线可播
+                </GlassCapsule>
+                <GlassCapsule
+                  size="sm"
+                  active={qmode === 'or'}
+                  onClick={() => setQmode((m) => (m === 'and' ? 'or' : 'and'))}
+                  title="搜索多个关键词时，切换「全部同时满足」或「命中任一即可」"
+                >
+                  多词：{qmode === 'or' ? '任一满足 (OR)' : '全部满足 (AND)'}
+                </GlassCapsule>
+              </div>
             </div>
 
-            <div className="h-4 w-px bg-[var(--stroke)] hidden md:block" />
+            {/* 第 2 行：发行年份 + 番号前缀 + 作品评分 */}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[var(--text-faint)] shrink-0">发行年份：</span>
+                {YEAR_PRESETS.map((yp) => {
+                  const active = yearFrom === yp.from && yearTo === yp.to;
+                  return (
+                    <GlassCapsule
+                      key={yp.key}
+                      size="sm"
+                      active={active && yp.key !== 'all'}
+                      onClick={() => {
+                        setYearFrom(yp.from);
+                        setYearTo(yp.to);
+                      }}
+                    >
+                      {yp.label}
+                    </GlassCapsule>
+                  );
+                })}
+                <div className="inline-flex items-center gap-1 ml-1">
+                  <input
+                    value={yearFrom}
+                    onChange={(e) => setYearFrom(e.target.value.replace(/[^\d]/g, '').slice(0, 4))}
+                    placeholder="起"
+                    aria-label="起始年份"
+                    className="w-14 px-2 py-1 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-center text-white placeholder:text-[var(--text-faint)] tabular-nums focus:outline-none focus:border-[var(--ink)]"
+                  />
+                  <span className="text-[var(--text-faint)]">–</span>
+                  <input
+                    value={yearTo}
+                    onChange={(e) => setYearTo(e.target.value.replace(/[^\d]/g, '').slice(0, 4))}
+                    placeholder="止"
+                    aria-label="结束年份"
+                    className="w-14 px-2 py-1 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-center text-white placeholder:text-[var(--text-faint)] tabular-nums focus:outline-none focus:border-[var(--ink)]"
+                  />
+                </div>
+              </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[var(--text-faint)] inline-flex items-center gap-1">
-                <Users className="w-3.5 h-3.5 text-[var(--ink)]" /> 找共演人数：
-              </span>
-              {[1, 2, 3, 4].map((n) => (
-                <GlassCapsule
-                  key={n}
-                  size="sm"
-                  active={femaleN.includes(n)}
-                  onClick={() => toggleFemaleCount(n)}
-                >
-                  {n === 4 ? '4+ 女' : `${n} 女`}
-                </GlassCapsule>
-              ))}
+              <div className="h-4 w-px bg-[var(--stroke)] hidden lg:block" />
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[var(--text-faint)] shrink-0">番号前缀：</span>
+                <input
+                  value={prefix}
+                  onChange={(e) => setPrefix(e.target.value.toUpperCase().slice(0, 12))}
+                  placeholder="如 SSIS"
+                  aria-label="番号前缀"
+                  className="w-24 px-2.5 py-1 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white placeholder:text-[var(--text-faint)] uppercase focus:outline-none focus:border-[var(--ink)]"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[var(--text-faint)] shrink-0">作品评分：</span>
+                {[
+                  { v: 0, label: '不限' },
+                  { v: 4, label: '≥ 4.0' },
+                  { v: 4.5, label: '≥ 4.5' },
+                ].map((opt) => (
+                  <GlassCapsule
+                    key={opt.v}
+                    size="sm"
+                    active={minScore === opt.v && opt.v > 0}
+                    onClick={() => setMinScore(opt.v)}
+                  >
+                    {opt.label}
+                  </GlassCapsule>
+                ))}
+              </div>
             </div>
 
-            <GlassCapsule size="sm" active={multiOnly} onClick={() => setMultiOnly((v) => !v)}>
-              仅多版本
-            </GlassCapsule>
+            {/* 第 3 行：出演年龄 + 女优人数 + 男优人数 */}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[var(--text-faint)] shrink-0">出演年龄：</span>
+                {AGE_BANDS.map((ab) => (
+                  <GlassCapsule
+                    key={ab.key || 'all'}
+                    size="sm"
+                    active={ageBand === ab.key}
+                    onClick={() => setAgeBand(ab.key)}
+                  >
+                    {ab.label}
+                  </GlassCapsule>
+                ))}
+              </div>
+
+              <div className="h-4 w-px bg-[var(--stroke)] hidden lg:block" />
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[var(--text-faint)] inline-flex items-center gap-1 shrink-0">
+                  <Users className="w-3.5 h-3.5 text-[var(--ink)]" /> 女优：
+                </span>
+                {[1, 2, 3].map((n) => (
+                  <GlassCapsule
+                    key={n}
+                    size="sm"
+                    active={femaleN.includes(n)}
+                    onClick={() => toggleFemaleCount(n)}
+                  >
+                    {n} 女
+                  </GlassCapsule>
+                ))}
+                <GlassCapsule size="sm" active={femaleMin === 4} onClick={toggleFemaleFourPlus}>
+                  4+ 女
+                </GlassCapsule>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[var(--text-faint)] shrink-0">男优：</span>
+                {[0, 1, 2].map((n) => (
+                  <GlassCapsule
+                    key={n}
+                    size="sm"
+                    active={maleN.includes(n)}
+                    onClick={() => toggleMaleCount(n)}
+                  >
+                    {n} 男
+                  </GlassCapsule>
+                ))}
+                <GlassCapsule size="sm" active={maleMin === 3} onClick={toggleMaleThreePlus}>
+                  3+ 男
+                </GlassCapsule>
+              </div>
+            </div>
+
+            {/* 第 4 行：片商 / 系列 / 导演精准筛选 + 热门标签叠加 */}
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[var(--text-faint)] shrink-0">精准归属：</span>
+              <input
+                value={studio}
+                onChange={(e) => setStudio(e.target.value)}
+                placeholder="片商（精确名，如 S1）"
+                className="w-40 px-2.5 py-1 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]"
+              />
+              <input
+                value={series}
+                onChange={(e) => setSeries(e.target.value)}
+                placeholder="系列名"
+                className="w-36 px-2.5 py-1 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]"
+              />
+              <input
+                value={director}
+                onChange={(e) => setDirector(e.target.value)}
+                placeholder="导演名"
+                className="w-32 px-2.5 py-1 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]"
+              />
+            </div>
+
+            {hotTags.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[var(--text-faint)] shrink-0">多标签叠加：</span>
+                {hotTags.map((t) => {
+                  const active = tagNames.includes(t.name);
+                  return (
+                    <GlassCapsule
+                      key={t.name}
+                      size="sm"
+                      active={active}
+                      onClick={() => toggleTagName(t.name)}
+                    >
+                      {t.name}
+                    </GlassCapsule>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {/* 底部汇总操作条 */}
+            <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-2 text-[var(--text-dim)]">
+                <span>
+                  {advancedActiveCount > 0 ? `已叠加 ${advancedActiveCount} 项高级条件` : '点选任意条件实时组合筛选'}
+                </span>
+                {advancedActiveCount > 0 ? (
+                  <button
+                    type="button"
+                    onClick={resetAdvancedOnly}
+                    className="inline-flex items-center gap-1 text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" /> 清空高级条件
+                  </button>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onClick={() => navigate('/advanced-filter')}
+                className="text-[var(--ink)] hover:underline cursor-pointer"
+              >
+                需要指定多位演员找共演？前往「高级筛选」→
+              </button>
+            </div>
           </div>
         ) : null}
 

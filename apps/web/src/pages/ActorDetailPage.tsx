@@ -282,7 +282,11 @@ export const ActorDetailPage: React.FC = () => {
             {wardrobe.map((w) => (
               <GlassCapsule
                 key={w.name}
-                onClick={() => navigate(`/library?q=${encodeURIComponent(`${actor?.name || ''} ${w.name}`)}`)}
+                onClick={() =>
+                  navigate(`/library?q=${encodeURIComponent(`${actor?.name || ''} ${w.name}`)}`, {
+                    state: { returnTo: `/actors/${actorId}`, returnLabel: `返回 ${actor?.name || '演员详情'}` },
+                  })
+                }
               >
                 <Shirt className="w-3.5 h-3.5 text-[var(--ink)]" />
                 <span>{w.name}</span>
@@ -306,7 +310,11 @@ export const ActorDetailPage: React.FC = () => {
               <button
                 key={b.year}
                 type="button"
-                onClick={() => navigate(`/library?q=${encodeURIComponent(`${actor?.name || ''} ${b.year}`)}`)}
+                onClick={() =>
+                  navigate(`/library?q=${encodeURIComponent(`${actor?.name || ''} ${b.year}`)}`, {
+                    state: { returnTo: `/actors/${actorId}`, returnLabel: `返回 ${actor?.name || '演员详情'}` },
+                  })
+                }
                 title={`${b.year} 年${b.age ? `（${b.age} 岁）` : ''} · ${b.count} 部作品`}
                 className="flex flex-col items-center gap-1 h-full justify-end min-w-[38px] group cursor-pointer"
               >

@@ -114,21 +114,34 @@ export interface BrowseQueryParams {
   limit?: number;
   offset?: number;
   q?: string;
+  qmode?: 'and' | 'or';
   sort?: string;
   order?: 'asc' | 'desc';
   libraryIds?: number[];
   marks?: string[];
   minRating?: number;
+  minScore?: number;
   yearFrom?: string;
   yearTo?: string;
+  prefix?: string;
+  studio?: string;
+  series?: string;
+  director?: string;
+  tagNames?: string[];
+  state?: '' | 'unwatched' | 'watched' | 'fav' | 'rated';
   collectionId?: number;
   watchLater?: boolean;
   multiVersion?: boolean;
+  onlineOnly?: boolean;
   facetKind?: string;
   facetName?: string;
   castAgeMin?: number;
   castAgeMax?: number;
   castAgeGender?: 'female' | 'male';
+  femaleN?: number[];
+  femaleMin?: number;
+  maleN?: number[];
+  maleMin?: number;
 }
 
 /** 严格对齐 amane-user/core/filters.py 与各扩展 browse_where 钩子的真实参数名 */
@@ -177,6 +190,7 @@ export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResu
   sp.set('limit', String(params.limit ?? 48));
   sp.set('offset', String(params.offset ?? 0));
   if (params.q?.trim()) sp.set('q', params.q.trim());
+  if (params.qmode && params.qmode !== 'and') sp.set('qmode', params.qmode);
   if (params.sort) sp.set('sort', params.sort);
   if (params.order) sp.set('order', params.order);
 
@@ -201,13 +215,21 @@ export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResu
 
   // ratings 扩展钩子: myrating=4|5
   if (params.minRating && params.minRating > 0) sp.set('myrating', String(params.minRating));
+  if (params.minScore && params.minScore > 0) sp.set('min_score', String(params.minScore));
   if (params.yearFrom) sp.set('year_from', params.yearFrom);
   if (params.yearTo) sp.set('year_to', params.yearTo);
+  if (params.prefix?.trim()) sp.set('prefix', params.prefix.trim().toUpperCase());
+  if (params.studio?.trim()) sp.set('studio', params.studio.trim());
+  if (params.series?.trim()) sp.set('series', params.series.trim());
+  if (params.director?.trim()) sp.set('director', params.director.trim());
+  if (params.tagNames && params.tagNames.length > 0) sp.set('tag_names', params.tagNames.join(','));
+  if (params.state) sp.set('state', params.state);
   // collections 扩展钩子: collection=<id>
   if (params.collectionId && params.collectionId > 0) sp.set('collection', String(params.collectionId));
   // watch_later 扩展钩子: watchlater=1
   if (params.watchLater) sp.set('watchlater', '1');
   if (params.multiVersion) sp.set('multi', '1');
+  if (params.onlineOnly) sp.set('online_only', '1');
   if (params.facetKind && params.facetName) {
     sp.set('facet_kind', params.facetKind);
     sp.set('facet_name', params.facetName);
@@ -215,6 +237,10 @@ export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResu
   if (params.castAgeMin) sp.set('cast_age_min', String(params.castAgeMin));
   if (params.castAgeMax) sp.set('cast_age_max', String(params.castAgeMax));
   if (params.castAgeGender) sp.set('cast_age_gender', params.castAgeGender);
+  if (params.femaleN && params.femaleN.length > 0) sp.set('female_n', params.femaleN.join(','));
+  if (params.femaleMin && params.femaleMin > 0) sp.set('female_min', String(params.femaleMin));
+  if (params.maleN && params.maleN.length > 0) sp.set('male_n', params.maleN.join(','));
+  if (params.maleMin && params.maleMin > 0) sp.set('male_min', String(params.maleMin));
 
   return transport.request<BrowseResult>(`/api/user/browse?${sp.toString()}`);
 }
