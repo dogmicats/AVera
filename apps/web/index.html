@@ -151,6 +151,11 @@
             <span id="mig-result-badge" class="safe-pill"></span>
           </div>
           <div id="mig-summary" class="stat-grid"></div>
+          <div id="mig-media-map-box" class="step-box hidden" style="margin: 12px 0;">
+            <div class="label-strong">影片盘路径自动核对（不用手动去设置里配前缀）</div>
+            <div id="mig-media-map-hint" class="dim" style="margin: 4px 0 10px;"></div>
+            <div id="mig-media-map-list" class="readable-list-wrap"></div>
+          </div>
           <ul id="mig-checklist" class="readable-list"></ul>
           <details class="adv-box">
             <summary>查看详细技术对账数据（排障用）</summary>
@@ -490,7 +495,8 @@
             <label>桌面端局域网直读路径（可选，省服务器流量）<input id="pm-smb" type="text" placeholder="例如 //192.168.1.10/影视/" /></label>
           </div>
           <div class="row-actions tight">
-            <button id="btn-pm-add" class="glass-btn">添加这条对照规则</button>
+            <button id="btn-pm-auto" class="btn-primary avera-cta-primary">一键自动找回片库挂载路径</button>
+            <button id="btn-pm-add" class="glass-btn">手动添加对照规则</button>
             <span id="pm-msg" class="status-msg"></span>
           </div>
           <div id="pm-list" class="readable-list-wrap"></div>

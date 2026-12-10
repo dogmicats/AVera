@@ -35,7 +35,7 @@
   - `GET /api/v1/discover`（免登录最小脱敏，仅返回 `{ service: "AVera", server_id, server_name, version, port, sandbox_mode, setup_required }` 及显式 `advertise_url` / 管理员勾选共享时的 `wan_url`；关闭发现时返回 `404`）；
   - `UDP 8781` 广播应答（接受纯文本 `AVERA_DISCOVER_V1` 或 `{"magic":"AVERA_DISCOVER_V1","nonce":"..."}`）+ 标准 mDNS `_avera._tcp.local.`；
   - `GET/PUT /api/v1/network/discovery`（管理员热配置 `enabled`/`server_name`/`advertise_url`/`wan_url`/`share_wan_url` 并免重启生效）。
-- **旧版搬家免手填自动识别**：`GET /api/v1/migration/auto-detect`（管理员，自动探测已挂载的旧主库/观影库/独立 `amane-resources` 目录），`POST /api/v1/migration/{dry-run,run,incremental}` 均支持空 `legacy_dir` 自动使用已挂载目录与可选 `legacy_resources_dir`。
+- **旧版搬家免手填与影片路径自动接通**：`GET /api/v1/migration/auto-detect`（自动探测旧库与外部资源目录）、`POST /api/v1/migration/dry-run`（同步抽检旧版各媒体库样本影片并自动发现新挂载路径返回 `media_path_summary`/`auto_path_mappings`）、`POST /api/v1/migration/verify-media-path`（向导内即时抽检用户手填目录并纠偏父目录）、`POST /api/v1/migration/{run,incremental}`（支持携带 `path_mappings` 搬家前自动落盘并立即可播），以及搬家后一键接通 `POST /api/v1/path-mappings/auto-detect`。
 - **Emby 级多用户管理、分库授权与能力开关（`DESIGN_CLIENTS_PARITY.md §4.2.1`）**：
   - 管理员专属：`GET/POST /api/v1/users`、`GET/PATCH/DELETE /api/v1/users/{id}`、`POST /api/v1/users/{id}/reset-password`、`POST /api/v1/users/{id}/disable`（停用即刻吊销该用户全部在线会话/令牌）、`GET /api/v1/admin/sessions`（全服活跃设备，复用 `DELETE /api/v1/auth/sessions/{session_ref}` 踢下线）、`GET/PUT /api/v1/admin/auth-settings`（`hide_users_on_wan`/`hide_all_public_users`/`session_limit_policy`），强制禁止删除/停用/降级最后一位有效管理员（`409`）；
   - 用户自助与免登录选人：`PUT /api/v1/users/me/profile`、`POST /api/v1/users/me/password`、`GET /api/v1/auth/me`（含角色、头像、显示名与全量能力开关）、`GET /api/v1/auth/public-users`（仅返回未停用且未隐藏用户最小 4 字段，外网默认自动隐藏，零泄露）；

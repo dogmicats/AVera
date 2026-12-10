@@ -3,9 +3,15 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-10 08:57
+## [0.3.5-m3.5.1] - 2026-12-10 18:04
 
-> 影响前序版本：① `user.db` 平滑由 v5 自动升级至 v6（升级前自动热备快照，并通过幂等 `ALTER TABLE` 兼容已有库）：为 `users` 增量补齐 `display_name`/`avatar_url`/`is_disabled`/`hidden_on_login`/`allowed_library_ids_json`/`can_download`/`can_use_ai`/`ai_daily_budget_usd`/`can_cast`/`can_edit_meta`/`max_concurrent_sessions` 11 列，为 `llm_usage_log` 补齐 `user_id`；② `GET /api/v1/auth/me` 增补完整昵称、头像、分库范围与能力开关字段，`DELETE /api/v1/auth/sessions/{session_id}` 允许普通用户吊销自己名下设备（管理员可吊销任意设备），`PUT /api/v1/user/meta-override/{ck}` 与封面编辑接口改为允许显式开启 `can_edit_meta=1` 且具对应库权限的用户执行；③ 所有既有 `/api/v1/auth/users` 与 `/api/v1/*`、`/api/user/*` 契约保持 100% 向后兼容；同步保留本批次前序 NAS Docker 迁移修复、局域网自动发现、新片飞轮、订阅池与 MCP 插件能力。
+> 影响前序版本：① 搬家第一步干跑预检（`POST /api/v1/migration/dry-run`）自动抽检旧版每个媒体库的真实样本影片路径，自动探测已重新挂载的新目录（`direct` / `auto_matched` / `unmounted`）并在向导内就地确认与验证（`POST /api/v1/migration/verify-media-path`），第二步迁移（`POST /api/v1/migration/run`）直接自动写入确认映射并立即接通播片，彻底告别“先搬完再去设置页手写前缀”的反向操作；另增 `POST /api/v1/path-mappings/auto-detect` 支持搬家后挂载硬盘时一键自动找回并接通；② `user.db` 平滑由 v5 自动升级至 v6（含多用户管理、分库授权与五大能力开关），全部既有契约 100% 向后兼容。
+
+### Added (搬家向导影片盘路径智能抽检与自动接通)
+- **前置样本抽检与自动寻址 (`server/db/migrate_v3.py`, `server/api/v1/router.py`, `apps/web/{index.html,app.js}`)**：
+  - `LegacyMigrationEngine.dry_run()` 自动读取旧版 `amane.db` 每个媒体库的样本影片路径，先直验当前路径，未命中时对常见挂载根目录执行受限浅层扫描（深度 ≤3、最多 240 目录、云盘安全），按真实样本文件命中自动推导 `old_prefix → new_prefix` 映射并返回 `media_path_summary` 与 `auto_path_mappings`；
+  - 新增 `POST /api/v1/migration/verify-media-path` 支持在向导内手填目录时实时抽检样本（并自动纠偏常见“填了父目录”问题）；
+  - `POST /api/v1/migration/run` 与 `/incremental` 支持直传 `path_mappings` 于导入前写入并生效，搬家完成立即可播；新增 `POST /api/v1/path-mappings/auto-detect` 与 Web 设置页一键自动找回按钮，支持先搬个人数据、日后挂盘再一键接通；新增 `tests/test_smart_migration_paths.py` 并重导 `packages/api-schema/openapi-v1.json`（442 paths）。
 
 ### Added (Emby 级多用户管理、分库授权与细粒度能力开关 · DESIGN_CLIENTS_PARITY.md §4.2.1)
 - **平滑用户模型扩展与按用户预算追踪 (`server/db/schema.py`, `server/db/connection.py`, `server/ai/llm_core.py`)**：

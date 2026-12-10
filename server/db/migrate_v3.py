@@ -182,6 +182,239 @@ def _dir_stats(d: Path | None) -> tuple[int, int]:
     return count, total
 
 
+def _norm_slash(p: str) -> str:
+    s = (p or "").strip().replace("\\", "/")
+    while len(s) > 1 and s.endswith("/"):
+        s = s[:-1]
+    return s
+
+
+def _rel_under_root(file_path: str, root_path: str) -> str:
+    fp = _norm_slash(file_path)
+    rp = _norm_slash(root_path)
+    if not fp or not rp:
+        return ""
+    if fp.lower().startswith(rp.lower() + "/"):
+        return fp[len(rp) + 1 :]
+    return ""
+
+
+def _default_media_mount_roots() -> list[Path]:
+    candidates = [
+        "/media",
+        "/mnt",
+        "/vol1",
+        "/vol2",
+        "/vol3",
+        "/vol4",
+        "/videos",
+        "/video",
+        "/share",
+        "/srv",
+        "/data/media",
+        "/nas",
+        "/movies",
+    ]
+    return [Path(c) for c in candidates if Path(c).is_dir()]
+
+
+def _collect_candidate_media_dirs(
+    roots: list[Path],
+    *,
+    exclude_dirs: set[Path] | None = None,
+    max_depth: int = 3,
+    max_dirs: int = 240,
+) -> list[Path]:
+    """Bounded shallow BFS over mounted media roots (<50ms, cloud-safe, never deep-crawls)."""
+    skip_names = {"proc", "sys", "dev", "tmp", "run", "legacy", "backups", ".git", "@eaDir", "#recycle", ".avera_recycle"}
+    excl_resolved: set[str] = set()
+    for ex in exclude_dirs or set():
+        try:
+            excl_resolved.add(str(ex.resolve()).lower())
+        except OSError:
+            excl_resolved.add(str(ex).lower())
+
+    out: list[Path] = []
+    seen: set[str] = set()
+    queue: list[tuple[Path, int]] = []
+    for r in roots:
+        if r and r.is_dir():
+            queue.append((r, 0))
+
+    idx = 0
+    while idx < len(queue) and len(out) < max_dirs:
+        cur, depth = queue[idx]
+        idx += 1
+        try:
+            rkey = str(cur.resolve()).lower()
+        except OSError:
+            rkey = str(cur).lower()
+        if rkey in seen or rkey in excl_resolved:
+            continue
+        if any(rkey.startswith(ex + os.sep) or rkey.startswith(ex + "/") for ex in excl_resolved if ex):
+            continue
+        seen.add(rkey)
+        out.append(cur)
+        if depth >= max_depth:
+            continue
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    if len(out) + len(queue) - idx >= max_dirs * 2:
+                        break
+                    try:
+                        if entry.name in skip_names or entry.name.startswith("."):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            queue.append((Path(entry.path), depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return out
+
+
+def verify_candidate_media_dir(
+    legacy_root: str,
+    candidate_dir: str,
+    sample_rels: list[str],
+) -> dict[str, Any]:
+    """Verify whether a user-entered or discovered folder contains real sample files from the legacy library."""
+    raw_cand = (candidate_dir or "").strip()
+    if not raw_cand:
+        return {"ok": False, "matched": False, "resolved_target": "", "verified_samples": 0, "checked_samples": len(sample_rels), "reason": "请输入目录路径"}
+    cand_p = Path(raw_cand)
+    if not cand_p.is_dir():
+        return {"ok": False, "matched": False, "resolved_target": "", "verified_samples": 0, "checked_samples": len(sample_rels), "reason": "该路径在当前服务环境中不存在或不可访问"}
+
+    # Check exact candidate AND smart 1-level child with same leaf name (prevents common parent-folder typo!)
+    leaf = Path(_norm_slash(legacy_root)).name if legacy_root else ""
+    to_try = [cand_p]
+    if leaf and (cand_p / leaf).is_dir():
+        to_try.append(cand_p / leaf)
+
+    best_path = cand_p
+    best_hits = -1
+    for p in to_try:
+        hits = 0
+        for rel in sample_rels:
+            rel_clean = rel.replace("\\", "/").lstrip("/")
+            if rel_clean and (p / Path(rel_clean)).is_file():
+                hits += 1
+        if hits > best_hits:
+            best_hits = hits
+            best_path = p
+
+    resolved = canonical_source_path(str(best_path))
+    if sample_rels:
+        matched = best_hits > 0
+        reason = (
+            f"验证通过！在该目录下实测找到 {best_hits}/{len(sample_rels)} 部样本影片。"
+            if matched
+            else f"目录存在，但未找到抽检的 {len(sample_rels)} 部样本影片（示例：{sample_rels[0]}），请确认是否选对了对应片库的文件夹。"
+        )
+    else:
+        matched = True
+        reason = "目录可访问（该旧库暂无样本文件可供抽检，已允许直接映射）。"
+    return {
+        "ok": True,
+        "matched": matched,
+        "resolved_target": resolved,
+        "verified_samples": max(0, best_hits),
+        "checked_samples": len(sample_rels),
+        "reason": reason,
+    }
+
+
+def apply_confirmed_path_mappings(
+    db: DatabaseManager,
+    path_mapper: PathMapper,
+    mappings: list[dict[str, Any]],
+    *,
+    remap_existing: bool = False,
+) -> dict[str, Any]:
+    """Persist confirmed source_prefix -> target_prefix rules idempotently and reload PathMapper."""
+    from server.config import PathMappingRule
+
+    now = utc_now_iso()
+    saved: list[dict[str, str]] = []
+    with db.catalog_db() as cconn:
+        for idx, m in enumerate(mappings or []):
+            src = _norm_slash(str(m.get("source_prefix") or ""))
+            dst = _norm_slash(str(m.get("target_prefix") or ""))
+            if not src or not dst or src.lower() == dst.lower():
+                continue
+            name = str(m.get("name") or f"迁移自动映射-{idx + 1}").strip()[:80]
+            existing = cconn.execute(
+                "SELECT id FROM path_mappings WHERE lower(source_prefix) = lower(?)",
+                (src,),
+            ).fetchone()
+            if existing:
+                cconn.execute(
+                    "UPDATE path_mappings SET target_prefix = ?, priority = 50, updated_at = ? WHERE id = ?",
+                    (dst, now, int(existing["id"])),
+                )
+            else:
+                cconn.execute(
+                    "INSERT INTO path_mappings(name, source_prefix, target_prefix, desktop_smb_prefix, priority, created_at, updated_at) "
+                    "VALUES(?,?,?,'',50,?,?) "
+                    "ON CONFLICT(name) DO UPDATE SET source_prefix=excluded.source_prefix, "
+                    "target_prefix=excluded.target_prefix, priority=excluded.priority, updated_at=excluded.updated_at",
+                    (name, src, dst, now, now),
+                )
+            saved.append({"name": name, "source_prefix": src, "target_prefix": dst})
+
+        rows = cconn.execute(
+            "SELECT name, source_prefix, target_prefix, desktop_smb_prefix, priority "
+            "FROM path_mappings ORDER BY priority ASC, id ASC"
+        ).fetchall()
+        path_mapper.set_rules([
+            PathMappingRule(
+                name=r["name"],
+                source_prefix=r["source_prefix"],
+                target_prefix=r["target_prefix"],
+                desktop_smb_prefix=r["desktop_smb_prefix"] or "",
+                priority=int(r["priority"] or 100),
+            )
+            for r in rows
+        ])
+
+        remapped_libs = 0
+        remapped_sources = 0
+        if remap_existing and saved:
+            for lib in cconn.execute("SELECT id, root_path FROM libraries WHERE root_path != ''").fetchall():
+                old_rp = str(lib["root_path"] or "")
+                new_rp = canonical_source_path(path_mapper.to_local(old_rp))
+                if new_rp and _norm_slash(new_rp) != _norm_slash(old_rp):
+                    cconn.execute(
+                        "UPDATE libraries SET root_path = ?, updated_at = ? WHERE id = ?",
+                        (new_rp, now, int(lib["id"])),
+                    )
+                    remapped_libs += 1
+            for src_r in cconn.execute(
+                "SELECT id, provider, file_path FROM catalog_sources WHERE provider IN ('local', 'strm') AND file_path != ''"
+            ).fetchall():
+                old_fp = str(src_r["file_path"] or "")
+                new_fp = canonical_source_path(path_mapper.to_local(old_fp))
+                if new_fp and _norm_slash(new_fp) != _norm_slash(old_fp):
+                    is_on = 1 if Path(new_fp).is_file() else 0
+                    try:
+                        cconn.execute(
+                            "UPDATE catalog_sources SET file_path = ?, external_id = ?, is_online = ?, updated_at = ? WHERE id = ?",
+                            (new_fp, new_fp, is_on, now, int(src_r["id"])),
+                        )
+                        remapped_sources += 1
+                    except sqlite3.IntegrityError:
+                        # Target path already scanned natively -> keep existing row cleanly
+                        pass
+    return {
+        "saved_count": len(saved),
+        "saved": saved,
+        "remapped_libraries": remapped_libs,
+        "remapped_sources": remapped_sources,
+    }
+
+
 class LegacyMigrationEngine:
     def __init__(
         self,
@@ -193,6 +426,279 @@ class LegacyMigrationEngine:
         self.assets_dir = Path(assets_dir)
         self.path_mapper = path_mapper or PathMapper()
 
+    def _probe_legacy_libraries(
+        self,
+        amane_db: Path,
+        *,
+        exclude_dirs: set[Path] | None = None,
+        extra_search_roots: list[Path] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Inspect each legacy library's actual accessibility & auto-discover remounted folders via real sample files."""
+        libs_raw: list[dict[str, Any]] = []
+        samples_by_lib: dict[int, list[str]] = {}
+
+        with open_legacy_ro(amane_db) as conn:
+            tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            mf_cols = (
+                {r[1] for r in conn.execute("PRAGMA table_info(media_files)").fetchall()}
+                if "media_files" in tbls
+                else set()
+            )
+            mf_path_col = "file_path" if "file_path" in mf_cols else ("path" if "path" in mf_cols else "")
+
+            if "libraries" in tbls:
+                for lr in conn.execute("SELECT * FROM libraries ORDER BY id").fetchall():
+                    lcols = set(lr.keys())
+                    lid = int(lr["id"])
+                    raw_p = str(lr["path"] or "").strip() if "path" in lcols else ""
+                    libs_raw.append({
+                        "legacy_id": lid,
+                        "name": str(lr["name"] or f"媒体库 {lid}") if "name" in lcols else f"媒体库 {lid}",
+                        "legacy_root": _norm_slash(raw_p),
+                    })
+                    if mf_path_col and "library_id" in mf_cols:
+                        srows = conn.execute(
+                            f"SELECT {mf_path_col} FROM media_files WHERE library_id = ? AND {mf_path_col} != '' LIMIT 8",
+                            (lid,),
+                        ).fetchall()
+                        samples_by_lib[lid] = [str(r[0]) for r in srows if r[0]]
+
+            # Fallback for libraries without library_id on media_files OR DB without libraries table
+            if mf_path_col:
+                all_mfs = [
+                    str(r[0])
+                    for r in conn.execute(
+                        f"SELECT {mf_path_col} FROM media_files WHERE {mf_path_col} != '' LIMIT 200"
+                    ).fetchall()
+                    if r[0]
+                ]
+                if libs_raw:
+                    for lb in libs_raw:
+                        lid = int(lb["legacy_id"])
+                        if not samples_by_lib.get(lid) and lb["legacy_root"]:
+                            rp = lb["legacy_root"].lower() + "/"
+                            samples_by_lib[lid] = [p for p in all_mfs if _norm_slash(p).lower().startswith(rp)][:5]
+                elif all_mfs:
+                    # Infer virtual root groups from top parent directories
+                    grouped: dict[str, list[str]] = {}
+                    for fp in all_mfs:
+                        parent = _norm_slash(str(Path(fp).parent))
+                        if parent:
+                            grouped.setdefault(parent, []).append(fp)
+                    for idx, (root_p, fps) in enumerate(sorted(grouped.items())[:8], 1):
+                        libs_raw.append({
+                            "legacy_id": idx,
+                            "name": Path(root_p).name or f"旧片库 {idx}",
+                            "legacy_root": root_p,
+                        })
+                        samples_by_lib[idx] = fps[:5]
+
+        # Build candidate media directories ONLY if at least one library is not directly accessible
+        need_search = False
+        pre_checks: list[dict[str, Any]] = []
+        for lb in libs_raw:
+            raw_root = lb["legacy_root"]
+            mapped_root = canonical_source_path(self.path_mapper.to_local(raw_root)) if raw_root else ""
+            raw_samples = samples_by_lib.get(int(lb["legacy_id"]), [])[:5]
+            rels = [r for r in (_rel_under_root(fp, raw_root) for fp in raw_samples) if r]
+            direct_hits = 0
+            if mapped_root and Path(mapped_root).is_dir():
+                for rel in rels:
+                    if (Path(mapped_root) / Path(rel)).is_file():
+                        direct_hits += 1
+            is_direct = bool(mapped_root and Path(mapped_root).is_dir() and (direct_hits > 0 or not rels))
+            if not is_direct and raw_root:
+                need_search = True
+            pre_checks.append({
+                **lb,
+                "mapped_root": mapped_root,
+                "sample_rels": rels,
+                "direct_hits": direct_hits,
+                "is_direct": is_direct,
+            })
+
+        candidate_dirs: list[Path] = []
+        if need_search:
+            roots: list[Path] = []
+            for er in extra_search_roots or []:
+                if er and er.is_dir():
+                    roots.append(er)
+            with self.db.catalog_db() as cconn:
+                for r in cconn.execute("SELECT root_path FROM libraries WHERE root_path != ''").fetchall():
+                    rp = Path(str(r["root_path"]))
+                    if rp.is_dir():
+                        roots.append(rp)
+            roots.extend(_default_media_mount_roots())
+            candidate_dirs = _collect_candidate_media_dirs(roots, exclude_dirs=exclude_dirs)
+
+        results: list[dict[str, Any]] = []
+        auto_mappings: list[dict[str, Any]] = []
+        seen_src: set[str] = set()
+
+        for item in pre_checks:
+            raw_root = item["legacy_root"]
+            mapped_root = item["mapped_root"]
+            rels = item["sample_rels"]
+            sample_preview = rels[0] if rels else ""
+
+            if item["is_direct"]:
+                reason = (
+                    f"旧路径在当前环境直接可访问（抽检 {item['direct_hits']}/{len(rels)} 部影片实测存在）"
+                    if rels
+                    else "旧路径目录在当前环境直接可访问"
+                )
+                results.append({
+                    "legacy_id": item["legacy_id"],
+                    "name": item["name"],
+                    "legacy_root": raw_root,
+                    "root_path": mapped_root,
+                    "status": "direct",
+                    "suggested_target": "",
+                    "verified_samples": item["direct_hits"],
+                    "checked_samples": len(rels),
+                    "sample_rels": rels,
+                    "sample_file": sample_preview,
+                    "reason": reason,
+                })
+                continue
+
+            # Try sample-verified auto-match across mounted roots
+            best_cand: Path | None = None
+            best_hits = 0
+            leaf_low = Path(raw_root).name.lower() if raw_root else ""
+            if rels:
+                for cand in candidate_dirs:
+                    hits = sum(1 for rel in rels if (cand / Path(rel)).is_file())
+                    if hits > best_hits or (hits > 0 and hits == best_hits and cand.name.lower() == leaf_low):
+                        best_hits = hits
+                        best_cand = cand
+            elif leaf_low:
+                # Empty legacy library: match unique directory leaf name under mounted roots
+                leaf_matches = [c for c in candidate_dirs if c.name.lower() == leaf_low]
+                if len(leaf_matches) == 1:
+                    best_cand = leaf_matches[0]
+
+            if best_cand is not None:
+                target_str = canonical_source_path(str(best_cand))
+                reason = (
+                    f"已自动找回新挂载位置（抽检 {best_hits}/{len(rels)} 部样本影片实测存在），搬家时将自动接通！"
+                    if rels
+                    else "按同名文件夹自动发现挂载位置，搬家时可自动接通。"
+                )
+                results.append({
+                    "legacy_id": item["legacy_id"],
+                    "name": item["name"],
+                    "legacy_root": raw_root,
+                    "root_path": target_str,
+                    "status": "auto_matched",
+                    "suggested_target": target_str,
+                    "verified_samples": best_hits,
+                    "checked_samples": len(rels),
+                    "sample_rels": rels,
+                    "sample_file": sample_preview,
+                    "reason": reason,
+                })
+                if raw_root and raw_root.lower() not in seen_src:
+                    seen_src.add(raw_root.lower())
+                    auto_mappings.append({
+                        "name": f"{item['name']}（自动识别）",
+                        "source_prefix": raw_root,
+                        "target_prefix": target_str,
+                        "verified_samples": best_hits,
+                        "checked_samples": len(rels),
+                    })
+            else:
+                reason = (
+                    f"当前环境暂未找到该片库（原路径：{raw_root}）；可在下方指定当前挂载目录并验证，或先只搬个人数据稍后再挂载。"
+                    if raw_root
+                    else "该旧库未记录本地目录路径。"
+                )
+                results.append({
+                    "legacy_id": item["legacy_id"],
+                    "name": item["name"],
+                    "legacy_root": raw_root,
+                    "root_path": mapped_root or raw_root,
+                    "status": "unmounted",
+                    "suggested_target": "",
+                    "verified_samples": 0,
+                    "checked_samples": len(rels),
+                    "sample_rels": rels,
+                    "sample_file": sample_preview,
+                    "reason": reason,
+                })
+
+        return results, auto_mappings
+
+    def detect_post_migration_mappings(
+        self,
+        *,
+        extra_search_roots: list[Path] | None = None,
+        apply: bool = False,
+    ) -> dict[str, Any]:
+        """Post-migration smart auto-detect: finds new mount locations for any currently unreachable libraries."""
+        exclude_dirs = {self.assets_dir, self.db.db_dir}
+        libs_info: list[dict[str, Any]] = []
+        samples_by_key: dict[str, list[str]] = {}
+        with self.db.catalog_db() as cconn:
+            for lr in cconn.execute(
+                "SELECT id, library_key, name, provider, root_path FROM libraries WHERE provider IN ('local', 'strm') ORDER BY id"
+            ).fetchall():
+                lkey = str(lr["library_key"])
+                rp = _norm_slash(str(lr["root_path"] or ""))
+                libs_info.append({"id": int(lr["id"]), "library_key": lkey, "name": str(lr["name"]), "root_path": rp})
+                srows = cconn.execute(
+                    "SELECT file_path FROM catalog_sources WHERE library_key = ? AND file_path != '' LIMIT 6",
+                    (lkey,),
+                ).fetchall()
+                samples_by_key[lkey] = [str(r["file_path"]) for r in srows if r["file_path"]]
+
+        roots: list[Path] = [er for er in (extra_search_roots or []) if er and er.is_dir()]
+        roots.extend(_default_media_mount_roots())
+        candidate_dirs = _collect_candidate_media_dirs(roots, exclude_dirs=exclude_dirs)
+
+        items_out: list[dict[str, Any]] = []
+        suggestions: list[dict[str, Any]] = []
+        for lb in libs_info:
+            rp = lb["root_path"]
+            rels = [r for r in (_rel_under_root(fp, rp) for fp in samples_by_key.get(lb["library_key"], [])) if r]
+            if rp and Path(rp).is_dir():
+                hits = sum(1 for rel in rels if (Path(rp) / Path(rel)).is_file())
+                if hits > 0 or not rels:
+                    items_out.append({**lb, "status": "direct", "suggested_target": "", "verified_samples": hits, "checked_samples": len(rels)})
+                    continue
+            best_cand: Path | None = None
+            best_hits = 0
+            leaf_low = Path(rp).name.lower() if rp else ""
+            for cand in candidate_dirs:
+                hits = sum(1 for rel in rels if (cand / Path(rel)).is_file())
+                if hits > best_hits or (hits > 0 and hits == best_hits and cand.name.lower() == leaf_low):
+                    best_hits = hits
+                    best_cand = cand
+            if best_cand is not None:
+                tgt = canonical_source_path(str(best_cand))
+                items_out.append({**lb, "status": "auto_matched", "suggested_target": tgt, "verified_samples": best_hits, "checked_samples": len(rels)})
+                suggestions.append({
+                    "name": f"{lb['name']}（自动接通）",
+                    "source_prefix": rp,
+                    "target_prefix": tgt,
+                    "verified_samples": best_hits,
+                    "checked_samples": len(rels),
+                })
+            else:
+                items_out.append({**lb, "status": "unmounted", "suggested_target": "", "verified_samples": 0, "checked_samples": len(rels)})
+
+        applied_res: dict[str, Any] | None = None
+        if apply and suggestions:
+            applied_res = apply_confirmed_path_mappings(
+                self.db, self.path_mapper, suggestions, remap_existing=True
+            )
+        return {
+            "ok": True,
+            "libraries": items_out,
+            "suggestions": suggestions,
+            "applied": applied_res,
+        }
+
     def dry_run(
         self,
         legacy_dir: Path,
@@ -201,8 +707,9 @@ class LegacyMigrationEngine:
         legacy_resources_dir: Path | None = None,
         user_db_path: Path | None = None,
         translations_db_path: Path | None = None,
+        media_search_roots: list[Path] | None = None,
     ) -> dict[str, Any]:
-        """Step 1: Non-destructive preflight inspection report."""
+        """Step 1: Non-destructive preflight inspection report with smart media-path verification."""
         paths = _discover_legacy_paths(
             Path(legacy_dir),
             user_db_path,
@@ -214,21 +721,29 @@ class LegacyMigrationEngine:
         catalog_count = 0
         translations_count = 0
         legacy_libraries: list[dict[str, Any]] = []
+        auto_path_mappings: list[dict[str, Any]] = []
+
+        exclude_dirs = {
+            self.assets_dir,
+            self.db.db_dir,
+            Path(legacy_dir),
+        }
+        for k in ("resources_dir", "subtitles_dir", "photos_dir", "highlights_dir"):
+            if paths.get(k):
+                exclude_dirs.add(paths[k])  # type: ignore[arg-type]
+        if legacy_user_dir:
+            exclude_dirs.add(Path(legacy_user_dir))
 
         if paths["amane_db"]:
             with open_legacy_ro(paths["amane_db"]) as conn:
                 tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "metadata" in tbls:
                     catalog_count = int(conn.execute("SELECT COUNT(*) FROM metadata").fetchone()[0])
-                if "libraries" in tbls:
-                    for lr in conn.execute("SELECT * FROM libraries ORDER BY id").fetchall():
-                        lcols = set(lr.keys())
-                        raw_p = str(lr["path"] or "").strip() if "path" in lcols else ""
-                        legacy_libraries.append({
-                            "legacy_id": int(lr["id"]),
-                            "name": str(lr["name"] or f"媒体库 {lr['id']}") if "name" in lcols else f"媒体库 {lr['id']}",
-                            "root_path": canonical_source_path(self.path_mapper.to_local(raw_p)) if raw_p else "",
-                        })
+            legacy_libraries, auto_path_mappings = self._probe_legacy_libraries(
+                paths["amane_db"],
+                exclude_dirs=exclude_dirs,
+                extra_search_roots=media_search_roots,
+            )
 
         if paths["user_db"]:
             with open_legacy_ro(paths["user_db"]) as conn:
@@ -252,6 +767,10 @@ class LegacyMigrationEngine:
             disk_assets[key] = {"files": cnt, "bytes": sz, "found": paths[key] is not None}
             total_bytes += sz
 
+        direct_cnt = sum(1 for lb in legacy_libraries if lb.get("status") == "direct")
+        auto_cnt = sum(1 for lb in legacy_libraries if lb.get("status") == "auto_matched")
+        unmounted_cnt = sum(1 for lb in legacy_libraries if lb.get("status") == "unmounted")
+
         est_seconds = max(1, round((catalog_count + sum(table_counts.values())) / 2500.0 + total_bytes / (80 * 1024 * 1024), 1))
         return {
             "ok": True,
@@ -260,6 +779,12 @@ class LegacyMigrationEngine:
             "catalog_items": catalog_count,
             "libraries_count": len(legacy_libraries),
             "libraries": legacy_libraries,
+            "media_path_summary": {
+                "direct": direct_cnt,
+                "auto_matched": auto_cnt,
+                "unmounted": unmounted_cnt,
+            },
+            "auto_path_mappings": auto_path_mappings,
             "translations_ok": translations_count,
             "user_tables": table_counts,
             "user_records_total": sum(table_counts.values()),

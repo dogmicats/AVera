@@ -261,6 +261,19 @@ class MigrationPayload(BaseModel):
     user_db_path: str = ""
     translations_db_path: str = ""
     link_mode: str = "copy"
+    path_mappings: list[dict[str, Any]] = Field(default_factory=list)
+    media_search_roots: list[str] = Field(default_factory=list)
+
+
+class VerifyMediaPathPayload(BaseModel):
+    legacy_root: str
+    candidate_dir: str
+    sample_rels: list[str] = Field(default_factory=list)
+
+
+class AutoDetectPathMappingsPayload(BaseModel):
+    search_roots: list[str] = Field(default_factory=list)
+    apply: bool = False
 
 
 class CastLinkPayload(BaseModel):
@@ -717,6 +730,20 @@ def build_v1_router() -> APIRouter:
             )
         ctx.reload_path_mappings()
         return {"ok": True, "name": payload.name}
+
+    @router.post("/path-mappings/auto-detect")
+    def auto_detect_path_mappings(
+        payload: AutoDetectPathMappingsPayload | None = None,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Auto-discover remounted media folders for existing unreachable libraries & optionally apply mappings."""
+        body = payload or AutoDetectPathMappingsPayload()
+        extra = [Path(p.strip()) for p in body.search_roots if p and p.strip()]
+        res = ctx.migration.detect_post_migration_mappings(extra_search_roots=extra, apply=body.apply)
+        if body.apply:
+            ctx.reload_path_mappings()
+        return res
 
     @router.delete("/path-mappings/{mapping_id}")
     def delete_path_mapping(
@@ -1865,6 +1892,20 @@ def build_v1_router() -> APIRouter:
         trans_db_p = Path(payload.translations_db_path.strip()) if payload.translations_db_path.strip() else None
         return legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p
 
+    @router.post("/migration/verify-media-path")
+    def migration_verify_media_path(
+        payload: VerifyMediaPathPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+    ) -> dict[str, Any]:
+        """Verify a user-specified mounted media folder against real sample files from legacy amane.db."""
+        from server.db.migrate_v3 import verify_candidate_media_dir
+
+        return verify_candidate_media_dir(
+            payload.legacy_root,
+            payload.candidate_dir,
+            payload.sample_rels,
+        )
+
     @router.post("/migration/dry-run")
     def migration_dry_run(
         payload: MigrationPayload,
@@ -1872,12 +1913,14 @@ def build_v1_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
+        extra_roots = [Path(r.strip()) for r in payload.media_search_roots if r and r.strip()]
         return ctx.migration.dry_run(
             legacy_p,
             legacy_user_dir=legacy_user_p,
             legacy_resources_dir=legacy_res_p,
             user_db_path=user_db_p,
             translations_db_path=trans_db_p,
+            media_search_roots=extra_roots or None,
         )
 
     @router.post("/migration/run")
@@ -1886,8 +1929,14 @@ def build_v1_router() -> APIRouter:
         admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        from server.db.migrate_v3 import apply_confirmed_path_mappings
+
         legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
-        return ctx.migration.migrate(
+        applied_map = None
+        if payload.path_mappings:
+            applied_map = apply_confirmed_path_mappings(ctx.db, ctx.path_mapper, payload.path_mappings, remap_existing=False)
+            ctx.reload_path_mappings()
+        res = ctx.migration.migrate(
             legacy_p,
             legacy_user_dir=legacy_user_p,
             legacy_resources_dir=legacy_res_p,
@@ -1897,6 +1946,9 @@ def build_v1_router() -> APIRouter:
             link_mode=payload.link_mode,
             user_id=admin.user_id,
         )
+        if applied_map is not None:
+            res["applied_path_mappings"] = applied_map
+        return res
 
     @router.post("/migration/incremental")
     def migration_incremental(
@@ -1904,7 +1956,12 @@ def build_v1_router() -> APIRouter:
         admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        from server.db.migrate_v3 import apply_confirmed_path_mappings
+
         legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
+        if payload.path_mappings:
+            apply_confirmed_path_mappings(ctx.db, ctx.path_mapper, payload.path_mappings, remap_existing=False)
+            ctx.reload_path_mappings()
         return ctx.migration.migrate(
             legacy_p,
             legacy_user_dir=legacy_user_p,

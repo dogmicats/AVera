@@ -1155,6 +1155,57 @@
         }
       }
     },
+    "/api/v1/path-mappings/auto-detect": {
+      "post": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Auto Detect Path Mappings",
+        "description": "Auto-discover remounted media folders for existing unreachable libraries & optionally apply mappings.",
+        "operationId": "auto_detect_path_mappings_api_v1_path_mappings_auto_detect_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AutoDetectPathMappingsPayload"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Auto Detect Path Mappings Api V1 Path Mappings Auto Detect Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/path-mappings/{mapping_id}": {
       "delete": {
         "tags": [
@@ -2331,6 +2382,50 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Migration Auto Detect Api V1 Migration Auto Detect Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/migration/verify-media-path": {
+      "post": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Migration Verify Media Path",
+        "description": "Verify a user-specified mounted media folder against real sample files from legacy amane.db.",
+        "operationId": "migration_verify_media_path_api_v1_migration_verify_media_path_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyMediaPathPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Migration Verify Media Path Api V1 Migration Verify Media Path Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -22001,6 +22096,24 @@
         "type": "object",
         "title": "AuthSettingsPayload"
       },
+      "AutoDetectPathMappingsPayload": {
+        "properties": {
+          "search_roots": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Search Roots"
+          },
+          "apply": {
+            "type": "boolean",
+            "title": "Apply",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "AutoDetectPathMappingsPayload"
+      },
       "BackupImportPayload": {
         "properties": {
           "items": {
@@ -23031,6 +23144,21 @@
             "type": "string",
             "title": "Link Mode",
             "default": "copy"
+          },
+          "path_mappings": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Path Mappings"
+          },
+          "media_search_roots": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Media Search Roots"
           }
         },
         "type": "object",
@@ -24145,6 +24273,31 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "VerifyMediaPathPayload": {
+        "properties": {
+          "legacy_root": {
+            "type": "string",
+            "title": "Legacy Root"
+          },
+          "candidate_dir": {
+            "type": "string",
+            "title": "Candidate Dir"
+          },
+          "sample_rels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Sample Rels"
+          }
+        },
+        "type": "object",
+        "required": [
+          "legacy_root",
+          "candidate_dir"
+        ],
+        "title": "VerifyMediaPathPayload"
       },
       "VisualChannelCreatePayload": {
         "properties": {

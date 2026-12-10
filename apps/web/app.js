@@ -313,6 +313,163 @@
   });
 
   let migAutoReady = false;
+  let migPendingMappings = {}; // source_prefix -> { name, source_prefix, target_prefix, enabled }
+
+  function renderMigMediaPathChecks(libraries) {
+    const box = $("mig-media-map-box");
+    const list = $("mig-media-map-list");
+    const hint = $("mig-media-map-hint");
+    if (!box || !list) return;
+    migPendingMappings = {};
+    list.innerHTML = "";
+    const libs = libraries || [];
+    if (!libs.length) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    const directN = libs.filter((x) => x.status === "direct").length;
+    const autoN = libs.filter((x) => x.status === "auto_matched").length;
+    const unmN = libs.filter((x) => x.status === "unmounted").length;
+    if (hint) {
+      if (unmN === 0 && autoN === 0) {
+        hint.textContent = `全部 ${directN} 个旧媒体库路径均已直接连通，搬家完成后即可直接播放，无需额外配置。`;
+      } else if (unmN === 0) {
+        hint.textContent = `已自动发现 ${autoN} 个媒体库的新挂载位置并完成抽检验证，点「开始迁移」时将自动接通，无需手写路径映射。`;
+      } else {
+        hint.textContent = `已直通 ${directN} 个 · 自动找回 ${autoN} 个 · 待确认 ${unmN} 个（也可先搬个人数据，日后挂载影片盘后再一键接通）。`;
+      }
+    }
+
+    for (const lb of libs) {
+      const row = document.createElement("div");
+      row.className = "step-box";
+      row.style.margin = "8px 0";
+      row.style.padding = "10px 12px";
+
+      const badge =
+        lb.status === "direct"
+          ? "🟢 已直通"
+          : lb.status === "auto_matched"
+            ? "🟡 已自动找回"
+            : "🔴 暂未找到挂载目录";
+
+      const head = document.createElement("div");
+      head.style.display = "flex";
+      head.style.justifyContent = "space-between";
+      head.style.alignItems = "center";
+      head.style.gap = "8px";
+      head.innerHTML = `<strong>${escapeHtml(lb.name || "媒体库")}</strong><span class="safe-pill">${badge}</span>`;
+      row.appendChild(head);
+
+      const desc = document.createElement("div");
+      desc.className = "dim";
+      desc.style.marginTop = "4px";
+      desc.textContent = lb.reason || "";
+      row.appendChild(desc);
+
+      if (lb.status === "auto_matched" && lb.legacy_root && lb.suggested_target) {
+        migPendingMappings[lb.legacy_root] = {
+          name: `${lb.name || "媒体库"}（自动接通）`,
+          source_prefix: lb.legacy_root,
+          target_prefix: lb.suggested_target,
+          enabled: true,
+        };
+        const chkWrap = document.createElement("label");
+        chkWrap.style.display = "flex";
+        chkWrap.style.alignItems = "center";
+        chkWrap.style.gap = "8px";
+        chkWrap.style.marginTop = "6px";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = true;
+        chk.addEventListener("change", () => {
+          if (migPendingMappings[lb.legacy_root]) {
+            migPendingMappings[lb.legacy_root].enabled = chk.checked;
+          }
+        });
+        const span = document.createElement("span");
+        span.innerHTML = `搬家时自动接通：<code>${escapeHtml(lb.legacy_root)}</code> → <code>${escapeHtml(lb.suggested_target)}</code>`;
+        chkWrap.appendChild(chk);
+        chkWrap.appendChild(span);
+        row.appendChild(chkWrap);
+      } else if (lb.status === "unmounted" && lb.legacy_root) {
+        const ctrl = document.createElement("div");
+        ctrl.style.display = "flex";
+        ctrl.style.gap = "8px";
+        ctrl.style.marginTop = "8px";
+        ctrl.style.flexWrap = "wrap";
+
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.style.flex = "1";
+        inp.style.minWidth = "220px";
+        inp.placeholder = `填入当前环境中「${lb.name || "该库"}」对应的文件夹路径（如 /media/...）`;
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "glass-btn";
+        btn.textContent = "抽检并接通此目录";
+
+        const msg = document.createElement("div");
+        msg.className = "dim";
+        msg.style.width = "100%";
+        if (lb.sample_file) {
+          msg.textContent = `抽检样本参考：${lb.sample_file}`;
+        }
+
+        btn.addEventListener("click", async () => {
+          const cand = inp.value.trim();
+          if (!cand) {
+            msg.textContent = "请先填入当前挂载的文件夹路径。";
+            return;
+          }
+          msg.textContent = "正在抽检样本影片…";
+          try {
+            const vres = await api("/migration/verify-media-path", {
+              method: "POST",
+              body: JSON.stringify({
+                legacy_root: lb.legacy_root,
+                candidate_dir: cand,
+                sample_rels: lb.sample_rels || [],
+              }),
+            });
+            msg.textContent = vres.reason || "";
+            if (vres.matched && vres.resolved_target) {
+              inp.value = vres.resolved_target;
+              migPendingMappings[lb.legacy_root] = {
+                name: `${lb.name || "媒体库"}（手动确认）`,
+                source_prefix: lb.legacy_root,
+                target_prefix: vres.resolved_target,
+                enabled: true,
+              };
+              const pill = head.querySelector(".safe-pill");
+              if (pill) pill.textContent = "🟢 已验证待接通";
+            }
+          } catch (err) {
+            msg.textContent = `验证失败：${err.message}`;
+          }
+        });
+
+        ctrl.appendChild(inp);
+        ctrl.appendChild(btn);
+        ctrl.appendChild(msg);
+        row.appendChild(ctrl);
+      }
+
+      list.appendChild(row);
+    }
+  }
+
+  function getConfirmedMigPathMappings() {
+    return Object.values(migPendingMappings)
+      .filter((x) => x && x.enabled && x.source_prefix && x.target_prefix)
+      .map((x) => ({
+        name: x.name,
+        source_prefix: x.source_prefix,
+        target_prefix: x.target_prefix,
+      }));
+  }
 
   async function loadMigrationAutoDetect() {
     try {
@@ -354,6 +511,7 @@
       legacy_resources_dir: $("mig-legacy-res-dir") ? $("mig-legacy-res-dir").value.trim() : "",
       translations_db_path: $("mig-trans-db").value.trim(),
       link_mode: $("mig-link-mode").value,
+      path_mappings: endpoint === "/migration/dry-run" ? [] : getConfirmedMigPathMappings(),
     };
     showNotice("mig-inline-msg", "正在扫描与核对，请稍候…", false);
     try {
@@ -374,6 +532,7 @@
 
         const lines = [];
         const dryLibs = res.libraries || [];
+        renderMigMediaPathChecks(dryLibs);
         if (dryLibs.length) {
           lines.push(`✓ 将按原分组保留 ${dryLibs.length} 个媒体库：${dryLibs.map((x) => x.name).join(" / ")}`);
         }
@@ -417,6 +576,12 @@
         ]);
 
         const lines = [];
+        const mapBox = $("mig-media-map-box");
+        if (mapBox) mapBox.classList.add("hidden");
+        const appliedPm = res.applied_path_mappings;
+        if (appliedPm && appliedPm.saved_count > 0) {
+          lines.push(`✓ 已自动写入并接通 ${appliedPm.saved_count} 条影片盘路径映射，搬家后可直接播放`);
+        }
         const migLibs = (res.catalog && res.catalog.libraries) || [];
         if (migLibs.length) {
           lines.push(`✓ 已 1:1 转为 AVera 普通媒体库（${migLibs.length} 个）：${migLibs.map((x) => x.name).join(" / ")}`);
@@ -1131,6 +1296,36 @@
       }
       wrap.appendChild(ul);
     } catch {}
+  }
+
+  if ($("btn-pm-auto")) {
+    $("btn-pm-auto").addEventListener("click", async () => {
+      setStatus("pm-msg", "正在扫描已挂载目录并抽检影片样本…", false);
+      try {
+        const res = await api("/path-mappings/auto-detect", {
+          method: "POST",
+          body: JSON.stringify({ apply: true }),
+        });
+        const cnt = (res.suggestions || []).length;
+        if (cnt > 0) {
+          const remapped = (res.applied && res.applied.remapped_sources) || 0;
+          setStatus("pm-msg", `✓ 已自动找回并接通 ${cnt} 个片库路径（刷新 ${remapped} 条片源），可立即播放。`, false);
+          loadPathMappings();
+          loadLibraries();
+        } else {
+          const unm = (res.libraries || []).filter((x) => x.status === "unmounted").length;
+          setStatus(
+            "pm-msg",
+            unm === 0
+              ? "✓ 当前所有片库路径均已直通，无需额外映射。"
+              : `未在默认挂载根目录下发现 ${unm} 个离线片库，请确认影片盘已挂载到容器内。`,
+            unm > 0
+          );
+        }
+      } catch (err) {
+        setStatus("pm-msg", `自动探测失败：${err.message}`, true);
+      }
+    });
   }
 
   $("btn-pm-add").addEventListener("click", async () => {
