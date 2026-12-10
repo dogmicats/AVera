@@ -109,6 +109,89 @@ def _age_at_release(release: str, birthday: str) -> int:
     return age if 18 <= age <= 90 else 0
 
 
+def _norm_folder_prefix(raw: str) -> str:
+    s = (raw or "").strip().replace("\\", "/")
+    while "//" in s:
+        s = s.replace("//", "/")
+    return s.rstrip("/").lower()
+
+
+def _matches_virtual_library(row: dict[str, Any], sinfo: dict[str, Any], cfg: dict[str, Any]) -> bool:
+    """Evaluate an Emby-style custom Media Library (strict folder/resource binding + optional rules)."""
+    folder_prefixes = [_norm_folder_prefix(p) for p in (cfg.get("folder_prefixes") or []) if str(p or "").strip()]
+    folder_prefixes = [p for p in folder_prefixes if p]
+    source_lib_keys = {str(k).strip() for k in (cfg.get("source_library_keys") or []) if str(k or "").strip()}
+    rules = cfg.get("rules") if isinstance(cfg.get("rules"), dict) else {}
+
+    r_prefixes = [str(x).strip().upper() for x in (rules.get("prefixes") or []) if str(x or "").strip()]
+    r_vtags = [str(x).strip().upper() for x in (rules.get("version_tags") or []) if str(x or "").strip()]
+    r_studios = [str(x).strip().lower() for x in (rules.get("studios") or []) if str(x or "").strip()]
+    r_tags = [str(x).strip().lower() for x in (rules.get("tags") or []) if str(x or "").strip()]
+    r_path_kw = [str(x).strip().lower() for x in (rules.get("path_keywords") or []) if str(x or "").strip()]
+    has_rules = bool(r_prefixes or r_vtags or r_studios or r_tags or r_path_kw)
+
+    # Empty custom library (neither folders/resources nor rules) matches nothing by design
+    if not folder_prefixes and not source_lib_keys and not has_rules:
+        return False
+
+    paths: set[str] = sinfo.get("paths") or set()
+    base_libs: set[str] = sinfo.get("base_libs") or sinfo.get("libs") or set()
+
+    # Strict Emby-style folder / resource scope: when user specifies folders or resource libraries,
+    # ONLY items with a physical/remote source inside those exact folders/resources may enter!
+    if folder_prefixes or source_lib_keys:
+        in_scope = False
+        if source_lib_keys and (base_libs & source_lib_keys):
+            in_scope = True
+        if not in_scope and folder_prefixes and paths:
+            for fp in paths:
+                for pref in folder_prefixes:
+                    if fp == pref or fp.startswith(pref + "/"):
+                        in_scope = True
+                        break
+                if in_scope:
+                    break
+        if not in_scope:
+            return False
+
+    if not has_rules:
+        return True
+
+    if r_prefixes:
+        num_u = str(row.get("number") or row.get("canonical_key") or "").upper()
+        if not any(num_u.startswith(p) for p in r_prefixes):
+            return False
+
+    if r_vtags:
+        have_v = {str(t).upper() for t in (sinfo.get("vtags") or set())} | {
+            str(m).upper() for m in (sinfo.get("mosaics") or set())
+        }
+        if sinfo.get("has_sub"):
+            have_v.add("中字")
+            have_v.add("SUB")
+        if not any(vt in have_v for vt in r_vtags):
+            return False
+
+    if r_studios:
+        st_l = str(row.get("studio") or "").lower()
+        if not st_l or not any(rs in st_l for rs in r_studios):
+            return False
+
+    if r_tags:
+        try:
+            itags = {str(t).strip().lower() for t in json.loads(row.get("tags_json") or "[]")}
+        except Exception:
+            itags = set()
+        if not any(rt in itags for rt in r_tags):
+            return False
+
+    if r_path_kw:
+        if not any(any(kw in fp for kw in r_path_kw) for fp in paths):
+            return False
+
+    return True
+
+
 class UnifiedQueryBuilder:
     """Shared filter/sort/overlay engine for AVera `/api/v1/*` and `/api/user/*`."""
 
@@ -133,32 +216,44 @@ class UnifiedQueryBuilder:
             s1 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),''), COALESCE(MAX(id),0) FROM catalog_items").fetchone()
             s2 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(id),0) FROM catalog_sources").fetchone()
             s3 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM actors").fetchone()
-            s4 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(id),0) FROM libraries").fetchone()
-            sig = (int(s1[0]), str(s1[1]), int(s1[2]), int(s2[0]), int(s2[1]), int(s3[0]), str(s3[1]), int(s4[0]), int(s4[1]))
+            s4 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(MAX(updated_at),'') FROM libraries").fetchone()
+            sig = (int(s1[0]), str(s1[1]), int(s1[2]), int(s2[0]), int(s2[1]), int(s3[0]), str(s3[1]), int(s4[0]), int(s4[1]), str(s4[2]))
             if self._snap_sig == sig and self._snap_cache is not None:
                 return self._snap_cache
 
-            lib_id_to_key = {
-                int(r["id"]): str(r["library_key"])
-                for r in cconn.execute("SELECT id, library_key FROM libraries")
-            }
+            lib_rows = [dict(r) for r in cconn.execute("SELECT id, library_key, provider, config_json FROM libraries")]
+            lib_id_to_key = {int(r["id"]): str(r["library_key"]) for r in lib_rows}
+            virtual_libs: list[tuple[str, dict[str, Any]]] = []
+            for lr in lib_rows:
+                if str(lr.get("provider") or "") == "virtual":
+                    try:
+                        vcfg = json.loads(lr.get("config_json") or "{}")
+                    except Exception:
+                        vcfg = {}
+                    virtual_libs.append((str(lr["library_key"]), vcfg))
+
             actor_rows = cconn.execute("SELECT id, canonical_name, gender, birthday FROM actors").fetchall()
             actor_by_id = {int(r["id"]): dict(r) for r in actor_rows}
             actor_by_name = {str(r["canonical_name"]): dict(r) for r in actor_rows}
 
             src_info: dict[int, dict[str, Any]] = {}
             for s in cconn.execute(
-                "SELECT item_id, library_key, is_online, version_tags_json, has_external_sub, media_info_json "
+                "SELECT item_id, library_key, file_path, is_online, version_tags_json, has_external_sub, media_info_json "
                 "FROM catalog_sources"
             ):
                 iid = int(s["item_id"])
                 slot = src_info.setdefault(
                     iid,
-                    {"libs": set(), "count": 0, "online": False, "vtags": set(), "has_sub": False, "mosaics": set()},
+                    {"libs": set(), "base_libs": set(), "paths": set(), "count": 0, "online": False, "vtags": set(), "has_sub": False, "mosaics": set()},
                 )
                 slot["count"] += 1
                 if s["library_key"]:
-                    slot["libs"].add(str(s["library_key"]))
+                    lk_s = str(s["library_key"])
+                    slot["libs"].add(lk_s)
+                    slot["base_libs"].add(lk_s)
+                fp_norm = _norm_folder_prefix(str(s["file_path"] or ""))
+                if fp_norm:
+                    slot["paths"].add(fp_norm)
                 if s["is_online"]:
                     slot["online"] = True
                 vtags = json.loads(s["version_tags_json"] or "[]")
@@ -184,8 +279,30 @@ class UnifiedQueryBuilder:
 
             rows = [dict(r) for r in cconn.execute("SELECT * FROM catalog_items").fetchall()]
 
+        # Attach matching custom/virtual Media Library keys onto each item's `libs` set
+        if virtual_libs:
+            empty_slot: dict[str, Any] = {
+                "libs": set(), "base_libs": set(), "paths": set(), "count": 0,
+                "online": False, "vtags": set(), "has_sub": False, "mosaics": set(),
+            }
+            for r in rows:
+                iid = int(r["id"])
+                slot = src_info.get(iid)
+                if slot is None:
+                    slot = {k: (set() if isinstance(v, set) else v) for k, v in empty_slot.items()}
+                    src_info[iid] = slot
+                for vkey, vcfg in virtual_libs:
+                    if _matches_virtual_library(r, slot, vcfg):
+                        slot["libs"].add(vkey)
+
+        lib_item_counts: dict[str, int] = {}
+        for slot in src_info.values():
+            for lk in slot["libs"]:
+                lib_item_counts[lk] = lib_item_counts.get(lk, 0) + 1
+
         snap = {
             "lib_id_to_key": lib_id_to_key,
+            "lib_item_counts": lib_item_counts,
             "actor_by_id": actor_by_id,
             "actor_by_name": actor_by_name,
             "src_info": src_info,
@@ -195,6 +312,10 @@ class UnifiedQueryBuilder:
         self._snap_sig = sig
         self._snap_cache = snap
         return snap
+
+    def library_item_counts(self) -> dict[str, int]:
+        """Return exact item count per library_key (including virtual folder/rule Media Libraries)."""
+        return dict(self._catalog_snapshot().get("lib_item_counts") or {})
 
     # ------------------------------------------------------------------
     # Override overlay helpers (`meta_override` in user.db)

@@ -224,6 +224,10 @@ class EmbyPreviewViewsPayload(BaseModel):
     library_key: str = ""  # Optional: reuse saved api_key when editing an existing Emby/Jellyfin library
 
 
+class InspectSubfoldersPayload(BaseModel):
+    root_path: str
+
+
 class LibraryNotifyPayload(BaseModel):
     subpath: str = ""
     sync: bool = False
@@ -772,18 +776,15 @@ def build_v1_router() -> APIRouter:
 
     @router.get("/libraries")
     def list_libraries(
+        role: str = Query(default="all", description="all | media | resource"),
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         with ctx.db.catalog_db() as conn:
             rows = conn.execute("SELECT * FROM libraries ORDER BY id ASC").fetchall()
-            counts_by_lib = {
-                str(r["library_key"]): int(r["cnt"])
-                for r in conn.execute(
-                    "SELECT library_key, COUNT(DISTINCT item_id) AS cnt FROM catalog_sources GROUP BY library_key"
-                ).fetchall()
-            }
+        counts_by_lib = ctx.query_builder.library_item_counts()
+        role_l = (role or "all").strip().lower()
         out = []
         for r in rows:
             d = dict(r)
@@ -793,15 +794,64 @@ def build_v1_router() -> APIRouter:
             # Never echo api_key plaintext
             if "api_key" in cfg and cfg["api_key"]:
                 cfg["api_key"] = "****"
+            provider = str(d.get("provider") or "local")
+            is_virtual = provider == "virtual"
+            is_resource = not is_virtual
+            show_as_media = True if is_virtual else bool(cfg.get("show_as_media_library", True))
+            if role_l == "media" and not show_as_media:
+                continue
+            if role_l == "resource" and not is_resource:
+                continue
             d["config"] = cfg
+            d["is_virtual"] = is_virtual
+            d["is_resource"] = is_resource
+            d["show_as_media_library"] = show_as_media
             d["item_count"] = counts_by_lib.get(str(d.get("library_key") or ""), 0)
-            d["is_cloud_mount"] = bool(
-                cfg.get("is_cloud_mount")
-                if "is_cloud_mount" in cfg
-                else (d["provider"] == "strm" or looks_like_cloud_mount(d["name"], d["root_path"]))
+            d["is_cloud_mount"] = (
+                False
+                if is_virtual
+                else bool(
+                    cfg.get("is_cloud_mount")
+                    if "is_cloud_mount" in cfg
+                    else (provider == "strm" or looks_like_cloud_mount(d["name"], d["root_path"]))
+                )
             )
             out.append(d)
         return {"items": out}
+
+    @router.post("/libraries/inspect-subfolders")
+    def inspect_library_subfolders(
+        payload: InspectSubfoldersPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+    ) -> dict[str, Any]:
+        """List 1st-level subfolders under a mounted path for Emby-style folder binding or 1-click split."""
+        import os as _os
+        from server.providers.local_dir import IGNORED_SUBDIR_NAMES
+
+        raw = (payload.root_path or "").strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail="请先填写文件夹路径。")
+        root = Path(canonical_source_path(raw))
+        if not root.is_dir():
+            raise HTTPException(status_code=404, detail=f"目录不存在或当前容器未挂载：{raw}")
+        subfolders: list[dict[str, str]] = []
+        try:
+            with _os.scandir(root) as it:
+                for entry in sorted(it, key=lambda e: e.name.lower()):
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    nm = entry.name
+                    if nm.startswith((".", "@", "#")) or nm.lower() in IGNORED_SUBDIR_NAMES:
+                        continue
+                    subfolders.append({
+                        "name": nm,
+                        "path": canonical_source_path(entry.path),
+                    })
+                    if len(subfolders) >= 60:
+                        break
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"无法读取目录：{exc}") from exc
+        return {"ok": True, "root_path": canonical_source_path(str(root)), "subfolders": subfolders}
 
     @router.post("/libraries")
     def register_library(
@@ -809,7 +859,7 @@ def build_v1_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        if payload.provider not in ("local", "strm", "emby", "jellyfin", "legacy_amane"):
+        if payload.provider not in ("local", "strm", "emby", "jellyfin", "legacy_amane", "virtual"):
             raise HTTPException(status_code=400, detail="Unsupported library provider")
         now = utc_now_iso()
         root_path_val = (
@@ -818,7 +868,16 @@ def build_v1_router() -> APIRouter:
             else payload.root_path
         )
         cfg_data = dict(payload.config or {})
-        if payload.is_cloud_mount is not None:
+        if payload.provider == "virtual":
+            cfg_data["is_cloud_mount"] = False
+            cfg_data["show_as_media_library"] = True
+            if isinstance(cfg_data.get("folder_prefixes"), list):
+                cfg_data["folder_prefixes"] = [
+                    canonical_source_path(str(p).strip())
+                    for p in cfg_data["folder_prefixes"]
+                    if str(p or "").strip()
+                ]
+        elif payload.is_cloud_mount is not None:
             cfg_data["is_cloud_mount"] = bool(payload.is_cloud_mount)
         elif "is_cloud_mount" not in cfg_data:
             cfg_data["is_cloud_mount"] = (
@@ -891,7 +950,10 @@ def build_v1_router() -> APIRouter:
                 for ck, cv in payload.config.items():
                     if ck == "api_key" and (not cv or str(cv).strip() == "****"):
                         continue
-                    cfg[ck] = cv
+                    if ck == "folder_prefixes" and isinstance(cv, list):
+                        cfg[ck] = [canonical_source_path(str(p).strip()) for p in cv if str(p or "").strip()]
+                    else:
+                        cfg[ck] = cv
             if payload.is_cloud_mount is not None:
                 cfg["is_cloud_mount"] = bool(payload.is_cloud_mount)
             if payload.auto_scan_interval_sec is not None:
@@ -1022,6 +1084,15 @@ def build_v1_router() -> APIRouter:
             if amane_db.is_dir():
                 amane_db = amane_db / "amane.db"
             return ctx.legacy_provider.import_catalog(amane_db, library_key=library_key, limit=eff_limit)
+        if provider == "virtual":
+            cnt = ctx.query_builder.library_item_counts().get(library_key, 0)
+            return {
+                "ok": True,
+                "virtual": True,
+                "library_key": library_key,
+                "items_upserted": cnt,
+                "detail": "自建媒体库按指定文件夹与规则实时归集，无需单独扫盘。",
+            }
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
     @router.post("/libraries/{library_key}/notify")

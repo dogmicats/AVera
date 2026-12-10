@@ -1015,6 +1015,89 @@ def test_actor_avatar_signing_slimmer_protection_fanart_fallback_emby_views_and_
             assert uconn.execute("SELECT COUNT(*) FROM favorites WHERE canonical_key='SSIS-900'").fetchone()[0] == 1
 
 
+def test_custom_emby_style_folder_and_rule_media_libraries(tmp_path: Path) -> None:
+    """Verify 4-layer model: Resource Libraries + Emby-style strict folder-bound Media Libraries + rule-based Media Libraries."""
+    root = tmp_path / "media_pool"
+    giga_dir = root / "GIGA"
+    giga2_dir = root / "GIGA2"
+    other_dir = root / "OTHER"
+    (root / "behind the scenes").mkdir(parents=True)
+    for d in (giga_dir, giga2_dir, other_dir):
+        d.mkdir(parents=True)
+    f_giga = giga_dir / "GIGP-001.mp4"
+    f_giga2 = giga2_dir / "GIGP-002.mp4"
+    f_other = other_dir / "SSIS-501-UC.mp4"
+    for f in (f_giga, f_giga2, f_other):
+        f.write_bytes(b"VID")
+
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        hdrs = _login_admin(client)
+
+        # 1. Inspect subfolders ignores `behind the scenes` and returns GIGA / GIGA2 / OTHER
+        r_sub = client.post("/api/v1/libraries/inspect-subfolders", json={"root_path": str(root)}, headers=hdrs)
+        assert r_sub.status_code == 200, r_sub.text
+        sub_names = [x["name"] for x in r_sub.json()["subfolders"]]
+        assert sub_names == ["GIGA", "GIGA2", "OTHER"]
+
+        # 2. Register ONE pure Resource Library (show_as_media_library=False) covering the whole root
+        assert client.post(
+            "/api/v1/libraries",
+            json={
+                "library_key": "res-root",
+                "name": "底层总资源盘",
+                "provider": "local",
+                "root_path": str(root),
+                "config": {"show_as_media_library": False},
+            },
+            headers=hdrs,
+        ).status_code == 200
+        assert client.post("/api/v1/libraries/res-root/scan", headers=hdrs).status_code == 200
+
+        # Pure resource library appears in role=resource, hidden from role=media
+        assert len(client.get("/api/v1/libraries?role=media", headers=hdrs).json()["items"]) == 0
+        assert len(client.get("/api/v1/libraries?role=resource", headers=hdrs).json()["items"]) == 1
+
+        # 3. Create strict Emby-style folder-bound Media Library (ONLY `/GIGA`, MUST NOT leak `/GIGA2` or `/OTHER`!)
+        r_v1 = client.post(
+            "/api/v1/libraries",
+            json={
+                "library_key": "vlib-giga-only",
+                "name": "GIGA 专属媒体库",
+                "provider": "virtual",
+                "config": {"folder_prefixes": [str(giga_dir)]},
+            },
+            headers=hdrs,
+        )
+        assert r_v1.status_code == 200, r_v1.text
+
+        # 4. Create rule-based Media Library (cracked/UC version tag across resource pool)
+        r_v2 = client.post(
+            "/api/v1/libraries",
+            json={
+                "library_key": "vlib-cracked",
+                "name": "破解专区",
+                "provider": "virtual",
+                "config": {"source_library_keys": ["res-root"], "rules": {"version_tags": ["破解"]}},
+            },
+            headers=hdrs,
+        )
+        assert r_v2.status_code == 200, r_v2.text
+
+        # Verify real-time item_count & query filtering!
+        media_libs = {x["library_key"]: x for x in client.get("/api/v1/libraries?role=media", headers=hdrs).json()["items"]}
+        assert media_libs["vlib-giga-only"]["item_count"] == 1
+        assert media_libs["vlib-cracked"]["item_count"] == 1
+
+        giga_items = client.get("/api/v1/catalog/items?library_key=vlib-giga-only", headers=hdrs).json()["items"]
+        assert [x["canonical_key"] for x in giga_items] == ["GIGP-001"]
+
+        cracked_items = client.get("/api/v1/catalog/items?library_key=vlib-cracked", headers=hdrs).json()["items"]
+        assert [x["canonical_key"] for x in cracked_items] == ["SSIS-501"]
+
+
+
 
 
 

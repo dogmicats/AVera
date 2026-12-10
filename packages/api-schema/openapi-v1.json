@@ -1257,15 +1257,39 @@
         ],
         "summary": "List Libraries",
         "operationId": "list_libraries_api_v1_libraries_get",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "all | media | resource",
+              "default": "all",
+              "title": "Role"
+            },
+            "description": "all | media | resource"
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": true,
                   "type": "object",
+                  "additionalProperties": true,
                   "title": "Response List Libraries Api V1 Libraries Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -1279,10 +1303,54 @@
         "summary": "Register Library",
         "operationId": "register_library_api_v1_libraries_post",
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/LibraryCreatePayload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Register Library Api V1 Libraries Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/libraries/inspect-subfolders": {
+      "post": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Inspect Library Subfolders",
+        "description": "List 1st-level subfolders under a mounted path for Emby-style folder binding or 1-click split.",
+        "operationId": "inspect_library_subfolders_api_v1_libraries_inspect_subfolders_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InspectSubfoldersPayload"
               }
             }
           },
@@ -1296,7 +1364,7 @@
                 "schema": {
                   "additionalProperties": true,
                   "type": "object",
-                  "title": "Response Register Library Api V1 Libraries Post"
+                  "title": "Response Inspect Library Subfolders Api V1 Libraries Inspect Subfolders Post"
                 }
               }
             }
@@ -23054,6 +23122,19 @@
         },
         "type": "object",
         "title": "IngestPipelineConfigPayload"
+      },
+      "InspectSubfoldersPayload": {
+        "properties": {
+          "root_path": {
+            "type": "string",
+            "title": "Root Path"
+          }
+        },
+        "type": "object",
+        "required": [
+          "root_path"
+        ],
+        "title": "InspectSubfoldersPayload"
       },
       "LLMConfigPayload": {
         "properties": {

@@ -3,9 +3,13 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-10 21:05
+## [0.3.5-m3.5.1] - 2026-12-10 22:04
 
-> 影响前序版本：① 控制台顶部将原本混在一起的「片库与接入」清晰拆分为「**片库与片单**（作品档案与纯元数据片单，不绑定硬盘路径）」与「**媒体库**（指向本地硬盘/网盘/Emby 视频资源的管理页）」，并在搬家页与媒体库页明确宣示「作品档案居中、资源挂在数据下」结构（同时接 Emby 与本地目录天生互补不冲突）；② 无竖版海报仅含横图的影片在缩略图渲染时自动走人脸感知临时竖版裁切（`v3_temp_poster_*.webp`），同时自治管家 `poster_audit` 优先调用刮削引擎为缺失竖版海报或临时裁切图的影片自动补齐官方高清竖版海报；③ Emby `memory_only` 模式在合并收藏/进度/评分之外同步无损补齐缺失元数据（简介/厂牌/发行日/标签/评分），绝不覆盖已有或锁定字段。
+> 影响前序版本：① 正式定型「**片库**（全库总览）/ **媒体库**（作品数据+资源+分类，支持自建指定文件夹与规则）/ **资源库**（底层硬盘/网盘/Emby 路径与连接）/ **片单**（个人主题清单）」四层命名与控制台布局；② 新增 `provider="virtual"` 自建媒体库引擎与 `POST /api/v1/libraries/inspect-subfolders`，支持像 Emby 一样严格限定只收录指定文件夹内的影片（防 `/GIGA` 误匹配 `/GIGA2`），也支持合并多资源库、叠加番号前缀/版本/厂牌/标签自动归类规则，并支持把底层大盘设为纯资源库（`show_as_media_library=false`），同时原生兼容所有端查询与多用户分库授权；③ 修复 Emby 选库 UI 复选框纵向错位、修复每个 Emby 库都误显示 `1 部`（改读真实 `TotalRecordCount`）与 `旧JAV` 中文紧贴未自动勾选的问题。
+
+### Added & Fixed (四层「片库/媒体库/资源库/片单」定型、Emby 原生手感自建指定文件夹/规则媒体库)
+- **自建媒体库引擎与一级子目录探测 (`server/domains/query_builder.py`, `server/api/v1/router.py`, `packages/api-schema/openapi-v1.json`)**：`_catalog_snapshot()` 新增 `_matches_virtual_library()` 实时计算所有 `provider="virtual"` 自建媒体库归属并附带 `library_item_counts()`（版本戳含 `libraries.updated_at` 修改即生效）；`GET /api/v1/libraries` 新增 `role=all|media|resource` 过滤与 `is_virtual`/`is_resource`/`show_as_media_library` 字段；新增 `POST /api/v1/libraries/inspect-subfolders` 供一键挑子文件夹；重导 OpenAPI 并补齐端到端单测（`tests/test_smart_migration_paths.py`）。
+- **四层控制台体验升级与 Emby 选库 UI 修复 (`apps/web/{index.html,styles.css,app.js}`, `server/providers/emby_jellyfin.py`)**：「片库与媒体库」页顶部新增「媒体库分栏」与「我的片单」双栏筛选；「资源库管理」页支持添加/编辑底层资源库（含「是否同时作为同名媒体库展示」开关）与「自建媒体库」抽屉（多行指定文件夹 + 一键读取子文件夹勾选 + 多资源库合并 + 可选自动归类规则）；修复 `.emby-view-item` / `.inline-check` 横排样式、真实 Emby 影片数统计与中文紧贴 `JAV` 识别。
 
 ### Added & Fixed (临时竖版裁切 + 刮削自动补齐官方海报、Emby 记忆与元数据互补、彻底拆分「片库与片单」与「媒体库」)
 - **两段式竖版海报补齐 (`server/scraper/cropper.py`, `server/api/v1/router.py`, `server/caretaker/service.py`)**：`smart_crop_poster()` 支持自定义前缀与哈希缓存命中秒返；`GET /api/v1/media/thumb/{item_id}` 对空 `poster_path` 回退 `fanart_path` 的竖版档位（`thumb_sm`/`thumb_md`）自动生成 `v3_temp_poster_*.webp` 临时人脸裁切图；`CaretakerService.run_job("poster_audit")` 优先巡检空海报与 `v3_temp_poster_` 影片，先调 `self.scraper.scrape_number()` 拉取官方原生竖版海报（`v3_official_poster_*.webp`）替换临时裁切，离线时回退临时裁切并持续等待后续自动升级。

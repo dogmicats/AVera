@@ -1137,10 +1137,16 @@
   // --- Tab 2: Libraries & Standard Film Cards ---
 
   let editingLibraryKey = "";
+  let editingVirtualLibKey = "";
+  let cachedLibraries = [];
+  let activeLibraryKey = "";
+  let activeLibraryName = "";
 
   function openLibraryEditor(lib) {
     editingLibraryKey = lib ? String(lib.library_key || "") : "";
     const box = $("lib-admin-box");
+    const vBox = $("vlib-admin-box");
+    if (vBox) vBox.classList.add("hidden");
     const titleEl = $("lib-form-title");
     const pills = $("lib-provider-pills");
     const viewsWrap = $("lib-emby-views-wrap");
@@ -1149,7 +1155,7 @@
       viewsWrap.classList.add("hidden");
     }
     if (lib) {
-      if (titleEl) titleEl.textContent = `编辑媒体库：${lib.name || lib.library_key}`;
+      if (titleEl) titleEl.textContent = `编辑资源库：${lib.name || lib.library_key}`;
       updateProviderForm(lib.provider || "local");
       if (pills) pills.classList.add("hidden");
       $("lib-name").value = lib.name || "";
@@ -1157,21 +1163,81 @@
       $("lib-apikey").value = "";
       const cfg = lib.config || {};
       $("lib-username").value = cfg.username || "";
-      if ($("lib-emby-sync-mode")) $("lib-emby-sync-mode").value = cfg.sync_mode || "full";
+      if ($("lib-emby-sync-mode")) $("lib-emby-sync-mode").value = cfg.sync_mode || "memory_only";
       if ($("lib-emby-jav-only")) $("lib-emby-jav-only").checked = cfg.only_jav_pattern !== false;
+      if ($("lib-show-as-media")) $("lib-show-as-media").checked = lib.show_as_media_library !== false;
       $("btn-lib-add").textContent = "保存修改";
     } else {
-      if (titleEl) titleEl.textContent = "添加媒体库（全程默认只读，绝不改动原盘文件）";
+      if (titleEl) titleEl.textContent = "添加资源库（全程默认只读，绝不改动原盘文件）";
       if (pills) pills.classList.remove("hidden");
       updateProviderForm("local");
       $("lib-name").value = "";
       $("lib-root").value = "";
       $("lib-apikey").value = "";
       $("lib-username").value = "";
-      if ($("lib-emby-sync-mode")) $("lib-emby-sync-mode").value = "full";
+      if ($("lib-emby-sync-mode")) $("lib-emby-sync-mode").value = "memory_only";
       if ($("lib-emby-jav-only")) $("lib-emby-jav-only").checked = true;
-      $("btn-lib-add").textContent = "保存媒体库";
+      if ($("lib-show-as-media")) $("lib-show-as-media").checked = true;
+      $("btn-lib-add").textContent = "保存资源库";
     }
+    box.classList.remove("hidden");
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function renderVirtualLibSourceChips(selectedKeys) {
+    const wrap = $("vlib-sources-wrap");
+    if (!wrap) return;
+    wrap.textContent = "";
+    const selSet = new Set((selectedKeys || []).map(String));
+    const resLibs = (cachedLibraries || []).filter((x) => !x.is_virtual && x.provider !== "virtual");
+    if (!resLibs.length) {
+      const sp = document.createElement("span");
+      sp.className = "dim";
+      sp.style.fontSize = "12px";
+      sp.textContent = "暂无已接入的资源库（可直接填上方文件夹路径）。";
+      wrap.appendChild(sp);
+      return;
+    }
+    for (const rl of resLibs) {
+      const lbl = document.createElement("label");
+      lbl.className = "inline-check chip";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.value = String(rl.library_key);
+      chk.checked = selSet.has(String(rl.library_key));
+      const tx = document.createElement("span");
+      tx.textContent = `${rl.name || rl.library_key}（${rl.item_count || 0} 部）`;
+      lbl.appendChild(chk);
+      lbl.appendChild(tx);
+      wrap.appendChild(lbl);
+    }
+  }
+
+  function openVirtualLibEditor(vlib) {
+    editingVirtualLibKey = vlib ? String(vlib.library_key || "") : "";
+    const box = $("vlib-admin-box");
+    const rBox = $("lib-admin-box");
+    if (rBox) rBox.classList.add("hidden");
+    const subWrap = $("vlib-subfolders-wrap");
+    if (subWrap) {
+      subWrap.textContent = "";
+      subWrap.classList.add("hidden");
+    }
+    const cfg = (vlib && vlib.config) || {};
+    const rules = cfg.rules || {};
+    if ($("vlib-form-title")) {
+      $("vlib-form-title").textContent = vlib
+        ? `🗂️ 编辑自建媒体库：${vlib.name || vlib.library_key}`
+        : "🗂️ 自建媒体库（严格指定文件夹 / 合并多资源库 / 可选附加规则）";
+    }
+    $("vlib-name").value = vlib ? (vlib.name || "") : "";
+    $("vlib-folders").value = (cfg.folder_prefixes || []).join("\n");
+    $("vlib-rule-prefixes").value = (rules.prefixes || []).join(", ");
+    $("vlib-rule-vtags").value = (rules.version_tags || []).join(", ");
+    $("vlib-rule-studios").value = (rules.studios || []).join(", ");
+    $("vlib-rule-tags").value = (rules.tags || []).join(", ");
+    renderVirtualLibSourceChips(cfg.source_library_keys || []);
+    setStatus("vlib-msg", "", false);
     box.classList.remove("hidden");
     box.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
@@ -1184,6 +1250,145 @@
       openLibraryEditor(null);
     }
   });
+  const btnToggleVlib = $("btn-toggle-add-vlib");
+  if (btnToggleVlib) {
+    btnToggleVlib.addEventListener("click", () => {
+      const box = $("vlib-admin-box");
+      if (!box.classList.contains("hidden") && !editingVirtualLibKey) {
+        box.classList.add("hidden");
+      } else {
+        openVirtualLibEditor(null);
+      }
+    });
+  }
+  const btnVlibCancel = $("btn-vlib-cancel");
+  if (btnVlibCancel) {
+    btnVlibCancel.addEventListener("click", () => {
+      editingVirtualLibKey = "";
+      $("vlib-admin-box").classList.add("hidden");
+    });
+  }
+  const btnVlibProbe = $("btn-vlib-probe-folders");
+  if (btnVlibProbe) {
+    btnVlibProbe.addEventListener("click", async () => {
+      const rootP = $("vlib-probe-root").value.trim();
+      if (!rootP) {
+        setStatus("vlib-msg", "请先输入一个容器内已挂载的根目录（如 /media）。", true);
+        return;
+      }
+      btnVlibProbe.disabled = true;
+      setStatus("vlib-msg", "正在读取一级子文件夹…", false);
+      try {
+        const res = await api("/libraries/inspect-subfolders", {
+          method: "POST",
+          body: JSON.stringify({ root_path: rootP }),
+        });
+        const subs = res.subfolders || [];
+        const wrap = $("vlib-subfolders-wrap");
+        wrap.textContent = "";
+        if (!subs.length) {
+          wrap.classList.add("hidden");
+          setStatus("vlib-msg", "该目录下没有找到一级子文件夹，可直接把该目录路径填进上方。", false);
+          return;
+        }
+        wrap.classList.remove("hidden");
+        const curFolders = () =>
+          $("vlib-folders").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        const curSet = new Set(curFolders());
+        for (const sf of subs) {
+          const lbl = document.createElement("label");
+          lbl.className = "emby-view-item";
+          const left = document.createElement("span");
+          left.className = "emby-view-left";
+          const chk = document.createElement("input");
+          chk.type = "checkbox";
+          chk.checked = curSet.has(sf.path);
+          chk.addEventListener("change", () => {
+            const list = curFolders().filter((p) => p !== sf.path);
+            if (chk.checked) list.push(sf.path);
+            $("vlib-folders").value = list.join("\n");
+          });
+          const nm = document.createElement("span");
+          nm.className = "emby-view-name";
+          nm.textContent = sf.name;
+          const pt = document.createElement("span");
+          pt.className = "emby-view-hint";
+          pt.textContent = sf.path;
+          left.appendChild(chk);
+          left.appendChild(nm);
+          lbl.appendChild(left);
+          lbl.appendChild(pt);
+          wrap.appendChild(lbl);
+        }
+        setStatus("vlib-msg", `✓ 已读取 ${subs.length} 个子文件夹，勾选即可加入上方指定文件夹列表。`, false);
+      } catch (err) {
+        setStatus("vlib-msg", err.message, true);
+      } finally {
+        btnVlibProbe.disabled = false;
+      }
+    });
+  }
+  const btnVlibSave = $("btn-vlib-save");
+  if (btnVlibSave) {
+    btnVlibSave.addEventListener("click", async () => {
+      const name = $("vlib-name").value.trim();
+      const folderPrefixes = $("vlib-folders").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const sourceKeys = Array.from(
+        document.querySelectorAll('#vlib-sources-wrap input[type="checkbox"]:checked')
+      ).map((c) => c.value);
+      const splitCsv = (id) => ($(id) ? $(id).value : "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      const rules = {
+        prefixes: splitCsv("vlib-rule-prefixes"),
+        version_tags: splitCsv("vlib-rule-vtags"),
+        studios: splitCsv("vlib-rule-studios"),
+        tags: splitCsv("vlib-rule-tags"),
+      };
+      const hasRules = Object.values(rules).some((arr) => arr.length > 0);
+      if (!name) {
+        setStatus("vlib-msg", "请填写自建媒体库名称。", true);
+        return;
+      }
+      if (!folderPrefixes.length && !sourceKeys.length && !hasRules) {
+        setStatus("vlib-msg", "请至少指定 1 个文件夹、勾选 1 个来源资源库，或填写 1 条归类规则。", true);
+        return;
+      }
+      const cfg = {
+        folder_prefixes: folderPrefixes,
+        source_library_keys: sourceKeys,
+        rules,
+        show_as_media_library: true,
+      };
+      try {
+        if (editingVirtualLibKey) {
+          await api(`/libraries/${encodeURIComponent(editingVirtualLibKey)}`, {
+            method: "PUT",
+            body: JSON.stringify({ name, config: cfg }),
+          });
+          setStatus("lib-msg", `✓ 已更新自建媒体库「${name}」。`, false);
+          editingVirtualLibKey = "";
+        } else {
+          const slug = `vlib-${Date.now().toString(36)}`;
+          await api("/libraries", {
+            method: "POST",
+            body: JSON.stringify({
+              library_key: slug,
+              name,
+              provider: "virtual",
+              root_path: folderPrefixes[0] || "",
+              read_only: true,
+              config: cfg,
+            }),
+          });
+          setStatus("lib-msg", `✓ 已创建自建媒体库「${name}」，现已在「片库与媒体库」分栏生效！`, false);
+        }
+        $("vlib-admin-box").classList.add("hidden");
+        await loadLibraries();
+        await loadCatalog();
+      } catch (err) {
+        setStatus("vlib-msg", err.message, true);
+      }
+    });
+  }
   $("btn-lib-cancel").addEventListener("click", () => {
     editingLibraryKey = "";
     $("lib-admin-box").classList.add("hidden");
@@ -1658,16 +1863,135 @@
 
   let libLoadSeq = 0;
 
+  function renderCatalogLibrariesBar(items) {
+    const bar = $("cat-libraries-bar");
+    if (!bar) return;
+    bar.textContent = "";
+    const mediaLibs = (items || []).filter((x) => x.show_as_media_library !== false);
+
+    const allBtn = document.createElement("button");
+    allBtn.type = "button";
+    allBtn.className = `chip clickable${!activeLibraryKey ? " active-coll" : ""}`;
+    allBtn.textContent = "全部片库";
+    allBtn.addEventListener("click", () => {
+      activeLibraryKey = "";
+      activeLibraryName = "";
+      renderCatalogLibrariesBar(cachedLibraries);
+      loadCatalog();
+    });
+    bar.appendChild(allBtn);
+
+    for (const lb of mediaLibs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isAct = activeLibraryKey === lb.library_key;
+      btn.className = `chip clickable${isAct ? " active-coll" : ""}`;
+      const prefix = lb.is_virtual || lb.provider === "virtual" ? "🗂️ " : "";
+      btn.textContent = `${prefix}${lb.name || lb.library_key}（${lb.item_count || 0}）`;
+      btn.addEventListener("click", () => {
+        activeLibraryKey = lb.library_key;
+        activeLibraryName = lb.name || lb.library_key;
+        renderCatalogLibrariesBar(cachedLibraries);
+        loadCatalog();
+      });
+      bar.appendChild(btn);
+    }
+  }
+
   async function loadLibraries() {
     const seq = ++libLoadSeq;
     const container = $("lib-list");
+    const vContainer = $("vlib-list");
+    const vWrap = $("vlib-list-wrap");
     try {
       const res = await api("/libraries");
       if (seq !== libLoadSeq) return; // Ignore stale concurrent response -> NEVER duplicate cards!
       const items = res.items || [];
+      cachedLibraries = items;
+      renderCatalogLibrariesBar(items);
+
+      const virtualLibs = items.filter((x) => x.is_virtual || x.provider === "virtual");
+      const resourceLibs = items.filter((x) => !x.is_virtual && x.provider !== "virtual");
+
+      if (vContainer && vWrap) {
+        vContainer.textContent = "";
+        vWrap.classList.toggle("hidden", !virtualLibs.length);
+        for (const vl of virtualLibs) {
+          const card = document.createElement("div");
+          card.className = "library-card";
+          const head = document.createElement("div");
+          head.className = "library-card-head";
+          const nm = document.createElement("strong");
+          nm.textContent = `${vl.name || vl.library_key}（${vl.item_count || 0} 部）`;
+          const pill = document.createElement("span");
+          pill.className = "safe-pill";
+          pill.textContent = "🗂️ 自建媒体库";
+          head.appendChild(nm);
+          head.appendChild(pill);
+          card.appendChild(head);
+
+          const cfg = vl.config || {};
+          const descParts = [];
+          if ((cfg.folder_prefixes || []).length) descParts.push(`指定文件夹：${cfg.folder_prefixes.join(" / ")}`);
+          if ((cfg.source_library_keys || []).length) descParts.push(`合并资源库：${cfg.source_library_keys.length} 个`);
+          const rl = cfg.rules || {};
+          const rSummary = [
+            ...(rl.prefixes || []).map((x) => `前缀:${x}`),
+            ...(rl.version_tags || []).map((x) => `版本:${x}`),
+            ...(rl.studios || []).map((x) => `厂牌:${x}`),
+            ...(rl.tags || []).map((x) => `标签:${x}`),
+          ];
+          if (rSummary.length) descParts.push(`规则：${rSummary.join(" · ")}`);
+          const pathEl = document.createElement("div");
+          pathEl.className = "library-card-path";
+          pathEl.textContent = descParts.join(" ｜ ") || "自定义媒体库";
+          pathEl.title = pathEl.textContent;
+          card.appendChild(pathEl);
+
+          const actions = document.createElement("div");
+          actions.className = "library-card-actions";
+          const openBtn = document.createElement("button");
+          openBtn.className = "glass-btn";
+          openBtn.textContent = "进入查看";
+          openBtn.addEventListener("click", () => {
+            activeLibraryKey = vl.library_key;
+            activeLibraryName = vl.name || vl.library_key;
+            renderCatalogLibrariesBar(cachedLibraries);
+            switchTab("catalog");
+            loadCatalog();
+          });
+          actions.appendChild(openBtn);
+          if (currentRole === "admin") {
+            const editBtn = document.createElement("button");
+            editBtn.className = "glass-btn";
+            editBtn.textContent = "编辑";
+            editBtn.addEventListener("click", () => openVirtualLibEditor(vl));
+            actions.appendChild(editBtn);
+
+            const delBtn = document.createElement("button");
+            delBtn.className = "glass-btn danger-ghost";
+            delBtn.textContent = "移除";
+            delBtn.addEventListener("click", async () => {
+              if (!window.confirm(`确定移除自建媒体库「${vl.name}」吗？（不会影响底层资源库、硬盘文件或你的收藏进度）`)) return;
+              await api(`/libraries/${encodeURIComponent(vl.library_key)}?remove_orphan_items=false`, { method: "DELETE" });
+              if (activeLibraryKey === vl.library_key) {
+                activeLibraryKey = "";
+                activeLibraryName = "";
+              }
+              setStatus("lib-msg", `✓ 已移除自建媒体库「${vl.name}」。`, false);
+              await loadLibraries();
+              await loadCatalog();
+            });
+            actions.appendChild(delBtn);
+          }
+          card.appendChild(actions);
+          vContainer.appendChild(card);
+        }
+      }
+
       container.textContent = "";
-      $("lib-list-wrap").classList.toggle("hidden", !items.length);
-      for (const lib of items) {
+      $("lib-list-wrap").classList.toggle("hidden", !resourceLibs.length);
+      for (const lib of resourceLibs) {
         const card = document.createElement("div");
         card.className = "library-card";
 
@@ -1680,12 +2004,13 @@
         const typePill = document.createElement("span");
         typePill.className = "safe-pill";
         const isMemOnly = (lib.config || {}).sync_mode === "memory_only";
+        const pureResTag = lib.show_as_media_library === false ? " · 纯资源库" : "";
         typePill.textContent =
-          lib.provider === "emby" || lib.provider === "jellyfin"
+          (lib.provider === "emby" || lib.provider === "jellyfin"
             ? (isMemOnly ? `🧠 ${PROVIDER_CN[lib.provider] || lib.provider}·仅记忆` : `🎬 ${PROVIDER_CN[lib.provider] || lib.provider}`)
             : isCloudLib
               ? "☁️ 网盘防风控"
-              : "💾 本地硬盘";
+              : "💾 本地硬盘") + pureResTag;
         head.appendChild(nm);
         head.appendChild(typePill);
         card.appendChild(head);
@@ -1937,11 +2262,19 @@
     });
   }
 
+  const btnCatGotoVlib = $("btn-cat-goto-vlib");
+  if (btnCatGotoVlib) {
+    btnCatGotoVlib.addEventListener("click", () => {
+      switchTab("libraries");
+      openVirtualLibEditor(null);
+    });
+  }
   const btnCatGotoLibs = $("btn-cat-goto-libs");
   if (btnCatGotoLibs) btnCatGotoLibs.addEventListener("click", () => switchTab("libraries"));
   const btnCatRefresh = $("btn-cat-refresh");
   if (btnCatRefresh) {
     btnCatRefresh.addEventListener("click", () => {
+      loadLibraries();
       loadCollections();
       loadCatalog();
     });
@@ -1953,10 +2286,23 @@
     const q = encodeURIComponent($("cat-search").value.trim());
     const actorParam = activeActorFilter ? `&actor=${encodeURIComponent(activeActorFilter)}` : "";
     const collParam = activeCollectionId > 0 ? `&collection_id=${activeCollectionId}` : "";
+    const libParam = activeLibraryKey ? `&library_key=${encodeURIComponent(activeLibraryKey)}` : "";
     const fStrip = $("cat-filter-strip");
     fStrip.textContent = "";
-    const hasFilter = Boolean(activeActorFilter || activeCollectionId > 0);
+    const hasFilter = Boolean(activeActorFilter || activeCollectionId > 0 || activeLibraryKey);
     fStrip.classList.toggle("hidden", !hasFilter);
+    if (activeLibraryKey) {
+      const chL = document.createElement("span");
+      chL.className = "chip clickable";
+      chL.textContent = `当前媒体库：${activeLibraryName || activeLibraryKey}  ✕`;
+      chL.addEventListener("click", () => {
+        activeLibraryKey = "";
+        activeLibraryName = "";
+        renderCatalogLibrariesBar(cachedLibraries);
+        loadCatalog();
+      });
+      fStrip.appendChild(chL);
+    }
     if (activeActorFilter) {
       const ch = document.createElement("span");
       ch.className = "chip clickable";
@@ -1980,7 +2326,7 @@
       fStrip.appendChild(ch2);
     }
     try {
-      const res = await api(`/catalog/items?limit=60&q=${q}${actorParam}${collParam}`);
+      const res = await api(`/catalog/items?limit=60&q=${q}${actorParam}${collParam}${libParam}`);
       if (seq !== catLoadSeq) return;
       grid.textContent = "";
       lastCatalogItems = res.items || [];
@@ -2023,6 +2369,7 @@
       setStatus("lib-msg", "添加 Emby / Jellyfin 媒体库需要填写 API 密钥。", true);
       return;
     }
+    const showAsMedia = $("lib-show-as-media") ? $("lib-show-as-media").checked : true;
     const config = meta.needsEmby
       ? {
           base_url: root,
@@ -2030,9 +2377,10 @@
           username,
           sync_mode: syncMode,
           only_jav_pattern: onlyJav,
+          show_as_media_library: showAsMedia,
           ...(pickedViews.length ? { selected_view_ids: pickedViews } : {}),
         }
-      : {};
+      : { show_as_media_library: showAsMedia };
     try {
       if (editingLibraryKey) {
         await api(`/libraries/${encodeURIComponent(editingLibraryKey)}`, {
