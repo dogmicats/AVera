@@ -3,9 +3,13 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-10 18:12
+## [0.3.5-m3.5.1] - 2026-12-10 18:47
 
-> 影响前序版本：① 搬家第一步干跑预检（`POST /api/v1/migration/dry-run`）自动抽检旧版每个媒体库的真实样本影片路径，自动探测已重新挂载的新目录（`direct` / `auto_matched` / `unmounted`）并在向导内就地确认与验证（`POST /api/v1/migration/verify-media-path`），第二步迁移（`POST /api/v1/migration/run`）直接自动写入确认映射并立即接通播片；另增 `POST /api/v1/path-mappings/auto-detect` 支持搬家后一键自动找回并接通；② `user.db` 平滑由 v5 自动升级至 v6（含多用户管理、分库授权与五大能力开关），并按红队全接口复核补齐 `suggest`、`/api/user/search/smart`、`facets/{top,kind}` 分库硬过滤及 `/api/v1/search/expand` 方法名修复，全部既有契约 100% 向后兼容。
+> 影响前序版本：① 修复搬家第一步干跑预检（`POST /api/v1/migration/dry-run`）在真实 NAS 十万级缩略图资源目录（`amane-resources`）下因无上限递归 `rglob` 卡死数分钟的性能缺陷，改用 0.45 秒 / 2000 文件有界快速采样且 `amane.db` 合并为单次只读打开（真机实测从数分钟降至约 2 秒完成）；② 新增 `GET /api/v1/migration/progress` 与异步模式（`async_mode=true`），搬家向导第一步检查、第二步全量迁移与第三步增量同步全程显示实时进度条、当前阶段与已耗时（刷新页面可自动续看进度，避免大库迁移长连接超时）。
+
+### Fixed & Added (搬家预检秒级加速与全流程实时进度条)
+- **消除 NAS 大目录干跑卡顿 (`server/db/migrate_v3.py`, `server/providers/legacy_amane.py`)**：`_dir_stats()` 改用有界 `os.scandir`（上限 2,000 文件 / 0.45s 时间预算，超限标 `truncated: true` 秒返）；`dry_run()` 复用单次 `open_legacy_ro(amane.db)` 连接且每库抽检 3 样本、2 命中即快速放行；`_default_media_mount_roots()` 自动兼容 `/media2` 等多挂载根。
+- **全流程实时进度条 (`server/db/migrate_v3.py`, `server/api/v1/router.py`, `apps/web/{index.html,styles.css,app.js}`)**：新增后台异步任务调度与 `GET /api/v1/migration/progress`（覆盖 `amane.db` 每 150 部、个人表与磁盘资产每 200 份文件实时汇报），Web 搬家向导展示暗夜蔷薇实时进度条与耗时，页面刷新可自动接续轮询；补齐异步进度单测并重导 `packages/api-schema/openapi-v1.json`（443 paths）。
 
 ### Fixed (多用户 RBAC 红队全接口复核 4 项收口)
 - **搜索联想与兼容智能搜索补齐分库硬过滤 (`server/domains/search_stats_tier.py`, `server/api/v1/m35_router.py`, `server/compat/m35_compat.py`)**：`GET /api/v1/suggest`、`GET /api/user/suggest` 与 `GET /api/user/search/smart` 接入 `resolve_allowed_library_keys`，受限账号不再通过搜索联想或兼容智能搜索看到未授权媒体库影片、演员或标签。

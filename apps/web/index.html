@@ -142,6 +142,16 @@
             <button id="btn-mig-run" class="glass-btn" disabled>② 确认无误，开始迁移</button>
             <button id="btn-mig-go-lib" class="glass-btn hidden">去片库看看迁移结果 →</button>
           </div>
+          <div id="mig-progress-box" class="mig-progress-box hidden" aria-live="polite">
+            <div class="mig-progress-head">
+              <span id="mig-progress-label" class="mig-progress-label">正在准备…</span>
+              <span id="mig-progress-meta" class="mig-progress-meta">0% · 0.0s</span>
+            </div>
+            <div class="mig-progress-track">
+              <div id="mig-progress-fill" class="mig-progress-fill" style="width: 0%"></div>
+            </div>
+            <div id="mig-progress-detail" class="dim" style="margin-top: 6px; font-size: 12px;"></div>
+          </div>
           <div id="mig-inline-msg" class="inline-notice hidden"></div>
         </div>
 

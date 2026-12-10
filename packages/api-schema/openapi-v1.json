@@ -2389,6 +2389,30 @@
         }
       }
     },
+    "/api/v1/migration/progress": {
+      "get": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Migration Progress",
+        "description": "Real-time progress snapshot for async dry-run / full / incremental migration.",
+        "operationId": "migration_progress_api_v1_migration_progress_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Migration Progress Api V1 Migration Progress Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/migration/verify-media-path": {
       "post": {
         "tags": [
@@ -23159,6 +23183,11 @@
             },
             "type": "array",
             "title": "Media Search Roots"
+          },
+          "async_mode": {
+            "type": "boolean",
+            "title": "Async Mode",
+            "default": false
           }
         },
         "type": "object",

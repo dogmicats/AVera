@@ -494,9 +494,166 @@
         if (banner) banner.classList.add("hidden");
         if (details) details.open = true;
       }
+      // If a migration / dry-run job is already running in background, resume its live progress bar immediately
+      const pRes = await api("/migration/progress");
+      if (pRes && pRes.progress && pRes.progress.running) {
+        startMigrationProgressPolling();
+      }
     } catch {
       migAutoReady = false;
     }
+  }
+
+  let migPollTimer = null;
+
+  function renderMigProgress(prog) {
+    const box = $("mig-progress-box");
+    const fill = $("mig-progress-fill");
+    const lbl = $("mig-progress-label");
+    const meta = $("mig-progress-meta");
+    const det = $("mig-progress-detail");
+    if (!box || !prog) return;
+    box.classList.remove("hidden");
+    const pct = Math.max(0, Math.min(100, Number(prog.percent || 0)));
+    if (fill) fill.style.width = `${pct}%`;
+    if (lbl) lbl.textContent = prog.phase_label || "正在处理…";
+    if (meta) meta.textContent = `${pct}% · 已耗时 ${Number(prog.elapsed_sec || 0).toFixed(1)}s`;
+    if (det) det.textContent = prog.detail || "";
+  }
+
+  function setMigButtonsBusy(busy) {
+    const bDry = $("btn-mig-dry");
+    const bRun = $("btn-mig-run");
+    const bInc = $("btn-mig-inc");
+    if (bDry) bDry.disabled = busy;
+    if (bInc) bInc.disabled = busy;
+    if (bRun && busy) bRun.disabled = true;
+  }
+
+  function renderMigrationResult(res) {
+    $("mig-result-card").classList.remove("hidden");
+    $("mig-output").textContent = JSON.stringify(res, null, 2);
+
+    if (res.mode === "dry_run") {
+      const totalFound = (res.catalog_items || 0) + (res.user_records_total || 0);
+      $("mig-result-title").textContent = "第一步检查完成 · 待搬运清单";
+      $("mig-result-badge").textContent = res.conflicts === 0 ? "✓ 0 冲突，可放心迁移" : `发现 ${res.conflicts} 处冲突`;
+      renderStatCards($("mig-summary"), [
+        { label: "旧片库影片", value: `${res.catalog_items} 部` },
+        { label: "观影与个人记录", value: `${res.user_records_total} 条` },
+        { label: "已缓存翻译", value: `${res.translations_ok} 条` },
+        { label: "预计耗时", value: `约 ${res.estimated_seconds} 秒` },
+      ]);
+
+      const lines = [];
+      const dryLibs = res.libraries || [];
+      renderMigMediaPathChecks(dryLibs);
+      if (dryLibs.length) {
+        lines.push(`✓ 将按原分组保留 ${dryLibs.length} 个媒体库：${dryLibs.map((x) => x.name).join(" / ")}`);
+      }
+      const ut = res.user_tables || {};
+      for (const [tbl, cnt] of Object.entries(ut)) {
+        if (cnt > 0) {
+          lines.push(`✓ 发现 ${TABLE_LABELS[tbl] || tbl}：${cnt} 条`);
+        }
+      }
+      const resInfo = res.disk_assets && res.disk_assets.resources_dir;
+      if (resInfo && resInfo.files > 0) {
+        lines.push(`✓ 发现缩略图与剧照资源：${resInfo.files}${resInfo.truncated ? "+" : ""} 份${resInfo.truncated ? "（大目录快速采样，搬家时全量搬运）" : ""}`);
+      }
+      const subInfo = res.disk_assets && res.disk_assets.subtitles_dir;
+      if (subInfo && subInfo.files > 0) {
+        lines.push(`✓ 发现外挂字幕文件：${subInfo.files}${subInfo.truncated ? "+" : ""} 份`);
+      }
+      if (!lines.length) {
+        lines.push("提示：该目录下暂未发现旧版数据文件，请确认路径是否正确。");
+      }
+      renderReadableList($("mig-checklist"), lines);
+
+      if (totalFound > 0) {
+        setStepState(2);
+        showNotice("mig-inline-msg", "检查通过！未改动旧版任何文件。确认清单无误后，请点亮着的「② 确认无误，开始迁移」。", false);
+      } else {
+        setStepState(1);
+        showNotice("mig-inline-msg", "该目录里没有找到可迁移的旧版数据，请核对文件夹路径。", true);
+      }
+    } else {
+      const isInc = res.mode === "incremental";
+      const recMap = res.reconciliation || {};
+      const recVals = Object.values(recMap);
+      const totalMig = recVals.reduce((a, x) => a + (x.migrated || 0), 0);
+      const totalGhost = recVals.reduce((a, x) => a + (x.ghost_retained || 0), 0);
+      const subCopied = (res.files && res.files.subtitles && res.files.subtitles.migrated_files) || 0;
+
+      $("mig-result-title").textContent = isInc ? "增量同步完成 · 最新记录已合拢" : "第二步迁移完成 · 逐项对账单";
+      $("mig-result-badge").textContent = "✓ 零遗漏完成";
+      renderStatCards($("mig-summary"), [
+        { label: "导入影片", value: `${(res.catalog && res.catalog.items_imported) || 0} 部` },
+        { label: "已搬运记录", value: `${totalMig} 条` },
+        { label: "缺片幽灵留档", value: `${totalGhost} 条` },
+        { label: "外挂字幕", value: `${subCopied} 份` },
+      ]);
+
+      const lines = [];
+      const mapBox = $("mig-media-map-box");
+      if (mapBox) mapBox.classList.add("hidden");
+      const appliedPm = res.applied_path_mappings;
+      if (appliedPm && appliedPm.saved_count > 0) {
+        lines.push(`✓ 已自动写入并接通 ${appliedPm.saved_count} 条影片盘路径映射，搬家后可直接播放`);
+      }
+      const migLibs = (res.catalog && res.catalog.libraries) || [];
+      if (migLibs.length) {
+        lines.push(`✓ 已 1:1 转为 AVera 普通媒体库（${migLibs.length} 个）：${migLibs.map((x) => x.name).join(" / ")}`);
+      }
+      for (const [tbl, info] of Object.entries(recMap)) {
+        if ((info.source || 0) > 0) {
+          const ghostNote = info.ghost_retained ? `（其中 ${info.ghost_retained} 条已留档防丢）` : "";
+          lines.push(`✓ ${TABLE_LABELS[tbl] || tbl}：源 ${info.source} 条 → 已落库 ${info.migrated} 条${ghostNote}`);
+        }
+      }
+      renderReadableList($("mig-checklist"), lines);
+      setStepState(3);
+      $("btn-mig-go-lib").classList.remove("hidden");
+      showNotice(
+        "mig-inline-msg",
+        isInc
+          ? "同步完成！旧版最新记录已合并进来，你在 AVera 里更晚的进度已自动保留。"
+          : "搬家完成！原媒体库分组已直接转正，手工改过的标题和封面已自动加锁，现在可以点「去片库看看迁移结果 →」。",
+        false
+      );
+      loadLibraries();
+      loadCatalog();
+    }
+  }
+
+  function startMigrationProgressPolling() {
+    if (migPollTimer) clearInterval(migPollTimer);
+    setMigButtonsBusy(true);
+    const pollOnce = async () => {
+      try {
+        const data = await api("/migration/progress");
+        const prog = data && data.progress;
+        if (!prog) return;
+        renderMigProgress(prog);
+        if (!prog.running) {
+          clearInterval(migPollTimer);
+          migPollTimer = null;
+          setMigButtonsBusy(false);
+          if (prog.phase === "error") {
+            showNotice("mig-inline-msg", `无法执行：${prog.error || "未知错误"}`, true);
+          } else if (prog.result) {
+            renderMigrationResult(prog.result);
+          }
+        }
+      } catch (err) {
+        clearInterval(migPollTimer);
+        migPollTimer = null;
+        setMigButtonsBusy(false);
+        showNotice("mig-inline-msg", `读取进度失败：${err.message}`, true);
+      }
+    };
+    pollOnce();
+    migPollTimer = setInterval(pollOnce, 350);
   }
 
   async function runMigration(endpoint) {
@@ -512,100 +669,23 @@
       translations_db_path: $("mig-trans-db").value.trim(),
       link_mode: $("mig-link-mode").value,
       path_mappings: endpoint === "/migration/dry-run" ? [] : getConfirmedMigPathMappings(),
+      async_mode: true,
     };
-    showNotice("mig-inline-msg", "正在扫描与核对，请稍候…", false);
+    showNotice("mig-inline-msg", "", false);
+    renderMigProgress({ percent: 3, phase_label: "正在启动任务…", elapsed_sec: 0, detail: "" });
+    setMigButtonsBusy(true);
     try {
       const res = await api(endpoint, { method: "POST", body: JSON.stringify(body) });
-      $("mig-result-card").classList.remove("hidden");
-      $("mig-output").textContent = JSON.stringify(res, null, 2);
-
-      if (res.mode === "dry_run") {
-        const totalFound = (res.catalog_items || 0) + (res.user_records_total || 0);
-        $("mig-result-title").textContent = "第一步检查完成 · 待搬运清单";
-        $("mig-result-badge").textContent = res.conflicts === 0 ? "✓ 0 冲突，可放心迁移" : `发现 ${res.conflicts} 处冲突`;
-        renderStatCards($("mig-summary"), [
-          { label: "旧片库影片", value: `${res.catalog_items} 部` },
-          { label: "观影与个人记录", value: `${res.user_records_total} 条` },
-          { label: "已缓存翻译", value: `${res.translations_ok} 条` },
-          { label: "预计耗时", value: `约 ${res.estimated_seconds} 秒` },
-        ]);
-
-        const lines = [];
-        const dryLibs = res.libraries || [];
-        renderMigMediaPathChecks(dryLibs);
-        if (dryLibs.length) {
-          lines.push(`✓ 将按原分组保留 ${dryLibs.length} 个媒体库：${dryLibs.map((x) => x.name).join(" / ")}`);
-        }
-        const ut = res.user_tables || {};
-        for (const [tbl, cnt] of Object.entries(ut)) {
-          if (cnt > 0) {
-            lines.push(`✓ 发现 ${TABLE_LABELS[tbl] || tbl}：${cnt} 条`);
-          }
-        }
-        const resFiles = res.disk_assets && res.disk_assets.resources_dir ? res.disk_assets.resources_dir.files : 0;
-        if (resFiles > 0) lines.push(`✓ 发现缩略图与剧照资源：${resFiles} 份`);
-        const subFiles = res.disk_assets && res.disk_assets.subtitles_dir ? res.disk_assets.subtitles_dir.files : 0;
-        if (subFiles > 0) lines.push(`✓ 发现外挂字幕文件：${subFiles} 份`);
-        if (!lines.length) {
-          lines.push("提示：该目录下暂未发现旧版数据文件，请确认路径是否正确。");
-        }
-        renderReadableList($("mig-checklist"), lines);
-
-        if (totalFound > 0) {
-          setStepState(2);
-          showNotice("mig-inline-msg", "检查通过！未改动旧版任何文件。确认清单无误后，请点亮着的「② 确认无误，开始迁移」。", false);
-        } else {
-          setStepState(1);
-          showNotice("mig-inline-msg", "该目录里没有找到可迁移的旧版数据，请核对文件夹路径。", true);
-        }
+      if (res && res.accepted) {
+        if (res.progress) renderMigProgress(res.progress);
+        startMigrationProgressPolling();
       } else {
-        const isInc = res.mode === "incremental";
-        const recMap = res.reconciliation || {};
-        const recVals = Object.values(recMap);
-        const totalMig = recVals.reduce((a, x) => a + (x.migrated || 0), 0);
-        const totalGhost = recVals.reduce((a, x) => a + (x.ghost_retained || 0), 0);
-        const subCopied = (res.files && res.files.subtitles && res.files.subtitles.migrated_files) || 0;
-
-        $("mig-result-title").textContent = isInc ? "增量同步完成 · 最新记录已合拢" : "第二步迁移完成 · 逐项对账单";
-        $("mig-result-badge").textContent = "✓ 零遗漏完成";
-        renderStatCards($("mig-summary"), [
-          { label: "导入影片", value: `${(res.catalog && res.catalog.items_imported) || 0} 部` },
-          { label: "已搬运记录", value: `${totalMig} 条` },
-          { label: "缺片幽灵留档", value: `${totalGhost} 条` },
-          { label: "外挂字幕", value: `${subCopied} 份` },
-        ]);
-
-        const lines = [];
-        const mapBox = $("mig-media-map-box");
-        if (mapBox) mapBox.classList.add("hidden");
-        const appliedPm = res.applied_path_mappings;
-        if (appliedPm && appliedPm.saved_count > 0) {
-          lines.push(`✓ 已自动写入并接通 ${appliedPm.saved_count} 条影片盘路径映射，搬家后可直接播放`);
-        }
-        const migLibs = (res.catalog && res.catalog.libraries) || [];
-        if (migLibs.length) {
-          lines.push(`✓ 已 1:1 转为 AVera 普通媒体库（${migLibs.length} 个）：${migLibs.map((x) => x.name).join(" / ")}`);
-        }
-        for (const [tbl, info] of Object.entries(recMap)) {
-          if ((info.source || 0) > 0) {
-            const ghostNote = info.ghost_retained ? `（其中 ${info.ghost_retained} 条已留档防丢）` : "";
-            lines.push(`✓ ${TABLE_LABELS[tbl] || tbl}：源 ${info.source} 条 → 已落库 ${info.migrated} 条${ghostNote}`);
-          }
-        }
-        renderReadableList($("mig-checklist"), lines);
-        setStepState(3);
-        $("btn-mig-go-lib").classList.remove("hidden");
-        showNotice(
-          "mig-inline-msg",
-          isInc
-            ? "同步完成！旧版最新记录已合并进来，你在 AVera 里更晚的进度已自动保留。"
-            : "搬家完成！原媒体库分组已直接转正，手工改过的标题和封面已自动加锁，现在可以点「去片库看看迁移结果 →」。",
-          false
-        );
-        loadLibraries();
-        loadCatalog();
+        setMigButtonsBusy(false);
+        renderMigProgress({ percent: 100, phase_label: "已完成", elapsed_sec: 0, detail: "" });
+        renderMigrationResult(res);
       }
     } catch (err) {
+      setMigButtonsBusy(false);
       showNotice("mig-inline-msg", `无法执行：${err.message}`, true);
     }
   }

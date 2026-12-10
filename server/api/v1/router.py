@@ -263,6 +263,7 @@ class MigrationPayload(BaseModel):
     link_mode: str = "copy"
     path_mappings: list[dict[str, Any]] = Field(default_factory=list)
     media_search_roots: list[str] = Field(default_factory=list)
+    async_mode: bool = False
 
 
 class VerifyMediaPathPayload(BaseModel):
@@ -1892,6 +1893,14 @@ def build_v1_router() -> APIRouter:
         trans_db_p = Path(payload.translations_db_path.strip()) if payload.translations_db_path.strip() else None
         return legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p
 
+    @router.get("/migration/progress")
+    def migration_progress(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Real-time progress snapshot for async dry-run / full / incremental migration."""
+        return {"ok": True, "progress": ctx.migration.get_progress()}
+
     @router.post("/migration/verify-media-path")
     def migration_verify_media_path(
         payload: VerifyMediaPathPayload,
@@ -1914,14 +1923,23 @@ def build_v1_router() -> APIRouter:
     ) -> dict[str, Any]:
         legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
         extra_roots = [Path(r.strip()) for r in payload.media_search_roots if r and r.strip()]
-        return ctx.migration.dry_run(
-            legacy_p,
-            legacy_user_dir=legacy_user_p,
-            legacy_resources_dir=legacy_res_p,
-            user_db_path=user_db_p,
-            translations_db_path=trans_db_p,
-            media_search_roots=extra_roots or None,
-        )
+
+        def _exec() -> dict[str, Any]:
+            return ctx.migration.dry_run(
+                legacy_p,
+                legacy_user_dir=legacy_user_p,
+                legacy_resources_dir=legacy_res_p,
+                user_db_path=user_db_p,
+                translations_db_path=trans_db_p,
+                media_search_roots=extra_roots or None,
+            )
+
+        if payload.async_mode:
+            started = ctx.migration.start_async_job("dry_run", _exec)
+            if not started.get("ok"):
+                raise HTTPException(status_code=409, detail="已有搬家检查或迁移任务正在运行，请等待当前进度完成。")
+            return started
+        return _exec()
 
     @router.post("/migration/run")
     def migration_run(
@@ -1932,23 +1950,32 @@ def build_v1_router() -> APIRouter:
         from server.db.migrate_v3 import apply_confirmed_path_mappings
 
         legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
-        applied_map = None
-        if payload.path_mappings:
-            applied_map = apply_confirmed_path_mappings(ctx.db, ctx.path_mapper, payload.path_mappings, remap_existing=False)
-            ctx.reload_path_mappings()
-        res = ctx.migration.migrate(
-            legacy_p,
-            legacy_user_dir=legacy_user_p,
-            legacy_resources_dir=legacy_res_p,
-            user_db_path=user_db_p,
-            translations_db_path=trans_db_p,
-            incremental=False,
-            link_mode=payload.link_mode,
-            user_id=admin.user_id,
-        )
-        if applied_map is not None:
-            res["applied_path_mappings"] = applied_map
-        return res
+
+        def _exec() -> dict[str, Any]:
+            applied_map = None
+            if payload.path_mappings:
+                applied_map = apply_confirmed_path_mappings(ctx.db, ctx.path_mapper, payload.path_mappings, remap_existing=False)
+                ctx.reload_path_mappings()
+            res = ctx.migration.migrate(
+                legacy_p,
+                legacy_user_dir=legacy_user_p,
+                legacy_resources_dir=legacy_res_p,
+                user_db_path=user_db_p,
+                translations_db_path=trans_db_p,
+                incremental=False,
+                link_mode=payload.link_mode,
+                user_id=admin.user_id,
+            )
+            if applied_map is not None:
+                res["applied_path_mappings"] = applied_map
+            return res
+
+        if payload.async_mode:
+            started = ctx.migration.start_async_job("full", _exec)
+            if not started.get("ok"):
+                raise HTTPException(status_code=409, detail="已有搬家检查或迁移任务正在运行，请等待当前进度完成。")
+            return started
+        return _exec()
 
     @router.post("/migration/incremental")
     def migration_incremental(
@@ -1959,19 +1986,28 @@ def build_v1_router() -> APIRouter:
         from server.db.migrate_v3 import apply_confirmed_path_mappings
 
         legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
-        if payload.path_mappings:
-            apply_confirmed_path_mappings(ctx.db, ctx.path_mapper, payload.path_mappings, remap_existing=False)
-            ctx.reload_path_mappings()
-        return ctx.migration.migrate(
-            legacy_p,
-            legacy_user_dir=legacy_user_p,
-            legacy_resources_dir=legacy_res_p,
-            user_db_path=user_db_p,
-            translations_db_path=trans_db_p,
-            incremental=True,
-            link_mode=payload.link_mode,
-            user_id=admin.user_id,
-        )
+
+        def _exec() -> dict[str, Any]:
+            if payload.path_mappings:
+                apply_confirmed_path_mappings(ctx.db, ctx.path_mapper, payload.path_mappings, remap_existing=False)
+                ctx.reload_path_mappings()
+            return ctx.migration.migrate(
+                legacy_p,
+                legacy_user_dir=legacy_user_p,
+                legacy_resources_dir=legacy_res_p,
+                user_db_path=user_db_p,
+                translations_db_path=trans_db_p,
+                incremental=True,
+                link_mode=payload.link_mode,
+                user_id=admin.user_id,
+            )
+
+        if payload.async_mode:
+            started = ctx.migration.start_async_job("incremental", _exec)
+            if not started.get("ok"):
+                raise HTTPException(status_code=409, detail="已有搬家检查或迁移任务正在运行，请等待当前进度完成。")
+            return started
+        return _exec()
 
     # --- Backup, Portable Restore & Housekeeping (Admin) ---
 

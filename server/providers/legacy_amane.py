@@ -161,6 +161,7 @@ class LegacyAmaneProvider:
         library_key: str = "legacy-amane",
         limit: int = 0,
         promote_to_native: bool = True,
+        progress_cb: Any = None,
     ) -> dict[str, Any]:
         """Read legacy amane.db strictly read-only and absorb into catalog.db.
 
@@ -276,6 +277,7 @@ class LegacyAmaneProvider:
                 legacy_lib_map[lid] = info
                 created_libraries.append(info)
 
+            total_meta = len(meta_rows)
             for r in meta_rows:
                 mid = int(r["id"])
                 raw_num = str(r["number"] or "").strip() if "number" in meta_cols else ""
@@ -311,6 +313,8 @@ class LegacyAmaneProvider:
                     legacy_metadata_id=mid,
                 )
                 items_imported += 1
+                if callable(progress_cb) and (items_imported == 1 or items_imported % 150 == 0 or items_imported == total_meta):
+                    progress_cb(items_imported, total_meta)
 
                 # Store raw snapshot in scrape_raw_cache for 0-network re-normalization
                 raw_snap = {k: r[k] for k in r.keys()}

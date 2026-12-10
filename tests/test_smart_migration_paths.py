@@ -228,3 +228,44 @@ def test_verify_media_path_smart_child_and_post_migration_auto_reconnect(tmp_pat
         r_play = client.get(f"/api/v1/media/play/{src_id}", headers=hdrs)
         assert r_play.status_code == 200
         assert r_play.content == b"LATER-MOUNTED-ABP-777"
+
+
+def test_async_migration_progress_polling(tmp_path: Path) -> None:
+    """Async dry-run & full run expose live percentage & phase progress via GET /api/v1/migration/progress."""
+    import time
+
+    direct_dir = tmp_path / "media_fast"
+    direct_dir.mkdir()
+    (direct_dir / "FAST-001.mp4").write_bytes(b"FAST-VIDEO")
+
+    legacy_dir = tmp_path / "legacy_async"
+    _create_legacy_amane_db(
+        legacy_dir,
+        lib_root_in_db=str(direct_dir).replace("\\", "/"),
+        rel_files=["FAST-001.mp4"],
+    )
+
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        hdrs = _login_admin(client)
+        r_start = client.post(
+            "/api/v1/migration/dry-run",
+            json={"legacy_dir": str(legacy_dir), "async_mode": True},
+            headers=hdrs,
+        )
+        assert r_start.status_code == 200, r_start.text
+        assert r_start.json()["accepted"] is True
+
+        final_prog = None
+        for _ in range(50):
+            p = client.get("/api/v1/migration/progress", headers=hdrs).json()["progress"]
+            if not p["running"]:
+                final_prog = p
+                break
+            time.sleep(0.05)
+        assert final_prog is not None
+        assert final_prog["phase"] == "done"
+        assert final_prog["percent"] == 100
+        assert final_prog["result"]["catalog_items"] == 1
+        assert final_prog["result"]["media_path_summary"]["direct"] == 1
+

@@ -17,8 +17,10 @@ import json
 import os
 import shutil
 import sqlite3
+import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from server.config import AveraSettings, PathMapper
 from server.db.canonical import normalize_number
@@ -167,19 +169,45 @@ def _discover_legacy_paths(
     }
 
 
-def _dir_stats(d: Path | None) -> tuple[int, int]:
+def _dir_stats(
+    d: Path | None,
+    *,
+    cap_files: int = 2000,
+    time_budget_sec: float = 0.45,
+) -> tuple[int, int, bool]:
+    """Bounded fast os.scandir file counter (<0.45s even on 100k-file sharded NAS HDD directories)."""
     if not d or not d.is_dir():
-        return 0, 0
+        return 0, 0, False
     count = 0
     total = 0
-    for p in d.rglob("*"):
-        if p.is_file():
-            count += 1
-            try:
-                total += p.stat().st_size
-            except OSError:
-                pass
-    return count, total
+    truncated = False
+    deadline = time.monotonic() + max(0.05, float(time_budget_sec))
+    stack = [d]
+    while stack:
+        if time.monotonic() >= deadline:
+            truncated = True
+            break
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            count += 1
+                            try:
+                                total += entry.stat(follow_symlinks=False).st_size
+                            except OSError:
+                                pass
+                            if count >= cap_files or (count % 128 == 0 and time.monotonic() >= deadline):
+                                truncated = True
+                                return count, total, True
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return count, total, truncated
 
 
 def _norm_slash(p: str) -> str:
@@ -202,6 +230,8 @@ def _rel_under_root(file_path: str, root_path: str) -> str:
 def _default_media_mount_roots() -> list[Path]:
     candidates = [
         "/media",
+        "/media2",
+        "/media3",
         "/mnt",
         "/vol1",
         "/vol2",
@@ -215,7 +245,17 @@ def _default_media_mount_roots() -> list[Path]:
         "/nas",
         "/movies",
     ]
-    return [Path(c) for c in candidates if Path(c).is_dir()]
+    found: list[Path] = [Path(c) for c in candidates if Path(c).is_dir()]
+    # Also pick up any extra top-level /media* mount points (e.g. /media4)
+    try:
+        for entry in os.scandir("/"):
+            if entry.name.startswith("media") and entry.is_dir(follow_symlinks=False):
+                p = Path(entry.path)
+                if p not in found:
+                    found.append(p)
+    except OSError:
+        pass
+    return found
 
 
 def _collect_candidate_media_dirs(
@@ -425,6 +465,101 @@ class LegacyMigrationEngine:
         self.db = db
         self.assets_dir = Path(assets_dir)
         self.path_mapper = path_mapper or PathMapper()
+        self._progress_lock = threading.Lock()
+        self._progress: dict[str, Any] = {
+            "running": False,
+            "mode": "",
+            "phase": "idle",
+            "phase_label": "",
+            "percent": 0,
+            "current": 0,
+            "total": 0,
+            "elapsed_sec": 0.0,
+            "detail": "",
+            "result": None,
+            "error": "",
+        }
+        self._job_started_at: float = 0.0
+
+    def _set_progress(
+        self,
+        *,
+        phase: str | None = None,
+        phase_label: str | None = None,
+        percent: int | None = None,
+        current: int | None = None,
+        total: int | None = None,
+        detail: str | None = None,
+    ) -> None:
+        with self._progress_lock:
+            if phase is not None:
+                self._progress["phase"] = phase
+            if phase_label is not None:
+                self._progress["phase_label"] = phase_label
+            if percent is not None:
+                self._progress["percent"] = max(0, min(100, int(percent)))
+            if current is not None:
+                self._progress["current"] = int(current)
+            if total is not None:
+                self._progress["total"] = int(total)
+            if detail is not None:
+                self._progress["detail"] = detail
+            if self._job_started_at > 0:
+                self._progress["elapsed_sec"] = round(time.monotonic() - self._job_started_at, 1)
+
+    def get_progress(self) -> dict[str, Any]:
+        with self._progress_lock:
+            snap = dict(self._progress)
+            if snap.get("running") and self._job_started_at > 0:
+                snap["elapsed_sec"] = round(time.monotonic() - self._job_started_at, 1)
+            return snap
+
+    def start_async_job(
+        self,
+        mode: str,
+        fn: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run dry_run / full / incremental migration in a background thread with live progress polling."""
+        with self._progress_lock:
+            if self._progress.get("running"):
+                return {"ok": False, "already_running": True, "progress": dict(self._progress)}
+            self._job_started_at = time.monotonic()
+            self._progress = {
+                "running": True,
+                "mode": mode,
+                "phase": "starting",
+                "phase_label": "正在准备检查旧数据…" if mode == "dry_run" else "正在准备执行搬家迁移…",
+                "percent": 3,
+                "current": 0,
+                "total": 0,
+                "elapsed_sec": 0.0,
+                "detail": "",
+                "result": None,
+                "error": "",
+            }
+
+        def _worker() -> None:
+            try:
+                res = fn()
+                with self._progress_lock:
+                    self._progress["running"] = False
+                    self._progress["phase"] = "done"
+                    self._progress["phase_label"] = "检查完成" if mode == "dry_run" else "迁移完成"
+                    self._progress["percent"] = 100
+                    self._progress["elapsed_sec"] = round(time.monotonic() - self._job_started_at, 1)
+                    self._progress["result"] = res
+                    self._progress["error"] = ""
+            except Exception as exc:
+                with self._progress_lock:
+                    self._progress["running"] = False
+                    self._progress["phase"] = "error"
+                    self._progress["phase_label"] = "执行失败"
+                    self._progress["elapsed_sec"] = round(time.monotonic() - self._job_started_at, 1)
+                    self._progress["error"] = str(exc)
+
+        t = threading.Thread(target=_worker, name=f"avera-mig-{mode}", daemon=True)
+        t.start()
+        return {"ok": True, "accepted": True, "progress": self.get_progress()}
 
     def _probe_legacy_libraries(
         self,
@@ -432,22 +567,23 @@ class LegacyMigrationEngine:
         *,
         exclude_dirs: set[Path] | None = None,
         extra_search_roots: list[Path] | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Inspect each legacy library's actual accessibility & auto-discover remounted folders via real sample files."""
         libs_raw: list[dict[str, Any]] = []
         samples_by_lib: dict[int, list[str]] = {}
 
-        with open_legacy_ro(amane_db) as conn:
-            tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        def _read_from_conn(c: sqlite3.Connection) -> None:
+            tbls = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             mf_cols = (
-                {r[1] for r in conn.execute("PRAGMA table_info(media_files)").fetchall()}
+                {r[1] for r in c.execute("PRAGMA table_info(media_files)").fetchall()}
                 if "media_files" in tbls
                 else set()
             )
             mf_path_col = "file_path" if "file_path" in mf_cols else ("path" if "path" in mf_cols else "")
 
             if "libraries" in tbls:
-                for lr in conn.execute("SELECT * FROM libraries ORDER BY id").fetchall():
+                for lr in c.execute("SELECT * FROM libraries ORDER BY id").fetchall():
                     lcols = set(lr.keys())
                     lid = int(lr["id"])
                     raw_p = str(lr["path"] or "").strip() if "path" in lcols else ""
@@ -457,17 +593,17 @@ class LegacyMigrationEngine:
                         "legacy_root": _norm_slash(raw_p),
                     })
                     if mf_path_col and "library_id" in mf_cols:
-                        srows = conn.execute(
-                            f"SELECT {mf_path_col} FROM media_files WHERE library_id = ? AND {mf_path_col} != '' LIMIT 8",
+                        srows = c.execute(
+                            f"SELECT {mf_path_col} FROM media_files WHERE library_id = ? AND {mf_path_col} != '' LIMIT 5",
                             (lid,),
                         ).fetchall()
                         samples_by_lib[lid] = [str(r[0]) for r in srows if r[0]]
 
             # Fallback for libraries without library_id on media_files OR DB without libraries table
-            if mf_path_col:
+            if mf_path_col and (not libs_raw or any(not samples_by_lib.get(int(lb["legacy_id"])) for lb in libs_raw)):
                 all_mfs = [
                     str(r[0])
-                    for r in conn.execute(
+                    for r in c.execute(
                         f"SELECT {mf_path_col} FROM media_files WHERE {mf_path_col} != '' LIMIT 200"
                     ).fetchall()
                     if r[0]
@@ -477,9 +613,8 @@ class LegacyMigrationEngine:
                         lid = int(lb["legacy_id"])
                         if not samples_by_lib.get(lid) and lb["legacy_root"]:
                             rp = lb["legacy_root"].lower() + "/"
-                            samples_by_lib[lid] = [p for p in all_mfs if _norm_slash(p).lower().startswith(rp)][:5]
+                            samples_by_lib[lid] = [p for p in all_mfs if _norm_slash(p).lower().startswith(rp)][:3]
                 elif all_mfs:
-                    # Infer virtual root groups from top parent directories
                     grouped: dict[str, list[str]] = {}
                     for fp in all_mfs:
                         parent = _norm_slash(str(Path(fp).parent))
@@ -491,21 +626,41 @@ class LegacyMigrationEngine:
                             "name": Path(root_p).name or f"旧片库 {idx}",
                             "legacy_root": root_p,
                         })
-                        samples_by_lib[idx] = fps[:5]
+                        samples_by_lib[idx] = fps[:3]
+
+        if conn is not None:
+            _read_from_conn(conn)
+        else:
+            with open_legacy_ro(amane_db) as lconn:
+                _read_from_conn(lconn)
 
         # Build candidate media directories ONLY if at least one library is not directly accessible
         need_search = False
         pre_checks: list[dict[str, Any]] = []
-        for lb in libs_raw:
+        total_libs = max(1, len(libs_raw))
+        for idx_lb, lb in enumerate(libs_raw, 1):
+            self._set_progress(
+                phase="probe_libraries",
+                phase_label=f"正在核对媒体库路径（{idx_lb}/{total_libs}）：{lb['name']}",
+                percent=20 + int((idx_lb / total_libs) * 30),
+                current=idx_lb,
+                total=total_libs,
+                detail=lb["legacy_root"],
+            )
             raw_root = lb["legacy_root"]
             mapped_root = canonical_source_path(self.path_mapper.to_local(raw_root)) if raw_root else ""
-            raw_samples = samples_by_lib.get(int(lb["legacy_id"]), [])[:5]
+            raw_samples = samples_by_lib.get(int(lb["legacy_id"]), [])[:3]
             rels = [r for r in (_rel_under_root(fp, raw_root) for fp in raw_samples) if r]
             direct_hits = 0
+            checked_direct = 0
             if mapped_root and Path(mapped_root).is_dir():
                 for rel in rels:
+                    checked_direct += 1
                     if (Path(mapped_root) / Path(rel)).is_file():
                         direct_hits += 1
+                        # Fast path for cloud mounts: 2 verified hits already proves direct access!
+                        if direct_hits >= 2:
+                            break
             is_direct = bool(mapped_root and Path(mapped_root).is_dir() and (direct_hits > 0 or not rels))
             if not is_direct and raw_root:
                 need_search = True
@@ -514,6 +669,7 @@ class LegacyMigrationEngine:
                 "mapped_root": mapped_root,
                 "sample_rels": rels,
                 "direct_hits": direct_hits,
+                "checked_direct": checked_direct if is_direct else len(rels),
                 "is_direct": is_direct,
             })
 
@@ -542,8 +698,9 @@ class LegacyMigrationEngine:
             sample_preview = rels[0] if rels else ""
 
             if item["is_direct"]:
+                chk_n = int(item.get("checked_direct") or len(rels))
                 reason = (
-                    f"旧路径在当前环境直接可访问（抽检 {item['direct_hits']}/{len(rels)} 部影片实测存在）"
+                    f"旧路径在当前环境直接可访问（抽检 {item['direct_hits']}/{chk_n} 部影片实测存在）"
                     if rels
                     else "旧路径目录在当前环境直接可访问"
                 )
@@ -555,7 +712,7 @@ class LegacyMigrationEngine:
                     "status": "direct",
                     "suggested_target": "",
                     "verified_samples": item["direct_hits"],
-                    "checked_samples": len(rels),
+                    "checked_samples": chk_n,
                     "sample_rels": rels,
                     "sample_file": sample_preview,
                     "reason": reason,
@@ -710,6 +867,7 @@ class LegacyMigrationEngine:
         media_search_roots: list[Path] | None = None,
     ) -> dict[str, Any]:
         """Step 1: Non-destructive preflight inspection report with smart media-path verification."""
+        self._set_progress(phase="discover", phase_label="正在识别旧版数据库与资源目录…", percent=8)
         paths = _discover_legacy_paths(
             Path(legacy_dir),
             user_db_path,
@@ -735,17 +893,20 @@ class LegacyMigrationEngine:
             exclude_dirs.add(Path(legacy_user_dir))
 
         if paths["amane_db"]:
+            self._set_progress(phase="amane_db", phase_label="正在只读打开旧主片库（amane.db）…", percent=15)
             with open_legacy_ro(paths["amane_db"]) as conn:
                 tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "metadata" in tbls:
                     catalog_count = int(conn.execute("SELECT COUNT(*) FROM metadata").fetchone()[0])
-            legacy_libraries, auto_path_mappings = self._probe_legacy_libraries(
-                paths["amane_db"],
-                exclude_dirs=exclude_dirs,
-                extra_search_roots=media_search_roots,
-            )
+                legacy_libraries, auto_path_mappings = self._probe_legacy_libraries(
+                    paths["amane_db"],
+                    exclude_dirs=exclude_dirs,
+                    extra_search_roots=media_search_roots,
+                    conn=conn,
+                )
 
         if paths["user_db"]:
+            self._set_progress(phase="user_db", phase_label="正在统计旧版观影记忆与个人数据（user.db）…", percent=62)
             with open_legacy_ro(paths["user_db"]) as conn:
                 tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 for t in LEGACY_USER_TABLES:
@@ -753,6 +914,7 @@ class LegacyMigrationEngine:
                         table_counts[t] = int(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])
 
         if paths["translations_db"]:
+            self._set_progress(phase="translations_db", phase_label="正在统计旧版翻译缓存…", percent=74)
             with open_legacy_ro(paths["translations_db"]) as conn:
                 tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "backfill" in tbls:
@@ -760,12 +922,14 @@ class LegacyMigrationEngine:
                         conn.execute("SELECT COUNT(*) FROM backfill WHERE status = 'ok'").fetchone()[0]
                     )
 
+        self._set_progress(phase="disk_assets", phase_label="正在快速采样字幕、写真与缩略图目录…", percent=84)
         disk_assets = {}
         total_bytes = 0
         for key in ("resources_dir", "subtitles_dir", "photos_dir", "highlights_dir"):
-            cnt, sz = _dir_stats(paths[key])
-            disk_assets[key] = {"files": cnt, "bytes": sz, "found": paths[key] is not None}
+            cnt, sz, truncated = _dir_stats(paths[key])
+            disk_assets[key] = {"files": cnt, "bytes": sz, "truncated": truncated, "found": paths[key] is not None}
             total_bytes += sz
+        self._set_progress(phase="done", phase_label="检查完成", percent=100)
 
         direct_cnt = sum(1 for lb in legacy_libraries if lb.get("status") == "direct")
         auto_cnt = sum(1 for lb in legacy_libraries if lb.get("status") == "auto_matched")
@@ -828,10 +992,22 @@ class LegacyMigrationEngine:
                 id_to_ck[int(r["legacy_metadata_id"])] = r["canonical_key"]
 
         # 6A. Legacy catalog (amane.db)
+        self._set_progress(phase="catalog", phase_label="正在只读导入旧片库影片档案与媒体库分组…", percent=10)
         catalog_summary: dict[str, Any] = {"items_imported": 0, "sources_imported": 0, "comments_imported": 0}
         if paths["amane_db"]:
             provider = LegacyAmaneProvider(self.db, self.path_mapper)
-            cat_res = provider.import_catalog(paths["amane_db"])
+
+            def _on_cat_prog(done_n: int, total_n: int) -> None:
+                pct = 10 + int((done_n / max(1, total_n)) * 35)
+                self._set_progress(
+                    phase="catalog",
+                    phase_label=f"正在导入旧片库影片档案（{done_n:,} / {total_n:,} 部）…",
+                    percent=pct,
+                    current=done_n,
+                    total=total_n,
+                )
+
+            cat_res = provider.import_catalog(paths["amane_db"], progress_cb=_on_cat_prog)
             id_to_ck.update(cat_res["id_to_canonical_key"])
             catalog_summary = {
                 "items_imported": cat_res["items_imported"],
@@ -886,6 +1062,7 @@ class LegacyMigrationEngine:
 
         # 6B. Translations cache (translations.db)
         if paths["translations_db"]:
+            self._set_progress(phase="translations", phase_label="正在导入中文翻译缓存…", percent=48)
             with open_legacy_ro(paths["translations_db"]) as tconn, self.db.catalog_db() as cconn:
                 tbls = {r[0] for r in tconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "backfill" in tbls:
@@ -908,6 +1085,7 @@ class LegacyMigrationEngine:
 
         # User DB tables (Categories 1, 2, 3, 4, 5, 7)
         if paths["user_db"]:
+            self._set_progress(phase="user_db", phase_label="正在搬运收藏、播放进度、字幕与 AI 个人数据…", percent=55)
             with open_legacy_ro(paths["user_db"]) as lconn, self.db.user_db() as uconn, self.db.catalog_db() as cconn:
                 tbls = {r[0] for r in lconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
@@ -1430,7 +1608,9 @@ class LegacyMigrationEngine:
                         rec(ext_table, len(rows), len(rows))
 
         # Disk assets migration (subtitles, photos, resources, highlights scores.json)
+        self._set_progress(phase="disk_assets", phase_label="正在搬运外挂字幕、演员写真与缩略图资源…", percent=75)
         files_summary = self._migrate_disk_assets(paths, id_to_ck, link_mode, now)
+        self._set_progress(phase="done", phase_label="迁移完成", percent=100)
 
         return {
             "ok": True,
@@ -1628,24 +1808,53 @@ class LegacyMigrationEngine:
     ) -> dict[str, dict[str, int]]:
         summary: dict[str, dict[str, int]] = {}
         mapping = [
-            ("subtitles", paths["subtitles_dir"], self.assets_dir / "subtitles", {".srt", ".vtt", ".ass", ".ssa"}),
-            ("photos", paths["photos_dir"], self.assets_dir / "actors", None),
-            ("resources", paths["resources_dir"], self.assets_dir / "resources", None),
+            ("subtitles", "外挂字幕", paths["subtitles_dir"], self.assets_dir / "subtitles", {".srt", ".vtt", ".ass", ".ssa"}, 76, 81),
+            ("photos", "演员写真", paths["photos_dir"], self.assets_dir / "actors", None, 81, 86),
+            ("resources", "缩略图与剧照资源", paths["resources_dir"], self.assets_dir / "resources", None, 86, 97),
         ]
-        for label, src_dir, dst_dir, exts in mapping:
+        for label, cn_label, src_dir, dst_dir, exts, pct_start, pct_end in mapping:
             copied = 0
+            scanned = 0
             total_bytes = 0
             if src_dir and src_dir.is_dir():
-                for f in src_dir.rglob("*"):
-                    if not f.is_file():
+                self._set_progress(
+                    phase="disk_assets",
+                    phase_label=f"正在搬运{cn_label}…",
+                    percent=pct_start,
+                )
+                stack = [src_dir]
+                while stack:
+                    cur = stack.pop()
+                    try:
+                        with os.scandir(cur) as it:
+                            for entry in it:
+                                try:
+                                    if entry.is_dir(follow_symlinks=False):
+                                        stack.append(Path(entry.path))
+                                        continue
+                                    if not entry.is_file(follow_symlinks=False):
+                                        continue
+                                    f = Path(entry.path)
+                                    if exts is not None and f.suffix.lower() not in exts:
+                                        continue
+                                    scanned += 1
+                                    rel = f.relative_to(src_dir)
+                                    sz = _copy_or_link(f, dst_dir / rel, link_mode=link_mode)
+                                    if sz > 0:
+                                        copied += 1
+                                        total_bytes += sz
+                                    if scanned % 200 == 0:
+                                        mb = round(total_bytes / (1024 * 1024), 1)
+                                        self._set_progress(
+                                            phase="disk_assets",
+                                            phase_label=f"正在搬运{cn_label}（已处理 {scanned:,} 份，新增 {copied:,} 份 / {mb} MB）…",
+                                            percent=min(pct_end, pct_start + int((pct_end - pct_start) * min(0.95, scanned / max(scanned + 400, 1)))),
+                                            current=scanned,
+                                        )
+                                except OSError:
+                                    continue
+                    except OSError:
                         continue
-                    if exts is not None and f.suffix.lower() not in exts:
-                        continue
-                    rel = f.relative_to(src_dir)
-                    sz = _copy_or_link(f, dst_dir / rel, link_mode=link_mode)
-                    if sz > 0:
-                        copied += 1
-                        total_bytes += sz
             summary[label] = {"migrated_files": copied, "bytes": total_bytes}
 
         # Highlights scores.json migration
