@@ -285,13 +285,19 @@ class AppContext:
             return self.signer.signed_image_url(f"/api/v1/media/proxy?b={b64url_encode(raw)}")
         # Local managed image path: never leak raw disk path in JSON/URL; encode & sign
         ver = THUMB_ASSET_VERSION
+        eff_raw = raw
         try:
             p = self.resolve_local_media_path(raw)
+            if not p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp"):
+                wp = p.with_suffix(".webp")
+                if wp.is_file():
+                    p = wp
+                    eff_raw = str(wp).replace("\\", "/")
             if p.is_file():
                 ver = int(p.stat().st_mtime) or THUMB_ASSET_VERSION
         except OSError:
             pass
-        return self.signer.signed_image_url(f"/api/v1/media/asset?p={b64url_encode(raw)}&v={ver}")
+        return self.signer.signed_image_url(f"/api/v1/media/asset?p={b64url_encode(eff_raw)}&v={ver}")
 
     def sign_trailer_urls(self, canonical_key: str, raw_urls: list[str]) -> list[str]:
         """Return bucket-signed trailer proxy URLs when trailers are enabled (P1-10)."""

@@ -210,9 +210,18 @@ class LibraryCreatePayload(BaseModel):
 
 class LibraryUpdatePayload(BaseModel):
     name: str | None = None
+    root_path: str | None = None
     is_cloud_mount: bool | None = None
     read_only: bool | None = None
     auto_scan_interval_sec: int | None = None
+    config: dict[str, Any] | None = None
+
+
+class EmbyPreviewViewsPayload(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+    username: str = ""
+    library_key: str = ""  # Optional: reuse saved api_key when editing an existing Emby/Jellyfin library
 
 
 class LibraryNotifyPayload(BaseModel):
@@ -769,6 +778,12 @@ def build_v1_router() -> APIRouter:
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         with ctx.db.catalog_db() as conn:
             rows = conn.execute("SELECT * FROM libraries ORDER BY id ASC").fetchall()
+            counts_by_lib = {
+                str(r["library_key"]): int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT library_key, COUNT(DISTINCT item_id) AS cnt FROM catalog_sources GROUP BY library_key"
+                ).fetchall()
+            }
         out = []
         for r in rows:
             d = dict(r)
@@ -779,6 +794,7 @@ def build_v1_router() -> APIRouter:
             if "api_key" in cfg and cfg["api_key"]:
                 cfg["api_key"] = "****"
             d["config"] = cfg
+            d["item_count"] = counts_by_lib.get(str(d.get("library_key") or ""), 0)
             d["is_cloud_mount"] = bool(
                 cfg.get("is_cloud_mount")
                 if "is_cloud_mount" in cfg
@@ -829,6 +845,34 @@ def build_v1_router() -> APIRouter:
             )
         return {"ok": True, "library_key": payload.library_key, "is_cloud_mount": bool(cfg_data["is_cloud_mount"])}
 
+    @router.post("/libraries/emby/preview-views")
+    def preview_emby_views(
+        payload: EmbyPreviewViewsPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Connect read-only to Emby/Jellyfin and list all media libraries so user can pick ONLY NSFW/JAV libraries."""
+        base_url = (payload.base_url or "").strip()
+        api_key = (payload.api_key or "").strip()
+        username = (payload.username or "").strip()
+        if payload.library_key and (not api_key or api_key == "****" or not base_url):
+            with ctx.db.catalog_db() as conn:
+                row = conn.execute("SELECT root_path, config_json FROM libraries WHERE library_key = ?", (payload.library_key,)).fetchone()
+            if row:
+                saved_cfg = json.loads(row["config_json"] or "{}")
+                if not base_url:
+                    base_url = str(saved_cfg.get("base_url") or row["root_path"] or "").strip()
+                if not api_key or api_key == "****":
+                    api_key = str(saved_cfg.get("api_key") or "").strip()
+                if not username:
+                    username = str(saved_cfg.get("username") or "").strip()
+        if not base_url or not api_key:
+            raise HTTPException(status_code=400, detail="请先填写 Emby/Jellyfin 服务器地址和 API 密钥。")
+        try:
+            return ctx.emby_provider.list_views(base_url=base_url, api_key=api_key, username=username)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"连接 Emby/Jellyfin 失败：{exc}") from exc
+
     @router.put("/libraries/{library_key}")
     def update_library(
         library_key: str,
@@ -841,7 +885,13 @@ def build_v1_router() -> APIRouter:
             row = conn.execute("SELECT * FROM libraries WHERE library_key = ?", (library_key,)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Library not found")
+            provider = str(row["provider"] or "local")
             cfg = json.loads(row["config_json"] or "{}")
+            if isinstance(payload.config, dict):
+                for ck, cv in payload.config.items():
+                    if ck == "api_key" and (not cv or str(cv).strip() == "****"):
+                        continue
+                    cfg[ck] = cv
             if payload.is_cloud_mount is not None:
                 cfg["is_cloud_mount"] = bool(payload.is_cloud_mount)
             if payload.auto_scan_interval_sec is not None:
@@ -849,11 +899,79 @@ def build_v1_router() -> APIRouter:
                 cfg["auto_scan_interval_sec"] = 0 if v <= 0 else max(60, min(86400, v))
             new_name = payload.name.strip() if payload.name else row["name"]
             new_ro = (1 if payload.read_only else 0) if payload.read_only is not None else int(row["read_only"])
+            new_root = row["root_path"]
+            if payload.root_path is not None and payload.root_path.strip():
+                rp = payload.root_path.strip()
+                new_root = canonical_source_path(rp) if provider in ("local", "strm") else rp
+                if provider in ("emby", "jellyfin"):
+                    cfg["base_url"] = new_root
             conn.execute(
-                "UPDATE libraries SET name=?, read_only=?, config_json=?, updated_at=? WHERE library_key=?",
-                (new_name, new_ro, json.dumps(cfg, ensure_ascii=False), now, library_key),
+                "UPDATE libraries SET name=?, root_path=?, read_only=?, config_json=?, updated_at=? WHERE library_key=?",
+                (new_name, new_root, new_ro, json.dumps(cfg, ensure_ascii=False), now, library_key),
             )
-        return {"ok": True, "library_key": library_key, "is_cloud_mount": bool(cfg.get("is_cloud_mount", False))}
+        return {
+            "ok": True,
+            "library_key": library_key,
+            "name": new_name,
+            "root_path": new_root,
+            "is_cloud_mount": bool(cfg.get("is_cloud_mount", False)),
+        }
+
+    @router.delete("/libraries/{library_key}")
+    def delete_library(
+        library_key: str,
+        remove_orphan_items: bool = Query(default=True),
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Remove a media library from AVera catalog ONLY. Strictly NEVER touches disk files or personal watch memory."""
+        with ctx.db.catalog_db() as conn:
+            row = conn.execute("SELECT library_key, name FROM libraries WHERE library_key = ?", (library_key,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Library not found")
+            affected_iids = [
+                int(r[0])
+                for r in conn.execute(
+                    "SELECT DISTINCT item_id FROM catalog_sources WHERE library_key = ?", (library_key,)
+                ).fetchall()
+            ]
+            cur_del = conn.execute("DELETE FROM catalog_sources WHERE library_key = ?", (library_key,))
+            removed_sources = int(cur_del.rowcount or 0)
+            conn.execute("DELETE FROM libraries WHERE library_key = ?", (library_key,))
+            removed_orphans = 0
+            if remove_orphan_items and affected_iids:
+                for i in range(0, len(affected_iids), 500):
+                    chunk = affected_iids[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    orphans = [
+                        int(r[0])
+                        for r in conn.execute(
+                            f"SELECT ci.id FROM catalog_items ci "
+                            f"WHERE ci.id IN ({ph}) "
+                            f"AND NOT EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id = ci.id)",
+                            tuple(chunk),
+                        ).fetchall()
+                    ]
+                    if orphans:
+                        oph = ",".join("?" * len(orphans))
+                        conn.execute(f"DELETE FROM item_actors WHERE item_id IN ({oph})", tuple(orphans))
+                        conn.execute(f"DELETE FROM catalog_items WHERE id IN ({oph})", tuple(orphans))
+                        removed_orphans += len(orphans)
+        # Clear cached directory mtimes for removed library
+        try:
+            with ctx.db.user_db() as uconn:
+                uconn.execute("DELETE FROM app_settings WHERE key = ?", (f"ingest_dir_mtimes:{library_key}",))
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "library_key": library_key,
+            "name": str(row["name"] or library_key),
+            "removed_sources": removed_sources,
+            "removed_orphan_items": removed_orphans,
+            "disk_untouched": True,
+            "user_memory_preserved": True,
+        }
 
     @router.post("/libraries/{library_key}/scan")
     def scan_library(
@@ -895,6 +1013,9 @@ def build_v1_router() -> APIRouter:
                 provider_name=provider,
                 user_id=_admin.user_id,
                 limit=eff_limit,
+                selected_view_ids=list(cfg.get("selected_view_ids") or []) or None,
+                sync_mode=str(cfg.get("sync_mode") or "full"),
+                only_jav_pattern=bool(cfg.get("only_jav_pattern", False)),
             )
         if provider == "legacy_amane":
             amane_db = Path(lib["root_path"])
@@ -1108,7 +1229,7 @@ def build_v1_router() -> APIRouter:
         marks = compute_marks(all_vtags, has_external_sub=any(bool(s.get("has_external_sub")) for s in srcs))
         raw_stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
         signed_stills = [ctx.public_image_url(u) for u in raw_stills]
-        signed_poster = ctx.public_image_url(r["poster_path"] or "")
+        signed_poster = ctx.public_image_url(r["poster_path"] or r["fanart_path"] or "")
         signed_fanart = ctx.public_image_url(r["fanart_path"] or "")
         raw_trailers = [str(u) for u in json.loads(r["trailer_urls_json"] or "[]") if u]
         signed_trailers = ctx.sign_trailer_urls(canonical_key, raw_trailers)
@@ -1592,6 +1713,10 @@ def build_v1_router() -> APIRouter:
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid asset reference")
         img_path = ctx.resolve_local_media_path(raw_path)
+        if not img_path.is_file() and img_path.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp"):
+            wp = img_path.with_suffix(".webp")
+            if wp.is_file():
+                img_path = wp
         if not is_allowed_local_image(img_path, ctx):
             raise HTTPException(status_code=403, detail="Asset path outside allowed media/assets roots or unsupported type")
         if not img_path.is_file():
@@ -1666,20 +1791,34 @@ def build_v1_router() -> APIRouter:
             row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Item not found")
-        raw_img = str(row["poster_path"] or row["fanart_path"] or "").strip()
-        if not raw_img:
+        candidates = [str(row["poster_path"] or "").strip(), str(row["fanart_path"] or "").strip()]
+        candidates = [c for c in dict.fromkeys(candidates) if c]
+        if not candidates:
             raise HTTPException(status_code=404, detail="No poster image available")
-        if raw_img.startswith(("http://", "https://")):
-            cached = _fetch_remote_poster_to_cache(raw_img, ctx)
-            if cached is None:
-                raise HTTPException(status_code=404, detail="Remote poster image unavailable")
-            img_path = cached
-        else:
-            img_path = ctx.resolve_local_media_path(raw_img)
-            if not _is_allowed_local_image(img_path, ctx):
+        img_path: Path | None = None
+        last_403 = False
+        for raw_img in candidates:
+            if raw_img.startswith(("http://", "https://")):
+                cached = _fetch_remote_poster_to_cache(raw_img, ctx)
+                if cached is not None and cached.is_file():
+                    img_path = cached
+                    break
+            else:
+                cand_p = ctx.resolve_local_media_path(raw_img)
+                if not cand_p.is_file() and cand_p.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp"):
+                    wp = cand_p.with_suffix(".webp")
+                    if wp.is_file():
+                        cand_p = wp
+                if not _is_allowed_local_image(cand_p, ctx):
+                    last_403 = True
+                    continue
+                if cand_p.is_file():
+                    img_path = cand_p
+                    break
+        if img_path is None:
+            if last_403:
                 raise HTTPException(status_code=403, detail="Image path outside allowed media/assets roots or unsupported type")
-            if not img_path.is_file():
-                raise HTTPException(status_code=404, detail="Poster image file not found locally")
+            raise HTTPException(status_code=404, detail="Poster image file not found")
         rendered = ctx.thumbs.get_or_create(img_path, tier=tier)
         if v == THUMB_ASSET_VERSION and request.headers.get("if-none-match") == rendered.etag:
             return Response(status_code=304, headers={"ETag": rendered.etag, "Cache-Control": "private, max-age=86400"})
@@ -2097,7 +2236,10 @@ def build_v1_router() -> APIRouter:
         )
         if not paths.get("amane_db"):
             raise HTTPException(status_code=400, detail="未找到旧版 amane.db，无法修正封面映射。")
-        res = ctx.legacy_provider.repair_legacy_media_urls(paths["amane_db"])
+        res = ctx.legacy_provider.repair_legacy_media_urls(
+            paths["amane_db"],
+            legacy_resources_dir=paths.get("resources_dir"),
+        )
         ctx.search_stats_tier.invalidate_storage_cache()
         return res
 

@@ -1,11 +1,21 @@
 """Emby / Jellyfin read-only bridge provider.
 
 Inherits battle-tested path-prefix + canonical_key fallback matching from legacy import_emby.py,
-and respects ProxyRouter's local_direct channel so LAN Emby/Jellyfin never gets broken by proxies.
+respects ProxyRouter's local_direct channel so LAN Emby/Jellyfin never gets broken by proxies,
+and supports:
+  1. Per-library selection (`list_views` + `selected_view_ids`) so NSFW/JAV libraries are cleanly
+     separated from mainstream Movies / TV Shows / Anime libraries.
+  2. Hybrid workflow `sync_mode="memory_only"` for users who manage local files via Amane / MDCx /
+     JavSP and use Emby solely as a player: merges years of favorites, watch history, play counts,
+     and ratings into existing AVera catalog items WITHOUT creating duplicate sources or overwriting
+     local metadata.
+  3. Optional `only_jav_pattern=True` guard for mixed Emby libraries.
 """
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -13,7 +23,32 @@ import httpx
 from server.config import PathMapper, ProxyRouter
 from server.db.canonical import parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.providers.base import upsert_catalog_item, upsert_catalog_source
+from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
+
+_NSFW_LIB_HINT_RE = re.compile(
+    r"(?:^|[\s_\-/(\[])(?:jav|av|nsfw|adult|r18|18\+|fc2|giga|metatube|porn|xxx)(?:$|[\s_\-/)\]])"
+    r"|(?:成人|日本电影|步兵|骑兵|破解|无码|有码|里番|福利|私人|小姐姐|学习资料|女优|暗黑|番号|片库)",
+    re.I,
+)
+_MAINSTREAM_COLLECTION_TYPES = {"tvshows", "music", "books", "musicvideos", "audiobooks", "livetv", "playlists", "boxsets"}
+_MAINSTREAM_NAME_RE = re.compile(
+    r"(?:电视剧|美剧|韩剧|日剧|英剧|国剧|国产剧|综艺|纪录片|动画|动漫|番剧|音乐|播客|有声书|家庭照片|相册|正片|院线|华语电影|欧美电影|movies|tv\s*shows|anime|music|photos)",
+    re.I,
+)
+_JAV_TAG_HINT_RE = re.compile(r"(?:jav|metatube|dmm|fanza|javdb|javbus|fc2|有码|无码|中文字幕|单体作品|单体|女优)", re.I)
+
+
+def classify_emby_view(name: str, collection_type: str = "") -> dict[str, Any]:
+    """Classify an Emby/Jellyfin library view as likely NSFW/JAV vs mainstream media."""
+    nm = (name or "").strip()
+    ctype = (collection_type or "").strip().lower()
+    if ctype in _MAINSTREAM_COLLECTION_TYPES:
+        return {"suggested_nsfw": False, "category_hint": "正经媒体（剧集/音乐/合集，默认不勾选）"}
+    if _NSFW_LIB_HINT_RE.search(nm):
+        return {"suggested_nsfw": True, "category_hint": "疑似成人/JAV 媒体库（建议勾选）"}
+    if _MAINSTREAM_NAME_RE.search(nm):
+        return {"suggested_nsfw": False, "category_hint": "疑似正经影视/动漫库（默认不勾选）"}
+    return {"suggested_nsfw": False, "category_hint": "普通媒体库（请按需手动勾选）"}
 
 
 class EmbyJellyfinProvider:
@@ -39,6 +74,74 @@ class EmbyJellyfinProvider:
             kwargs["proxy"] = proxy
         return httpx.Client(**kwargs)
 
+    @staticmethod
+    def _pick_user(users: list[dict[str, Any]], username: str) -> dict[str, Any]:
+        if not users:
+            raise RuntimeError("No users returned by Emby/Jellyfin server")
+        if username:
+            target = username.strip().lower()
+            for u in users:
+                if (u.get("Name") or "").strip().lower() == target:
+                    return u
+        return users[0]
+
+    def list_views(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        username: str = "",
+    ) -> dict[str, Any]:
+        """Connect read-only to Emby/Jellyfin and return its users & selectable libraries (views)."""
+        base = base_url.rstrip("/")
+        headers = {"X-Emby-Token": api_key}
+        with self._client(base) as client:
+            users_resp = client.get(f"{base}/Users", headers=headers)
+            users_resp.raise_for_status()
+            users = users_resp.json()
+            chosen = self._pick_user(users, username)
+            emby_uid = str(chosen["Id"])
+
+            views_resp = client.get(f"{base}/Users/{emby_uid}/Views", headers=headers)
+            views_resp.raise_for_status()
+            raw_views = (views_resp.json() or {}).get("Items") or []
+
+            views_out: list[dict[str, Any]] = []
+            for vw in raw_views:
+                vid = str(vw.get("Id") or "")
+                vname = str(vw.get("Name") or "")
+                ctype = str(vw.get("CollectionType") or "")
+                if not vid:
+                    continue
+                cls = classify_emby_view(vname, ctype)
+                item_count = int(vw.get("ChildCount") or 0)
+                if item_count <= 0:
+                    try:
+                        cr = client.get(
+                            f"{base}/Users/{emby_uid}/Items",
+                            headers=headers,
+                            params={"ParentId": vid, "Recursive": "true", "IncludeItemTypes": "Movie,Video", "Limit": 0},
+                        )
+                        if cr.status_code == 200:
+                            item_count = int((cr.json() or {}).get("TotalRecordCount") or 0)
+                    except Exception:
+                        pass
+                views_out.append({
+                    "id": vid,
+                    "name": vname,
+                    "collection_type": ctype,
+                    "item_count": item_count,
+                    "suggested_nsfw": cls["suggested_nsfw"],
+                    "category_hint": cls["category_hint"],
+                })
+
+        return {
+            "ok": True,
+            "selected_user": str(chosen.get("Name") or ""),
+            "users": [str(u.get("Name") or "") for u in users if u.get("Name")],
+            "views": views_out,
+        }
+
     def sync_library(
         self,
         *,
@@ -50,145 +153,273 @@ class EmbyJellyfinProvider:
         import_user_state: bool = True,
         user_id: int = 1,
         limit: int = 0,
+        selected_view_ids: list[str] | None = None,
+        sync_mode: str = "full",
+        only_jav_pattern: bool = False,
+        dedup_existing_local: bool = True,
     ) -> dict[str, Any]:
+        """Read-only sync from Emby/Jellyfin.
+
+        - `selected_view_ids`: restrict fetch strictly to chosen Emby libraries (`ParentId`), preventing
+          mainstream movies/TV shows from polluting AVera.
+        - `sync_mode`:
+            - `"full"`: import/merge catalog items + Emby stream source (deduping same local physical
+              file & same canonical_key) + user memory.
+            - `"memory_only"`: hybrid workflow (local files managed by Amane/MDCx/JavSP + played in Emby).
+              Does NOT create duplicate catalog items or Emby sources; strictly matches existing AVera
+              items by mapped path / filename / canonical_key and merges favorites, history & ratings.
+        - `only_jav_pattern`: extra safety filter for mixed Emby libraries — skips items that neither
+          parse as a standard AV number nor carry JAV/MetaTube tags.
+        """
         base = base_url.rstrip("/")
         headers = {"X-Emby-Token": api_key}
+        eff_mode = "memory_only" if str(sync_mode or "").strip().lower() == "memory_only" else "full"
+        view_ids = [str(v).strip() for v in (selected_view_ids or []) if str(v).strip()]
 
         with self._client(base) as client:
             users_resp = client.get(f"{base}/Users", headers=headers)
             users_resp.raise_for_status()
             users = users_resp.json()
-            if not users:
-                raise RuntimeError("No users returned by Emby/Jellyfin server")
-            chosen = users[0]
-            if username:
-                for u in users:
-                    if (u.get("Name") or "").lower() == username.lower():
-                        chosen = u
-                        break
-            emby_uid = chosen["Id"]
+            chosen = self._pick_user(users, username)
+            emby_uid = str(chosen["Id"])
 
             fetched: list[dict[str, Any]] = []
-            start = 0
+            seen_ext_ids: set[str] = set()
+            parent_batches: list[str | None] = view_ids if view_ids else [None]
             page_size = 200
-            while True:
-                params = {
-                    "Recursive": "true",
-                    "IncludeItemTypes": "Movie",
-                    "Fields": "Path,Overview,People,Genres,Tags,Studios,PremiereDate,RunTimeTicks,OriginalTitle,CommunityRating,UserData",
-                    "Limit": page_size,
-                    "StartIndex": start,
-                }
-                resp = client.get(f"{base}/Users/{emby_uid}/Items", headers=headers, params=params)
-                resp.raise_for_status()
-                payload = resp.json()
-                batch = payload.get("Items") or []
-                fetched.extend(batch)
+            for pid in parent_batches:
+                start = 0
+                while True:
+                    params: dict[str, Any] = {
+                        "Recursive": "true",
+                        "IncludeItemTypes": "Movie,Video",
+                        "Fields": "Path,Overview,People,Genres,Tags,Studios,PremiereDate,RunTimeTicks,OriginalTitle,CommunityRating,UserData,ProviderIds",
+                        "Limit": page_size,
+                        "StartIndex": start,
+                    }
+                    if pid is not None:
+                        params["ParentId"] = pid
+                    resp = client.get(f"{base}/Users/{emby_uid}/Items", headers=headers, params=params)
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    batch = payload.get("Items") or []
+                    for it in batch:
+                        eid = str(it.get("Id") or "")
+                        if eid and eid in seen_ext_ids:
+                            continue
+                        if eid:
+                            seen_ext_ids.add(eid)
+                        fetched.append(it)
+                        if limit > 0 and len(fetched) >= limit:
+                            break
+                    if limit > 0 and len(fetched) >= limit:
+                        break
+                    start += page_size
+                    if not batch or start >= int(payload.get("TotalRecordCount") or 0):
+                        break
                 if limit > 0 and len(fetched) >= limit:
-                    fetched = fetched[:limit]
-                    break
-                start += page_size
-                if not batch or start >= int(payload.get("TotalRecordCount") or 0):
                     break
 
         now = utc_now_iso()
         items_synced = 0
+        sources_deduped_local = 0
+        filtered_non_jav = 0
+        matched_existing = 0
+        unmatched_memory_only = 0
         favs_imported = 0
         hist_imported = 0
+        ratings_imported = 0
 
         with self.db.catalog_db() as cconn, self.db.user_db() as uconn:
+            # Build fast lookup maps for path-first + filename + canonical_key dedup matching
+            existing_by_path: dict[str, tuple[int, str]] = {}
+            existing_by_basename: dict[str, list[tuple[int, str]]] = {}
+            local_item_paths: dict[int, set[str]] = {}
+            for sr in cconn.execute(
+                "SELECT s.item_id, ci.canonical_key, s.provider, s.file_path "
+                "FROM catalog_sources s JOIN catalog_items ci ON ci.id = s.item_id WHERE s.file_path != ''"
+            ).fetchall():
+                iid = int(sr["item_id"])
+                ck = str(sr["canonical_key"])
+                fp_norm = canonical_source_path(str(sr["file_path"])).lower()
+                if fp_norm:
+                    existing_by_path[fp_norm] = (iid, ck)
+                    bn = Path(fp_norm).name.lower()
+                    if bn:
+                        existing_by_basename.setdefault(bn, []).append((iid, ck))
+                    if str(sr["provider"] or "") in ("local", "strm"):
+                        local_item_paths.setdefault(iid, set()).add(fp_norm)
+
+            existing_by_ck: dict[str, int] = {
+                str(r["canonical_key"]): int(r["id"])
+                for r in cconn.execute("SELECT id, canonical_key FROM catalog_items").fetchall()
+            }
+
             for it in fetched:
                 raw_path = str(it.get("Path") or "")
-                mapped_path = self.path_mapper.to_local(raw_path) if raw_path else ""
+                mapped_path = canonical_source_path(self.path_mapper.to_local(raw_path)) if raw_path else ""
                 name = str(it.get("Name") or "")
-                ident = parse_media_identity(mapped_path or name, explicit_number=name)
+                ident = parse_media_identity(mapped_path or name)
+                if ident.is_non_standard and name and mapped_path:
+                    ident_name = parse_media_identity(name)
+                    if not ident_name.is_non_standard:
+                        ident = ident_name
 
-                actors = [
-                    p.get("Name", "").strip()
-                    for p in (it.get("People") or [])
-                    if p.get("Type") in ("Actor", None, "") and p.get("Name")
-                ]
                 tags = list(dict.fromkeys([*(it.get("Tags") or []), *(it.get("Genres") or [])]))
-                studios = [s.get("Name", "") for s in (it.get("Studios") or []) if isinstance(s, dict) and s.get("Name")]
-                studio = studios[0] if studios else ""
-                release = str(it.get("PremiereDate") or "")[:10]
+                pids = it.get("ProviderIds") or {}
+                has_jav_hint = (
+                    (not ident.is_non_standard)
+                    or any(_JAV_TAG_HINT_RE.search(str(t)) for t in tags)
+                    or any(k.lower() in ("metatube", "javdb", "javbus", "dmm", "fanza") for k in pids.keys())
+                )
+                if only_jav_pattern and not has_jav_hint:
+                    filtered_non_jav += 1
+                    continue
+
+                # Resolve match against existing AVera catalog (path -> unique basename -> canonical_key)
+                matched_iid: int | None = None
+                matched_ck: str = ident.canonical_key
+                norm_mpath = mapped_path.lower() if mapped_path else ""
+                if norm_mpath and norm_mpath in existing_by_path:
+                    matched_iid, matched_ck = existing_by_path[norm_mpath]
+                elif raw_path:
+                    bn = Path(raw_path.replace("\\", "/")).name.lower()
+                    cands = existing_by_basename.get(bn) or []
+                    uniq_cks = {c[1] for c in cands}
+                    if len(uniq_cks) == 1:
+                        matched_iid, matched_ck = cands[0]
+                if matched_iid is None and ident.canonical_key in existing_by_ck:
+                    matched_iid = existing_by_ck[ident.canonical_key]
+                    matched_ck = ident.canonical_key
+
                 run_ticks = int(it.get("RunTimeTicks") or 0)
                 runtime_sec = int(run_ticks // 10_000_000) if run_ticks else 0
-                scores = {}
-                if it.get("CommunityRating"):
-                    scores[provider_name] = round(float(it["CommunityRating"]), 2)
-                ext_id = str(it.get("Id") or "")
-                poster_ref = f"{base}/Items/{ext_id}/Images/Primary" if ext_id else ""
-                fanart_ref = f"{base}/Items/{ext_id}/Images/Backdrop" if ext_id else ""
 
-                item_id = upsert_catalog_item(
-                    cconn,
-                    canonical_key=ident.canonical_key,
-                    number=ident.number,
-                    title=name,
-                    original_title=str(it.get("OriginalTitle") or ""),
-                    plot=str(it.get("Overview") or ""),
-                    actors=actors,
-                    tags=tags,
-                    studio=studio,
-                    release_date=release,
-                    runtime_sec=runtime_sec,
-                    poster_path=poster_ref,
-                    fanart_path=fanart_ref,
-                    scores=scores,
-                    is_non_standard=ident.is_non_standard,
-                )
+                if eff_mode == "memory_only":
+                    if matched_iid is None:
+                        unmatched_memory_only += 1
+                        continue
+                    matched_existing += 1
+                    target_ck = matched_ck
+                else:
+                    actors = [
+                        p.get("Name", "").strip()
+                        for p in (it.get("People") or [])
+                        if p.get("Type") in ("Actor", None, "") and p.get("Name")
+                    ]
+                    studios = [s.get("Name", "") for s in (it.get("Studios") or []) if isinstance(s, dict) and s.get("Name")]
+                    studio = studios[0] if studios else ""
+                    release = str(it.get("PremiereDate") or "")[:10]
+                    scores = {}
+                    if it.get("CommunityRating"):
+                        scores[provider_name] = round(float(it["CommunityRating"]), 2)
+                    ext_id = str(it.get("Id") or "")
+                    poster_ref = f"{base}/Items/{ext_id}/Images/Primary" if ext_id else ""
+                    fanart_ref = f"{base}/Items/{ext_id}/Images/Backdrop" if ext_id else ""
 
-                upsert_catalog_source(
-                    cconn,
-                    item_id=item_id,
-                    provider=provider_name,
-                    external_id=ext_id,
-                    library_key=library_key,
-                    file_path=mapped_path or raw_path,
-                    stream_ref=f"{base}/Videos/{ext_id}/stream?static=true" if ext_id else "",
-                    is_online=True,
-                    is_strm=(raw_path.lower().endswith(".strm")),
-                    disc_part=ident.disc_part,
-                    duration_sec=runtime_sec,
-                    version_tags=ident.version_tags,
-                    media_info={"emby_raw_path": raw_path},
-                )
-                items_synced += 1
+                    target_ck = matched_ck
+                    item_id = upsert_catalog_item(
+                        cconn,
+                        canonical_key=target_ck,
+                        number=ident.number,
+                        title=name,
+                        original_title=str(it.get("OriginalTitle") or ""),
+                        plot=str(it.get("Overview") or ""),
+                        actors=actors,
+                        tags=tags,
+                        studio=studio,
+                        release_date=release,
+                        runtime_sec=runtime_sec,
+                        poster_path=poster_ref,
+                        fanart_path=fanart_ref,
+                        scores=scores,
+                        is_non_standard=ident.is_non_standard,
+                    )
+                    existing_by_ck[target_ck] = item_id
+
+                    # Avoid creating a duplicate source if the exact same physical file already exists as a local/strm source!
+                    already_local_same_file = bool(
+                        dedup_existing_local
+                        and norm_mpath
+                        and norm_mpath in local_item_paths.get(item_id, set())
+                    )
+                    if already_local_same_file:
+                        sources_deduped_local += 1
+                    else:
+                        upsert_catalog_source(
+                            cconn,
+                            item_id=item_id,
+                            provider=provider_name,
+                            external_id=ext_id,
+                            library_key=library_key,
+                            file_path=mapped_path or raw_path,
+                            stream_ref=f"{base}/Videos/{ext_id}/stream?static=true" if ext_id else "",
+                            is_online=True,
+                            is_strm=(raw_path.lower().endswith(".strm")),
+                            disc_part=ident.disc_part,
+                            duration_sec=runtime_sec,
+                            version_tags=ident.version_tags,
+                            media_info={"emby_raw_path": raw_path},
+                        )
+                    items_synced += 1
 
                 if import_user_state:
                     ud = it.get("UserData") or {}
                     if ud.get("IsFavorite"):
                         uconn.execute(
                             "INSERT OR IGNORE INTO favorites(user_id, canonical_key, created_at) VALUES(?,?,?)",
-                            (user_id, ident.canonical_key, now),
+                            (user_id, target_ck, now),
                         )
                         favs_imported += 1
                     pos_ticks = int(ud.get("PlaybackPositionTicks") or 0)
                     pos_sec = pos_ticks / 10_000_000.0
                     played = 1 if ud.get("Played") else 0
+                    play_cnt = max(1, int(ud.get("PlayCount") or 0)) if (played or pos_sec > 30) else 0
                     if pos_sec > 30 or played:
                         uconn.execute(
                             "INSERT INTO history(user_id, canonical_key, position, duration, played_at, client_ts, finished, plays) "
-                            "VALUES(?,?,?,?,?,0,?,1) "
+                            "VALUES(?,?,?,?,?,0,?,?) "
                             "ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
                             "position=MAX(history.position, excluded.position), "
                             "duration=MAX(history.duration, excluded.duration), "
-                            "finished=MAX(history.finished, excluded.finished)",
-                            (user_id, ident.canonical_key, pos_sec, float(runtime_sec), now, played),
+                            "finished=MAX(history.finished, excluded.finished), "
+                            "plays=MAX(history.plays, excluded.plays)",
+                            (user_id, target_ck, pos_sec, float(runtime_sec), now, played, play_cnt),
                         )
                         hist_imported += 1
+                    raw_ur = ud.get("Rating")
+                    if raw_ur is not None:
+                        try:
+                            # Normalize 10-point or 5-point Emby user rating into 1..5 stars without overwriting newer local rating
+                            r_val = float(raw_ur)
+                            stars = int(round(r_val / 2.0)) if r_val > 5 else int(round(r_val))
+                            stars = max(1, min(5, stars))
+                            uconn.execute(
+                                "INSERT OR IGNORE INTO user_ratings(user_id, canonical_key, score, updated_at) VALUES(?,?,?,?)",
+                                (user_id, target_ck, stars, now),
+                            )
+                            ratings_imported += 1
+                        except (TypeError, ValueError):
+                            pass
 
-            cconn.execute(
-                "UPDATE libraries SET last_scan_at = ?, updated_at = ? WHERE library_key = ?",
-                (now, now, library_key),
-            )
+            if library_key:
+                cconn.execute(
+                    "UPDATE libraries SET last_scan_at = ?, updated_at = ? WHERE library_key = ?",
+                    (now, now, library_key),
+                )
 
         return {
             "ok": True,
             "library_key": library_key,
             "provider": provider_name,
+            "sync_mode": eff_mode,
+            "selected_view_ids": view_ids,
             "items_synced": items_synced,
+            "matched_existing": matched_existing,
+            "unmatched_memory_only": unmatched_memory_only,
+            "sources_deduped_local": sources_deduped_local,
+            "filtered_non_jav": filtered_non_jav,
             "favorites_imported": favs_imported,
             "history_imported": hist_imported,
+            "ratings_imported": ratings_imported,
         }

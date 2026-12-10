@@ -932,7 +932,7 @@ class UnifiedQueryBuilder:
                 cv_tag = re.sub(r"[^0-9]", "", cov_ov[2])[-10:]
                 poster_url = self._pub_url(cov_ov[0], cache_v=cv_tag)
                 fanart_url = self._pub_url(cov_ov[1] or cov_ov[0], cache_v=cv_tag)
-            elif r["poster_path"]:
+            elif r["poster_path"] or r["fanart_path"]:
                 poster_url = urls.get("thumb_md", "")
                 fanart_url = urls.get("thumb_orig", "") if r["fanart_path"] else ""
             elif ck in temp_cov_map:

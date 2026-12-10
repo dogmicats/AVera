@@ -835,7 +835,7 @@ class DiscoveryDomainService:
             if favorite:
                 for r in cconn.execute(
                     "SELECT ia.actor_id, ci.id, ci.poster_path FROM item_actors ia "
-                    "JOIN catalog_items ci ON ci.id = ia.item_id WHERE ci.poster_path != '' ORDER BY ci.release_date DESC"
+                    "JOIN catalog_items ci ON ci.id = ia.item_id WHERE (ci.poster_path != '' OR ci.fanart_path != '') ORDER BY ci.release_date DESC"
                 ):
                     slot = sample_items.setdefault(int(r["actor_id"]), [])
                     if len(slot) < 4:
@@ -886,7 +886,8 @@ class DiscoveryDomainService:
                 if q_low not in hay and q_low not in nm.lower():
                     continue
 
-            avatar = gallery_first.get(nm) or gallery_first.get(str(aid)) or str(a["avatar_path"] or "")
+            raw_avatar = gallery_first.get(nm) or gallery_first.get(str(aid)) or str(a["avatar_path"] or "")
+            avatar = self._pub_url(raw_avatar) if raw_avatar else ""
             card: dict[str, Any] = {
                 "id": aid,
                 "name": nm,
@@ -952,7 +953,9 @@ class DiscoveryDomainService:
         gallery = self.list_actor_gallery(actor_id, user_id=user_id)["items"]
         avatars = []
         if row["avatar_path"]:
-            avatars.append(str(row["avatar_path"]))
+            pub_av = self._pub_url(str(row["avatar_path"]))
+            if pub_av:
+                avatars.append(pub_av)
         for u in gallery:
             if u not in avatars:
                 avatars.append(u)
@@ -1134,7 +1137,7 @@ class DiscoveryDomainService:
                 "id": int(r["id"]),
                 "name": str(r["name"]),
                 "gender": str(r["gender"] or "female").lower(),
-                "avatar": str(r["avatar_path"] or ""),
+                "avatar": self._pub_url(str(r["avatar_path"] or "")),
                 "shared": int(r["shared"]),
             })
         return {"items": filtered[off : off + lim], "total": len(filtered), "offset": off, "limit": lim}
@@ -1160,7 +1163,7 @@ class DiscoveryDomainService:
                 "name": str(r["name"]),
                 "gender": str(r["gender"] or "female").lower(),
                 "age": _age_at_release(rel, str(r["birthday"] or "")),
-                "avatar": str(r["avatar_path"] or ""),
+                "avatar": self._pub_url(str(r["avatar_path"] or "")),
             }
             for r in rows
         ]

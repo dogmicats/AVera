@@ -840,6 +840,168 @@ def test_single_pass_smart_webp_migration_and_universal_slimmer_autoheal(tmp_pat
             assert p2.endswith("emby_native_poster.webp")
 
 
+def test_actor_avatar_signing_slimmer_protection_fanart_fallback_emby_views_and_library_crud(tmp_path: Path) -> None:
+    """Verify: (1) actor avatars are signed & NEVER pruned by MediaSlimmer; (2) empty poster falls back to fanart
+    & .jpg -> .webp fallback serves HTTP 200; (3) Emby list_views classifies NSFW vs mainstream + memory_only dedup;
+    (4) Library edit & safe delete never touch disk files or user favorites."""
+    import httpx
+    import json
+    import time
+    from PIL import Image
+    from server.providers.emby_jellyfin import EmbyJellyfinProvider
+
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        hdrs = _login_admin(client)
+        ctx = app.state.ctx
+
+        # Prepare local files: 1 actor avatar, 1 fanart-only item (empty poster_path!), 1 webp-only item whose DB points to .jpg
+        res_dir = settings.assets_dir / "resources"
+        (res_dir / "aa").mkdir(parents=True, exist_ok=True)
+        (res_dir / "bb").mkdir(parents=True, exist_ok=True)
+        (res_dir / "cc").mkdir(parents=True, exist_ok=True)
+        av_jpg = res_dir / "aa" / "actor_av.jpg"
+        fan_jpg = res_dir / "bb" / "fanart_only.jpg"
+        webp_only = res_dir / "cc" / "already_webp.webp"
+        Image.new("RGB", (600, 600), (220, 110, 140)).save(av_jpg, format="JPEG", quality=95)
+        Image.new("RGB", (1200, 800), (90, 150, 210)).save(fan_jpg, format="JPEG", quality=95)
+        Image.new("RGB", (800, 1100), (120, 190, 100)).save(webp_only, format="WEBP", quality=85)
+
+        media_dir = tmp_path / "disk_movies"
+        media_dir.mkdir()
+        real_vid = media_dir / "SSIS-900.mp4"
+        real_vid.write_bytes(b"KEEP-THIS-VIDEO-ON-DISK")
+
+        # Create library via API
+        r_lib = client.post(
+            "/api/v1/libraries",
+            json={"library_key": "lib-local-test", "name": "旧名字库", "provider": "local", "root_path": str(media_dir)},
+            headers=hdrs,
+        )
+        assert r_lib.status_code == 200
+
+        now = "2026-12-10T00:00:00Z"
+        with ctx.db.catalog_db() as cconn:
+            cconn.execute(
+                "INSERT INTO catalog_items(canonical_key, number, title, poster_path, fanart_path, created_at, updated_at) "
+                "VALUES('SSIS-900', 'SSIS-900', '只有横图的片', '', ?, ?, ?)",
+                (str(fan_jpg).replace("\\", "/"), now, now),
+            )
+            iid1 = int(cconn.execute("SELECT id FROM catalog_items WHERE canonical_key='SSIS-900'").fetchone()["id"])
+            cconn.execute(
+                "INSERT INTO catalog_items(canonical_key, number, title, poster_path, fanart_path, created_at, updated_at) "
+                "VALUES('IPZZ-901', 'IPZZ-901', '已转WebP的片', ?, '', ?, ?)",
+                (str(webp_only.with_suffix(".jpg")).replace("\\", "/"), now, now),
+            )
+            iid2 = int(cconn.execute("SELECT id FROM catalog_items WHERE canonical_key='IPZZ-901'").fetchone()["id"])
+            cconn.execute(
+                "INSERT INTO catalog_sources(item_id, provider, external_id, library_key, file_path, is_online, created_at, updated_at) "
+                "VALUES(?, 'local', ?, 'lib-local-test', ?, 1, ?, ?)",
+                (iid1, str(real_vid).replace("\\", "/"), str(real_vid).replace("\\", "/"), now, now),
+            )
+            cconn.execute(
+                "INSERT INTO actors(canonical_name, gender, avatar_path, updated_at) VALUES('桃乃木かな', 'female', ?, ?)",
+                (str(av_jpg).replace("\\", "/"), now),
+            )
+            aid = int(cconn.execute("SELECT id FROM actors WHERE canonical_name='桃乃木かな'").fetchone()["id"])
+            cconn.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?)", (iid1, aid))
+
+        # 1. Verify fanart-only item gets a non-empty signed poster & thumb renders 200; .jpg->.webp renders 200!
+        cat_list = client.get("/api/v1/catalog/items", headers=hdrs).json()["items"]
+        by_ck = {x["canonical_key"]: x for x in cat_list}
+        assert by_ck["SSIS-900"]["poster"], "Empty poster_path MUST fall back to fanart_path!"
+        assert client.get(by_ck["SSIS-900"]["poster"]).status_code == 200
+        assert client.get(by_ck["IPZZ-901"]["poster"]).status_code == 200
+        det2 = client.get("/api/v1/catalog/items/IPZZ-901", headers=hdrs).json()
+        assert client.get(det2["poster"]).status_code == 200
+
+        # 2. Verify actor avatar is signed (NEVER raw disk path) & serves HTTP 200 across list / detail / cast!
+        actors_res = client.get("/api/v1/actors", headers=hdrs).json()["items"]
+        assert actors_res[0]["avatar"].startswith("/api/v1/media/asset?")
+        assert client.get(actors_res[0]["avatar"]).status_code == 200
+        adet = client.get(f"/api/v1/actors/{aid}", headers=hdrs).json()
+        assert adet["avatar"].startswith("/api/v1/media/asset?")
+        cast_res = client.get("/api/v1/catalog/items/SSIS-900/cast", headers=hdrs).json()["items"]
+        assert cast_res[0]["avatar"].startswith("/api/v1/media/asset?")
+
+        # 3. Verify MediaSlimmer PROTECTS actor avatar (transcodes to WebP, NEVER deletes it!)
+        assert client.post("/api/v1/storage/slim/start", headers=hdrs).status_code == 200
+        for _ in range(80):
+            p = client.get("/api/v1/storage/slim/progress", headers=hdrs).json()["progress"]
+            if not p["running"]:
+                break
+            time.sleep(0.05)
+        assert av_jpg.with_suffix(".webp").is_file(), "MediaSlimmer MUST keep & convert actor avatar!"
+        adet_after = client.get(f"/api/v1/actors/{aid}", headers=hdrs).json()
+        assert client.get(adet_after["avatar"]).status_code == 200
+
+        # 4. Verify Emby list_views NSFW classification & memory_only hybrid sync (zero dupes, zero mainstream movies!)
+        def _mock_emby(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("/Users"):
+                return httpx.Response(200, json=[{"Id": "u1", "Name": "owner"}])
+            if path.endswith("/Views"):
+                return httpx.Response(200, json={"Items": [
+                    {"Id": "v-movies", "Name": "欧美正经电影", "CollectionType": "movies", "ChildCount": 500},
+                    {"Id": "v-tv", "Name": "美剧", "CollectionType": "tvshows", "ChildCount": 80},
+                    {"Id": "v-jav", "Name": "JAV 私人库", "CollectionType": "movies", "ChildCount": 2},
+                ]})
+            if path.endswith("/Items"):
+                pid = request.url.params.get("ParentId")
+                assert pid == "v-jav", f"Must ONLY query selected view, got ParentId={pid}"
+                return httpx.Response(200, json={"TotalRecordCount": 2, "Items": [
+                    {
+                        "Id": "e1", "Name": "SSIS-900", "Path": "/old_emby/SSIS-900.mp4",
+                        "RunTimeTicks": 7200 * 10_000_000,
+                        "UserData": {"IsFavorite": True, "Played": True, "PlayCount": 3, "PlaybackPositionTicks": 1800 * 10_000_000, "Rating": 9.0},
+                    },
+                    {
+                        "Id": "e2", "Name": "Inception (2010)", "Path": "/old_emby/Inception.mp4",
+                        "UserData": {"IsFavorite": True},
+                    },
+                ]})
+            return httpx.Response(404)
+
+        emby_p = EmbyJellyfinProvider(ctx.db, ctx.proxy_router, ctx.path_mapper, transport=httpx.MockTransport(_mock_emby))
+        vinfo = emby_p.list_views(base_url="http://emby.local:8096", api_key="k1")
+        vmap = {v["id"]: v for v in vinfo["views"]}
+        assert vmap["v-jav"]["suggested_nsfw"] is True
+        assert vmap["v-movies"]["suggested_nsfw"] is False
+        assert vmap["v-tv"]["suggested_nsfw"] is False
+
+        mres = emby_p.sync_library(
+            library_key="",
+            base_url="http://emby.local:8096",
+            api_key="k1",
+            selected_view_ids=["v-jav"],
+            sync_mode="memory_only",
+            only_jav_pattern=True,
+        )
+        assert mres["matched_existing"] == 1
+        assert mres["filtered_non_jav"] == 1
+        assert mres["favorites_imported"] == 1
+        assert mres["history_imported"] == 1
+        assert mres["ratings_imported"] == 1
+        # Zero duplicate Emby sources created!
+        with ctx.db.catalog_db() as cconn:
+            assert cconn.execute("SELECT COUNT(*) FROM catalog_sources WHERE provider='emby'").fetchone()[0] == 0
+
+        # 5. Verify Library Edit (rename) + Safe Delete (removes record, NEVER deletes disk video OR user favorites!)
+        r_upd = client.put("/api/v1/libraries/lib-local-test", json={"name": "改名后的本地媒体库"}, headers=hdrs)
+        assert r_upd.status_code == 200 and r_upd.json()["name"] == "改名后的本地媒体库"
+        r_del = client.delete("/api/v1/libraries/lib-local-test?remove_orphan_items=true", headers=hdrs)
+        assert r_del.status_code == 200
+        ddata = r_del.json()
+        assert ddata["removed_sources"] == 1
+        assert ddata["removed_orphan_items"] == 1
+        assert ddata["disk_untouched"] is True
+        assert real_vid.is_file()  # Disk file 100% untouched!
+        with ctx.db.user_db() as uconn:
+            assert uconn.execute("SELECT COUNT(*) FROM favorites WHERE canonical_key='SSIS-900'").fetchone()[0] == 1
+
+
+
 
 
 

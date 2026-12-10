@@ -1286,6 +1286,44 @@ input:focus, .glass-select:focus {
   font-size: 12px;
 }
 
+.emby-views-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--stroke);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.emby-view-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.emby-view-item.suggested {
+  border: 1px solid rgba(255, 117, 151, 0.35);
+  background: rgba(255, 117, 151, 0.06);
+}
+
+.glass-btn.danger-ghost {
+  color: #ff9cb3;
+  border-color: rgba(255, 117, 151, 0.28);
+}
+
+.glass-btn.danger-ghost:hover {
+  background: rgba(255, 82, 119, 0.16);
+  border-color: rgba(255, 117, 151, 0.55);
+}
+
 .hidden {
   display: none !important;
 }

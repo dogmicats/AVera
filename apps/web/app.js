@@ -175,6 +175,10 @@
     $("lib-root").placeholder = meta.rootPlaceholder;
     $("lib-apikey-wrap").classList.toggle("hidden", !meta.needsEmby);
     $("lib-user-wrap").classList.toggle("hidden", !meta.needsEmby);
+    const modeWrap = $("lib-emby-mode-wrap");
+    const extraWrap = $("lib-emby-extra");
+    if (modeWrap) modeWrap.classList.toggle("hidden", !meta.needsEmby);
+    if (extraWrap) extraWrap.classList.toggle("hidden", !meta.needsEmby);
   }
 
   function showSignedIn(user) {
@@ -313,6 +317,53 @@
 
   // --- Tab 1: Multi-Platform Onboarding Identity Picker & Migration Wizard ---
 
+  function renderEmbyViewsPicker(wrapEl, views, preselectedIds) {
+    if (!wrapEl) return;
+    wrapEl.textContent = "";
+    const list = views || [];
+    if (!list.length) {
+      wrapEl.classList.add("hidden");
+      return;
+    }
+    wrapEl.classList.remove("hidden");
+    const preSet = Array.isArray(preselectedIds) && preselectedIds.length ? new Set(preselectedIds.map(String)) : null;
+
+    const tip = document.createElement("div");
+    tip.className = "dim";
+    tip.style.fontSize = "12px";
+    tip.textContent = "请只勾选需要导入 AVera 的成人 / JAV 媒体库（已自动识别正经影视/剧集库并默认取消勾选）：";
+    wrapEl.appendChild(tip);
+
+    for (const vw of list) {
+      const lbl = document.createElement("label");
+      lbl.className = `emby-view-item${vw.suggested_nsfw ? " suggested" : ""}`;
+      const left = document.createElement("span");
+      left.style.display = "flex";
+      left.style.alignItems = "center";
+      left.style.gap = "8px";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.value = String(vw.id);
+      chk.checked = preSet ? preSet.has(String(vw.id)) : Boolean(vw.suggested_nsfw);
+      const nameEl = document.createElement("strong");
+      nameEl.textContent = `${vw.name || vw.id}（${vw.item_count || 0} 部）`;
+      left.appendChild(chk);
+      left.appendChild(nameEl);
+
+      const hint = document.createElement("span");
+      hint.className = "dim";
+      hint.textContent = vw.category_hint || "";
+      lbl.appendChild(left);
+      lbl.appendChild(hint);
+      wrapEl.appendChild(lbl);
+    }
+  }
+
+  function getSelectedEmbyViewIds(wrapEl) {
+    if (!wrapEl || wrapEl.classList.contains("hidden")) return [];
+    return Array.from(wrapEl.querySelectorAll('input[type="checkbox"]:checked')).map((c) => c.value);
+  }
+
   function setOnboardSource(mode) {
     document.querySelectorAll("#onboard-source-cards .onboard-card").forEach((b) => {
       b.classList.toggle("active", b.dataset.onboard === mode);
@@ -320,31 +371,71 @@
     const pAmane = $("onboard-panel-amane");
     const pEmby = $("onboard-panel-emby");
     const pNfo = $("onboard-panel-nfo");
+    const pOther = $("onboard-panel-other");
     const userDirField = $("mig-user-dir-field");
     if (pAmane) pAmane.classList.toggle("hidden", mode !== "amane_harmony" && mode !== "amane_upstream");
     if (pEmby) pEmby.classList.toggle("hidden", mode !== "emby_jellyfin");
     if (pNfo) pNfo.classList.toggle("hidden", mode !== "local_nfo");
+    if (pOther) pOther.classList.toggle("hidden", mode !== "other_tools");
     if (userDirField) userDirField.classList.toggle("hidden", mode === "amane_upstream");
   }
 
   document.querySelectorAll("#onboard-source-cards .onboard-card").forEach((btn) => {
     btn.addEventListener("click", () => setOnboardSource(btn.dataset.onboard));
   });
+  const btnOtherNfo = $("btn-ob-other-to-nfo");
+  if (btnOtherNfo) btnOtherNfo.addEventListener("click", () => setOnboardSource("local_nfo"));
+  const btnOtherEmby = $("btn-ob-other-to-emby");
+  if (btnOtherEmby) btnOtherEmby.addEventListener("click", () => setOnboardSource("emby_jellyfin"));
+
+  const btnObEmbyViews = $("btn-ob-emby-views");
+  if (btnObEmbyViews) {
+    btnObEmbyViews.addEventListener("click", async () => {
+      const url = $("ob-emby-url").value.trim();
+      const apiKey = $("ob-emby-apikey").value.trim();
+      const username = $("ob-emby-user").value.trim();
+      if (!url || !apiKey) {
+        setStatus("ob-emby-msg", "请先填写 Emby/Jellyfin 服务器地址与 API 密钥。", true);
+        return;
+      }
+      btnObEmbyViews.disabled = true;
+      setStatus("ob-emby-msg", "正在只读拉取 Emby/Jellyfin 媒体库列表…", false);
+      try {
+        const res = await api("/libraries/emby/preview-views", {
+          method: "POST",
+          body: JSON.stringify({ base_url: url, api_key: apiKey, username }),
+        });
+        renderEmbyViewsPicker($("ob-emby-views-wrap"), res.views || [], null);
+        setStatus("ob-emby-msg", `✓ 已连接用户「${res.selected_user || "默认"}」，发现 ${(res.views || []).length} 个媒体库，请勾选你要导入的库再点下方同步。`, false);
+      } catch (err) {
+        setStatus("ob-emby-msg", err.message, true);
+      } finally {
+        btnObEmbyViews.disabled = false;
+      }
+    });
+  }
 
   const btnObEmby = $("btn-ob-emby-connect");
   if (btnObEmby) {
     btnObEmby.addEventListener("click", async () => {
       const provider = $("ob-emby-provider").value;
-      const name = $("ob-emby-name").value.trim() || (provider === "jellyfin" ? "Jellyfin 影库" : "Emby 影库");
+      const name = $("ob-emby-name").value.trim() || (provider === "jellyfin" ? "Jellyfin 媒体库" : "Emby 媒体库");
       const url = $("ob-emby-url").value.trim();
       const apiKey = $("ob-emby-apikey").value.trim();
       const username = $("ob-emby-user").value.trim();
+      const syncMode = $("ob-emby-sync-mode") ? $("ob-emby-sync-mode").value : "full";
+      const onlyJav = $("ob-emby-jav-only") ? $("ob-emby-jav-only").checked : true;
+      const selectedViews = getSelectedEmbyViewIds($("ob-emby-views-wrap"));
       if (!url || !apiKey) {
         setStatus("ob-emby-msg", "请填写服务器地址与 API 密钥。", true);
         return;
       }
+      if (!$("ob-emby-views-wrap").classList.contains("hidden") && !selectedViews.length) {
+        setStatus("ob-emby-msg", "请至少勾选 1 个需要导入的 Emby 媒体库。", true);
+        return;
+      }
       btnObEmby.disabled = true;
-      setStatus("ob-emby-msg", "正在以只读方式接入并同步影库与观影记忆…", false);
+      setStatus("ob-emby-msg", "正在以只读方式同步所选媒体库与观影记忆…", false);
       try {
         const slug = `${provider}-${Date.now().toString(36)}`;
         await api("/libraries", {
@@ -355,15 +446,22 @@
             provider,
             root_path: url,
             read_only: true,
-            config: { base_url: url, api_key: apiKey, username },
+            config: {
+              base_url: url,
+              api_key: apiKey,
+              username,
+              selected_view_ids: selectedViews,
+              sync_mode: syncMode,
+              only_jav_pattern: onlyJav,
+            },
           }),
         });
         const sres = await api(`/libraries/${encodeURIComponent(slug)}/scan`, { method: "POST" });
-        setStatus(
-          "ob-emby-msg",
-          `✓ 已无痛同步 ${sres.items_synced || sres.items_upserted || 0} 部影片与收藏/进度，原服零改动！正在切往片库…`,
-          false
-        );
+        const summaryTxt =
+          syncMode === "memory_only"
+            ? `✓ 已将 Emby 收藏（${sres.favorites_imported || 0}）与观影记录（${sres.history_imported || 0}）精准合并到已有 ${sres.matched_existing || 0} 部影片（零重复媒体库）！`
+            : `✓ 已同步 ${sres.items_synced || 0} 部影片、收藏 ${sres.favorites_imported || 0} 条、观影进度 ${sres.history_imported || 0} 条（本地同文件去重 ${sres.sources_deduped_local || 0} 份 · 过滤非 JAV ${sres.filtered_non_jav || 0} 部）！`;
+        setStatus("ob-emby-msg", summaryTxt, false);
         await loadLibraries();
         await loadCatalog();
         switchTab("libraries");
@@ -1029,15 +1127,84 @@
 
   // --- Tab 2: Libraries & Standard Film Cards ---
 
+  let editingLibraryKey = "";
+
+  function openLibraryEditor(lib) {
+    editingLibraryKey = lib ? String(lib.library_key || "") : "";
+    const box = $("lib-admin-box");
+    const titleEl = $("lib-form-title");
+    const pills = $("lib-provider-pills");
+    const viewsWrap = $("lib-emby-views-wrap");
+    if (viewsWrap) {
+      viewsWrap.textContent = "";
+      viewsWrap.classList.add("hidden");
+    }
+    if (lib) {
+      if (titleEl) titleEl.textContent = `编辑媒体库：${lib.name || lib.library_key}`;
+      updateProviderForm(lib.provider || "local");
+      if (pills) pills.classList.add("hidden");
+      $("lib-name").value = lib.name || "";
+      $("lib-root").value = lib.root_path || "";
+      $("lib-apikey").value = "";
+      const cfg = lib.config || {};
+      $("lib-username").value = cfg.username || "";
+      if ($("lib-emby-sync-mode")) $("lib-emby-sync-mode").value = cfg.sync_mode || "full";
+      if ($("lib-emby-jav-only")) $("lib-emby-jav-only").checked = cfg.only_jav_pattern !== false;
+      $("btn-lib-add").textContent = "保存修改";
+    } else {
+      if (titleEl) titleEl.textContent = "添加媒体库（全程默认只读，绝不改动原盘文件）";
+      if (pills) pills.classList.remove("hidden");
+      updateProviderForm("local");
+      $("lib-name").value = "";
+      $("lib-root").value = "";
+      $("lib-apikey").value = "";
+      $("lib-username").value = "";
+      if ($("lib-emby-sync-mode")) $("lib-emby-sync-mode").value = "full";
+      if ($("lib-emby-jav-only")) $("lib-emby-jav-only").checked = true;
+      $("btn-lib-add").textContent = "保存媒体库";
+    }
+    box.classList.remove("hidden");
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
   $("btn-toggle-add-lib").addEventListener("click", () => {
-    $("lib-admin-box").classList.toggle("hidden");
+    const box = $("lib-admin-box");
+    if (!box.classList.contains("hidden") && !editingLibraryKey) {
+      box.classList.add("hidden");
+    } else {
+      openLibraryEditor(null);
+    }
   });
   $("btn-lib-cancel").addEventListener("click", () => {
+    editingLibraryKey = "";
     $("lib-admin-box").classList.add("hidden");
   });
   document.querySelectorAll("#lib-provider-pills .source-pill").forEach((btn) => {
     btn.addEventListener("click", () => updateProviderForm(btn.dataset.provider));
   });
+
+  const btnLibEmbyViews = $("btn-lib-emby-views");
+  if (btnLibEmbyViews) {
+    btnLibEmbyViews.addEventListener("click", async () => {
+      const url = $("lib-root").value.trim();
+      const apiKey = $("lib-apikey").value.trim();
+      const username = $("lib-username").value.trim();
+      btnLibEmbyViews.disabled = true;
+      setStatus("lib-msg", "正在拉取 Emby/Jellyfin 媒体库列表…", false);
+      try {
+        const res = await api("/libraries/emby/preview-views", {
+          method: "POST",
+          body: JSON.stringify({ base_url: url, api_key: apiKey, username, library_key: editingLibraryKey }),
+        });
+        renderEmbyViewsPicker($("lib-emby-views-wrap"), res.views || [], null);
+        setStatus("lib-msg", `✓ 已连接，发现 ${(res.views || []).length} 个媒体库，请勾选要导入的库后点「保存」。`, false);
+      } catch (err) {
+        setStatus("lib-msg", err.message, true);
+      } finally {
+        btnLibEmbyViews.disabled = false;
+      }
+    });
+  }
 
   // Single shared MarkBadges component (DESIGN_UI_RULES.md §2.2: server-side marks only)
   function renderMarkBadges(marks) {
@@ -1498,13 +1665,15 @@
         const head = document.createElement("div");
         head.className = "library-card-head";
         const nm = document.createElement("strong");
-        nm.textContent = lib.name || lib.library_key;
+        const cntTxt = typeof lib.item_count === "number" ? `（${lib.item_count} 部）` : "";
+        nm.textContent = `${lib.name || lib.library_key}${cntTxt}`;
         const isCloudLib = lib.provider === "strm" || Boolean(lib.is_cloud_mount);
         const typePill = document.createElement("span");
         typePill.className = "safe-pill";
+        const isMemOnly = (lib.config || {}).sync_mode === "memory_only";
         typePill.textContent =
           lib.provider === "emby" || lib.provider === "jellyfin"
-            ? `🎬 ${PROVIDER_CN[lib.provider] || lib.provider}`
+            ? (isMemOnly ? `🧠 ${PROVIDER_CN[lib.provider] || lib.provider}·仅记忆` : `🎬 ${PROVIDER_CN[lib.provider] || lib.provider}`)
             : isCloudLib
               ? "☁️ 网盘防风控"
               : "💾 本地硬盘";
@@ -1585,6 +1754,41 @@
             }
           });
           actions.appendChild(scanBtn);
+
+          const editBtn = document.createElement("button");
+          editBtn.className = "glass-btn";
+          editBtn.textContent = "编辑";
+          editBtn.addEventListener("click", () => openLibraryEditor(lib));
+          actions.appendChild(editBtn);
+
+          const delBtn = document.createElement("button");
+          delBtn.className = "glass-btn danger-ghost";
+          delBtn.textContent = "移除";
+          delBtn.title = "仅从 AVera 移除媒体库记录，绝不删除硬盘或网盘里的任何视频文件";
+          delBtn.addEventListener("click", async () => {
+            const ok = window.confirm(
+              `确定从 AVera 移除媒体库「${lib.name || lib.library_key}」吗？\n\n安全保证：\n• 绝不会删除你硬盘或网盘里的任何视频与字幕文件；\n• 你的收藏、评分、观影进度等个人记忆全部完整保留。`
+            );
+            if (!ok) return;
+            delBtn.disabled = true;
+            try {
+              const dres = await api(`/libraries/${encodeURIComponent(lib.library_key)}?remove_orphan_items=true`, {
+                method: "DELETE",
+              });
+              setStatus(
+                "lib-msg",
+                `✓ 已移除媒体库「${dres.name}」（清理索引 ${dres.removed_sources || 0} 条 · 原盘文件与个人记忆 100% 完好）。`,
+                false
+              );
+              await loadLibraries();
+              await loadCatalog();
+            } catch (err) {
+              setStatus("lib-msg", `移除失败：${err.message}`, true);
+            } finally {
+              delBtn.disabled = false;
+            }
+          });
+          actions.appendChild(delBtn);
           card.appendChild(actions);
         }
         container.appendChild(card);
@@ -1720,29 +1924,55 @@
     const meta = PROVIDER_META[selectedProvider] || PROVIDER_META.local;
     const apiKey = $("lib-apikey").value.trim();
     const username = $("lib-username").value.trim();
+    const syncMode = $("lib-emby-sync-mode") ? $("lib-emby-sync-mode").value : "full";
+    const onlyJav = $("lib-emby-jav-only") ? $("lib-emby-jav-only").checked : true;
+    const pickedViews = getSelectedEmbyViewIds($("lib-emby-views-wrap"));
     if (!name || !root) {
-      setStatus("lib-msg", "请填写片库名称与路径/服务地址。", true);
+      setStatus("lib-msg", "请填写媒体库名称与路径/服务地址。", true);
       return;
     }
-    if (meta.needsEmby && !apiKey) {
-      setStatus("lib-msg", "接入 Emby / Jellyfin 需要填写 API 密钥。", true);
+    if (!editingLibraryKey && meta.needsEmby && !apiKey) {
+      setStatus("lib-msg", "添加 Emby / Jellyfin 媒体库需要填写 API 密钥。", true);
       return;
     }
-    const slug = `${selectedProvider}-${Date.now().toString(36)}`;
-    const config = meta.needsEmby ? { base_url: root, api_key: apiKey, username } : {};
+    const config = meta.needsEmby
+      ? {
+          base_url: root,
+          ...(apiKey ? { api_key: apiKey } : {}),
+          username,
+          sync_mode: syncMode,
+          only_jav_pattern: onlyJav,
+          ...(pickedViews.length ? { selected_view_ids: pickedViews } : {}),
+        }
+      : {};
     try {
-      await api("/libraries", {
-        method: "POST",
-        body: JSON.stringify({
-          library_key: slug,
-          name,
-          provider: selectedProvider,
-          root_path: root,
-          read_only: true,
-          config,
-        }),
-      });
-      setStatus("lib-msg", "✓ 已添加只读片源，点击下方「立即扫描」即可入库。", false);
+      if (editingLibraryKey) {
+        await api(`/libraries/${encodeURIComponent(editingLibraryKey)}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            name,
+            root_path: root,
+            config,
+          }),
+        });
+        setStatus("lib-msg", `✓ 已更新媒体库「${name}」配置。`, false);
+        editingLibraryKey = "";
+      } else {
+        const slug = `${selectedProvider}-${Date.now().toString(36)}`;
+        await api("/libraries", {
+          method: "POST",
+          body: JSON.stringify({
+            library_key: slug,
+            name,
+            provider: selectedProvider,
+            root_path: root,
+            read_only: true,
+            config,
+          }),
+        });
+        setStatus("lib-msg", `✓ 已添加只读媒体库「${name}」，点击卡片上的扫描按钮即可入库。`, false);
+      }
+      $("lib-admin-box").classList.add("hidden");
       $("lib-name").value = "";
       $("lib-root").value = "";
       $("lib-apikey").value = "";

@@ -1314,6 +1314,50 @@
         }
       }
     },
+    "/api/v1/libraries/emby/preview-views": {
+      "post": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Preview Emby Views",
+        "description": "Connect read-only to Emby/Jellyfin and list all media libraries so user can pick ONLY NSFW/JAV libraries.",
+        "operationId": "preview_emby_views_api_v1_libraries_emby_preview_views_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmbyPreviewViewsPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Preview Emby Views Api V1 Libraries Emby Preview Views Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/libraries/{library_key}": {
       "put": {
         "tags": [
@@ -1351,6 +1395,59 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Update Library Api V1 Libraries  Library Key  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Delete Library",
+        "description": "Remove a media library from AVera catalog ONLY. Strictly NEVER touches disk files or personal watch memory.",
+        "operationId": "delete_library_api_v1_libraries__library_key__delete",
+        "parameters": [
+          {
+            "name": "library_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Library Key"
+            }
+          },
+          {
+            "name": "remove_orphan_items",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Remove Orphan Items"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete Library Api V1 Libraries  Library Key  Delete"
                 }
               }
             }
@@ -22766,6 +22863,32 @@
         "type": "object",
         "title": "DisableUserPayload"
       },
+      "EmbyPreviewViewsPayload": {
+        "properties": {
+          "base_url": {
+            "type": "string",
+            "title": "Base Url",
+            "default": ""
+          },
+          "api_key": {
+            "type": "string",
+            "title": "Api Key",
+            "default": ""
+          },
+          "username": {
+            "type": "string",
+            "title": "Username",
+            "default": ""
+          },
+          "library_key": {
+            "type": "string",
+            "title": "Library Key",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "EmbyPreviewViewsPayload"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -23246,6 +23369,17 @@
             ],
             "title": "Name"
           },
+          "root_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Root Path"
+          },
           "is_cloud_mount": {
             "anyOf": [
               {
@@ -23278,6 +23412,18 @@
               }
             ],
             "title": "Auto Scan Interval Sec"
+          },
+          "config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config"
           }
         },
         "type": "object",

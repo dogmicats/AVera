@@ -659,10 +659,16 @@ class LegacyAmaneProvider:
             "referenced_all_rels": sorted(referenced_resource_rels | referenced_still_rels),
         }
 
-    def repair_legacy_media_urls(self, amane_db_path: Path) -> dict[str, Any]:
-        """Fast 2-second backfill of poster_path / fanart_path / deduplicated extrafanart for already-migrated items.
+    def repair_legacy_media_urls(
+        self,
+        amane_db_path: Path,
+        *,
+        legacy_resources_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Fast repair of legacy poster_path / fanart_path / deduplicated extrafanart & actor profiles/avatars.
 
-        Strictly respects `locked_fields_json` and never overwrites non-empty posters unless they are broken `/api/resources/` refs.
+        Strictly respects `locked_fields_json`, heals `.jpg -> .webp` paths, and if `legacy_resources_dir` is mounted,
+        automatically restores any missing local actor avatars or posters directly to crisp WebP in parallel.
         """
         if not amane_db_path.is_file():
             raise FileNotFoundError(f"Legacy amane.db not found: {amane_db_path}")
@@ -761,11 +767,111 @@ class LegacyAmaneProvider:
                     lconn_a, cconn, tables, stem_to_rel, url_to_rel, referenced_rels, now
                 )
 
+            # Auto-heal .jpg -> .webp on disk AND restore any missing actor avatars / posters from :ro legacy_resources_dir
+            restored_files = 0
+            healed_refs = 0
+            if self.assets_dir is not None:
+                from concurrent.futures import ThreadPoolExecutor
+                import os as _os
+                from server.media.media_optimizer import WEBP_MAX_EDGE, WEBP_QUALITY, transcode_image_to_webp
+
+                res_root = self.assets_dir / "resources"
+                res_prefix = str(res_root).replace("\\", "/").rstrip("/") + "/"
+                res_src_dir = legacy_resources_dir if (legacy_resources_dir and legacy_resources_dir.is_dir()) else None
+                if res_src_dir is None:
+                    for cand_d in (amane_db_path.parent / "resources", Path("/legacy/amane-resources")):
+                        if cand_d.is_dir():
+                            res_src_dir = cand_d
+                            break
+
+                missing_tasks: list[tuple[str, Path, Path]] = []  # (orig_str, src_file, dst_webp)
+                seen_orig: set[str] = set()
+                heal_map: dict[str, str] = {}
+
+                def _inspect_path(raw_val: str) -> None:
+                    nonlocal healed_refs
+                    s = (raw_val or "").strip().replace("\\", "/")
+                    if not s or s.startswith(("http://", "https://")) or s in seen_orig:
+                        return
+                    seen_orig.add(s)
+                    fp = Path(s)
+                    if fp.is_file():
+                        return
+                    wp = fp.with_suffix(".webp")
+                    if wp.is_file():
+                        heal_map[s] = str(wp).replace("\\", "/")
+                        return
+                    if res_src_dir is not None and s.lower().startswith(res_prefix.lower()):
+                        rel = s[len(res_prefix) :]
+                        src_cand = res_src_dir / Path(rel)
+                        if not src_cand.is_file() and src_cand.suffix.lower() == ".webp":
+                            for ext in (".jpg", ".jpeg", ".png"):
+                                alt = src_cand.with_suffix(ext)
+                                if alt.is_file():
+                                    src_cand = alt
+                                    break
+                        if src_cand.is_file():
+                            missing_tasks.append((s, src_cand, wp))
+
+                for ar in cconn.execute("SELECT avatar_path FROM actors WHERE avatar_path != ''").fetchall():
+                    _inspect_path(str(ar["avatar_path"] or ""))
+                for ir in cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE poster_path != '' OR fanart_path != ''").fetchall():
+                    _inspect_path(str(ir["poster_path"] or ""))
+                    _inspect_path(str(ir["fanart_path"] or ""))
+
+                if missing_tasks:
+                    workers = min(8, max(2, _os.cpu_count() or 4))
+
+                    def _restore_one(item: tuple[str, Path, Path]) -> tuple[str, str]:
+                        orig_s, src_f, dst_w = item
+                        ok_w, final_p, _o, _n = transcode_image_to_webp(
+                            src_f, dst_w, max_edge=WEBP_MAX_EDGE, quality=WEBP_QUALITY
+                        )
+                        if ok_w and final_p.is_file():
+                            return orig_s, str(final_p).replace("\\", "/")
+                        try:
+                            dst_orig = Path(orig_s)
+                            dst_orig.parent.mkdir(parents=True, exist_ok=True)
+                            import shutil as _shutil
+                            _shutil.copy2(src_f, dst_orig)
+                            return orig_s, orig_s
+                        except OSError:
+                            return "", ""
+
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        for orig_s, new_s in pool.map(_restore_one, missing_tasks):
+                            if orig_s and new_s:
+                                restored_files += 1
+                                if new_s != orig_s:
+                                    heal_map[orig_s] = new_s
+
+                if heal_map:
+                    for ar in cconn.execute("SELECT id, avatar_path FROM actors WHERE avatar_path != ''").fetchall():
+                        cur = str(ar["avatar_path"] or "").replace("\\", "/")
+                        if cur in heal_map:
+                            cconn.execute("UPDATE actors SET avatar_path = ?, updated_at = ? WHERE id = ?", (heal_map[cur], now, int(ar["id"])))
+                            healed_refs += 1
+                    for ir in cconn.execute("SELECT id, poster_path, fanart_path FROM catalog_items WHERE poster_path != '' OR fanart_path != ''").fetchall():
+                        p_c = str(ir["poster_path"] or "").replace("\\", "/")
+                        f_c = str(ir["fanart_path"] or "").replace("\\", "/")
+                        upd_i: dict[str, str] = {}
+                        if p_c in heal_map:
+                            upd_i["poster_path"] = heal_map[p_c]
+                        if f_c in heal_map:
+                            upd_i["fanart_path"] = heal_map[f_c]
+                        if upd_i:
+                            upd_i["updated_at"] = now
+                            set_s = ", ".join(f"{k} = ?" for k in upd_i)
+                            cconn.execute(f"UPDATE catalog_items SET {set_s} WHERE id = ?", (*upd_i.values(), int(ir["id"])))
+                            healed_refs += 1
+
         return {
             "ok": True,
             "repaired_posters": repaired_posters,
             "repaired_fanart": repaired_fanart,
             "repaired_stills": repaired_stills,
             "repaired_actors": repaired_actors,
+            "restored_files": restored_files,
+            "healed_refs": healed_refs,
             "referenced_resource_rels": sorted(referenced_rels),
         }

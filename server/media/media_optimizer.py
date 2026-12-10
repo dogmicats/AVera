@@ -473,6 +473,16 @@ class MediaSlimmerService:
                     if val and not val.startswith(("http://", "https://")):
                         keep_abs_paths.add(_norm_abs(Path(val)))
 
+            # Protect & auto-heal ALL actor avatars so Phase 2 NEVER prunes them as orphans!
+            for ar in cconn.execute("SELECT id, avatar_path FROM actors WHERE avatar_path != ''").fetchall():
+                a_cur = str(ar["avatar_path"] or "").strip()
+                a_new = _resolve_if_local_resource(a_cur)
+                if a_new and a_new != a_cur:
+                    cconn.execute("UPDATE actors SET avatar_path = ?, updated_at = ? WHERE id = ?", (a_new, now, int(ar["id"])))
+                final_av = a_new or a_cur
+                if final_av and not final_av.startswith(("http://", "https://")):
+                    keep_abs_paths.add(_norm_abs(Path(final_av)))
+
         with self.db.user_db() as uconn:
             for tbl, col in (
                 ("meta_override", "cover"),
@@ -631,6 +641,14 @@ class MediaSlimmerService:
                         upd["updated_at"] = now
                         set_sql = ", ".join(f"{k} = ?" for k in upd)
                         cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*upd.values(), int(r["id"])))
+
+                for ar in cconn.execute("SELECT id, avatar_path FROM actors WHERE avatar_path != ''").fetchall():
+                    a_old = str(ar["avatar_path"] or "").replace("\\", "/")
+                    if a_old.lower() in rewrites:
+                        cconn.execute(
+                            "UPDATE actors SET avatar_path = ?, updated_at = ? WHERE id = ?",
+                            (rewrites[a_old.lower()], now, int(ar["id"])),
+                        )
 
             with self.db.user_db() as uconn:
                 for tbl, col in (
