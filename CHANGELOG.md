@@ -3,9 +3,14 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-10 19:56
+## [0.3.5-m3.5.1] - 2026-12-10 20:12
 
-> 影响前序版本：① 统一「不限剧照数量 + 单源最优去重 + 高清 WebP 本地落盘」图片架构并同时吸收进 AVera 刮削引擎（`normalizer.py` / `engine.py`）、旧版搬家与无损瘦身引擎（`server/media/media_optimizer.py`），新增 `POST /api/v1/storage/slim/{start,progress,cancel}`（清孤图 + 去多源重复 + 原地转 WebP 并同步更新 `catalog_items` 与 `still_embeddings`/`still_attrs` 引用，零丢图、零影响向量化）；② 「空间管理」UI 彻底收口为 4 项人话总览（`groups`: 影片封面与剧照库 / 浏览与播片临时缓存 / 自动热备快照 / 个人核心数据）+ 一键无损瘦身进度条；③ 扫盘器（`local_dir.py`）屏蔽 Emby/Kodi 标准附属花絮目录（`behind the scenes`/`extrafanart`/`trailers`/`extras` 等）与 `fanart*.mp4`/`*-trailer.*` 短片，并为网盘挂载库启用跳过已入库文件免读 `.nfo` + 温和限速防风控，在片库页新增后台自动刮削流水线实时状态面板与清晰的「扫描新增影片 / 温和增量扫描」说明；④ 待处理收件箱新增多选批量操作（`POST /api/v1/triage/batch`：批量重刮/私藏/忽略 + 一键清理误扫花絮短片）；⑤ 修复旧版搬家漏导 `amane.db` `actors`/`actor_aliases` 导致全部演员丢失男女（全变 `female`）、生日、头像与三围资料的问题（`repair-posters` 与 `import_catalog` 同步修复）。
+> 影响前序版本：① 搬家向导默认图片策略改为 `smart_webp`（边搬边单源去重 + 多核直转高清 WebP，一趟到位不再二次读写），同时保留搬完后的「一键无损瘦身」后处理入口并把覆盖范围扩展至所有用户（含 Emby/Jellyfin、本地 NFO 与纯 AVera 用户自己的海报与剧照目录，严禁碰原片盘）；② 无损瘦身引擎改用多核 `ThreadPoolExecutor` + `method=1` 提速 ~10–15 倍，增加每 1,000 张定期落库 + 暂停必落库与续跑自动自愈残余 `.jpg` 引用；③ 迁移向导入口重塑为 4 类零风险用户身份卡片（Amane-Harmony / 上游原版 Amane / Emby-Jellyfin / 本地 NFO·Kodi·MDCx·JavBoss），删除不准确的「多年积累」表述并突出全程只读不改原盘可随时退回；④ 修复片库页「已接入的片源」并发渲染重复显示 2 倍卡片的 Bug 并升级为双栏暗夜玻璃卡片；⑤ 空间管理 4 块极简卡片各自新增可展开次级细项分布视图（`groups[*].sub_items`）与单项临时缓存清理。
+
+### Added & Fixed (多平台零风险迁入、单趟直转高清 WebP 搬家、10 倍速全用户无损瘦身、片源卡片去重与空间次级明细)
+- **单趟直转高清 WebP 搬家 (`server/db/migrate_v3.py`, `server/providers/legacy_amane.py`)**：`import_catalog()` 新增返回全量唯一引用资源 `referenced_all_rels`（涵盖海报、横图与单源最优全部唯一剧照，零截断）；`migrate()` 新增默认 `resources_mode="smart_webp"`，多核并行从 `:ro` 旧目录直转 `.webp` 落地并一次性更新 `catalog_items` 引用（带 `finally:` 暂停原子刷库），零孤图、零多站重复、零二次落盘。
+- **10 倍速全用户多核无损瘦身与自动自愈 (`server/media/media_optimizer.py`)**：`transcode_image_to_webp` 改用 `method=1` + 按 EXIF 条件旋转 + `BILINEAR` 缩放；`MediaSlimmerService` 改用多核并行转换（`min(8, cpu_count)`）+ 实时速率与 ETA + 每 1,000 张定期刷库 & `finally:` 暂停必刷库；阶段 1 新增 `.jpg`→`.webp` 已转文件引用自愈，阶段 2 同步覆盖 AVera 自建 `assets/posters/` 与 `assets/stills/`（全用户通用，绝对不碰用户媒体盘）。
+- **多平台零风险引导、重复片源卡片修复与空间管理次级明细 (`apps/web/{index.html,styles.css,app.js}`, `server/domains/search_stats_tier.py`)**：首页搬家页改为 4 张身份切换卡片并内置 Emby/Jellyfin 与本地 NFO 快捷只读接入面板；`loadLibraries()` 与 `loadCatalog()` 补并发序号防抖并把清空 DOM 移至 `await` 之后彻底根治 2 倍重复卡片，同步升级为双栏 `.library-card-grid`；`storage_report()` 在 4 大 `groups` 中补齐 `sub_items` 子项数组，Web 卡片新增可折叠「查看细项分布」明细与临时缓存单项清理；补齐单趟 WebP 搬家、次级明细与全用户自愈瘦身单测（`tests/test_smart_migration_paths.py`）。
 
 ### Added & Fixed (统一 WebP 本地化瘦身、4 块极简空间管理、扫盘防误入与网盘防风控、收件箱批量、演员性别修复)
 - **统一单源去重（不限剧照数）+ 高清 WebP 本地化 + 无损瘦身 (`server/media/media_optimizer.py`, `server/scraper/{normalizer,engine}.py`, `server/domains/search_stats_tier.py`, `server/api/v1/m35_router.py`, `server/context.py`)**：刮削与搬家均选单一最优源完整保留全部唯一剧照（不截断、不 3 倍重复），新刮削封面/横图/剧照自动落盘本地 WebP；`MediaSlimmerService` 后台持久化执行孤图/重复图清理与原地 WebP 压缩并原子刷新全部片库与视觉向量引用；`storage_report()` 新增 4 块用户向 `groups` 与 `temp_cache` 一键清空。

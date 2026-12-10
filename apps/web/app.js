@@ -311,7 +311,111 @@
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
-  // --- Tab 1: Migration Wizard ---
+  // --- Tab 1: Multi-Platform Onboarding Identity Picker & Migration Wizard ---
+
+  function setOnboardSource(mode) {
+    document.querySelectorAll("#onboard-source-cards .onboard-card").forEach((b) => {
+      b.classList.toggle("active", b.dataset.onboard === mode);
+    });
+    const pAmane = $("onboard-panel-amane");
+    const pEmby = $("onboard-panel-emby");
+    const pNfo = $("onboard-panel-nfo");
+    const userDirField = $("mig-user-dir-field");
+    if (pAmane) pAmane.classList.toggle("hidden", mode !== "amane_harmony" && mode !== "amane_upstream");
+    if (pEmby) pEmby.classList.toggle("hidden", mode !== "emby_jellyfin");
+    if (pNfo) pNfo.classList.toggle("hidden", mode !== "local_nfo");
+    if (userDirField) userDirField.classList.toggle("hidden", mode === "amane_upstream");
+  }
+
+  document.querySelectorAll("#onboard-source-cards .onboard-card").forEach((btn) => {
+    btn.addEventListener("click", () => setOnboardSource(btn.dataset.onboard));
+  });
+
+  const btnObEmby = $("btn-ob-emby-connect");
+  if (btnObEmby) {
+    btnObEmby.addEventListener("click", async () => {
+      const provider = $("ob-emby-provider").value;
+      const name = $("ob-emby-name").value.trim() || (provider === "jellyfin" ? "Jellyfin 影库" : "Emby 影库");
+      const url = $("ob-emby-url").value.trim();
+      const apiKey = $("ob-emby-apikey").value.trim();
+      const username = $("ob-emby-user").value.trim();
+      if (!url || !apiKey) {
+        setStatus("ob-emby-msg", "请填写服务器地址与 API 密钥。", true);
+        return;
+      }
+      btnObEmby.disabled = true;
+      setStatus("ob-emby-msg", "正在以只读方式接入并同步影库与观影记忆…", false);
+      try {
+        const slug = `${provider}-${Date.now().toString(36)}`;
+        await api("/libraries", {
+          method: "POST",
+          body: JSON.stringify({
+            library_key: slug,
+            name,
+            provider,
+            root_path: url,
+            read_only: true,
+            config: { base_url: url, api_key: apiKey, username },
+          }),
+        });
+        const sres = await api(`/libraries/${encodeURIComponent(slug)}/scan`, { method: "POST" });
+        setStatus(
+          "ob-emby-msg",
+          `✓ 已无痛同步 ${sres.items_synced || sres.items_upserted || 0} 部影片与收藏/进度，原服零改动！正在切往片库…`,
+          false
+        );
+        await loadLibraries();
+        await loadCatalog();
+        switchTab("libraries");
+      } catch (err) {
+        setStatus("ob-emby-msg", `接入失败：${err.message}`, true);
+      } finally {
+        btnObEmby.disabled = false;
+      }
+    });
+  }
+
+  const btnObNfo = $("btn-ob-nfo-connect");
+  if (btnObNfo) {
+    btnObNfo.addEventListener("click", async () => {
+      const provider = $("ob-nfo-provider").value;
+      const name = $("ob-nfo-name").value.trim();
+      const root = $("ob-nfo-path").value.trim();
+      if (!name || !root) {
+        setStatus("ob-nfo-msg", "请填写片库名称与文件夹路径。", true);
+        return;
+      }
+      btnObNfo.disabled = true;
+      setStatus("ob-nfo-msg", "正在以只读方式接入目录并识别现有 .nfo 与本地封面…", false);
+      try {
+        const slug = `${provider}-${Date.now().toString(36)}`;
+        await api("/libraries", {
+          method: "POST",
+          body: JSON.stringify({
+            library_key: slug,
+            name,
+            provider,
+            root_path: root,
+            read_only: true,
+            config: {},
+          }),
+        });
+        const sres = await api(`/libraries/${encodeURIComponent(slug)}/scan`, { method: "POST" });
+        setStatus(
+          "ob-nfo-msg",
+          `✓ 已识别 ${sres.items_upserted || 0} 部影片（原盘零改动）！正在切往片库…`,
+          false
+        );
+        await loadLibraries();
+        await loadCatalog();
+        switchTab("libraries");
+      } catch (err) {
+        setStatus("ob-nfo-msg", `接入失败：${err.message}`, true);
+      } finally {
+        btnObNfo.disabled = false;
+      }
+    });
+  }
 
   $("mig-legacy-dir").addEventListener("input", () => {
     setStepState(1);
@@ -808,10 +912,11 @@
       return;
     }
     const resModeEl = $("mig-resources-mode");
-    const resMode = resModeEl ? resModeEl.value : "referenced_only";
+    const resMode = resModeEl ? resModeEl.value : "smart_webp";
+    const isUpstreamOnly = Boolean(document.querySelector('#onboard-source-cards .onboard-card.active[data-onboard="amane_upstream"]'));
     const body = {
       legacy_dir: legacyDir,
-      legacy_user_dir: $("mig-legacy-user-dir").value.trim(),
+      legacy_user_dir: isUpstreamOnly ? "" : $("mig-legacy-user-dir").value.trim(),
       legacy_resources_dir: $("mig-legacy-res-dir") ? $("mig-legacy-res-dir").value.trim() : "",
       translations_db_path: $("mig-trans-db").value.trim(),
       link_mode: $("mig-link-mode").value,
@@ -1375,47 +1480,76 @@
     }
   });
 
+  let libLoadSeq = 0;
+
   async function loadLibraries() {
+    const seq = ++libLoadSeq;
     const container = $("lib-list");
-    container.textContent = "";
     try {
       const res = await api("/libraries");
+      if (seq !== libLoadSeq) return; // Ignore stale concurrent response -> NEVER duplicate cards!
       const items = res.items || [];
+      container.textContent = "";
       $("lib-list-wrap").classList.toggle("hidden", !items.length);
       for (const lib of items) {
-        const chip = document.createElement("div");
-        chip.className = "chip";
-        const label = document.createElement("span");
-        label.textContent = `${lib.name} · ${PROVIDER_CN[lib.provider] || lib.provider}`;
-        chip.appendChild(label);
+        const card = document.createElement("div");
+        card.className = "library-card";
+
+        const head = document.createElement("div");
+        head.className = "library-card-head";
+        const nm = document.createElement("strong");
+        nm.textContent = lib.name || lib.library_key;
+        const isCloudLib = lib.provider === "strm" || Boolean(lib.is_cloud_mount);
+        const typePill = document.createElement("span");
+        typePill.className = "safe-pill";
+        typePill.textContent =
+          lib.provider === "emby" || lib.provider === "jellyfin"
+            ? `🎬 ${PROVIDER_CN[lib.provider] || lib.provider}`
+            : isCloudLib
+              ? "☁️ 网盘防风控"
+              : "💾 本地硬盘";
+        head.appendChild(nm);
+        head.appendChild(typePill);
+        card.appendChild(head);
+
+        const pathEl = document.createElement("div");
+        pathEl.className = "library-card-path";
+        pathEl.textContent = lib.root_path || PROVIDER_CN[lib.provider] || "";
+        pathEl.title = lib.root_path || "";
+        card.appendChild(pathEl);
+
         if (currentRole === "admin") {
-          const cloudBtn = document.createElement("button");
-          cloudBtn.className = "glass-btn";
-          cloudBtn.textContent = lib.is_cloud_mount ? "☁ 网盘防风控: 开" : "💾 本地盘";
-          cloudBtn.title = "开启网盘防风控：禁止后台扫字幕/抽内嵌字幕/读网盘原图，播片自动走 4MiB 块缓存防 seek 风控";
-          cloudBtn.addEventListener("click", async () => {
-            try {
-              const nextVal = !lib.is_cloud_mount;
-              await api(`/libraries/${encodeURIComponent(lib.library_key)}`, {
-                method: "PUT",
-                body: JSON.stringify({ is_cloud_mount: nextVal }),
-              });
-              setStatus("lib-msg", `✓ 已将「${lib.name}」设为${nextVal ? "网盘挂载防风控模式（4MiB 块缓存 + 后台零拉流）" : "本地物理盘模式"}。`, false);
-              await loadLibraries();
-            } catch (err) {
-              setStatus("lib-msg", err.message, true);
-            }
-          });
-          chip.appendChild(cloudBtn);
+          const actions = document.createElement("div");
+          actions.className = "library-card-actions";
+
+          if (lib.provider === "local" || lib.provider === "strm") {
+            const cloudBtn = document.createElement("button");
+            cloudBtn.className = "glass-btn";
+            cloudBtn.textContent = lib.is_cloud_mount ? "改为本地盘" : "设为网盘防风控";
+            cloudBtn.title = "开启网盘防风控：跳过已入库文件免读 NFO、禁止后台拉流，播片走 4MiB 块缓存";
+            cloudBtn.addEventListener("click", async () => {
+              try {
+                const nextVal = !lib.is_cloud_mount;
+                await api(`/libraries/${encodeURIComponent(lib.library_key)}`, {
+                  method: "PUT",
+                  body: JSON.stringify({ is_cloud_mount: nextVal }),
+                });
+                setStatus("lib-msg", `✓ 已将「${lib.name}」设为${nextVal ? "网盘挂载防风控模式" : "本地物理盘模式"}。`, false);
+                await loadLibraries();
+              } catch (err) {
+                setStatus("lib-msg", err.message, true);
+              }
+            });
+            actions.appendChild(cloudBtn);
+          }
 
           const scanBtn = document.createElement("button");
           scanBtn.className = "glass-btn";
-          const isCloudLib = lib.provider === "strm" || Boolean(lib.is_cloud_mount);
-          const scanLabel = isCloudLib ? "☁️ 温和增量扫描" : "扫描新增影片";
+          const scanLabel = isCloudLib ? "☁️ 温和增量扫描" : (lib.provider === "emby" || lib.provider === "jellyfin" ? "增量同步影库" : "扫描新增影片");
           scanBtn.textContent = scanLabel;
           scanBtn.title = isCloudLib
             ? "网盘防风控模式：仅扫描新增文件，自动跳过已入库文件不读 NFO"
-            : "检查该文件夹里新放入的视频文件，新片会自动进入后台刮削流水线";
+            : "检查该片源里新增的影片，新片会自动进入后台刮削流水线";
           scanBtn.addEventListener("click", async () => {
             if (isCloudLib) {
               const okCloud = window.confirm(
@@ -1450,9 +1584,10 @@
               scanBtn.disabled = false;
             }
           });
-          chip.appendChild(scanBtn);
+          actions.appendChild(scanBtn);
+          card.appendChild(actions);
         }
-        container.appendChild(chip);
+        container.appendChild(card);
       }
       loadIngestPipelineStatus();
     } catch (err) {
@@ -1532,9 +1667,11 @@
     });
   }
 
+  let catLoadSeq = 0;
+
   async function loadCatalog() {
+    const seq = ++catLoadSeq;
     const grid = $("cat-grid");
-    grid.textContent = "";
     const q = encodeURIComponent($("cat-search").value.trim());
     const actorParam = activeActorFilter ? `&actor=${encodeURIComponent(activeActorFilter)}` : "";
     const fStrip = $("cat-filter-strip");
@@ -1554,6 +1691,8 @@
     }
     try {
       const res = await api(`/catalog/items?limit=60&q=${q}${actorParam}`);
+      if (seq !== catLoadSeq) return;
+      grid.textContent = "";
       lastCatalogItems = res.items || [];
       renderTitleTemplateEditor();
       for (const it of lastCatalogItems) {
@@ -1931,6 +2070,67 @@
       cons.className = "storage-kind-consequence";
       cons.textContent = `说明：${g.consequence || ""}`;
       card.appendChild(cons);
+
+      // Secondary drill-down view for curious / power users (hidden by default to keep top level ultra-clean!)
+      const subs = g.sub_items || [];
+      if (subs.length > 0) {
+        const det = document.createElement("details");
+        det.className = "adv-box";
+        det.style.marginTop = "6px";
+        const sm = document.createElement("summary");
+        sm.textContent = `查看细项分布（共 ${subs.length} 项）`;
+        det.appendChild(sm);
+        const subWrap = document.createElement("div");
+        subWrap.className = "storage-sub-list";
+        for (const sub of subs) {
+          const row = document.createElement("div");
+          row.className = "storage-sub-row";
+          const info = document.createElement("div");
+          const sTitle = document.createElement("strong");
+          sTitle.textContent = `${sub.label || sub.key}（${formatStorageMb(sub.used_mb)} · ${(sub.files || 0).toLocaleString()} 份）`;
+          const sOrig = document.createElement("div");
+          sOrig.className = "dim";
+          sOrig.textContent = `${sub.origin || sub.desc || ""}`;
+          info.appendChild(sTitle);
+          info.appendChild(sOrig);
+          row.appendChild(info);
+
+          if (sub.cleanable && g.key === "temp_cache") {
+            const sb = document.createElement("button");
+            sb.type = "button";
+            sb.className = "glass-btn";
+            sb.textContent = sub.clean_label || "单独清理";
+            sb.disabled = Number(sub.files || 0) === 0;
+            sb.addEventListener("click", async () => {
+              const ok = window.confirm(
+                `确认单独清理「${sub.label}」（${formatStorageMb(sub.used_mb)}）？\n\n${sub.clean_consequence || sub.desc}`
+              );
+              if (!ok) return;
+              sb.disabled = true;
+              try {
+                const res = await api("/storage/clean", {
+                  method: "POST",
+                  body: JSON.stringify({ key: sub.key }),
+                });
+                showNotice(
+                  "hk-msg",
+                  `✓ 已单独清理「${sub.label}」：移除 ${(res.removed || 0).toLocaleString()} 份，释放 ${formatStorageMb(res.freed_mb)}。`,
+                  false
+                );
+                if (res.report) renderStorageReport(res.report);
+              } catch (err) {
+                showNotice("hk-msg", `清理失败：${err.message}`, true);
+              } finally {
+                sb.disabled = false;
+              }
+            });
+            row.appendChild(sb);
+          }
+          subWrap.appendChild(row);
+        }
+        det.appendChild(subWrap);
+        card.appendChild(det);
+      }
 
       listEl.appendChild(card);
     }

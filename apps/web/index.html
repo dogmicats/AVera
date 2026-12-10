@@ -53,7 +53,7 @@
     <div id="console-root" class="hidden">
       <div id="role-banner" class="banner hidden"></div>
       <nav class="tabs avera-edge-light" role="tablist">
-        <button class="tab active" data-tab="migration" data-admin="1">从旧版搬家</button>
+        <button class="tab active" data-tab="migration" data-admin="1">搬家与上手</button>
         <button class="tab" data-tab="libraries">片库与接入</button>
         <button class="tab" data-tab="scraper" data-admin="1">刮削与纠偏</button>
         <button class="tab" data-tab="quality" data-admin="1">洗版与补译</button>
@@ -65,16 +65,92 @@
         <button class="tab" data-tab="backup" data-admin="1">备份与清理</button>
       </nav>
 
-      <!-- Tab 1: Guided 3-Step Migration Wizard -->
+      <!-- Tab 1: Unified Multi-Platform Zero-Risk Onboarding & Migration -->
       <section id="tab-migration" class="panel card avera-edge-light">
         <div class="section-head">
           <div>
-            <h2>从旧版 Amane 一键搬家</h2>
-            <p class="dim">把你多年积累的收藏、评分、播放进度、片单、手改标题和字幕无损搬进 AVera。<br />全程<strong>只读不改旧版任何文件</strong>，旧服随时可继续正常使用。</p>
+            <h2>从你正在用的工具无痛切入 AVera</h2>
+            <p class="dim">无论你之前用 Emby / Jellyfin、Amane-Harmony、上游原版 Amane，还是 Kodi / MDCx / JavBoss 本地 NFO，都可以<strong>全程只读、零改动原数据</strong>快速接入。<br />用得顺手直接转正，用不习惯随时回原工具继续用，零试错成本。</p>
           </div>
-          <span class="safe-pill">🔒 旧数据 100% 只读保护</span>
+          <span class="safe-pill">🔒 100% 只读保护 · 随时可退回原工具</span>
         </div>
 
+        <!-- 4 Clear User Identity Cards -->
+        <div class="onboard-grid" id="onboard-source-cards" role="tablist" aria-label="选择你的旧平台">
+          <button type="button" class="onboard-card active" data-onboard="amane_harmony">
+            <div class="onboard-title">🌸 我是 Amane-Harmony 用户</div>
+            <div class="onboard-sub">双库完整搬家：主片库 + 观影记忆、字幕、AI 章节、轻小说与高清图库（边搬边省 75% 空间）</div>
+          </button>
+          <button type="button" class="onboard-card" data-onboard="amane_upstream">
+            <div class="onboard-title">🗂️ 我只用过上游原版 Amane</div>
+            <div class="onboard-sub">仅迁移主片库、媒体库分组、演员性别资料与本地裁切封面，无需填写观影库</div>
+          </button>
+          <button type="button" class="onboard-card" data-onboard="emby_jellyfin">
+            <div class="onboard-title">🎬 我是 Emby / Jellyfin 老用户</div>
+            <div class="onboard-sub">多年积累的收藏、评分与播放进度一键只读接入，绝不改动原服元数据与视频文件</div>
+          </button>
+          <button type="button" class="onboard-card" data-onboard="local_nfo">
+            <div class="onboard-title">📁 本地 NFO / Kodi / MDCx / JavBoss</div>
+            <div class="onboard-sub">硬盘或网盘影片旁已有 .nfo 与本地封面，直接只读挂载秒认，无需任何格式转换</div>
+          </button>
+        </div>
+
+        <!-- Inline Quick Panel for Emby / Jellyfin users -->
+        <div id="onboard-panel-emby" class="step-box hidden" style="margin-top: 14px;">
+          <div class="label-strong">🎬 无痛接入现有 Emby / Jellyfin（只读同步收藏、评分与播放进度）</div>
+          <p class="field-hint" style="margin: 6px 0 12px;">只读拉取原服影库档案与观影记忆，绝不改写 Emby / Jellyfin 任何设置或影片文件；支持与原服长期并行使用。</p>
+          <div class="form-grid two-col">
+            <label>服务器类型
+              <select id="ob-emby-provider" class="glass-select">
+                <option value="emby">Emby 服务器</option>
+                <option value="jellyfin">Jellyfin 服务器</option>
+              </select>
+            </label>
+            <label>片库显示名称
+              <input id="ob-emby-name" type="text" placeholder="例如：我的 Emby 主片库" value="我的 Emby 影库" />
+            </label>
+            <label>服务器地址（含端口）
+              <input id="ob-emby-url" type="text" placeholder="例如 http://192.168.1.10:8096" />
+            </label>
+            <label>API 密钥（在 Emby 后台「API 密钥」新建，只写不回显）
+              <input id="ob-emby-apikey" type="password" placeholder="粘贴 API 密钥" />
+            </label>
+            <label class="span-2">同步哪位用户的收藏与进度（可选）
+              <input id="ob-emby-user" type="text" placeholder="留空默认同步首位用户" />
+            </label>
+          </div>
+          <div class="row-actions">
+            <button id="btn-ob-emby-connect" class="btn-primary avera-cta-primary">保存并一键只读同步</button>
+            <span id="ob-emby-msg" class="status-msg"></span>
+          </div>
+        </div>
+
+        <!-- Inline Quick Panel for Local NFO / Kodi / MDCx / JavBoss users -->
+        <div id="onboard-panel-nfo" class="step-box hidden" style="margin-top: 14px;">
+          <div class="label-strong">📁 直接接入已有 .nfo / 本地封面目录（Kodi / MDCx / JavBoss 通用）</div>
+          <p class="field-hint" style="margin: 6px 0 12px;">AVera 原生秒读影片旁的 <code>.nfo</code>、<code>-poster.jpg</code>、<code>-fanart.jpg</code> 与 <code>extrafanart/</code>，并自动跳过花絮与预告短片；原盘全程只读保护，原整理工具可照常使用。</p>
+          <div class="form-grid two-col">
+            <label>片源形态
+              <select id="ob-nfo-provider" class="glass-select">
+                <option value="local">本地硬盘 / NAS 目录</option>
+                <option value="strm">网盘虚拟库（.strm 零风控）</option>
+              </select>
+            </label>
+            <label>给这个片库起个名字
+              <input id="ob-nfo-name" type="text" placeholder="例如：NAS 主片库" />
+            </label>
+            <label class="span-2">文件夹路径（容器内挂载点或本机路径）
+              <input id="ob-nfo-path" type="text" placeholder="例如 /media/JAV" />
+            </label>
+          </div>
+          <div class="row-actions">
+            <button id="btn-ob-nfo-connect" class="btn-primary avera-cta-primary">只读接入并立即识别</button>
+            <span id="ob-nfo-msg" class="status-msg"></span>
+          </div>
+        </div>
+
+        <!-- Amane (Harmony / Upstream) Guided 3-Step Migration Flow -->
+        <div id="onboard-panel-amane">
         <ol class="stepper" id="mig-stepper">
           <li class="step active" data-step="1">
             <span class="step-num">1</span>
@@ -111,8 +187,8 @@
                 <span class="field-hint">包含旧片库主数据（<code>amane.db</code>），若容器编排已挂载则无需手填。</span>
               </label>
 
-              <label class="field-full">
-                <span class="label-strong">② 旧版 <code>amane-user</code> 观影数据目录（可选）</span>
+              <label id="mig-user-dir-field" class="field-full">
+                <span class="label-strong">② 旧版 <code>amane-user</code> 观影数据目录（仅 Amane-Harmony 用户需要，上游原版可留空）</span>
                 <input id="mig-legacy-user-dir" type="text" placeholder="已挂载容器或与主库同目录时可留空自动识别" />
                 <span class="field-hint">包含收藏、评分、播放进度、片单（<code>user.db</code>）及外挂字幕、演员写真。</span>
               </label>
@@ -135,10 +211,11 @@
                   <option value="hardlink">硬链接（同磁盘零额外占空间）</option>
                 </select>
               </label>
-              <label>旧版图包搬运策略（amane-resources）
+              <label>旧版图包搬运方式（amane-resources）
                 <select id="mig-resources-mode" class="glass-select">
-                  <option value="referenced_only" selected>智能精简（推荐：只搬片库核心海报，省掉十几 GB 重复剧照缓存）</option>
-                  <option value="all">完整搬运全部旧图包（含十几万张外网剧照原图，支持断点续传）</option>
+                  <option value="smart_webp" selected>边搬边无损转高清 WebP（推荐：自动去孤图与重复图，一次省 75% 空间且保留全部有效剧照）</option>
+                  <option value="all">原样完整复制（保留原始 JPEG，搬完后也可随时再做无损瘦身）</option>
+                  <option value="referenced_only">仅搬核心竖版海报（最快几十秒，剧照按需在线加载）</option>
                   <option value="skip">极速跳过图包（仅搬片库、个人记录、字幕与写真）</option>
                 </select>
               </label>
@@ -195,6 +272,7 @@
             <button id="btn-mig-inc" class="glass-btn">同步旧版最新记录</button>
           </div>
         </div>
+        </div>
       </section>
 
       <!-- Tab 2: Libraries & Catalog (Real-world adaptive form + clean catalog view) -->
@@ -250,7 +328,7 @@
         <div id="lib-list-wrap" class="sub-block">
           <div class="sub-title">已接入的片源</div>
           <div class="dim" style="font-size: 12px; margin-bottom: 8px;">说明：从旧版搬家过来的影片已自动挂好视频文件，无需手动扫描；只有当你往目录里<strong>新放入影片</strong>、想立刻发现入库时再点按钮（新发现的无 NFO 影片会自动进入下方后台刮削流水线）。网盘库默认跳过已入库文件以防风控。</div>
-          <div id="lib-list" class="chip-list"></div>
+          <div id="lib-list" class="library-card-grid"></div>
         </div>
 
         <!-- Live Automation & Scraping Pipeline Visibility Bar -->
@@ -616,7 +694,7 @@
               </div>
             </div>
             <div class="storage-kind-consequence">
-              <strong>零视觉损失承诺：</strong>保留全部海报、横图与每一部片的<strong>全部唯一剧照（不限量）</strong>，只清掉无人引用的垃圾文件与多站重复副本，并把大体积 JPEG 原地转为高清 WebP——<strong>不影响剧照向量化、视觉频道或离线秒开</strong>，空间可压到原来的 1/5 左右。
+              <strong>适用于所有来源用户（零视觉损失 · 仅整理 AVera 自管图库）：</strong>绝不改动你影片盘里的原图、NFO 或 Emby 文件；保留全部海报、横图与每一部片的<strong>全部唯一剧照（不限量）</strong>，多核并行清理孤图与重复副本并将大体积 JPEG 原地转为高清 WebP——<strong>不影响剧照向量化、视觉频道或离线秒开</strong>。
             </div>
             <div id="slim-progress-box" class="mig-progress-box hidden" style="margin-top: 8px;">
               <div class="mig-progress-head">

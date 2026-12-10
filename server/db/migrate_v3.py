@@ -1240,12 +1240,13 @@ class LegacyMigrationEngine:
         """Step 2 (full) & Step 3 (incremental) idempotent lossless migration with reconciliation receipt."""
         self._check_cancelled()
         eff_res_mode = (resources_mode or "").strip().lower()
-        if eff_res_mode not in ("referenced_only", "all", "skip"):
+        if eff_res_mode not in ("smart_webp", "referenced_only", "all", "skip"):
             eff_res_mode = "all" if include_resources else "skip"
         skip_set = set(skip_stages or set()) if not incremental else set()
         skip_shards = set(skip_resource_shards or set())
         skipped_stages_applied: list[str] = []
         referenced_resource_rels: set[str] = set()
+        referenced_all_rels: set[str] = set()
         paths = _discover_legacy_paths(
             Path(legacy_dir),
             user_db_path,
@@ -1341,6 +1342,7 @@ class LegacyMigrationEngine:
             )
             id_to_ck.update(cat_res["id_to_canonical_key"])
             referenced_resource_rels.update(cat_res.get("referenced_resource_rels") or [])
+            referenced_all_rels.update(cat_res.get("referenced_all_rels") or cat_res.get("referenced_resource_rels") or [])
             catalog_summary = {
                 "items_imported": cat_res["items_imported"],
                 "sources_imported": cat_res["sources_imported"],
@@ -1983,14 +1985,24 @@ class LegacyMigrationEngine:
             self._set_stage("user_db", "skipped", "未检测到旧版个人数据库")
 
         # If catalog stage was skipped on resume & smart mode requested, gather referenced resource paths from catalog.db
-        if eff_res_mode == "referenced_only" and not referenced_resource_rels:
+        if eff_res_mode in ("referenced_only", "smart_webp") and not referenced_all_rels:
             res_prefix = str((self.assets_dir / "resources")).replace("\\", "/").rstrip("/") + "/"
             with self.db.catalog_db() as cconn:
-                for row in cconn.execute("SELECT poster_path, fanart_path FROM catalog_items"):
+                for row in cconn.execute("SELECT poster_path, fanart_path, extrafanart_json FROM catalog_items"):
                     for val in (row["poster_path"], row["fanart_path"]):
                         s = str(val or "").replace("\\", "/")
                         if s.startswith(res_prefix):
-                            referenced_resource_rels.add(s[len(res_prefix):].lstrip("/"))
+                            rel = s[len(res_prefix):].lstrip("/")
+                            referenced_resource_rels.add(rel)
+                            referenced_all_rels.add(rel)
+                    if eff_res_mode == "smart_webp":
+                        try:
+                            for su in json.loads(row["extrafanart_json"] or "[]"):
+                                s = str(su or "").replace("\\", "/")
+                                if s.startswith(res_prefix):
+                                    referenced_all_rels.add(s[len(res_prefix):].lstrip("/"))
+                        except Exception:
+                            pass
 
         # Disk assets migration (subtitles, photos, resources, highlights scores.json)
         self._check_cancelled()
@@ -2000,7 +2012,7 @@ class LegacyMigrationEngine:
             self._set_stage("disk_assets", "done", "已完成（断点续传跳过）")
         else:
             self._set_stage("disk_assets", "running")
-            self._set_progress(phase="disk_assets", phase_label="正在搬运外挂字幕、演员写真与片库海报…", percent=62, force_persist=True)
+            self._set_progress(phase="disk_assets", phase_label="正在搬运外挂字幕、演员写真与高清 WebP 图库…", percent=62, force_persist=True)
             files_summary = self._migrate_disk_assets(
                 paths,
                 id_to_ck,
@@ -2008,15 +2020,19 @@ class LegacyMigrationEngine:
                 now,
                 include_resources=(eff_res_mode != "skip"),
                 resources_mode=eff_res_mode,
-                referenced_resource_rels=referenced_resource_rels,
+                referenced_resource_rels=(referenced_all_rels if eff_res_mode == "smart_webp" else referenced_resource_rels),
                 skip_resource_shards=skip_shards,
             )
             total_copied_f = sum(int(v.get("migrated_files") or 0) for v in files_summary.values())
             total_skipped_f = sum(int(v.get("skipped_existing") or 0) for v in files_summary.values())
             res_note = (
-                "（已按极速模式跳过大体积缩略图缓存）"
+                "（已按极速模式跳过旧图包）"
                 if eff_res_mode == "skip"
-                else ("（智能精简：仅搬核心引用海报，省去冗余剧照缓存）" if eff_res_mode == "referenced_only" else "")
+                else (
+                    "（一步直转高清 WebP · 已自动跳过孤图与多源重复图）"
+                    if eff_res_mode == "smart_webp"
+                    else ("（仅搬核心海报）" if eff_res_mode == "referenced_only" else "")
+                )
             )
             self._set_stage(
                 "disk_assets",
@@ -2250,6 +2266,131 @@ class LegacyMigrationEngine:
         ]
         if resources_mode == "skip" or not include_resources:
             summary["resources"] = {"migrated_files": 0, "skipped_existing": 0, "bytes": 0, "skipped_by_option": True, "mode": "skip"}
+        elif resources_mode == "smart_webp":
+            # Single-pass multi-core migration: read :ro legacy JPEG -> write crisp WebP directly!
+            # Automatically skips all orphan garbage & multi-site duplicates, keeps ALL unique stills, zero double-write!
+            from server.media.media_optimizer import WEBP_MAX_EDGE, WEBP_QUALITY, transcode_image_to_webp
+
+            res_src = paths["resources_dir"]
+            res_dst = self.assets_dir / "resources"
+            copied = 0
+            skipped_existing = 0
+            missing_refs = 0
+            total_bytes = 0
+            saved_bytes = 0
+            rewrites: dict[str, str] = {}
+            if res_src and res_src.is_dir() and ref_rels:
+                total_refs = len(ref_rels)
+                workers = min(8, max(2, os.cpu_count() or 4))
+                self._set_progress(
+                    phase="disk_assets",
+                    phase_label=f"正在边搬边转为高清 WebP（{workers} 线程并行 · 共 {total_refs:,} 张有效海报与剧照）…",
+                    percent=70,
+                    current=0,
+                    total=total_refs,
+                    force_persist=True,
+                )
+
+                def _one_webp(rel: str) -> tuple[str, int, int, str, str]:
+                    if self._cancel_event.is_set():
+                        return "cancelled", 0, 0, "", ""
+                    src_f = res_src / Path(rel)
+                    if not src_f.is_file():
+                        return "missing", 0, 0, "", ""
+                    dst_orig = res_dst / Path(rel)
+                    dst_webp = dst_orig.with_suffix(".webp")
+                    old_key = str(dst_orig).replace("\\", "/").lower()
+                    new_val = str(dst_webp).replace("\\", "/")
+                    if dst_webp.is_file() and dst_webp.stat().st_size > 100:
+                        return "skipped", 0, 0, old_key, new_val
+                    if src_f.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp"):
+                        ok_w, final_p, old_sz, new_sz = transcode_image_to_webp(
+                            src_f, dst_webp, max_edge=WEBP_MAX_EDGE, quality=WEBP_QUALITY
+                        )
+                        if ok_w and final_p.is_file():
+                            return "copied", new_sz, max(0, old_sz - new_sz), old_key, str(final_p).replace("\\", "/")
+                    try:
+                        act, sz = _copy_or_link(src_f, dst_orig, link_mode=link_mode)
+                        return act, sz, 0, "", ""
+                    except OSError:
+                        return "error", 0, 0, "", ""
+
+                t0 = time.monotonic()
+                done_n = 0
+                try:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        for start in range(0, total_refs, 200):
+                            self._check_cancelled()
+                            for act, sz, sv, ok_k, nv in pool.map(_one_webp, ref_rels[start : start + 200]):
+                                if act == "cancelled":
+                                    self._check_cancelled()
+                                done_n += 1
+                                if act in ("copied", "linked"):
+                                    copied += 1
+                                    total_bytes += sz
+                                    saved_bytes += sv
+                                elif act == "skipped":
+                                    skipped_existing += 1
+                                elif act == "missing":
+                                    missing_refs += 1
+                                if ok_k and nv:
+                                    rewrites[ok_k] = nv
+                            dt = max(0.05, time.monotonic() - t0)
+                            rate = done_n / dt
+                            eta = max(0.0, (total_refs - done_n) / max(rate, 1.0))
+                            mb = round(total_bytes / (1024 * 1024), 1)
+                            sv_mb = round(saved_bytes / (1024 * 1024), 1)
+                            self._set_progress(
+                                phase="disk_assets",
+                                phase_label=f"正在边搬边转为高清 WebP（{done_n:,} / {total_refs:,} 张）",
+                                percent=70 + int((done_n / total_refs) * 26),
+                                current=done_n,
+                                total=total_refs,
+                                eta_sec=eta,
+                                speed_text=f"{int(round(rate))} 张/秒",
+                                detail=f"落地 {copied:,} 张（仅占 {mb} MB · 已直接省掉 {sv_mb} MB） · 跳过已存在 {skipped_existing:,} 张",
+                            )
+                finally:
+                    # Update catalog_items paths (.jpg -> .webp) even if paused/cancelled mid-way
+                    if rewrites:
+                        with self.db.catalog_db() as cconn:
+                            for r in cconn.execute("SELECT id, poster_path, fanart_path, extrafanart_json FROM catalog_items").fetchall():
+                                upd: dict[str, Any] = {}
+                                p_old = str(r["poster_path"] or "").replace("\\", "/")
+                                f_old = str(r["fanart_path"] or "").replace("\\", "/")
+                                if p_old.lower() in rewrites:
+                                    upd["poster_path"] = rewrites[p_old.lower()]
+                                if f_old.lower() in rewrites:
+                                    upd["fanart_path"] = rewrites[f_old.lower()]
+                                try:
+                                    st_l = json.loads(r["extrafanart_json"] or "[]")
+                                except Exception:
+                                    st_l = []
+                                ch = False
+                                new_st = []
+                                for u in st_l:
+                                    repl = rewrites.get(str(u or "").replace("\\", "/").lower())
+                                    if repl:
+                                        new_st.append(repl)
+                                        ch = True
+                                    else:
+                                        new_st.append(u)
+                                if ch:
+                                    upd["extrafanart_json"] = json.dumps(new_st, ensure_ascii=False)
+                                if upd:
+                                    upd["updated_at"] = now
+                                    set_sql = ", ".join(f"{k} = ?" for k in upd)
+                                    cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*upd.values(), int(r["id"])))
+
+            summary["resources"] = {
+                "migrated_files": copied,
+                "skipped_existing": skipped_existing,
+                "missing_refs": missing_refs,
+                "referenced_total": len(ref_rels),
+                "bytes": total_bytes,
+                "saved_bytes": saved_bytes,
+                "mode": "smart_webp",
+            }
         elif resources_mode == "referenced_only":
             # Smart slim copy: copy ONLY the ~10k core posters/covers referenced by catalog_items (~0.9 GB, ~20s!)
             res_src = paths["resources_dir"]

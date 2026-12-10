@@ -2067,6 +2067,7 @@ class SearchStatsTierService:
         # Estimate lossless WebP + orphan/dup slimming savings (~70% on uncompressed legacy resources > 50 MB)
         est_slim_save_mb = round((res_split["cache_bytes"] * 0.72 + res_split["ref_bytes"] * 0.55) / 1048576.0, 1)
 
+        by_kind = {k["key"]: k for k in kinds}
         groups = [
             {
                 "key": "media_art",
@@ -2078,8 +2079,11 @@ class SearchStatsTierService:
                 "action": "slim",
                 "action_label": "一键无损瘦身（不删有效剧照）",
                 "est_save_mb": est_slim_save_mb,
-                "desc": "全部影片竖版海报、横版封面与全部唯一剧照统一存放在本地硬盘，详情页 0 毫秒秒开、断网零废图，且直接供剧照向量化与视觉频道本地读取。",
-                "consequence": "永久受保护防误删；如需腾出空间，点「一键无损瘦身」自动清理历史孤图与多源重复图，并把老旧大体积 JPEG 原地转为高清 WebP（不删任何有效剧照、不影响向量化）。",
+                "desc": "全部影片竖版海报、横版封面与全部唯一剧照统一存放在 AVera 本地目录，详情页 0 毫秒秒开、断网零废图，且直接供剧照向量化本地读取（原影片盘内文件受只读保护绝不改动）。",
+                "consequence": "永久受保护防误删；适用于所有来源用户（仅整理 AVera 自管图库，不碰原盘 NFO/封面）；点「一键无损瘦身」自动清理孤图与多源重复图，并将旧 JPEG 原地转为高清 WebP。",
+                "sub_items": [
+                    by_kind[k] for k in ("legacy_resources_posters", "posters", "legacy_resources_cache") if k in by_kind
+                ],
             },
             {
                 "key": "temp_cache",
@@ -2092,6 +2096,9 @@ class SearchStatsTierService:
                 "action_label": "清空全部临时缓存",
                 "desc": "包含网盘播片预读块、界面小缩略图、远程图片代理缓存与进度条预览帧，全部受容量上限自动管控。",
                 "consequence": "随时可安全清空，零数据丢失；清完后下次浏览或播放会自动按需重新生成。",
+                "sub_items": [
+                    by_kind[k] for k in ("play", "img", "img_proxy", "frames") if k in by_kind
+                ],
             },
             {
                 "key": "backup",
@@ -2104,6 +2111,7 @@ class SearchStatsTierService:
                 "action_label": "清理旧热备快照",
                 "desc": "系统定时生成的数据库热备与导入前回滚压缩包。",
                 "consequence": "清空后不影响当前片库与任何观影记录，仅无法一键回滚到已删旧快照。",
+                "sub_items": [by_kind["backup"]] if "backup" in by_kind else [],
             },
             {
                 "key": "core_personal",
@@ -2116,6 +2124,9 @@ class SearchStatsTierService:
                 "action_label": "永久锁定保护",
                 "desc": "影片索引库、收藏、评分、播放进度、AI 剧情章节、外挂字幕与自传写真集。",
                 "consequence": "最高级别永久锁定保护，严禁任何清理任务删除。",
+                "sub_items": [
+                    by_kind[k] for k in ("db", "subtitles", "photos") if k in by_kind
+                ],
             },
         ]
 

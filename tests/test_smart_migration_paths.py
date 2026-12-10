@@ -707,10 +707,138 @@ def test_sidecar_exclusion_cloud_skip_actor_gender_triage_batch_and_webp_slimmer
             stills = json.loads(row["extrafanart_json"])
             assert len(stills) == 2 and all(s.endswith(".webp") for s in stills)
 
-        # Storage 4 clean groups + temp_cache clean
+        # Storage 4 clean groups + sub_items drill-down + temp_cache clean
         st_rep = client.get("/api/v1/storage", headers=hdrs).json()
         assert [g["key"] for g in st_rep["groups"]] == ["media_art", "temp_cache", "backup", "core_personal"]
+        assert all(isinstance(g.get("sub_items"), list) for g in st_rep["groups"])
+        media_grp = next(g for g in st_rep["groups"] if g["key"] == "media_art")
+        assert len(media_grp["sub_items"]) >= 1
         assert client.post("/api/v1/storage/clean", json={"key": "temp_cache"}, headers=hdrs).status_code == 200
+
+
+def test_single_pass_smart_webp_migration_and_universal_slimmer_autoheal(tmp_path: Path) -> None:
+    """Verify single-pass direct-to-WebP migration (dedup + transcode in one pass, zero double write)
+    and MediaSlimmer auto-healing stale .jpg refs + covering AVera native assets/posters."""
+    import json
+    import time
+    from PIL import Image
+
+    legacy_dir = tmp_path / "legacy_smart_webp"
+    legacy_dir.mkdir(parents=True)
+    db_path = legacy_dir / "amane.db"
+    lconn = sqlite3.connect(str(db_path))
+    lconn.executescript(
+        """
+        CREATE TABLE libraries (id INTEGER PRIMARY KEY, name TEXT, path TEXT, link_mode TEXT);
+        CREATE TABLE metadata (
+            id INTEGER PRIMARY KEY, number TEXT, title TEXT, plot TEXT, actors TEXT, tags TEXT,
+            poster_urls TEXT, thumb_urls TEXT, extrafanart_urls TEXT, scores TEXT, release TEXT, runtime INTEGER
+        );
+        CREATE TABLE media_files (
+            id INTEGER PRIMARY KEY, metadata_id INTEGER, library_id INTEGER, path TEXT, size INTEGER,
+            duration INTEGER, definition TEXT, mosaic TEXT, has_subtitle_in_name INTEGER, has_external_subtitle INTEGER
+        );
+        CREATE TABLE resources (id INTEGER PRIMARY KEY, url TEXT, file_path TEXT, size INTEGER);
+        """
+    )
+    lconn.execute("INSERT INTO libraries VALUES (1, '本地片库', '/m', 'LOCAL')")
+    lconn.execute(
+        "INSERT INTO metadata VALUES (1, 'IPZZ-888', '单趟WebP测试', '', '[]', '[]', ?, ?, ?, '{}', '2024-06-01', 120)",
+        (
+            json.dumps(["/api/resources/aa11bb22cc33dd44"]),
+            json.dumps(["https://pics.dmm.co.jp/fanart888.jpg"]),
+            json.dumps({
+                "dmm": ["https://pics.dmm.co.jp/st1.jpg", "https://pics.dmm.co.jp/st2.jpg"],
+                "javbus": ["https://www.javbus.com/dup_st1.jpg"],
+            }),
+        ),
+    )
+    lconn.execute("INSERT INTO media_files VALUES (1, 1, 1, '/m/IPZZ-888.mp4', 1000, 7200, '1080p', 'CENSORED', 0, 0)")
+    lconn.execute("INSERT INTO resources VALUES (1, 'derived:crop', 'aa/aa11bb22cc33dd44.jpg', 50000)")
+    lconn.execute("INSERT INTO resources VALUES (2, 'https://pics.dmm.co.jp/st1.jpg', 'bb/bb11223344556677.jpg', 50000)")
+    lconn.execute("INSERT INTO resources VALUES (3, 'https://pics.dmm.co.jp/st2.jpg', 'cc/cc11223344556677.jpg', 50000)")
+    lconn.execute("INSERT INTO resources VALUES (4, 'https://www.javbus.com/dup_st1.jpg', 'dd/dd11223344556677.jpg', 50000)")
+    lconn.execute("INSERT INTO resources VALUES (5, 'https://orphan.example/unused.jpg', 'ee/ee11223344556677.jpg', 50000)")
+    lconn.commit()
+    lconn.close()
+
+    res_src = legacy_dir / "resources"
+    for rel, col in (
+        ("aa/aa11bb22cc33dd44.jpg", (200, 90, 120)),
+        ("bb/bb11223344556677.jpg", (80, 150, 210)),
+        ("cc/cc11223344556677.jpg", (90, 190, 100)),
+        ("dd/dd11223344556677.jpg", (230, 180, 50)),  # 2nd-site dup -> skipped in single-pass!
+        ("ee/ee11223344556677.jpg", (120, 120, 120)),  # unreferenced orphan -> skipped in single-pass!
+    ):
+        fp = res_src / Path(rel)
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (1400, 1000), col).save(fp, format="JPEG", quality=96)
+
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        hdrs = _login_admin(client)
+        r_mig = client.post(
+            "/api/v1/migration/run",
+            json={"legacy_dir": str(legacy_dir), "resources_mode": "smart_webp", "async_mode": False},
+            headers=hdrs,
+        )
+        assert r_mig.status_code == 200, r_mig.text
+        mdata = r_mig.json()
+        assert mdata["resources_mode"] == "smart_webp"
+        res_info = mdata["files"]["resources"]
+        assert res_info["mode"] == "smart_webp"
+        assert res_info["migrated_files"] == 3
+        assert res_info["saved_bytes"] > 0
+        assert (settings.assets_dir / "resources" / "aa" / "aa11bb22cc33dd44.webp").is_file()
+        assert (settings.assets_dir / "resources" / "bb" / "bb11223344556677.webp").is_file()
+        assert (settings.assets_dir / "resources" / "cc" / "cc11223344556677.webp").is_file()
+        assert not (settings.assets_dir / "resources" / "dd" / "dd11223344556677.webp").exists()
+        assert not (settings.assets_dir / "resources" / "dd" / "dd11223344556677.jpg").exists()
+        assert not (settings.assets_dir / "resources" / "ee" / "ee11223344556677.webp").exists()
+
+        with app.state.ctx.db.catalog_db() as cconn:
+            row = cconn.execute(
+                "SELECT poster_path, extrafanart_json FROM catalog_items WHERE canonical_key = 'IPZZ-888'"
+            ).fetchone()
+            assert row["poster_path"].endswith("aa11bb22cc33dd44.webp")
+            stills = json.loads(row["extrafanart_json"])
+            assert len(stills) == 2 and all(s.endswith(".webp") for s in stills)
+
+            # Simulate an interrupted legacy run where DB still points to .jpg while .webp already sits on disk,
+            # PLUS add a native AVera poster in assets/posters/ for a non-Amane item!
+            native_dir = settings.assets_dir / "posters"
+            native_dir.mkdir(parents=True, exist_ok=True)
+            native_jpg = native_dir / "emby_native_poster.jpg"
+            Image.new("RGB", (1200, 1600), (140, 100, 200)).save(native_jpg, format="JPEG", quality=96)
+            cconn.execute(
+                "UPDATE catalog_items SET poster_path = ? WHERE canonical_key = 'IPZZ-888'",
+                (str(settings.assets_dir / "resources" / "aa" / "aa11bb22cc33dd44.jpg").replace("\\", "/"),),
+            )
+            cconn.execute(
+                "INSERT INTO catalog_items(canonical_key, number, title, poster_path, created_at, updated_at) "
+                "VALUES('EMBY-001', 'EMBY-001', 'EmbyNative', ?, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+                (str(native_jpg).replace("\\", "/"),),
+            )
+
+        # Post-migration slimmer auto-heals stale .jpg -> .webp AND slims native AVera assets/posters!
+        assert client.post("/api/v1/storage/slim/start", headers=hdrs).status_code == 200
+        slim_done = None
+        for _ in range(100):
+            p = client.get("/api/v1/storage/slim/progress", headers=hdrs).json()["progress"]
+            if not p["running"]:
+                slim_done = p
+                break
+            time.sleep(0.05)
+        assert slim_done is not None and slim_done["status"] == "completed", slim_done
+        assert (settings.assets_dir / "posters" / "emby_native_poster.webp").is_file()
+        assert not native_jpg.exists()
+        with app.state.ctx.db.catalog_db() as cconn:
+            p1 = cconn.execute("SELECT poster_path FROM catalog_items WHERE canonical_key = 'IPZZ-888'").fetchone()["poster_path"]
+            p2 = cconn.execute("SELECT poster_path FROM catalog_items WHERE canonical_key = 'EMBY-001'").fetchone()["poster_path"]
+            assert p1.endswith("aa11bb22cc33dd44.webp")
+            assert p2.endswith("emby_native_poster.webp")
+
 
 
 

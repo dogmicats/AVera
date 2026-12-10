@@ -416,6 +416,7 @@ class LegacyAmaneProvider:
         legacy_lib_map: dict[int, dict[str, Any]] = {}
         created_libraries: list[dict[str, Any]] = []
         referenced_resource_rels: set[str] = set()
+        referenced_still_rels: set[str] = set()
         actors_synced = 0
 
         with self.db.catalog_db() as cconn:
@@ -503,7 +504,18 @@ class LegacyAmaneProvider:
                     referenced_rels=referenced_resource_rels,
                     prefer_local_for_http=False,
                 )
-                stills = _flatten_extrafanart(r["extrafanart_urls"]) if "extrafanart_urls" in meta_cols else []
+                stills_raw = _flatten_extrafanart(r["extrafanart_urls"]) if "extrafanart_urls" in meta_cols else []
+                stills: list[str] = []
+                for su in stills_raw:
+                    if su in url_to_rel:
+                        rel_s = url_to_rel[su]
+                        referenced_still_rels.add(rel_s)
+                        if self.assets_dir is not None:
+                            stills.append(str((self.assets_dir / "resources" / rel_s)).replace("\\", "/"))
+                        else:
+                            stills.append(su)
+                    else:
+                        stills.append(su)
                 scores = _json_dict(r["scores"]) if "scores" in meta_cols else {}
                 runtime = int(r["runtime"] or 0) if "runtime" in meta_cols else 0
                 runtime_sec = runtime * 60 if 0 < runtime < 600 else runtime
@@ -644,6 +656,7 @@ class LegacyAmaneProvider:
             "promoted_to_native": promote_to_native,
             "id_to_canonical_key": id_to_ck,
             "referenced_resource_rels": sorted(referenced_resource_rels),
+            "referenced_all_rels": sorted(referenced_resource_rels | referenced_still_rels),
         }
 
     def repair_legacy_media_urls(self, amane_db_path: Path) -> dict[str, Any]:
