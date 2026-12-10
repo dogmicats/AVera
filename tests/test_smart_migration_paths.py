@@ -332,7 +332,7 @@ def test_migration_restart_recovery_atomic_resume_and_fast_mode(tmp_path: Path) 
         assert fast_data["files"]["subtitles"]["migrated_files"] == 1
         assert (dst_01 / "b.jpg").read_bytes() == b"HALF"  # untouched in fast mode
 
-        # Inject a simulated crash/restart mid-run state into user.db
+        # Inject a simulated crash/restart mid-run state into user.db (stages 1-3 + shard "00" already finished!)
         ctx = app1.state.ctx
         fake_running = {
             "job_id": "mig-crashed-test",
@@ -344,8 +344,12 @@ def test_migration_restart_recovery_atomic_resume_and_fast_mode(tmp_path: Path) 
             "percent": 78,
             "stages": [
                 {"key": "catalog", "label": "① 旧片库", "status": "done", "detail": ""},
+                {"key": "translations", "label": "② 翻译缓存", "status": "done", "detail": ""},
+                {"key": "user_db", "label": "③ 个人数据", "status": "done", "detail": ""},
                 {"key": "disk_assets", "label": "④ 资源", "status": "running", "detail": ""},
             ],
+            "completed_stages": ["catalog", "translations", "user_db"],
+            "completed_shards": ["00"],
             "request_params": {
                 "legacy_dir": str(legacy_dir),
                 "link_mode": "copy",
@@ -369,7 +373,7 @@ def test_migration_restart_recovery_atomic_resume_and_fast_mode(tmp_path: Path) 
         assert p_int["can_resume"] is True
         assert any(s["status"] == "interrupted" for s in p_int["stages"])
 
-        # One-click resume via POST /api/v1/migration/resume
+        # One-click resume via POST /api/v1/migration/resume -> skips stages 1-3 + shard "00" instantaneously!
         r_res = client2.post("/api/v1/migration/resume", json={}, headers=hdrs2)
         assert r_res.status_code == 200, r_res.text
         assert r_res.json()["accepted"] is True
@@ -383,9 +387,50 @@ def test_migration_restart_recovery_atomic_resume_and_fast_mode(tmp_path: Path) 
             time.sleep(0.05)
         assert final_p is not None
         assert final_p["status"] == "completed", final_p
+        assert set(final_p["result"]["skipped_stages"]) == {"catalog", "translations", "user_db"}
+        assert final_p["result"]["catalog"]["skipped_by_resume"] is True
         res_files = final_p["result"]["files"]["resources"]
-        assert res_files["skipped_existing"] == 1  # a.jpg skipped cleanly
-        assert res_files["migrated_files"] == 1    # b.jpg repaired atomically!
+        assert res_files["skipped_shards"] == 1    # shard 00 skipped instantaneously without stat!
+        assert res_files["migrated_files"] == 1    # shard 01 b.jpg repaired atomically!
         assert (dst_01 / "b.jpg").read_bytes() == b"VALID-B-67890"
+
+
+def test_migration_log_tables_zero_duplicates_on_rerun(tmp_path: Path) -> None:
+    """Re-running full migration twice must produce zero duplicate rows in subtitle_version and llm_usage_log."""
+    legacy_dir = tmp_path / "legacy_dedup"
+    _create_legacy_amane_db(legacy_dir, lib_root_in_db="/m", rel_files=["DD-001.mp4"])
+    user_db = legacy_dir / "user.db"
+    uconn = sqlite3.connect(str(user_db))
+    uconn.executescript(
+        """
+        CREATE TABLE subtitle_version (
+            item_id INTEGER, filename TEXT, source TEXT, provider TEXT, sid TEXT, action TEXT, created_at TEXT
+        );
+        CREATE TABLE llm_usage_log (
+            task_type TEXT, model TEXT, tok_in INTEGER, tok_out INTEGER, cost REAL, status TEXT, note TEXT, created_at TEXT
+        );
+        """
+    )
+    uconn.execute(
+        "INSERT INTO subtitle_version VALUES (1, 'DD-001.srt', 'xunlei', 'xunlei', 's1', 'download', '2026-01-01T00:00:00Z')"
+    )
+    uconn.execute(
+        "INSERT INTO llm_usage_log VALUES ('translate', 'deepseek-chat', 100, 50, 0.001, 'ok', 'n1', '2026-01-01T00:00:00Z')"
+    )
+    uconn.commit()
+    uconn.close()
+
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        hdrs = _login_admin(client)
+        r1 = client.post("/api/v1/migration/run", json={"legacy_dir": str(legacy_dir)}, headers=hdrs)
+        assert r1.status_code == 200
+        r2 = client.post("/api/v1/migration/run", json={"legacy_dir": str(legacy_dir)}, headers=hdrs)
+        assert r2.status_code == 200
+        with app.state.ctx.db.user_db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM subtitle_version").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM llm_usage_log").fetchone()[0] == 1
+
 
 

@@ -1929,15 +1929,19 @@ def build_v1_router() -> APIRouter:
         ctx: AppContext,
         *,
         incremental: bool,
+        skip_stages: list[str] | None = None,
+        skip_resource_shards: list[str] | None = None,
     ) -> dict[str, Any]:
         from server.db.migrate_v3 import apply_confirmed_path_mappings
 
         legacy_p, legacy_user_p, legacy_res_p, user_db_p, trans_db_p = _resolve_mig_paths(payload, ctx)
         mode = "incremental" if incremental else "full"
+        eff_skip_stages = list(skip_stages or []) if not incremental else []
+        eff_skip_shards = list(skip_resource_shards or [])
 
         def _exec() -> dict[str, Any]:
             applied_map = None
-            if payload.path_mappings:
+            if payload.path_mappings and "catalog" not in eff_skip_stages:
                 applied_map = apply_confirmed_path_mappings(
                     ctx.db, ctx.path_mapper, payload.path_mappings, remap_existing=False
                 )
@@ -1951,6 +1955,8 @@ def build_v1_router() -> APIRouter:
                 incremental=incremental,
                 link_mode=payload.link_mode,
                 include_resources=payload.include_resources,
+                skip_stages=set(eff_skip_stages) if eff_skip_stages else None,
+                skip_resource_shards=set(eff_skip_shards) if eff_skip_shards else None,
                 user_id=admin.user_id,
             )
             if applied_map is not None:
@@ -1959,7 +1965,11 @@ def build_v1_router() -> APIRouter:
 
         if payload.async_mode:
             return ctx.migration.start_async_job(
-                mode, _exec, request_params=_serialize_mig_params(payload)
+                mode,
+                _exec,
+                request_params=_serialize_mig_params(payload),
+                initial_completed_stages=eff_skip_stages,
+                initial_completed_shards=eff_skip_shards,
             )
         return _exec()
 
@@ -1969,7 +1979,7 @@ def build_v1_router() -> APIRouter:
         admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        """Resume an interrupted/paused migration using its saved parameters (skips already-migrated items/files)."""
+        """Resume an interrupted/paused migration, skipping already-completed stages & resource shards instantaneously."""
         cur = ctx.migration.get_progress()
         if cur.get("running"):
             return {"ok": True, "accepted": True, "already_running": True, "progress": cur}
@@ -1981,7 +1991,32 @@ def build_v1_router() -> APIRouter:
         merged["async_mode"] = True
         eff = MigrationPayload(**merged)
         is_inc = cur.get("mode") == "incremental"
-        return _start_migration_run(eff, admin, ctx, incremental=is_inc)
+
+        # Collect completed stages & shards ONLY when resuming the same legacy source directory
+        same_source = (saved.get("legacy_dir") or "").strip() == (eff.legacy_dir or "").strip()
+        done_stages: list[str] = []
+        done_shards: list[str] = []
+        if same_source and not is_inc:
+            seen_st: set[str] = set()
+            for sk in cur.get("completed_stages") or []:
+                if sk and sk not in seen_st:
+                    seen_st.add(sk)
+                    done_stages.append(sk)
+            for st in cur.get("stages") or []:
+                sk = st.get("key")
+                if sk and st.get("status") in ("done", "skipped") and sk not in seen_st:
+                    seen_st.add(sk)
+                    done_stages.append(sk)
+            done_shards = list(cur.get("completed_shards") or [])
+
+        return _start_migration_run(
+            eff,
+            admin,
+            ctx,
+            incremental=is_inc,
+            skip_stages=done_stages,
+            skip_resource_shards=done_shards,
+        )
 
     @router.post("/migration/verify-media-path")
     def migration_verify_media_path(

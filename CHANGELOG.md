@@ -3,9 +3,12 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-10 19:06
+## [0.3.5-m3.5.1] - 2026-12-10 19:18
 
-> 影响前序版本：① 按 `docs/DESIGN_CLIENTS_PARITY.md §4.2.1` 第 1 条清理默认环境模板 `deploy/.env.example`，将 `AVERA_ADMIN_PASSWORD` 改为默认注释留空，并在 `AuthService.ensure_initial_admin()` 拦截明显占位符密码（如 `<SET_YOUR_PASSWORD>`、`<...>`、`changeme` 等），防止复制模板忘改时误跳过首次引导建号；② 搬家向导任务状态由纯内存升级为 SQLite 持久化状态机（`app_settings.migration_job_state`）——无论刷新网页、切换标签页、多标签重入还是服务/容器重启，任务进度、4 阶段清单与最终对账报告都不会丢失；若任务在服务重启时中断，启动自动标记为 `interrupted` 并提供一键断点续传（`POST /api/v1/migration/resume`）与安全暂停（`POST /api/v1/migration/cancel`）；③ 磁盘资源搬运改为原子临时文件替换（`.avera.tmp` → `os.replace`）+ 精确大小比对防半截损坏文件跳过，对 256 分片十万级 `amane-resources` 目录启用 4 线程并行 I/O、真实分片线性进度/速率/ETA，并提供 `include_resources`（完整搬运 vs 极速跳过大体积缩略图缓存）选项；④ 搬家第一步干跑预检（`POST /api/v1/migration/dry-run`）改用 0.45 秒 / 2000 文件有界快速采样且 `amane.db` 单次只读打开（真机实测从数分钟降至几秒完成）。
+> 影响前序版本：① 断点续传（`POST /api/v1/migration/resume`）升级为**已完成阶段 + 已完成图片分片双级直跳**：持久化记录 `completed_stages` 与 `completed_shards`，中断续传时直接跳过已完成的片库/翻译/个人库阶段及全部已完成分片目录（零重复扫描），同时补齐 `subtitle_version` 与 `llm_usage_log` 幂等去重实现全表零重复；② 按 `docs/DESIGN_CLIENTS_PARITY.md §4.2.1` 第 1 条清理默认环境模板 `deploy/.env.example`，将 `AVERA_ADMIN_PASSWORD` 改为默认注释留空，并在 `AuthService.ensure_initial_admin()` 拦截明显占位符密码；③ 搬家向导任务状态升级为 SQLite 持久化状态机，刷新/切页/重启不丢进度与报告，并提供安全暂停、断点续传、分片并行搬运与极速模式选项；④ 搬家第一步干跑预检改用 0.45 秒有界采样（真机 10,710 部旧片 1–3 秒出清单）。
+
+### Added & Fixed (断点续传阶段/分片直跳与日志表零重复去重)
+- **阶段与分片级断点直跳 (`server/db/migrate_v3.py`, `server/api/v1/router.py`, `tests/test_smart_migration_paths.py`)**：持久化记录 `completed_stages` 与 `completed_shards`，`POST /api/v1/migration/resume` 针对同源全量迁移自动向 `migrate()` 传入 `skip_stages` 与 `skip_resource_shards`，已完成阶段 0 毫秒跳过、已完成图片分片免 `scandir`/`stat` 直接跳过，仅从中断分片继续并原子修复残缺文件；同步为 `subtitle_version` 与 `llm_usage_log` 补齐幂等查重，新增单测验证直跳与全表零重复。
 
 ### Fixed (首次启动引导防占位符密码绕过)
 - **清理 `.env.example` 与占位符密码拦截 (`deploy/.env.example`, `server/auth.py`, `tests/test_multi_user_rbac.py`)**：注释掉默认生效的 `AVERA_ADMIN_PASSWORD=<SET_YOUR_PASSWORD>` 并说明默认由首次打开界面引导创建首位管理员；`AuthService.ensure_initial_admin()` 忽略 `<...>` 尖括号占位符、常见模板词（`set_your_password`/`your_password`/`changeme` 等）与短于 6 位的值，并新增回归单测验证真实强密码仍支持无人值守初始化且永久锁死 `/api/v1/auth/setup`。

@@ -551,6 +551,8 @@ class LegacyMigrationEngine:
             "speed_text": "",
             "detail": "",
             "stages": [],
+            "completed_stages": [],
+            "completed_shards": [],
             "can_resume": False,
             "request_params": {},
             "started_at": "",
@@ -630,7 +632,20 @@ class LegacyMigrationEngine:
                     if detail:
                         st["detail"] = detail
                     break
+            if status in ("done", "skipped"):
+                done_list = self._progress.setdefault("completed_stages", [])
+                if key not in done_list:
+                    done_list.append(key)
             self._persist_state_locked(force=(status in ("done", "skipped", "error", "interrupted")))
+
+    def _mark_shard_done(self, shard_name: str) -> None:
+        if not shard_name:
+            return
+        with self._progress_lock:
+            shards = self._progress.setdefault("completed_shards", [])
+            if shard_name not in shards:
+                shards.append(shard_name)
+            self._persist_state_locked(force=True)
 
     def _set_progress(
         self,
@@ -690,6 +705,8 @@ class LegacyMigrationEngine:
         fn: Callable[[], dict[str, Any]],
         *,
         request_params: dict[str, Any] | None = None,
+        initial_completed_stages: list[str] | None = None,
+        initial_completed_shards: list[str] | None = None,
     ) -> dict[str, Any]:
         """Run dry_run / full / incremental migration in a persistent, refresh-proof background thread."""
         with self._progress_lock:
@@ -698,13 +715,19 @@ class LegacyMigrationEngine:
             self._cancel_event.clear()
             self._job_started_at = time.monotonic()
             now_iso = utc_now_iso()
+            init_stages = _initial_stages(mode)
+            done_stage_set = set(initial_completed_stages or [])
+            for st in init_stages:
+                if st["key"] in done_stage_set:
+                    st["status"] = "done"
+                    st["detail"] = "已完成（断点续传跳过）"
             self._progress = {
                 "job_id": f"mig-{int(time.time())}-{uuid.uuid4().hex[:6]}",
                 "status": "running",
                 "running": True,
                 "mode": mode,
                 "phase": "starting",
-                "phase_label": "正在准备检查旧数据…" if mode == "dry_run" else "正在准备执行搬家迁移…",
+                "phase_label": "正在准备检查旧数据…" if mode == "dry_run" else ("正在断点续传（直跳未完成阶段）…" if done_stage_set else "正在准备执行搬家迁移…"),
                 "percent": 3,
                 "current": 0,
                 "total": 0,
@@ -713,7 +736,9 @@ class LegacyMigrationEngine:
                 "eta_text": "",
                 "speed_text": "",
                 "detail": "任务在服务端后台独立运行，刷新或关闭页面均不会中断。",
-                "stages": _initial_stages(mode),
+                "stages": init_stages,
+                "completed_stages": list(initial_completed_stages or []),
+                "completed_shards": list(initial_completed_shards or []),
                 "can_resume": False,
                 "request_params": dict(request_params or {}),
                 "started_at": now_iso,
@@ -1207,10 +1232,15 @@ class LegacyMigrationEngine:
         incremental: bool = False,
         link_mode: str = "copy",
         include_resources: bool = True,
+        skip_stages: set[str] | None = None,
+        skip_resource_shards: set[str] | None = None,
         user_id: int = 1,
     ) -> dict[str, Any]:
         """Step 2 (full) & Step 3 (incremental) idempotent lossless migration with reconciliation receipt."""
         self._check_cancelled()
+        skip_set = set(skip_stages or set()) if not incremental else set()
+        skip_shards = set(skip_resource_shards or set())
+        skipped_stages_applied: list[str] = []
         paths = _discover_legacy_paths(
             Path(legacy_dir),
             user_db_path,
@@ -1232,10 +1262,55 @@ class LegacyMigrationEngine:
                 id_to_ck[int(r["legacy_metadata_id"])] = r["canonical_key"]
 
         # 6A. Legacy catalog (amane.db)
-        self._set_stage("catalog", "running")
-        self._set_progress(phase="catalog", phase_label="正在只读导入旧片库影片档案与媒体库分组…", percent=8, force_persist=True)
         catalog_summary: dict[str, Any] = {"items_imported": 0, "sources_imported": 0, "comments_imported": 0}
-        if paths["amane_db"]:
+        if "catalog" in skip_set and id_to_ck:
+            skipped_stages_applied.append("catalog")
+            with self.db.catalog_db() as cconn:
+                existing_libs = [
+                    {"library_key": r["library_key"], "name": r["name"], "provider": r["provider"], "root_path": r["root_path"]}
+                    for r in cconn.execute("SELECT library_key, name, provider, root_path FROM libraries ORDER BY id").fetchall()
+                ]
+                item_cnt = int(cconn.execute("SELECT COUNT(*) FROM catalog_items").fetchone()[0])
+                src_cnt = int(cconn.execute("SELECT COUNT(*) FROM catalog_sources").fetchone()[0])
+            catalog_summary = {
+                "items_imported": item_cnt,
+                "sources_imported": src_cnt,
+                "comments_imported": 0,
+                "libraries_created": len(existing_libs),
+                "libraries": existing_libs,
+                "promoted_to_native": True,
+                "skipped_by_resume": True,
+            }
+            self._set_stage("catalog", "done", f"已完成（断点续传跳过 · {item_cnt:,} 部）")
+            self._set_progress(phase="catalog", phase_label="已完成旧片库导入，断点续传直接跳过…", percent=42)
+            # Only load actor/facet name maps if Stage 3 (user_db) still needs to run
+            if "user_db" not in skip_set and paths["amane_db"]:
+                with open_legacy_ro(paths["amane_db"]) as lconn:
+                    tbls = {r[0] for r in lconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    if "actors" in tbls:
+                        for ar in lconn.execute("SELECT id, name FROM actors"):
+                            if ar["name"]:
+                                actor_id_to_name[int(ar["id"])] = str(ar["name"]).strip()
+                    facet_tables = (
+                        ("tag", ("tags", "tag")),
+                        ("series", ("series",)),
+                        ("studio", ("studios", "studio")),
+                        ("publisher", ("publishers", "publisher")),
+                        ("director", ("directors", "director")),
+                    )
+                    for fkind, cand_tbls in facet_tables:
+                        for ctbl in cand_tbls:
+                            if ctbl in tbls:
+                                try:
+                                    for fr in lconn.execute(f"SELECT id, name FROM {ctbl}"):
+                                        if fr["name"]:
+                                            facet_id_to_name[(fkind, int(fr["id"]))] = str(fr["name"]).strip()
+                                except Exception:
+                                    pass
+                                break
+        elif paths["amane_db"]:
+            self._set_stage("catalog", "running")
+            self._set_progress(phase="catalog", phase_label="正在只读导入旧片库影片档案与媒体库分组…", percent=8, force_persist=True)
             provider = LegacyAmaneProvider(self.db, self.path_mapper)
             cat_t0 = time.monotonic()
 
@@ -1320,7 +1395,11 @@ class LegacyMigrationEngine:
 
         # 6B. Translations cache (translations.db)
         self._check_cancelled()
-        if paths["translations_db"]:
+        if "translations" in skip_set:
+            skipped_stages_applied.append("translations")
+            self._set_stage("translations", "done", "已完成（断点续传跳过）")
+            self._set_progress(phase="translations", phase_label="翻译缓存已完成，断点续传直接跳过…", percent=48)
+        elif paths["translations_db"]:
             self._set_stage("translations", "running")
             self._set_progress(phase="translations", phase_label="正在导入中文翻译缓存…", percent=45, force_persist=True)
             with open_legacy_ro(paths["translations_db"]) as tconn, self.db.catalog_db() as cconn:
@@ -1352,7 +1431,11 @@ class LegacyMigrationEngine:
 
         # User DB tables (Categories 1, 2, 3, 4, 5, 7)
         self._check_cancelled()
-        if paths["user_db"]:
+        if "user_db" in skip_set:
+            skipped_stages_applied.append("user_db")
+            self._set_stage("user_db", "done", "已完成（断点续传跳过）")
+            self._set_progress(phase="user_db", phase_label="个人观影记忆已完成，断点续传直接跳过…", percent=60)
+        elif paths["user_db"]:
             self._set_stage("user_db", "running")
             self._set_progress(phase="user_db", phase_label="正在搬运收藏、播放进度、字幕与 AI 个人数据…", percent=52, force_persist=True)
             with open_legacy_ro(paths["user_db"]) as lconn, self.db.user_db() as uconn, self.db.catalog_db() as cconn:
@@ -1818,16 +1901,29 @@ class LegacyMigrationEngine:
 
                 if "subtitle_version" in tbls:
                     rows = lconn.execute("SELECT item_id, filename, source, provider, sid, action, created_at FROM subtitle_version").fetchall()
+                    existing_sv = {
+                        (r["canonical_key"], r["filename"], r["sid"], r["action"], r["created_at"])
+                        for r in uconn.execute("SELECT canonical_key, filename, sid, action, created_at FROM subtitle_version")
+                    }
                     ghosts = 0
+                    mig = 0
                     for r in rows:
                         ck, is_g = resolve_ck(r["item_id"])
                         ghosts += int(is_g)
+                        fname = str(r["filename"] or "")
+                        sid_s = str(r["sid"] or "")
+                        act_s = str(r["action"] or "")
+                        cat_s = str(r["created_at"] or now)
+                        key = (ck, fname, sid_s, act_s, cat_s)
+                        if key in existing_sv:
+                            continue
+                        existing_sv.add(key)
                         uconn.execute(
                             "INSERT INTO subtitle_version(canonical_key, filename, source, provider, sid, action, created_at) VALUES(?,?,?,?,?,?,?)",
-                            (ck, str(r["filename"] or ""), str(r["source"] or ""), str(r["provider"] or ""),
-                             str(r["sid"] or ""), str(r["action"] or ""), str(r["created_at"] or now)),
+                            (ck, fname, str(r["source"] or ""), str(r["provider"] or ""), sid_s, act_s, cat_s),
                         )
-                    rec("subtitle_version", len(rows), len(rows), ghosts)
+                        mig += 1
+                    rec("subtitle_version", len(rows), mig, ghosts, len(rows) - mig)
 
                 # 5. AI Experience Assets (lossless pass-through)
                 self._migrate_ai_tables(lconn, uconn, tbls, resolve_ck, rec, now, user_id)
@@ -1882,30 +1978,37 @@ class LegacyMigrationEngine:
 
         # Disk assets migration (subtitles, photos, resources, highlights scores.json)
         self._check_cancelled()
-        self._set_stage("disk_assets", "running")
-        self._set_progress(phase="disk_assets", phase_label="正在搬运外挂字幕、演员写真与缩略图资源…", percent=62, force_persist=True)
-        files_summary = self._migrate_disk_assets(
-            paths,
-            id_to_ck,
-            link_mode,
-            now,
-            include_resources=include_resources,
-        )
-        total_copied_f = sum(int(v.get("migrated_files") or 0) for v in files_summary.values())
-        total_skipped_f = sum(int(v.get("skipped_existing") or 0) for v in files_summary.values())
-        res_note = "（已按极速模式跳过大体积缩略图缓存）" if not include_resources else ""
-        self._set_stage(
-            "disk_assets",
-            "done",
-            f"新增 {total_copied_f:,} 份 · 跳过已存在 {total_skipped_f:,} 份{res_note}",
-        )
-        self._set_progress(phase="done", phase_label="迁移完成", percent=100, eta_sec=0.0, force_persist=True)
+        if "disk_assets" in skip_set:
+            skipped_stages_applied.append("disk_assets")
+            files_summary = {"skipped_by_resume": {"migrated_files": 0, "skipped_existing": 0, "bytes": 0}}
+            self._set_stage("disk_assets", "done", "已完成（断点续传跳过）")
+        else:
+            self._set_stage("disk_assets", "running")
+            self._set_progress(phase="disk_assets", phase_label="正在搬运外挂字幕、演员写真与缩略图资源…", percent=62, force_persist=True)
+            files_summary = self._migrate_disk_assets(
+                paths,
+                id_to_ck,
+                link_mode,
+                now,
+                include_resources=include_resources,
+                skip_resource_shards=skip_shards,
+            )
+            total_copied_f = sum(int(v.get("migrated_files") or 0) for v in files_summary.values())
+            total_skipped_f = sum(int(v.get("skipped_existing") or 0) for v in files_summary.values())
+            res_note = "（已按极速模式跳过大体积缩略图缓存）" if not include_resources else ""
+            self._set_stage(
+                "disk_assets",
+                "done",
+                f"新增 {total_copied_f:,} 份 · 跳过已存在 {total_skipped_f:,} 份{res_note}",
+            )
+        self._set_progress(phase="done", phase_label="迁移完成", percent=100, eta_sec=0.0, detail="", force_persist=True)
 
         return {
             "ok": True,
             "mode": "incremental" if incremental else "full",
             "link_mode": link_mode,
             "include_resources": include_resources,
+            "skipped_stages": skipped_stages_applied,
             "catalog": catalog_summary,
             "reconciliation": reconciliation,
             "files": files_summary,
@@ -2002,16 +2105,30 @@ class LegacyMigrationEngine:
 
         if "llm_usage_log" in tbls:
             rows = lconn.execute("SELECT * FROM llm_usage_log").fetchall()
+            existing_llm = {
+                (r["task_type"], r["model"], int(r["tok_in"] or 0), int(r["tok_out"] or 0), r["created_at"], r["note"])
+                for r in uconn.execute("SELECT task_type, model, tok_in, tok_out, created_at, note FROM llm_usage_log")
+            }
+            mig = 0
             for r in rows:
                 d = dict(r)
+                t_type = str(d.get("task_type") or "legacy")
+                mdl = str(d.get("model") or "")
+                tin = int(d.get("tok_in") or 0)
+                tout = int(d.get("tok_out") or 0)
+                note_s = str(d.get("note") or "")
+                cat_s = str(d.get("created_at") or now)
+                key = (t_type, mdl, tin, tout, cat_s, note_s)
+                if key in existing_llm:
+                    continue
+                existing_llm.add(key)
                 uconn.execute(
                     "INSERT INTO llm_usage_log(task_type, model, tok_in, tok_out, cost, status, note, created_at) "
                     "VALUES(?,?,?,?,?,?,?,?)",
-                    (str(d.get("task_type") or "legacy"), str(d.get("model") or ""),
-                     int(d.get("tok_in") or 0), int(d.get("tok_out") or 0), float(d.get("cost") or 0.0),
-                     str(d.get("status") or "ok"), str(d.get("note") or ""), str(d.get("created_at") or now)),
+                    (t_type, mdl, tin, tout, float(d.get("cost") or 0.0), str(d.get("status") or "ok"), note_s, cat_s),
                 )
-            rec("llm_usage_log", len(rows), len(rows))
+                mig += 1
+            rec("llm_usage_log", len(rows), mig, 0, len(rows) - mig)
 
         if "still_embeddings" in tbls:
             rows = lconn.execute("SELECT * FROM still_embeddings").fetchall()
@@ -2097,8 +2214,10 @@ class LegacyMigrationEngine:
         now: str,
         *,
         include_resources: bool = True,
+        skip_resource_shards: set[str] | None = None,
     ) -> dict[str, dict[str, Any]]:
         summary: dict[str, dict[str, Any]] = {}
+        skip_shards = set(skip_resource_shards or set())
         mapping = [
             ("subtitles", "外挂字幕", paths["subtitles_dir"], self.assets_dir / "subtitles", {".srt", ".vtt", ".ass", ".ssa"}, 62, 66),
             ("photos", "演员写真", paths["photos_dir"], self.assets_dir / "actors", None, 66, 70),
@@ -2114,6 +2233,7 @@ class LegacyMigrationEngine:
             self._check_cancelled()
             copied = 0
             skipped_existing = 0
+            skipped_shards = 0
             scanned = 0
             total_bytes = 0
             if src_dir and src_dir.is_dir():
@@ -2140,6 +2260,12 @@ class LegacyMigrationEngine:
                     pass
 
                 stage_t0 = time.monotonic()
+                active_shards_total = (
+                    sum(1 for d in top_dirs if not (label == "resources" and d.name in skip_shards))
+                    if top_dirs
+                    else 0
+                )
+                active_shards_done = 0
 
                 def _process_batch(file_list: list[Path], shard_idx: int = 0, shard_total: int = 0, shard_name: str = "") -> None:
                     nonlocal copied, skipped_existing, scanned, total_bytes
@@ -2177,13 +2303,14 @@ class LegacyMigrationEngine:
                                     if shard_total > 0:
                                         frac = (shard_idx - 1 + idx_f / max(1, len(file_list))) / shard_total
                                         pct = pct_start + int(frac * (pct_end - pct_start))
-                                        est_total_files = max(scanned + 1, int(scanned / max(frac, 0.005)))
-                                        eta = (est_total_files - scanned) / max(rate, 1.0)
+                                        act_frac = (active_shards_done + idx_f / max(1, len(file_list))) / max(1, active_shards_total)
+                                        eta = ((dt / act_frac) - dt) if act_frac > 0.005 else None
                                         lbl = f"正在搬运{cn_label}（分片 {shard_idx}/{shard_total} · 目录 {shard_name}）"
                                     else:
                                         pct = min(pct_end, pct_start + int((pct_end - pct_start) * min(0.95, scanned / max(scanned + 400, 1))))
                                         eta = None
                                         lbl = f"正在搬运{cn_label}（已处理 {scanned:,} 份）"
+                                    skip_s_note = f" · 续传直跳 {skipped_shards} 分片" if skipped_shards else ""
                                     self._set_progress(
                                         phase="disk_assets",
                                         phase_label=lbl,
@@ -2191,7 +2318,7 @@ class LegacyMigrationEngine:
                                         current=scanned,
                                         eta_sec=eta,
                                         speed_text=f"{int(round(rate))} 份/秒",
-                                        detail=f"新增 {copied:,} 份（{mb} MB） · 断点跳过已存在 {skipped_existing:,} 份",
+                                        detail=f"新增 {copied:,} 份（{mb} MB） · 跳过已存在 {skipped_existing:,} 份{skip_s_note}",
                                     )
                     else:
                         for idx_f, fp in enumerate(file_list, 1):
@@ -2222,10 +2349,13 @@ class LegacyMigrationEngine:
                 filtered_top = [f for f in top_files if exts is None or f.suffix.lower() in exts]
                 _process_batch(filtered_top)
 
-                # Then shard-by-shard in deterministic sorted order
+                # Then shard-by-shard in deterministic sorted order (skipping already-completed shards instantaneously!)
                 total_shards = len(top_dirs)
                 for s_idx, s_dir in enumerate(top_dirs, 1):
                     self._check_cancelled()
+                    if label == "resources" and s_dir.name in skip_shards:
+                        skipped_shards += 1
+                        continue
                     shard_files: list[Path] = []
                     stack = [s_dir]
                     while stack:
@@ -2245,12 +2375,17 @@ class LegacyMigrationEngine:
                         except OSError:
                             continue
                     _process_batch(shard_files, shard_idx=s_idx, shard_total=total_shards, shard_name=s_dir.name)
+                    active_shards_done += 1
+                    if label == "resources":
+                        self._mark_shard_done(s_dir.name)
                     if total_shards > 0:
                         dt = max(0.05, time.monotonic() - stage_t0)
                         rate = scanned / dt
                         frac = s_idx / total_shards
-                        eta = ((dt / frac) - dt) if frac > 0.01 else None
+                        act_frac = active_shards_done / max(1, active_shards_total)
+                        eta = ((dt / act_frac) - dt) if act_frac > 0.01 else None
                         mb = round(total_bytes / (1024 * 1024), 1)
+                        skip_s_note = f" · 续传直跳 {skipped_shards} 分片" if skipped_shards else ""
                         self._set_progress(
                             phase="disk_assets",
                             phase_label=f"正在搬运{cn_label}（分片 {s_idx}/{total_shards} · 目录 {s_dir.name}）",
@@ -2258,12 +2393,13 @@ class LegacyMigrationEngine:
                             current=scanned,
                             eta_sec=eta,
                             speed_text=f"{int(round(rate))} 份/秒",
-                            detail=f"新增 {copied:,} 份（{mb} MB） · 断点跳过已存在 {skipped_existing:,} 份",
+                            detail=f"新增 {copied:,} 份（{mb} MB） · 跳过已存在 {skipped_existing:,} 份{skip_s_note}",
                         )
 
             summary[label] = {
                 "migrated_files": copied,
                 "skipped_existing": skipped_existing,
+                "skipped_shards": skipped_shards,
                 "bytes": total_bytes,
             }
 
