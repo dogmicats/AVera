@@ -750,12 +750,32 @@ class LegacyAmaneProvider:
                         repaired_fanart += 1
 
                 if "extrafanart_urls" in meta_cols and "extrafanart" not in locks:
-                    clean_stills = _flatten_extrafanart(r["extrafanart_urls"])
-                    if clean_stills:
-                        new_s_json = json.dumps(clean_stills, ensure_ascii=False)
-                        if new_s_json != (row["extrafanart_json"] or "[]"):
-                            updates["extrafanart_json"] = new_s_json
-                            repaired_stills += 1
+                    # Only backfill if current extrafanart is empty OR still holds raw http URLs;
+                    # NEVER downgrade already-localized local .webp/.jpg stills back to remote http URLs!
+                    cur_st_list = _json_list(row["extrafanart_json"])
+                    already_local = bool(cur_st_list) and all(
+                        not str(u).startswith(("http://", "https://")) for u in cur_st_list
+                    )
+                    if not already_local:
+                        clean_stills = _flatten_extrafanart(r["extrafanart_urls"])
+                        if clean_stills:
+                            resolved_st: list[str] = []
+                            for su in clean_stills:
+                                if self.assets_dir is not None and su in url_to_rel:
+                                    rel = url_to_rel[su]
+                                    cand_w = (self.assets_dir / "resources" / Path(rel)).with_suffix(".webp")
+                                    cand_j = self.assets_dir / "resources" / Path(rel)
+                                    if cand_w.is_file():
+                                        resolved_st.append(str(cand_w).replace("\\", "/"))
+                                        continue
+                                    if cand_j.is_file():
+                                        resolved_st.append(str(cand_j).replace("\\", "/"))
+                                        continue
+                                resolved_st.append(su)
+                            new_s_json = json.dumps(resolved_st, ensure_ascii=False)
+                            if new_s_json != (row["extrafanart_json"] or "[]"):
+                                updates["extrafanart_json"] = new_s_json
+                                repaired_stills += 1
 
                 if updates:
                     updates["updated_at"] = now
