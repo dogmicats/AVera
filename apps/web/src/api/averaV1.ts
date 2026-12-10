@@ -12,27 +12,86 @@ import type {
  * ========================================================================= */
 
 // --- 1. Cloud User Preferences (Theme / Card Title Fields / Grid & Still Columns / Home Modules) ---
+export const DEFAULT_HOME_MODULE_KEYS = ['hero', 'continue', 'libraries', 'recommend', 'rows'] as const;
+const VALID_HOME_MODULE_SET = new Set<string>(DEFAULT_HOME_MODULE_KEYS);
+
+/**
+ * 兼容服务端 `home_modules: string[]`（默认 ["hero","continue","banners","libraries","recommend"]）
+ * 以及旧前端对象数组或异常脏数据，始终产出合法非空的有序模块键列表。
+ */
+export function normalizeHomeModules(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return [...DEFAULT_HOME_MODULE_KEYS];
+  }
+  const hasStockBanners = raw.some((x) => x === 'banners');
+  const out: string[] = [];
+  for (const entry of raw) {
+    let key = '';
+    if (typeof entry === 'string') {
+      key = entry.trim();
+    } else if (entry && typeof entry === 'object') {
+      const obj = entry as { key?: unknown; enabled?: unknown };
+      if (obj.enabled === false) continue;
+      if (typeof obj.key === 'string') key = obj.key.trim();
+    }
+    if (key === 'banners') key = 'hero';
+    if (VALID_HOME_MODULE_SET.has(key) && !out.includes(key)) {
+      out.push(key);
+    }
+  }
+  if (out.length === 0) {
+    return [...DEFAULT_HOME_MODULE_KEYS];
+  }
+  // 服务端内置默认值含 banners 而不含 rows：自动补齐分库最新横轨，确保首页完整呈现
+  if (hasStockBanners && !out.includes('rows')) {
+    out.push('rows');
+  }
+  return out;
+}
+
 export async function fetchUserPreferences(): Promise<CloudUserPreferences> {
-  const res = await transport.request<{ ok?: boolean; preferences?: CloudUserPreferences }>('/api/v1/user/preferences');
-  const p = res.preferences || ({} as CloudUserPreferences);
+  const res = await transport.request<{ ok?: boolean; preferences?: Record<string, unknown> }>('/api/v1/user/preferences');
+  const p = (res.preferences || {}) as Record<string, unknown>;
+  const themeVal = String(p.theme_key || p.theme || 'rose');
+  const rawFields = p.card_title_fields;
   return {
-    ...p,
-    theme_key: p.theme_key || 'rose',
-    card_title_fields: Array.isArray(p.card_title_fields) && p.card_title_fields.length > 0
-      ? p.card_title_fields
+    ...(p as Partial<CloudUserPreferences>),
+    theme_key: themeVal,
+    theme: themeVal,
+    card_title_fields: Array.isArray(rawFields) && rawFields.length > 0
+      ? (rawFields as CloudUserPreferences['card_title_fields'])
       : ['number', 'title', 'actors'],
     grid_columns: Number(p.grid_columns) || 4,
     still_columns: Number(p.still_columns) || 3,
-    home_modules: Array.isArray(p.home_modules) ? p.home_modules : undefined,
+    home_modules: normalizeHomeModules(p.home_modules),
   };
 }
 
 export async function updateUserPreferences(patch: Partial<CloudUserPreferences>): Promise<CloudUserPreferences> {
-  const res = await transport.request<{ ok?: boolean; preferences?: CloudUserPreferences }>('/api/v1/user/preferences', {
+  const payload: Record<string, unknown> = { ...patch };
+  if (patch.theme_key && !patch.theme) {
+    payload.theme = patch.theme_key;
+  }
+  if (patch.home_modules !== undefined) {
+    payload.home_modules = normalizeHomeModules(patch.home_modules);
+  }
+  const res = await transport.request<{ ok?: boolean; preferences?: Record<string, unknown> }>('/api/v1/user/preferences', {
     method: 'PUT',
-    body: JSON.stringify(patch),
+    body: JSON.stringify(payload),
   });
-  return res.preferences || (patch as CloudUserPreferences);
+  const p = (res.preferences || payload) as Record<string, unknown>;
+  const themeVal = String(p.theme_key || p.theme || patch.theme_key || 'rose');
+  return {
+    ...(p as Partial<CloudUserPreferences>),
+    theme_key: themeVal,
+    theme: themeVal,
+    card_title_fields: Array.isArray(p.card_title_fields) && p.card_title_fields.length > 0
+      ? (p.card_title_fields as CloudUserPreferences['card_title_fields'])
+      : ['number', 'title', 'actors'],
+    grid_columns: Number(p.grid_columns) || 4,
+    still_columns: Number(p.still_columns) || 3,
+    home_modules: normalizeHomeModules(p.home_modules),
+  };
 }
 
 // --- 2. Libraries, Path Mappings, Network 4-Channel Proxies ---

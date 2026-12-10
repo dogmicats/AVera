@@ -7,6 +7,7 @@ import {
   MarkBadges,
 } from '@/components/media/MarkBadges';
 import { THEME_PALETTES } from '@/design/palettes';
+import { normalizeHomeModules } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
 import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 import type { CardTitleField } from '@/types/amane';
@@ -45,7 +46,21 @@ export const AppearancePrefsPanel: React.FC = () => {
   } = useApp();
 
   const [dragField, setDragField] = useState<CardTitleField | null>(null);
-  const homeModules = cloudPrefs.home_modules?.length ? cloudPrefs.home_modules : DEFAULT_HOME_MODULES;
+  const enabledKeys = normalizeHomeModules(cloudPrefs.home_modules);
+  const homeModules = React.useMemo(() => {
+    const byKey = new Map(DEFAULT_HOME_MODULES.map((m) => [m.key, m]));
+    const ordered: Array<{ key: string; label: string; enabled: boolean }> = [];
+    for (const k of enabledKeys) {
+      const meta = byKey.get(k);
+      if (meta) ordered.push({ ...meta, enabled: true });
+    }
+    for (const m of DEFAULT_HOME_MODULES) {
+      if (!enabledKeys.includes(m.key)) {
+        ordered.push({ ...m, enabled: false });
+      }
+    }
+    return ordered;
+  }, [enabledKeys]);
 
   const toggleField = (field: CardTitleField) => {
     const exists = cardTitleFields.includes(field);
@@ -83,8 +98,15 @@ export const AppearancePrefsPanel: React.FC = () => {
   };
 
   const toggleHomeModule = (key: string) => {
-    const next = homeModules.map((m) => (m.key === key ? { ...m, enabled: !m.enabled } : m));
-    void updateCloudPrefs({ home_modules: next });
+    const isEnabled = enabledKeys.includes(key);
+    const nextKeys = isEnabled
+      ? enabledKeys.filter((k) => k !== key)
+      : [...enabledKeys, key];
+    if (nextKeys.length === 0) {
+      pushToast('首页至少保留 1 个展示模块', 'info');
+      return;
+    }
+    void updateCloudPrefs({ home_modules: nextKeys });
   };
 
   const moveHomeModule = (idx: number, dir: -1 | 1) => {
@@ -93,7 +115,10 @@ export const AppearancePrefsPanel: React.FC = () => {
     const next = [...homeModules];
     const [item] = next.splice(idx, 1);
     next.splice(target, 0, item);
-    void updateCloudPrefs({ home_modules: next });
+    const nextKeys = next.filter((m) => m.enabled).map((m) => m.key);
+    if (nextKeys.length > 0) {
+      void updateCloudPrefs({ home_modules: nextKeys });
+    }
   };
 
   return (

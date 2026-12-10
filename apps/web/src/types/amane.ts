@@ -134,10 +134,11 @@ export type CardTitleField =
 
 export interface CloudUserPreferences {
   theme_key: string;
+  theme?: string;
   card_title_fields: CardTitleField[];
   grid_columns: number;
   still_columns: number;
-  home_modules?: Array<{ key: string; label?: string; enabled: boolean }>;
+  home_modules?: string[];
   [k: string]: unknown;
 }
 

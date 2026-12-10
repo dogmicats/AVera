@@ -12,9 +12,11 @@ import {
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { fetchHome, fetchPlotTags } from '@/api/client';
+import { normalizeHomeModules } from '@/api/averaV1';
 import { formatTime } from '@/adapters/player';
 import {
   AmbientBackdrop,
+  EmptyGlassState,
   GlassCapsule,
   PrimaryCta,
   SectionHeader,
@@ -26,20 +28,17 @@ import { useApp } from '@/state/appStore';
 
 export const HomePage: React.FC = () => {
   const navigate = useNavigate();
-  const { cardTitleFields, cloudPrefs } = useApp();
+  const { cardTitleFields, cloudPrefs, authUser } = useApp();
   const [heroIdx, setHeroIdx] = useState(0);
   const [deckTab, setDeckTab] = useState<'recommend' | 'plot'>('recommend');
   const [reasonsOpen, setReasonsOpen] = useState(false);
 
-  const orderedModules = React.useMemo(() => {
-    const def = ['hero', 'continue', 'libraries', 'recommend', 'rows'];
-    const custom = cloudPrefs.home_modules;
-    if (!Array.isArray(custom) || custom.length === 0) return def;
-    const enabled = custom.filter((m) => m.enabled).map((m) => m.key);
-    return enabled;
-  }, [cloudPrefs.home_modules]);
+  const orderedModules = React.useMemo(
+    () => normalizeHomeModules(cloudPrefs.home_modules),
+    [cloudPrefs.home_modules],
+  );
 
-  const { data: home, isLoading, refetch, isFetching } = useQuery({
+  const { data: home, isLoading, isError, refetch, isFetching } = useQuery({
     queryKey: ['home'],
     queryFn: () => fetchHome(false),
   });
@@ -390,6 +389,29 @@ export const HomePage: React.FC = () => {
     ),
   };
 
+  if (isError && !home) {
+    return (
+      <div className="py-12">
+        <EmptyGlassState
+          title="首页内容暂时加载失败"
+          desc="请检查与 AVera 服务器的连接状态后点击重试"
+          action={
+            <PrimaryCta size="sm" onClick={() => void refetch()}>
+              重新加载首页
+            </PrimaryCta>
+          }
+        />
+      </div>
+    );
+  }
+
+  const hasAnyHomeContent =
+    Boolean(activeHero) ||
+    (home?.continue?.length ?? 0) > 0 ||
+    (home?.libraries?.length ?? 0) > 0 ||
+    (home?.recommend?.length ?? 0) > 0 ||
+    (home?.rows?.length ?? 0) > 0;
+
   return (
     <div className="relative space-y-10 pb-8">
       {/* Dynamic Ambient Glass 随当前 Hero 主色 450ms 平滑着色 */}
@@ -398,10 +420,32 @@ export const HomePage: React.FC = () => {
         secondary={activeHero?.palette?.secondary}
       />
 
-      {/* 按用户在「外观与标题模板」中编排的顺序渲染首页模块 */}
-      {orderedModules.map((key) => (
-        <React.Fragment key={key}>{sections[key] || null}</React.Fragment>
-      ))}
+      {!isLoading && !hasAnyHomeContent ? (
+        <EmptyGlassState
+          title="片库还没有内容"
+          desc={
+            authUser?.role === 'admin'
+              ? '前往管理工作台接入本地/网盘片库，或一键从旧版 Amane 无痛搬家，首页将自动生成推荐与横幅'
+              : '请联系管理员为当前账号分配可见片库，或等待片库扫描完成'
+          }
+          action={
+            authUser?.role === 'admin' ? (
+              <PrimaryCta size="sm" onClick={() => navigate('/admin?tab=library')}>
+                前往接入片库
+              </PrimaryCta>
+            ) : (
+              <GlassCapsule size="sm" onClick={() => void refetch()}>
+                刷新首页
+              </GlassCapsule>
+            )
+          }
+        />
+      ) : (
+        /* 按用户在「外观与标题模板」中编排的顺序渲染首页模块 */
+        orderedModules.map((key) => (
+          <React.Fragment key={key}>{sections[key] || null}</React.Fragment>
+        ))
+      )}
 
       {/* 今日推荐理由完整列表弹窗（对照鸿蒙 ReasonsPage） */}
       {reasonsOpen ? (
