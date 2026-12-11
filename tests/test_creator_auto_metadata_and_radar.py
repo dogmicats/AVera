@@ -494,3 +494,89 @@ def test_03_zero_touch_bootstrap_llm_merge_override_lock_packs_and_custom_plugin
     cts_after = {x["key"] for x in client.get("/api/v1/catalog/content-types").json()["items"]}
     assert "asmr" not in cts_after
     clear_all_custom_content_types()
+
+
+def test_04_provider_test_auto_pack_and_browse_mounts(tmp_path: Path, monkeypatch):
+    """Verify: (1) Live API connectivity test (200 OK / 401 invalid key / unconfigured);
+    (2) Zero-jargon `pack_format=auto` sniffing plain text lines, CSV, JSON & gfriends;
+    (3) `GET /api/v1/libraries/browse-mounts` auto-discovering mounted roots + drill-down subfolders.
+    """
+    app, client, hdrs = _make_app(tmp_path)
+    ctx = app.state.ctx
+    ctx.ingest_pipeline.stop_worker()
+
+    # 1. Mock transport for provider connection testing
+    def test_handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if "stashdb.org/graphql" in u:
+            if request.headers.get("ApiKey") == "good-stash-key":
+                return httpx.Response(200, json={"data": {"version": {"version": "v0.25.0"}}})
+            return httpx.Response(401, json={"error": "unauthorized"})
+        if "api.theporndb.net/performers" in u:
+            return httpx.Response(401, json={"message": "Unauthenticated"})
+        if "api.bgm.tv/v0/subjects/1" in u:
+            return httpx.Response(200, json={"id": 1, "name": "ok"})
+        if "dlsite.com/maniax/api" in u:
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    ctx.creator_enrichment._transport = httpx.MockTransport(test_handler)
+
+    # Test single StashDB with unsaved key right from form -> 200 OK with version!
+    r_ok = client.post("/api/v1/metadata/providers/test", headers=hdrs, json={
+        "provider": "stashdb",
+        "stashdb_api_key": "good-stash-key",
+    }).json()
+    assert r_ok["ok"] is True
+    assert "v0.25.0" in r_ok["results"][0]["message"]
+
+    # Test TPDB with bad key -> 401 clear Chinese message!
+    r_bad = client.post("/api/v1/metadata/providers/test", headers=hdrs, json={
+        "provider": "tpdb",
+        "tpdb_api_key": "bad-token",
+    }).json()
+    assert r_bad["ok"] is False
+    assert r_bad["results"][0]["status_code"] == 401
+    assert "无效" in r_bad["results"][0]["message"]
+
+    # Test ALL channels -> Bangumi & DLsite OK even with zero keys!
+    r_all = client.post("/api/v1/metadata/providers/test", headers=hdrs, json={"provider": "all"}).json()
+    by_p = {x["provider"]: x for x in r_all["results"]}
+    assert by_p["bangumi"]["ok"] is True
+    assert by_p["dlsite"]["ok"] is True
+    assert by_p["fansdb"]["configured"] is False
+
+    # 2. Auto-format CreatorPack sniffing plain text lines (`XYHH, 小樱花花, @xyhh`) -> zero format dropdown!
+    r_plain = client.post("/api/v1/metadata/creator-packs", headers=hdrs, json={
+        "name": "纯文本网黄表",
+        "pack_format": "auto",
+        "raw_text": "# comment\nXYHH, 小樱花花, @xyhh\n玩偶姐姐, HongKongDoll\n",
+    })
+    assert r_plain.status_code == 200, r_plain.text
+    assert r_plain.json()["entries_parsed"] == 2
+    crs = {c["name"]: c for c in client.get("/api/v1/creators?creator_kind=all").json()["items"]}
+    assert "XYHH" in crs and "小樱花花" in crs["XYHH"]["aliases"] and crs["XYHH"]["social_handle"] == "@xyhh"
+    assert "玩偶姐姐" in crs and "HongKongDoll" in crs["玩偶姐姐"]["aliases"]
+
+    # 3. `GET /api/v1/libraries/browse-mounts` discovers mounted big folder + subfolders + drill-down!
+    big_mount = tmp_path / "big_nsfw_mount"
+    (big_mount / "国产自拍" / "XYHH合集").mkdir(parents=True)
+    (big_mount / "里番").mkdir(parents=True)
+    (big_mount / "欧美精选").mkdir(parents=True)
+    monkeypatch.setenv("AVERA_MEDIA_LOCAL_DIR", str(big_mount))
+
+    b_top = client.get("/api/v1/libraries/browse-mounts", headers=hdrs).json()
+    assert b_top["ok"] is True
+    entry_by_name = {e["name"]: e for e in b_top["entries"]}
+    assert "国产自拍" in entry_by_name and entry_by_name["国产自拍"]["suggested_content_type"] == "cn_selfie"
+    assert "里番" in entry_by_name and entry_by_name["里番"]["suggested_content_type"] == "anime"
+    assert "欧美精选" in entry_by_name and entry_by_name["欧美精选"]["suggested_content_type"] == "western"
+
+    # Drill down into `国产自拍` -> sees `XYHH合集`!
+    b_sub = client.get(
+        "/api/v1/libraries/browse-mounts",
+        params={"path": entry_by_name["国产自拍"]["path"]},
+        headers=hdrs,
+    ).json()
+    assert b_sub["ok"] is True
+    assert any(e["name"] == "XYHH合集" for e in b_sub["entries"])

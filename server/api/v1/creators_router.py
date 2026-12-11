@@ -99,10 +99,23 @@ class MetadataProvidersPatchPayload(BaseModel):
     auto_yunet_avatar: bool | None = None
 
 
+class MetadataProvidersTestPayload(BaseModel):
+    provider: str = Field(default="all", pattern="^(all|stashdb|fansdb|custom_stashbox|tpdb|bangumi|dlsite)$")
+    stashdb_url: str | None = None
+    stashdb_api_key: str | None = None
+    fansdb_url: str | None = None
+    fansdb_api_key: str | None = None
+    custom_stashbox_url: str | None = None
+    custom_stashbox_api_key: str | None = None
+    tpdb_url: str | None = None
+    tpdb_api_key: str | None = None
+    bangumi_token: str | None = None
+
+
 class CreatorPackImportPayload(BaseModel):
     pack_id: str = ""
     name: str = Field(..., min_length=1, max_length=80)
-    pack_format: str = Field(default="avera_v1", pattern="^(avera_v1|stash_json|gfriends|csv)$")
+    pack_format: str = Field(default="auto", pattern="^(auto|avera_v1|stash_json|gfriends|csv|plain_lines)$")
     source_url: str = ""
     raw_text: str = ""
     retroactive_claim: bool = True
@@ -319,6 +332,17 @@ def build_creators_router() -> APIRouter:
         patch = {k: v for k, v in payload.model_dump().items() if v is not None}
         cfg = ctx.metadata_providers_cfg.update_config(patch)
         return {"ok": True, "config": cfg}
+
+    @router.post("/metadata/providers/test")
+    def test_metadata_providers_api(
+        payload: MetadataProvidersTestPayload | None = None,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Test live connectivity & API key validity for one or all open metadata providers."""
+        body = payload or MetadataProvidersTestPayload()
+        ov = {k: v for k, v in body.model_dump().items() if k != "provider" and v is not None}
+        return ctx.creator_enrichment.test_provider(provider=body.provider, overrides=ov)
 
     @router.get("/metadata/creator-packs")
     def list_creator_packs(

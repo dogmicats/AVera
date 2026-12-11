@@ -3,9 +3,14 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-11 10:52
+## [0.3.5-m3.5.1] - 2026-12-11 16:52
 
-> 影响前序版本：① 底层媒体底盘升级至 `catalog.db` V5（幂等扩展 `actors` 的 `locked_fields_json`/`profile_source`/`external_ids_json`/`tags_json`/`confidence` 及 `catalog_items` 的 `external_ids_json`/`series_title`/`episode_sort_num`，新增 `creator_packs` 与 `creator_blocklist` 表），实现 **非 JAV「零手填」全自动元数据与创作者建档引擎**；② 原生接入 **Stash-Box 联邦协议（StashDB / FansDB / 自定义端点）+ ThePornDB + 免密钥 Bangumi / DLsite + 离线国产厂牌前缀百科 + 可订阅社区词典包（AVera JSON / Stash 导出 / gfriends 头像索引 / CSV）**，配合「本地多信号自动建档 + 可选 LLM 批量异名归一 + YuNet 神经人脸自动裁 1:1 头像」；「按创作者」页面默认隐藏手动填表，点开卡片即可就地微调并永久锁定、一键合并分裂创作者、一键拉黑误建噪声词；③ 统一追更雷达升级为 **JAV + 欧美 + 海外网黄三合一发片雷达**：关注欧美演员或网黄后自动从 StashDB/FansDB/TPDB 拉取精确发片日历（日期 + 厂牌 + 片名 + 磁力检索词），自动跨源去重、折叠欧美合集/BTS/预告噪音、对比本地已拥有作品并送入订阅池，本地同场景多清晰度文件亦自动元数据合并降重；④ 专为 **NSFW 国产 AI 漫剧（`comic_3d`）与里番** 升级中文数字/括号/合集范围数值分集解析与片库 **「📚 系列折叠模式」**（多集连载收拢为 1 张带追剧进度的系列卡，分集按真实数值排序且合集单独标注，工作室自动归入创作者墙）；⑤ 插件宿主新增 `api.register_content_type(spec)` 槽位（附 `custom_category_asmr` 30 行示例插件并同步至 MCP SDK 规范），允许用户与外部 AI 自由扩展自定义大类并动态渲染至建库卡片、分类器与筛选胶囊。
+> 影响前序版本：① 「接入目录」新增**已挂载大目录自动发现与逐层下钻下拉菜单**（`GET /api/v1/libraries/browse-mounts`，浅层 `os.scandir` 零网盘风控），选好子目录自动填路径、建议库名并自动高亮推荐大类；② 「刮削 → 开放元数据源」为 StashDB / FansDB / ThePornDB / 自定义 Stash-Box / Bangumi / DLsite 补齐实时 **「🔌 测试」与「⚡ 测试全部 API 连接」** 按钮（`POST /api/v1/metadata/providers/test`，支持直接测试输入框内尚未保存的密钥并返回耗时与明确中文报错）；③ 彻底简化「社区创作者词典包 & 头像索引」界面——移除晦涩的 4 格式工程下拉框，后端改为 `pack_format="auto"` 自动嗅探 JSON / gfriends / CSV / 纯文本每行格式，前端改为「🖼️ 一键接入 gfriends 开源演员高清头像库」+「📂 上传本地名单文件（自动识别格式）」两枚直觉按钮；④ 既有 Schema V5（零手填创作者引擎、欧美追更雷达跨源降重、AI 漫剧系列折叠与插件自定义大类）全量生效。
+
+### Added & Fixed (已挂载大目录浏览下拉、开放元数据 API 实时连通测试、创作者词典零理解成本重做)
+- **已挂载媒体大目录只读浏览 (`server/api/v1/router.py`, `apps/web/{index.html,app.js}`)**: 新增 `GET /api/v1/libraries/browse-mounts` 自动探测 `/media`、`/media2`、环境变量与现有本地库父目录并列出子目录（附网盘标识与 `suggested_content_type` 推荐），前端新增下拉菜单 + 「进入下级 ↘ / ↖ 返回全部大目录」浏览，告别盲填容器路径。
+- **开放元数据 API 实时测试 (`server/domains/creator_enrichment.py`, `server/api/v1/creators_router.py`, `apps/web/{index.html,app.js}`)**: 新增 `AutoCreatorBootstrapService.test_provider()` 与 `POST /api/v1/metadata/providers/test`，支持对 StashDB / FansDB / Custom Stash-Box / ThePornDB / Bangumi / DLsite 做实时代理连通与密钥校验并返回毫秒耗时及 401/超时人话诊断。
+- **零门槛头像库与名单自动识别导入 (`server/domains/creator_enrichment.py`, `apps/web/{index.html,app.js}`)**: `CreatorPackManager` 新增 `pack_format="auto"`（自动识别 JSON / gfriends `Filetree.json` / CSV / 纯文本每行 `艺名,别名,@账号`），前端改为「一键接入 gfriends 头像库」+「上传本地文件自动识别」并折叠高级手工区；补齐 `test_04_provider_test_auto_pack_and_browse_mounts` 并同步 OpenAPI。
 
 ### Added & Fixed (非 JAV「零手填」全自动元数据引擎、欧美追更雷达降重、国产 AI 漫剧系列折叠与插件自定义大类)
 - **Schema V5、中文 AI 漫剧深度分集解析与插件自定义大类 (`server/db/{schema,connection}.py`, `server/media/classifier.py`, `server/plugins/manager.py`, `server/mcp/server.py`, `plugins-examples/custom_category_asmr/`)**：

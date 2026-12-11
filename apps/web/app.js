@@ -182,8 +182,13 @@
     $("lib-user-wrap").classList.toggle("hidden", !meta.needsEmby);
     const modeWrap = $("lib-emby-mode-wrap");
     const extraWrap = $("lib-emby-extra");
+    const mountWrap = $("lib-mount-wrap");
     if (modeWrap) modeWrap.classList.toggle("hidden", !meta.needsEmby);
     if (extraWrap) extraWrap.classList.toggle("hidden", !meta.needsEmby);
+    if (mountWrap) mountWrap.classList.toggle("hidden", meta.needsEmby);
+    if (!meta.needsEmby && typeof loadMountedDirsDropdown === "function") {
+      loadMountedDirsDropdown("");
+    }
   }
 
   function showSignedIn(user) {
@@ -1144,6 +1149,103 @@
   let cachedLibraries = [];
   let activeLibraryKey = "";
   let activeLibraryName = "";
+
+  let cachedMountEntries = [];
+  let currentMountBrowsePath = "";
+
+  async function loadMountedDirsDropdown(drillPath) {
+    const sel = $("lib-mount-select");
+    const upBtn = $("btn-lib-mount-up");
+    const hint = $("lib-mount-hint");
+    if (!sel) return;
+    currentMountBrowsePath = String(drillPath || "");
+    if (upBtn) upBtn.classList.toggle("hidden", !currentMountBrowsePath);
+    sel.textContent = "";
+    const loadingOpt = document.createElement("option");
+    loadingOpt.value = "";
+    loadingOpt.textContent = "正在读取已挂载目录…";
+    sel.appendChild(loadingOpt);
+    try {
+      const qs = currentMountBrowsePath ? `?path=${encodeURIComponent(currentMountBrowsePath)}` : "";
+      const res = await api(`/libraries/browse-mounts${qs}`);
+      const entries = (res && res.entries) || [];
+      cachedMountEntries = entries;
+      sel.textContent = "";
+      const ph = document.createElement("option");
+      ph.value = "";
+      ph.textContent = currentMountBrowsePath
+        ? `当前目录：${currentMountBrowsePath}（共 ${entries.length} 个子文件夹，点此挑选…）`
+        : entries.length
+          ? `📂 点此直接挑选已挂载的大目录或子文件夹（发现 ${entries.length} 项）…`
+          : "未自动检测到 /media 挂载点（可在下方直接手动输入路径）";
+      sel.appendChild(ph);
+
+      const ctNames = {
+        jav: "🇯🇵 JAV",
+        fc2: "📹 FC2",
+        anime: "🎨 里番",
+        cn: "🎬 国产厂牌",
+        cn_selfie: "🔥 国产自拍/网黄",
+        western: "🌍 欧美",
+        comic_3d: "🧊 3D/AI漫剧",
+        clip: "📱 小视频",
+      };
+      for (const e of entries) {
+        const opt = document.createElement("option");
+        opt.value = e.path;
+        const prefix = e.is_root ? (e.is_cloud_hint ? "☁️ [挂载根] " : "💾 [挂载根] ") : (e.is_cloud_hint ? "  └ ☁️ " : "  └ 📁 ");
+        const ctHint = e.suggested_content_type && ctNames[e.suggested_content_type] ? ` · 推荐:${ctNames[e.suggested_content_type]}` : "";
+        opt.textContent = `${prefix}${e.path}${ctHint}`;
+        sel.appendChild(opt);
+      }
+      if (hint) {
+        hint.textContent = currentMountBrowsePath
+          ? `已进入 ${currentMountBrowsePath}，可继续选中子目录点「进入下级 ↘」或点「↖ 返回全部大目录」。`
+          : entries.length
+            ? "直接从下拉菜单挑子文件夹即可自动填路径、库名并推荐大类；想看更深一层可点「进入下级 ↘」。"
+            : "当前未检测到默认挂载目录，你仍可在下方输入框手动填写任何已挂载路径。";
+      }
+    } catch (err) {
+      sel.textContent = "";
+      const eo = document.createElement("option");
+      eo.value = "";
+      eo.textContent = `读取目录失败（可手动填写下方路径）：${err.message}`;
+      sel.appendChild(eo);
+    }
+  }
+
+  if ($("lib-mount-select")) {
+    $("lib-mount-select").addEventListener("change", () => {
+      const val = $("lib-mount-select").value;
+      if (!val) return;
+      $("lib-root").value = val;
+      const hit = cachedMountEntries.find((x) => x.path === val);
+      if (hit) {
+        if (!$("lib-name").value.trim()) {
+          $("lib-name").value = hit.name || val.split("/").filter(Boolean).pop() || "";
+        }
+        if (hit.suggested_content_type && $("lib-default-ctype") && !$("lib-default-ctype").value) {
+          selectLibCategoryCard(hit.suggested_content_type);
+        }
+      }
+    });
+  }
+  if ($("btn-lib-mount-drill")) {
+    $("btn-lib-mount-drill").addEventListener("click", () => {
+      const target = ($("lib-mount-select") && $("lib-mount-select").value) || ($("lib-root") && $("lib-root").value.trim()) || "";
+      if (!target) {
+        setStatus("lib-msg", "请先在下拉菜单里选一个文件夹，再点「进入下级」。", true);
+        return;
+      }
+      loadMountedDirsDropdown(target);
+    });
+  }
+  if ($("btn-lib-mount-up")) {
+    $("btn-lib-mount-up").addEventListener("click", () => loadMountedDirsDropdown(""));
+  }
+  if ($("btn-lib-mount-refresh")) {
+    $("btn-lib-mount-refresh").addEventListener("click", () => loadMountedDirsDropdown(currentMountBrowsePath));
+  }
 
   function openLibraryEditor(lib) {
     editingLibraryKey = lib ? String(lib.library_key || "") : "";
@@ -5567,23 +5669,132 @@
     });
   }
 
+  async function runMetadataProviderTest(providerKey, triggerBtn) {
+    const outWrap = $("mp-test-results");
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn._origText = triggerBtn.textContent;
+      triggerBtn.textContent = "测试中…";
+    }
+    setStatus("mp-msg", "正在通过代理通道实时连通性测试，请稍候…", false);
+    try {
+      const res = await api("/metadata/providers/test", {
+        method: "POST",
+        body: JSON.stringify({
+          provider: providerKey || "all",
+          stashdb_api_key: $("mp-stashdb-key") ? $("mp-stashdb-key").value.trim() : "",
+          fansdb_api_key: $("mp-fansdb-key") ? $("mp-fansdb-key").value.trim() : "",
+          tpdb_api_key: $("mp-tpdb-key") ? $("mp-tpdb-key").value.trim() : "",
+          custom_stashbox_url: $("mp-custom-sb-url") ? $("mp-custom-sb-url").value.trim() : "",
+        }),
+      });
+      const results = (res && res.results) || [];
+      if (outWrap) {
+        outWrap.textContent = "";
+        outWrap.classList.toggle("hidden", !results.length);
+        for (const r of results) {
+          const row = document.createElement("div");
+          row.className = "triage-item";
+          const icon = r.ok ? "✅" : r.configured === false ? "⚪" : "❌";
+          row.innerHTML = `<div><strong>${icon} ${r.label || r.provider}</strong><div class="dim" style="font-size:12px;">${r.message || ""}</div></div>`;
+          outWrap.appendChild(row);
+        }
+      }
+      const okN = results.filter((x) => x.ok).length;
+      setStatus(
+        "mp-msg",
+        results.length === 1
+          ? `${results[0].ok ? "✓" : "✕"} ${results[0].label}：${results[0].message}`
+          : `测试完成：${okN} / ${results.length} 个通道已连通（明细见下方）。`,
+        results.length === 1 ? !results[0].ok : okN === 0
+      );
+    } catch (err) {
+      setStatus("mp-msg", `测试失败：${err.message}`, true);
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = triggerBtn._origText || "🔌 测试";
+      }
+    }
+  }
+
+  document.querySelectorAll(".btn-mp-test-one").forEach((btn) => {
+    btn.addEventListener("click", () => runMetadataProviderTest(btn.dataset.provider || "all", btn));
+  });
+  if ($("btn-mp-test-all")) {
+    $("btn-mp-test-all").addEventListener("click", () => runMetadataProviderTest("all", $("btn-mp-test-all")));
+  }
+
+  if ($("btn-cp-gfriends-preset")) {
+    $("btn-cp-gfriends-preset").addEventListener("click", async () => {
+      const btn = $("btn-cp-gfriends-preset");
+      btn.disabled = true;
+      setStatus("cp-msg", "正在拉取开源 gfriends 演员高清头像索引并匹配现有演员…", false);
+      try {
+        const res = await api("/metadata/creator-packs", {
+          method: "POST",
+          body: JSON.stringify({
+            pack_id: "gfriends_official",
+            name: "gfriends 开源演员高清头像库",
+            pack_format: "gfriends",
+            source_url: "https://raw.githubusercontent.com/gfriends/gfriends/master/Filetree.json",
+            retroactive_claim: false,
+          }),
+        });
+        setStatus("cp-msg", `✓ 已同步 gfriends 头像索引：扫描 ${res.entries_parsed || 0} 条 · 为你库里补全了 ${res.applied || 0} 位演员高清头像！`, false);
+        loadMetadataProvidersAndPacks();
+      } catch (err) {
+        setStatus("cp-msg", `拉取失败（请确认「网络与代理」已配好代理）：${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  if ($("btn-cp-file-trigger") && $("cp-file-input")) {
+    $("btn-cp-file-trigger").addEventListener("click", () => $("cp-file-input").click());
+    $("cp-file-input").addEventListener("change", async (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      if (!file) return;
+      setStatus("cp-msg", `正在自动识别「${file.name}」并导入匹配…`, false);
+      try {
+        const txt = await file.text();
+        const nm = file.name.replace(/\.[^.]+$/, "") || "本地导入名单";
+        const res = await api("/metadata/creator-packs", {
+          method: "POST",
+          body: JSON.stringify({
+            name: nm,
+            pack_format: "auto",
+            raw_text: txt,
+            retroactive_claim: true,
+          }),
+        });
+        setStatus("cp-msg", `✓ 已导入「${nm}」：自动识别 ${res.entries_parsed || 0} 条 · 补全 ${res.applied || 0} 位 · 认领 ${res.claimed_items || 0} 部影片！`, false);
+        loadMetadataProvidersAndPacks();
+      } catch (err) {
+        setStatus("cp-msg", `导入失败：${err.message}`, true);
+      } finally {
+        $("cp-file-input").value = "";
+      }
+    });
+  }
+
   if ($("btn-cp-import")) {
     $("btn-cp-import").addEventListener("click", async () => {
-      const name = $("cp-name").value.trim();
-      const pack_format = $("cp-format").value;
+      const name = ($("cp-name").value || "").trim() || "手动导入名单";
       const source_url = $("cp-url").value.trim();
       const raw_text = $("cp-raw").value.trim();
-      if (!name || (!source_url && !raw_text)) {
-        setStatus("cp-msg", "请填写词典名称，并提供订阅链接或粘贴词典内容。", true);
+      if (!source_url && !raw_text) {
+        setStatus("cp-msg", "请填写远程订阅链接，或直接粘贴名单内容。", true);
         return;
       }
       try {
         const res = await api("/metadata/creator-packs", {
           method: "POST",
-          body: JSON.stringify({ name, pack_format, source_url, raw_text, retroactive_claim: true }),
+          body: JSON.stringify({ name, pack_format: "auto", source_url, raw_text, retroactive_claim: true }),
         });
         $("cp-raw").value = "";
-        setStatus("cp-msg", `✓ 已导入「${name}」：解析 ${res.entries_parsed || 0} 条 · 补全 ${res.applied || 0} 位 · 认领 ${res.claimed_items || 0} 部影片！`, false);
+        setStatus("cp-msg", `✓ 已导入「${name}」：自动识别 ${res.entries_parsed || 0} 条 · 补全 ${res.applied || 0} 位 · 认领 ${res.claimed_items || 0} 部影片！`, false);
         loadMetadataProvidersAndPacks();
       } catch (err) {
         setStatus("cp-msg", err.message, true);

@@ -853,6 +853,121 @@ def build_v1_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=f"无法读取目录：{exc}") from exc
         return {"ok": True, "root_path": canonical_source_path(str(root)), "subfolders": subfolders}
 
+    @router.get("/libraries/browse-mounts")
+    def browse_mounted_media_dirs(
+        path: str = Query(default="", description="Optional directory to drill down into; empty lists all detected mounted roots + their 1st-level subfolders"),
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Auto-discover mounted media roots (`/media`, `/media2`, existing library roots) & immediate subfolders.
+
+        Strictly read-only shallow `os.scandir` (zero recursion into cloud mounts to prevent bans!).
+        """
+        import os as _os
+        from server.media.classifier import infer_dir_default_content_type
+        from server.providers.local_dir import IGNORED_SUBDIR_NAMES
+
+        def _list_children(dir_p: Path, limit: int = 80) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            try:
+                with _os.scandir(dir_p) as it:
+                    for entry in sorted(it, key=lambda e: e.name.lower()):
+                        try:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        nm = entry.name
+                        if nm.startswith((".", "@", "#")) or nm.lower() in IGNORED_SUBDIR_NAMES:
+                            continue
+                        ep = canonical_source_path(entry.path)
+                        out.append({
+                            "name": nm,
+                            "path": ep,
+                            "parent": canonical_source_path(str(dir_p)),
+                            "is_cloud_hint": bool(looks_like_cloud_mount(nm, ep)),
+                            "suggested_content_type": infer_dir_default_content_type(nm, ep),
+                        })
+                        if len(out) >= limit:
+                            break
+            except OSError:
+                return []
+            return out
+
+        req_path = (path or "").strip()
+        if req_path:
+            target = Path(canonical_source_path(req_path))
+            if not target.is_dir():
+                return {"ok": True, "current_path": canonical_source_path(req_path), "parent_path": "", "roots": [], "entries": []}
+            norm_cur = canonical_source_path(str(target))
+            par = canonical_source_path(str(target.parent)) if target.parent != target else ""
+            return {
+                "ok": True,
+                "current_path": norm_cur,
+                "parent_path": par,
+                "roots": [],
+                "entries": _list_children(target),
+            }
+
+        # Auto-discover mounted roots: standard Docker media mount points + existing local library roots/parents
+        cand_roots: list[str] = []
+        for env_k in ("AVERA_MEDIA_LOCAL_DIR", "AVERA_MEDIA_CLOUD_DIR", "AVERA_MEDIA_ROOT"):
+            ev = (_os.environ.get(env_k) or "").strip()
+            if ev:
+                cand_roots.append(ev)
+        for std in ("/media", "/media2", "/media3", "/movies", "/videos"):
+            cand_roots.append(std)
+        with ctx.db.catalog_db() as cconn:
+            for lr in cconn.execute("SELECT provider, root_path FROM libraries WHERE provider IN ('local', 'strm')").fetchall():
+                rp = str(lr["root_path"] or "").strip()
+                if rp:
+                    p_obj = Path(rp)
+                    # Add parent root (e.g. `/media` when a library is `/media/JAV`) so siblings are immediately browsable!
+                    if p_obj.parent != p_obj and str(p_obj.parent) not in ("/", "\\"):
+                        cand_roots.append(str(p_obj.parent))
+                    cand_roots.append(rp)
+
+        seen_roots: set[str] = set()
+        roots_out: list[dict[str, Any]] = []
+        flat_entries: list[dict[str, Any]] = []
+        seen_entries: set[str] = set()
+        for raw_r in cand_roots:
+            norm_r = canonical_source_path(raw_r)
+            if not norm_r or norm_r in seen_roots:
+                continue
+            p = Path(norm_r)
+            try:
+                if not p.is_dir():
+                    continue
+            except OSError:
+                continue
+            seen_roots.add(norm_r)
+            children = _list_children(p, limit=60)
+            is_cloud = bool(looks_like_cloud_mount(p.name, norm_r))
+            roots_out.append({
+                "name": p.name or norm_r,
+                "path": norm_r,
+                "is_cloud_hint": is_cloud,
+                "suggested_content_type": infer_dir_default_content_type(p.name, norm_r),
+                "child_count": len(children),
+            })
+            if norm_r not in seen_entries:
+                seen_entries.add(norm_r)
+                flat_entries.append({
+                    "name": p.name or norm_r,
+                    "path": norm_r,
+                    "parent": "",
+                    "is_root": True,
+                    "is_cloud_hint": is_cloud,
+                    "suggested_content_type": infer_dir_default_content_type(p.name, norm_r),
+                })
+            for ch in children:
+                if ch["path"] not in seen_entries:
+                    seen_entries.add(ch["path"])
+                    flat_entries.append({**ch, "is_root": False})
+
+        return {"ok": True, "current_path": "", "parent_path": "", "roots": roots_out, "entries": flat_entries}
+
     @router.post("/libraries")
     def register_library(
         payload: LibraryCreatePayload,

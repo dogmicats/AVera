@@ -498,6 +498,18 @@
           <p id="lib-provider-hint" class="field-hint" style="margin: 8px 0 12px;"></p>
 
           <div class="form-grid two-col">
+            <label id="lib-mount-wrap" class="span-2">
+              <span>📂 从已挂载的大目录里直接挑文件夹（免手敲路径，支持逐层下钻）</span>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:4px;">
+                <select id="lib-mount-select" class="glass-select" style="flex:1;min-width:240px;">
+                  <option value="">正在读取已挂载目录…</option>
+                </select>
+                <button type="button" id="btn-lib-mount-drill" class="glass-btn" title="展开所选文件夹里面的下一级子目录">进入下级 ↘</button>
+                <button type="button" id="btn-lib-mount-up" class="glass-btn hidden" title="回到上一级目录">↖ 返回全部大目录</button>
+                <button type="button" id="btn-lib-mount-refresh" class="glass-btn">刷新目录</button>
+              </div>
+              <span id="lib-mount-hint" class="field-hint">选好文件夹后会自动填入下方路径与推荐大类，也可手动微调。</span>
+            </label>
             <label>目录名称
               <input id="lib-name" type="text" placeholder="例如：国产自拍 / 推特网黄" />
             </label>
@@ -661,22 +673,34 @@
         </div>
 
         <details class="adv-box" style="margin-top: 18px;">
-          <summary>③ 非 JAV 开放元数据源（StashDB / FansDB / ThePornDB / Bangumi / DLsite）与社区创作者词典包</summary>
+          <summary>③ 非 JAV 开放元数据源（StashDB / FansDB / ThePornDB / Bangumi / DLsite）与省事补全工具</summary>
           <div class="dim" style="font-size: 12px; margin: 8px 0 10px;">
-            让欧美、OF/Fansly、里番、3D 漫剧与国产自拍也能像 JAV 一样自动出档案与追更。Bangumi 与 DLsite 免密钥开箱即用；StashDB / FansDB / ThePornDB 填入个人免费密钥即可启用指纹反查与欧美演员追更（密钥只写不回显）。
+            让欧美、OF/Fansly、里番、3D 漫剧与国产自拍也能像 JAV 一样自动出资料与追更。Bangumi 与 DLsite <strong>免密钥开箱即用</strong>；StashDB / FansDB / ThePornDB 填入个人免费密钥即可启用指纹反查与欧美演员追更（密钥只写不回显）。填完可直接点「🔌 测试」确认生效。
           </div>
           <div class="form-grid two-col" data-admin-only="1">
             <label>StashDB API 密钥（欧美厂牌 + 演员追更）
-              <input id="mp-stashdb-key" type="password" placeholder="在 stashdb.org 个人设置生成（留空保持不变）" />
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input id="mp-stashdb-key" type="password" placeholder="在 stashdb.org 个人设置生成（留空保持不变）" style="flex:1;" />
+                <button type="button" class="glass-btn btn-mp-test-one" data-provider="stashdb">🔌 测试</button>
+              </div>
             </label>
             <label>FansDB API 密钥（OnlyFans / Fansly / 独立创作者）
-              <input id="mp-fansdb-key" type="password" placeholder="在 fansdb.cc 个人设置生成（留空保持不变）" />
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input id="mp-fansdb-key" type="password" placeholder="在 fansdb.cc 个人设置生成（留空保持不变）" style="flex:1;" />
+                <button type="button" class="glass-btn btn-mp-test-one" data-provider="fansdb">🔌 测试</button>
+              </div>
             </label>
             <label>ThePornDB API 密钥（欧美 + 麻豆/91CM 补全）
-              <input id="mp-tpdb-key" type="password" placeholder="在 theporndb.net 生成 Bearer Token" />
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input id="mp-tpdb-key" type="password" placeholder="在 theporndb.net 生成 Bearer Token" style="flex:1;" />
+                <button type="button" class="glass-btn btn-mp-test-one" data-provider="tpdb">🔌 测试</button>
+              </div>
             </label>
             <label>自定义 Stash-Box 端点（可选）
-              <input id="mp-custom-sb-url" type="text" placeholder="https://your-stashbox/graphql" />
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input id="mp-custom-sb-url" type="text" placeholder="https://your-stashbox/graphql" style="flex:1;" />
+                <button type="button" class="glass-btn btn-mp-test-one" data-provider="custom_stashbox">🔌 测试</button>
+              </div>
             </label>
             <label class="toggle-chip"><input id="mp-bgm-on" type="checkbox" checked /> 启用 Bangumi 里番中文刮削（免密钥）</label>
             <label class="toggle-chip"><input id="mp-dlsite-on" type="checkbox" checked /> 启用 DLsite（RJ/VJ/BJ 漫剧与音声，免密钥）</label>
@@ -684,33 +708,38 @@
             <label class="toggle-chip"><input id="mp-auto-avatar" type="checkbox" checked /> 本地视频缺头像时自动截取清晰正脸头像</label>
           </div>
           <div class="row-actions tight" style="margin-top: 10px;" data-admin-only="1">
-            <button id="btn-mp-save" type="button" class="btn-primary avera-cta-primary">保存开放元数据源配置</button>
+            <button id="btn-mp-save" type="button" class="btn-primary avera-cta-primary">保存配置</button>
+            <button id="btn-mp-test-all" type="button" class="glass-btn">⚡ 测试全部 API 连接</button>
             <span id="mp-msg" class="status-msg"></span>
           </div>
+          <div id="mp-test-results" class="triage-list hidden" style="margin-top: 8px;"></div>
 
           <div class="sub-block" style="margin-top: 14px;" data-admin-only="1">
-            <div class="sub-title">社区创作者词典包 &amp; 头像索引（兼容 AVera JSON / Stash 导出 / gfriends / CSV）</div>
-            <div class="form-grid two-col">
-              <label>词典名称 <input id="cp-name" type="text" placeholder="例如：热门中文网黄别名表 / gfriends 头像索引" /></label>
-              <label>词典格式
-                <select id="cp-format" class="glass-select">
-                  <option value="avera_v1">AVera 标准词典 JSON</option>
-                  <option value="stash_json">Stash Performers 导出 JSON</option>
-                  <option value="gfriends">gfriends Filetree.json 头像索引</option>
-                  <option value="csv">CSV 名单（name,aliases,social_handle）</option>
-                </select>
-              </label>
-              <label class="span-2">远程订阅链接（可选，留空则直接导入下方粘贴文本）
-                <input id="cp-url" type="text" placeholder="https://raw.githubusercontent.com/.../pack.json" />
-              </label>
-              <label class="span-2">或直接粘贴词典 JSON / CSV 内容
-                <textarea id="cp-raw" rows="3" placeholder='[{"name":"XYHH","aliases":["小樱花花","@xyhh"],"platform":"twitter"}]'></textarea>
-              </label>
+            <div class="sub-title">📚 省事小工具：一键补演员高清头像 / 导入现成网黄名单</div>
+            <div class="dim" style="font-size: 12px; margin-bottom: 10px;">
+              不想自己找头像或挨个整理网黄别名？点一下即可接入开源演员头像库，或直接上传网上下载的名单文件（JSON / CSV / 纯文本全自动识别，不用选格式）。
             </div>
-            <div class="row-actions tight" style="margin-top: 8px;">
-              <button id="btn-cp-import" type="button" class="glass-btn">📥 导入 / 订阅并立即匹配</button>
+            <div class="row-actions tight" style="margin-bottom: 10px;">
+              <button id="btn-cp-gfriends-preset" type="button" class="glass-btn">🖼️ 一键接入 gfriends 开源演员头像库</button>
+              <button id="btn-cp-file-trigger" type="button" class="glass-btn">📂 上传本地名单文件（自动识别格式）</button>
+              <input id="cp-file-input" type="file" accept=".json,.csv,.txt" class="hidden" />
               <span id="cp-msg" class="status-msg"></span>
             </div>
+            <details class="adv-box" style="margin-top: 6px;">
+              <summary>高级：粘贴远程订阅链接或手动输入名单（每行写一个「艺名, 别名1, @账号」）</summary>
+              <div class="form-grid two-col" style="margin-top: 8px;">
+                <label>名单名称 <input id="cp-name" type="text" placeholder="例如：推特网黄别名表" /></label>
+                <label>远程订阅链接（可选，自动识别格式）
+                  <input id="cp-url" type="text" placeholder="粘贴 GitHub 原始 JSON / CSV 链接" />
+                </label>
+                <label class="span-2">或直接粘贴内容（支持纯文本每行一个、CSV 或 JSON，自动识别）
+                  <textarea id="cp-raw" rows="3" placeholder="XYHH, 小樱花花, @xyhh&#10;玩偶姐姐, HongKongDoll"></textarea>
+                </label>
+              </div>
+              <div class="row-actions tight" style="margin-top: 8px;">
+                <button id="btn-cp-import" type="button" class="btn-primary avera-cta-primary">📥 导入并立即匹配</button>
+              </div>
+            </details>
             <div id="cp-list" class="triage-list" style="margin-top: 8px;"></div>
           </div>
         </details>

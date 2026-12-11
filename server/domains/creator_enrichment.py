@@ -260,16 +260,54 @@ class CreatorPackManager:
             cur = cconn.execute("DELETE FROM creator_packs WHERE pack_id = ?", (pack_id.strip(),))
         return {"ok": True, "deleted": cur.rowcount}
 
-    def _parse_pack_entries(self, raw_text: str, *, pack_format: str = "avera_v1", source_url: str = "") -> list[dict[str, Any]]:
-        fmt = (pack_format or "avera_v1").strip().lower()
+    def _parse_pack_entries(self, raw_text: str, *, pack_format: str = "auto", source_url: str = "") -> list[dict[str, Any]]:
+        fmt = (pack_format or "auto").strip().lower()
+        txt = (raw_text or "").strip().lstrip("\ufeff")
+        if not txt:
+            return []
         entries: list[dict[str, Any]] = []
+
+        # Auto-sniff format so users NEVER have to understand JSON / CSV / Filetree differences!
+        if fmt == "auto":
+            if txt.startswith(("{", "[")):
+                fmt = "json_auto"
+            elif "," in txt.splitlines()[0] and any(
+                h in txt.splitlines()[0].lower() for h in ("name", "canonical", "alias", "handle", "艺名", "名称")
+            ):
+                fmt = "csv"
+            else:
+                fmt = "plain_lines"
+
+        if fmt == "plain_lines":
+            for line in txt.splitlines():
+                ln = line.strip()
+                if not ln or ln.startswith("#"):
+                    continue
+                parts = [p.strip() for p in re.split(r"[,，|\t;]+", ln) if p.strip()]
+                if not parts:
+                    continue
+                nm = parts[0]
+                als = parts[1:]
+                handle = next((a for a in als if a.startswith("@")), "")
+                entries.append({
+                    "name": nm,
+                    "aliases": [a for a in als if a.lower() != nm.lower()],
+                    "social_handle": handle,
+                    "platform": "twitter" if handle else "",
+                    "creator_kind": "cn_selfie",
+                    "avatar_url": "",
+                    "bio": "",
+                    "tags": [],
+                })
+            return entries
+
         if fmt == "csv":
-            reader = csv.DictReader(io.StringIO(raw_text))
+            reader = csv.DictReader(io.StringIO(txt))
             for row in reader:
-                nm = str(row.get("name") or row.get("canonical_name") or "").strip()
+                nm = str(row.get("name") or row.get("canonical_name") or row.get("艺名") or row.get("名称") or "").strip()
                 if not nm:
                     continue
-                als = [a.strip() for a in re.split(r"[|,，;]", str(row.get("aliases") or "")) if a.strip()]
+                als = [a.strip() for a in re.split(r"[|,，;]", str(row.get("aliases") or row.get("别名") or "")) if a.strip()]
                 entries.append({
                     "name": nm,
                     "aliases": als,
@@ -282,7 +320,7 @@ class CreatorPackManager:
                 })
             return entries
 
-        data = json.loads(raw_text)
+        data = json.loads(txt)
         # Format 1: gfriends `Filetree.json` -> { "Content": { "SourceFolder": { "ActorName.jpg": "AI-Fix-..." } } }
         if fmt == "gfriends" or (isinstance(data, dict) and isinstance(data.get("Content"), dict)):
             base_url = source_url.rsplit("/", 1)[0] if source_url else ""
@@ -1201,3 +1239,129 @@ class AutoCreatorBootstrapService:
                 dropped_n += 1
 
         return {"ok": True, "merged": merged_n, "dropped": dropped_n}
+
+    def test_provider(
+        self,
+        provider: str = "all",
+        *,
+        overrides: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Live connectivity & API key verification for StashDB / FansDB / Custom StashBox / TPDB / Bangumi / DLsite."""
+        import time as _time
+
+        raw_cfg = self.providers_cfg.get_raw_config()
+        ov = overrides or {}
+        for k, v in ov.items():
+            if v is not None and str(v).strip() not in ("", "****"):
+                raw_cfg[k] = v
+
+        def _http_kw(url: str, headers: dict[str, str], timeout: float = 8.0) -> dict[str, Any]:
+            kw: dict[str, Any] = {"timeout": timeout, "follow_redirects": True, "headers": headers}
+            if self._transport is not None:
+                kw["transport"] = self._transport
+            elif self.proxy_router is not None:
+                _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
+                if px:
+                    kw["proxy"] = px
+            return kw
+
+        def _test_stashbox(key_id: str, label: str, url: str, api_key: str) -> dict[str, Any]:
+            if not url:
+                return {"provider": key_id, "label": label, "ok": False, "configured": False, "message": "未填写接口地址"}
+            if not api_key:
+                return {"provider": key_id, "label": label, "ok": False, "configured": False, "message": "未填写 API 密钥"}
+            t0 = _time.perf_counter()
+            try:
+                kw = _http_kw(url, {"ApiKey": api_key, "Content-Type": "application/json", "User-Agent": "AVera-Metadata/1.0"})
+                with httpx.Client(**kw) as hc:
+                    resp = hc.post(url, json={"query": "{ version { version } }"})
+                ms = int((_time.perf_counter() - t0) * 1000)
+                if resp.status_code == 200:
+                    body = resp.json() if resp.content else {}
+                    if isinstance(body, dict) and body.get("errors") and not body.get("data"):
+                        err_msg = str((body["errors"][0] or {}).get("message") or "鉴权失败")
+                        return {"provider": key_id, "label": label, "ok": False, "configured": True, "status_code": 200, "latency_ms": ms, "message": f"密钥未通过验证：{err_msg}"}
+                    ver = str(((body.get("data") or {}).get("version") or {}).get("version") or "")
+                    return {"provider": key_id, "label": label, "ok": True, "configured": True, "status_code": 200, "latency_ms": ms, "message": f"连接正常 · 密钥有效{f' ({ver})' if ver else ''} · {ms}ms"}
+                if resp.status_code in (401, 403):
+                    return {"provider": key_id, "label": label, "ok": False, "configured": True, "status_code": resp.status_code, "latency_ms": ms, "message": f"HTTP {resp.status_code}：API 密钥无效或无权限，请核对后重试"}
+                return {"provider": key_id, "label": label, "ok": False, "configured": True, "status_code": resp.status_code, "latency_ms": ms, "message": f"服务端返回 HTTP {resp.status_code}"}
+            except Exception as exc:
+                ms = int((_time.perf_counter() - t0) * 1000)
+                return {"provider": key_id, "label": label, "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": f"无法连接（请检查「网络与代理」中的刮削代理）：{type(exc).__name__}"}
+
+        def _test_tpdb() -> dict[str, Any]:
+            url = (str(raw_cfg.get("tpdb_url") or TPDB_DEFAULT_BASE_URL).rstrip("/")) + "/performers?per_page=1"
+            api_key = str(raw_cfg.get("tpdb_api_key") or "").strip()
+            if not api_key:
+                return {"provider": "tpdb", "label": "ThePornDB", "ok": False, "configured": False, "message": "未填写 Bearer Token"}
+            t0 = _time.perf_counter()
+            try:
+                kw = _http_kw(url, {"Authorization": f"Bearer {api_key}", "Accept": "application/json", "User-Agent": "AVera-Metadata/1.0"})
+                with httpx.Client(**kw) as hc:
+                    resp = hc.get(url)
+                ms = int((_time.perf_counter() - t0) * 1000)
+                if resp.status_code == 200:
+                    return {"provider": "tpdb", "label": "ThePornDB", "ok": True, "configured": True, "status_code": 200, "latency_ms": ms, "message": f"连接正常 · Token 有效 · {ms}ms"}
+                if resp.status_code in (401, 403):
+                    return {"provider": "tpdb", "label": "ThePornDB", "ok": False, "configured": True, "status_code": resp.status_code, "latency_ms": ms, "message": f"HTTP {resp.status_code}：Bearer Token 无效，请在 theporndb.net 重新复制"}
+                return {"provider": "tpdb", "label": "ThePornDB", "ok": False, "configured": True, "status_code": resp.status_code, "latency_ms": ms, "message": f"服务端返回 HTTP {resp.status_code}"}
+            except Exception as exc:
+                ms = int((_time.perf_counter() - t0) * 1000)
+                return {"provider": "tpdb", "label": "ThePornDB", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": f"无法连接（请检查刮削代理）：{type(exc).__name__}"}
+
+        def _test_bangumi() -> dict[str, Any]:
+            url = "https://api.bgm.tv/v0/subjects/1"
+            tok = str(raw_cfg.get("bangumi_token") or "").strip()
+            hdrs = {"User-Agent": "AVera/1.0 (https://github.com/dogmicats/AVera)", "Accept": "application/json"}
+            if tok:
+                hdrs["Authorization"] = f"Bearer {tok}"
+            t0 = _time.perf_counter()
+            try:
+                with httpx.Client(**_http_kw(url, hdrs)) as hc:
+                    resp = hc.get(url)
+                ms = int((_time.perf_counter() - t0) * 1000)
+                if resp.status_code == 200:
+                    return {"provider": "bangumi", "label": "Bangumi (里番免密钥)", "ok": True, "configured": True, "status_code": 200, "latency_ms": ms, "message": f"连接正常 · 免密钥可用 · {ms}ms"}
+                return {"provider": "bangumi", "label": "Bangumi (里番免密钥)", "ok": False, "configured": True, "status_code": resp.status_code, "latency_ms": ms, "message": f"返回 HTTP {resp.status_code}"}
+            except Exception as exc:
+                ms = int((_time.perf_counter() - t0) * 1000)
+                return {"provider": "bangumi", "label": "Bangumi (里番免密钥)", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": f"无法连接：{type(exc).__name__}"}
+
+        def _test_dlsite() -> dict[str, Any]:
+            url = "https://www.dlsite.com/maniax/api/=/product.json?workno=RJ01000001&locale=zh_CN"
+            t0 = _time.perf_counter()
+            try:
+                with httpx.Client(**_http_kw(url, {"User-Agent": "Mozilla/5.0 AVera-Metadata/1.0", "Cookie": "adultchecked=1"})) as hc:
+                    resp = hc.get(url)
+                ms = int((_time.perf_counter() - t0) * 1000)
+                if resp.status_code in (200, 404):
+                    return {"provider": "dlsite", "label": "DLsite (3D/音声免密钥)", "ok": True, "configured": True, "status_code": resp.status_code, "latency_ms": ms, "message": f"连接正常 · 免密钥可用 · {ms}ms"}
+                return {"provider": "dlsite", "label": "DLsite (3D/音声免密钥)", "ok": False, "configured": True, "status_code": resp.status_code, "latency_ms": ms, "message": f"返回 HTTP {resp.status_code}"}
+            except Exception as exc:
+                ms = int((_time.perf_counter() - t0) * 1000)
+                return {"provider": "dlsite", "label": "DLsite (3D/音声免密钥)", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": f"无法连接（请检查刮削代理）：{type(exc).__name__}"}
+
+        p_norm = (provider or "all").strip().lower()
+        targets = ["stashdb", "fansdb", "tpdb", "bangumi", "dlsite"] if p_norm == "all" else [p_norm]
+        if p_norm == "all" and str(raw_cfg.get("custom_stashbox_url") or "").strip():
+            targets.insert(2, "custom_stashbox")
+
+        results: list[dict[str, Any]] = []
+        for t in targets:
+            if t == "stashdb":
+                results.append(_test_stashbox("stashdb", "StashDB (欧美)", str(raw_cfg.get("stashdb_url") or STASHDB_DEFAULT_URL), str(raw_cfg.get("stashdb_api_key") or "")))
+            elif t == "fansdb":
+                results.append(_test_stashbox("fansdb", "FansDB (OF/网黄)", str(raw_cfg.get("fansdb_url") or FANSDB_DEFAULT_URL), str(raw_cfg.get("fansdb_api_key") or "")))
+            elif t == "custom_stashbox":
+                results.append(_test_stashbox("custom_stashbox", "自定义 Stash-Box", str(raw_cfg.get("custom_stashbox_url") or ""), str(raw_cfg.get("custom_stashbox_api_key") or "")))
+            elif t == "tpdb":
+                results.append(_test_tpdb())
+            elif t == "bangumi":
+                results.append(_test_bangumi())
+            elif t == "dlsite":
+                results.append(_test_dlsite())
+
+        any_ok = any(r["ok"] for r in results)
+        all_configured_ok = all(r["ok"] for r in results if r.get("configured")) if any(r.get("configured") for r in results) else False
+        return {"ok": any_ok if p_norm == "all" else (results[0]["ok"] if results else False), "all_configured_ok": all_configured_ok, "results": results}

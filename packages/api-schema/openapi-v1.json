@@ -1382,6 +1382,54 @@
         }
       }
     },
+    "/api/v1/libraries/browse-mounts": {
+      "get": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Browse Mounted Media Dirs",
+        "description": "Auto-discover mounted media roots (`/media`, `/media2`, existing library roots) & immediate subfolders.\n\nStrictly read-only shallow `os.scandir` (zero recursion into cloud mounts to prevent bans!).",
+        "operationId": "browse_mounted_media_dirs_api_v1_libraries_browse_mounts_get",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Optional directory to drill down into; empty lists all detected mounted roots + their 1st-level subfolders",
+              "default": "",
+              "title": "Path"
+            },
+            "description": "Optional directory to drill down into; empty lists all detected mounted roots + their 1st-level subfolders"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Browse Mounted Media Dirs Api V1 Libraries Browse Mounts Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/libraries/emby/preview-views": {
       "post": {
         "tags": [
@@ -4283,6 +4331,57 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Update Metadata Providers Config Api V1 Metadata Providers Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/metadata/providers/test": {
+      "post": {
+        "tags": [
+          "v1-creators-dedup"
+        ],
+        "summary": "Test Metadata Providers Api",
+        "description": "Test live connectivity & API key validity for one or all open metadata providers.",
+        "operationId": "test_metadata_providers_api_api_v1_metadata_providers_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MetadataProvidersTestPayload"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Test Metadata Providers Api Api V1 Metadata Providers Test Post"
                 }
               }
             }
@@ -24716,9 +24815,9 @@
           },
           "pack_format": {
             "type": "string",
-            "pattern": "^(avera_v1|stash_json|gfriends|csv)$",
+            "pattern": "^(auto|avera_v1|stash_json|gfriends|csv|plain_lines)$",
             "title": "Pack Format",
-            "default": "avera_v1"
+            "default": "auto"
           },
           "source_url": {
             "type": "string",
@@ -25909,6 +26008,117 @@
         },
         "type": "object",
         "title": "MetadataProvidersPatchPayload"
+      },
+      "MetadataProvidersTestPayload": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "pattern": "^(all|stashdb|fansdb|custom_stashbox|tpdb|bangumi|dlsite)$",
+            "title": "Provider",
+            "default": "all"
+          },
+          "stashdb_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stashdb Url"
+          },
+          "stashdb_api_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stashdb Api Key"
+          },
+          "fansdb_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fansdb Url"
+          },
+          "fansdb_api_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fansdb Api Key"
+          },
+          "custom_stashbox_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Stashbox Url"
+          },
+          "custom_stashbox_api_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Stashbox Api Key"
+          },
+          "tpdb_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tpdb Url"
+          },
+          "tpdb_api_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tpdb Api Key"
+          },
+          "bangumi_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bangumi Token"
+          }
+        },
+        "type": "object",
+        "title": "MetadataProvidersTestPayload"
       },
       "MigrationPayload": {
         "properties": {
