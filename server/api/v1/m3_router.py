@@ -5,13 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from server.api.v1.router import get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
 from server.context import AppContext
-from server.rbac import assert_can_use_ai, assert_item_allowed, resolve_allowed_library_keys
+from server.rbac import assert_can_download, assert_can_use_ai, assert_item_allowed, resolve_allowed_library_keys
 
 
 class StoryRequest(BaseModel):
@@ -657,6 +657,77 @@ def build_m3_router() -> APIRouter:
             tags=payload.tags,
         )
 
+    @router.get("/radar/subscriptions")
+    def list_5d_radar_subscriptions(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.list_radar_subscriptions(user_id=principal.user_id)
+
+    @router.post("/radar/subscriptions")
+    async def upsert_5d_radar_subscription(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_curate.upsert_radar_subscription(
+                kind=str((body or {}).get("kind") or "actor"),
+                target_value=str((body or {}).get("target_value") or ""),
+                mode=str((body or {}).get("mode") or "new_only"),
+                noise_preset_enabled=bool((body or {}).get("noise_preset_enabled", True)),
+                exclude_keywords=list((body or {}).get("exclude_keywords") or []),
+                fetch_avwiki=bool((body or {}).get("fetch_avwiki", True)),
+                baseline_date=str((body or {}).get("baseline_date") or ""),
+                user_id=principal.user_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/radar/subscriptions/{sub_id}")
+    def delete_5d_radar_subscription(
+        sub_id: int,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.delete_radar_subscription(sub_id, user_id=principal.user_id)
+
+    @router.post("/radar/avwiki-aliases")
+    async def lookup_avwiki_aliases_api(
+        request: Request,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_curate.lookup_avwiki_aliases(
+                str((body or {}).get("actor_name") or ""),
+                persist=bool((body or {}).get("persist", True)),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/discover/federated")
+    def federated_discover_search_api(
+        q: str = Query(default=""),
+        sources: str = Query(default="local,scraper,open_registries"),
+        limit: int = Query(default=30, ge=1, le=100),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        src_list = [s.strip() for s in (sources or "").split(",") if s.strip()]
+        return ctx.search_curate.federated_discover_search(
+            q,
+            user_id=principal.user_id,
+            allowed_library_keys=allowed,
+            sources=src_list,
+            limit=limit,
+            scraper_engine=ctx.scraper,
+            enrichment_service=ctx.creator_enrichment,
+        )
+
     # --- 6. Library Caretaker & SLA Watchdog ---
 
     @router.get("/caretaker/digest")
@@ -1074,5 +1145,323 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.ingest_pipeline.get_status(recent_limit=limit)
+
+    # --- 11. SSE Real-Time Remote Canvas, `ai_stage` Snapshots & 30s MCP Onboarding (§6.1-§6.2) ---
+
+    @router.get("/events/stream")
+    async def sse_events_stream(
+        request: Request,
+        device_id: str = Query(default="web"),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> StreamingResponse:
+        """Per-user SSE push channel for 9-view real-time MCP `present_to_client` remote canvas."""
+        import asyncio
+        import json as _json
+
+        _loop, q = ctx.events.subscribe(principal.user_id, device_id=device_id)
+
+        async def _gen():
+            try:
+                hello = {
+                    "connected": True,
+                    "user_id": principal.user_id,
+                    "live_canvas_enabled": ctx.events.is_live_canvas_enabled(principal.user_id),
+                }
+                yield f"event: ready\ndata: {_json.dumps(hello, ensure_ascii=False)}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.wait_for(q.get(), timeout=20.0)
+                        ev_name = str(evt.get("event") or "message")
+                        yield f"event: {ev_name}\ndata: {_json.dumps(evt.get('data') or {}, ensure_ascii=False)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                ctx.events.unsubscribe(principal.user_id, q)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @router.get("/client-context")
+    def get_client_context_api(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.events.get_client_context(user_id=principal.user_id)
+
+    @router.put("/client-context")
+    async def update_client_context_api(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.events.update_client_context(principal.user_id, body if isinstance(body, dict) else {})
+
+    @router.put("/events/live-canvas")
+    async def toggle_live_canvas_api(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.events.set_live_canvas_enabled(bool((body or {}).get("enabled", True)), user_id=principal.user_id)
+
+    @router.get("/ai-stage")
+    def list_ai_stages_api(
+        limit: int = Query(default=20, ge=1, le=50),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.events.list_recent_stages(user_id=principal.user_id, limit=limit)
+
+    @router.get("/ai-stage/{stage_id}")
+    def get_ai_stage_api(
+        stage_id: str,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.events.get_stage_snapshot(stage_id, user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @router.get("/mcp/onboarding")
+    def mcp_onboarding_wizard(
+        request: Request,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """30-second plug-and-play MCP config templates & scenario prompt cards (0 Token burn on AVera)."""
+        base = str(request.base_url).rstrip("/")
+        mcp_url = f"{base}/mcp"
+        return {
+            "ok": True,
+            "mcp_url": mcp_url,
+            "tools_count": len(ctx.mcp.allowed_tools("admin")),
+            "clients": {
+                "claude_desktop": {
+                    "label": "Claude Desktop / Antigravity",
+                    "config": {
+                        "mcpServers": {
+                            "avera": {
+                                "url": mcp_url,
+                                "headers": {"Authorization": "Bearer <粘贴你的 AVera curate/admin 令牌>"},
+                            }
+                        }
+                    },
+                },
+                "cursor": {
+                    "label": "Cursor / Windsurf / Codex",
+                    "config": {
+                        "mcpServers": {
+                            "avera": {
+                                "type": "http",
+                                "url": mcp_url,
+                                "headers": {"Authorization": "Bearer <粘贴你的 AVera curate/admin 令牌>"},
+                            }
+                        }
+                    },
+                },
+            },
+            "prompt_cards": [
+                {"title": "今晚看什么（推专题大屏）", "prompt": "查查我最近没看过的高分中字影片，按氛围挑 6 部推到 AVera 专题舞台给我挑。"},
+                {"title": "跨片名场面连播", "prompt": "找几部带剧情章节的职场/甜宠名场面，串一个片段连播队列推到我屏幕上。"},
+                {"title": "洗版升 LTX 体检", "prompt": "帮我分析片库里哪些片还能升级到 LTX 或 4K，把对比候选推送到滑卡审片台。"},
+                {"title": "自然语言加追更", "prompt": "帮我订阅河北彩伽（自动合并曾用名），只追新作并自动过滤合集/写真/VR。"},
+                {"title": "一键找日字并精译", "prompt": "看看我当前正在看的这部片有没有字幕，没有就去全网找，只有日字的话帮我按需精译成中字。"},
+                {"title": "片库空目录干跑体检", "prompt": "帮我预检一遍本地片库里的空目录、孤儿 NFO 和冗余版本，推审批抽屉给我看后再决定清不清。"},
+            ],
+        }
+
+    # --- 12. High-Frequency Utility Tools: Mirror Speed-Test, Jvedio Import, Housekeeping & 720p GIF ---
+
+    @router.get("/scraper/mirrors")
+    def get_scraper_mirrors(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.mirrors.get_pools()
+
+    @router.put("/scraper/mirrors")
+    async def update_scraper_mirrors(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.mirrors.update_pools(
+            pools=(body or {}).get("pools"),
+            active=(body or {}).get("active"),
+        )
+
+    @router.post("/scraper/mirrors/speed-test")
+    async def speed_test_scraper_mirrors(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        return ctx.mirrors.speed_test_and_select(
+            source=str((body or {}).get("source") or "all"),
+            auto_switch=bool((body or {}).get("auto_switch", True)),
+        )
+
+    @router.post("/migration/jvedio/dry-run")
+    async def jvedio_import_dry_run(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.jvedio.inspect_and_import(
+                str((body or {}).get("db_path") or ""),
+                user_id=principal.user_id,
+                dry_run=True,
+            )
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/migration/jvedio/run")
+    async def jvedio_import_run(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.jvedio.inspect_and_import(
+                str((body or {}).get("db_path") or ""),
+                user_id=principal.user_id,
+                dry_run=False,
+            )
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/migration/jvedio/upload")
+    async def jvedio_import_upload(
+        file: UploadFile = File(...),
+        dry_run: bool = Query(default=True),
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Upload a Jvedio `.sqlite` database directly from the browser for dry-run preview or import."""
+        import tempfile
+        from pathlib import Path as _Path
+
+        data = await file.read()
+        if not data or len(data) > 128 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="上传文件为空或超过 128 MB 上限")
+        tmp_dir = _Path(tempfile.mkdtemp(prefix="avera_jvedio_"))
+        tmp_db = tmp_dir / "jvedio_upload.sqlite"
+        try:
+            tmp_db.write_bytes(data)
+            return ctx.jvedio.inspect_and_import(tmp_db, user_id=principal.user_id, dry_run=dry_run)
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            try:
+                tmp_db.unlink(missing_ok=True)
+                tmp_dir.rmdir()
+            except OSError:
+                pass
+
+    @router.get("/housekeeping/preview")
+    def housekeeping_preview_api(
+        library_key: str = Query(default=""),
+        include_cloud: bool = Query(default=False),
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.lib_housekeeping.preview_cleanup(library_key=library_key, include_cloud=include_cloud)
+
+    @router.post("/housekeeping/execute")
+    async def housekeeping_execute_api(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.lib_housekeeping.execute_cleanup(
+            paths=list((body or {}).get("paths") or []),
+            dry_run=bool((body or {}).get("dry_run", True)),
+        )
+
+    @router.post("/items/{item_id}/gif")
+    async def export_item_gif_api(
+        item_id: int,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Export a 3s / 5s / 8s 720p HD GIF clip from the item's playable video source."""
+        from server.media.streaming import export_gif_clip
+
+        assert_item_allowed(ctx, principal, item_id=item_id)
+        assert_can_download(principal)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        start_sec = float((body or {}).get("start_sec") or 0.0)
+        duration_sec = int((body or {}).get("duration_sec") or 5)
+        source_id = (body or {}).get("source_id")
+
+        with ctx.db.catalog_db() as cconn:
+            item_row = cconn.execute("SELECT canonical_key FROM catalog_items WHERE id = ?", (int(item_id),)).fetchone()
+            if not item_row:
+                raise HTTPException(status_code=404, detail="影片不存在")
+            if source_id:
+                srow = cconn.execute(
+                    "SELECT file_path FROM catalog_sources WHERE id = ? AND item_id = ?",
+                    (int(source_id), int(item_id)),
+                ).fetchone()
+            else:
+                srow = cconn.execute(
+                    "SELECT file_path FROM catalog_sources WHERE item_id = ? AND is_online = 1 ORDER BY id ASC LIMIT 1",
+                    (int(item_id),),
+                ).fetchone()
+        if not srow or not str(srow["file_path"] or "").strip():
+            raise HTTPException(status_code=404, detail="该影片没有可用的本地视频源")
+        local_p = ctx.resolve_local_media_path(str(srow["file_path"]))
+        try:
+            res = export_gif_clip(
+                local_p,
+                ctx.settings.assets_dir / "gifs",
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+                tag=str(item_row["canonical_key"]),
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        res["download_url"] = f"/api/v1/media/gif/{res['filename']}"
+        return res
+
+    @router.get("/media/gif/{filename}")
+    def download_generated_gif_api(
+        filename: str,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> FileResponse:
+        import re as _re
+
+        if not _re.match(r"^gif_[A-Za-z0-9_\-]+\.gif$", filename or ""):
+            raise HTTPException(status_code=400, detail="非法 GIF 文件名")
+        p = (ctx.settings.assets_dir / "gifs" / filename).resolve()
+        gifs_root = (ctx.settings.assets_dir / "gifs").resolve()
+        if gifs_root not in p.parents or not p.is_file():
+            raise HTTPException(status_code=404, detail="GIF 文件不存在或已过期清理")
+        return FileResponse(str(p), media_type="image/gif", filename=filename)
 
     return router

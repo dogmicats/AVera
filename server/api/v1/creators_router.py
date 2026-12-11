@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from server.api.v1.router import (
@@ -95,12 +96,13 @@ class MetadataProvidersPatchPayload(BaseModel):
     bangumi_enabled: bool | None = None
     bangumi_token: str | None = None
     dlsite_enabled: bool | None = None
+    gfriends_enabled: bool | None = None
     auto_bootstrap_creators: bool | None = None
     auto_yunet_avatar: bool | None = None
 
 
 class MetadataProvidersTestPayload(BaseModel):
-    provider: str = Field(default="all", pattern="^(all|stashdb|fansdb|custom_stashbox|tpdb|bangumi|dlsite)$")
+    provider: str = Field(default="all", pattern="^(all|stashdb|fansdb|custom_stashbox|tpdb|bangumi|dlsite|gfriends)$")
     stashdb_url: str | None = None
     stashdb_api_key: str | None = None
     fansdb_url: str | None = None
@@ -294,6 +296,19 @@ def build_creators_router() -> APIRouter:
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @router.post("/creators/{creator_id}/crop-avatar")
+    def crop_actor_or_creator_avatar_api(
+        creator_id: int,
+        image_path: str = Query(default=""),
+        _principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Smart-crop a 1:1 400x400 WebP face avatar using built-in YuNet from a full/half-body portrait or cover."""
+        try:
+            return ctx.creator_enrichment.crop_actor_portrait_avatar(creator_id, image_path=image_path)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @router.post("/creators/auto-bootstrap")
     def auto_bootstrap_creators_api(
         payload: AutoBootstrapPayload | None = None,
@@ -343,6 +358,39 @@ def build_creators_router() -> APIRouter:
         body = payload or MetadataProvidersTestPayload()
         ov = {k: v for k, v in body.model_dump().items() if k != "provider" and v is not None}
         return ctx.creator_enrichment.test_provider(provider=body.provider, overrides=ov)
+
+    @router.post("/metadata/gfriends/refresh")
+    def refresh_builtin_gfriends_api(
+        force: bool = Query(default=True),
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Refresh the built-in zero-click gfriends avatar index on demand."""
+        return ctx.creator_packs.ensure_gfriends_synced(force=force)
+
+    @router.get("/metadata/creator-packs/template")
+    def download_creator_pack_template(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> PlainTextResponse:
+        """Download a ready-to-edit UTF-8 CSV sample template for sharing creator aliases."""
+        return PlainTextResponse(
+            content=ctx.creator_packs.sample_template_csv(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="avera-creator-aliases-template.csv"'},
+        )
+
+    @router.get("/metadata/creator-packs/export")
+    def export_creator_aliases_csv(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> PlainTextResponse:
+        """Export current user's creators and aliases as a shareable UTF-8 CSV."""
+        return PlainTextResponse(
+            content=ctx.creator_packs.export_creators_csv(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="avera-my-creator-aliases.csv"'},
+        )
 
     @router.get("/metadata/creator-packs")
     def list_creator_packs(

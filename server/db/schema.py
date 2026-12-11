@@ -1238,6 +1238,37 @@ CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (5, "Zero-Touch Creator Metadata Engine: actor locks/sources, external_ids, AI comic-drama episode_sort_num, creator_packs & blocklist", CATALOG_SCHEMA_V5),
 ]
 
+USER_SCHEMA_V7 = """
+CREATE TABLE IF NOT EXISTS radar_subscriptions (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id              INTEGER NOT NULL DEFAULT 1,
+    kind                 TEXT NOT NULL DEFAULT 'actor',      -- actor | keyword | studio | director | series
+    target_value         TEXT NOT NULL,
+    mode                 TEXT NOT NULL DEFAULT 'new_only',   -- new_only | full_backfill
+    noise_preset_enabled INTEGER NOT NULL DEFAULT 1,
+    exclude_keywords_json TEXT NOT NULL DEFAULT '[]',
+    aliases_json         TEXT NOT NULL DEFAULT '[]',
+    baseline_date        TEXT NOT NULL DEFAULT '',
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL,
+    UNIQUE(user_id, kind, target_value)
+);
+
+CREATE TABLE IF NOT EXISTS ai_stage_snapshots (
+    stage_id      TEXT PRIMARY KEY,
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    view_type     TEXT NOT NULL,
+    title         TEXT NOT NULL DEFAULT '',
+    payload_json  TEXT NOT NULL DEFAULT '{}',
+    deep_link     TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    expires_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_radar_subs_user ON radar_subscriptions(user_id, kind);
+CREATE INDEX IF NOT EXISTS idx_ai_stage_user_exp ON ai_stage_snapshots(user_id, expires_at);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1245,4 +1276,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (4, "Auto-Ingest Flywheel persistent pipeline queue, daily digest ledger & dir mtime cache", USER_SCHEMA_V4),
     (5, "Subscription Pool per-channel dispatch_mode & auto_push_filters config", USER_SCHEMA_V5),
     (6, "Emby-grade multi-user profile, library scoping, capability switches & per-user LLM budget tracking", USER_SCHEMA_V6),
+    (7, "5D Follow Radar subscriptions & 7-day AI Stage SSE remote canvas snapshots", USER_SCHEMA_V7),
 ]

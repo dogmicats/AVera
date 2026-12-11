@@ -25,6 +25,7 @@ from server.config import (
 )
 from server.db.backup import BackupManager
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.db.import_jvedio import JvedioImporter
 from server.db.migrate_v3 import LegacyMigrationEngine
 from server.domains.creator_enrichment import (
     AutoCreatorBootstrapService,
@@ -41,6 +42,7 @@ from server.domains.smart_groups import SmartGroupService
 from server.ingest.pipeline import AutoIngestPipeline
 from server.ingest.pool import SubscriptionPoolService
 from server.ingest.sniffer import ResourceSnifferService
+from server.mcp.events import ClientEventHub
 from server.mcp.server import AveraMCPServer
 from server.media.housekeeping import HousekeepingService
 from server.media.signing import MediaSigner
@@ -54,6 +56,8 @@ from server.providers.emby_jellyfin import EmbyJellyfinProvider
 from server.providers.legacy_amane import LegacyAmaneProvider
 from server.providers.local_dir import LocalDirProvider
 from server.scraper.engine import ScraperEngine
+from server.scraper.housekeeping import LibraryHousekeepingService
+from server.scraper.mirrors import MirrorPoolManager
 from server.scraper.organizer import FileOrganizerService
 from server.scraper.quality import QualityVersionManager
 from server.scraper.rule_packs import RulePackManager
@@ -210,6 +214,10 @@ class AppContext:
             proxy_router=self.proxy_router,
             llm_core=self.llm,
         )
+        self.events = ClientEventHub(self.db)
+        self.lib_housekeeping = LibraryHousekeepingService(self.db)
+        self.jvedio = JvedioImporter(self.db)
+        self.mirrors = MirrorPoolManager(self.db, proxy_router=self.proxy_router)
 
         # Wire unified zero-header bucket-signed public_image_url across all services (P0-3)
         for svc in (
@@ -233,6 +241,7 @@ class AppContext:
         setattr(self.caretaker, "proxy_router", self.proxy_router)
         setattr(self.caretaker, "assets_dir", settings.assets_dir)
         setattr(self.search_curate, "scraper", self.scraper)
+        setattr(self.search_curate, "proxy_router", self.proxy_router)
         setattr(self.search_curate, "creator_enrichment", self.creator_enrichment)
         setattr(self.ingest_pipeline, "creator_enrichment", self.creator_enrichment)
         setattr(self.shorts, "sign_media_fn", self.sign_media_urls)

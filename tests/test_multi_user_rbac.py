@@ -134,9 +134,9 @@ def test_smooth_user_db_v5_to_v6_migration(tmp_path: Path) -> None:
             ("legacy_viewer", "viewer", "cafebabe", "salt2", now, now),
         )
 
-    # Upgrade to v6
+    # Upgrade to latest schema (>= v6)
     vers2 = db.init_and_migrate()
-    assert vers2["user_version"] == 6
+    assert vers2["user_version"] >= 6
     snaps = list((tmp_path / "backups").glob("pre_upgrade_user_v5_*.db"))
     assert len(snaps) == 1
 

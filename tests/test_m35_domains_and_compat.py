@@ -319,9 +319,9 @@ def test_m35b_media_experience_covers_streams_and_subtitle_workbench(tmp_path: P
     assert client.get(f"/api/user/stream-choice?item_id={mid}", headers=hdr).json()["file_key"] == "f1"
     assert client.get("/api/user/playcache", headers=hdr).json()["enabled"] is True
 
-    # 6. Online Subtitle Workbench merged into SubtitlePlotService (default xunlei + javzimu!)
+    # 6. Online Subtitle Workbench merged into SubtitlePlotService (default xunlei + javzimu + avsubtitles!)
     provs = client.get("/api/user/subtitles/providers", headers=hdr).json()["providers"]
-    assert [p["id"] for p in provs] == ["xunlei", "javzimu"]
+    assert [p["id"] for p in provs] == ["xunlei", "javzimu", "avsubtitles"]
 
     sample_srt = (
         "1\n00:01:00,000 --> 00:01:05,000\n今晚在办公室加班的对话\n\n"
@@ -347,8 +347,10 @@ def test_m35b_media_experience_covers_streams_and_subtitle_workbench(tmp_path: P
         return httpx.Response(404)
 
     mock_t = httpx.MockTransport(sub_mock)
+    from server.ai.subtitle_providers import AvsubtitlesSubtitleProvider
     ctx.subtitles.providers.register(XunleiSubtitleProvider(transport=mock_t))
     ctx.subtitles.providers.register(JavzimuSubtitleProvider(transport=mock_t))
+    ctx.subtitles.providers.register(AvsubtitlesSubtitleProvider(transport=mock_t))
 
     sr = client.get(f"/api/user/subtitles/search?item_id={mid}", headers=hdr).json()
     assert sr["total"] == 2 and {x["provider"] for x in sr["items"]} == {"xunlei", "javzimu"}

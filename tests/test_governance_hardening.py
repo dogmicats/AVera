@@ -16,7 +16,7 @@ from server.providers.local_dir import LocalDirProvider
 
 
 def test_unified_server_marks_order_and_dedup() -> None:
-    assert compute_marks(["中字", "破解", "4K", "无码流出", "无码"]) == ["无码", "破解", "流出", "中字", "4K"]
+    assert compute_marks(["中字", "破解", "LTX", "4K", "无码流出", "无码"]) == ["无码", "流出", "LTX", "破解", "中字", "4K"]
     assert compute_marks(["CRACKED"], has_external_sub=True) == ["破解", "中字"]
     assert compute_marks([]) == []
 

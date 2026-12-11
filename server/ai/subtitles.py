@@ -954,17 +954,24 @@ class SubtitlePlotService:
     def list_providers(self) -> dict[str, Any]:
         return {
             "providers": self.providers.describe(),
-            "note": "默认启用内置迅雷与 Javzimu 字幕源，支持通过插件扩展更多来源。",
+            "note": "默认启用内置迅雷、Javzimu（中字）与 avsubtitles.com（日语原轴）三源，支持插件扩展更多来源。",
         }
 
-    def search_online(self, *, query: str = "", canonical_key: str = "") -> dict[str, Any]:
+    def search_online(
+        self,
+        *,
+        query: str = "",
+        canonical_key: str = "",
+        provider_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
         meta = self._item_meta(canonical_key) if canonical_key else {"number": query, "title": ""}
         q = (query or "").strip() or str(meta.get("number") or "")
+        provs = [p for p in self.providers.all() if not provider_ids or p.provider_id in provider_ids]
         if not q:
-            return {"q": "", "items": [], "total": 0, "errors": [], "providers": [p.provider_id for p in self.providers.all()]}
+            return {"q": "", "items": [], "total": 0, "errors": [], "providers": [p.provider_id for p in provs]}
         items: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
-        for prov in self.providers.all():
+        for prov in provs:
             try:
                 cands = prov.search(q)
                 for c in cands:
@@ -982,7 +989,7 @@ class SubtitlePlotService:
             "items": items,
             "total": len(items),
             "errors": errors,
-            "providers": [p.provider_id for p in self.providers.all()],
+            "providers": [p.provider_id for p in provs],
         }
 
     def score_candidates(self, candidates: list[dict[str, Any]], *, canonical_key: str = "") -> dict[str, Any]:
@@ -1002,13 +1009,21 @@ class SubtitlePlotService:
                 cues = parse_subtitle_cues(text)
                 dec_q = _score_decoded_text(text)
                 meta_sc, meta_reasons = match_confidence(str(meta.get("number") or ""), str(meta.get("title") or ""), cand)
-                cs = content_score(cues, dec_q, film_sec=film_sec, site_duration=float(cand.get("site_duration") or 0))
+                ltag = str(cand.get("lang_tag") or lang_tag_of(str(cand.get("lang") or ""), str(cand.get("name") or "")))
+                cs = content_score(
+                    cues,
+                    dec_q,
+                    film_sec=film_sec,
+                    site_duration=float(cand.get("site_duration") or 0),
+                    lang_tag=ltag,
+                )
                 final_sc = int(round(meta_sc * 0.35 + cs["content"] * 0.65))
                 scores[ref_tok] = {
                     "score": final_sc,
                     "meta": meta_sc,
                     "content": cs["content"],
                     "score_kind": "full",
+                    "lang_tag": ltag,
                     "reasons": meta_reasons + cs["reasons"],
                     "detail": {"cues": cs["cues"], "seg_hits": cs["seg_hits"], "cn_cue_ratio": cs["cn_cue_ratio"], "encoding": enc},
                 }
@@ -1436,14 +1451,19 @@ class SubtitlePlotService:
                     cancelled = True
                     break
                 try:
-                    sr = self.search_online(canonical_key=ck)
+                    # Staged priority: Chinese providers first, auto-fallback to avsubtitles (JP) only if no CN hit!
+                    primary_ids = [p.provider_id for p in self.providers.all() if p.provider_id != "avsubtitles"]
+                    sr = self.search_online(canonical_key=ck, provider_ids=primary_ids)
                     best = next((c for c in sr["items"] if int(c["score"]) >= min_score), None)
+                    if not best and self.providers.get("avsubtitles") is not None:
+                        sr_jp = self.search_online(canonical_key=ck, provider_ids=["avsubtitles"])
+                        best = next((c for c in sr_jp["items"] if int(c["score"]) >= min_score), None)
                     if best:
                         saved = self.save_online_subtitle(
                             canonical_key=ck,
                             provider=best["provider"],
                             ref=best["ref"],
-                            lang=lang or best["lang_tag"],
+                            lang=best["lang_tag"] if best["provider"] == "avsubtitles" else (lang or best["lang_tag"]),
                             name=best["name"],
                         )
                         ok_n += 1
@@ -1512,6 +1532,152 @@ class SubtitlePlotService:
         prov = self.providers.get("javzimu")
         assert isinstance(prov, JavzimuSubtitleProvider)
         return prov
+
+    def translate_subtitle_on_demand(
+        self,
+        *,
+        canonical_key: str,
+        mode: str = "zh",
+        source_sid: str = "",
+        max_chunks: int = 25,
+    ) -> dict[str, Any]:
+        """On-demand AI subtitle translation (`zh` or `bilingual`) for pure Japanese/foreign tracks.
+
+        - Permanently cached by `sha256(src_bytes + mode)` in `/data/subtitles/` (zero repeat LLM cost).
+        - Strictly obeys all 7 LLM fuses via `self.llm.chat_complete(..., pool='interactive')`.
+        - Never overwrites an explicitly user-pinned track; saves as a new cached track ready for switching.
+        """
+        m_norm = "bilingual" if str(mode or "").strip().lower() in ("bilingual", "bi", "zh+jp", "中日双语") else "zh"
+        src_path: Path | None = None
+        if source_sid:
+            src_path = self._find_cached_file(source_sid.strip())
+        if src_path is None:
+            with self.db.user_db() as uconn:
+                row = uconn.execute(
+                    "SELECT filename FROM subtitle_owned WHERE canonical_key = ? AND source != 'ai_translate' ORDER BY created_at DESC LIMIT 1",
+                    (canonical_key,),
+                ).fetchone()
+            if row and row["filename"]:
+                cand = self.subtitles_dir / str(row["filename"])
+                if cand.is_file():
+                    src_path = cand
+        if src_path is None:
+            disc = self.discover_subtitles(canonical_key, include_cloud=True)
+            for d in disc:
+                p_str = str(d.get("path") or "")
+                if p_str and Path(p_str).is_file():
+                    src_path = Path(p_str)
+                    break
+        if src_path is None or not src_path.is_file():
+            raise FileNotFoundError(f"影片 {canonical_key} 暂未找到可供精译的源字幕文件。")
+
+        raw_bytes = src_path.read_bytes()
+        cache_key = hashlib.sha256(raw_bytes + f"::{m_norm}::v1".encode("utf-8")).hexdigest()[:24]
+        cached_file = self.subtitles_dir / f"{cache_key}.srt"
+        if cached_file.is_file():
+            return {
+                "ok": True,
+                "cached": True,
+                "mode": m_norm,
+                "subtitle_id": cache_key,
+                "stored_name": cached_file.name,
+                "lang": "中日双语" if m_norm == "bilingual" else "简体(AI精译)",
+                "hint": "已命中本地永久翻译缓存（0 Token 消耗），可直接在播放器切换。",
+            }
+
+        if not self.llm or not self.llm.is_configured():
+            raise RuntimeError("尚未配置 AI 模型接口，无法执行按需精译（请在「洗版与 AI 补译」页配置模型）。")
+
+        text, _enc = decode_subtitle_bytes(raw_bytes)
+        cues = parse_subtitle_cues(text)
+        if not cues:
+            raise ValueError("源字幕中没有解析到有效对白时间轴。")
+
+        def _fmt_srt_ts(ms: int) -> str:
+            ms = max(0, int(ms))
+            h = ms // 3_600_000
+            rem = ms % 3_600_000
+            m = rem // 60_000
+            rem %= 60_000
+            s = rem // 1000
+            f = rem % 1000
+            return f"{h:02d}:{m:02d}:{s:02d},{f:03d}"
+
+        chunk_size = 40
+        translated_map: dict[int, str] = {}
+        sys_prompt = (
+            "You are a professional Japanese-to-Simplified-Chinese subtitle translator. "
+            "Translate each numbered dialogue line naturally and faithfully into idiomatic Simplified Chinese. "
+            "Return ONLY a JSON object mapping line index strings (e.g. \"0\", \"1\") to Chinese text. No commentary."
+        )
+        chunks_run = 0
+        for start_i in range(0, len(cues), chunk_size):
+            if chunks_run >= max_chunks:
+                break
+            batch = cues[start_i : start_i + chunk_size]
+            lines = [f"{start_i + idx}: {c.text.replace(chr(10), ' ')}" for idx, c in enumerate(batch)]
+            res = self.llm.chat_complete(
+                sys_prompt,
+                "\n".join(lines),
+                pool="interactive",
+                temperature=0.2,
+                max_tokens=1800,
+            )
+            chunks_run += 1
+            raw_out = str((res or {}).get("text") or "").strip()
+            m_obj = re.search(r"\{[\s\S]*\}", raw_out)
+            if m_obj:
+                try:
+                    parsed = json.loads(m_obj.group(0))
+                    if isinstance(parsed, dict):
+                        for k, v in parsed.items():
+                            try:
+                                translated_map[int(str(k).strip())] = str(v or "").strip()
+                            except ValueError:
+                                continue
+                except Exception:
+                    pass
+
+        srt_blocks: list[str] = []
+        for idx, c in enumerate(cues):
+            orig = c.text.strip()
+            zh = translated_map.get(idx) or orig
+            body = f"{zh}\n{orig}" if (m_norm == "bilingual" and zh != orig) else zh
+            srt_blocks.append(f"{idx + 1}\n{_fmt_srt_ts(c.start_ms)} --> {_fmt_srt_ts(c.end_ms)}\n{body}\n")
+        out_bytes = "\n".join(srt_blocks).encode("utf-8")
+        self.subtitles_dir.mkdir(parents=True, exist_ok=True)
+        cached_file.write_bytes(out_bytes)
+        lang_label = "中日双语" if m_norm == "bilingual" else "简体(AI精译)"
+        now = utc_now_iso()
+        eff_analysis_only = self._item_has_hardsub_zh(canonical_key)
+        with self.db.user_db() as uconn:
+            if canonical_key:
+                uconn.execute(
+                    "INSERT OR IGNORE INTO subtitle_item(subtitle_id, canonical_key, created_at) VALUES(?,?,?)",
+                    (cache_key, canonical_key, now),
+                )
+                uconn.execute(
+                    "INSERT INTO subtitle_owned(canonical_key, filename, source, provider, analysis_only, created_at) "
+                    "VALUES(?,?,?,?,?,?) ON CONFLICT(canonical_key, filename) DO UPDATE SET "
+                    "source=excluded.source, provider=excluded.provider, analysis_only=excluded.analysis_only",
+                    (canonical_key, cached_file.name, "ai_translate", "llm", 1 if eff_analysis_only else 0, now),
+                )
+                uconn.execute(
+                    "INSERT INTO subtitle_version(canonical_key, filename, source, provider, sid, action, created_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (canonical_key, f"{canonical_key}.{m_norm}.srt", "ai_translate", "llm", cache_key, "translate", now),
+                )
+        return {
+            "ok": True,
+            "cached": False,
+            "mode": m_norm,
+            "subtitle_id": cache_key,
+            "stored_name": cached_file.name,
+            "lang": lang_label,
+            "cues_translated": len(translated_map),
+            "cues_total": len(cues),
+            "hint": f"已完成 AI {lang_label} 精译（共 {len(translated_map)}/{len(cues)} 句）并永久缓存。",
+        }
 
     # ==================================================================
     # P0-9: Cross-Film Plot-Tag Scenes, Analyzed Chapters Wall & Batch Backfill

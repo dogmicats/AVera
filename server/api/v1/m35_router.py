@@ -13,7 +13,7 @@ from server.auth import AuthPrincipal
 from server.compat.m35_compat import require_user_or_cast
 from server.context import AppContext
 from server.domains.query_builder import BadFilterError
-from server.rbac import assert_can_cast, assert_can_edit_meta, assert_item_allowed, resolve_allowed_library_keys
+from server.rbac import assert_can_cast, assert_can_edit_meta, assert_can_use_ai, assert_item_allowed, resolve_allowed_library_keys
 
 
 def _parse_age_days_strict(body: dict[str, Any]) -> int | None:
@@ -691,6 +691,30 @@ def build_m35_router() -> APIRouter:
                 name=str(body.get("name") or ""),
             )
         except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/subtitles/translate")
+    async def v1_sub_translate(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """On-demand AI subtitle translation (`zh` or `bilingual`) with permanent sha256 cache."""
+        body = await request.json()
+        ck = str((body or {}).get("canonical_key") or "").strip()
+        if not ck:
+            raise HTTPException(status_code=400, detail="请提供 canonical_key")
+        assert_item_allowed(ctx, principal, canonical_key=ck)
+        assert_can_use_ai(ctx, principal)
+        try:
+            return ctx.subtitles.translate_subtitle_on_demand(
+                canonical_key=ck,
+                mode=str((body or {}).get("mode") or "zh"),
+                source_sid=str((body or {}).get("source_sid") or ""),
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/subtitles/health")

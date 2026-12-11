@@ -10,8 +10,8 @@ from typing import Any
 
 from server.db.connection import utc_now_iso
 
-# Authoritative display order for unified server-side marks (DESIGN_UI_RULES.md §2.2)
-MARK_ORDER: tuple[str, ...] = ("无码", "破解", "流出", "中字", "4K")
+# Authoritative display order for unified server-side marks (DESIGN_UI_RULES.md §2.2 & DESIGN_DATA_SCRAPER.md §8)
+MARK_ORDER: tuple[str, ...] = ("无码", "流出", "LTX", "破解", "中字", "4K")
 
 
 def canonical_source_path(raw: str | Path) -> str:
@@ -42,6 +42,8 @@ def compute_marks(version_tags: list[str] | set[str], has_external_sub: bool = F
     for t in raw:
         if t in ("无码", "UNCENSORED"):
             normalized.add("无码")
+        elif t.upper() == "LTX":
+            normalized.add("LTX")
         elif t in ("破解", "CRACKED"):
             normalized.add("破解")
         elif t in ("流出", "无码流出", "LEAKED"):

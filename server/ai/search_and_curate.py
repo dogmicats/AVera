@@ -27,6 +27,26 @@ _COMPILATION_TITLE_RE = re.compile(
 )
 
 
+DEFAULT_NOISE_EXCLUDE_PRESET: tuple[str, ...] = (
+    "BEST", "合集", "精选", "精選", "写真", "寫真", "VR", "総集編", "総集编", "ベスト", "BOX", "コンプリート", "4時間", "8時間", "12時間",
+)
+VALID_RADAR_SUB_KINDS: tuple[str, ...] = ("actor", "keyword", "studio", "director", "series")
+_KNOWN_FORMER_NAMES: list[tuple[str, ...]] = [
+    ("河北彩伽", "河北彩花", "Saika Kawakita"),
+    ("三上悠亜", "鬼頭桃菜", "Yua Mikami"),
+    ("深田えいみ", "天海こころ", "Eimi Fukada"),
+    ("楓カレン", "田中レモン", "Karen Kaede"),
+    ("美園和花", "矢田美紀子", "Waka Misono"),
+    ("七ツ森りり", "松本鈴香", "Riri Nanatsumori"),
+    ("伊藤舞雪", "Mayuki Ito"),
+    ("桜空もも", "Momo Sakura"),
+    ("架乃ゆら", "Yura Kano"),
+    ("本郷愛", "二階堂夢", "Ai Hongo"),
+    ("宮下玲奈", "Rena Miyashita"),
+    ("石川澪", "Mio Ishikawa"),
+]
+
+
 class SearchAndCurateService:
     def __init__(
         self,
@@ -1220,13 +1240,37 @@ class SearchAndCurateService:
                 if r["studio"] and r["release_date"]:
                     owned_west_sigs.add(self._western_scene_dedup_sig(str(r["studio"]), str(r["release_date"]), str(r["title"] or "")))
 
+        # Merge 5D radar_subscriptions (with AVWIKI aliases, new_only baseline & noise preset!) + legacy radar_follows
+        subs_info = self.list_radar_subscriptions(user_id=user_id)["items"]
+        sub_by_actor: dict[str, dict[str, Any]] = {}
+        poll_targets: list[tuple[str, dict[str, Any]]] = []
+        seen_poll: set[str] = set()
+        for sub in subs_info:
+            tv = str(sub.get("target_value") or "").strip()
+            if not tv:
+                continue
+            kind = str(sub.get("kind") or "actor")
+            if kind == "actor":
+                sub_by_actor[tv.lower()] = sub
+                for name_q in [tv] + list(sub.get("aliases") or []):
+                    nk = f"actor:{name_q.lower()}"
+                    if nk not in seen_poll:
+                        seen_poll.add(nk)
+                        poll_targets.append((name_q, sub))
+            else:
+                nk = f"{kind}:{tv.lower()}"
+                if nk not in seen_poll:
+                    seen_poll.add(nk)
+                    poll_targets.append((tv, sub))
+
         eff_fetcher = fetcher if callable(fetcher) else self._default_actor_fetcher
         checked = 0
         ingested = 0
         folded = 0
+        filtered_out = 0
         enqueued = 0
         enqueued_cks: set[str] = set()
-        for actor in follows:
+        for actor, sub_rule in poll_targets:
             checked += 1
             discovered: list[dict[str, Any]] = []
             try:
@@ -1242,6 +1286,15 @@ class SearchAndCurateService:
                     str(cand.get("title") or ""),
                 )
                 if not ck or ck in owned or ck in tombstones or (ext_id and ext_id in owned_ext_ids) or (cand.get("studio") and cand.get("release_date") and w_sig in owned_west_sigs):
+                    continue
+                ok_sub, _filter_reason = self.matches_subscription_filters(
+                    sub_rule,
+                    title=str(cand.get("title") or ck),
+                    tags=cand.get("tags") or [],
+                    release_date=str(cand.get("release_date") or ""),
+                )
+                if not ok_sub:
+                    filtered_out += 1
                     continue
                 res = self.ingest_radar_candidate(
                     actor_key=actor,
@@ -1301,4 +1354,471 @@ class SearchAndCurateService:
             "folded_compilations": folded,
             "enqueued_to_pool": enqueued,
             "polled_at": utc_now_iso(),
+        }
+
+    # ==================================================================
+    # 5D Follow Radar (Actor+AVWIKI / Keyword / Studio / Director / Series)
+    # + Noise Exclusion Presets + Multi-Source Federated Discovery Search
+    # ==================================================================
+
+    def lookup_avwiki_aliases(
+        self,
+        actor_name: str,
+        *,
+        persist: bool = True,
+        transport: Any | None = None,
+    ) -> dict[str, Any]:
+        """Discover former/alternate stage names from local actors table, built-in rename map & AVWIKI."""
+        import httpx
+        from urllib.parse import quote
+
+        nm = (actor_name or "").strip()
+        if not nm:
+            raise ValueError("演员名不能为空")
+        aliases: list[str] = []
+        seen: set[str] = {nm.lower()}
+
+        def _add(cand: str) -> None:
+            c = (cand or "").strip()
+            if c and len(c) <= 48 and c.lower() not in seen:
+                seen.add(c.lower())
+                aliases.append(c)
+
+        # 1. Built-in high-frequency rename dictionary
+        for grp in _KNOWN_FORMER_NAMES:
+            if any(g.lower() == nm.lower() for g in grp):
+                for g in grp:
+                    _add(g)
+
+        # 2. Existing catalog actors table aliases
+        with self.db.catalog_db() as cconn:
+            for r in cconn.execute(
+                "SELECT id, canonical_name, aliases_json FROM actors WHERE lower(canonical_name) = lower(?) OR aliases_json LIKE ?",
+                (nm, f"%{nm}%"),
+            ).fetchall():
+                _add(str(r["canonical_name"] or ""))
+                try:
+                    for al in json.loads(r["aliases_json"] or "[]"):
+                        _add(str(al))
+                except Exception:
+                    pass
+
+        # 3. Online AVWIKI lookup (graceful offline fallback via ProxyRouter)
+        avwiki_hit = False
+        try:
+            url = f"https://av-wiki.net/?s={quote(nm)}"
+            kw: dict[str, Any] = {
+                "timeout": 8.0,
+                "follow_redirects": True,
+                "headers": {"User-Agent": "Mozilla/5.0 AVera-Radar/1.0"},
+            }
+            if transport is not None:
+                kw["transport"] = transport
+            elif getattr(self, "proxy_router", None) is not None:
+                _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
+                if px:
+                    kw["proxy"] = px
+            with httpx.Client(**kw) as hc:
+                resp = hc.get(url)
+            if resp.status_code == 200 and resp.text:
+                # Extract "別名：xxx / 旧名：xxx" or parenthetical former names near actor_name
+                for m in re.finditer(r"(?:別名|旧名|改名|名義|别名)[：:\s]*([^<\n\r]{2,80})", resp.text):
+                    raw_seg = re.sub(r"<[^>]+>", "", m.group(1))
+                    for tok in re.split(r"[/／、,，・\s]+", raw_seg):
+                        tok = tok.strip("()（）[]【】")
+                        if 2 <= len(tok) <= 24:
+                            _add(tok)
+                            avwiki_hit = True
+        except Exception:
+            pass
+
+        # Persist merged aliases into catalog actors table if actor exists
+        if persist and aliases:
+            now = utc_now_iso()
+            with self.db.catalog_db() as cconn:
+                arow = cconn.execute(
+                    "SELECT id, aliases_json FROM actors WHERE lower(canonical_name) = lower(?)",
+                    (nm,),
+                ).fetchone()
+                if arow:
+                    cur = []
+                    try:
+                        cur = json.loads(arow["aliases_json"] or "[]")
+                    except Exception:
+                        cur = []
+                    merged = list(dict.fromkeys([str(x) for x in cur if str(x).strip()] + aliases))
+                    cconn.execute(
+                        "UPDATE actors SET aliases_json = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(merged, ensure_ascii=False), now, int(arow["id"])),
+                    )
+        return {
+            "ok": True,
+            "actor_name": nm,
+            "aliases": aliases,
+            "avwiki_hit": avwiki_hit,
+        }
+
+    def list_radar_subscriptions(self, *, user_id: int = 1) -> dict[str, Any]:
+        """List all 5D follow subscriptions (actor/keyword/studio/director/series) + legacy actor follows."""
+        with self.db.user_db() as uconn:
+            rows = [
+                dict(r)
+                for r in uconn.execute(
+                    "SELECT * FROM radar_subscriptions WHERE user_id = ? ORDER BY updated_at DESC, id DESC",
+                    (user_id,),
+                ).fetchall()
+            ]
+            sub_actors = {str(r["target_value"]).lower() for r in rows if r["kind"] == "actor"}
+            legacy_follows = [
+                dict(r)
+                for r in uconn.execute(
+                    "SELECT actor_key, created_at FROM radar_follows WHERE user_id = ? ORDER BY created_at DESC",
+                    (user_id,),
+                ).fetchall()
+            ]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            r["exclude_keywords"] = json.loads(r.pop("exclude_keywords_json", "[]") or "[]")
+            r["aliases"] = json.loads(r.pop("aliases_json", "[]") or "[]")
+            r["noise_preset_enabled"] = bool(r.get("noise_preset_enabled", 1))
+            out.append(r)
+        for lf in legacy_follows:
+            ak = str(lf["actor_key"])
+            if ak.lower() not in sub_actors:
+                out.append({
+                    "id": 0,
+                    "user_id": user_id,
+                    "kind": "actor",
+                    "target_value": ak,
+                    "mode": "full_backfill",
+                    "noise_preset_enabled": False,
+                    "exclude_keywords": [],
+                    "aliases": [],
+                    "baseline_date": "",
+                    "created_at": str(lf.get("created_at") or ""),
+                    "updated_at": str(lf.get("created_at") or ""),
+                    "legacy_follow": True,
+                })
+        return {
+            "ok": True,
+            "items": out,
+            "total": len(out),
+            "default_noise_preset": list(DEFAULT_NOISE_EXCLUDE_PRESET),
+            "supported_kinds": list(VALID_RADAR_SUB_KINDS),
+        }
+
+    def upsert_radar_subscription(
+        self,
+        *,
+        kind: str,
+        target_value: str,
+        mode: str = "new_only",
+        noise_preset_enabled: bool = True,
+        exclude_keywords: list[str] | None = None,
+        fetch_avwiki: bool = True,
+        baseline_date: str = "",
+        user_id: int = 1,
+    ) -> dict[str, Any]:
+        k = (kind or "actor").strip().lower()
+        if k not in VALID_RADAR_SUB_KINDS:
+            raise ValueError(f"不支持的订阅维度：{k}（仅支持 {'/'.join(VALID_RADAR_SUB_KINDS)}）")
+        tv = (target_value or "").strip()
+        if not tv:
+            raise ValueError("订阅目标不能为空")
+        m = "full_backfill" if str(mode or "").strip().lower() == "full_backfill" else "new_only"
+        excl = [str(x).strip() for x in (exclude_keywords or []) if str(x).strip()]
+        bdate = (baseline_date or "").strip()
+        if not bdate and m == "new_only":
+            bdate = (dt.date.today() - dt.timedelta(days=14)).isoformat()
+
+        aliases: list[str] = []
+        if k == "actor" and fetch_avwiki:
+            try:
+                av = self.lookup_avwiki_aliases(tv, persist=True)
+                aliases = list(av.get("aliases") or [])
+            except Exception:
+                aliases = []
+
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO radar_subscriptions "
+                "(user_id, kind, target_value, mode, noise_preset_enabled, exclude_keywords_json, aliases_json, baseline_date, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(user_id, kind, target_value) DO UPDATE SET "
+                "mode=excluded.mode, noise_preset_enabled=excluded.noise_preset_enabled, "
+                "exclude_keywords_json=excluded.exclude_keywords_json, aliases_json=excluded.aliases_json, "
+                "baseline_date=CASE WHEN excluded.baseline_date != '' THEN excluded.baseline_date ELSE radar_subscriptions.baseline_date END, "
+                "updated_at=excluded.updated_at",
+                (
+                    user_id,
+                    k,
+                    tv,
+                    m,
+                    1 if noise_preset_enabled else 0,
+                    json.dumps(excl, ensure_ascii=False),
+                    json.dumps(aliases, ensure_ascii=False),
+                    bdate,
+                    now,
+                    now,
+                ),
+            )
+            row = uconn.execute(
+                "SELECT * FROM radar_subscriptions WHERE user_id = ? AND kind = ? AND target_value = ?",
+                (user_id, k, tv),
+            ).fetchone()
+            if k == "actor":
+                uconn.execute(
+                    "INSERT OR IGNORE INTO radar_follows(user_id, actor_key, created_at) VALUES(?,?,?)",
+                    (user_id, tv, now),
+                )
+        d = dict(row) if row else {}
+        d["exclude_keywords"] = json.loads(d.pop("exclude_keywords_json", "[]") or "[]")
+        d["aliases"] = json.loads(d.pop("aliases_json", "[]") or "[]")
+        d["noise_preset_enabled"] = bool(d.get("noise_preset_enabled", 1))
+        return {"ok": True, "subscription": d}
+
+    def delete_radar_subscription(self, sub_id: int, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT kind, target_value FROM radar_subscriptions WHERE id = ? AND user_id = ?",
+                (int(sub_id), user_id),
+            ).fetchone()
+            if not row:
+                return {"ok": False, "deleted": False}
+            uconn.execute("DELETE FROM radar_subscriptions WHERE id = ? AND user_id = ?", (int(sub_id), user_id))
+            if row["kind"] == "actor":
+                uconn.execute(
+                    "DELETE FROM radar_follows WHERE user_id = ? AND actor_key = ?",
+                    (user_id, str(row["target_value"])),
+                )
+        return {"ok": True, "deleted": True, "id": int(sub_id)}
+
+    def matches_subscription_filters(
+        self,
+        sub: dict[str, Any],
+        *,
+        title: str = "",
+        tags: list[str] | None = None,
+        release_date: str = "",
+    ) -> tuple[bool, str]:
+        """Check whether a candidate passes 5D subscription's `new_only` baseline & noise exclusion filters."""
+        mode = str(sub.get("mode") or "new_only")
+        bdate = str(sub.get("baseline_date") or "").strip()
+        rdate = (release_date or "").strip()[:10]
+        if mode == "new_only" and bdate and rdate and re.match(r"^\d{4}-\d{2}-\d{2}$", rdate):
+            if rdate < bdate:
+                return False, f"早于只追新作基准日 ({bdate})"
+
+        blob = f"{title} {' '.join(tags or [])}".lower()
+        excl: list[str] = list(sub.get("exclude_keywords") or [])
+        if sub.get("noise_preset_enabled", True):
+            excl = list(DEFAULT_NOISE_EXCLUDE_PRESET) + excl
+        for kw in excl:
+            k_low = str(kw).strip().lower()
+            if k_low and k_low in blob:
+                return False, f"命中噪音排除词：{kw}"
+        return True, ""
+
+    def federated_discover_search(
+        self,
+        query: str,
+        *,
+        user_id: int = 1,
+        allowed_library_keys: list[str] | None = None,
+        sources: list[str] | None = None,
+        limit: int = 30,
+        scraper_engine: Any | None = None,
+        enrichment_service: Any | None = None,
+    ) -> dict[str, Any]:
+        """Multi-source concurrent federated discovery search with live ownership status badges
+        (`in_library` + `marks` + `can_upgrade_ltx`, `in_pool`, `tombstoned`, or `new`)."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        q = (query or "").strip()
+        if not q:
+            return {"ok": True, "query": "", "items": [], "total": 0, "sources_queried": []}
+
+        # Preload ownership, pool, and tombstone state for instant zero-copy status tagging
+        owned_map: dict[str, dict[str, Any]] = {}
+        with self.db.catalog_db() as cconn:
+            lib_sql = ""
+            params: list[Any] = []
+            if allowed_library_keys is not None:
+                if not allowed_library_keys:
+                    lib_sql = " AND 1=0"
+                else:
+                    ph = ",".join("?" for _ in allowed_library_keys)
+                    lib_sql = f" AND EXISTS (SELECT 1 FROM catalog_sources cs0 WHERE cs0.item_id = ci.id AND cs0.library_key IN ({ph}))"
+                    params.extend(allowed_library_keys)
+            for r in cconn.execute(
+                f"SELECT ci.id, ci.canonical_key, ci.title, ci.release_date, ci.studio, ci.poster_path, ci.content_type "
+                f"FROM catalog_items ci WHERE 1=1{lib_sql}",
+                params,
+            ).fetchall():
+                ck = str(r["canonical_key"]).upper()
+                owned_map[ck] = dict(r)
+            # Load version marks for owned items
+            src_tags_by_item: dict[int, list[str]] = {}
+            for sr in cconn.execute("SELECT item_id, version_tags_json FROM catalog_sources WHERE is_online = 1").fetchall():
+                try:
+                    src_tags_by_item.setdefault(int(sr["item_id"]), []).extend(json.loads(sr["version_tags_json"] or "[]"))
+                except Exception:
+                    pass
+            for ck, info in owned_map.items():
+                info["marks"] = compute_marks(src_tags_by_item.get(int(info["id"]), []))
+
+        with self.db.user_db() as uconn:
+            pool_map = {
+                str(r["canonical_key"]).upper(): str(r["decision"])
+                for r in uconn.execute(
+                    "SELECT canonical_key, decision FROM subscription_pool_items WHERE user_id = ?", (user_id,)
+                ).fetchall()
+            }
+            tombstones = {
+                str(r["canonical_key"]).upper()
+                for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,)).fetchall()
+            }
+
+        wanted_sources = [s.strip().lower() for s in (sources or ["local", "scraper", "open_registries"]) if s.strip()]
+        hits: list[dict[str, Any]] = []
+        queried: list[str] = []
+
+        def _q_local() -> list[dict[str, Any]]:
+            ql = q.lower()
+            out: list[dict[str, Any]] = []
+            for ck, info in owned_map.items():
+                if ql in ck.lower() or ql in str(info.get("title") or "").lower() or ql in str(info.get("studio") or "").lower():
+                    out.append({
+                        "canonical_key": ck,
+                        "title": str(info.get("title") or ck),
+                        "studio": str(info.get("studio") or ""),
+                        "release_date": str(info.get("release_date") or ""),
+                        "cover_url": "",
+                        "source": "local",
+                        "item_id": int(info["id"]),
+                    })
+                    if len(out) >= limit:
+                        break
+            return out
+
+        def _q_scraper() -> list[dict[str, Any]]:
+            if scraper_engine is None:
+                return []
+            out: list[dict[str, Any]] = []
+            # If query looks like a code, probe Tier 0 metadata (without persisting!)
+            from server.db.canonical import normalize_number
+
+            ck = normalize_number(q)
+            if ck and "-" in ck:
+                try:
+                    raw = scraper_engine.fetch_single_source_preview(ck) if hasattr(scraper_engine, "fetch_single_source_preview") else None
+                    if raw and raw.get("title"):
+                        out.append({
+                            "canonical_key": ck,
+                            "title": str(raw.get("title") or ck),
+                            "studio": str(raw.get("studio") or ""),
+                            "release_date": str(raw.get("release_date") or ""),
+                            "cover_url": str(raw.get("cover_url") or ""),
+                            "source": str(raw.get("source") or "scraper"),
+                        })
+                except Exception:
+                    pass
+            return out
+
+        def _q_open_registries() -> list[dict[str, Any]]:
+            if enrichment_service is None:
+                return []
+            out: list[dict[str, Any]] = []
+            try:
+                clients = enrichment_service._build_clients()
+                if clients.get("bgm") is not None:
+                    for it in (clients["bgm"].search_subject(q, limit=6) or []):
+                        sid = str(it.get("id") or "")
+                        out.append({
+                            "canonical_key": f"BGM-{sid}" if sid else q.upper(),
+                            "title": str(it.get("name_cn") or it.get("name") or ""),
+                            "studio": "",
+                            "release_date": str(it.get("date") or ""),
+                            "cover_url": str((it.get("images") or {}).get("common") or ""),
+                            "source": "bangumi",
+                        })
+                for sc in (clients.get("stash_clients") or [])[:1]:
+                    for sp in (sc.search_scenes(q, limit=6) or []):
+                        sid = str(sp.get("id") or "")
+                        out.append({
+                            "canonical_key": f"STASH-{sid[:12].upper()}" if sid else q.upper(),
+                            "title": str(sp.get("title") or ""),
+                            "studio": str((sp.get("studio") or {}).get("name") or ""),
+                            "release_date": str(sp.get("release_date") or ""),
+                            "cover_url": str(sp.get("cover_url") or ""),
+                            "source": sc.source_name,
+                        })
+            except Exception:
+                pass
+            return out
+
+        tasks: dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=3) as pool_ex:
+            if "local" in wanted_sources:
+                queried.append("local")
+                tasks[pool_ex.submit(_q_local)] = "local"
+            if "scraper" in wanted_sources and scraper_engine is not None:
+                queried.append("scraper")
+                tasks[pool_ex.submit(_q_scraper)] = "scraper"
+            if "open_registries" in wanted_sources and enrichment_service is not None:
+                queried.append("open_registries")
+                tasks[pool_ex.submit(_q_open_registries)] = "open_registries"
+            for fut in as_completed(tasks):
+                try:
+                    hits.extend(fut.result() or [])
+                except Exception:
+                    pass
+
+        # Deduplicate & attach authoritative ownership / pool / tombstone / LTX-upgradeable badges
+        merged_by_ck: dict[str, dict[str, Any]] = {}
+        for h in hits:
+            ck = str(h.get("canonical_key") or "").strip().upper()
+            if not ck:
+                continue
+            if ck not in merged_by_ck:
+                merged_by_ck[ck] = {**h, "sources": [h.get("source") or ""]}
+            else:
+                if h.get("source") and h["source"] not in merged_by_ck[ck]["sources"]:
+                    merged_by_ck[ck]["sources"].append(h["source"])
+                if not merged_by_ck[ck].get("cover_url") and h.get("cover_url"):
+                    merged_by_ck[ck]["cover_url"] = h["cover_url"]
+
+        final_items: list[dict[str, Any]] = []
+        for ck, it in list(merged_by_ck.items())[: max(1, min(100, int(limit)))]:
+            if ck in owned_map:
+                marks = owned_map[ck].get("marks") or []
+                it["status"] = "in_library"
+                it["status_label"] = "已在库"
+                it["item_id"] = int(owned_map[ck]["id"])
+                it["marks"] = marks
+                it["can_upgrade_ltx"] = not any(m in marks for m in ("无码", "流出", "LTX"))
+            elif ck in tombstones:
+                it["status"] = "tombstoned"
+                it["status_label"] = "墓碑已屏蔽"
+                it["marks"] = []
+                it["can_upgrade_ltx"] = False
+            elif ck in pool_map:
+                it["status"] = "in_pool"
+                it["status_label"] = f"订阅池中 ({pool_map[ck]})"
+                it["marks"] = []
+                it["can_upgrade_ltx"] = False
+            else:
+                it["status"] = "new"
+                it["status_label"] = "未入库"
+                it["marks"] = []
+                it["can_upgrade_ltx"] = False
+            final_items.append(it)
+
+        return {
+            "ok": True,
+            "query": q,
+            "items": final_items,
+            "total": len(final_items),
+            "sources_queried": queried,
         }

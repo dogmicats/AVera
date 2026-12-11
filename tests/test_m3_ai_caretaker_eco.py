@@ -616,7 +616,7 @@ def test_plugins_fault_isolation_mcp_rbac_and_userscript(tmp_path: Path) -> None
             headers={"Authorization": f"Bearer {t_read}"},
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ).json()
-        assert len(m_list_read["result"]["tools"]) == 9
+        assert len(m_list_read["result"]["tools"]) == 13
 
         m_deny = client.post(
             "/mcp",

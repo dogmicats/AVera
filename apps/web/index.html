@@ -94,10 +94,27 @@
             <div class="onboard-title">📁 本地目录 / NFO</div>
             <div class="onboard-sub">直读 MDCx / JavSP / Kodi 或裸视频文件夹</div>
           </button>
+          <button type="button" class="onboard-card" data-onboard="jvedio">
+            <div class="onboard-title">🗃️ Jvedio 老库迁入</div>
+            <div class="onboard-sub">只读导入 Jvedio 收藏、评分、标签与笔记</div>
+          </button>
           <button type="button" class="onboard-card" data-onboard="other_tools">
             <div class="onboard-title">🧩 Stash / 其它</div>
             <div class="onboard-sub">本地目录直连 + 油猴导入心愿单</div>
           </button>
+        </div>
+
+        <!-- Inline Quick Panel for Jvedio SQLite 1-Click Migration -->
+        <div id="onboard-panel-jvedio" class="step-box hidden" style="margin-top: 14px;">
+          <div class="label-strong">🗃️ Jvedio 数据库一键迁入（100% 只读，不改动原文件）</div>
+          <p class="field-hint" style="margin: 6px 0 10px;">支持 Jvedio v4（<code>info.sqlite</code>）与 v5（<code>app_databases.sqlite</code>）。直接上传你的 <code>.sqlite</code> 文件即可先预览再无损导入收藏、评分、自定义标签与笔记；还没扫入的影片会按番号留档，之后扫入自动挂钩。</p>
+          <div class="row-actions tight">
+            <button id="btn-jvedio-pick" type="button" class="glass-btn">📂 选择 Jvedio .sqlite 文件并预检</button>
+            <input id="jvedio-file-input" type="file" accept=".sqlite,.db,.sqlite3" class="hidden" />
+            <button id="btn-jvedio-run" type="button" class="btn-primary avera-cta-primary hidden">✓ 确认无损迁入</button>
+            <span id="jvedio-msg" class="status-msg"></span>
+          </div>
+          <div id="jvedio-preview" class="inline-notice hidden" style="margin-top: 8px;"></div>
         </div>
 
         <!-- Inline Quick Panel for Emby / Jellyfin users (with NSFW library picker & memory-only hybrid mode) -->
@@ -704,6 +721,7 @@
             </label>
             <label class="toggle-chip"><input id="mp-bgm-on" type="checkbox" checked /> 启用 Bangumi 里番中文刮削（免密钥）</label>
             <label class="toggle-chip"><input id="mp-dlsite-on" type="checkbox" checked /> 启用 DLsite（RJ/VJ/BJ 漫剧与音声，免密钥）</label>
+            <label class="toggle-chip"><input id="mp-gfriends-on" type="checkbox" checked /> 内置开启 gfriends 开源演员高清头像库（免配置，自动补全缺失头像）</label>
             <label class="toggle-chip"><input id="mp-auto-boot" type="checkbox" checked /> 自动为国产自拍/AI漫剧零点击建创作者档案</label>
             <label class="toggle-chip"><input id="mp-auto-avatar" type="checkbox" checked /> 本地视频缺头像时自动截取清晰正脸头像</label>
           </div>
@@ -715,32 +733,43 @@
           <div id="mp-test-results" class="triage-list hidden" style="margin-top: 8px;"></div>
 
           <div class="sub-block" style="margin-top: 14px;" data-admin-only="1">
-            <div class="sub-title">📚 省事小工具：一键补演员高清头像 / 导入现成网黄名单</div>
-            <div class="dim" style="font-size: 12px; margin-bottom: 10px;">
-              不想自己找头像或挨个整理网黄别名？点一下即可接入开源演员头像库，或直接上传网上下载的名单文件（JSON / CSV / 纯文本全自动识别，不用选格式）。
+            <div class="sub-title">✏️ 手动补一位创作者或合并别名（零文件、填完即生效）</div>
+            <div class="dim" style="font-size: 12px; margin-bottom: 8px;">
+              平时系统会自动识别，只有当你发现某个网黄/创作者有几个不同马甲没自动合并时，在这里顺手填一下主名和别名即可（无需准备任何文件）。
             </div>
-            <div class="row-actions tight" style="margin-bottom: 10px;">
-              <button id="btn-cp-gfriends-preset" type="button" class="glass-btn">🖼️ 一键接入 gfriends 开源演员头像库</button>
-              <button id="btn-cp-file-trigger" type="button" class="glass-btn">📂 上传本地名单文件（自动识别格式）</button>
-              <input id="cp-file-input" type="file" accept=".json,.csv,.txt" class="hidden" />
+            <div class="form-grid two-col">
+              <label>创作者主名 <input id="quick-alias-name" type="text" placeholder="例如：XYHH" /></label>
+              <label>常见别名 / 社交账号（逗号隔开） <input id="quick-alias-list" type="text" placeholder="例如：小樱花花, @xyhh" /></label>
+            </div>
+            <div class="row-actions tight" style="margin-top: 8px;">
+              <button id="btn-quick-alias-save" type="button" class="glass-btn">保存并自动归并影片</button>
               <span id="cp-msg" class="status-msg"></span>
             </div>
-            <details class="adv-box" style="margin-top: 6px;">
-              <summary>高级：粘贴远程订阅链接或手动输入名单（每行写一个「艺名, 别名1, @账号」）</summary>
-              <div class="form-grid two-col" style="margin-top: 8px;">
-                <label>名单名称 <input id="cp-name" type="text" placeholder="例如：推特网黄别名表" /></label>
-                <label>远程订阅链接（可选，自动识别格式）
+            <details class="adv-box" style="margin-top: 10px;">
+              <summary>高级 · 导出我的别名表，或导入他人分享的别名表（附空白模板下载）</summary>
+              <div class="dim" style="font-size: 12px; margin: 6px 0 8px;">
+                给重度玩家/同好分享用：你可以导出自己整理好的别名表发给朋友，或下载空白模板看清格式后再批量导入（也兼容 Stash 导出的 JSON 与远程 GitHub 链接）。
+              </div>
+              <div class="row-actions tight" style="margin-bottom: 8px;">
+                <a class="glass-btn" href="/api/v1/metadata/creator-packs/template" download="avera-creator-aliases-template.csv">📥 下载空白示例模板 (.csv)</a>
+                <a class="glass-btn" href="/api/v1/metadata/creator-packs/export" download="avera-my-creator-aliases.csv">📤 导出我的创作者别名</a>
+                <button id="btn-cp-file-trigger" type="button" class="glass-btn">📂 导入别人分享的别名表</button>
+                <input id="cp-file-input" type="file" accept=".json,.csv,.txt" class="hidden" />
+              </div>
+              <div class="form-grid two-col" style="margin-top: 6px;">
+                <label>订阅名称 <input id="cp-name" type="text" placeholder="例如：同好分享的网黄别名表" /></label>
+                <label>远程链接（可选，自动识别格式）
                   <input id="cp-url" type="text" placeholder="粘贴 GitHub 原始 JSON / CSV 链接" />
                 </label>
-                <label class="span-2">或直接粘贴内容（支持纯文本每行一个、CSV 或 JSON，自动识别）
-                  <textarea id="cp-raw" rows="3" placeholder="XYHH, 小樱花花, @xyhh&#10;玩偶姐姐, HongKongDoll"></textarea>
+                <label class="span-2">或直接粘贴内容（每行写一个「主名, 别名1, @账号」）
+                  <textarea id="cp-raw" rows="2" placeholder="XYHH, 小樱花花, @xyhh&#10;玩偶姐姐, HongKongDoll"></textarea>
                 </label>
               </div>
               <div class="row-actions tight" style="margin-top: 8px;">
                 <button id="btn-cp-import" type="button" class="btn-primary avera-cta-primary">📥 导入并立即匹配</button>
               </div>
+              <div id="cp-list" class="triage-list" style="margin-top: 8px;"></div>
             </details>
-            <div id="cp-list" class="triage-list" style="margin-top: 8px;"></div>
           </div>
         </details>
 
@@ -752,8 +781,10 @@
           </div>
           <div class="row-actions tight">
             <button id="btn-rules-rollback" class="glass-btn">回滚至上一版规则包</button>
+            <button id="btn-mirror-speedtest" type="button" class="glass-btn">⚡ 刮削镜像池一键测速切源</button>
             <span id="rules-msg" class="status-msg"></span>
           </div>
+          <div id="mirror-results" class="triage-list hidden" style="margin-top: 8px;"></div>
         </details>
       </section>
 
@@ -785,6 +816,14 @@
 
             <div class="sub-title" style="margin-top: 14px;">可恢复回收站（随时一键还原）</div>
             <div id="recycle-list" class="triage-list"></div>
+
+            <div class="sub-title" style="margin-top: 14px;">🧹 一键清理空目录与孤儿 NFO / 残图（先预览 · 进回收站不硬删）</div>
+            <div class="row-actions tight">
+              <button id="btn-hk-preview" type="button" class="glass-btn">🔍 扫描空目录与孤儿残留</button>
+              <button id="btn-hk-exec" type="button" class="btn-primary avera-cta-primary hidden">♻️ 移入同卷回收站</button>
+              <span id="hk-msg" class="status-msg"></span>
+            </div>
+            <div id="hk-list" class="triage-list" style="margin-top: 6px;"></div>
           </div>
 
           <!-- LLM Translator & 7-Fuse Budget Card -->
@@ -1214,15 +1253,34 @@
 
           <div class="channel-card">
             <div class="channel-head" style="margin-bottom: 8px;">
-              <div class="label-strong">③ 双维口味画像与多源追更雷达（JAV + 欧美 + 网黄）</div>
+              <div class="label-strong">③ 双维口味画像与五维追更雷达（演员曾用名 / 关键词 / 厂牌 / 导演 / 系列）</div>
               <button id="btn-radar-poll" type="button" class="glass-btn">🔄 立即巡检新片</button>
             </div>
             <div id="ai-taste-box" class="chip-list"></div>
-            <div class="row-actions tight">
-              <input id="radar-follow-input" type="text" placeholder="关注 JAV / 欧美演员或网黄（如 Lana Rhoades / 三上悠亚）" style="flex:1;" />
-              <button id="btn-radar-follow" class="glass-btn">+ 关注雷达</button>
+            <div class="row-actions tight" style="flex-wrap:wrap;gap:6px;">
+              <select id="radar-sub-kind" class="glass-select" style="width:auto;">
+                <option value="actor">演员（联动曾用名）</option>
+                <option value="keyword">标题关键词</option>
+                <option value="studio">厂牌 / 片商</option>
+                <option value="director">导演</option>
+                <option value="series">系列</option>
+              </select>
+              <select id="radar-sub-mode" class="glass-select" style="width:auto;">
+                <option value="new_only">只追新作（默认）</option>
+                <option value="full_backfill">历史全量查漏</option>
+              </select>
+              <input id="radar-follow-input" type="text" placeholder="输入演员/厂牌/关键词（如 河北彩伽 / S1 / Lana Rhoades）" style="flex:1;min-width:180px;" />
+              <label class="toggle-chip" style="padding:4px 8px;"><input id="radar-noise-preset" type="checkbox" checked /> 过滤合集/写真/VR</label>
+              <button id="btn-radar-follow" class="glass-btn">+ 订阅</button>
             </div>
             <div id="radar-box" class="triage-list" style="margin-top: 8px;"></div>
+
+            <div class="sub-title" style="margin-top: 12px;">🌐 全网聚合发现搜索（直标 已在库 / 订阅池 / 墓碑 / 可升 LTX）</div>
+            <div class="row-actions tight">
+              <input id="fed-search-input" type="text" placeholder="输入番号、演员或关键词，多源并发聚合查找" style="flex:1;" />
+              <button id="btn-fed-search" type="button" class="glass-btn">聚合搜索</button>
+            </div>
+            <div id="fed-search-results" class="triage-list" style="margin-top: 6px;"></div>
           </div>
         </div>
       </section>
@@ -1267,9 +1325,21 @@
           </div>
 
           <div class="channel-card">
-            <div class="label-strong">③ Claude Desktop / Cursor / Antigravity MCP 接入示例</div>
-            <div class="field-hint">原生端点 <code>POST /mcp</code>（JSON-RPC 2.0 Streamable HTTP）与本地 <code>python -m server.mcp</code> 均已就绪。</div>
+            <div class="channel-head" style="margin-bottom: 6px;">
+              <div>
+                <div class="label-strong">③ 30 秒接入你的 AI 助手（25 个全能 MCP 工具 · 9 类实时遥控画布）</div>
+                <div class="field-hint">原生 <code>POST /mcp</code> + SSE 实时联动：用你已订阅的 Claude / Antigravity / Cursor（AVera 侧 0 Token 消耗）。</div>
+              </div>
+              <label class="toggle-chip" style="padding:4px 8px;"><input id="mcp-live-canvas-toggle" type="checkbox" checked /> 允许 AI 联动当前界面</label>
+            </div>
+            <div class="row-actions tight" style="margin-bottom: 8px;">
+              <button id="btn-mcp-copy-claude" type="button" class="glass-btn">📋 复制 Claude / Antigravity 配置</button>
+              <button id="btn-mcp-copy-cursor" type="button" class="glass-btn">📋 复制 Cursor / Codex 配置</button>
+              <span id="mcp-sse-status" class="safe-pill">SSE 实时待命</span>
+            </div>
             <pre id="mcp-snippet" class="output-box"></pre>
+            <div class="sub-title" style="margin-top: 10px;">💡 场景化灵感提示卡（点一下直接复制给你的 AI 助手）</div>
+            <div id="mcp-prompt-cards" class="chip-list" style="margin-top: 6px;"></div>
           </div>
         </div>
       </section>
@@ -1393,11 +1463,31 @@
             <div class="row-actions tight">
               <button id="btn-det-save-lock" class="btn-primary avera-cta-primary">🔒 保存并锁定字段</button>
               <button id="btn-det-rescrape" class="glass-btn">🔄 重新刮削此片（校验锁）</button>
+              <button id="btn-det-sub-zh" type="button" class="glass-btn">🈳 AI 精译中字</button>
+              <button id="btn-det-sub-bi" type="button" class="glass-btn">🇯🇵🇨🇳 AI 中日双语</button>
+              <button id="btn-det-gif-3" type="button" class="glass-btn" data-gif-sec="3">🎞️ 截 3s 高清 GIF</button>
+              <button id="btn-det-gif-5" type="button" class="glass-btn" data-gif-sec="5">🎞️ 截 5s GIF</button>
+              <button id="btn-det-gif-8" type="button" class="glass-btn" data-gif-sec="8">🎞️ 截 8s GIF</button>
+              <button id="btn-det-handoff-ai" type="button" class="glass-btn">✨ 交给我的 AI 助手 ↗</button>
               <span id="det-msg" class="status-msg"></span>
             </div>
           </details>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Real-Time MCP AI Stage Modal (9 Canvas View Types via SSE `ai_present`) -->
+  <div id="ai-stage-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet avera-edge-light" style="max-width: 780px;">
+      <div class="modal-head">
+        <div>
+          <strong id="ai-stage-title">✨ AI 实时画布</strong>
+          <span id="ai-stage-badge" class="safe-pill" style="margin-left: 8px;"></span>
+        </div>
+        <button id="btn-ai-stage-close" type="button" class="glass-btn">关闭 ✕</button>
+      </div>
+      <div id="ai-stage-body" style="padding: 14px 18px 18px; max-height: 70vh; overflow: auto;"></div>
     </div>
   </div>
 

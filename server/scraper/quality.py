@@ -51,7 +51,7 @@ def _same_device(p1: Path, p2: Path) -> bool:
 
 def quality_score_of(version_tags: list[str], file_size: int = 0, has_external_sub: bool = False) -> tuple[int, str]:
     """Deterministic quality ladder (DESIGN_DATA_SCRAPER.md §8):
-      1. Cracked / Uncensored Leaked > Standard Censored (+1000)
+      1. Native Uncensored / Leaked (+1200) > LTX HD Cracked (+1100) > Legacy Cracked (+1000) > Standard Censored (+0)
       2. Native / External Chinese Subtitles > Unsubbed (+300)
       3. 4K (+120) > 1080P (+60) > 720P (+20) + reasonable file size tie-breaker (0..40)
     """
@@ -60,9 +60,15 @@ def quality_score_of(version_tags: list[str], file_size: int = 0, has_external_s
     score = 0
     labels: list[str] = []
 
-    if "破解" in marks or "流出" in marks or "无码" in marks:
+    if "流出" in marks or "无码" in marks:
+        score += 1200
+        labels.append("原生无码/流出")
+    elif "LTX" in marks or "LTX" in upper_tags:
+        score += 1100
+        labels.append("LTX高清破解")
+    elif "破解" in marks:
         score += 1000
-        labels.append("无码/破解")
+        labels.append("常规破解")
     else:
         labels.append("普通有码")
 

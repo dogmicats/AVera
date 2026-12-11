@@ -41,6 +41,10 @@ from server.scraper.stashbox import FANSDB_DEFAULT_URL, STASHDB_DEFAULT_URL, Sta
 from server.scraper.tpdb import TPDB_DEFAULT_BASE_URL, ThePornDBClient
 
 _PROVIDERS_SETTINGS_KEY = "non_jav_metadata_providers_v1"
+GFRIENDS_DEFAULT_URLS: tuple[str, ...] = (
+    "https://raw.githubusercontent.com/gfriends/gfriends/master/Filetree.json",
+    "https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Filetree.json",
+)
 _SEED_PATH = Path(__file__).resolve().parent / "cn_studios_seed.json"
 _CN_STUDIOS_CACHE: dict[str, str] | None = None
 
@@ -111,6 +115,7 @@ class MetadataProvidersConfigService:
         "bangumi_enabled": True,
         "bangumi_token": "",
         "dlsite_enabled": True,
+        "gfriends_enabled": True,
         "auto_bootstrap_creators": True,
         "auto_yunet_avatar": True,
     }
@@ -516,6 +521,93 @@ class CreatorPackManager:
             source_url=url,
             retroactive_claim=True,
         )
+
+    def ensure_gfriends_synced(self, *, force: bool = False, max_age_hours: int = 168) -> dict[str, Any]:
+        """Built-in zero-click gfriends avatar index sync (cached 7 days; uses ProxyRouter + CDN fallback)."""
+        import datetime as _dt
+
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute(
+                "SELECT last_synced_at, entry_count FROM creator_packs WHERE pack_id = 'gfriends_official'"
+            ).fetchone()
+        if row and not force and str(row["last_synced_at"] or ""):
+            try:
+                ts = _dt.datetime.fromisoformat(str(row["last_synced_at"]).replace("Z", "+00:00"))
+                age_h = (_dt.datetime.now(_dt.timezone.utc) - ts).total_seconds() / 3600.0
+                if age_h < max_age_hours and int(row["entry_count"] or 0) > 0:
+                    return {
+                        "ok": True,
+                        "cached": True,
+                        "entries_parsed": int(row["entry_count"] or 0),
+                        "last_synced_at": str(row["last_synced_at"]),
+                    }
+            except Exception:
+                pass
+
+        last_err = ""
+        for url in GFRIENDS_DEFAULT_URLS:
+            kw: dict[str, Any] = {
+                "timeout": 18.0,
+                "follow_redirects": True,
+                "headers": {"User-Agent": "AVera-gfriends/1.0"},
+            }
+            if self._transport is not None:
+                kw["transport"] = self._transport
+            elif self.proxy_router is not None:
+                _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
+                if px:
+                    kw["proxy"] = px
+            try:
+                with httpx.Client(**kw) as hc:
+                    resp = hc.get(url)
+                if resp.status_code == 200 and resp.text.strip():
+                    res = self.import_pack_data(
+                        pack_id="gfriends_official",
+                        name="gfriends 内置开源演员头像库",
+                        raw_text=resp.text,
+                        pack_format="gfriends_json",
+                        source_url=url,
+                        retroactive_claim=False,
+                    )
+                    res["source_url"] = url
+                    return res
+                last_err = f"HTTP {resp.status_code}"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}"
+        return {"ok": False, "error": f"gfriends 头像库暂不可达（{last_err or '网络超时'}）"}
+
+    @staticmethod
+    def sample_template_csv() -> str:
+        """Human-friendly UTF-8 CSV template explaining the exact alias list format."""
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["name", "aliases", "social_handle", "platform", "avatar_url"])
+        w.writerow(["XYHH", "小樱花花|樱花妹", "@xyhh", "twitter", ""])
+        w.writerow(["HongKongDoll", "玩偶姐姐|香港玩偶", "@hongkongdoll", "onlyfans", ""])
+        return "\ufeff" + buf.getvalue()
+
+    def export_creators_csv(self) -> str:
+        """Export current user's creators & aliases as a shareable UTF-8 CSV."""
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["name", "aliases", "social_handle", "platform", "avatar_url"])
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                "SELECT canonical_name, aliases_json, social_handle, platform, avatar_path "
+                "FROM actors WHERE creator_kind != 'jav_actor' OR aliases_json != '[]' "
+                "ORDER BY canonical_name ASC LIMIT 2000"
+            ).fetchall()
+        for r in rows:
+            aliases = _parse_aliases_json(r["aliases_json"])
+            av = str(r["avatar_path"] or "")
+            w.writerow([
+                str(r["canonical_name"] or ""),
+                "|".join(aliases),
+                str(r["social_handle"] or ""),
+                str(r["platform"] or ""),
+                av if av.startswith(("http://", "https://")) else "",
+            ])
+        return "\ufeff" + buf.getvalue()
 
 
 class AutoCreatorBootstrapService:
@@ -1075,6 +1167,22 @@ class AutoCreatorBootstrapService:
         llm_dropped = 0
         avatars_extracted = 0
 
+        # Stage 0: Built-in gfriends avatar index auto-sync (zero-click, 7-day cache)
+        gfriends_synced = 0
+        if run_external_enrich and self.providers_cfg.get_raw_config().get("gfriends_enabled", True):
+            try:
+                pm = CreatorPackManager(
+                    self.db,
+                    self.creators,
+                    proxy_router=self.proxy_router,
+                    transport=self._transport,
+                )
+                gf = pm.ensure_gfriends_synced(force=False)
+                if gf.get("ok"):
+                    gfriends_synced = int(gf.get("applied") or gf.get("entries_parsed") or 0)
+            except Exception:
+                pass
+
         # Stage 1: External open-metadata enrichment for non-JAV items missing metadata
         if run_external_enrich:
             with self.db.catalog_db() as cconn:
@@ -1163,6 +1271,7 @@ class AutoCreatorBootstrapService:
 
         return {
             "ok": True,
+            "gfriends_synced": gfriends_synced,
             "enriched_items": enriched_items,
             "auto_created_creators": auto_created,
             "auto_claimed_items": auto_claimed,
@@ -1170,6 +1279,83 @@ class AutoCreatorBootstrapService:
             "llm_dropped_noise": llm_dropped,
             "avatars_extracted": avatars_extracted,
             "ran_at": now,
+        }
+
+    def crop_actor_portrait_avatar(self, actor_id: int, *, image_path: str = "") -> dict[str, Any]:
+        """Reuse built-in OpenCV YuNet face detector to smart-crop a 1:1 400x400 WebP face avatar
+        from a full-body/half-body actor portrait or one of the actor's item covers."""
+        with self.db.catalog_db() as cconn:
+            arow = cconn.execute(
+                "SELECT id, canonical_name, avatar_path, locked_fields_json FROM actors WHERE id = ?",
+                (int(actor_id),),
+            ).fetchone()
+            if not arow:
+                raise FileNotFoundError(f"演员/创作者不存在：{actor_id}")
+            cand_img = (image_path or "").strip() or str(arow["avatar_path"] or "").strip()
+            if not cand_img or cand_img.startswith(("http://", "https://")) or not Path(cand_img).is_file():
+                crow = cconn.execute(
+                    "SELECT ci.poster_path, ci.cover_path FROM catalog_items ci "
+                    "JOIN item_actors ia ON ia.item_id = ci.id "
+                    "WHERE ia.actor_id = ? AND (ci.poster_path != '' OR ci.cover_path != '') "
+                    "ORDER BY ci.updated_at DESC LIMIT 1",
+                    (int(actor_id),),
+                ).fetchone()
+                if crow:
+                    for p_str in (str(crow["poster_path"] or ""), str(crow["cover_path"] or "")):
+                        if p_str and Path(p_str).is_file():
+                            cand_img = p_str
+                            break
+        if not cand_img or not Path(cand_img).is_file():
+            return {"ok": False, "error": "暂无可用的本地全身照或封面图可供人脸裁剪"}
+
+        try:
+            with Image.open(cand_img) as im:
+                rgb = im.convert("RGB")
+                w, h = rgb.size
+                cx, cy, side = w // 2, int(h * 0.32), max(64, min(w, h))
+                face_detected = False
+                try:
+                    import numpy as np
+
+                    det = _get_yunet_detector()
+                    if det is not None:
+                        arr = np.array(rgb)[:, :, ::-1].copy()
+                        det.setInputSize((w, h))
+                        _, faces = det.detect(arr)
+                        if faces is not None and len(faces) > 0:
+                            best = max(faces, key=lambda f: float(f[14]) * (float(f[2]) * float(f[3])) ** 0.35)
+                            fx, fy, fw, fh = float(best[0]), float(best[1]), float(best[2]), float(best[3])
+                            cx = int(fx + fw * 0.5)
+                            cy = int(fy + fh * 0.48)
+                            side = int(max(fw, fh) * 2.2)
+                            side = max(120, min(side, min(w, h)))
+                            face_detected = True
+                except Exception:
+                    pass
+
+                half = side // 2
+                left = max(0, min(w - side, cx - half))
+                top = max(0, min(h - side, cy - half))
+                cropped = rgb.crop((left, top, left + side, top + side)).resize((400, 400), Image.Resampling.LANCZOS)
+                out_dir = self.assets_dir / "avatars"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_file = out_dir / f"yunet_actor_{int(actor_id)}.webp"
+                cropped.save(out_file, format="WEBP", quality=86, method=4)
+        except Exception as exc:
+            return {"ok": False, "error": f"人脸裁图失败：{exc}"}
+
+        now = utc_now_iso()
+        with self.db.catalog_db() as cconn:
+            cconn.execute(
+                "UPDATE actors SET avatar_path = ?, updated_at = ? WHERE id = ?",
+                (str(out_file), now, int(actor_id)),
+            )
+        return {
+            "ok": True,
+            "actor_id": int(actor_id),
+            "avatar_path": str(out_file),
+            "face_detected": face_detected,
+            "method": "yunet_face_crop" if face_detected else "upper_center_crop",
         }
 
     def normalize_creators_with_llm(self, *, max_creators: int = 30) -> dict[str, Any]:
@@ -1342,8 +1528,24 @@ class AutoCreatorBootstrapService:
                 ms = int((_time.perf_counter() - t0) * 1000)
                 return {"provider": "dlsite", "label": "DLsite (3D/音声免密钥)", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": f"无法连接（请检查刮削代理）：{type(exc).__name__}"}
 
+        def _test_gfriends() -> dict[str, Any]:
+            t0 = _time.perf_counter()
+            last_err = ""
+            for u in GFRIENDS_DEFAULT_URLS:
+                try:
+                    with httpx.Client(**_http_kw(u, {"User-Agent": "AVera-gfriends/1.0"})) as hc:
+                        resp = hc.head(u)
+                    ms = int((_time.perf_counter() - t0) * 1000)
+                    if resp.status_code in (200, 302, 304):
+                        return {"provider": "gfriends", "label": "gfriends (内置开源头像库)", "ok": True, "configured": True, "status_code": resp.status_code, "latency_ms": ms, "message": f"连接正常 · 内置自动生效 · {ms}ms"}
+                    last_err = f"HTTP {resp.status_code}"
+                except Exception as exc:
+                    last_err = type(exc).__name__
+            ms = int((_time.perf_counter() - t0) * 1000)
+            return {"provider": "gfriends", "label": "gfriends (内置开源头像库)", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": f"暂不可达（{last_err or '请检查代理'}）"}
+
         p_norm = (provider or "all").strip().lower()
-        targets = ["stashdb", "fansdb", "tpdb", "bangumi", "dlsite"] if p_norm == "all" else [p_norm]
+        targets = ["stashdb", "fansdb", "tpdb", "bangumi", "dlsite", "gfriends"] if p_norm == "all" else [p_norm]
         if p_norm == "all" and str(raw_cfg.get("custom_stashbox_url") or "").strip():
             targets.insert(2, "custom_stashbox")
 
@@ -1361,6 +1563,8 @@ class AutoCreatorBootstrapService:
                 results.append(_test_bangumi())
             elif t == "dlsite":
                 results.append(_test_dlsite())
+            elif t == "gfriends":
+                results.append(_test_gfriends())
 
         any_ok = any(r["ok"] for r in results)
         all_configured_ok = all(r["ok"] for r in results if r.get("configured")) if any(r.get("configured") for r in results) else False

@@ -4233,6 +4233,61 @@
         }
       }
     },
+    "/api/v1/creators/{creator_id}/crop-avatar": {
+      "post": {
+        "tags": [
+          "v1-creators-dedup"
+        ],
+        "summary": "Crop Actor Or Creator Avatar Api",
+        "description": "Smart-crop a 1:1 400x400 WebP face avatar using built-in YuNet from a full/half-body portrait or cover.",
+        "operationId": "crop_actor_or_creator_avatar_api_api_v1_creators__creator_id__crop_avatar_post",
+        "parameters": [
+          {
+            "name": "creator_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Creator Id"
+            }
+          },
+          {
+            "name": "image_path",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Image Path"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Crop Actor Or Creator Avatar Api Api V1 Creators  Creator Id  Crop Avatar Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/creators/auto-bootstrap": {
       "post": {
         "tags": [
@@ -4393,6 +4448,92 @@
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
                 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/metadata/gfriends/refresh": {
+      "post": {
+        "tags": [
+          "v1-creators-dedup"
+        ],
+        "summary": "Refresh Builtin Gfriends Api",
+        "description": "Refresh the built-in zero-click gfriends avatar index on demand.",
+        "operationId": "refresh_builtin_gfriends_api_api_v1_metadata_gfriends_refresh_post",
+        "parameters": [
+          {
+            "name": "force",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Force"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Refresh Builtin Gfriends Api Api V1 Metadata Gfriends Refresh Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/metadata/creator-packs/template": {
+      "get": {
+        "tags": [
+          "v1-creators-dedup"
+        ],
+        "summary": "Download Creator Pack Template",
+        "description": "Download a ready-to-edit UTF-8 CSV sample template for sharing creator aliases.",
+        "operationId": "download_creator_pack_template_api_v1_metadata_creator_packs_template_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/metadata/creator-packs/export": {
+      "get": {
+        "tags": [
+          "v1-creators-dedup"
+        ],
+        "summary": "Export Creator Aliases Csv",
+        "description": "Export current user's creators and aliases as a shareable UTF-8 CSV.",
+        "operationId": "export_creator_aliases_csv_api_v1_metadata_creator_packs_export_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           }
@@ -7756,6 +7897,184 @@
         }
       }
     },
+    "/api/v1/radar/subscriptions": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "List 5D Radar Subscriptions",
+        "operationId": "list_5d_radar_subscriptions_api_v1_radar_subscriptions_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response List 5D Radar Subscriptions Api V1 Radar Subscriptions Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Upsert 5D Radar Subscription",
+        "operationId": "upsert_5d_radar_subscription_api_v1_radar_subscriptions_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Upsert 5D Radar Subscription Api V1 Radar Subscriptions Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/radar/subscriptions/{sub_id}": {
+      "delete": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Delete 5D Radar Subscription",
+        "operationId": "delete_5d_radar_subscription_api_v1_radar_subscriptions__sub_id__delete",
+        "parameters": [
+          {
+            "name": "sub_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Sub Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Delete 5D Radar Subscription Api V1 Radar Subscriptions  Sub Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/radar/avwiki-aliases": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Lookup Avwiki Aliases Api",
+        "operationId": "lookup_avwiki_aliases_api_api_v1_radar_avwiki_aliases_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Lookup Avwiki Aliases Api Api V1 Radar Avwiki Aliases Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/discover/federated": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Federated Discover Search Api",
+        "operationId": "federated_discover_search_api_api_v1_discover_federated_get",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "sources",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "local,scraper,open_registries",
+              "title": "Sources"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "default": 30,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Federated Discover Search Api Api V1 Discover Federated Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/caretaker/digest": {
       "get": {
         "tags": [
@@ -9071,6 +9390,562 @@
                   "additionalProperties": true,
                   "title": "Response Ingest Pipeline Status Api V1 Ingest Pipeline Status Get"
                 }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events/stream": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Sse Events Stream",
+        "description": "Per-user SSE push channel for 9-view real-time MCP `present_to_client` remote canvas.",
+        "operationId": "sse_events_stream_api_v1_events_stream_get",
+        "parameters": [
+          {
+            "name": "device_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "web",
+              "title": "Device Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/client-context": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Get Client Context Api",
+        "operationId": "get_client_context_api_api_v1_client_context_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Client Context Api Api V1 Client Context Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Update Client Context Api",
+        "operationId": "update_client_context_api_api_v1_client_context_put",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Update Client Context Api Api V1 Client Context Put"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/events/live-canvas": {
+      "put": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Toggle Live Canvas Api",
+        "operationId": "toggle_live_canvas_api_api_v1_events_live_canvas_put",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Toggle Live Canvas Api Api V1 Events Live Canvas Put"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ai-stage": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "List Ai Stages Api",
+        "operationId": "list_ai_stages_api_api_v1_ai_stage_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 20,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Ai Stages Api Api V1 Ai Stage Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ai-stage/{stage_id}": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Get Ai Stage Api",
+        "operationId": "get_ai_stage_api_api_v1_ai_stage__stage_id__get",
+        "parameters": [
+          {
+            "name": "stage_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Stage Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Get Ai Stage Api Api V1 Ai Stage  Stage Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mcp/onboarding": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Mcp Onboarding Wizard",
+        "description": "30-second plug-and-play MCP config templates & scenario prompt cards (0 Token burn on AVera).",
+        "operationId": "mcp_onboarding_wizard_api_v1_mcp_onboarding_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Mcp Onboarding Wizard Api V1 Mcp Onboarding Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/scraper/mirrors": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Get Scraper Mirrors",
+        "operationId": "get_scraper_mirrors_api_v1_scraper_mirrors_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Scraper Mirrors Api V1 Scraper Mirrors Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Update Scraper Mirrors",
+        "operationId": "update_scraper_mirrors_api_v1_scraper_mirrors_put",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Update Scraper Mirrors Api V1 Scraper Mirrors Put"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/scraper/mirrors/speed-test": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Speed Test Scraper Mirrors",
+        "operationId": "speed_test_scraper_mirrors_api_v1_scraper_mirrors_speed_test_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Speed Test Scraper Mirrors Api V1 Scraper Mirrors Speed Test Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/migration/jvedio/dry-run": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Jvedio Import Dry Run",
+        "operationId": "jvedio_import_dry_run_api_v1_migration_jvedio_dry_run_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Jvedio Import Dry Run Api V1 Migration Jvedio Dry Run Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/migration/jvedio/run": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Jvedio Import Run",
+        "operationId": "jvedio_import_run_api_v1_migration_jvedio_run_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Jvedio Import Run Api V1 Migration Jvedio Run Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/migration/jvedio/upload": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Jvedio Import Upload",
+        "description": "Upload a Jvedio `.sqlite` database directly from the browser for dry-run preview or import.",
+        "operationId": "jvedio_import_upload_api_v1_migration_jvedio_upload_post",
+        "parameters": [
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Dry Run"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_jvedio_import_upload_api_v1_migration_jvedio_upload_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Jvedio Import Upload Api V1 Migration Jvedio Upload Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/housekeeping/preview": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Housekeeping Preview Api",
+        "operationId": "housekeeping_preview_api_api_v1_housekeeping_preview_get",
+        "parameters": [
+          {
+            "name": "library_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Library Key"
+            }
+          },
+          {
+            "name": "include_cloud",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Cloud"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Housekeeping Preview Api Api V1 Housekeeping Preview Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/housekeeping/execute": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Housekeeping Execute Api",
+        "operationId": "housekeeping_execute_api_api_v1_housekeeping_execute_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Housekeeping Execute Api Api V1 Housekeeping Execute Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/items/{item_id}/gif": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Export Item Gif Api",
+        "description": "Export a 3s / 5s / 8s 720p HD GIF clip from the item's playable video source.",
+        "operationId": "export_item_gif_api_api_v1_items__item_id__gif_post",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Export Item Gif Api Api V1 Items  Item Id  Gif Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/media/gif/{filename}": {
+      "get": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Download Generated Gif Api",
+        "operationId": "download_generated_gif_api_api_v1_media_gif__filename__get",
+        "parameters": [
+          {
+            "name": "filename",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Filename"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -12868,6 +13743,30 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response V1 Sub Save Api V1 Subtitles Save Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subtitles/translate": {
+      "post": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Sub Translate",
+        "description": "On-demand AI subtitle translation (`zh` or `bilingual`) with permanent sha256 cache.",
+        "operationId": "v1_sub_translate_api_v1_subtitles_translate_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response V1 Sub Translate Api V1 Subtitles Translate Post"
                 }
               }
             }
@@ -24504,6 +25403,20 @@
         ],
         "title": "Body_ai_upload_subtitle_api_v1_ai_subtitles__canonical_key__upload_post"
       },
+      "Body_jvedio_import_upload_api_v1_migration_jvedio_upload_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_jvedio_import_upload_api_v1_migration_jvedio_upload_post"
+      },
       "CaretakerHeartbeatPayload": {
         "properties": {
           "job_id": {
@@ -25983,6 +26896,17 @@
             ],
             "title": "Dlsite Enabled"
           },
+          "gfriends_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gfriends Enabled"
+          },
           "auto_bootstrap_creators": {
             "anyOf": [
               {
@@ -26013,7 +26937,7 @@
         "properties": {
           "provider": {
             "type": "string",
-            "pattern": "^(all|stashdb|fansdb|custom_stashbox|tpdb|bangumi|dlsite)$",
+            "pattern": "^(all|stashdb|fansdb|custom_stashbox|tpdb|bangumi|dlsite|gfriends)$",
             "title": "Provider",
             "default": "all"
           },

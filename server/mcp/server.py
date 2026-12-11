@@ -1,6 +1,7 @@
 """AVera Native MCP Server (JSON-RPC 2.0, 3-Tier Scoped RBAC, Mandatory Two-Phase Dry-Run).
 
-Exposes all 17 design-doc tools (including 4 natural-language plugin co-creation tools)
+Exposes all 25 design-doc tools (including 9-view SSE real-time canvas `present_to_client`,
+5D follow radar, 3-source subtitles, housekeeping preview, and 4 plugin co-creation tools)
 over both Streamable HTTP (`POST /mcp`) and stdio (`python -m server.mcp`).
 """
 
@@ -216,6 +217,113 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "description": "Hot-reload all plugins from plugins_dir and return loaded/failed summary, actions, and Caretaker schedules.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    # --- 8 New Agent-Native Tools (Total = 25 Tools · DESIGN_CARETAKER_ECOSYSTEM.md §6.3) ---
+    {
+        "name": "query_catalog_advanced",
+        "scope": "read",
+        "description": "Advanced multi-filter catalog query (marks/LTX/subtitles/rating/content_type/exclude/stats) respecting user library scope.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": ""},
+                "content_type": {"type": "string", "default": ""},
+                "mark": {"type": "string", "description": "Filter by mark: 无码 / 流出 / LTX / 破解 / 中字 / 4K"},
+                "has_subtitles": {"type": "boolean"},
+                "min_rating": {"type": "number", "default": 0},
+                "unwatched_only": {"type": "boolean", "default": False},
+                "exclude_keywords": {"type": "array", "items": {"type": "string"}},
+                "limit": {"type": "integer", "default": 20},
+            },
+        },
+    },
+    {
+        "name": "list_libraries_and_groups",
+        "scope": "read",
+        "description": "List authorized libraries, materialized SmartGroups (respecting private isolation), and CreatorHub summary.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_client_context",
+        "scope": "read",
+        "description": "Read the user's currently active client browsing focus (page, item, actor, group, playback_ms) and SSE connection status.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "present_to_client",
+        "scope": "curate",
+        "description": "Push any of 9 rich interactive canvas views over SSE (`curated_stage`, `filtered_view`, `actor_spotlight`, `clip_playlist`, `navigate_subpage`, `triage_deck`, `action_proposal`, `item_play`, `insight_board`) and persist a 7-day `ai_stage` snapshot + `avera://` deep link.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "view_type": {
+                    "type": "string",
+                    "enum": [
+                        "curated_stage", "filtered_view", "actor_spotlight", "clip_playlist",
+                        "navigate_subpage", "triage_deck", "action_proposal", "item_play", "insight_board",
+                    ],
+                },
+                "title": {"type": "string", "default": ""},
+                "payload": {"type": "object"},
+                "ttl_days": {"type": "integer", "default": 7},
+            },
+            "required": ["view_type", "payload"],
+        },
+    },
+    {
+        "name": "manage_subscriptions",
+        "scope": "curate",
+        "description": "Manage 5D follow radar subscriptions (actor+AVWIKI / keyword / studio / director / series), new_only vs full_backfill mode, and noise exclusion presets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "upsert", "delete"], "default": "list"},
+                "kind": {"type": "string", "enum": ["actor", "keyword", "studio", "director", "series"], "default": "actor"},
+                "target_value": {"type": "string"},
+                "mode": {"type": "string", "enum": ["new_only", "full_backfill"], "default": "new_only"},
+                "noise_preset_enabled": {"type": "boolean", "default": True},
+                "exclude_keywords": {"type": "array", "items": {"type": "string"}},
+                "sub_id": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "search_and_fetch_subtitles",
+        "scope": "curate",
+        "description": "Search subtitles across xunlei + javzimu + avsubtitles.com (JP), optionally score/save best candidate or trigger on-demand AI zh/bilingual translation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "canonical_key": {"type": "string"},
+                "query": {"type": "string", "default": ""},
+                "action": {"type": "string", "enum": ["search", "translate"], "default": "search"},
+                "translate_mode": {"type": "string", "enum": ["zh", "bilingual"], "default": "zh"},
+            },
+            "required": ["canonical_key"],
+        },
+    },
+    {
+        "name": "find_upgrade_and_dedup",
+        "scope": "read",
+        "description": "Analyze LTX / cracked / 4K quality upgrade candidates and local perceptual video duplicates (`duplicate_candidates`).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "default": 30},
+            },
+        },
+    },
+    {
+        "name": "run_housekeeping_preview",
+        "scope": "admin",
+        "description": "Mandatory dry-run preview of empty directories, orphan .nfo/stray images, and redundant low-quality versions (never hard-deletes).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "library_key": {"type": "string", "default": ""},
+                "include_cloud": {"type": "boolean", "default": False},
+            },
+        },
+    },
 ]
 
 _TOOL_BY_NAME = {t["name"]: t for t in MCP_TOOLS}
@@ -239,7 +347,15 @@ class AveraMCPServer:
             if SCOPE_RANK[t["scope"]] <= rank
         ]
 
-    def call_tool(self, name: str, arguments: dict[str, Any], *, scope: str = "read") -> dict[str, Any]:
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        scope: str = "read",
+        user_id: int = 1,
+        allowed_library_keys: list[str] | None = None,
+    ) -> dict[str, Any]:
         spec = _TOOL_BY_NAME.get(name)
         if not spec:
             raise ValueError(f"Unknown MCP tool: {name}")
@@ -250,7 +366,12 @@ class AveraMCPServer:
         args = arguments or {}
 
         if name == "search_smart":
-            return self.ctx.search_curate.search_3d(str(args.get("query") or ""), limit=int(args.get("limit") or 15))
+            return self.ctx.search_curate.search_3d(
+                str(args.get("query") or ""),
+                limit=int(args.get("limit") or 15),
+                user_id=user_id,
+                allowed_library_keys=allowed_library_keys,
+            )
 
         if name == "get_item_detail":
             ck = str(args.get("canonical_key") or "").strip()
@@ -410,6 +531,187 @@ class AveraMCPServer:
                     }
                     for p in self.ctx.plugins.list_plugins()
                 ],
+            }
+
+        if name == "query_catalog_advanced":
+            q = str(args.get("query") or "").strip().lower()
+            ct = str(args.get("content_type") or "").strip().lower()
+            want_mark = str(args.get("mark") or "").strip()
+            min_r = float(args.get("min_rating") or 0)
+            unwatched = bool(args.get("unwatched_only", False))
+            has_sub = args.get("has_subtitles")
+            excl = [str(x).strip().lower() for x in (args.get("exclude_keywords") or []) if str(x).strip()]
+            lim = max(1, min(100, int(args.get("limit") or 20)))
+
+            with self.ctx.db.user_db() as uconn:
+                fav_cks = {
+                    str(r["canonical_key"])
+                    for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (int(user_id),)).fetchall()
+                }
+                rating_map = {
+                    str(r["canonical_key"]): float(r["score"] or 0)
+                    for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (int(user_id),)).fetchall()
+                }
+                watched_cks = {
+                    str(r["canonical_key"])
+                    for r in uconn.execute(
+                        "SELECT canonical_key FROM history WHERE user_id = ? AND (finished = 1 OR plays > 0)",
+                        (int(user_id),),
+                    ).fetchall()
+                }
+                sub_cks = {
+                    str(r["canonical_key"])
+                    for r in uconn.execute("SELECT DISTINCT canonical_key FROM subtitle_owned").fetchall()
+                }
+                u_states = {
+                    ck: {
+                        "favorite": 1 if ck in fav_cks else 0,
+                        "rating": rating_map.get(ck, 0.0),
+                        "watched": 1 if ck in watched_cks else 0,
+                    }
+                    for ck in (fav_cks | set(rating_map.keys()) | watched_cks)
+                }
+
+            sql = "SELECT id, canonical_key, title, studio, release_date, content_type, runtime_sec FROM catalog_items WHERE 1=1"
+            params: list[Any] = []
+            if ct:
+                sql += " AND lower(content_type) = ?"
+                params.append(ct)
+            if allowed_library_keys is not None:
+                if not allowed_library_keys:
+                    return {"ok": True, "items": [], "total": 0, "stats": {"by_content_type": {}}}
+                ph = ",".join("?" for _ in allowed_library_keys)
+                sql += f" AND EXISTS (SELECT 1 FROM catalog_sources cs0 WHERE cs0.item_id = catalog_items.id AND cs0.library_key IN ({ph}))"
+                params.extend(allowed_library_keys)
+            sql += " ORDER BY updated_at DESC LIMIT 800"
+
+            matched: list[dict[str, Any]] = []
+            ct_counts: dict[str, int] = {}
+            with self.ctx.db.catalog_db() as cconn:
+                rows = cconn.execute(sql, params).fetchall()
+                src_tags: dict[int, list[str]] = {}
+                for sr in cconn.execute("SELECT item_id, version_tags_json FROM catalog_sources WHERE is_online = 1").fetchall():
+                    try:
+                        src_tags.setdefault(int(sr["item_id"]), []).extend(json.loads(sr["version_tags_json"] or "[]"))
+                    except Exception:
+                        pass
+
+            for r in rows:
+                ck = str(r["canonical_key"])
+                title = str(r["title"] or "")
+                studio = str(r["studio"] or "")
+                blob = f"{ck} {title} {studio}".lower()
+                if q and q not in blob:
+                    continue
+                if excl and any(ek in blob for ek in excl):
+                    continue
+                st = u_states.get(ck) or {}
+                if unwatched and int(st.get("watched") or 0):
+                    continue
+                if min_r > 0 and float(st.get("rating") or 0) < min_r:
+                    continue
+                item_has_sub = ck in sub_cks
+                marks = compute_marks(src_tags.get(int(r["id"]), []), has_external_sub=item_has_sub)
+                if has_sub is True and not (item_has_sub or "中字" in marks):
+                    continue
+                if has_sub is False and (item_has_sub or "中字" in marks):
+                    continue
+                if want_mark and want_mark not in marks:
+                    continue
+                c_key = str(r["content_type"] or "jav")
+                ct_counts[c_key] = ct_counts.get(c_key, 0) + 1
+                if len(matched) < lim:
+                    matched.append({
+                        "item_id": int(r["id"]),
+                        "canonical_key": ck,
+                        "title": title,
+                        "studio": studio,
+                        "release_date": str(r["release_date"] or ""),
+                        "content_type": c_key,
+                        "marks": marks,
+                        "rating": float(st.get("rating") or 0),
+                        "watched": bool(st.get("watched") or 0),
+                        "favorite": bool(st.get("favorite") or 0),
+                    })
+            return {"ok": True, "items": matched, "total": sum(ct_counts.values()), "stats": {"by_content_type": ct_counts}}
+
+        if name == "list_libraries_and_groups":
+            with self.ctx.db.catalog_db() as cconn:
+                libs = [dict(r) for r in cconn.execute("SELECT library_key, name, provider, content_type, is_cloud_mount FROM libraries ORDER BY id ASC").fetchall()]
+            if allowed_library_keys is not None:
+                allow_set = set(allowed_library_keys)
+                libs = [l for l in libs if l["library_key"] in allow_set]
+            groups = self.ctx.smart_groups.list_groups(user_id=user_id, include_private=False)
+            creators = self.ctx.creators.list_creators(limit=25)
+            return {
+                "ok": True,
+                "libraries": libs,
+                "smart_groups": groups,
+                "creators_summary": {"total": creators.get("total", 0), "top": (creators.get("items") or [])[:12]},
+            }
+
+        if name == "get_client_context":
+            return self.ctx.events.get_client_context(user_id=user_id)
+
+        if name == "present_to_client":
+            return self.ctx.events.present_to_client(
+                user_id=user_id,
+                view_type=str(args.get("view_type") or ""),
+                payload=args.get("payload") if isinstance(args.get("payload"), dict) else {},
+                title=str(args.get("title") or ""),
+                ttl_days=int(args.get("ttl_days") or 7),
+            )
+
+        if name == "manage_subscriptions":
+            act = str(args.get("action") or "list").strip().lower()
+            if act == "list":
+                return self.ctx.search_curate.list_radar_subscriptions(user_id=user_id)
+            if act == "upsert":
+                return self.ctx.search_curate.upsert_radar_subscription(
+                    kind=str(args.get("kind") or "actor"),
+                    target_value=str(args.get("target_value") or ""),
+                    mode=str(args.get("mode") or "new_only"),
+                    noise_preset_enabled=bool(args.get("noise_preset_enabled", True)),
+                    exclude_keywords=list(args.get("exclude_keywords") or []),
+                    user_id=user_id,
+                )
+            if act == "delete":
+                return self.ctx.search_curate.delete_radar_subscription(int(args.get("sub_id") or 0), user_id=user_id)
+            raise ValueError(f"Unknown manage_subscriptions action: {act}")
+
+        if name == "search_and_fetch_subtitles":
+            ck = str(args.get("canonical_key") or "").strip()
+            act = str(args.get("action") or "search").strip().lower()
+            if act == "translate":
+                return self.ctx.subtitles.translate_subtitle_on_demand(
+                    canonical_key=ck,
+                    mode=str(args.get("translate_mode") or "zh"),
+                )
+            return self.ctx.subtitles.search_online(query=str(args.get("query") or ck), canonical_key=ck)
+
+        if name == "find_upgrade_and_dedup":
+            lim = max(1, min(100, int(args.get("limit") or 30)))
+            qual = self.ctx.quality.scan_redundant_versions()
+            dups = self.ctx.perceptual_dedup.list_candidates(status="open", limit=lim)
+            return {
+                "ok": True,
+                "upgrade_groups": (qual.get("groups") or [])[:lim],
+                "reclaimable_bytes": qual.get("total_reclaimable_bytes", 0),
+                "perceptual_duplicates": dups.get("items") or [],
+                "perceptual_duplicate_total": dups.get("total", 0),
+            }
+
+        if name == "run_housekeeping_preview":
+            hk = self.ctx.lib_housekeeping.preview_cleanup(
+                library_key=str(args.get("library_key") or ""),
+                include_cloud=bool(args.get("include_cloud", False)),
+            )
+            qual = self.ctx.quality.scan_redundant_versions()
+            return {
+                **hk,
+                "redundant_version_groups": len(qual.get("groups") or []),
+                "redundant_reclaimable_bytes": qual.get("total_reclaimable_bytes", 0),
+                "note": "仅返回干跑预览清单，绝不直接硬删任何文件。",
             }
 
         raise ValueError(f"Unhandled MCP tool: {name}")
@@ -651,7 +953,14 @@ class AveraMCPServer:
             config_override=args.get("config_override") if isinstance(args.get("config_override"), dict) else None,
         )
 
-    def handle_jsonrpc(self, payload: dict[str, Any], *, scope: str = "read") -> dict[str, Any]:
+    def handle_jsonrpc(
+        self,
+        payload: dict[str, Any],
+        *,
+        scope: str = "read",
+        user_id: int = 1,
+        allowed_library_keys: list[str] | None = None,
+    ) -> dict[str, Any]:
         req_id = payload.get("id")
         method = str(payload.get("method") or "")
         params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
@@ -677,7 +986,13 @@ class AveraMCPServer:
             if method == "tools/call":
                 tool_name = str(params.get("name") or "")
                 tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-                out = self.call_tool(tool_name, tool_args, scope=scope)
+                out = self.call_tool(
+                    tool_name,
+                    tool_args,
+                    scope=scope,
+                    user_id=user_id,
+                    allowed_library_keys=allowed_library_keys,
+                )
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,

@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from server.api.v1.router import get_ctx
+from server.api.v1.router import get_ctx, resolve_allowed_library_keys
 from server.context import AppContext
 
 
@@ -48,7 +48,9 @@ def build_mcp_router() -> APIRouter:
         payload = await request.json()
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="MCP 请求体必须为 JSON-RPC 2.0 对象")
-        return ctx.mcp.handle_jsonrpc(payload, scope=scope)
+        allowed_libs = resolve_allowed_library_keys(ctx, principal) if principal else None
+        uid = int(principal.user_id) if principal else 1
+        return ctx.mcp.handle_jsonrpc(payload, scope=scope, user_id=uid, allowed_library_keys=allowed_libs)
 
     @router.get("/mcp/info")
     def mcp_info(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

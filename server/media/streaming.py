@@ -385,3 +385,74 @@ def web_remux_response(
         media_type="video/mp4",
         headers=hdrs,
     )
+
+
+def export_gif_clip(
+    file_path: Path,
+    out_dir: Path,
+    *,
+    start_sec: float = 0.0,
+    duration_sec: int = 5,
+    height: int = 720,
+    fps: int = 15,
+    max_cached_gifs: int = 50,
+    tag: str = "",
+) -> dict[str, Any]:
+    """Export a 3s / 5s / 8s 720p HD GIF clip via ffmpeg palettegen/paletteuse with automatic LRU cap (max 50)."""
+    _ensure_playable_file(file_path)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("当前容器/环境未检测到 ffmpeg，无法截取高清 GIF。")
+
+    dur = max(1, min(10, int(duration_sec or 5)))
+    ss = max(0.0, float(start_sec or 0.0))
+    h = max(240, min(720, int(height or 720)))
+    rate = max(8, min(20, int(fps or 15)))
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_tag = "".join(c for c in (tag or file_path.stem)[:24] if c.isalnum() or c in ("-", "_")) or "clip"
+    out_name = f"gif_{safe_tag}_{int(ss)}s_{dur}s_{h}p.gif"
+    out_path = out_dir / out_name
+
+    vf = f"fps={rate},scale=-1:{h}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{ss:.2f}",
+        "-t",
+        str(dur),
+        "-i",
+        str(file_path),
+        "-vf",
+        vf,
+        "-loop",
+        "0",
+        str(out_path),
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+    if res.returncode != 0 or not out_path.is_file():
+        err_tail = (res.stderr or b"").decode("utf-8", errors="ignore").strip()[:200]
+        raise RuntimeError(f"截取 720p GIF 失败：{err_tail or 'ffmpeg 返回错误'}")
+
+    # Enforce LRU cap so generated GIFs never bloat /data/assets (golden rule #5)
+    try:
+        gifs = sorted(out_dir.glob("gif_*.gif"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in gifs[max(5, int(max_cached_gifs)) :]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    return {
+        "ok": True,
+        "filename": out_name,
+        "path": str(out_path),
+        "size_bytes": out_path.stat().st_size,
+        "start_sec": ss,
+        "duration_sec": dur,
+        "height": h,
+        "fps": rate,
+    }

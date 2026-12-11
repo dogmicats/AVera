@@ -388,11 +388,13 @@
     const pAmane = $("onboard-panel-amane");
     const pEmby = $("onboard-panel-emby");
     const pNfo = $("onboard-panel-nfo");
+    const pJvedio = $("onboard-panel-jvedio");
     const pOther = $("onboard-panel-other");
     const userDirField = $("mig-user-dir-field");
     if (pAmane) pAmane.classList.toggle("hidden", mode !== "amane_harmony" && mode !== "amane_upstream");
     if (pEmby) pEmby.classList.toggle("hidden", mode !== "emby_jellyfin");
     if (pNfo) pNfo.classList.toggle("hidden", mode !== "local_nfo");
+    if (pJvedio) pJvedio.classList.toggle("hidden", mode !== "jvedio");
     if (pOther) pOther.classList.toggle("hidden", mode !== "other_tools");
     if (userDirField) userDirField.classList.toggle("hidden", mode === "amane_upstream");
   }
@@ -1804,15 +1806,18 @@
 
   let activeActorFilter = "";
   let currentDetailKey = "";
+  let currentDetailItem = null;
 
   async function openFilmDetail(canonicalKey) {
     currentDetailKey = canonicalKey;
+    currentDetailItem = null;
     const modal = $("film-detail-modal");
     modal.classList.remove("hidden");
     setStatus("det-msg", "", false);
     $("det-title").textContent = "加载档案中…";
     try {
       const it = await api(`/catalog/items/${encodeURIComponent(canonicalKey)}`);
+      currentDetailItem = it;
       $("det-code").textContent = it.number || it.canonical_key;
       const scVals = Object.values(it.scores || {}).filter((v) => Number(v) > 0);
       $("det-score").textContent = scVals.length ? `★ ${Number(scVals[0]).toFixed(2)}` : "";
@@ -5617,6 +5622,7 @@
       if ($("mp-custom-sb-url")) $("mp-custom-sb-url").value = cfg.custom_stashbox_url || "";
       if ($("mp-bgm-on")) $("mp-bgm-on").checked = cfg.bangumi_enabled !== false;
       if ($("mp-dlsite-on")) $("mp-dlsite-on").checked = cfg.dlsite_enabled !== false;
+      if ($("mp-gfriends-on")) $("mp-gfriends-on").checked = cfg.gfriends_enabled !== false;
       if ($("mp-auto-boot")) $("mp-auto-boot").checked = cfg.auto_bootstrap_creators !== false;
       if ($("mp-auto-avatar")) $("mp-auto-avatar").checked = cfg.auto_yunet_avatar !== false;
 
@@ -5654,6 +5660,7 @@
             custom_stashbox_url: $("mp-custom-sb-url").value.trim(),
             bangumi_enabled: $("mp-bgm-on").checked,
             dlsite_enabled: $("mp-dlsite-on").checked,
+            gfriends_enabled: $("mp-gfriends-on") ? $("mp-gfriends-on").checked : true,
             auto_bootstrap_creators: $("mp-auto-boot").checked,
             auto_yunet_avatar: $("mp-auto-avatar").checked,
           }),
@@ -5725,28 +5732,34 @@
     $("btn-mp-test-all").addEventListener("click", () => runMetadataProviderTest("all", $("btn-mp-test-all")));
   }
 
-  if ($("btn-cp-gfriends-preset")) {
-    $("btn-cp-gfriends-preset").addEventListener("click", async () => {
-      const btn = $("btn-cp-gfriends-preset");
-      btn.disabled = true;
-      setStatus("cp-msg", "正在拉取开源 gfriends 演员高清头像索引并匹配现有演员…", false);
+  if ($("btn-quick-alias-save")) {
+    $("btn-quick-alias-save").addEventListener("click", async () => {
+      const name = ($("quick-alias-name") ? $("quick-alias-name").value : "").trim();
+      const rawAliases = ($("quick-alias-list") ? $("quick-alias-list").value : "").trim();
+      if (!name) {
+        setStatus("cp-msg", "请填写创作者主名。", true);
+        return;
+      }
+      const tokens = rawAliases.split(/[,，、;；|]+/).map((s) => s.trim()).filter(Boolean);
+      const social = tokens.find((t) => t.startsWith("@")) || "";
+      const aliases = tokens.filter((t) => t !== social && t.toLowerCase() !== name.toLowerCase());
       try {
-        const res = await api("/metadata/creator-packs", {
+        const res = await api("/creators", {
           method: "POST",
           body: JSON.stringify({
-            pack_id: "gfriends_official",
-            name: "gfriends 开源演员高清头像库",
-            pack_format: "gfriends",
-            source_url: "https://raw.githubusercontent.com/gfriends/gfriends/master/Filetree.json",
-            retroactive_claim: false,
+            name,
+            creator_kind: "cn_selfie",
+            aliases,
+            social_handle: social,
+            auto_match_enabled: true,
+            retroactive_claim: true,
           }),
         });
-        setStatus("cp-msg", `✓ 已同步 gfriends 头像索引：扫描 ${res.entries_parsed || 0} 条 · 为你库里补全了 ${res.applied || 0} 位演员高清头像！`, false);
-        loadMetadataProvidersAndPacks();
+        if ($("quick-alias-name")) $("quick-alias-name").value = "";
+        if ($("quick-alias-list")) $("quick-alias-list").value = "";
+        setStatus("cp-msg", `✓ 已保存「${name}」并自动归并了 ${res.claimed_count || 0} 部匹配影片！`, false);
       } catch (err) {
-        setStatus("cp-msg", `拉取失败（请确认「网络与代理」已配好代理）：${err.message}`, true);
-      } finally {
-        btn.disabled = false;
+        setStatus("cp-msg", `保存失败：${err.message}`, true);
       }
     });
   }
@@ -5829,7 +5842,13 @@
   $("btn-radar-follow").addEventListener("click", async () => {
     const nm = $("radar-follow-input").value.trim();
     if (!nm) return;
-    await api("/radar/follows", { method: "POST", body: JSON.stringify({ actor_key: nm }) });
+    const kind = $("radar-sub-kind") ? $("radar-sub-kind").value : "actor";
+    const mode = $("radar-sub-mode") ? $("radar-sub-mode").value : "new_only";
+    const noise_preset_enabled = $("radar-noise-preset") ? $("radar-noise-preset").checked : true;
+    await api("/radar/subscriptions", {
+      method: "POST",
+      body: JSON.stringify({ kind, target_value: nm, mode, noise_preset_enabled, fetch_avwiki: kind === "actor" }),
+    });
     $("radar-follow-input").value = "";
     loadAiPanel();
   });
@@ -5949,20 +5968,341 @@
       }
 
       const origin = window.location.origin;
-      $("mcp-snippet").textContent = JSON.stringify(
-        {
-          mcpServers: {
-            avera: {
-              url: `${origin}/mcp`,
-              headers: { Authorization: "Bearer <在此填入上方生成的作用域令牌>" },
-            },
-          },
-        },
-        null,
-        2
-      );
+      let onboarding = null;
+      try {
+        onboarding = await api("/mcp/onboarding");
+      } catch {}
+      const claudeCfg = (onboarding && onboarding.clients && onboarding.clients.claude_desktop && onboarding.clients.claude_desktop.config) || {
+        mcpServers: { avera: { url: `${origin}/mcp`, headers: { Authorization: "Bearer <在此填入上方生成的作用域令牌>" } } },
+      };
+      const cursorCfg = (onboarding && onboarding.clients && onboarding.clients.cursor && onboarding.clients.cursor.config) || claudeCfg;
+      $("mcp-snippet").textContent = JSON.stringify(claudeCfg, null, 2);
+      if ($("btn-mcp-copy-claude")) {
+        $("btn-mcp-copy-claude").onclick = () => {
+          navigator.clipboard && navigator.clipboard.writeText(JSON.stringify(claudeCfg, null, 2));
+          showNotice("eco-msg", "✓ 已复制 Claude Desktop / Antigravity MCP 配置 JSON。", false);
+        };
+      }
+      if ($("btn-mcp-copy-cursor")) {
+        $("btn-mcp-copy-cursor").onclick = () => {
+          navigator.clipboard && navigator.clipboard.writeText(JSON.stringify(cursorCfg, null, 2));
+          showNotice("eco-msg", "✓ 已复制 Cursor / Codex MCP 配置 JSON。", false);
+        };
+      }
+      const pWrap = $("mcp-prompt-cards");
+      if (pWrap && onboarding && onboarding.prompt_cards) {
+        pWrap.textContent = "";
+        for (const pc of onboarding.prompt_cards) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "chip";
+          btn.textContent = `✨ ${pc.title}`;
+          btn.title = pc.prompt;
+          btn.addEventListener("click", () => {
+            navigator.clipboard && navigator.clipboard.writeText(pc.prompt);
+            showNotice("eco-msg", `✓ 已复制提示词「${pc.title}」，直接粘贴给你的外部 AI 助手即可遥控本屏！`, false);
+          });
+          pWrap.appendChild(btn);
+        }
+      }
     } catch {}
   }
+
+  // --- Jvedio 1-Click SQLite Importer ---
+  let pendingJvedioFile = null;
+  if ($("btn-jvedio-pick") && $("jvedio-file-input")) {
+    $("btn-jvedio-pick").addEventListener("click", () => $("jvedio-file-input").click());
+    $("jvedio-file-input").addEventListener("change", async (ev) => {
+      const f = ev.target.files && ev.target.files[0];
+      if (!f) return;
+      pendingJvedioFile = f;
+      setStatus("jvedio-msg", `正在只读解析「${f.name}」…`, false);
+      try {
+        const fd = new FormData();
+        fd.append("file", f);
+        const resp = await fetch("/api/v1/migration/jvedio/upload?dry_run=true", {
+          method: "POST",
+          body: fd,
+          credentials: "same-origin",
+          headers: csrfToken ? { "X-AVera-CSRF": csrfToken } : {},
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "解析失败");
+        const pv = $("jvedio-preview");
+        if (pv) {
+          pv.classList.remove("hidden");
+          pv.textContent = data.hint || `已识别 ${data.total_records} 条记录`;
+        }
+        if ($("btn-jvedio-run")) $("btn-jvedio-run").classList.remove("hidden");
+        setStatus("jvedio-msg", `✓ 预检完成：${data.total_records} 条（命中片库 ${data.matched_in_catalog} · 留档 ${data.ghost_records}）。`, false);
+      } catch (err) {
+        setStatus("jvedio-msg", `解析失败：${err.message}`, true);
+      } finally {
+        $("jvedio-file-input").value = "";
+      }
+    });
+  }
+  if ($("btn-jvedio-run")) {
+    $("btn-jvedio-run").addEventListener("click", async () => {
+      if (!pendingJvedioFile) return;
+      const btn = $("btn-jvedio-run");
+      btn.disabled = true;
+      setStatus("jvedio-msg", "正在无损迁入收藏、评分、标签与笔记…", false);
+      try {
+        const fd = new FormData();
+        fd.append("file", pendingJvedioFile);
+        const resp = await fetch("/api/v1/migration/jvedio/upload?dry_run=false", {
+          method: "POST",
+          body: fd,
+          credentials: "same-origin",
+          headers: csrfToken ? { "X-AVera-CSRF": csrfToken } : {},
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "迁入失败");
+        setStatus("jvedio-msg", `✓ ${data.hint}`, false);
+        btn.classList.add("hidden");
+      } catch (err) {
+        setStatus("jvedio-msg", `迁入失败：${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // --- Mirror Pool 1-Click Concurrent Speed-Test & Auto-Switch ---
+  if ($("btn-mirror-speedtest")) {
+    $("btn-mirror-speedtest").addEventListener("click", async () => {
+      const btn = $("btn-mirror-speedtest");
+      btn.disabled = true;
+      setStatus("rules-msg", "正在并发测速全部刮削镜像并自动切至最快可用源…", false);
+      try {
+        const res = await api("/scraper/mirrors/speed-test", {
+          method: "POST",
+          body: JSON.stringify({ source: "all", auto_switch: true }),
+        });
+        const wrap = $("mirror-results");
+        if (wrap) {
+          wrap.textContent = "";
+          wrap.classList.remove("hidden");
+          for (const [src, lst] of Object.entries(res.results || {})) {
+            const best = (lst || [])[0];
+            const row = document.createElement("div");
+            row.className = "triage-item";
+            row.innerHTML = `<div><strong>${best && best.ok ? "✅" : "⚠️"} ${src}</strong><div class="dim" style="font-size:12px;">当前优选：${(res.active && res.active[src]) || "无"} · ${(lst || []).map((x) => `${x.url} (${x.message})`).join(" | ")}</div></div>`;
+            wrap.appendChild(row);
+          }
+        }
+        const swN = Object.keys(res.switched || {}).length;
+        setStatus("rules-msg", swN > 0 ? `✓ 测速完成并已自动切换 ${swN} 个更快镜像源。` : "✓ 测速完成，当前镜像已是优选。", false);
+      } catch (err) {
+        setStatus("rules-msg", `测速失败：${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // --- Empty Dir & Orphan NFO/Image Cleanup (Dry-Run Preview -> Same-Volume Recycle Bin) ---
+  let pendingHkPaths = [];
+  if ($("btn-hk-preview")) {
+    $("btn-hk-preview").addEventListener("click", async () => {
+      const btn = $("btn-hk-preview");
+      btn.disabled = true;
+      setStatus("hk-msg", "正在扫描本地媒体库空目录与孤儿残留…", false);
+      try {
+        const res = await api("/housekeeping/preview");
+        const items = [...(res.empty_dirs || []), ...(res.orphan_files || [])];
+        pendingHkPaths = items.map((x) => x.path);
+        const wrap = $("hk-list");
+        if (wrap) {
+          wrap.textContent = "";
+          for (const it of items.slice(0, 60)) {
+            const row = document.createElement("div");
+            row.className = "triage-item";
+            row.innerHTML = `<div><strong>${it.kind === "empty_dir" ? "📂 空目录" : "📄 孤儿文件"}</strong> · ${it.path}<div class="dim" style="font-size:12px;">${it.library_name} · ${it.reason}</div></div>`;
+            wrap.appendChild(row);
+          }
+        }
+        if ($("btn-hk-exec")) $("btn-hk-exec").classList.toggle("hidden", !items.length);
+        setStatus("hk-msg", items.length ? `发现 ${res.empty_dir_count} 个空目录与 ${res.orphan_file_count} 个孤儿残留（点击右侧按钮安全移入同卷回收站）。` : "✓ 本地媒体库很干净，没有空目录或孤儿残留！", false);
+      } catch (err) {
+        setStatus("hk-msg", `扫描失败：${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if ($("btn-hk-exec")) {
+    $("btn-hk-exec").addEventListener("click", async () => {
+      if (!pendingHkPaths.length) return;
+      const btn = $("btn-hk-exec");
+      btn.disabled = true;
+      try {
+        const res = await api("/housekeeping/execute", {
+          method: "POST",
+          body: JSON.stringify({ paths: pendingHkPaths, dry_run: false }),
+        });
+        if (res.read_only) {
+          setStatus("hk-msg", res.read_only_hint || "只读盘已拦截硬删。", true);
+        } else {
+          setStatus("hk-msg", `✓ 已安全移入同卷回收站 ${res.moved_count || 0} 项（可随时还原）。`, false);
+          pendingHkPaths = [];
+          btn.classList.add("hidden");
+          if ($("hk-list")) $("hk-list").textContent = "";
+        }
+      } catch (err) {
+        setStatus("hk-msg", `清理失败：${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  // --- Multi-Source Federated Discovery Search ---
+  if ($("btn-fed-search")) {
+    $("btn-fed-search").addEventListener("click", async () => {
+      const q = ($("fed-search-input") ? $("fed-search-input").value : "").trim();
+      if (!q) return;
+      const wrap = $("fed-search-results");
+      if (wrap) wrap.innerHTML = '<div class="dim">正在多源并发聚合搜索…</div>';
+      try {
+        const res = await api(`/discover/federated?q=${encodeURIComponent(q)}`);
+        if (!wrap) return;
+        wrap.textContent = "";
+        const items = res.items || [];
+        if (!items.length) {
+          wrap.innerHTML = '<div class="dim">暂未匹配到相关条目。</div>';
+          return;
+        }
+        for (const it of items.slice(0, 20)) {
+          const row = document.createElement("div");
+          row.className = "triage-item";
+          const ltxHint = it.can_upgrade_ltx ? " · ⬆️ 可升 LTX/无码" : "";
+          row.innerHTML = `<div><strong>${it.canonical_key}</strong> ${it.title || ""}<div class="dim" style="font-size:12px;">状态：${it.status_label}${ltxHint} · 来源：${(it.sources || []).join(", ")}</div></div>`;
+          wrap.appendChild(row);
+        }
+      } catch (err) {
+        if (wrap) wrap.textContent = `搜索失败：${err.message}`;
+      }
+    });
+  }
+
+  // --- Detail Modal: On-Demand AI Subtitle Translate, 720p HD GIF Export & `[交给我的 AI 助手 ↗]` ---
+  async function triggerAiSubTranslate(mode) {
+    if (!currentDetailItem) return;
+    setStatus("det-msg", mode === "bilingual" ? "正在调用 AI 精译中日双语字幕（首次按片长需数十秒，译后永久缓存）…" : "正在调用 AI 精译中文字幕（译后永久缓存）…", false);
+    try {
+      const res = await api("/subtitles/translate", {
+        method: "POST",
+        body: JSON.stringify({ canonical_key: currentDetailItem.canonical_key, mode }),
+      });
+      setStatus("det-msg", `✓ ${res.hint || "字幕精译完成"}`, false);
+    } catch (err) {
+      setStatus("det-msg", `精译失败：${err.message}`, true);
+    }
+  }
+  if ($("btn-det-sub-zh")) $("btn-det-sub-zh").addEventListener("click", () => triggerAiSubTranslate("zh"));
+  if ($("btn-det-sub-bi")) $("btn-det-sub-bi").addEventListener("click", () => triggerAiSubTranslate("bilingual"));
+
+  ["btn-det-gif-3", "btn-det-gif-5", "btn-det-gif-8"].forEach((bid) => {
+    const b = $(bid);
+    if (!b) return;
+    b.addEventListener("click", async () => {
+      if (!currentDetailItem) return;
+      const dur = Number(b.dataset.gifSec || 5);
+      const vid = $("player-video");
+      const ss = vid && !Number.isNaN(vid.currentTime) ? vid.currentTime : 0;
+      setStatus("det-msg", `正在从 ${Math.floor(ss)}s 截取 ${dur}s 720p 高清 GIF…`, false);
+      try {
+        const res = await api(`/items/${currentDetailItem.id}/gif`, {
+          method: "POST",
+          body: JSON.stringify({ start_sec: ss, duration_sec: dur }),
+        });
+        setStatus("det-msg", `✓ 已生成 ${dur}s 720p GIF（${Math.round((res.size_bytes || 0) / 1024)} KB），正在下载…`, false);
+        if (res.download_url) window.open(res.download_url, "_blank");
+      } catch (err) {
+        setStatus("det-msg", `截取 GIF 失败：${err.message}`, true);
+      }
+    });
+  });
+
+  if ($("btn-det-handoff-ai")) {
+    $("btn-det-handoff-ai").addEventListener("click", async () => {
+      if (!currentDetailItem) return;
+      const vid = $("player-video");
+      const ms = vid && !Number.isNaN(vid.currentTime) ? Math.floor(vid.currentTime * 1000) : 0;
+      try {
+        await api("/client-context", {
+          method: "PUT",
+          body: JSON.stringify({
+            page: "detail",
+            item_id: currentDetailItem.id,
+            canonical_key: currentDetailItem.canonical_key,
+            title: currentDetailItem.title || "",
+            playback_ms: ms,
+            device: "web",
+          }),
+        });
+        const promptTxt = `我正在 AVera 看「${currentDetailItem.canonical_key} ${currentDetailItem.title || ""}」（已同步上下文），帮我看看字幕/演员/类似风格推荐，并直接推到我屏幕上。`;
+        navigator.clipboard && navigator.clipboard.writeText(promptTxt);
+        setStatus("det-msg", "✓ 已把当前影片焦点同步给外部 AI 助手并复制提示词！切去 Claude / Antigravity 粘贴即可直接联动本屏。", false);
+      } catch (err) {
+        setStatus("det-msg", `同步上下文失败：${err.message}`, true);
+      }
+    });
+  }
+
+  // --- Live SSE Remote Canvas Receiver (`GET /api/v1/events/stream`) ---
+  function renderAiStageModal(stage) {
+    const modal = $("ai-stage-modal");
+    if (!modal || !stage) return;
+    if ($("ai-stage-title")) $("ai-stage-title").textContent = `✨ ${stage.title || "AI 实时画布"}`;
+    if ($("ai-stage-badge")) $("ai-stage-badge").textContent = `${stage.view_type || "stage"} · ${stage.stage_id || ""}`;
+    const body = $("ai-stage-body");
+    if (body) {
+      body.textContent = "";
+      const pl = stage.payload || {};
+      const pre = document.createElement("pre");
+      pre.className = "output-box";
+      pre.textContent = JSON.stringify(pl, null, 2);
+      body.appendChild(pre);
+    }
+    modal.classList.remove("hidden");
+  }
+  if ($("btn-ai-stage-close")) {
+    $("btn-ai-stage-close").addEventListener("click", () => $("ai-stage-modal") && $("ai-stage-modal").classList.add("hidden"));
+  }
+  if ($("mcp-live-canvas-toggle")) {
+    $("mcp-live-canvas-toggle").addEventListener("change", async (ev) => {
+      try {
+        await api("/events/live-canvas", { method: "PUT", body: JSON.stringify({ enabled: !!ev.target.checked }) });
+      } catch {}
+    });
+  }
+  function connectAiCanvasSse() {
+    if (typeof EventSource === "undefined") return;
+    try {
+      const es = new EventSource("/api/v1/events/stream?device_id=web");
+      es.addEventListener("ready", () => {
+        if ($("mcp-sse-status")) $("mcp-sse-status").textContent = "🟢 SSE 实时画布已连线";
+      });
+      es.addEventListener("ai_present", (ev) => {
+        try {
+          const st = JSON.parse(ev.data);
+          renderAiStageModal(st);
+        } catch {}
+      });
+      es.onerror = () => {
+        if ($("mcp-sse-status")) $("mcp-sse-status").textContent = "⚪ SSE 重连中…";
+      };
+    } catch {}
+  }
+  // Check URL `?ai_stage=<id>` deep-link fallback on page load
+  const _urlStage = new URLSearchParams(window.location.search).get("ai_stage");
+  if (_urlStage) {
+    api(`/ai-stage/${encodeURIComponent(_urlStage)}`).then((r) => r && r.stage && renderAiStageModal(r.stage)).catch(() => {});
+  }
+  setTimeout(connectAiCanvasSse, 1500);
 
   $("btn-plugins-reload").addEventListener("click", async () => {
     const res = await api("/plugins/reload", { method: "POST" });

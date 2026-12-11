@@ -3,6 +3,7 @@
 Pre-installed & enabled by default:
   - `xunlei`: Xunlei Oracle subtitle API (`api-shoulei-ssl.xunlei.com`)
   - `javzimu`: Javzimu API (`javzimu.com`) with shared cookie-jar captcha challenge/verify flow
+  - `avsubtitles`: avsubtitles.com Japanese original-timeline subtitle source (`lang_tag="jpn"`, scored via `_jp_ratio`)
 
 Inherits exact metadata confidence (0..100) + 10-segment timeline content scoring (0..100),
 HMAC-signed candidate refs, and WebVTT conversion from legacy `extensions/public/subtitles/server_ext.py`.
@@ -59,8 +60,10 @@ def lang_rank(lang: str) -> int:
         return 1
     if any(k in lo for k in ("繁體", "繁体", "zh-tw", "cht")):
         return 2
-    if any(k in lo for k in ("英文", "eng", "en")):
+    if any(k in lo for k in ("日", "jpn", "ja", "jp")):
         return 3
+    if any(k in lo for k in ("英文", "eng", "en")):
+        return 4
     return 9
 
 
@@ -142,12 +145,24 @@ def _cn_ratio(s: str) -> float:
     return (han / float(denom)) if denom > 0 else 0.0
 
 
+def _jp_ratio(s: str) -> float:
+    """Effective Japanese character coverage (kana + kanji) so quality JP subtitles aren't penalized."""
+    han = len(_HAN_RE.findall(s))
+    kana = len(_KANA_RE.findall(s))
+    asc = len(_ASCII_ALPHA_RE.findall(s))
+    denom = han + kana + asc
+    if denom <= 0:
+        return 0.0
+    return (han + kana) / float(denom)
+
+
 def content_score(
     cues: list[Any],
     decode_quality: float,
     *,
     film_sec: float = 0.0,
     site_duration: float = 0.0,
+    lang_tag: str = "",
 ) -> dict[str, Any]:
     """Inherited legacy full content score (0..100):
       - 10-segment coverage: max 40 (+6 / -8 site_duration cross-check)
@@ -202,21 +217,39 @@ def content_score(
         score -= 10
         reasons.append("无有效对白(-10)")
 
-    # 2. Chinese cue density
-    cn_cues = sum(1 for c in cues if _cn_ratio(getattr(c, "text", "")) >= 0.15)
-    cue_cn = (cn_cues / float(n_cues)) if n_cues > 0 else 0.0
-    if cue_cn >= 0.80:
-        score += 25
-        reasons.append("中文对白高占比(+25)")
-    elif cue_cn >= 0.60:
-        score += 20
-        reasons.append("中文对白占比良好(+20)")
-    elif cue_cn >= 0.40:
-        score += 12
-        reasons.append("部分中文对白(+12)")
-    elif cue_cn >= 0.15:
-        score += 6
-        reasons.append("少量中文对白(+6)")
+    # 2. Language-appropriate dialogue density (`_jp_ratio` for jpn original timelines, `_cn_ratio` otherwise)
+    is_jp_track = (lang_tag or "").strip().lower() == "jpn"
+    if is_jp_track:
+        jp_cues = sum(1 for c in cues if _jp_ratio(getattr(c, "text", "")) >= 0.20)
+        cue_lang = (jp_cues / float(n_cues)) if n_cues > 0 else 0.0
+        if cue_lang >= 0.80:
+            score += 25
+            reasons.append("日文原轴对白高占比(+25)")
+        elif cue_lang >= 0.60:
+            score += 20
+            reasons.append("日文原轴对白占比良好(+20)")
+        elif cue_lang >= 0.40:
+            score += 12
+            reasons.append("部分日文对白(+12)")
+        elif cue_lang >= 0.15:
+            score += 6
+            reasons.append("少量日文对白(+6)")
+        cue_cn = cue_lang
+    else:
+        cn_cues = sum(1 for c in cues if _cn_ratio(getattr(c, "text", "")) >= 0.15)
+        cue_cn = (cn_cues / float(n_cues)) if n_cues > 0 else 0.0
+        if cue_cn >= 0.80:
+            score += 25
+            reasons.append("中文对白高占比(+25)")
+        elif cue_cn >= 0.60:
+            score += 20
+            reasons.append("中文对白占比良好(+20)")
+        elif cue_cn >= 0.40:
+            score += 12
+            reasons.append("部分中文对白(+12)")
+        elif cue_cn >= 0.15:
+            score += 6
+            reasons.append("少量中文对白(+6)")
 
     # 3. Cue density
     if n_cues > 0:
@@ -523,8 +556,147 @@ class JavzimuSubtitleProvider(SubtitleProvider):
             return resp.content
 
 
+class AvsubtitlesSubtitleProvider(SubtitleProvider):
+    """Built-in 3rd default subtitle provider: avsubtitles.com Japanese original-timeline source.
+
+    Used automatically as a clean fallback when Chinese sources (`xunlei`/`javzimu`) have no high-score
+    match; Japanese original timelines directly feed `analyze_chapters` (1-step Chinese chapters) and
+    support on-demand AI zh / bilingual translation.
+    """
+
+    provider_id = "avsubtitles"
+    display_name = "avsubtitles.com 日语原轴（内置）"
+    note = "日语原轴专库：无中字时自动补齐日字，支持一步拆中文章节与按需 AI 精译"
+    enabled_by_default = True
+    BASE_URL = "https://avsubtitles.com"
+
+    def _client(self, url: str, timeout: float = SEARCH_TIMEOUT) -> httpx.Client:
+        kw: dict[str, Any] = {
+            "timeout": timeout,
+            "follow_redirects": True,
+            "headers": dict(_BROWSER_HEADERS),
+            "cookies": self._cookies,
+        }
+        if self._transport is not None:
+            kw["transport"] = self._transport
+        elif self.proxy_router is not None:
+            _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
+            if px:
+                kw["proxy"] = px
+        return httpx.Client(**kw)
+
+    @classmethod
+    def _extract_links_from_html(cls, html_text: str, query: str) -> list[SubtitleCandidate]:
+        out: list[SubtitleCandidate] = []
+        seen: set[str] = set()
+        # Match direct .srt/.vtt/.ass download hrefs or /download/... endpoints
+        for m in re.finditer(
+            r'href=["\']([^"\']+(?:\.(?:srt|vtt|ass)|/download[^"\']*))["\']',
+            html_text or "",
+            re.I,
+        ):
+            href = m.group(1).strip()
+            if not href or href.startswith("javascript:"):
+                continue
+            if href.startswith("//"):
+                full = "https:" + href
+            elif href.startswith("/"):
+                full = cls.BASE_URL + href
+            elif href.startswith("http"):
+                full = href
+            else:
+                full = cls.BASE_URL + "/" + href.lstrip("/")
+            if full in seen:
+                continue
+            seen.add(full)
+            ext = "srt"
+            low = full.lower()
+            for cand_ext in ("vtt", "ass", "ssa", "srt"):
+                if f".{cand_ext}" in low:
+                    ext = cand_ext
+                    break
+            fname = full.rsplit("/", 1)[-1].split("?", 1)[0] or f"{query}.jpn.{ext}"
+            if "." not in fname:
+                fname = f"{query}.jpn.{ext}"
+            out.append(
+                SubtitleCandidate(
+                    provider=cls.provider_id,
+                    name=fname,
+                    lang="日语",
+                    ext=ext,
+                    note="avsubtitles.com 日语原轴",
+                    ref_payload={"url": full},
+                )
+            )
+            if len(out) >= 10:
+                break
+        return out
+
+    def search(self, query: str) -> list[SubtitleCandidate]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        out: list[SubtitleCandidate] = []
+        urls = [
+            f"{self.BASE_URL}/search?q={quote(q)}",
+            f"{self.BASE_URL}/{quote(q.lower())}",
+        ]
+        for u in urls:
+            try:
+                with self._client(u, timeout=SEARCH_TIMEOUT) as client:
+                    resp = client.get(u, headers={"Referer": f"{self.BASE_URL}/"})
+                if resp.status_code != 200:
+                    continue
+                ctype = str(resp.headers.get("content-type") or "").lower()
+                if "json" in ctype:
+                    data = resp.json()
+                    rows = data.get("items") or data.get("data") or (data if isinstance(data, list) else [])
+                    for it in rows[:12]:
+                        if not isinstance(it, dict):
+                            continue
+                        dl = str(it.get("download_url") or it.get("url") or "").strip()
+                        if dl.startswith("/"):
+                            dl = self.BASE_URL + dl
+                        if not dl.startswith("http"):
+                            continue
+                        ext = str(it.get("ext") or "srt").lower().lstrip(".")
+                        if ext not in ("srt", "vtt", "ass", "ssa"):
+                            ext = "srt"
+                        nm = str(it.get("name") or it.get("filename") or f"{q}.jpn.{ext}")
+                        lang = str(it.get("lang") or it.get("language") or "日语")
+                        out.append(
+                            SubtitleCandidate(
+                                provider=self.provider_id,
+                                name=nm,
+                                lang=lang,
+                                ext=ext,
+                                note="avsubtitles.com 日语原轴",
+                                site_duration=_parse_site_duration(it),
+                                ref_payload={"url": dl},
+                            )
+                        )
+                else:
+                    out.extend(self._extract_links_from_html(resp.text, q))
+                if out:
+                    break
+            except Exception:
+                continue
+        return out
+
+    def download(self, ref_payload: dict[str, Any]) -> bytes:
+        link = str(ref_payload.get("url") or "")
+        if not link.startswith("http"):
+            raise ValueError("缺少有效 avsubtitles 字幕下载链接")
+        with self._client(link, timeout=FETCH_TIMEOUT) as client:
+            resp = client.get(link, headers={"Referer": f"{self.BASE_URL}/"})
+            resp.raise_for_status()
+            if len(resp.content) > MAX_SUB_BYTES:
+                raise ValueError("字幕文件超过 2 MiB 上限")
+            return resp.content
+
+
 class SubtitleProviderRegistry:
-    """Registry for built-in (`xunlei` + `javzimu`) and plugin-contributed subtitle providers."""
+    """Registry for built-in (`xunlei` + `javzimu` + `avsubtitles`) and plugin-contributed subtitle providers."""
 
     def __init__(
         self,
@@ -534,6 +706,7 @@ class SubtitleProviderRegistry:
         self._providers: dict[str, SubtitleProvider] = {}
         self.register(XunleiSubtitleProvider(proxy_router=proxy_router, transport=transport))
         self.register(JavzimuSubtitleProvider(proxy_router=proxy_router, transport=transport))
+        self.register(AvsubtitlesSubtitleProvider(proxy_router=proxy_router, transport=transport))
 
     def register(self, provider: SubtitleProvider) -> None:
         self._providers[provider.provider_id] = provider
