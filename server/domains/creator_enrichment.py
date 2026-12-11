@@ -1384,14 +1384,14 @@ class AutoCreatorBootstrapService:
             cand_img = (image_path or "").strip() or str(arow["avatar_path"] or "").strip()
             if not cand_img or cand_img.startswith(("http://", "https://")) or not Path(cand_img).is_file():
                 crow = cconn.execute(
-                    "SELECT ci.poster_path, ci.cover_path FROM catalog_items ci "
+                    "SELECT ci.poster_path, ci.fanart_path FROM catalog_items ci "
                     "JOIN item_actors ia ON ia.item_id = ci.id "
-                    "WHERE ia.actor_id = ? AND (ci.poster_path != '' OR ci.cover_path != '') "
+                    "WHERE ia.actor_id = ? AND (ci.poster_path != '' OR ci.fanart_path != '') "
                     "ORDER BY ci.updated_at DESC LIMIT 1",
                     (int(actor_id),),
                 ).fetchone()
                 if crow:
-                    for p_str in (str(crow["poster_path"] or ""), str(crow["cover_path"] or "")):
+                    for p_str in (str(crow["poster_path"] or ""), str(crow["fanart_path"] or "")):
                         if p_str and Path(p_str).is_file():
                             cand_img = p_str
                             break
