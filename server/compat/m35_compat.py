@@ -73,8 +73,20 @@ def require_user_or_cast(request: Request, ctx: AppContext = Depends(get_ctx)) -
                 return AuthPrincipal(user_id=1, username="signed_media", role="viewer", auth_mode="signed", scope="read")
             raise HTTPException(status_code=403, detail="Media URL signature expired or invalid")
         ct = request.query_params.get("ct", "").strip()
-        if ct and ctx.search_stats_tier.validate_cast_token(ct):
-            return AuthPrincipal(user_id=1, username="cast", role="viewer", auth_mode="cast", scope="read")
+        if ct:
+            token = ctx.search_stats_tier.validate_cast_token(ct)
+            if not token:
+                raise HTTPException(status_code=401, detail="Cast token expired or invalid")
+            with ctx.db.user_db() as uconn:
+                owner = uconn.execute("SELECT * FROM users WHERE id = ?", (token["user_id"],)).fetchone()
+            if not owner or owner["is_disabled"]:
+                raise HTTPException(status_code=401, detail="Cast token owner is unavailable")
+            if not owner["can_cast"]:
+                raise HTTPException(status_code=403, detail="Cast permission revoked")
+            principal = ctx.auth._row_to_principal(owner, auth_mode="cast", scope="read")
+            principal.cast_canonical_key = str(token.get("canonical_key") or "")
+            principal.cast_item_id = int(token["item_id"]) if token.get("item_id") else None
+            return principal
     return ctx.auth.authenticate_request(request, enforce_csrf=False)
 
 
@@ -571,6 +583,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/tempcover/{item_id}.jpg")
     def compat_tempcover(item_id: int, principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
         _, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
         p = ctx.media_exp.get_temp_cover_path(ck, user_id=principal.user_id)
         if not p:
             raise HTTPException(status_code=404, detail="Temp cover not ready")
@@ -582,6 +595,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/highlights/pick/{file_id}/{ms}.jpg")
     def compat_hl_pick_img(file_id: int, ms: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        assert_source_allowed(ctx, _user, file_id)
         p = ctx.media_exp.picks_dir / str(file_id) / f"{ms}.jpg"
         if not p.is_file():
             raise HTTPException(status_code=404, detail="Pick frame not found")
@@ -589,6 +603,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/highlights/{file_id}/{ms}.jpg")
     def compat_hl_frame_img(file_id: int, ms: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        assert_source_allowed(ctx, _user, file_id)
         p = ctx.media_exp.frames_dir / str(file_id) / f"{ms}.jpg"
         if not p.is_file():
             raise HTTPException(status_code=404, detail="Highlight frame not found")
@@ -639,6 +654,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/preview/{file_id}/sprite.jpg")
     def compat_prev_sprite(file_id: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        assert_source_allowed(ctx, _user, file_id)
         p = ctx.media_exp.preview_dir / str(file_id) / "sprite.jpg"
         if not p.is_file():
             raise HTTPException(status_code=404, detail="Sprite not generated")
@@ -802,9 +818,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/streams/{source}/{item_id}")
     def compat_streams(source: str, item_id: int, principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         cid, ck = resolve_ck_by_id(ctx, item_id)
-        if principal.auth_mode not in ("signed", "cast"):
+        if principal.auth_mode != "signed":
             assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
-        return ctx.media_exp.list_streams(ck, source_label=source, sign_play_fn=_sign_play_fn(ctx))
+        return ctx.media_exp.list_streams(
+            ck, source_label=source, sign_play_fn=_sign_play_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/play/{source}/{item_id}")
     @router.head("/play/{source}/{item_id}", include_in_schema=False)
@@ -818,21 +837,25 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     ) -> Response:
         cid, ck = resolve_ck_by_id(ctx, item_id)
         sid = int(key[1:]) if (key.startswith("f") and key[1:].isdigit()) else 0
-        if principal.auth_mode not in ("signed", "cast"):
+        if principal.auth_mode != "signed":
+            assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
             if sid > 0:
                 assert_source_allowed(ctx, principal, sid)
-            else:
-                assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
         with ctx.db.catalog_db() as cconn:
             if sid > 0:
                 src = cconn.execute("SELECT * FROM catalog_sources WHERE id = ?", (sid,)).fetchone()
             else:
-                src = cconn.execute(
-                    "SELECT * FROM catalog_sources WHERE item_id = ? AND is_online = 1 ORDER BY is_strm ASC, file_size DESC LIMIT 1",
+                allowed = resolve_allowed_library_keys(ctx, principal)
+                src = next((s for s in cconn.execute(
+                    "SELECT * FROM catalog_sources WHERE item_id = ? AND is_online = 1 ORDER BY is_strm ASC, file_size DESC",
                     (cid,),
-                ).fetchone()
+                ) if allowed is None or str(s["library_key"] or "") in allowed), None)
         if not src:
             raise HTTPException(status_code=404, detail="Media source not found")
+        if principal.auth_mode != "signed":
+            assert_source_allowed(ctx, principal, int(src["id"]))
+            if int(src["item_id"]) != cid:
+                raise HTTPException(status_code=403, detail="Source does not belong to the requested item")
         if int(src["is_strm"]) == 1 and str(src["stream_ref"] or "").startswith(("http://", "https://")):
             return RedirectResponse(url=str(src["stream_ref"]), status_code=302)
         fp = ctx.resolve_local_media_path(str(src["file_path"]))
@@ -958,12 +981,15 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         if item_id <= 0:
             raise HTTPException(status_code=422, detail="item_id 必填")
         cid, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, _user, canonical_key=ck)
         res = ctx.subtitles.list_owned(ck)
         return {**res, "item_id": cid}
 
     @router.delete("/subtitles/owned")
     def compat_sub_owned_del(item_id: int = Query(default=0), name: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, _user, canonical_key=ck)
+        assert_can_edit_meta(_user)
         try:
             return ctx.subtitles.delete_owned(ck, name)
         except PermissionError as exc:
@@ -1062,6 +1088,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/subtitles")
     def compat_sub_list(item_id: int = 0, principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
         return ctx.subtitles.list_item_subtitles(ck, user_id=principal.user_id)
 
     @router.get("/subtitle/{sid}")
@@ -1392,6 +1419,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/cast/cover/{item_id}")
     def compat_cast_cover(item_id: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
         cid, _ = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, _user, item_id=cid)
         with ctx.db.catalog_db() as cconn:
             row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE id = ?", (cid,)).fetchone()
         if not row:
@@ -1426,6 +1454,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
         _, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, _u, canonical_key=ck)
         return ctx.trailers.stream_trailer(ck, i, request)
 
     @router.get("/trailers")

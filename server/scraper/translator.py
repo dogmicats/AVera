@@ -197,11 +197,12 @@ class MetadataTranslator:
                             (row["id"],),
                         ).fetchone()
                         if cur_item:
-                            conn.execute("DELETE FROM catalog_fts WHERE canonical_key = ?", (cur_item["canonical_key"],))
+                            conn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (row["id"],))
                             conn.execute(
-                                "INSERT INTO catalog_fts(canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
-                                "VALUES(?,?,?,?,?,?,?,?)",
+                                "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+                                "VALUES(?,?,?,?,?,?,?,?,?)",
                                 (
+                                    row["id"],
                                     cur_item["canonical_key"],
                                     cur_item["number"],
                                     cur_item["title"],

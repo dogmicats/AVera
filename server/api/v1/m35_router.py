@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import mimetypes
 from typing import Any
 
@@ -707,7 +708,8 @@ def build_m35_router() -> APIRouter:
         assert_item_allowed(ctx, principal, canonical_key=ck)
         assert_can_use_ai(ctx, principal)
         try:
-            return ctx.subtitles.translate_subtitle_on_demand(
+            return await asyncio.to_thread(
+                ctx.subtitles.translate_subtitle_on_demand,
                 canonical_key=ck,
                 mode=str((body or {}).get("mode") or "zh"),
                 source_sid=str((body or {}).get("source_sid") or ""),
@@ -1163,7 +1165,12 @@ def build_m35_router() -> APIRouter:
 
     @router.delete("/subtitles/owned")
     def v1_sub_owned_del(canonical_key: str = Query(...), filename: str = Query(...), _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.subtitles.delete_owned(canonical_key, filename)
+        assert_item_allowed(ctx, _u, canonical_key=canonical_key)
+        assert_can_edit_meta(_u)
+        try:
+            return ctx.subtitles.delete_owned(canonical_key, filename)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.post("/subtitles/queue/set")
     async def v1_sub_q_set(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

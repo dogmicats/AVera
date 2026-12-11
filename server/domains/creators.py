@@ -528,11 +528,12 @@ class CreatorHubService:
                 "UPDATE catalog_items SET actors_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(actors, ensure_ascii=False), now, item_id),
             )
-            cconn.execute("DELETE FROM catalog_fts WHERE canonical_key = ?", (row["canonical_key"],))
+            cconn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (item_id,))
             cconn.execute(
-                "INSERT INTO catalog_fts(canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
-                "VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
                 (
+                    item_id,
                     row["canonical_key"],
                     row["number"],
                     row["title"],

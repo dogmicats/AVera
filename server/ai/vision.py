@@ -428,7 +428,9 @@ class VisionIntelligenceService:
             cid = int(cur.lastrowid)
         return {"ok": True, "id": cid, "slug": slug, "name": nm, "prompt": pr, "is_preset": 0}
 
-    def query_visual_channel(self, prompt_or_channel: str, *, limit: int = 24) -> dict[str, Any]:
+    def query_visual_channel(
+        self, prompt_or_channel: str, *, limit: int = 24, allowed_library_keys: set[str] | None = None,
+    ) -> dict[str, Any]:
         """Visual channel recall: true ML cosine when `ml_base_url` is configured, else strict deterministic matching."""
         raw_q = (prompt_or_channel or "").strip()
         preset = next(
@@ -467,6 +469,12 @@ class VisionIntelligenceService:
                 "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, poster_path, extrafanart_json "
                 "FROM catalog_items ORDER BY updated_at DESC"
             ).fetchall()
+            if allowed_library_keys is not None:
+                allowed_ids = {
+                    int(s["item_id"]) for s in cconn.execute("SELECT item_id, library_key FROM catalog_sources")
+                    if str(s["library_key"] or "") in allowed_library_keys
+                }
+                items = [r for r in items if int(r["id"]) in allowed_ids]
 
         scored: list[tuple[float, dict[str, Any]]] = []
         norm_kws = [norm_query(kw) for kw in keywords if kw.strip()]

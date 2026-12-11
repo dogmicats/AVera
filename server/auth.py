@@ -136,6 +136,8 @@ class AuthPrincipal:
     can_cast: bool = True
     can_edit_meta: bool = False
     max_concurrent_sessions: int = 0
+    cast_canonical_key: str = ""
+    cast_item_id: int | None = None
 
     @property
     def is_admin(self) -> bool:

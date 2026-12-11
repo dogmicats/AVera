@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                         if tick % 10 == 0:
                             await asyncio.to_thread(ctx.run_periodic_maintenance)
                 except Exception:
-                    pass
+                    logging.getLogger("avera.watchdog").exception("Watchdog/scheduler tick failed")
                 tick += 1
                 try:
                     await asyncio.wait_for(stop_evt.wait(), timeout=interval)
@@ -82,7 +83,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             CORSMiddleware,
             allow_origins=cors_origins,
             allow_credentials=True,
-            allow_methods=["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"],
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
             allow_headers=["Authorization", "X-AVera-CSRF", "Content-Type", "Range"],
             expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "ETag"],
         )

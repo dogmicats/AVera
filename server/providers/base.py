@@ -271,11 +271,12 @@ def upsert_catalog_item(
         (item_id,),
     ).fetchone()
     if row:
-        conn.execute("DELETE FROM catalog_fts WHERE canonical_key = ?", (canonical_key,))
+        conn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (item_id,))
         conn.execute(
-            "INSERT INTO catalog_fts(canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
-            "VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
             (
+                item_id,
                 row["canonical_key"],
                 row["number"],
                 row["title"],

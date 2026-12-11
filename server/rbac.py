@@ -60,6 +60,23 @@ def assert_item_allowed(
     canonical_key: str = "",
     item_id: int | None = None,
 ) -> None:
+    if principal.auth_mode == "cast":
+        bound_key = principal.cast_canonical_key
+        bound_id = principal.cast_item_id
+        if bound_key not in ("", "*") or bound_id is not None:
+            with ctx.db.catalog_db() as cconn:
+                if item_id is not None:
+                    item = cconn.execute(
+                        "SELECT id, canonical_key FROM catalog_items WHERE id = ?", (item_id,)
+                    ).fetchone()
+                else:
+                    item = cconn.execute(
+                        "SELECT id, canonical_key FROM catalog_items WHERE canonical_key = ?", (canonical_key,)
+                    ).fetchone()
+            if (not item
+                or (bound_id is not None and int(item["id"]) != bound_id)
+                or (bound_key not in ("", "*") and item["canonical_key"] != bound_key)):
+                raise HTTPException(status_code=403, detail="Cast token is bound to another item")
     allowed = resolve_allowed_library_keys(ctx, principal)
     if allowed is None:
         return
@@ -90,15 +107,17 @@ def assert_item_allowed(
 
 def assert_source_allowed(ctx: AppContext, principal: AuthPrincipal, source_id: int) -> None:
     allowed = resolve_allowed_library_keys(ctx, principal)
-    if allowed is None:
+    if allowed is None and principal.auth_mode != "cast":
         return
     with ctx.db.catalog_db() as cconn:
         row = cconn.execute(
-            "SELECT library_key FROM catalog_sources WHERE id = ?", (int(source_id),)
+            "SELECT library_key, item_id FROM catalog_sources WHERE id = ?", (int(source_id),)
         ).fetchone()
     if not row:
         return  # Let endpoint return 404 naturally
-    if str(row["library_key"] or "") not in allowed:
+    if principal.auth_mode == "cast":
+        assert_item_allowed(ctx, principal, item_id=int(row["item_id"]))
+    if allowed is not None and str(row["library_key"] or "") not in allowed:
         raise HTTPException(status_code=403, detail="当前账号未被授权访问该媒体库资源。")
 
 

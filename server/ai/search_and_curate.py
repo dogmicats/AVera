@@ -857,9 +857,13 @@ class SearchAndCurateService:
         *,
         label: str = "",
         quote_text: str = "",
+        user_id: int = 1,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self.db.user_db() as uconn:
+            owner = uconn.execute("SELECT user_id FROM moment_playlists WHERE id = ?", (playlist_id,)).fetchone()
+            if not owner or int(owner["user_id"]) != user_id:
+                raise PermissionError("Moment playlist does not belong to the current user")
             cur = uconn.execute(
                 "INSERT INTO moment_playlist_items(playlist_id, canonical_key, label, start_ms, end_ms, quote_text, created_at) "
                 "VALUES(?,?,?,?,?,?,?)",

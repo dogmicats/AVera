@@ -309,20 +309,28 @@ def build_remux_command(file_path: Path, start_sec: float = 0.0, *, is_cloud_mou
 
 
 def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
+    # A reader may hold BufferedReader's lock while waiting for pipe data. Reap the
+    # child first so that read() reaches EOF before trying to close that buffer.
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            proc.wait()
+    else:
+        proc.wait()
     if proc.stdout is not None:
         try:
             proc.stdout.close()
         except Exception:
             pass
-    if proc.poll() is None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=2)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
 
 
 def web_remux_response(

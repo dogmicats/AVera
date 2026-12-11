@@ -6,7 +6,9 @@ import base64
 import hashlib
 import ipaddress
 import json
+import os
 import socket
+import threading
 import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
 ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}
 MAX_REMOTE_IMAGE_BYTES = 12 * 1024 * 1024  # 12 MiB
 DEFAULT_PROXY_CACHE_MAX_MB = 512
+_CACHE_WRITE_LOCK = threading.Lock()
 
 _REFERER_RULES: tuple[tuple[str, str], ...] = (
     ("dmm.co.jp", "https://www.dmm.co.jp/"),
@@ -72,10 +75,31 @@ def _ip_is_forbidden(ip_str: str) -> bool:
     )
 
 
+def _url_matches_origin_base(url: str, base: str) -> bool:
+    """Match an origin and its path subtree, never a hostname prefix."""
+    try:
+        target = urllib.parse.urlparse(url)
+        origin = urllib.parse.urlparse(base)
+        if origin.scheme not in ("http", "https") or not origin.hostname:
+            return False
+        base_path = origin.path.rstrip("/")
+        target_port = target.port if target.port is not None else (443 if target.scheme == "https" else 80)
+        origin_port = origin.port if origin.port is not None else (443 if origin.scheme == "https" else 80)
+        return bool(
+            target.scheme == origin.scheme
+            and (target.hostname or "").lower() == origin.hostname.lower()
+            and target_port == origin_port
+            and (target.path == base_path or target.path.startswith(base_path + "/"))
+        )
+    except ValueError:
+        return False
+
+
 def is_safe_public_url(
     url: str,
     *,
     allowed_internal_bases: tuple[str, ...] = (),
+    fail_closed_on_dns: bool = False,
 ) -> tuple[bool, str]:
     """Validate an external HTTP(S) URL against SSRF (blocks loopback/private/link-local/metadata IPs)."""
     raw = (url or "").strip()
@@ -90,7 +114,7 @@ def is_safe_public_url(
     # Allow explicitly configured Emby/Jellyfin library servers on LAN
     for base in allowed_internal_bases:
         b = (base or "").strip().rstrip("/")
-        if b and (raw == b or raw.startswith(b + "/")):
+        if b and _url_matches_origin_base(raw, b):
             return True, "allowed_library_origin"
     if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".lan", ".internal")):
         return False, f"Forbidden internal hostname: {host}"
@@ -106,6 +130,8 @@ def is_safe_public_url(
     try:
         infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
     except OSError:
+        if fail_closed_on_dns:
+            return False, "DNS resolution failed"
         # If DNS fails locally (e.g. only resolvable via upstream proxy), still block known bad hostnames
         return True, "dns_deferred_to_proxy"
     for info in infos:
@@ -156,7 +182,7 @@ def is_allowed_local_image(img_path: Path, ctx: AppContext) -> bool:
 def _enforce_proxy_cache_cap(cache_dir: Path, max_mb: int = DEFAULT_PROXY_CACHE_MAX_MB) -> None:
     limit_bytes = max(32, int(max_mb)) * 1024 * 1024
     try:
-        files = [p for p in cache_dir.iterdir() if p.is_file() and not p.name.endswith(".tmp")]
+        files = [p for p in cache_dir.iterdir() if ".tmp" not in p.name and p.is_file()]
     except OSError:
         return
     total = sum(p.stat().st_size for p in files if p.exists())
@@ -209,25 +235,31 @@ def fetch_remote_image_cached(
         if cand.is_file() and cand.stat().st_size > 32:
             return cand, media_type_for_path(cand)
 
-    headers: dict[str, str] = {
+    base_headers: dict[str, str] = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     }
-    channel = "scraper_proxy"
-    for base, api_key in emby_bases:
-        if url.startswith(base):
-            if api_key:
-                headers["X-Emby-Token"] = api_key
-            channel = "local_direct"
-            break
-    if channel != "local_direct":
-        ref = referer_for_url(url)
-        if ref:
-            headers["Referer"] = ref
-
     current_url = url
     for _hop in range(4):
+        headers = dict(base_headers)
+        channel = "scraper_proxy"
+        for base, api_key in emby_bases:
+            if _url_matches_origin_base(current_url, base):
+                if api_key:
+                    headers["X-Emby-Token"] = api_key
+                channel = "local_direct"
+                break
+        if channel != "local_direct":
+            ref = referer_for_url(current_url)
+            if ref:
+                headers["Referer"] = ref
         _ch, proxy = ctx.proxy_router.resolve(current_url, channel=channel)
+        ok, reason = is_safe_public_url(
+            current_url, allowed_internal_bases=allowed_bases,
+            fail_closed_on_dns=not bool(proxy),
+        )
+        if not ok:
+            raise PermissionError(f"Blocked unsafe remote image URL: {reason}")
         client_kwargs: dict[str, Any] = {"timeout": 15.0, "follow_redirects": False}
         if proxy:
             client_kwargs["proxy"] = proxy
@@ -265,10 +297,15 @@ def fetch_remote_image_cached(
                     else:
                         ext = ".jpg"
                     out_path = cache_dir / f"p_{digest}{ext}"
-                    tmp = out_path.with_suffix(".tmp")
-                    tmp.write_bytes(bytes(buf))
-                    tmp.replace(out_path)
-                    _enforce_proxy_cache_cap(cache_dir, max_mb=cache_max_mb)
+                    tmp = out_path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+                    try:
+                        tmp.write_bytes(bytes(buf))
+                        # Windows cannot replace a destination while another writer/evictor holds it.
+                        with _CACHE_WRITE_LOCK:
+                            tmp.replace(out_path)
+                            _enforce_proxy_cache_cap(cache_dir, max_mb=cache_max_mb)
+                    finally:
+                        tmp.unlink(missing_ok=True)
                     return out_path, media_type_for_path(out_path)
         except PermissionError:
             raise

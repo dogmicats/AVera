@@ -843,11 +843,12 @@ class AutoIngestPipeline:
                             (int(row["id"]),),
                         ).fetchone()
                         if cur:
-                            cconn.execute("DELETE FROM catalog_fts WHERE canonical_key = ?", (ck,))
+                            cconn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (cur["id"],))
                             cconn.execute(
-                                "INSERT INTO catalog_fts(canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
-                                "VALUES(?,?,?,?,?,?,?,?)",
+                                "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+                                "VALUES(?,?,?,?,?,?,?,?,?)",
                                 (
+                                    cur["id"],
                                     cur["canonical_key"],
                                     cur["number"] or "",
                                     cur["title"] or "",

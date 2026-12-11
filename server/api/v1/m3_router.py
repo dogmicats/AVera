@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
@@ -333,7 +334,9 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.vision.query_visual_channel(q, limit=limit)
+        return ctx.vision.query_visual_channel(
+            q, limit=limit, allowed_library_keys=resolve_allowed_library_keys(ctx, _user)
+        )
 
     @router.get("/ai/ml/config")
     def get_ml_vision_config(
@@ -592,14 +595,19 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.search_curate.add_moment_item(
-            playlist_id,
-            payload.canonical_key,
-            payload.start_ms,
-            payload.end_ms,
-            label=payload.label,
-            quote_text=payload.quote_text,
-        )
+        assert_item_allowed(ctx, _user, canonical_key=payload.canonical_key)
+        try:
+            return ctx.search_curate.add_moment_item(
+                playlist_id,
+                payload.canonical_key,
+                payload.start_ms,
+                payload.end_ms,
+                label=payload.label,
+                quote_text=payload.quote_text,
+                user_id=_user.user_id,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.get("/radar")
     def get_actor_radar(
@@ -672,7 +680,8 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         body = await request.json()
         try:
-            return ctx.search_curate.upsert_radar_subscription(
+            return await asyncio.to_thread(
+                ctx.search_curate.upsert_radar_subscription,
                 kind=str((body or {}).get("kind") or "actor"),
                 target_value=str((body or {}).get("target_value") or ""),
                 mode=str((body or {}).get("mode") or "new_only"),
@@ -701,7 +710,8 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         body = await request.json()
         try:
-            return ctx.search_curate.lookup_avwiki_aliases(
+            return await asyncio.to_thread(
+                ctx.search_curate.lookup_avwiki_aliases,
                 str((body or {}).get("actor_name") or ""),
                 persist=bool((body or {}).get("persist", True)),
             )
@@ -1312,7 +1322,8 @@ def build_m3_router() -> APIRouter:
             body = await request.json()
         except Exception:
             body = {}
-        return ctx.mirrors.speed_test_and_select(
+        return await asyncio.to_thread(
+            ctx.mirrors.speed_test_and_select,
             source=str((body or {}).get("source") or "all"),
             auto_switch=bool((body or {}).get("auto_switch", True)),
         )
@@ -1325,7 +1336,8 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         body = await request.json()
         try:
-            return ctx.jvedio.inspect_and_import(
+            return await asyncio.to_thread(
+                ctx.jvedio.inspect_and_import,
                 str((body or {}).get("db_path") or ""),
                 user_id=principal.user_id,
                 dry_run=True,
@@ -1341,7 +1353,8 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         body = await request.json()
         try:
-            return ctx.jvedio.inspect_and_import(
+            return await asyncio.to_thread(
+                ctx.jvedio.inspect_and_import,
                 str((body or {}).get("db_path") or ""),
                 user_id=principal.user_id,
                 dry_run=False,
@@ -1363,19 +1376,23 @@ def build_m3_router() -> APIRouter:
         data = await file.read()
         if not data or len(data) > 128 * 1024 * 1024:
             raise HTTPException(status_code=400, detail="上传文件为空或超过 128 MB 上限")
-        tmp_dir = _Path(tempfile.mkdtemp(prefix="avera_jvedio_"))
-        tmp_db = tmp_dir / "jvedio_upload.sqlite"
+        def import_uploaded() -> dict[str, Any]:
+            tmp_dir = _Path(tempfile.mkdtemp(prefix="avera_jvedio_"))
+            tmp_db = tmp_dir / "jvedio_upload.sqlite"
+            try:
+                tmp_db.write_bytes(data)
+                return ctx.jvedio.inspect_and_import(tmp_db, user_id=principal.user_id, dry_run=dry_run)
+            finally:
+                try:
+                    tmp_db.unlink(missing_ok=True)
+                    tmp_dir.rmdir()
+                except OSError:
+                    pass
+
         try:
-            tmp_db.write_bytes(data)
-            return ctx.jvedio.inspect_and_import(tmp_db, user_id=principal.user_id, dry_run=dry_run)
+            return await asyncio.to_thread(import_uploaded)
         except (FileNotFoundError, ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        finally:
-            try:
-                tmp_db.unlink(missing_ok=True)
-                tmp_dir.rmdir()
-            except OSError:
-                pass
 
     @router.get("/housekeeping/preview")
     def housekeeping_preview_api(
@@ -1393,7 +1410,8 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         body = await request.json()
-        return ctx.lib_housekeeping.execute_cleanup(
+        return await asyncio.to_thread(
+            ctx.lib_housekeeping.execute_cleanup,
             paths=list((body or {}).get("paths") or []),
             dry_run=bool((body or {}).get("dry_run", True)),
         )
@@ -1418,25 +1436,48 @@ def build_m3_router() -> APIRouter:
         duration_sec = int((body or {}).get("duration_sec") or 5)
         source_id = (body or {}).get("source_id")
 
+        from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
+
+        cloud_keys, cloud_roots = get_cloud_mount_scope(ctx.db)
+
+        def cloud_or_strm(source) -> bool:
+            return bool(
+                source["is_strm"] or source["provider"] == "strm"
+                or str(source["file_path"] or "").lower().endswith(".strm")
+                or source["library_key"] in cloud_keys
+                or is_path_on_cloud_mount(source["file_path"], cloud_roots)
+            )
+
         with ctx.db.catalog_db() as cconn:
             item_row = cconn.execute("SELECT canonical_key FROM catalog_items WHERE id = ?", (int(item_id),)).fetchone()
             if not item_row:
                 raise HTTPException(status_code=404, detail="影片不存在")
             if source_id:
                 srow = cconn.execute(
-                    "SELECT file_path FROM catalog_sources WHERE id = ? AND item_id = ?",
+                    "SELECT file_path, is_strm, provider, library_key FROM catalog_sources WHERE id = ? AND item_id = ?",
                     (int(source_id), int(item_id)),
                 ).fetchone()
             else:
-                srow = cconn.execute(
-                    "SELECT file_path FROM catalog_sources WHERE item_id = ? AND is_online = 1 ORDER BY id ASC LIMIT 1",
+                sources = cconn.execute(
+                    "SELECT file_path, is_strm, provider, library_key FROM catalog_sources "
+                    "WHERE item_id = ? AND is_online = 1 ORDER BY id",
                     (int(item_id),),
-                ).fetchone()
+                ).fetchall()
+                srow = next(
+                    (s for s in sources if s["provider"] == "local" and s["file_path"] and not cloud_or_strm(s)),
+                    sources[0] if sources else None,
+                )
+        if srow and cloud_or_strm(srow):
+            raise HTTPException(
+                status_code=400,
+                detail="为防网盘触发风控，暂不支持直接对网盘/STRM 源截取 GIF，请选择本地硬盘版本",
+            )
         if not srow or not str(srow["file_path"] or "").strip():
             raise HTTPException(status_code=404, detail="该影片没有可用的本地视频源")
         local_p = ctx.resolve_local_media_path(str(srow["file_path"]))
         try:
-            res = export_gif_clip(
+            res = await asyncio.to_thread(
+                export_gif_clip,
                 local_p,
                 ctx.settings.assets_dir / "gifs",
                 start_sec=start_sec,

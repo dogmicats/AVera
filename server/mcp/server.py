@@ -396,6 +396,10 @@ class AveraMCPServer:
                     "SELECT * FROM item_completeness WHERE item_id = ?",
                     (row["id"],),
                 ).fetchone()
+            if allowed_library_keys is not None:
+                srcs = [s for s in srcs if str(s["library_key"] or "") in allowed_library_keys]
+                if not srcs:
+                    raise PermissionError("Current user has no authorized source for this item")
             real_ck = str(row["canonical_key"])
             d = dict(row)
             d["actors"] = json.loads(d.pop("actors_json", "[]") or "[]")
@@ -423,7 +427,7 @@ class AveraMCPServer:
             return self.ctx.vision.actor_universe(str(args.get("actor_name") or ""))
 
         if name == "get_taste_profile":
-            return self.ctx.search_curate.build_taste_profile()
+            return self.ctx.search_curate.build_taste_profile(user_id=user_id)
 
         if name == "inspect_scrape_diagnostics":
             tid = args.get("triage_id")
@@ -453,10 +457,11 @@ class AveraMCPServer:
                 return self.ctx.search_curate.create_smart_collection(
                     str(args.get("name") or "AI 智能片单"),
                     dict(args.get("rules") or {}),
+                    user_id=user_id,
                 )
             if act == "list_moments":
-                return {"ok": True, "items": self.ctx.search_curate.list_moment_playlists()}
-            return {"ok": True, "items": self.ctx.search_curate.list_smart_collections()}
+                return {"ok": True, "items": self.ctx.search_curate.list_moment_playlists(user_id=user_id)}
+            return {"ok": True, "items": self.ctx.search_curate.list_smart_collections(user_id=user_id)}
 
         if name == "manage_wanted":
             act = str(args.get("action") or "list")
@@ -469,17 +474,18 @@ class AveraMCPServer:
                         "state": "wanted",
                     }],
                     source_channel="manual_mcp",
+                    user_id=user_id,
                 )
             if act == "tombstone":
                 raw_num = str(args.get("number") or "").strip()
                 ck = normalize_number(raw_num) or raw_num
-                res = self.ctx.pool.ingest_items([{"number": ck}], source_channel="manual_mcp")
-                items = self.ctx.pool.list_pool(limit=100)["items"]
+                res = self.ctx.pool.ingest_items([{"number": ck}], source_channel="manual_mcp", user_id=user_id)
+                items = self.ctx.pool.list_pool(limit=100, user_id=user_id)["items"]
                 target = next((x for x in items if x["canonical_key"] == ck), None)
                 if target:
-                    return self.ctx.pool.decide(int(target["id"]), "tombstone", reason="mcp_tombstone")
+                    return self.ctx.pool.decide(int(target["id"]), "tombstone", reason="mcp_tombstone", user_id=user_id)
                 return res
-            return self.ctx.pool.list_pool(limit=40)
+            return self.ctx.pool.list_pool(limit=40, user_id=user_id)
 
         if name == "fix_item_match":
             return self.ctx.triage.fix_with_number(

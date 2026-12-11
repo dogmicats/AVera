@@ -25,12 +25,15 @@ def utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _configure_connection(conn: sqlite3.Connection) -> None:
+def _configure_connection(conn: sqlite3.Connection, *, init_wal: bool = False) -> None:
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    if init_wal:
+        conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA cache_size=-16000")
+    conn.execute("PRAGMA temp_store=MEMORY")
     conn.create_function("avera_rel", 2, rel_score)
 
 
@@ -149,12 +152,23 @@ class DatabaseManager:
         if cat_ver >= 4:
             with self.catalog_db() as cconn:
                 self._ensure_table_columns(cconn, CATALOG_SCHEMA_V4_COLUMNS)
+        if cat_ver >= 5:
+            with self.catalog_db() as cconn:
+                self._ensure_table_columns(cconn, CATALOG_SCHEMA_V5_COLUMNS)
+        # Ensure WAL mode is persisted once at startup (avoids per-request WAL lock churn)
+        for p in (self.catalog_path, self.user_path):
+            wconn = sqlite3.connect(str(p), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+            try:
+                _configure_connection(wconn, init_wal=True)
+            finally:
+                wconn.close()
         usr_ver = self._run_migrations(
             self.user_path, "user", user_migrations or USER_MIGRATIONS
         )
         if usr_ver >= 6:
             with self.user_db() as uconn:
                 self._ensure_table_columns(uconn, USER_SCHEMA_V6_COLUMNS)
+        self.ensure_fts_rowid_aligned()
         return {"catalog_version": cat_ver, "user_version": usr_ver}
 
     def _current_version(self, db_path: Path) -> int:
@@ -192,7 +206,7 @@ class DatabaseManager:
             sqlite_hot_copy(db_path, pre_snap)
 
         conn = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
-        _configure_connection(conn)
+        _configure_connection(conn, init_wal=True)
         try:
             for ver, note, sql in pending:
                 if db_label == "user" and ver == 6:
@@ -243,6 +257,23 @@ class DatabaseManager:
                 out[label] = (int(row[0]), int(row[1]), int(row[2])) if row else (0, 0, 0)
         return out
 
+    def ensure_fts_rowid_aligned(self) -> None:
+        """Repair legacy FTS identities once at startup, including missing/orphan rows."""
+        with self.catalog_db() as conn:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'catalog_fts'"
+            ).fetchone():
+                return
+            drifted = conn.execute(
+                "SELECT 1 FROM catalog_fts f LEFT JOIN catalog_items c ON c.id = f.rowid "
+                "WHERE c.id IS NULL OR f.canonical_key IS NOT c.canonical_key LIMIT 1"
+            ).fetchone() or conn.execute(
+                "SELECT 1 FROM catalog_items c WHERE NOT EXISTS "
+                "(SELECT 1 FROM catalog_fts f WHERE f.rowid = c.id) LIMIT 1"
+            ).fetchone()
+        if drifted:
+            self.rebuild_fts()
+
     def rebuild_fts(self) -> int:
         """Rebuild catalog_fts index from catalog_items."""
         import json
@@ -250,16 +281,17 @@ class DatabaseManager:
         with self.catalog_db() as conn:
             conn.execute("DELETE FROM catalog_fts")
             rows = conn.execute(
-                "SELECT canonical_key, number, title, plot, actors_json, tags_json, studio, series FROM catalog_items"
+                "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, studio, series FROM catalog_items"
             ).fetchall()
             count = 0
             for r in rows:
                 actors = " ".join(json.loads(r["actors_json"] or "[]"))
                 tags = " ".join(json.loads(r["tags_json"] or "[]"))
                 conn.execute(
-                    "INSERT INTO catalog_fts(canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
+                    "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
                     (
+                        r["id"],
                         r["canonical_key"],
                         r["number"],
                         r["title"],

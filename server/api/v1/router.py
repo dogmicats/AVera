@@ -1310,7 +1310,8 @@ def build_v1_router() -> APIRouter:
                     f"SELECT * FROM catalog_sources WHERE item_id IN ({ph}) ORDER BY is_online DESC, id ASC",
                     tuple(item_ids),
                 ):
-                    sources_by_item.setdefault(int(s["item_id"]), []).append(dict(s))
+                    if allowed_libs is None or str(s["library_key"] or "") in allowed_libs:
+                        sources_by_item.setdefault(int(s["item_id"]), []).append(dict(s))
                 for r in cconn.execute(
                     f"SELECT id, locked_fields_json, poster_path, fanart_path FROM catalog_items WHERE id IN ({ph})",
                     tuple(item_ids),
@@ -1864,51 +1865,6 @@ def build_v1_router() -> APIRouter:
                 return True
         return False
 
-    def _fetch_remote_poster_to_cache(url: str, ctx: AppContext) -> Path | None:
-        cache_dir = ctx.settings.assets_dir / "posters"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20]
-        for ext in (".jpg", ".webp", ".png", ".jpeg"):
-            cand = cache_dir / f"remote_{digest}{ext}"
-            if cand.is_file() and cand.stat().st_size > 100:
-                return cand
-        headers: dict[str, str] = {"User-Agent": "AVera/1.0"}
-        channel = "scraper_default"
-        with ctx.db.catalog_db() as cconn:
-            for lib in cconn.execute(
-                "SELECT provider, root_path, config_json FROM libraries WHERE provider IN ('emby', 'jellyfin')"
-            ).fetchall():
-                cfg = json.loads(lib["config_json"] or "{}")
-                base = str(cfg.get("base_url") or lib["root_path"] or "").rstrip("/")
-                if base and url.startswith(base):
-                    if cfg.get("api_key"):
-                        headers["X-Emby-Token"] = str(cfg["api_key"])
-                    channel = "local_direct"
-                    break
-        _ch, proxy = ctx.proxy_router.resolve(url, channel=channel)
-        client_kwargs: dict[str, Any] = {"timeout": 12.0, "follow_redirects": True}
-        if proxy:
-            client_kwargs["proxy"] = proxy
-        try:
-            with httpx.Client(**client_kwargs) as client:
-                resp = client.get(url, headers=headers)
-                if resp.status_code != 200 or len(resp.content) < 64:
-                    return None
-                ctype = (resp.headers.get("content-type") or "").lower()
-                if "png" in ctype:
-                    ext = ".png"
-                elif "webp" in ctype:
-                    ext = ".webp"
-                else:
-                    ext = ".jpg"
-                out_path = cache_dir / f"remote_{digest}{ext}"
-                tmp = out_path.with_suffix(".tmp")
-                tmp.write_bytes(resp.content)
-                tmp.replace(out_path)
-                return out_path
-        except Exception:
-            return None
-
     @router.get("/media/asset")
     @router.head("/media/asset", include_in_schema=False)
     def get_managed_asset(
@@ -2019,7 +1975,14 @@ def build_v1_router() -> APIRouter:
         last_403 = False
         for raw_img, is_fb in candidates:
             if raw_img.startswith(("http://", "https://")):
-                cached = _fetch_remote_poster_to_cache(raw_img, ctx)
+                from server.media.image_proxy import fetch_remote_image_cached
+
+                try:
+                    result = fetch_remote_image_cached(raw_img, ctx)
+                except PermissionError:
+                    last_403 = True
+                    continue
+                cached = result[0] if result else None
                 if cached is not None and cached.is_file():
                     img_path = cached
                     used_fanart_fallback = is_fb

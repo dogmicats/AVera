@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from server.db.canonical import normalize_number, parse_media_identity
+from server.db.canonical_merge import migrate_user_canonical_key
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.media.classifier import (
     CONTENT_TYPE_META,
@@ -1230,6 +1231,8 @@ class SmartGroupService:
             src_iid = int(src_row["id"])
             dst_row = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (target_ck,)).fetchone()
 
+            migrate_user_canonical_key(self.db, src_ck, target_ck)
+
             if dst_row:
                 # Merge into existing Work -> zero duplicate cards!
                 merged = True
@@ -1241,7 +1244,7 @@ class SmartGroupService:
                 cconn.execute("DELETE FROM group_members WHERE item_id = ?", (src_iid,))
                 cconn.execute("DELETE FROM item_actors WHERE item_id = ?", (src_iid,))
                 cconn.execute("DELETE FROM item_completeness WHERE item_id = ?", (src_iid,))
-                cconn.execute("DELETE FROM catalog_fts WHERE canonical_key = ?", (src_ck,))
+                cconn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (src_iid,))
                 cconn.execute("DELETE FROM catalog_items WHERE id = ?", (src_iid,))
             else:
                 # Promote in-place
@@ -1255,11 +1258,12 @@ class SmartGroupService:
                     "classification_reason = 'user_promoted', updated_at = ? WHERE id = ?",
                     (target_ck, target_ck, new_ct, json.dumps(sorted(locked)), now, src_iid),
                 )
-                cconn.execute("DELETE FROM catalog_fts WHERE canonical_key = ?", (src_ck,))
+                cconn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (src_iid,))
                 cconn.execute(
-                    "INSERT INTO catalog_fts(canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
+                    "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
                     (
+                        src_iid,
                         target_ck,
                         target_ck,
                         src_row["title"],
@@ -1287,26 +1291,6 @@ class SmartGroupService:
                         "UPDATE smart_groups SET include_keys_json = ?, exclude_keys_json = ?, updated_at = ? WHERE id = ?",
                         (json.dumps(inc, ensure_ascii=False), json.dumps(exc, ensure_ascii=False), now, int(g["id"])),
                     )
-
-        # Migrate personal user memory cleanly without crashing on unique constraints
-        with self.db.user_db() as uconn:
-            for tbl in ("favorites", "watch_later", "user_ratings", "history", "collection_items", "meta_override"):
-                try:
-                    uconn.execute(
-                        f"UPDATE OR IGNORE {tbl} SET canonical_key = ? WHERE canonical_key = ?",
-                        (target_ck, src_ck),
-                    )
-                    uconn.execute(f"DELETE FROM {tbl} WHERE canonical_key = ?", (src_ck,))
-                except Exception:
-                    pass
-            for tbl in ("user_comments", "annotations"):
-                try:
-                    uconn.execute(
-                        f"UPDATE {tbl} SET canonical_key = ? WHERE canonical_key = ?",
-                        (target_ck, src_ck),
-                    )
-                except Exception:
-                    pass
 
         self.recompute_item(target_item_id, user_id=user_id)
         return {

@@ -3,9 +3,24 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-11 23:47
+## [0.3.5-m3.5.1] - 2026-12-12 00:34
 
-> 影响前序版本：① `gfriends` 开源演员高清头像库改为**出厂内置默认开启**（零点击自动同步，支持 CDN 镜像兜底与 7 天缓存），移除冗余手动接入按钮，并将晦涩的「本地名单文件」重做为「手动补一条创作者/别名」+ 折叠的「导出/下载模板/导入分享别名表」；② 统一服务端角标顺序 `MARK_ORDER` 升级为 `无码 / 流出 / LTX / 破解 / 中字 / 4K`（`LTX` 独立为一级标识与洗版品质阶梯）；③ 内置默认字幕源扩展为 3 源（新增 `avsubtitles.com` 日语原轴源，按日文覆盖率 `_jp_ratio` 评分并支持按需 AI 中字/双语精译缓存）；④ 追更雷达升级为五维订阅（联动 AVWIKI 曾用名、默认只追新作与噪音预设）并补齐全网多源聚合搜；⑤ 原生 MCP 扩展至全量 25 个工具 + SSE 9 类实时遥控画布（`GET /api/v1/events/stream`）与 7 天 `ai_stage` 快照；⑥ 补齐刮削镜像池并发测速切源、Jvedio 数据库只读迁入、空目录/孤儿残留干跑清理、720p 高清 GIF 截取与 YuNet 演员全身照人脸裁头像。
+> 影响前序版本：① 本轮第一性原理专家会诊收紧 4 项安全默认边界——油猴伴侣 `userscript` 令牌禁止调用 `/mcp` 管理接口（需签发专用 MCP `read/curate/admin` 令牌）；投屏令牌严格绑定签发用户权限与目标影片不再放行跨库读取；共享字幕删除要求具备元数据编辑或管理员权限；GIF 截取禁止直接对网盘/STRM 源跑 ffmpeg 防触发风控。② 启动时自动核验并修复历史 `catalog_fts` 行号漂移，全程零破坏既有片库数据。
+
+### Hardened & Fixed (架构师 + Codex CLI 第一性原理全仓会诊 18 项深水缺陷清零)
+- **数据库底座、FTS 索引身份与高并发稳定性 (`server/db/{connection,canonical_merge}.py`, `server/providers/{base,local_dir}.py`, `server/scraper/translator.py`, `server/app.py`, `server/mcp/router.py`)**:
+  - 消除每次请求重复执行 `PRAGMA journal_mode=WAL` 的锁抖动，统一配置 16MB 页缓存与内存临时表，补齐启动期 `CATALOG_SCHEMA_V5_COLUMNS` 防御校验；
+  - 彻底修复 `catalog_fts` 无显式 `rowid` 导致的 `rowid != catalog_items.id` 漂移与每次 upsert 的 `O(N²)` 虚表全扫，改为稳定 `rowid = item_id` 的 `O(log N)` 更新，并在启动时自动检测自愈历史漂移；
+  - 重构 `local_dir.py` 扫盘链路，将磁盘探测、NFO/sidecar 读取、oshash 与 ffprobe 移出 SQLite 写事务并按 50 条分批提交，杜绝大库扫盘阻塞在线播片与读写请求；
+  - 补齐 CORS `PATCH` 放行、修复看门狗守护循环静默吞异常（改为结构化日志），并将 `POST /mcp`、GIF 截取、字幕精译、镜像测速、Jvedio 导入、空目录清理与雷达网络请求全部 `asyncio.to_thread` 卸载出主事件循环；
+  - 抽象全库通用 `migrate_user_canonical_key()` 动态扫描 `user.db` 全部含 `canonical_key` 表并在删除旧片前原子迁移合并（保留更高观看进度/评分/全部点赞剧照与子表零孤儿）。
+- **播片 Remux 死锁与网盘风控加固 (`server/media/streaming.py`, `server/api/v1/m3_router.py`)**:
+  - 修复 `_terminate_proc()` 先关 `stdout` 导致与流式 `stdout.read()` 争抢 `BufferedReader` 锁引发的取消死锁（改为先 `terminate/wait/kill/wait` 回收子进程再关管道）；
+  - GIF 截取优先选择本地非网盘源，明确拒绝直连网盘/STRM 源跑 ffmpeg 防 115/CloudDrive2 风控。
+- **安全、多用户 RBAC 隔离与 SSRF 防护 (`server/media/image_proxy.py`, `server/auth.py`, `server/rbac.py`, `server/api/v1/{router,m3_router,m35_router}.py`, `server/compat/m35_compat.py`, `server/domains/{search_stats_tier,media_experience}.py`, `server/ai/{vision,search_and_curate}.py`, `server/mcp/server.py`)**:
+  - 修复图片代理 `url.startswith(base)` 导致的跨域名/跨跳转 `X-Emby-Token` 凭据泄露与并发 `.tmp` 竞态，缩略图远程拉图统一收口至受保护代理并无代理 DNS 失败即关闭；
+  - 投屏令牌恢复真实签发用户状态/分库权限并绑定目标影片；片库列表与兼容流枚举先按分库权限过滤再签发播放直链；
+  - 堵死 MCP `get_item_detail` 越权、MCP 口味/片单/追更硬编码 `user_id=1`、视觉频道越权、片段片单跨用户 IDOR、油猴令牌提权 `/mcp` 及普通只读用户误删共享字幕；补齐 `tests/test_audit_hardening_batch_a.py` 与 `tests/test_audit_hardening_batch_b.py` 共 29 条回归用例并同步 OpenAPI。
 
 ### Added & Fixed (总设计 49b5545 五大新能力全量落地 + gfriends 零点击内置化)
 - **gfriends 默认内置化与零门槛别名维护 (`server/domains/creator_enrichment.py`, `server/api/v1/creators_router.py`, `apps/web/{index.html,app.js}`)**: `gfriends_enabled` 默认开启并内建 raw/jsDelivr 双源 7 天缓存自动同步；移除「一键接入 gfriends」和「本地名单文件」生硬文案，提供页面直接填写主名/别名即时归并、UTF-8 空白模板下载 (`GET /api/v1/metadata/creator-packs/template`)、个人别名表导出 (`GET /api/v1/metadata/creator-packs/export`) 及 YuNet 演员全身照/封面智能裁 400×400 人脸头像 (`POST /api/v1/creators/{id}/crop-avatar`)。

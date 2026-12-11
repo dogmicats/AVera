@@ -1157,6 +1157,7 @@ class MediaExperienceDomainService:
         *,
         source_label: str = "avera.local",
         sign_play_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """Return multi-version streams with short-lived HMAC-signed playback URLs (NEVER query ?token=)."""
         with self.db.catalog_db() as cconn:
@@ -1175,6 +1176,8 @@ class MediaExperienceDomainService:
 
         out: list[dict[str, Any]] = []
         for s in srcs:
+            if allowed_library_keys is not None and str(s["library_key"] or "") not in allowed_library_keys:
+                continue
             sid = int(s["id"])
             fp = str(s["file_path"] or "")
             name = Path(fp).name if fp else f"source-{sid}"

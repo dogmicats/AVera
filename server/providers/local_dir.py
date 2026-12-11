@@ -479,128 +479,134 @@ class LocalDirProvider:
                         int(kr["is_online"] or 0),
                     )
 
-            for file_path in video_files:
-                if is_sidecar_video_file(file_path):
-                    skipped_sidecar_files += 1
-                    continue
-                norm_path = canonical_source_path(file_path)
-                rel_path = compute_rel_path(file_path, root)
-                # Cloud-mount zero-risk fast path: NEVER open .nfo or stat() already-known files!
-                if is_cloud_mount and norm_path in known_cloud_sources:
-                    src_id, known_iid, was_online = known_cloud_sources[norm_path]
-                    seen_paths.add(norm_path)
-                    items_seen.add(known_iid)
-                    skipped_existing_cloud += 1
-                    scanned += 1
-                    if not was_online:
+        for file_path in video_files:
+            if is_sidecar_video_file(file_path):
+                skipped_sidecar_files += 1
+                continue
+            norm_path = canonical_source_path(file_path)
+            rel_path = compute_rel_path(file_path, root)
+            # Cloud-mount zero-risk fast path: NEVER open .nfo or stat() already-known files!
+            if is_cloud_mount and norm_path in known_cloud_sources:
+                src_id, known_iid, was_online = known_cloud_sources[norm_path]
+                seen_paths.add(norm_path)
+                items_seen.add(known_iid)
+                skipped_existing_cloud += 1
+                scanned += 1
+                if not was_online:
+                    with self.db.catalog_db() as conn:
                         conn.execute(
                             "UPDATE catalog_sources SET is_online = 1, updated_at = ? WHERE id = ?",
                             (now, src_id),
                         )
-                    if effective_limit > 0 and scanned >= effective_limit:
-                        break
-                    continue
-
-                if not file_path.is_file():
-                    continue
-                ext = file_path.suffix.lower()
-                if ext not in VIDEO_EXTS:
-                    continue
                 if effective_limit > 0 and scanned >= effective_limit:
                     break
+                continue
 
-                is_strm = ext == ".strm"
-                oshash = ""
-                video_width = 0
-                video_height = 0
-                probed_duration = 0
-                probed_orientation = ""
-                if is_strm:
-                    strm_count += 1
-                    try:
-                        stream_ref = file_path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0]
-                    except Exception:
-                        stream_ref = ""
-                    # Strict zero-risk policy: NEVER compute OSHash, ffprobe, or fetch remote bytes for .strm
-                    file_size = 0
-                    media_info: dict[str, Any] = {"strm_zero_probe": True}
-                else:
+            if not file_path.is_file():
+                continue
+            ext = file_path.suffix.lower()
+            if ext not in VIDEO_EXTS:
+                continue
+            if effective_limit > 0 and scanned >= effective_limit:
+                break
+
+            is_strm = ext == ".strm"
+            oshash = ""
+            video_width = 0
+            video_height = 0
+            probed_duration = 0
+            probed_orientation = ""
+            if is_strm:
+                strm_count += 1
+                try:
+                    stream_ref = file_path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0]
+                except Exception:
                     stream_ref = ""
-                    try:
-                        file_size = file_path.stat().st_size
-                    except OSError:
-                        file_size = 0
-                    media_info = {"container": ext.lstrip(".")}
-                    # OSHash fast fingerprint ONLY on local physical drives (STRICTLY skipped on cloud mounts!)
-                    if not is_cloud_mount:
-                        oshash = compute_oshash(file_path)
+                # Strict zero-risk policy: NEVER compute OSHash, ffprobe, or fetch remote bytes for .strm
+                file_size = 0
+                media_info: dict[str, Any] = {"strm_zero_probe": True}
+            else:
+                stream_ref = ""
+                try:
+                    file_size = file_path.stat().st_size
+                except OSError:
+                    file_size = 0
+                media_info = {"container": ext.lstrip(".")}
+                # OSHash fast fingerprint ONLY on local physical drives (STRICTLY skipped on cloud mounts!)
+                if not is_cloud_mount:
+                    oshash = compute_oshash(file_path)
 
-                parent_snap = _scan_dir_once(file_path.parent, dir_cache)
-                nfo_path = _find_companion_nfo(file_path, parent_snap)
-                nfo = parse_nfo_file(nfo_path) if nfo_path else {}
-                has_nfo = bool(nfo)
-                # Absorb yt-dlp / gallery-dl `.info.json` or `.txt` tweet sidecars for UGC/selfie files (local only!)
-                social_meta: dict[str, Any] = {}
-                if not has_nfo and not is_cloud_mount and not is_strm:
-                    social_meta = parse_sidecar_social_meta(file_path)
-                    if social_meta:
-                        sc_name = str(social_meta.get("creator_name") or social_meta.get("creator") or "").strip()
-                        nfo = {
-                            "title": social_meta.get("title") or "",
-                            "plot": social_meta.get("plot") or "",
-                            "actors": [sc_name] if sc_name else [],
-                            "tags": list(social_meta.get("tags") or []),
-                            "release_date": social_meta.get("release_date") or "",
-                            "runtime_sec": int(social_meta.get("duration_sec") or 0),
-                        }
-                        if sc_name:
-                            # Ensure sidecar creator is registered in actors as creator_kind='cn_selfie'/'twitter_creator'
-                            sc_handle = str(social_meta.get("social_handle") or "").strip()
-                            sc_plat = str(social_meta.get("platform") or "").strip()
-                            sc_kind = "twitter_creator" if sc_plat == "twitter" else "cn_selfie"
-                            init_aliases = [x for x in (sc_handle, sc_handle.lstrip("@")) if x]
+            parent_snap = _scan_dir_once(file_path.parent, dir_cache)
+            nfo_path = _find_companion_nfo(file_path, parent_snap)
+            nfo = parse_nfo_file(nfo_path) if nfo_path else {}
+            has_nfo = bool(nfo)
+            # Absorb yt-dlp / gallery-dl `.info.json` or `.txt` tweet sidecars for UGC/selfie files (local only!)
+            social_meta: dict[str, Any] = {}
+            if not has_nfo and not is_cloud_mount and not is_strm:
+                social_meta = parse_sidecar_social_meta(file_path)
+                if social_meta:
+                    sc_name = str(social_meta.get("creator_name") or social_meta.get("creator") or "").strip()
+                    nfo = {
+                        "title": social_meta.get("title") or "",
+                        "plot": social_meta.get("plot") or "",
+                        "actors": [sc_name] if sc_name else [],
+                        "tags": list(social_meta.get("tags") or []),
+                        "release_date": social_meta.get("release_date") or "",
+                        "runtime_sec": int(social_meta.get("duration_sec") or 0),
+                    }
+            if social_meta and sc_name:
+                with self.db.catalog_db() as conn:
+                    # Ensure sidecar creator is registered in actors as creator_kind='cn_selfie'/'twitter_creator'
+                    sc_handle = str(social_meta.get("social_handle") or "").strip()
+                    sc_plat = str(social_meta.get("platform") or "").strip()
+                    sc_kind = "twitter_creator" if sc_plat == "twitter" else "cn_selfie"
+                    init_aliases = [x for x in (sc_handle, sc_handle.lstrip("@")) if x]
+                    conn.execute(
+                        "INSERT OR IGNORE INTO actors(canonical_name, aliases_json, creator_kind, social_handle, platform, auto_match_enabled, updated_at) "
+                        "VALUES(?,?,?,?,?,1,?)",
+                        (sc_name, json.dumps(init_aliases, ensure_ascii=False), sc_kind, sc_handle, sc_plat, now),
+                    )
+                    if init_aliases:
+                        arow = conn.execute(
+                            "SELECT id, aliases_json FROM actors WHERE canonical_name = ?",
+                            (sc_name,),
+                        ).fetchone()
+                        if arow:
+                            try:
+                                cur_al = list(json.loads(arow["aliases_json"] or "[]"))
+                            except Exception:
+                                cur_al = []
+                            merged_al = list(dict.fromkeys([*cur_al, *init_aliases]))
                             conn.execute(
-                                "INSERT OR IGNORE INTO actors(canonical_name, aliases_json, creator_kind, social_handle, platform, auto_match_enabled, updated_at) "
-                                "VALUES(?,?,?,?,?,1,?)",
-                                (sc_name, json.dumps(init_aliases, ensure_ascii=False), sc_kind, sc_handle, sc_plat, now),
+                                "UPDATE actors SET aliases_json = ?, updated_at = ? WHERE id = ?",
+                                (json.dumps(merged_al, ensure_ascii=False), now, int(arow["id"])),
                             )
-                            if init_aliases:
-                                arow = conn.execute(
-                                    "SELECT id, aliases_json FROM actors WHERE canonical_name = ?",
-                                    (sc_name,),
-                                ).fetchone()
-                                if arow:
-                                    try:
-                                        cur_al = list(json.loads(arow["aliases_json"] or "[]"))
-                                    except Exception:
-                                        cur_al = []
-                                    merged_al = list(dict.fromkeys([*cur_al, *init_aliases]))
-                                    conn.execute(
-                                        "UPDATE actors SET aliases_json = ?, updated_at = ? WHERE id = ?",
-                                        (json.dumps(merged_al, ensure_ascii=False), now, int(arow["id"])),
-                                    )
+            with self.db.catalog_db() as conn:
                 identity, affix_hits = self.affix.parse_with_learned_rules(
                     file_path,
                     explicit_number=nfo.get("number", ""),
                     conn=conn,
                 )
-                if affix_hits:
-                    affix_rule_hits += len(affix_hits)
-                    media_info["affix_hits"] = affix_hits
-                poster, fanart, stills = _find_companion_art(file_path, parent_snap)
-                has_sub = _has_companion_subtitle(file_path, parent_snap)
-                vtags = list(identity.version_tags)
-                if has_sub and "中字" not in vtags:
-                    vtags.append("中字")
+            if affix_hits:
+                affix_rule_hits += len(affix_hits)
+                media_info["affix_hits"] = affix_hits
+            poster, fanart, stills = _find_companion_art(file_path, parent_snap)
+            has_sub = _has_companion_subtitle(file_path, parent_snap)
+            vtags = list(identity.version_tags)
+            if has_sub and "中字" not in vtags:
+                vtags.append("中字")
 
-                source_provider = "strm" if is_strm else ("local" if provider_name in ("local", "strm") else provider_name)
+            source_provider = "strm" if is_strm else ("local" if provider_name in ("local", "strm") else provider_name)
 
-                # --- Directory-independent Move / Rename Survival via OSHash (local files only) ---
-                # If this exact local file (same oshash) already existed under another path that is now gone,
-                # heal catalog_sources.file_path in-place so ALL favorites/history/ratings/locks/group pins survive 100%!
-                healed_item_id: int | None = None
-                healed_ck: str = ""
-                if oshash and not is_cloud_mount and not is_strm:
+            # --- Directory-independent Move / Rename Survival via OSHash (local files only) ---
+            # If this exact local file (same oshash) already existed under another path that is now gone,
+            # heal catalog_sources.file_path in-place so ALL favorites/history/ratings/locks/group pins survive 100%!
+            moved_source_id: int | None = None
+            healed_item_id: int | None = None
+            healed_ck: str = ""
+            if oshash and not is_cloud_mount and not is_strm:
+                with self.db.catalog_db() as conn:
+                    prev_srcs = []
                     already_here = conn.execute(
                         "SELECT id FROM catalog_sources WHERE provider = ? AND external_id = ?",
                         (source_provider, norm_path),
@@ -612,101 +618,104 @@ class LocalDirProvider:
                             "WHERE cs.oshash = ? AND cs.provider = ? ORDER BY cs.id ASC",
                             (oshash, source_provider),
                         ).fetchall()
-                        for ps in prev_srcs:
-                            old_fp = str(ps["file_path"] or "")
-                            ps_ck = str(ps["canonical_key"] or "")
-                            ps_ns = int(ps["is_non_standard"] or 0)
-                            # Never merge two distinct explicit standard JAV numbers even if test/stub bytes match
-                            if not identity.is_non_standard and ps_ns == 0 and ps_ck != identity.canonical_key:
-                                continue
-                            if old_fp and canonical_source_path(old_fp) != norm_path:
-                                old_probe = probe_path(old_fp)
-                                if old_probe.state == PathState.MISSING:
-                                    # Confirmed move or rename! Heal in-place.
-                                    conn.execute(
-                                        "UPDATE catalog_sources SET library_key = ?, file_path = ?, external_id = ?, "
-                                        "rel_path = ?, is_online = 1, file_size = ?, updated_at = ? WHERE id = ?",
-                                        (library_key, norm_path, norm_path, rel_path, int(file_size or 0), now, int(ps["id"])),
-                                    )
-                                    healed_item_id = int(ps["item_id"])
-                                    healed_ck = str(ps["canonical_key"])
-                                    healed_moved_files += 1
-                                    break
-                                else:
-                                    # Byte-identical duplicate copy sitting alongside the original -> bind to same Work!
-                                    healed_item_id = int(ps["item_id"])
-                                    healed_ck = str(ps["canonical_key"])
-                                    deduped_oshash_copies += 1
-                                    break
+                for ps in prev_srcs:
+                    old_fp = str(ps["file_path"] or "")
+                    ps_ck = str(ps["canonical_key"] or "")
+                    ps_ns = int(ps["is_non_standard"] or 0)
+                    # Never merge two distinct explicit standard JAV numbers even if test/stub bytes match
+                    if not identity.is_non_standard and ps_ns == 0 and ps_ck != identity.canonical_key:
+                        continue
+                    if old_fp and canonical_source_path(old_fp) != norm_path:
+                        old_probe = probe_path(old_fp)
+                        if old_probe.state == PathState.MISSING:
+                            # Confirmed move or rename! Heal in-place.
+                            moved_source_id = int(ps["id"])
+                            healed_item_id = int(ps["item_id"])
+                            healed_ck = str(ps["canonical_key"])
+                            healed_moved_files += 1
+                            break
+                        else:
+                            # Byte-identical duplicate copy sitting alongside the original -> bind to same Work!
+                            healed_item_id = int(ps["item_id"])
+                            healed_ck = str(ps["canonical_key"])
+                            deduped_oshash_copies += 1
+                            break
 
-                if healed_item_id is not None and healed_moved_files > 0 and conn.execute(
-                    "SELECT id FROM catalog_sources WHERE provider = ? AND external_id = ?",
-                    (source_provider, norm_path),
-                ).fetchone():
-                    seen_paths.add(norm_path)
-                    items_seen.add(healed_item_id)
-                    scanned += 1
-                    continue
-
-                # Lightweight local ffprobe ONLY for local non-cloud unscraped non-standard files (gets duration & portrait/landscape!)
-                if not is_cloud_mount and not is_strm and identity.is_non_standard and not has_nfo and file_size >= 16_384:
-                    pmeta = probe_video_meta(file_path, timeout_sec=3.0)
-                    probed_duration = int(pmeta.get("duration_sec") or 0)
-                    video_width = int(pmeta.get("width") or 0)
-                    video_height = int(pmeta.get("height") or 0)
-                    probed_orientation = str(pmeta.get("orientation") or "")
-                    if video_width and video_height:
-                        media_info["width"] = video_width
-                        media_info["height"] = video_height
-
-                duration_sec = int(nfo.get("runtime_sec") or 0) or probed_duration
-
-                # 4-Level Content-Type Classifier (7 canonical types + 3-lane anti-inbox-flood routing)
-                cls = classify_media_item(
-                    file_path=str(file_path),
-                    filename=file_path.name,
-                    number=identity.number,
-                    is_non_standard=identity.is_non_standard,
-                    dir_default_type=lib_default_ct,
-                    duration_sec=duration_sec,
-                    orientation=probed_orientation,
-                    studio=str(nfo.get("studio") or ""),
-                    tags=list(nfo.get("tags") or []),
-                    has_nfo=has_nfo,
-                )
-                cn_code = extract_cn_code(file_path.stem) if cls.content_type == "cn" else ""
-
-                # Determine canonical_key (anti-collision for non-standard files; reuse healed Work if byte-identical copy)
-                if healed_item_id is not None and healed_ck:
-                    eff_ck = healed_ck
-                    eff_number = identity.number
-                elif identity.is_non_standard:
-                    eff_ck = build_non_standard_canonical_key(
-                        filename=file_path.name,
-                        parent_dir=str(file_path.parent),
-                        oshash=oshash,
-                        content_type=cls.content_type,
-                        cn_code=cn_code,
+            if moved_source_id is not None:
+                with self.db.catalog_db() as conn:
+                    conn.execute(
+                        "UPDATE catalog_sources SET library_key = ?, file_path = ?, external_id = ?, "
+                        "rel_path = ?, is_online = 1, file_size = ?, updated_at = ? WHERE id = ?",
+                        (library_key, norm_path, norm_path, rel_path, int(file_size or 0), now, moved_source_id),
                     )
-                    eff_number = cn_code or file_path.stem[:64]
-                else:
-                    eff_ck = identity.canonical_key
-                    eff_number = identity.number
+                seen_paths.add(norm_path)
+                items_seen.add(healed_item_id)
+                scanned += 1
+                continue
 
-                # Parse anime/comic multi-episode grouping when applicable
-                ep_group_key = cls.episode_group_key
-                ep_no = cls.episode_no
-                ep_sort_num = float(cls.episode_sort_num or 0.0)
-                ep_series_title = str(cls.series_title or "")
-                ep_studio = str(cls.detected_studio or "")
-                if not ep_group_key and cls.content_type in ("anime", "comic_3d", "cn", "western") and (identity.is_non_standard or cls.content_type in ("anime", "comic_3d")):
-                    epd = parse_episode_details(file_path.name, str(file_path.parent))
-                    ep_series_title = epd["series_title"] or ep_series_title
-                    ep_no = epd["episode_no"] or ep_no
-                    ep_group_key = epd["episode_group_key"] or ep_group_key
-                    ep_sort_num = float(epd["episode_sort_num"] or ep_sort_num)
-                    ep_studio = epd["detected_studio"] or ep_studio
+            # Lightweight local ffprobe ONLY for local non-cloud unscraped non-standard files (gets duration & portrait/landscape!)
+            if not is_cloud_mount and not is_strm and identity.is_non_standard and not has_nfo and file_size >= 16_384:
+                pmeta = probe_video_meta(file_path, timeout_sec=3.0)
+                probed_duration = int(pmeta.get("duration_sec") or 0)
+                video_width = int(pmeta.get("width") or 0)
+                video_height = int(pmeta.get("height") or 0)
+                probed_orientation = str(pmeta.get("orientation") or "")
+                if video_width and video_height:
+                    media_info["width"] = video_width
+                    media_info["height"] = video_height
 
+            duration_sec = int(nfo.get("runtime_sec") or 0) or probed_duration
+
+            # 4-Level Content-Type Classifier (7 canonical types + 3-lane anti-inbox-flood routing)
+            cls = classify_media_item(
+                file_path=str(file_path),
+                filename=file_path.name,
+                number=identity.number,
+                is_non_standard=identity.is_non_standard,
+                dir_default_type=lib_default_ct,
+                duration_sec=duration_sec,
+                orientation=probed_orientation,
+                studio=str(nfo.get("studio") or ""),
+                tags=list(nfo.get("tags") or []),
+                has_nfo=has_nfo,
+            )
+            cn_code = extract_cn_code(file_path.stem) if cls.content_type == "cn" else ""
+
+            # Determine canonical_key (anti-collision for non-standard files; reuse healed Work if byte-identical copy)
+            if healed_item_id is not None and healed_ck:
+                eff_ck = healed_ck
+                eff_number = identity.number
+            elif identity.is_non_standard:
+                eff_ck = build_non_standard_canonical_key(
+                    filename=file_path.name,
+                    parent_dir=str(file_path.parent),
+                    oshash=oshash,
+                    content_type=cls.content_type,
+                    cn_code=cn_code,
+                )
+                eff_number = cn_code or file_path.stem[:64]
+            else:
+                eff_ck = identity.canonical_key
+                eff_number = identity.number
+
+            # Parse anime/comic multi-episode grouping when applicable
+            ep_group_key = cls.episode_group_key
+            ep_no = cls.episode_no
+            ep_sort_num = float(cls.episode_sort_num or 0.0)
+            ep_series_title = str(cls.series_title or "")
+            ep_studio = str(cls.detected_studio or "")
+            if not ep_group_key and cls.content_type in ("anime", "comic_3d", "cn", "western") and (identity.is_non_standard or cls.content_type in ("anime", "comic_3d")):
+                epd = parse_episode_details(file_path.name, str(file_path.parent))
+                ep_series_title = epd["series_title"] or ep_series_title
+                ep_no = epd["episode_no"] or ep_no
+                ep_group_key = epd["episode_group_key"] or ep_group_key
+                ep_sort_num = float(epd["episode_sort_num"] or ep_sort_num)
+                ep_studio = epd["detected_studio"] or ep_studio
+
+            offline_cn_studio = resolve_cn_studio_by_code(cn_code) if (cls.content_type == "cn" and cn_code) else ""
+            # One file per transaction bounds writer hold time; all filesystem I/O
+            # above is complete before acquiring SQLite's writer lock.
+            with self.db.catalog_db() as conn:
                 existing_row = conn.execute(
                     "SELECT id, title, locked_fields_json, content_type FROM catalog_items WHERE canonical_key = ?",
                     (eff_ck,),
@@ -751,7 +760,6 @@ class LocalDirProvider:
                 resolved_title = nfo.get("title") or (
                     "" if (existing_row and str(existing_row["title"] or "").strip()) else fallback_title
                 )
-                offline_cn_studio = resolve_cn_studio_by_code(cn_code) if (cls.content_type == "cn" and cn_code) else ""
                 resolved_studio = nfo.get("studio") or offline_cn_studio or ep_studio
                 resolved_series = nfo.get("series") or ep_series_title
                 has_meta_flag = bool(
@@ -836,26 +844,32 @@ class LocalDirProvider:
                 items_seen.add(item_id)
                 scanned += 1
 
-            # Mark previously known files offline ONLY on full non-targeted, non-mtime-skipped, non-cloud scans
-            marked_offline = 0
-            mount_protected = 0
-            if effective_limit == 0 and not is_targeted and prev_dir_mtimes is None and not is_cloud_mount:
+        # Probe missing paths without holding a SQLite writer across slow mounts.
+        marked_offline = 0
+        mount_protected = 0
+        offline_ids = []
+        if effective_limit == 0 and not is_targeted and prev_dir_mtimes is None and not is_cloud_mount:
+            with self.db.catalog_db() as conn:
                 existing_rows = conn.execute(
                     "SELECT id, file_path FROM catalog_sources WHERE library_key = ? AND is_online = 1",
                     (library_key,),
                 ).fetchall()
-                for r in existing_rows:
-                    if canonical_source_path(r["file_path"]) not in seen_paths:
-                        fp = probe_path(r["file_path"])
-                        if fp.state == PathState.MISSING:
-                            conn.execute(
-                                "UPDATE catalog_sources SET is_online = 0, updated_at = ? WHERE id = ?",
-                                (now, r["id"]),
-                            )
-                            marked_offline += 1
-                        elif fp.state == PathState.MOUNT_UNAVAILABLE:
-                            mount_protected += 1
+            for r in existing_rows:
+                if canonical_source_path(r["file_path"]) not in seen_paths:
+                    fp = probe_path(r["file_path"])
+                    if fp.state == PathState.MISSING:
+                        offline_ids.append(r["id"])
+                    elif fp.state == PathState.MOUNT_UNAVAILABLE:
+                        mount_protected += 1
+            for offset in range(0, len(offline_ids), 50):
+                with self.db.catalog_db() as conn:
+                    conn.executemany(
+                        "UPDATE catalog_sources SET is_online = 0, updated_at = ? WHERE id = ?",
+                        [(now, sid) for sid in offline_ids[offset:offset + 50]],
+                    )
+            marked_offline = len(offline_ids)
 
+        with self.db.catalog_db() as conn:
             conn.execute(
                 "UPDATE libraries SET last_scan_at = ?, updated_at = ? WHERE library_key = ?",
                 (now, now, library_key),

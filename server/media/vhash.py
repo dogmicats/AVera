@@ -27,6 +27,7 @@ from typing import Any, Callable
 
 from PIL import Image
 
+from server.db.canonical_merge import migrate_user_canonical_key
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.creators import detect_watermark_penalty
 from server.media.cloud_guard import is_library_cloud_mount
@@ -745,6 +746,7 @@ class PerceptualDedupService:
             lose_ck = str(lose_row["canonical_key"]) if lose_row else ""
 
             if win_iid != lose_iid and win_ck and lose_ck:
+                migrate_user_canonical_key(self.db, lose_ck, win_ck)
                 # Fold all sources & fingerprints of loser cleanly onto winner Work!
                 cconn.execute("UPDATE catalog_sources SET item_id = ?, updated_at = ? WHERE item_id = ?", (win_iid, now, lose_iid))
                 cconn.execute("UPDATE video_fingerprints SET item_id = ? WHERE item_id = ?", (win_iid, lose_iid))
@@ -754,34 +756,13 @@ class PerceptualDedupService:
                 cconn.execute("DELETE FROM group_members WHERE item_id = ?", (lose_iid,))
                 cconn.execute("DELETE FROM item_actors WHERE item_id = ?", (lose_iid,))
                 cconn.execute("DELETE FROM item_completeness WHERE item_id = ?", (lose_iid,))
-                cconn.execute("DELETE FROM catalog_fts WHERE canonical_key = ?", (lose_ck,))
+                cconn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (lose_iid,))
                 cconn.execute("DELETE FROM catalog_items WHERE id = ?", (lose_iid,))
 
             cconn.execute(
                 "UPDATE duplicate_candidates SET status = 'merged', updated_at = ? WHERE id = ?",
                 (now, cand_id),
             )
-
-        # Migrate user memory cleanly from loser -> winner
-        if win_ck and lose_ck and win_ck != lose_ck:
-            with self.db.user_db() as uconn:
-                for tbl in ("favorites", "watch_later", "user_ratings", "history", "collection_items", "meta_override"):
-                    try:
-                        uconn.execute(
-                            f"UPDATE OR IGNORE {tbl} SET canonical_key = ? WHERE canonical_key = ?",
-                            (win_ck, lose_ck),
-                        )
-                        uconn.execute(f"DELETE FROM {tbl} WHERE canonical_key = ?", (lose_ck,))
-                    except Exception:
-                        pass
-                for tbl in ("user_comments", "annotations"):
-                    try:
-                        uconn.execute(
-                            f"UPDATE {tbl} SET canonical_key = ? WHERE canonical_key = ?",
-                            (win_ck, lose_ck),
-                        )
-                    except Exception:
-                        pass
 
         recycle_result = None
         if recycle_loser and confirmed and self.quality_mgr is not None:

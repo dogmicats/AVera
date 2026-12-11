@@ -2330,13 +2330,13 @@ class SearchStatsTierService:
             cur = uconn.execute("DELETE FROM cast_tokens WHERE token = ? AND user_id = ?", (token, user_id))
             return cur.rowcount
 
-    def validate_cast_token(self, token: str) -> bool:
-        if not re.match(r"^[0-9a-f]{32}$", token or ""):
-            return False
+    def validate_cast_token(self, token: str) -> dict[str, Any] | None:
+        if not re.fullmatch(r"[0-9a-f]{32}", token or ""):
+            return None
         now_iso = utc_now_iso()
         with self.db.user_db() as uconn:
-            row = uconn.execute("SELECT 1 FROM cast_tokens WHERE token = ? AND expires_at >= ?", (token, now_iso)).fetchone()
-        return bool(row)
+            row = uconn.execute("SELECT * FROM cast_tokens WHERE token = ? AND expires_at >= ?", (token, now_iso)).fetchone()
+        return dict(row) if row else None
 
     def record_crash_report(self, text: str, *, max_bytes: int = 5 * 1024 * 1024) -> dict[str, Any]:
         payload = (text or "")[:20000]
