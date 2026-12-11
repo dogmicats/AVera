@@ -1190,7 +1190,7 @@ class AutoCreatorBootstrapService:
                 if fp.suffix.lower() == ".strm":
                     continue
                 if lk not in lib_cloud_cache:
-                    lib_cloud_cache[lk] = is_library_cloud_mount(cconn, lk)
+                    lib_cloud_cache[lk] = is_library_cloud_mount(self.db, lk)
                 if lib_cloud_cache[lk]:
                     continue  # HARD GUARD: NEVER read cloud-mount videos!
                 # Reuse existing skip-intro preview frames if already computed
