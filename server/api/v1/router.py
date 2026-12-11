@@ -927,21 +927,37 @@ def build_v1_router() -> APIRouter:
                         cand_roots.append(str(p_obj.parent))
                     cand_roots.append(rp)
 
-        seen_roots: set[str] = set()
-        roots_out: list[dict[str, Any]] = []
-        flat_entries: list[dict[str, Any]] = []
-        seen_entries: set[str] = set()
+        valid_roots: list[str] = []
+        seen_raw: set[str] = set()
         for raw_r in cand_roots:
             norm_r = canonical_source_path(raw_r)
-            if not norm_r or norm_r in seen_roots:
+            if not norm_r or norm_r in seen_raw:
                 continue
-            p = Path(norm_r)
             try:
-                if not p.is_dir():
+                if not Path(norm_r).is_dir():
                     continue
             except OSError:
                 continue
-            seen_roots.add(norm_r)
+            seen_raw.add(norm_r)
+            valid_roots.append(norm_r)
+
+        # Keep only top-level non-nested mount roots (e.g. keep `/media`, don't re-expand `/media/JAV`
+        # as a second root that dumps hundreds of movie folders into the initial dropdown).
+        top_roots: list[str] = []
+        for cand in valid_roots:
+            cand_low = cand.rstrip("/").lower()
+            is_nested = any(
+                other != cand and cand_low.startswith(other.rstrip("/").lower() + "/")
+                for other in valid_roots
+            )
+            if not is_nested:
+                top_roots.append(cand)
+
+        roots_out: list[dict[str, Any]] = []
+        flat_entries: list[dict[str, Any]] = []
+        seen_entries: set[str] = set()
+        for norm_r in top_roots:
+            p = Path(norm_r)
             children = _list_children(p, limit=60)
             is_cloud = bool(looks_like_cloud_mount(p.name, norm_r))
             roots_out.append({
