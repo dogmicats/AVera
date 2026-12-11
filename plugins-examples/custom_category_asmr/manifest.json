@@ -1,0 +1,25 @@
+{
+  "id": "custom_category_asmr",
+  "name": "自定义大类示例：ASMR / 同人音声",
+  "version": "1.0.0",
+  "slot": "scrapers",
+  "default_enabled": false,
+  "description": "示范如何用 20 行代码通过 api.register_content_type() 扩展专属内容大类（自动出现在建库卡片、分类器与筛选胶囊中）。",
+  "author": "AVera Official Example",
+  "entry": "plugin.py",
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "label": {
+        "type": "string",
+        "title": "大类展示名称",
+        "default": "ASMR / 音声"
+      },
+      "icon": {
+        "type": "string",
+        "title": "展示图标",
+        "default": "🎧"
+      }
+    }
+  }
+}

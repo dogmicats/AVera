@@ -1135,6 +1135,70 @@ class UnifiedQueryBuilder:
             if tokens:
                 matched.sort(key=lambda e: e["rel_rank"])
 
+        series_collapse = str(params.get("series_collapse") or "").strip().lower() in ("1", "true", "yes")
+        series_meta_by_ck: dict[str, dict[str, Any]] = {}
+        if series_collapse and matched:
+            # Collapse multi-episode AI comic-drama / anime items sharing `episode_group_key` into ONE clean Series Card!
+            by_group: dict[str, list[dict[str, Any]]] = {}
+            collapsed: list[dict[str, Any]] = []
+            seen_groups: set[str] = set()
+            for e in matched:
+                egk = str(e["row"].get("episode_group_key") or "").strip()
+                if egk:
+                    by_group.setdefault(egk, []).append(e)
+            # Load user watched status for all grouped episodes in one batch
+            all_ep_cks = [str(x["row"]["canonical_key"]) for grp in by_group.values() if len(grp) >= 2 for x in grp]
+            watched_ep_cks: set[str] = set()
+            if all_ep_cks:
+                with self.db.user_db() as uconn:
+                    for i in range(0, len(all_ep_cks), _SQLITE_IN_BATCH):
+                        chunk = all_ep_cks[i : i + _SQLITE_IN_BATCH]
+                        ph = ",".join("?" * len(chunk))
+                        for hr in uconn.execute(
+                            f"SELECT canonical_key FROM history WHERE user_id = ? AND finished = 1 AND canonical_key IN ({ph})",
+                            (user_id, *chunk),
+                        ).fetchall():
+                            watched_ep_cks.add(str(hr["canonical_key"]))
+
+            for e in matched:
+                egk = str(e["row"].get("episode_group_key") or "").strip()
+                if not egk or len(by_group.get(egk, [])) < 2:
+                    collapsed.append(e)
+                    continue
+                if egk in seen_groups:
+                    continue
+                seen_groups.add(egk)
+                grp = by_group[egk]
+                regular_eps = sorted(
+                    [x for x in grp if float(x["row"].get("episode_sort_num") or 0.0) >= 0.0],
+                    key=lambda x: (float(x["row"].get("episode_sort_num") or 0.0), str(x["row"].get("episode_no") or ""), int(x["row"]["id"])),
+                )
+                comp_eps = [x for x in grp if float(x["row"].get("episode_sort_num") or 0.0) < 0.0]
+                ordered_all = regular_eps + comp_eps
+                # Pick best representative cover (prefer first regular episode with poster)
+                rep = next((x for x in ordered_all if x["row"].get("poster_path") or x["row"].get("fanart_path")), ordered_all[0])
+                watched_n = sum(1 for x in regular_eps if str(x["row"]["canonical_key"]) in watched_ep_cks)
+                next_ep = next((x for x in regular_eps if str(x["row"]["canonical_key"]) not in watched_ep_cks), ordered_all[0])
+                latest_ep = regular_eps[-1] if regular_eps else ordered_all[-1]
+                s_title = (
+                    str(rep["row"].get("series_title") or "").strip()
+                    or str(rep["row"].get("series") or "").strip()
+                    or str(rep["row"].get("title") or "").strip()
+                )
+                series_meta_by_ck[str(rep["row"]["canonical_key"])] = {
+                    "is_series_card": True,
+                    "series_title": s_title,
+                    "episode_count": len(regular_eps) or len(ordered_all),
+                    "compilation_count": len(comp_eps),
+                    "total_files_in_series": len(ordered_all),
+                    "watched_episodes": watched_n,
+                    "latest_episode_no": str(latest_ep["row"].get("episode_no") or ""),
+                    "next_episode_ck": str(next_ep["row"]["canonical_key"]),
+                    "next_episode_no": str(next_ep["row"].get("episode_no") or ""),
+                }
+                collapsed.append(rep)
+            matched = collapsed
+
         total = len(matched)
         page = matched[offset : offset + limit]
 
@@ -1222,6 +1286,9 @@ class UnifiedQueryBuilder:
                     "media_orientation": str(r.get("media_orientation") or ""),
                     "episode_group_key": str(r.get("episode_group_key") or ""),
                     "episode_no": str(r.get("episode_no") or ""),
+                    "series_title": str(r.get("series_title") or r.get("series") or ""),
+                    "episode_sort_num": float(r.get("episode_sort_num") or 0.0),
+                    **(series_meta_by_ck.get(ck) or {}),
                     "has_metadata": bool(r.get("has_metadata")) or bool(r.get("plot") or r.get("studio") or r.get("release_date")),
                     "scores": json.loads(r["scores_json"] or "{}"),
                     "score": e["score"],

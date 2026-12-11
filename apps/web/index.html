@@ -372,13 +372,14 @@
           </div>
         </div>
 
-        <!-- Search + Browse Mode (Films vs Creators) + View Ratio -->
+        <!-- Search + Browse Mode (Films vs Creators) + Series Collapse + View Ratio -->
         <div class="search-bar">
           <div class="seg-toggle" id="cat-browse-mode" role="tablist">
             <button type="button" class="seg-btn active" data-bmode="films">🎬 按影片</button>
             <button type="button" class="seg-btn" data-bmode="creators">👤 按创作者</button>
           </div>
-          <input id="cat-search" type="search" placeholder="搜番号、网黄、标题、演员或标签…" />
+          <input id="cat-search" type="search" placeholder="搜番号、网黄、系列名、演员或标签…" />
+          <button type="button" id="btn-cat-series-collapse" class="glass-btn" title="把同一套国产 AI 漫剧或里番多集收拢成 1 张系列卡" style="flex:none;">📚 系列折叠</button>
           <select id="cat-view-mode" class="glass-select" style="width: 124px; flex: none;" aria-label="卡片比例">
             <option value="auto">📐 自动比例</option>
             <option value="poster_2x3">竖版 2:3</option>
@@ -388,26 +389,35 @@
           <button id="btn-cat-search" class="glass-btn">搜索</button>
         </div>
 
-        <!-- Creator Hub View (Shown when switching to `👤 按创作者`) -->
+        <!-- Creator Hub View (Zero-Form Default: Auto-Populated Wall + Discreet Override/Manual Drawer) -->
         <div id="creator-hub-wrap" class="hidden">
+          <div class="row-actions tight" style="margin: 0 0 12px; justify-content: space-between; align-items: center;">
+            <div class="dim" style="font-size: 12px;">无需手建：系统自动从外部开放库、词典包与本地目录归集创作者并截取人脸头像；点开任意卡片可随时微调锁定、合并或屏蔽。</div>
+            <div class="row-actions tight" style="margin: 0;" data-admin-only="1">
+              <button id="btn-cr-auto-bootstrap" type="button" class="btn-primary avera-cta-primary">✨ 自动整理与补全档案</button>
+              <span id="cr-msg" class="status-msg"></span>
+            </div>
+          </div>
           <div id="creator-suggestions-wrap" class="step-box hidden" style="margin-bottom: 12px;">
-            <div class="label-strong" style="margin-bottom: 8px;">✨ 自动发现的疑似网黄 / 创作者（一键建卡归拢，以后永远自动认）</div>
+            <div class="label-strong" style="margin-bottom: 8px;">✨ 新发现的待归集创作者（一键建卡，以后自动认）</div>
             <div id="creator-suggestions-list" class="cluster-grid" style="margin-bottom: 0;"></div>
           </div>
-          <div class="row-actions tight" style="margin: 0 0 12px;" data-admin-only="1">
-            <input id="cr-new-name" type="text" placeholder="创作者名（如 XYHH）" style="width: 160px; padding: 7px 10px;" />
-            <input id="cr-new-aliases" type="text" placeholder="别名（逗号分隔，如 小樱花花,@xyhh）" style="width: 240px; padding: 7px 10px;" />
-            <select id="cr-new-kind" class="glass-select" style="width: 145px; padding: 7px 10px;">
-              <option value="cn_selfie">🔥 国产自拍/网黄</option>
-              <option value="twitter_creator">🐦 推特创作者</option>
-              <option value="cn_studio">🎬 国产厂牌演员</option>
-              <option value="3d_artist">🧊 3D/漫剧作者</option>
-              <option value="onlyfans">🌍 OnlyFans/欧美</option>
-              <option value="fc2_seller">📹 FC2 卖家</option>
-            </select>
-            <button id="btn-cr-create" type="button" class="btn-primary avera-cta-primary">+ 建卡并自动认领</button>
-            <span id="cr-msg" class="status-msg"></span>
-          </div>
+          <details id="cr-manual-details" class="adv-box" style="margin: 0 0 12px;" data-admin-only="1">
+            <summary>⋯ 手动补充单个创作者或别名（一般无需使用）</summary>
+            <div class="row-actions tight" style="margin-top: 10px;">
+              <input id="cr-new-name" type="text" placeholder="创作者名（如 XYHH）" style="width: 160px; padding: 7px 10px;" />
+              <input id="cr-new-aliases" type="text" placeholder="别名（逗号分隔，如 小樱花花,@xyhh）" style="width: 240px; padding: 7px 10px;" />
+              <select id="cr-new-kind" class="glass-select" style="width: 145px; padding: 7px 10px;">
+                <option value="cn_selfie">🔥 国产自拍/网黄</option>
+                <option value="twitter_creator">🐦 推特创作者</option>
+                <option value="western_performer">🌍 欧美演员/OF</option>
+                <option value="cn_studio">🎬 国产厂牌演员</option>
+                <option value="comic_creator">🧊 AI漫剧/3D工作室</option>
+                <option value="fc2_seller">📹 FC2 卖家</option>
+              </select>
+              <button id="btn-cr-create" type="button" class="glass-btn">+ 建卡并认领</button>
+            </div>
+          </details>
           <div id="creator-grid" class="creator-card-grid"></div>
         </div>
 
@@ -651,6 +661,61 @@
         </div>
 
         <details class="adv-box" style="margin-top: 18px;">
+          <summary>③ 非 JAV 开放元数据源（StashDB / FansDB / ThePornDB / Bangumi / DLsite）与社区创作者词典包</summary>
+          <div class="dim" style="font-size: 12px; margin: 8px 0 10px;">
+            让欧美、OF/Fansly、里番、3D 漫剧与国产自拍也能像 JAV 一样自动出档案与追更。Bangumi 与 DLsite 免密钥开箱即用；StashDB / FansDB / ThePornDB 填入个人免费密钥即可启用指纹反查与欧美演员追更（密钥只写不回显）。
+          </div>
+          <div class="form-grid two-col" data-admin-only="1">
+            <label>StashDB API 密钥（欧美厂牌 + 演员追更）
+              <input id="mp-stashdb-key" type="password" placeholder="在 stashdb.org 个人设置生成（留空保持不变）" />
+            </label>
+            <label>FansDB API 密钥（OnlyFans / Fansly / 独立创作者）
+              <input id="mp-fansdb-key" type="password" placeholder="在 fansdb.cc 个人设置生成（留空保持不变）" />
+            </label>
+            <label>ThePornDB API 密钥（欧美 + 麻豆/91CM 补全）
+              <input id="mp-tpdb-key" type="password" placeholder="在 theporndb.net 生成 Bearer Token" />
+            </label>
+            <label>自定义 Stash-Box 端点（可选）
+              <input id="mp-custom-sb-url" type="text" placeholder="https://your-stashbox/graphql" />
+            </label>
+            <label class="toggle-chip"><input id="mp-bgm-on" type="checkbox" checked /> 启用 Bangumi 里番中文刮削（免密钥）</label>
+            <label class="toggle-chip"><input id="mp-dlsite-on" type="checkbox" checked /> 启用 DLsite（RJ/VJ/BJ 漫剧与音声，免密钥）</label>
+            <label class="toggle-chip"><input id="mp-auto-boot" type="checkbox" checked /> 自动为国产自拍/AI漫剧零点击建创作者档案</label>
+            <label class="toggle-chip"><input id="mp-auto-avatar" type="checkbox" checked /> 本地视频缺头像时自动截取清晰正脸头像</label>
+          </div>
+          <div class="row-actions tight" style="margin-top: 10px;" data-admin-only="1">
+            <button id="btn-mp-save" type="button" class="btn-primary avera-cta-primary">保存开放元数据源配置</button>
+            <span id="mp-msg" class="status-msg"></span>
+          </div>
+
+          <div class="sub-block" style="margin-top: 14px;" data-admin-only="1">
+            <div class="sub-title">社区创作者词典包 &amp; 头像索引（兼容 AVera JSON / Stash 导出 / gfriends / CSV）</div>
+            <div class="form-grid two-col">
+              <label>词典名称 <input id="cp-name" type="text" placeholder="例如：热门中文网黄别名表 / gfriends 头像索引" /></label>
+              <label>词典格式
+                <select id="cp-format" class="glass-select">
+                  <option value="avera_v1">AVera 标准词典 JSON</option>
+                  <option value="stash_json">Stash Performers 导出 JSON</option>
+                  <option value="gfriends">gfriends Filetree.json 头像索引</option>
+                  <option value="csv">CSV 名单（name,aliases,social_handle）</option>
+                </select>
+              </label>
+              <label class="span-2">远程订阅链接（可选，留空则直接导入下方粘贴文本）
+                <input id="cp-url" type="text" placeholder="https://raw.githubusercontent.com/.../pack.json" />
+              </label>
+              <label class="span-2">或直接粘贴词典 JSON / CSV 内容
+                <textarea id="cp-raw" rows="3" placeholder='[{"name":"XYHH","aliases":["小樱花花","@xyhh"],"platform":"twitter"}]'></textarea>
+              </label>
+            </div>
+            <div class="row-actions tight" style="margin-top: 8px;">
+              <button id="btn-cp-import" type="button" class="glass-btn">📥 导入 / 订阅并立即匹配</button>
+              <span id="cp-msg" class="status-msg"></span>
+            </div>
+            <div id="cp-list" class="triage-list" style="margin-top: 8px;"></div>
+          </div>
+        </details>
+
+        <details class="adv-box" style="margin-top: 12px;">
           <summary>已记住的广告前后缀规则 &amp; 规则包热更新</summary>
           <div class="sub-block">
             <div class="sub-title">已自动学习的站点前后缀（同类文件名后续 100% 自动命中）</div>
@@ -1119,10 +1184,13 @@
           </div>
 
           <div class="channel-card">
-            <div class="label-strong">③ 双维口味画像与多源演员追更雷达</div>
+            <div class="channel-head" style="margin-bottom: 8px;">
+              <div class="label-strong">③ 双维口味画像与多源追更雷达（JAV + 欧美 + 网黄）</div>
+              <button id="btn-radar-poll" type="button" class="glass-btn">🔄 立即巡检新片</button>
+            </div>
             <div id="ai-taste-box" class="chip-list"></div>
             <div class="row-actions tight">
-              <input id="radar-follow-input" type="text" placeholder="关注演员（如 三上悠亚 / 葵司）" style="flex:1;" />
+              <input id="radar-follow-input" type="text" placeholder="关注 JAV / 欧美演员或网黄（如 Lana Rhoades / 三上悠亚）" style="flex:1;" />
               <button id="btn-radar-follow" class="glass-btn">+ 关注雷达</button>
             </div>
             <div id="radar-box" class="triage-list" style="margin-top: 8px;"></div>
@@ -1178,6 +1246,48 @@
       </section>
     </div>
   </main>
+
+  <!-- Creator Detail & Inline Override-Lock Modal -->
+  <div id="creator-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet avera-edge-light" style="max-width: 680px;">
+      <div class="modal-head">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <img id="cr-det-avatar" alt="" style="width:44px;height:44px;border-radius:50%;object-fit:cover;background:rgba(255,255,255,0.08);" />
+          <div>
+            <strong id="cr-det-name" style="font-size:17px;"></strong>
+            <div id="cr-det-meta" class="dim" style="font-size:12px;"></div>
+          </div>
+        </div>
+        <button id="btn-cr-det-close" type="button" class="glass-btn">关闭 ✕</button>
+      </div>
+      <div style="padding: 14px 18px 18px; display:flex; flex-direction:column; gap:12px;">
+        <div class="row-actions tight" style="margin:0;">
+          <button id="btn-cr-det-filter" type="button" class="btn-primary avera-cta-primary">🎬 只看 TA 的作品</button>
+          <button id="btn-cr-det-follow" type="button" class="glass-btn">📡 追更此人（加入雷达）</button>
+          <button id="btn-cr-det-enrich" type="button" class="glass-btn" data-admin-only="1">🌐 联网刷新档案</button>
+          <button id="btn-cr-det-dismiss" type="button" class="glass-btn danger-ghost" data-admin-only="1">🚫 这不是创作者</button>
+        </div>
+
+        <div class="step-box" data-admin-only="1">
+          <div class="label-strong" style="margin-bottom:8px;">✏️ 不满意？就地微调并永久锁定（后续自动整理绝不覆盖）</div>
+          <div class="form-grid two-col">
+            <label>标准艺名 <input id="cr-edit-name" type="text" /></label>
+            <label>社交账号 Handle <input id="cr-edit-handle" type="text" placeholder="@xyhh" /></label>
+            <label class="span-2">全部别名（逗号分隔，命中即自动归拢） <input id="cr-edit-aliases" type="text" /></label>
+            <label class="span-2">简介备注 <input id="cr-edit-bio" type="text" /></label>
+          </div>
+          <div class="row-actions tight" style="margin-top:8px;">
+            <button id="btn-cr-edit-save" type="button" class="btn-primary avera-cta-primary">保存并锁定修改</button>
+            <select id="cr-merge-select" class="glass-select" style="max-width:200px;"></select>
+            <button id="btn-cr-merge-run" type="button" class="glass-btn">🔗 合并进当前档案</button>
+          </div>
+          <div id="cr-det-msg" class="inline-notice hidden" style="margin-top:8px;"></div>
+        </div>
+
+        <div id="cr-det-works" class="triage-list" style="max-height:240px;overflow:auto;"></div>
+      </div>
+    </div>
+  </div>
 
   <!-- Film Detail Archive & Field-Lock Modal -->
   <div id="film-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">

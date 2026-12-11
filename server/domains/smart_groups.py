@@ -1321,42 +1321,93 @@ class SmartGroupService:
         self,
         canonical_key: str,
         *,
+        user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         with self.db.catalog_db() as cconn:
             row = cconn.execute(
-                "SELECT id, episode_group_key FROM catalog_items WHERE canonical_key = ?", (canonical_key,)
+                "SELECT id, episode_group_key, series_title, series FROM catalog_items WHERE canonical_key = ?",
+                (canonical_key,),
             ).fetchone()
             if not row:
-                return {"ok": True, "episode_group_key": "", "episodes": []}
+                return {"ok": True, "episode_group_key": "", "series_title": "", "episodes": [], "compilations": []}
             egk = str(row["episode_group_key"] or "").strip()
             if not egk:
-                return {"ok": True, "episode_group_key": "", "episodes": []}
+                return {"ok": True, "episode_group_key": "", "series_title": "", "episodes": [], "compilations": []}
+            s_title = str(row["series_title"] or row["series"] or "").strip()
             eps = [
                 dict(r)
                 for r in cconn.execute(
-                    "SELECT id, canonical_key, number, title, episode_no, runtime_sec, poster_path "
+                    "SELECT id, canonical_key, number, title, episode_no, episode_sort_num, series_title, runtime_sec, poster_path "
                     "FROM catalog_items WHERE episode_group_key = ? "
-                    "ORDER BY episode_no ASC, number ASC, id ASC",
+                    "ORDER BY CASE WHEN episode_sort_num < 0 THEN 1 ELSE 0 END ASC, episode_sort_num ASC, episode_no ASC, id ASC",
                     (egk,),
                 ).fetchall()
             ]
+
+        ep_cks = [str(e["canonical_key"]) for e in eps]
+        hist_by_ck: dict[str, dict[str, Any]] = {}
+        if ep_cks:
+            ph = ",".join("?" * len(ep_cks))
+            with self.db.user_db() as uconn:
+                for hr in uconn.execute(
+                    f"SELECT canonical_key, position, duration, finished FROM history WHERE user_id = ? AND canonical_key IN ({ph})",
+                    (user_id, *ep_cks),
+                ).fetchall():
+                    hist_by_ck[str(hr["canonical_key"])] = dict(hr)
+
         out = []
+        compilations = []
+        cur_idx = -1
         for e in eps:
             iid = int(e["id"])
+            ck = str(e["canonical_key"])
+            snum = float(e.get("episode_sort_num") or 0.0)
+            is_comp = snum < 0.0
             poster = (
                 (sign_fn(iid).get("thumb_sm") or "")
                 if sign_fn
                 else self._pub_url(str(e.get("poster_path") or ""))
             )
-            out.append({
+            h = hist_by_ck.get(ck)
+            entry = {
                 "id": iid,
-                "canonical_key": str(e["canonical_key"]),
+                "canonical_key": ck,
                 "number": str(e["number"]),
                 "title": str(e["title"]),
                 "episode_no": str(e["episode_no"] or ""),
+                "episode_sort_num": snum,
+                "is_compilation": is_comp,
                 "runtime_sec": int(e["runtime_sec"] or 0),
                 "poster": poster,
-                "is_current": str(e["canonical_key"]) == canonical_key,
-            })
-        return {"ok": True, "episode_group_key": egk, "episodes": out}
+                "is_current": ck == canonical_key,
+                "finished": bool(h and h.get("finished")),
+                "position": float(h.get("position") or 0.0) if h else 0.0,
+            }
+            if is_comp:
+                compilations.append(entry)
+            else:
+                if entry["is_current"]:
+                    cur_idx = len(out)
+                out.append(entry)
+            if not s_title and e.get("series_title"):
+                s_title = str(e["series_title"])
+
+        next_ep_ck = ""
+        if cur_idx >= 0 and cur_idx + 1 < len(out):
+            next_ep_ck = out[cur_idx + 1]["canonical_key"]
+        else:
+            unwatched = next((x for x in out if not x["finished"]), None)
+            if unwatched:
+                next_ep_ck = unwatched["canonical_key"]
+
+        return {
+            "ok": True,
+            "episode_group_key": egk,
+            "series_title": s_title,
+            "episodes": out,
+            "compilations": compilations,
+            "watched_count": sum(1 for x in out if x["finished"]),
+            "total_episodes": len(out),
+            "next_episode_ck": next_ep_ck,
+        }

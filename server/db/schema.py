@@ -1194,11 +1194,48 @@ CREATE INDEX IF NOT EXISTS idx_dup_cand_status ON duplicate_candidates(status, c
 CREATE INDEX IF NOT EXISTS idx_actors_creator_kind ON actors(creator_kind);
 """
 
+CATALOG_SCHEMA_V5_COLUMNS: list[tuple[str, str, str]] = [
+    ("actors", "locked_fields_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("actors", "profile_source", "TEXT NOT NULL DEFAULT 'manual'"),
+    ("actors", "external_ids_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("actors", "tags_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("actors", "confidence", "TEXT NOT NULL DEFAULT 'high'"),
+    ("catalog_items", "external_ids_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("catalog_items", "series_title", "TEXT NOT NULL DEFAULT ''"),
+    ("catalog_items", "episode_sort_num", "REAL NOT NULL DEFAULT 0.0"),
+]
+
+CATALOG_SCHEMA_V5 = """
+CREATE TABLE IF NOT EXISTS creator_packs (
+    pack_id        TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    source_url     TEXT NOT NULL DEFAULT '',
+    pack_format    TEXT NOT NULL DEFAULT 'avera_v1',   -- avera_v1 | stash_json | gfriends | csv
+    etag           TEXT NOT NULL DEFAULT '',
+    entry_count    INTEGER NOT NULL DEFAULT 0,
+    enabled        INTEGER NOT NULL DEFAULT 1,
+    last_synced_at TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS creator_blocklist (
+    token_norm TEXT PRIMARY KEY,
+    reason     TEXT NOT NULL DEFAULT 'user_dismissed',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_catalog_items_series_title ON catalog_items(series_title);
+CREATE INDEX IF NOT EXISTS idx_catalog_items_ep_sort ON catalog_items(episode_group_key, episode_sort_num);
+CREATE INDEX IF NOT EXISTS idx_actors_profile_source ON actors(profile_source);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
     (3, "Unified Media Chassis V2: oshash fingerprints, 7-type classifier, multi-episode groups & materialized smart_groups", CATALOG_SCHEMA_V3),
     (4, "Creator Hub & Local Perceptual Video Dedup (vHash, keyframe sliding-window & duplicate_candidates)", CATALOG_SCHEMA_V4),
+    (5, "Zero-Touch Creator Metadata Engine: actor locks/sources, external_ids, AI comic-drama episode_sort_num, creator_packs & blocklist", CATALOG_SCHEMA_V5),
 ]
 
 USER_MIGRATIONS: list[tuple[int, str, str]] = [

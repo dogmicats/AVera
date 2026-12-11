@@ -1622,7 +1622,14 @@
       clip: "📱 小视频",
     };
     const ctKey = String(it.content_type || "jav").toLowerCase();
-    if (ctBadges[ctKey] || it.episode_no) {
+    if (it.is_series_card) {
+      const cb = document.createElement("span");
+      cb.className = "item-ctype-badge";
+      const wt = it.watched_episodes > 0 ? ` · 已看 ${it.watched_episodes}` : "";
+      const cmp = it.compilation_count > 0 ? ` + ${it.compilation_count}合集` : "";
+      cb.textContent = `📚 共 ${it.episode_count || 1} 集${cmp}${wt}`;
+      posterWrap.appendChild(cb);
+    } else if (ctBadges[ctKey] || it.episode_no) {
       const cb = document.createElement("span");
       cb.className = "item-ctype-badge";
       cb.textContent = [ctBadges[ctKey] || "", it.episode_no || ""].filter(Boolean).join(" · ");
@@ -1673,7 +1680,7 @@
 
     const title = document.createElement("div");
     title.className = "title";
-    const displayTitle = formatDisplayTitle(it, titleTemplate);
+    const displayTitle = it.is_series_card && it.series_title ? `《${it.series_title}》` : formatDisplayTitle(it, titleTemplate);
     title.title = displayTitle;
     title.textContent = displayTitle;
     body.appendChild(title);
@@ -2449,6 +2456,29 @@
         });
         wrap.appendChild(btn);
       }
+      // Dynamically keep the Onboarding Category-First Picker & Hints in sync with built-in 8 + plugin custom types!
+      const picker = $("lib-cat-cards");
+      if (picker && (res.items || []).length) {
+        const curSel = $("lib-default-ctype") ? $("lib-default-ctype").value : "";
+        picker.textContent = "";
+        const autoBtn = document.createElement("button");
+        autoBtn.type = "button";
+        autoBtn.className = `cat-pick-btn${curSel === "" ? " active" : ""}`;
+        autoBtn.dataset.ctype = "";
+        autoBtn.textContent = "✨ 混合自动";
+        autoBtn.addEventListener("click", () => selectLibCategoryCard(""));
+        picker.appendChild(autoBtn);
+        for (const ct of res.items || []) {
+          if (ct.hint) CAT_HINTS[ct.key] = `${ct.icon || "✨"} ${ct.label}：${ct.hint}`;
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = `cat-pick-btn${curSel === ct.key ? " active" : ""}`;
+          b.dataset.ctype = ct.key;
+          b.textContent = `${ct.icon || "✨"} ${ct.label}${ct.builtin === false ? " · 插件" : ""}`;
+          b.addEventListener("click", () => selectLibCategoryCard(ct.key));
+          picker.appendChild(b);
+        }
+      }
     } catch {}
   }
 
@@ -2821,6 +2851,30 @@
   });
 
   let catalogBrowseMode = "films"; // "films" | "creators"
+  let seriesCollapseManual = null; // null=auto (ON for comic_3d/anime), true/false=manual
+  let cachedCreatorsList = [];
+  let activeCreatorDetailId = 0;
+
+  function isSeriesCollapseActive() {
+    if (seriesCollapseManual !== null) return seriesCollapseManual;
+    return activeContentTypes.size > 0 && Array.from(activeContentTypes).every((x) => x === "comic_3d" || x === "anime");
+  }
+
+  function updateSeriesCollapseBtn() {
+    const b = $("btn-cat-series-collapse");
+    if (!b) return;
+    const on = isSeriesCollapseActive();
+    b.classList.toggle("active-coll", on);
+    b.textContent = on ? "📚 系列折叠：开" : "📚 系列折叠";
+  }
+
+  if ($("btn-cat-series-collapse")) {
+    $("btn-cat-series-collapse").addEventListener("click", () => {
+      seriesCollapseManual = !isSeriesCollapseActive();
+      updateSeriesCollapseBtn();
+      loadCatalog();
+    });
+  }
 
   function setCatalogBrowseMode(mode) {
     catalogBrowseMode = mode === "creators" ? "creators" : "films";
@@ -2895,24 +2949,51 @@
 
       grid.textContent = "";
       const creators = cRes.items || [];
+      cachedCreatorsList = creators;
       if (!creators.length) {
         const em = document.createElement("div");
         em.className = "empty-state";
-        em.textContent = "暂无创作者档案：可在上方输入网黄名和别名一键建卡自动认领，或先接入国产自拍目录。";
+        em.textContent = "暂无创作者档案：点右上角「✨ 自动整理与补全档案」即可自动归集网黄、欧美演员与 AI 漫剧工作室并生成人脸头像。";
         grid.appendChild(em);
         return;
       }
+      const srcBadges = {
+        stashdb: "StashDB",
+        fansdb: "FansDB",
+        tpdb: "TPDB",
+        bangumi: "Bangumi",
+        dlsite: "DLsite",
+        pack: "社区词典",
+        auto_extracted: "自动归集",
+        llm_normalized: "AI 归一",
+        manual: "已手改",
+      };
       for (const cr of creators) {
         const card = document.createElement("div");
         card.className = "creator-card";
         const hd = document.createElement("div");
         hd.className = "library-card-head";
+        const left = document.createElement("div");
+        left.style.display = "flex";
+        left.style.alignItems = "center";
+        left.style.gap = "8px";
+        if (cr.avatar_url) {
+          const av = document.createElement("img");
+          av.src = cr.avatar_url.startsWith("/") ? `.${cr.avatar_url}` : cr.avatar_url;
+          av.alt = "";
+          av.style.cssText = "width:34px;height:34px;border-radius:50%;object-fit:cover;flex:none;";
+          av.loading = "lazy";
+          left.appendChild(av);
+        }
         const nm = document.createElement("strong");
         nm.textContent = `${cr.name}${cr.social_handle ? ` (${cr.social_handle})` : ""}`;
+        left.appendChild(nm);
         const pill = document.createElement("span");
         pill.className = "safe-pill";
-        pill.textContent = `${cr.item_count} 部${cr.open_duplicates > 0 ? ` · ${cr.open_duplicates} 组重复` : ""}`;
-        hd.appendChild(nm);
+        const srcTag = srcBadges[cr.profile_source] || "";
+        const lockTag = (cr.locked_fields || []).length ? " · 🔒" : "";
+        pill.textContent = `${cr.item_count} 部${srcTag ? ` · ${srcTag}` : ""}${lockTag}`;
+        hd.appendChild(left);
         hd.appendChild(pill);
         card.appendChild(hd);
 
@@ -2934,15 +3015,188 @@
           }
           card.appendChild(pv);
         }
-        card.addEventListener("click", () => {
-          activeActorFilter = cr.name;
-          setCatalogBrowseMode("films");
-        });
+        card.addEventListener("click", () => openCreatorDetailModal(cr.id));
         grid.appendChild(card);
       }
     } catch (err) {
       grid.textContent = `加载创作者列表失败：${err.message}`;
     }
+  }
+
+  async function openCreatorDetailModal(creatorId) {
+    activeCreatorDetailId = Number(creatorId);
+    const modal = $("creator-detail-modal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    if ($("cr-det-msg")) $("cr-det-msg").classList.add("hidden");
+    try {
+      const res = await api(`/creators/${creatorId}`);
+      const cr = res.creator || {};
+      $("cr-det-name").textContent = `${cr.name}${cr.social_handle ? ` (${cr.social_handle})` : ""}`;
+      const locksTxt = (cr.locked_fields || []).length ? ` · 已锁定 ${(cr.locked_fields || []).join("/")}` : "";
+      $("cr-det-meta").textContent = `${cr.item_count || 0} 部作品 · 来源 ${cr.profile_source || "自动"}${locksTxt}`;
+      if ($("cr-det-avatar")) {
+        $("cr-det-avatar").src = cr.avatar_url ? (cr.avatar_url.startsWith("/") ? `.${cr.avatar_url}` : cr.avatar_url) : "";
+      }
+      if ($("cr-edit-name")) $("cr-edit-name").value = cr.name || "";
+      if ($("cr-edit-handle")) $("cr-edit-handle").value = cr.social_handle || "";
+      if ($("cr-edit-aliases")) $("cr-edit-aliases").value = (cr.aliases || []).join(", ");
+      if ($("cr-edit-bio")) $("cr-edit-bio").value = cr.bio || "";
+
+      const mSel = $("cr-merge-select");
+      if (mSel) {
+        mSel.textContent = "";
+        const ph = document.createElement("option");
+        ph.value = "";
+        ph.textContent = "选择要合并进来的重复创作者…";
+        mSel.appendChild(ph);
+        for (const other of cachedCreatorsList) {
+          if (Number(other.id) === Number(creatorId)) continue;
+          const opt = document.createElement("option");
+          opt.value = String(other.id);
+          opt.textContent = `${other.name} (${other.item_count} 部)`;
+          mSel.appendChild(opt);
+        }
+      }
+
+      const wWrap = $("cr-det-works");
+      if (wWrap) {
+        wWrap.textContent = "";
+        for (const w of (res.works || []).slice(0, 30)) {
+          const row = document.createElement("div");
+          row.className = "triage-item";
+          row.style.cursor = "pointer";
+          row.textContent = `${w.title || w.number || w.canonical_key} (${w.content_type})`;
+          row.addEventListener("click", () => {
+            modal.classList.add("hidden");
+            openFilmDetail(w.canonical_key);
+          });
+          wWrap.appendChild(row);
+        }
+      }
+    } catch (err) {
+      showNotice("cr-det-msg", err.message, true);
+    }
+  }
+
+  if ($("btn-cr-det-close")) {
+    $("btn-cr-det-close").addEventListener("click", () => $("creator-detail-modal").classList.add("hidden"));
+  }
+  if ($("btn-cr-det-filter")) {
+    $("btn-cr-det-filter").addEventListener("click", () => {
+      const nm = $("cr-edit-name") ? $("cr-edit-name").value.trim() : "";
+      $("creator-detail-modal").classList.add("hidden");
+      if (nm) {
+        activeActorFilter = nm;
+        setCatalogBrowseMode("films");
+      }
+    });
+  }
+  if ($("btn-cr-det-follow")) {
+    $("btn-cr-det-follow").addEventListener("click", async () => {
+      const nm = $("cr-edit-name") ? $("cr-edit-name").value.trim() : "";
+      if (!nm) return;
+      try {
+        await api("/radar/follows", { method: "POST", body: JSON.stringify({ actor_key: nm }) });
+        showNotice("cr-det-msg", `✓ 已将「${nm}」加入追更雷达，后续自动追踪最新发片！`, false);
+      } catch (err) {
+        showNotice("cr-det-msg", err.message, true);
+      }
+    });
+  }
+  if ($("btn-cr-det-enrich")) {
+    $("btn-cr-det-enrich").addEventListener("click", async () => {
+      if (!activeCreatorDetailId) return;
+      showNotice("cr-det-msg", "正在查询 StashDB / FansDB / ThePornDB 与本地人脸头像…", false);
+      try {
+        const res = await api(`/creators/${activeCreatorDetailId}/enrich`, { method: "POST" });
+        showNotice(
+          "cr-det-msg",
+          res.matched
+            ? `✓ 已从 ${res.provider} 补全资料（已锁定字段保持不变）。`
+            : "外部库暂未查到该创作者，已自动尝试从本地视频截取清晰人脸头像。",
+          false
+        );
+        await openCreatorDetailModal(activeCreatorDetailId);
+        loadCreatorsHub();
+      } catch (err) {
+        showNotice("cr-det-msg", err.message, true);
+      }
+    });
+  }
+  if ($("btn-cr-edit-save")) {
+    $("btn-cr-edit-save").addEventListener("click", async () => {
+      if (!activeCreatorDetailId) return;
+      const aliases = ($("cr-edit-aliases").value || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      try {
+        const res = await api(`/creators/${activeCreatorDetailId}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            name: $("cr-edit-name").value.trim(),
+            social_handle: $("cr-edit-handle").value.trim(),
+            aliases,
+            bio: $("cr-edit-bio").value.trim(),
+            retroactive_claim: true,
+          }),
+        });
+        showNotice("cr-det-msg", `✓ 已保存并永久锁定修改（新认领 ${res.claimed_count || 0} 部作品）。`, false);
+        await openCreatorDetailModal(activeCreatorDetailId);
+        loadCreatorsHub();
+      } catch (err) {
+        showNotice("cr-det-msg", err.message, true);
+      }
+    });
+  }
+  if ($("btn-cr-merge-run")) {
+    $("btn-cr-merge-run").addEventListener("click", async () => {
+      const mid = Number($("cr-merge-select") ? $("cr-merge-select").value : 0);
+      if (!activeCreatorDetailId || !mid) return;
+      try {
+        const res = await api(`/creators/${activeCreatorDetailId}/merge`, {
+          method: "POST",
+          body: JSON.stringify({ merge_ids: [mid] }),
+        });
+        showNotice("cr-det-msg", `✓ 已合并 ${res.merged || 1} 位重复创作者并永久保留全部别名！`, false);
+        await openCreatorDetailModal(activeCreatorDetailId);
+        loadCreatorsHub();
+      } catch (err) {
+        showNotice("cr-det-msg", err.message, true);
+      }
+    });
+  }
+  if ($("btn-cr-det-dismiss")) {
+    $("btn-cr-det-dismiss").addEventListener("click", async () => {
+      if (!activeCreatorDetailId) return;
+      if (!window.confirm("确定删除该误识别创作者并永久拉黑该词（不会删除任何视频文件）？")) return;
+      try {
+        await api(`/creators/${activeCreatorDetailId}/dismiss`, { method: "POST" });
+        $("creator-detail-modal").classList.add("hidden");
+        setStatus("cr-msg", "✓ 已移除并永久屏蔽该噪声词，后续扫盘绝不再出现。", false);
+        loadCreatorsHub();
+      } catch (err) {
+        showNotice("cr-det-msg", err.message, true);
+      }
+    });
+  }
+  if ($("btn-cr-auto-bootstrap")) {
+    $("btn-cr-auto-bootstrap").addEventListener("click", async () => {
+      const btn = $("btn-cr-auto-bootstrap");
+      btn.disabled = true;
+      setStatus("cr-msg", "正在自动归集创作者、联网补全开放元数据并截取本地人脸头像…", false);
+      try {
+        const res = await api("/creators/auto-bootstrap", { method: "POST", body: JSON.stringify({}) });
+        setStatus(
+          "cr-msg",
+          `✓ 自动整理完成：补全作品 ${res.enriched_items || 0} 部 · 自动建卡 ${res.auto_created_creators || 0} 位 · AI 合并 ${res.llm_merged || 0} · 生成人脸头像 ${res.avatars_extracted || 0} 张！`,
+          false
+        );
+        loadCreatorsHub();
+      } catch (err) {
+        setStatus("cr-msg", err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
   }
 
   if ($("btn-cr-create")) {
@@ -3207,6 +3461,8 @@
       if (flt.has_metadata === false) qs.set("has_metadata", "0");
     }
 
+    if (isSeriesCollapseActive()) qs.set("series_collapse", "1");
+    updateSeriesCollapseBtn();
     applyAdaptiveGridViewMode();
 
     const saveBar = $("vf-save-bar");
@@ -3915,6 +4171,7 @@
         api("/scraper/affixes"),
       ]);
       $("rule-pack-pill").textContent = `规则包 v${hRes.rule_pack_version || "内置"}`;
+      loadMetadataProvidersAndPacks();
 
       // Render Smart Pattern Clusters above individual triage items (Anti-Inbox-Flood!)
       const cWrap = $("triage-clusters-wrap");
@@ -5217,10 +5474,135 @@
       flwRow.className = "dim";
       flwRow.style.fontSize = "12px";
       flwRow.textContent = flw.length
-        ? `已关注雷达演员（${flw.length} 位）：${flw.join(" / ")} ｜ 已自动折叠合集噪音 ${rRes.folded_count || 0} 部`
-        : "尚未关注雷达演员，可在上方输入演员名开始追更。";
+        ? `已关注雷达（${flw.length} 位）：${flw.join(" / ")} ｜ 已自动折叠合集/预告噪音 ${rRes.folded_count || 0} 部`
+        : "尚未关注雷达演员/欧美网黄，可在上方输入名字开始追更。";
       radarWrap.appendChild(flwRow);
+      for (const it of (rRes.regular_items || []).slice(0, 12)) {
+        const row = document.createElement("div");
+        row.className = "triage-item";
+        const info = document.createElement("div");
+        const stTxt = it.studio ? `[${it.studio}] ` : "";
+        const dtTxt = it.release_date ? `${it.release_date} · ` : "";
+        info.innerHTML = `<strong>${stTxt}${it.title}</strong><div class="dim" style="font-size:12px;">${dtTxt}${it.actor_key}${it.owned ? " · ✓ 已在库" : " · 未入库"}</div>`;
+        row.appendChild(info);
+        if (it.search_query && !it.owned) {
+          const cpBtn = document.createElement("button");
+          cpBtn.type = "button";
+          cpBtn.className = "glass-btn";
+          cpBtn.textContent = "📋 复制搜词";
+          cpBtn.addEventListener("click", () => {
+            navigator.clipboard && navigator.clipboard.writeText(it.search_query);
+            cpBtn.textContent = "✓ 已复制";
+          });
+          row.appendChild(cpBtn);
+        }
+        radarWrap.appendChild(row);
+      }
     } catch {}
+  }
+
+  async function loadMetadataProvidersAndPacks() {
+    if (currentRole !== "admin") return;
+    try {
+      const [pRes, cRes] = await Promise.all([
+        api("/metadata/providers").catch(() => null),
+        api("/metadata/creator-packs").catch(() => ({ items: [] })),
+      ]);
+      const cfg = (pRes && pRes.config) || {};
+      if ($("mp-stashdb-key") && cfg.has_stashdb_api_key) $("mp-stashdb-key").placeholder = "✓ 已保存 StashDB 密钥（留空保持不变）";
+      if ($("mp-fansdb-key") && cfg.has_fansdb_api_key) $("mp-fansdb-key").placeholder = "✓ 已保存 FansDB 密钥（留空保持不变）";
+      if ($("mp-tpdb-key") && cfg.has_tpdb_api_key) $("mp-tpdb-key").placeholder = "✓ 已保存 ThePornDB 密钥（留空保持不变）";
+      if ($("mp-custom-sb-url")) $("mp-custom-sb-url").value = cfg.custom_stashbox_url || "";
+      if ($("mp-bgm-on")) $("mp-bgm-on").checked = cfg.bangumi_enabled !== false;
+      if ($("mp-dlsite-on")) $("mp-dlsite-on").checked = cfg.dlsite_enabled !== false;
+      if ($("mp-auto-boot")) $("mp-auto-boot").checked = cfg.auto_bootstrap_creators !== false;
+      if ($("mp-auto-avatar")) $("mp-auto-avatar").checked = cfg.auto_yunet_avatar !== false;
+
+      const list = $("cp-list");
+      if (list) {
+        list.textContent = "";
+        for (const pk of (cRes && cRes.items) || []) {
+          const row = document.createElement("div");
+          row.className = "triage-item";
+          row.innerHTML = `<div><strong>${pk.name}</strong><div class="dim" style="font-size:12px;">格式 ${pk.pack_format} · ${pk.entry_count || 0} 条词条</div></div>`;
+          const del = document.createElement("button");
+          del.type = "button";
+          del.className = "glass-btn danger-ghost";
+          del.textContent = "移除";
+          del.addEventListener("click", async () => {
+            await api(`/metadata/creator-packs/${encodeURIComponent(pk.pack_id)}`, { method: "DELETE" });
+            loadMetadataProvidersAndPacks();
+          });
+          row.appendChild(del);
+          list.appendChild(row);
+        }
+      }
+    } catch {}
+  }
+
+  if ($("btn-mp-save")) {
+    $("btn-mp-save").addEventListener("click", async () => {
+      try {
+        await api("/metadata/providers", {
+          method: "PUT",
+          body: JSON.stringify({
+            stashdb_api_key: $("mp-stashdb-key").value.trim(),
+            fansdb_api_key: $("mp-fansdb-key").value.trim(),
+            tpdb_api_key: $("mp-tpdb-key").value.trim(),
+            custom_stashbox_url: $("mp-custom-sb-url").value.trim(),
+            bangumi_enabled: $("mp-bgm-on").checked,
+            dlsite_enabled: $("mp-dlsite-on").checked,
+            auto_bootstrap_creators: $("mp-auto-boot").checked,
+            auto_yunet_avatar: $("mp-auto-avatar").checked,
+          }),
+        });
+        $("mp-stashdb-key").value = "";
+        $("mp-fansdb-key").value = "";
+        $("mp-tpdb-key").value = "";
+        setStatus("mp-msg", "✓ 已安全保存开放元数据源配置（密钥绝不回显）。", false);
+        loadMetadataProvidersAndPacks();
+      } catch (err) {
+        setStatus("mp-msg", err.message, true);
+      }
+    });
+  }
+
+  if ($("btn-cp-import")) {
+    $("btn-cp-import").addEventListener("click", async () => {
+      const name = $("cp-name").value.trim();
+      const pack_format = $("cp-format").value;
+      const source_url = $("cp-url").value.trim();
+      const raw_text = $("cp-raw").value.trim();
+      if (!name || (!source_url && !raw_text)) {
+        setStatus("cp-msg", "请填写词典名称，并提供订阅链接或粘贴词典内容。", true);
+        return;
+      }
+      try {
+        const res = await api("/metadata/creator-packs", {
+          method: "POST",
+          body: JSON.stringify({ name, pack_format, source_url, raw_text, retroactive_claim: true }),
+        });
+        $("cp-raw").value = "";
+        setStatus("cp-msg", `✓ 已导入「${name}」：解析 ${res.entries_parsed || 0} 条 · 补全 ${res.applied || 0} 位 · 认领 ${res.claimed_items || 0} 部影片！`, false);
+        loadMetadataProvidersAndPacks();
+      } catch (err) {
+        setStatus("cp-msg", err.message, true);
+      }
+    });
+  }
+
+  if ($("btn-radar-poll")) {
+    $("btn-radar-poll").addEventListener("click", async () => {
+      const btn = $("btn-radar-poll");
+      btn.disabled = true;
+      btn.textContent = "巡检中…";
+      try {
+        await api("/caretaker/jobs/actor_radar/run", { method: "POST" });
+        await loadAiPanel();
+      } catch {}
+      btn.disabled = false;
+      btn.textContent = "🔄 立即巡检新片";
+    });
   }
 
   $("btn-ai-refresh").addEventListener("click", loadAiPanel);
@@ -5320,6 +5702,7 @@
           });
           showNotice("eco-msg", `✓ 已${p.enabled ? "停用" : "启用"}插件「${p.name}」并完成热重载。`, false);
           loadEcosystemPanel();
+          loadContentTypeChips();
         });
         row.appendChild(toggleBtn);
         if (propKeys.length) {
@@ -5374,6 +5757,7 @@
     const res = await api("/plugins/reload", { method: "POST" });
     showNotice("eco-msg", `✓ 插件热重载完成：已加载 ${res.loaded} · 已停用 ${res.disabled} · 错误隔离 ${res.failed}。`, false);
     loadEcosystemPanel();
+    loadContentTypeChips();
   });
 
   $("btn-mcp-issue").addEventListener("click", async () => {

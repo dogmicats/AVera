@@ -17,6 +17,11 @@ from typing import Any
 import httpx
 
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.media.classifier import (
+    clear_all_custom_content_types,
+    register_custom_content_type,
+    unregister_plugin_content_types,
+)
 
 VALID_SLOTS = ("sources", "scrapers", "enrichers", "actions", "automations", "themes_widgets")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
@@ -63,6 +68,7 @@ def validate_plugin_manifest(data: Any) -> dict[str, Any]:
         "config_schema": data.get("config_schema") if isinstance(data.get("config_schema"), dict) else {},
         "actions": data.get("actions") if isinstance(data.get("actions"), list) else [],
         "hooks": data.get("hooks") if isinstance(data.get("hooks"), list) else [],
+        "default_enabled": bool(data.get("default_enabled", True)),
     }
 
 
@@ -205,6 +211,10 @@ class PluginManager:
                 return []
             return self.sniffer.list_resources(canonical_key, limit=max(1, min(100, int(limit or 20))))
 
+        def register_content_type(spec: dict[str, Any]) -> dict[str, Any]:
+            """Register a custom content_type category (dynamically visible in Classifier, Onboarding Picker & Filters)."""
+            return register_custom_content_type(spec, plugin_id=plugin_id)
+
         return SimpleNamespace(
             plugin_id=plugin_id,
             config=dict(config),
@@ -216,6 +226,7 @@ class PluginManager:
             register_schedule=register_schedule,
             get_http_client=get_http_client,
             get_resources=get_resources,
+            register_content_type=register_content_type,
         )
 
     def _discover_dirs(self) -> list[tuple[str, Path]]:
@@ -237,6 +248,7 @@ class PluginManager:
         self._action_handlers.clear()
         self._event_hooks.clear()
         self._schedule_handlers.clear()
+        clear_all_custom_content_types()
 
         now = utc_now_iso()
         loaded_n = 0
@@ -267,7 +279,7 @@ class PluginManager:
 
                 pid = manifest["id"]
                 ex = existing_rows.get(pid)
-                enabled = bool(ex["enabled"]) if ex is not None else True
+                enabled = bool(ex["enabled"]) if ex is not None else bool(manifest.get("default_enabled", True))
                 cfg = json.loads(ex["config_json"] or "{}") if ex is not None else {}
 
                 status = "disabled"
@@ -293,6 +305,7 @@ class PluginManager:
                         status = "loaded"
                         loaded_n += 1
                     except Exception as exc:
+                        unregister_plugin_content_types(pid)
                         status = "error"
                         last_error = f"{type(exc).__name__}: {exc}"
                         failed_n += 1

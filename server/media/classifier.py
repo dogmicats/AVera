@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,8 @@ CONTENT_TYPE_META: dict[str, dict[str, Any]] = {
         "scraper_mode": "jav",
         "creator_centric": False,
         "perceptual_dedup": False,
+        "series_collapse": False,
+        "builtin": True,
         "hint": "自动番号归一、多源刮削、竖版人脸裁图与中字匹配",
     },
     "fc2": {
@@ -43,6 +46,8 @@ CONTENT_TYPE_META: dict[str, dict[str, Any]] = {
         "scraper_mode": "fc2",
         "creator_centric": True,
         "perceptual_dedup": False,
+        "series_collapse": False,
+        "builtin": True,
         "hint": "按 FC2 番号与卖家识别，横屏展示不误切封面",
     },
     "anime": {
@@ -50,10 +55,12 @@ CONTENT_TYPE_META: dict[str, dict[str, Any]] = {
         "label": "里番",
         "icon": "🎨",
         "default_view": "poster_2x3",
-        "scraper_mode": "none",
+        "scraper_mode": "bangumi",
         "creator_centric": False,
         "perceptual_dedup": True,
-        "hint": "跳过 JAV 刮削，自动识别 OVA/分集并防同名 01.mp4 撞车",
+        "series_collapse": True,
+        "builtin": True,
+        "hint": "免 Key 自动查 Bangumi 中文档案，支持系列折叠与多集连播",
     },
     "cn": {
         "code": "cn",
@@ -63,37 +70,45 @@ CONTENT_TYPE_META: dict[str, dict[str, Any]] = {
         "scraper_mode": "cn_studio",
         "creator_centric": True,
         "perceptual_dedup": True,
-        "hint": "识别麻豆/糖心/91制片厂/星空等厂牌编号，跳过 JAV 刮削",
+        "series_collapse": False,
+        "builtin": True,
+        "hint": "自动识别麻豆/糖心/91制片厂/星空等厂牌编号，对接 TPDB 与离线厂牌百科",
     },
     "cn_selfie": {
         "code": "cn_selfie",
         "label": "国产自拍/网黄",
         "icon": "🔥",
         "default_view": "shorts_9x16",
-        "scraper_mode": "creator_only",
+        "scraper_mode": "fansdb_creator",
         "creator_centric": True,
         "perceptual_dedup": True,
-        "hint": "按网黄/推特别名自动归拢、跳过片头抽封面、支持抗重编码视觉去重",
+        "series_collapse": False,
+        "builtin": True,
+        "hint": "零手填自动建创作者档案与人脸头像、旁车吸收、支持抗重编码视觉去重",
     },
     "western": {
         "code": "western",
         "label": "欧美",
         "icon": "🌍",
         "default_view": "landscape_16x9",
-        "scraper_mode": "none",
+        "scraper_mode": "stashbox_tpdb",
         "creator_centric": True,
         "perceptual_dedup": True,
-        "hint": "识别欧美厂牌/OF 命名，横屏展示不误切封面",
+        "series_collapse": False,
+        "builtin": True,
+        "hint": "支持 StashDB/FansDB/TPDB 指纹反查、演员发片追更雷达与同片降重",
     },
     "comic_3d": {
         "code": "comic_3d",
-        "label": "3D/漫剧",
+        "label": "3D/AI漫剧",
         "icon": "🧊",
         "default_view": "landscape_16x9",
-        "scraper_mode": "none",
+        "scraper_mode": "dlsite_comic",
         "creator_centric": True,
         "perceptual_dedup": True,
-        "hint": "识别 3D/MMD/同人漫剧与作者，支持抗重编码视觉去重",
+        "series_collapse": True,
+        "builtin": True,
+        "hint": "精准解析中文 AI 漫剧分集/合集与工作室，支持系列折叠连播与 DLsite 识别",
     },
     "clip": {
         "code": "clip",
@@ -103,10 +118,106 @@ CONTENT_TYPE_META: dict[str, dict[str, Any]] = {
         "scraper_mode": "none",
         "creator_centric": True,
         "perceptual_dedup": True,
+        "series_collapse": False,
+        "builtin": True,
         "hint": "竖屏短片直通入库，不进收件箱、不污染长片统计与推荐",
     },
 }
 VALID_CONTENT_TYPES = set(CONTENT_TYPE_META.keys())
+
+# Thread-safe runtime registry for plugin-registered custom content types (NEVER overwrites built-ins)
+_CUSTOM_CT_LOCK = threading.Lock()
+_CUSTOM_CONTENT_TYPES: dict[str, dict[str, Any]] = {}
+_CUSTOM_CT_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,23}$")
+
+
+def register_custom_content_type(spec: dict[str, Any], *, plugin_id: str = "") -> dict[str, Any]:
+    """Register a plugin-defined custom content_type cleanly without altering built-ins."""
+    if not isinstance(spec, dict):
+        raise ValueError("内容大类配置必须为字典")
+    key = str(spec.get("key") or spec.get("code") or "").strip().lower()
+    if not _CUSTOM_CT_KEY_RE.match(key):
+        raise ValueError(f"非法大类标识 {key!r}（仅允许小写字母开头、2-24 位小写字母/数字/下划线）")
+    if key in CONTENT_TYPE_META:
+        raise ValueError(f"禁止覆盖内置大类 {key!r}，请使用自定义标识")
+    label = str(spec.get("label") or key).strip()[:24]
+    icon = str(spec.get("icon") or "✨").strip()[:4]
+    default_view = str(spec.get("default_view") or "landscape_16x9").strip()
+    if default_view not in ("poster_2x3", "landscape_16x9", "shorts_9x16", "square_1x1"):
+        default_view = "landscape_16x9"
+    dir_kws = [str(k).strip() for k in (spec.get("dir_keywords") or []) if str(k).strip()][:20]
+    fn_regex_raw = str(spec.get("filename_regex") or "").strip()
+    compiled_re = None
+    if fn_regex_raw:
+        try:
+            compiled_re = re.compile(fn_regex_raw, re.I)
+        except re.error as exc:
+            raise ValueError(f"无效的 filename_regex：{exc}") from exc
+    entry = {
+        "code": key,
+        "label": label,
+        "icon": icon,
+        "default_view": default_view,
+        "scraper_mode": str(spec.get("scraper_mode") or "none").strip()[:32],
+        "creator_centric": bool(spec.get("creator_centric", True)),
+        "perceptual_dedup": bool(spec.get("perceptual_dedup", False)),
+        "series_collapse": bool(spec.get("series_collapse", False)),
+        "builtin": False,
+        "plugin_id": str(plugin_id or spec.get("plugin_id") or "").strip(),
+        "dir_keywords": dir_kws,
+        "filename_regex": fn_regex_raw,
+        "_compiled_re": compiled_re,
+        "hint": str(spec.get("hint") or f"由插件扩展的自定义大类：{label}")[:120],
+    }
+    with _CUSTOM_CT_LOCK:
+        _CUSTOM_CONTENT_TYPES[key] = entry
+    return {k: v for k, v in entry.items() if not k.startswith("_")}
+
+
+def unregister_plugin_content_types(plugin_id: str) -> int:
+    pid = (plugin_id or "").strip()
+    if not pid:
+        return 0
+    removed = 0
+    with _CUSTOM_CT_LOCK:
+        for k in list(_CUSTOM_CONTENT_TYPES.keys()):
+            if _CUSTOM_CONTENT_TYPES[k].get("plugin_id") == pid:
+                del _CUSTOM_CONTENT_TYPES[k]
+                removed += 1
+    return removed
+
+
+def clear_all_custom_content_types() -> None:
+    with _CUSTOM_CT_LOCK:
+        _CUSTOM_CONTENT_TYPES.clear()
+
+
+def get_all_content_type_meta() -> dict[str, dict[str, Any]]:
+    """Return built-in 8 categories merged with all currently active plugin custom categories."""
+    out = {k: dict(v) for k, v in CONTENT_TYPE_META.items()}
+    with _CUSTOM_CT_LOCK:
+        for k, v in _CUSTOM_CONTENT_TYPES.items():
+            out[k] = {fk: fv for fk, fv in v.items() if not fk.startswith("_")}
+    return out
+
+
+def get_valid_content_types() -> set[str]:
+    with _CUSTOM_CT_LOCK:
+        return set(CONTENT_TYPE_META.keys()) | set(_CUSTOM_CONTENT_TYPES.keys())
+
+
+def _match_custom_content_type(combined_hay: str, filename: str) -> str:
+    low = (combined_hay or "").lower()
+    with _CUSTOM_CT_LOCK:
+        items = list(_CUSTOM_CONTENT_TYPES.items())
+    for key, spec in items:
+        cre = spec.get("_compiled_re")
+        if cre is not None and cre.search(filename or ""):
+            return key
+        for kw in spec.get("dir_keywords") or []:
+            if kw.lower() in low:
+                return key
+    return ""
 
 # --- Pattern Rules ---
 _FC2_RE = re.compile(r"(?<![a-z0-9])fc2(?:[\s._-]*ppv)?[\s._-]*(\d{5,8})(?!\d)", re.I)
@@ -142,10 +253,10 @@ _ANIME_KW_RE = re.compile(
 _ANIME_OVA_RE = re.compile(r"(?:^|[\s._\-\[\]()【】])(?:ova|oad|oav|the\s+animation)(?:[\s._\-\[\]()【】\d]|$)", re.I)
 _FANSUB_BRACKET_RE = re.compile(r"^\s*[\[【][^\]】]{2,28}[\]】]")
 
-# 3D / MMD / Motion Comic patterns
+# 3D / MMD / Motion Comic / Chinese NSFW AI Comic-Drama patterns
 _COMIC_3D_RE = re.compile(
     r"(?:(?<![a-z0-9])(?:3d|mmd|sfm|vam|iwara|blender|koikatsu|hs2|hmv|pmv|2d动画|cg动画|3d动画|3d同人|3d区)(?![a-z0-9])|"
-    r"漫剧|动态漫|同人动画|国漫3d|同人3d|蒂法|不知火舞3d|云韵3d|美杜莎3d)",
+    r"ai漫剧|漫剧|动态漫|有声漫|同人动画|国漫3d|国漫同人|同人3d|蒂法|不知火舞3d|云韵3d|美杜莎3d|斗破同人|斗罗同人)",
     re.I,
 )
 
@@ -175,20 +286,67 @@ _CLIP_DIR_KW_RE = re.compile(
     re.I,
 )
 
-# Episode / OVA parsing (Anitomy-inspired)
+# Episode / OVA / Chinese AI Comic-Drama parsing (Anitomy-inspired + CJK series rules)
 _EP_STRIP_BRACKETS_RE = re.compile(r"[\[【\(（][^\]】\)）]{1,40}[\]】\)）]")
+_EP_LEADING_STUDIO_RE = re.compile(r"^\s*[\[【]([^\]】]{2,26})[\]】]")
+_EP_GENERIC_BRACKET_NOISE_RE = re.compile(
+    r"(?:ai漫剧|漫剧|动态漫|3d同人|国漫同人|国漫3d|里番|无修|無修|未删减|完整版|高清|原画|中字|字幕|"
+    r"4k|1080p|720p|2160p|60fps|60帧|hevc|x264|x265|合集|全集|连载|完结|同人|新作|精品|汉化|自购)",
+    re.I,
+)
+_EP_COMPILATION_RANGE_RE = re.compile(
+    r"(?ix)"
+    r"(?:"
+    r"(?:第?\s*(?P<r1>\d{1,3})\s*[-~～至到]\s*(?P<r2>\d{1,3})\s*[话話集卷巻回期章部])|"
+    r"(?:ep?\s*(?P<er1>\d{1,3})\s*[-~～]\s*ep?\s*(?P<er2>\d{1,3}))|"
+    r"(?:(?P<comp_kw>总集篇|總集篇|全集打包|全集合集|全\d{1,3}[话話集]|合集版))"
+    r")"
+)
 _EP_EXPLICIT_RE = re.compile(
     r"(?ix)"
     r"(?:"
-    r"(?:s(?P<season>\d{1,2})\s*e(?P<se_ep>\d{1,3}))|"
-    r"(?:第\s*(?P<cn_ep>\d{1,3}|[一二三四五六七八九十]+)\s*[话話集卷巻部期])|"
+    r"(?:s(?P<season>\d{1,2})\s*e(?P<se_ep>\d{1,3}(?:\.\d)?))|"
+    r"(?:第\s*(?P<cn_ep>\d{1,3}(?:\.\d)?|[一二两兩三四五六七八九十百]+)\s*[话話集卷巻部期回章篇])|"
     r"(?:(?P<ova_tag>ova|oad|oav|sp|special)\s*[-_.\s]*(?P<ova_num>\d{1,2})?)|"
-    r"(?:(?P<vol_cn>上卷|下卷|中卷|前篇|后篇|後篇|前編|後編|完结篇|完結編))|"
-    r"(?:(?:\bep|episode|vol\.?)\s*[-_.\s]*(?P<ep_num>\d{1,3}))|"
-    r"(?:[\s\-_]+(?P<trail_num>\d{1,3})(?:\s*(?:v\d|end|fin|raw|uncensored|无修|無修))?$)"
+    r"(?:(?P<vol_cn>上卷|下卷|中卷|上集|中集|下集|前篇|中篇|后篇|後篇|前編|後編|完结篇|完結篇|番外篇?))|"
+    r"(?:(?:\bep|episode|vol\.?|part)\s*[-_.\s]*(?P<ep_num>\d{1,3}(?:\.\d)?))|"
+    r"(?:[\(（【\[#]\s*(?P<br_num>\d{1,3})\s*[\)）】\]]?(?=\s*(?:$|[\s._\-]|4k|1080|720|60fps|无修|中字|完结)))|"
+    r"(?:(?<![a-z0-9])p(?P<p_num>\d{1,3})(?!\d))|"
+    r"(?:[\s\-_]+(?P<trail_num>\d{1,3})(?:\s*(?:v\d|end|fin|raw|uncensored|无修|無修|4k|1080p|60fps|60帧|中字))?$)"
     r")"
 )
-_BARE_EP_STEM_RE = re.compile(r"^(?:(?:ep|ova|oad|sp|vol|第)?\s*\d{1,3}\s*[话話集卷巻]?|上卷|下卷|前篇|后篇)$", re.I)
+_BARE_EP_STEM_RE = re.compile(
+    r"^(?:(?:ep|ova|oad|sp|vol|part|p|第|#)?\s*(?:\d{1,3}|[一二两兩三四五六七八九十]+)\s*[话話集卷巻回期章]?|上卷|中卷|下卷|上集|下集|前篇|后篇)$",
+    re.I,
+)
+_CN_DIGIT_MAP: dict[str, int] = {
+    "零": 0, "一": 1, "二": 2, "两": 2, "兩": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+
+
+def _cn_num_to_float(raw: str) -> float:
+    s = (raw or "").strip()
+    if not s:
+        return 0.0
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    total = 0
+    cur = 0
+    for ch in s:
+        if ch in _CN_DIGIT_MAP:
+            cur = _CN_DIGIT_MAP[ch]
+        elif ch == "十":
+            total += (cur if cur > 0 else 1) * 10
+            cur = 0
+        elif ch == "百":
+            total += (cur if cur > 0 else 1) * 100
+            cur = 0
+    total += cur
+    return float(total) if total > 0 else 0.0
+
 
 # Garbled / ad-prefixed dirty JAV hint (files that SHOULD go to clustered triage when unparsed & long)
 _DIRTY_AD_PREFIX_RE = re.compile(
@@ -201,7 +359,7 @@ _DIRTY_AD_PREFIX_RE = re.compile(
 
 @dataclass
 class MediaClassification:
-    content_type: str  # jav | fc2 | anime | cn | western | comic_3d | clip
+    content_type: str  # jav | fc2 | anime | cn | cn_selfie | western | comic_3d | clip | <custom_plugin_type>
     confidence: str    # high | medium | low
     reason: str
     should_scrape_jav: bool
@@ -209,13 +367,16 @@ class MediaClassification:
     has_metadata_expected: bool
     episode_group_key: str = ""
     episode_no: str = ""
+    episode_sort_num: float = 0.0
+    is_compilation_ep: bool = False
     series_title: str = ""
     suggested_title: str = ""
+    detected_studio: str = ""
 
 
 def normalize_content_type(raw: str | None) -> str:
     s = (raw or "").strip().lower()
-    if s in VALID_CONTENT_TYPES:
+    if s in get_valid_content_types():
         return s
     alias_map = {
         "av": "jav",
@@ -276,55 +437,146 @@ def infer_dir_default_content_type(name: str = "", path: str = "") -> str:
     return ""
 
 
-def parse_episode_info(filename: str, parent_dir: str = "") -> tuple[str, str, str]:
-    """Parse multi-episode series info (Anitomy-inspired).
+def parse_episode_details(filename: str, parent_dir: str = "") -> dict[str, Any]:
+    """Deep multi-episode & Chinese AI Comic-Drama parser.
 
-    Returns `(series_title, episode_no, episode_group_key)`.
-    If stem is bare episode number (e.g. `01.mp4` inside `魔法少女/`), automatically uses `parent_dir`
-    so `作品A/01.mp4` and `作品B/01.mp4` belong to separate series and NEVER collide.
+    Returns `{series_title, episode_no, episode_group_key, episode_sort_num, is_compilation_ep, detected_studio}`.
+    - Handles Chinese numerals (`第十二集` -> `E12`, `sort_num=12.0`), decimal specials (`12.5`),
+      bracketed numbers (`(01)` / `【03】` / `#05` / `P02`), and multi-episode compilations (`第01-05集合集`).
+    - Extracts clean studio/creator name from leading bracket (e.g. `【玄机3D工作室】`) while ignoring generic tags.
     """
     stem = Path(filename).stem.strip()
     parent = Path(parent_dir).name.strip() if parent_dir else ""
+    empty = {
+        "series_title": "",
+        "episode_no": "",
+        "episode_group_key": "",
+        "episode_sort_num": 0.0,
+        "is_compilation_ep": False,
+        "detected_studio": "",
+    }
     if not stem:
-        return "", "", ""
+        return empty
+
+    detected_studio = ""
+    ms = _EP_LEADING_STUDIO_RE.match(stem)
+    if ms:
+        cand_st = ms.group(1).strip()
+        if cand_st and not _EP_GENERIC_BRACKET_NOISE_RE.search(cand_st) and not cand_st.isdigit():
+            detected_studio = cand_st
 
     ep_no = ""
+    sort_num = 0.0
+    is_comp = False
     series_raw = stem
 
-    if _BARE_EP_STEM_RE.match(stem) and parent:
-        ep_no = stem.upper()
+    # 1. Check multi-episode compilation range FIRST (e.g. `第01-05集合集`, `EP01-EP12`, `全12集`)
+    mc = _EP_COMPILATION_RANGE_RE.search(stem)
+    if mc:
+        is_comp = True
+        sort_num = -1.0
+        if mc.group("r1") and mc.group("r2"):
+            ep_no = f"合集({int(mc.group('r1'))}-{int(mc.group('r2'))})"
+        elif mc.group("er1") and mc.group("er2"):
+            ep_no = f"合集({int(mc.group('er1'))}-{int(mc.group('er2'))})"
+        else:
+            ep_no = str(mc.group("comp_kw") or "合集")
+        series_raw = stem[: mc.start()].strip(" -_.《》") or parent or stem
+    elif _BARE_EP_STEM_RE.match(stem) and parent:
+        m_num = re.search(r"(\d{1,3}|[一二两兩三四五六七八九十]+)", stem)
+        if m_num:
+            n_val = _cn_num_to_float(m_num.group(1))
+            sort_num = n_val
+            ep_no = f"E{int(n_val):02d}" if n_val == int(n_val) and n_val > 0 else stem.upper()
+        else:
+            ep_no = stem.upper()
+            vol_ord = {"上卷": 1.0, "上集": 1.0, "前篇": 1.0, "中卷": 2.0, "中篇": 2.0, "下卷": 3.0, "下集": 3.0, "后篇": 3.0}
+            sort_num = vol_ord.get(stem, 900.0)
         series_raw = parent
     else:
         m = _EP_EXPLICIT_RE.search(stem)
         if m:
             if m.group("se_ep"):
-                ep_no = f"S{int(m.group('season')):02d}E{int(m.group('se_ep')):02d}"
+                s_i = int(m.group("season"))
+                e_f = float(m.group("se_ep"))
+                sort_num = s_i * 1000.0 + e_f
+                ep_no = f"S{s_i:02d}E{int(e_f):02d}" if e_f == int(e_f) else f"S{s_i:02d}E{e_f:g}"
             elif m.group("cn_ep"):
-                ep_no = f"E{m.group('cn_ep')}"
+                e_f = _cn_num_to_float(m.group("cn_ep"))
+                sort_num = e_f
+                ep_no = f"E{int(e_f):02d}" if e_f == int(e_f) and e_f > 0 else f"E{m.group('cn_ep')}"
             elif m.group("ova_tag"):
                 n = m.group("ova_num") or "1"
-                ep_no = f"{m.group('ova_tag').upper()}{int(n):02d}" if n.isdigit() else m.group("ova_tag").upper()
+                n_i = int(n) if n.isdigit() else 1
+                sort_num = 1000.0 + float(n_i)
+                ep_no = f"{m.group('ova_tag').upper()}{n_i:02d}" if n.isdigit() else m.group("ova_tag").upper()
             elif m.group("vol_cn"):
-                ep_no = m.group("vol_cn")
+                vc = m.group("vol_cn")
+                ep_no = vc
+                vol_ord = {
+                    "上卷": 1.0, "上集": 1.0, "前篇": 1.0, "前編": 1.0,
+                    "中卷": 2.0, "中集": 2.0, "中篇": 2.0,
+                    "下卷": 3.0, "下集": 3.0, "后篇": 3.0, "後篇": 3.0, "後編": 3.0,
+                    "完结篇": 99.0, "完結篇": 99.0, "番外": 1001.0, "番外篇": 1001.0,
+                }
+                sort_num = vol_ord.get(vc, 900.0)
             elif m.group("ep_num"):
-                ep_no = f"E{int(m.group('ep_num')):02d}"
+                e_f = float(m.group("ep_num"))
+                sort_num = e_f
+                ep_no = f"E{int(e_f):02d}" if e_f == int(e_f) else f"E{e_f:g}"
+            elif m.group("br_num"):
+                e_i = int(m.group("br_num"))
+                sort_num = float(e_i)
+                ep_no = f"E{e_i:02d}"
+            elif m.group("p_num"):
+                e_i = int(m.group("p_num"))
+                sort_num = float(e_i)
+                ep_no = f"P{e_i:02d}"
             elif m.group("trail_num"):
-                ep_no = f"E{int(m.group('trail_num')):02d}"
-            series_raw = stem[: m.start()].strip(" -_.") or parent or stem
+                e_i = int(m.group("trail_num"))
+                sort_num = float(e_i)
+                ep_no = f"E{e_i:02d}"
+            series_raw = stem[: m.start()].strip(" -_.《》") or parent or stem
 
-    # Clean release group tags / resolution brackets to get stable series title
+    # Clean release group tags / resolution / AI comic noise to get rock-solid canonical series title
     cleaned = _EP_STRIP_BRACKETS_RE.sub(" ", series_raw)
-    cleaned = re.sub(r"(?i)\b(?:1080p|720p|2160p|4k|bdrip|webrip|hevc|x264|x265|10bit|uncensored|raw)\b", " ", cleaned)
+    cleaned = cleaned.replace("《", " ").replace("》", " ")
+    cleaned = re.sub(
+        r"(?i)(?:\b(?:1080p|720p|2160p|4k|60fps|30fps|bdrip|webrip|hevc|x264|x265|10bit|uncensored|raw)\b|"
+        r"4k60帧|60帧|无修版?|無修版?|未删减|完整版|高清版?|ai漫剧|3d同人|国漫同人|完结|连载中?)",
+        " ",
+        cleaned,
+    )
     cleaned = re.sub(r"[\s._\-]+", " ", cleaned).strip()
     if not cleaned:
-        cleaned = parent or stem
+        cleaned = re.sub(r"[《》]", "", _EP_STRIP_BRACKETS_RE.sub(" ", parent or stem)).strip() or parent or stem
 
     if not ep_no:
-        return cleaned, "", ""
+        return {
+            "series_title": cleaned,
+            "episode_no": "",
+            "episode_group_key": "",
+            "episode_sort_num": 0.0,
+            "is_compilation_ep": False,
+            "detected_studio": detected_studio,
+        }
 
     norm_key = re.sub(r"[\s._\-]+", "", cleaned).lower()
     ep_group_key = f"EP-{hashlib.sha1(norm_key.encode('utf-8')).hexdigest()[:10]}"
-    return cleaned, ep_no, ep_group_key
+    return {
+        "series_title": cleaned,
+        "episode_no": ep_no,
+        "episode_group_key": ep_group_key,
+        "episode_sort_num": sort_num,
+        "is_compilation_ep": is_comp,
+        "detected_studio": detected_studio,
+    }
+
+
+def parse_episode_info(filename: str, parent_dir: str = "") -> tuple[str, str, str]:
+    """Backward-compatible wrapper returning `(series_title, episode_no, episode_group_key)`."""
+    d = parse_episode_details(filename, parent_dir)
+    return d["series_title"], d["episode_no"], d["episode_group_key"]
 
 
 def build_non_standard_canonical_key(
@@ -375,9 +627,21 @@ def classify_media_item(
     combined = f"{full_hay} {tag_hay}"
 
     def _with_ep(ctype: str, conf: str, reason: str, scrape_jav: bool, triage: bool, meta_exp: bool) -> MediaClassification:
-        s_title, ep_no, ep_gk = ("", "", "")
-        if ctype in ("anime", "comic_3d"):
-            s_title, ep_no, ep_gk = parse_episode_info(fname, parent_str)
+        ep_d = (
+            parse_episode_details(fname, parent_str)
+            if ctype in ("anime", "comic_3d") or get_all_content_type_meta().get(ctype, {}).get("series_collapse")
+            else {
+                "series_title": "",
+                "episode_no": "",
+                "episode_group_key": "",
+                "episode_sort_num": 0.0,
+                "is_compilation_ep": False,
+                "detected_studio": "",
+            }
+        )
+        s_title = ep_d["series_title"]
+        ep_no = ep_d["episode_no"]
+        ep_gk = ep_d["episode_group_key"]
         suggested = f"{s_title} {ep_no}".strip() if (s_title and ep_no) else (s_title or stem)
         return MediaClassification(
             content_type=ctype,
@@ -388,8 +652,11 @@ def classify_media_item(
             has_metadata_expected=meta_exp,
             episode_group_key=ep_gk,
             episode_no=ep_no,
+            episode_sort_num=float(ep_d["episode_sort_num"]),
+            is_compilation_ep=bool(ep_d["is_compilation_ep"]),
             series_title=s_title,
             suggested_title=suggested,
+            detected_studio=str(ep_d["detected_studio"] or ""),
         )
 
     # Level 1: User-locked content_type override
@@ -417,6 +684,10 @@ def classify_media_item(
         )
 
     # Level 3: Directory-independent intrinsic content & pattern rules
+    custom_ct = _match_custom_content_type(combined, fname)
+    if custom_ct:
+        return _with_ep(custom_ct, "high", f"plugin_custom:{custom_ct}", scrape_jav=False, triage=False, meta_exp=True)
+
     if _FC2_RE.search(number or "") or _FC2_RE.search(fname) or re.search(r"/fc2(?:/|$)", parent_str, re.I):
         return _with_ep("fc2", "high", "fc2_code", scrape_jav=(not is_non_standard), triage=False, meta_exp=True)
 

@@ -1,0 +1,195 @@
+"""Zero-API-Key Open Metadata Clients for Anime/Hentai (Bangumi) & Doujin/3D/ASMR (DLsite).
+
+Both providers work out-of-the-box without requiring user registration or API keys:
+  - `BangumiClient` (`api.bgm.tv/v0`): Native Chinese titles, release dates, studios, tags & HD covers.
+  - `DLsiteClient` (`www.dlsite.com/maniax/api/=/product.json`): Official RJ/VJ/BJ work metadata, circles (creators),
+    tags, release dates & covers for 3D CG, Motion Comics & ASMR.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import httpx
+
+from server.config import ProxyRouter
+
+BANGUMI_API_BASE = "https://api.bgm.tv/v0"
+DLSITE_CODE_RE = re.compile(r"(?<![a-z0-9])((?:RJ|VJ|BJ)\d{6,8})(?!\d)", re.I)
+
+
+def extract_dlsite_code(text: str) -> str:
+    m = DLSITE_CODE_RE.search(text or "")
+    return m.group(1).upper() if m else ""
+
+
+class BangumiClient:
+    """Bangumi v0 API client (zero API key required, supports NSFW subjects when `nsfw=True`)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = BANGUMI_API_BASE,
+        access_token: str = "",
+        proxy_router: ProxyRouter | None = None,
+        transport: httpx.BaseTransport | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        self.base_url = (base_url or BANGUMI_API_BASE).strip().rstrip("/")
+        self.access_token = (access_token or "").strip()
+        self.proxy_router = proxy_router
+        self._transport = transport
+        self.timeout = max(3.0, min(25.0, float(timeout)))
+
+    def search_anime(self, keyword: str, *, limit: int = 5) -> list[dict[str, Any]]:
+        q = (keyword or "").strip()
+        if not q:
+            return []
+        url = f"{self.base_url}/search/subjects"
+        headers = {
+            "User-Agent": "AVera/1.0 (https://github.com/dogmicats/AVera)",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        if self.access_token:
+            headers["Authorization"] = f"Bearer {self.access_token}"
+        kw: dict[str, Any] = {"timeout": self.timeout, "follow_redirects": True, "headers": headers}
+        if self._transport is not None:
+            kw["transport"] = self._transport
+        elif self.proxy_router is not None:
+            _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
+            if px:
+                kw["proxy"] = px
+        payload = {
+            "keyword": q,
+            "sort": "match",
+            "filter": {"type": [2], "nsfw": True},  # type=2 -> Anime / OVA / H-anime
+        }
+        try:
+            with httpx.Client(**kw) as hc:
+                resp = hc.post(url, params={"limit": max(1, min(15, int(limit)))}, json=payload)
+            if resp.status_code != 200:
+                return []
+            body = resp.json()
+            rows = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), list) else []
+        except Exception:
+            return []
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            sid = str(r.get("id") or "").strip()
+            cn_name = str(r.get("name_cn") or "").strip()
+            jp_name = str(r.get("name") or "").strip()
+            title = cn_name or jp_name
+            if not sid or not title:
+                continue
+            imgs = r.get("images") if isinstance(r.get("images"), dict) else {}
+            cover = str(imgs.get("large") or imgs.get("common") or imgs.get("medium") or r.get("image") or "").strip()
+            tags = [
+                str(t.get("name") or "").strip()
+                for t in (r.get("tags") or [])
+                if isinstance(t, dict) and t.get("name")
+            ][:16]
+            score = 0.0
+            rating = r.get("rating") if isinstance(r.get("rating"), dict) else {}
+            if rating.get("score"):
+                try:
+                    score = float(rating["score"])
+                except (TypeError, ValueError):
+                    score = 0.0
+            out.append({
+                "source": "bangumi",
+                "external_id": sid,
+                "title": title,
+                "original_title": jp_name,
+                "plot": str(r.get("summary") or "").strip()[:1200],
+                "release_date": str(r.get("date") or "").strip()[:10],
+                "cover_url": cover,
+                "tags": tags,
+                "score": score,
+                "eps": int(r.get("eps") or 0),
+            })
+        return out
+
+
+class DLsiteClient:
+    """DLsite official public JSON metadata client (RJ / VJ / BJ works, zero API key required)."""
+
+    def __init__(
+        self,
+        *,
+        proxy_router: ProxyRouter | None = None,
+        transport: httpx.BaseTransport | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        self.proxy_router = proxy_router
+        self._transport = transport
+        self.timeout = max(3.0, min(25.0, float(timeout)))
+
+    def fetch_work(self, code: str) -> dict[str, Any] | None:
+        workno = extract_dlsite_code(code)
+        if not workno:
+            return None
+        url = f"https://www.dlsite.com/maniax/api/=/product.json?workno={workno}&locale=zh_CN"
+        kw: dict[str, Any] = {
+            "timeout": self.timeout,
+            "follow_redirects": True,
+            "headers": {
+                "User-Agent": "Mozilla/5.0 AVera-Metadata/1.0",
+                "Accept": "application/json",
+                "Cookie": "adultchecked=1; locale=zh-cn",
+            },
+        }
+        if self._transport is not None:
+            kw["transport"] = self._transport
+        elif self.proxy_router is not None:
+            _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
+            if px:
+                kw["proxy"] = px
+        try:
+            with httpx.Client(**kw) as hc:
+                resp = hc.get(url)
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            item = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else None)
+            if not isinstance(item, dict) or not item.get("work_name"):
+                return None
+        except Exception:
+            return None
+
+        title = str(item.get("work_name") or "").strip()
+        maker = str(item.get("maker_name") or item.get("circle_name") or "").strip()
+        img_main = ""
+        if isinstance(item.get("image_main"), dict):
+            img_main = str(item["image_main"].get("url") or "").strip()
+        elif isinstance(item.get("image_main"), str):
+            img_main = item["image_main"].strip()
+        if img_main.startswith("//"):
+            img_main = f"https:{img_main}"
+        tags = []
+        for g in item.get("genres") or []:
+            nm = str(g.get("name") if isinstance(g, dict) else g).strip()
+            if nm and nm not in tags:
+                tags.append(nm)
+        cvs = []
+        cre = item.get("creaters") if isinstance(item.get("creaters"), dict) else {}
+        for v in cre.get("voice_by") or []:
+            nm = str(v.get("name") if isinstance(v, dict) else v).strip()
+            if nm and nm not in cvs:
+                cvs.append(nm)
+        rel_date = str(item.get("regist_date") or "").strip()[:10].replace("/", "-")
+        return {
+            "source": "dlsite",
+            "external_id": workno,
+            "title": title,
+            "plot": str(item.get("intro_s") or item.get("intro") or "").strip()[:1200],
+            "studio": maker,
+            "actors": cvs or ([maker] if maker else []),
+            "release_date": rel_date,
+            "cover_url": img_main,
+            "tags": tags[:20],
+        }

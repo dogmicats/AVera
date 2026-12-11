@@ -513,7 +513,7 @@ class AutoIngestPipeline:
         number = str(item["number"]) if item else ck
         t0_status = str(comp["tier0_status"]) if comp else ""
         content_type = str(item["content_type"] or "").strip().lower() if item else ""
-        is_non_jav_direct = content_type in ("anime", "cn", "cn_selfie", "western", "comic_3d", "clip")
+        is_non_jav_direct = bool(content_type) and content_type not in ("jav", "fc2")
 
         if is_ns:
             # Dirty/ambiguous JAV filename directly routed into Scrape Triage Inbox
@@ -534,9 +534,17 @@ class AutoIngestPipeline:
             out["triage_routed"] = True
             self._bump_daily(triage_routed=1)
         elif is_non_jav_direct:
-            # Lane C: Clear non-JAV content (anime/cn/western/comic_3d/clip) — skip JAV scraper & skip triage!
+            # Lane C: Clear non-JAV content (anime/cn/cn_selfie/western/comic_3d/clip/custom) — skip JAV scraper!
             out["non_jav_direct"] = True
             out["content_type"] = content_type
+            ce = getattr(self, "creator_enrichment", None)
+            if ce is not None and item is not None and content_type != "clip":
+                try:
+                    eres = ce.enrich_item_non_jav(int(item["id"]))
+                    if eres.get("matched") or eres.get("provider"):
+                        out["non_jav_enriched"] = eres.get("provider") or True
+                except Exception:
+                    pass
         elif not has_nfo and t0_status != "complete":
             # Bare video without NFO -> instant Tier 0 scrape
             try:

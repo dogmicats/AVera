@@ -20,6 +20,7 @@ from typing import Any
 
 from server.db.canonical import parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.domains.creator_enrichment import resolve_cn_studio_by_code
 from server.domains.creators import (
     clean_selfie_filename,
     match_creators_for_path,
@@ -31,6 +32,7 @@ from server.media.classifier import (
     extract_cn_code,
     infer_dir_default_content_type,
     normalize_content_type,
+    parse_episode_details,
     parse_episode_info,
 )
 from server.media.fingerprint import compute_oshash, compute_rel_path, probe_video_meta
@@ -694,8 +696,16 @@ class LocalDirProvider:
                 # Parse anime/comic multi-episode grouping when applicable
                 ep_group_key = cls.episode_group_key
                 ep_no = cls.episode_no
-                if not ep_group_key and cls.content_type in ("anime", "comic_3d", "cn", "western") and (identity.is_non_standard or cls.content_type == "anime"):
-                    _stitle, ep_no, ep_group_key = parse_episode_info(file_path.name, str(file_path.parent))
+                ep_sort_num = float(cls.episode_sort_num or 0.0)
+                ep_series_title = str(cls.series_title or "")
+                ep_studio = str(cls.detected_studio or "")
+                if not ep_group_key and cls.content_type in ("anime", "comic_3d", "cn", "western") and (identity.is_non_standard or cls.content_type in ("anime", "comic_3d")):
+                    epd = parse_episode_details(file_path.name, str(file_path.parent))
+                    ep_series_title = epd["series_title"] or ep_series_title
+                    ep_no = epd["episode_no"] or ep_no
+                    ep_group_key = epd["episode_group_key"] or ep_group_key
+                    ep_sort_num = float(epd["episode_sort_num"] or ep_sort_num)
+                    ep_studio = epd["detected_studio"] or ep_studio
 
                 existing_row = conn.execute(
                     "SELECT id, title, locked_fields_json, content_type FROM catalog_items WHERE canonical_key = ?",
@@ -741,8 +751,11 @@ class LocalDirProvider:
                 resolved_title = nfo.get("title") or (
                     "" if (existing_row and str(existing_row["title"] or "").strip()) else fallback_title
                 )
+                offline_cn_studio = resolve_cn_studio_by_code(cn_code) if (cls.content_type == "cn" and cn_code) else ""
+                resolved_studio = nfo.get("studio") or offline_cn_studio or ep_studio
+                resolved_series = nfo.get("series") or ep_series_title
                 has_meta_flag = bool(
-                    nfo.get("plot") or merged_actors or nfo.get("studio") or nfo.get("release_date") or bool(social_meta)
+                    nfo.get("plot") or merged_actors or resolved_studio or nfo.get("release_date") or bool(social_meta)
                 )
                 item_id = upsert_catalog_item(
                     conn,
@@ -753,8 +766,8 @@ class LocalDirProvider:
                     plot=nfo.get("plot", ""),
                     actors=merged_actors,
                     tags=merged_tags,
-                    studio=nfo.get("studio", ""),
-                    series=nfo.get("series", ""),
+                    studio=resolved_studio,
+                    series=resolved_series,
                     publisher=nfo.get("publisher", ""),
                     director=nfo.get("director", ""),
                     release_date=nfo.get("release_date", ""),
@@ -769,6 +782,8 @@ class LocalDirProvider:
                     media_orientation=probed_orientation,
                     episode_group_key=ep_group_key,
                     episode_no=ep_no,
+                    series_title=ep_series_title,
+                    episode_sort_num=ep_sort_num,
                     classification_confidence=cls.confidence,
                     classification_reason=cls.reason,
                     has_metadata=has_meta_flag,

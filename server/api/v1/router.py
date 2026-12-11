@@ -1134,6 +1134,7 @@ def build_v1_router() -> APIRouter:
         tag: str = "",
         online_only: bool = False,
         non_standard: bool | None = None,
+        series_collapse: bool = False,
         limit: int = Query(default=40, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
         principal: AuthPrincipal = Depends(require_user),
@@ -1152,6 +1153,8 @@ def build_v1_router() -> APIRouter:
             qp["online_only"] = "1"
         if non_standard is not None:
             qp["non_standard"] = "1" if non_standard else "0"
+        if series_collapse:
+            qp["series_collapse"] = "1"
         qp["limit"] = str(limit)
         qp["offset"] = str(offset)
 

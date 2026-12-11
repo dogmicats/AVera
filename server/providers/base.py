@@ -83,6 +83,8 @@ def upsert_catalog_item(
     media_orientation: str = "",
     episode_group_key: str = "",
     episode_no: str = "",
+    series_title: str = "",
+    episode_sort_num: float = 0.0,
     classification_confidence: str = "high",
     classification_reason: str = "",
     has_metadata: bool | None = None,
@@ -121,6 +123,8 @@ def upsert_catalog_item(
         "media_orientation": media_orientation or "",
         "episode_group_key": episode_group_key or "",
         "episode_no": str(episode_no or ""),
+        "series_title": str(series_title or ""),
+        "episode_sort_num": float(episode_sort_num or 0.0),
         "classification_confidence": str(classification_confidence or "high"),
         "classification_reason": classification_reason or "",
         "has_metadata": eff_has_meta,
@@ -136,10 +140,10 @@ def upsert_catalog_item(
                 release_date, runtime_sec, content_type, poster_path, fanart_path,
                 extrafanart_json, scores_json, trailer_urls_json, locked_fields_json,
                 is_non_standard, legacy_metadata_id,
-                media_orientation, episode_group_key, episode_no,
+                media_orientation, episode_group_key, episode_no, series_title, episode_sort_num,
                 classification_confidence, classification_reason, has_metadata,
                 created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 canonical_key,
@@ -166,6 +170,8 @@ def upsert_catalog_item(
                 incoming["media_orientation"],
                 incoming["episode_group_key"],
                 incoming["episode_no"],
+                incoming["series_title"],
+                incoming["episode_sort_num"],
                 incoming["classification_confidence"],
                 incoming["classification_reason"],
                 incoming["has_metadata"],

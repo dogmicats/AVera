@@ -26,6 +26,11 @@ from server.config import (
 from server.db.backup import BackupManager
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.migrate_v3 import LegacyMigrationEngine
+from server.domains.creator_enrichment import (
+    AutoCreatorBootstrapService,
+    CreatorPackManager,
+    MetadataProvidersConfigService,
+)
 from server.domains.creators import CreatorHubService
 from server.domains.discovery import DiscoveryDomainService
 from server.domains.media_experience import MediaExperienceDomainService
@@ -191,6 +196,20 @@ class AppContext:
         )
         self.prefs_qr = PreferencesAndQRService(self.db, self.auth)
         self.lan_discovery = LanDiscoveryService(self.db, self.settings, self.auth)
+        self.metadata_providers_cfg = MetadataProvidersConfigService(self.db)
+        self.creator_packs = CreatorPackManager(
+            self.db,
+            self.creators,
+            proxy_router=self.proxy_router,
+        )
+        self.creator_enrichment = AutoCreatorBootstrapService(
+            self.db,
+            self.creators,
+            self.metadata_providers_cfg,
+            settings.assets_dir,
+            proxy_router=self.proxy_router,
+            llm_core=self.llm,
+        )
 
         # Wire unified zero-header bucket-signed public_image_url across all services (P0-3)
         for svc in (
@@ -209,11 +228,13 @@ class AppContext:
         # Wire smart_groups privacy & anti-pollution hooks across search/stats/recs/shorts/ingest
         for svc in (self.search_stats_tier, self.search_curate, self.shorts, self.ingest_pipeline):
             setattr(svc, "smart_groups", self.smart_groups)
-        # Wire scraper + signer into caretaker & search_curate for real jobs (P0-8)
+        # Wire scraper + signer + creator_enrichment into caretaker, search_curate & ingest_pipeline
         setattr(self.caretaker, "scraper", self.scraper)
         setattr(self.caretaker, "proxy_router", self.proxy_router)
         setattr(self.caretaker, "assets_dir", settings.assets_dir)
         setattr(self.search_curate, "scraper", self.scraper)
+        setattr(self.search_curate, "creator_enrichment", self.creator_enrichment)
+        setattr(self.ingest_pipeline, "creator_enrichment", self.creator_enrichment)
         setattr(self.shorts, "sign_media_fn", self.sign_media_urls)
 
     def reload_path_mappings(self) -> None:

@@ -20,7 +20,9 @@ from server.scraper.rule_packs import RulePackManager
 _YEAR_AFTER_RE = re.compile(r"(20\d{2})\s*年?(?:以后|之后|后|\+)")
 _YEAR_EXACT_RE = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
 _COMPILATION_TITLE_RE = re.compile(
-    r"(BEST|ベスト|総集編|合集|精选|精選|COMPLETE|コンプリート|8時間|12時間|4時間|240分|480分|大全集|豪華版|BOX)",
+    r"(BEST|ベスト|総集編|合集|精选|精選|COMPLETE|コンプリート|8時間|12時間|4時間|240分|480分|大全集|豪華版|BOX|"
+    r"\bcompilation\b|\bbest\s+of\b|\bmega\s*pack\b|\bbehind\s+the\s+scenes\b|\bbts\b|\btrailer\b|\bpreview\b|"
+    r"\bteaser\b|\bhighlights?\b|\brecap\b|\banthology\b|\bbonus\s+clip\b)",
     re.I,
 )
 
@@ -38,6 +40,7 @@ class SearchAndCurateService:
         self.vision = vision
         self.rules = rules
         self.image_url_fn: Any = None
+        self.creator_enrichment: Any = None
 
     def _pub_url(self, raw: str) -> str:
         s = (raw or "").strip()
@@ -915,6 +918,10 @@ class SearchAndCurateService:
         actors: list[str] | None = None,
         tags: list[str] | None = None,
         source: str = "radar",
+        studio: str = "",
+        cover_url: str = "",
+        search_query: str = "",
+        external_id: str = "",
     ) -> dict[str, Any]:
         is_comp, reason = self.classify_compilation_noise(
             canonical_key, title, runtime_sec=runtime_sec, actors=actors, tags=tags
@@ -926,6 +933,10 @@ class SearchAndCurateService:
             "is_compilation": is_comp,
             "noise_reason": reason,
             "runtime_sec": runtime_sec,
+            "studio": studio,
+            "cover_url": cover_url,
+            "search_query": search_query,
+            "external_id": external_id,
         }
         with self.db.user_db() as uconn:
             uconn.execute(
@@ -967,6 +978,10 @@ class SearchAndCurateService:
             meta = json.loads(it.pop("meta_json", "{}") or "{}")
             it["title"] = str(meta.get("title") or ck)
             it["release_date"] = str(meta.get("release_date") or "")
+            it["studio"] = str(meta.get("studio") or "")
+            it["cover_url"] = str(meta.get("cover_url") or "")
+            it["search_query"] = str(meta.get("search_query") or "")
+            it["external_id"] = str(meta.get("external_id") or "")
             it["is_compilation"] = bool(meta.get("is_compilation", it["state"] == "folded_compilation"))
             it["noise_reason"] = str(meta.get("noise_reason") or "")
             it["owned"] = ck in owned_cks
@@ -1012,10 +1027,117 @@ class SearchAndCurateService:
                 )
         return {"ok": True, "canonical_key": ck, "state": st, "updated": cur.rowcount}
 
+    @staticmethod
+    def _western_scene_dedup_sig(studio: str, release_date: str, title: str) -> str:
+        """Cross-source deduplication signature so StashDB & TPDB same scene never produces 2 radar cards."""
+        st = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (studio or "").lower())
+        rd = (release_date or "").strip()[:10]
+        ti = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (title or "").lower())[:36]
+        return f"{st}|{rd}|{ti}"
+
+    def _fetch_western_creator_releases(self, actor_name: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Query StashDB / FansDB / ThePornDB for Western performer & creator release calendars with cross-source dedup."""
+        enrich = getattr(self, "creator_enrichment", None)
+        if enrich is None or not actor_name.strip():
+            return []
+        clients = enrich._build_clients()
+        stash_clients = clients.get("stash_clients") or []
+        tpdb = clients.get("tpdb")
+        if not stash_clients and tpdb is None:
+            return []
+
+        # Look up cached external IDs for this actor if present in DB
+        cached_eids: dict[str, str] = {}
+        with self.db.catalog_db() as cconn:
+            arow = cconn.execute(
+                "SELECT external_ids_json FROM actors WHERE lower(canonical_name) = lower(?)",
+                (actor_name.strip(),),
+            ).fetchone()
+            if arow and arow["external_ids_json"]:
+                try:
+                    cached_eids = json.loads(arow["external_ids_json"]) or {}
+                except Exception:
+                    cached_eids = {}
+
+        raw_scenes: list[dict[str, Any]] = []
+        for sc_cli in stash_clients:
+            pid = str(cached_eids.get(sc_cli.source_name) or "").strip()
+            if not pid:
+                hits = sc_cli.find_performers(actor_name.strip(), per_page=3)
+                if hits:
+                    pid = str(hits[0].get("external_id") or "")
+            if pid:
+                raw_scenes.extend(sc_cli.get_performer_scenes(pid, per_page=limit))
+
+        if tpdb is not None:
+            tpid = str(cached_eids.get("tpdb") or "").strip()
+            if not tpid:
+                thits = tpdb.search_performers(actor_name.strip(), limit=3)
+                if thits:
+                    tpid = str(thits[0].get("external_id") or "")
+            if tpid:
+                raw_scenes.extend(tpdb.get_performer_scenes(tpid, limit=limit))
+
+        # Cross-source dedup across StashDB / FansDB / TPDB!
+        seen_sigs: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for sc in raw_scenes:
+            title = str(sc.get("title") or "").strip()
+            studio = str(sc.get("studio") or "").strip()
+            rel = str(sc.get("release_date") or "").strip()[:10]
+            sig = self._western_scene_dedup_sig(studio, rel, title)
+            if sig in seen_sigs:
+                continue
+            seen_sigs.add(sig)
+            ck_hash = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:10].upper()
+            ck = f"WSC-{ck_hash}"
+            out.append({
+                "canonical_key": ck,
+                "number": ck,
+                "title": f"[{studio}] {title}" if studio and studio.lower() not in title.lower() else (title or ck),
+                "release_date": rel,
+                "runtime_sec": int(sc.get("runtime_sec") or 0),
+                "studio": studio,
+                "cover_url": str(sc.get("cover_url") or ""),
+                "search_query": str(sc.get("search_query") or f"{studio} {rel} {actor_name} {title}".strip()),
+                "external_id": f"{sc.get('source')}:{sc.get('scene_id')}",
+                "source": f"radar_{sc.get('source') or 'stashdb'}",
+                "actors": sc.get("actors") or [actor_name],
+                "tags": sc.get("tags") or [],
+                "is_western": True,
+            })
+        out.sort(key=lambda x: x.get("release_date") or "", reverse=True)
+        return out[:limit]
+
     def _default_actor_fetcher(self, actor_name: str, *, limit: int = 12) -> list[dict[str, Any]]:
-        """Multi-source actor release fetcher reusing ScraperEngine ProxyRouter & CircuitBreaker (P0-8)."""
+        """Multi-source actor release fetcher: routes Western/OF creators to StashDB/FansDB/TPDB and JAV to JavDB/JavBus."""
+        ak = (actor_name or "").strip()
+        if not ak:
+            return []
+
+        # Route Western / OF / English-named performers to StashDB / FansDB / TPDB first!
+        is_non_jav_actor = False
+        with self.db.catalog_db() as cconn:
+            arow = cconn.execute(
+                "SELECT creator_kind, external_ids_json FROM actors WHERE lower(canonical_name) = lower(?)",
+                (ak,),
+            ).fetchone()
+            if arow:
+                ckind = str(arow["creator_kind"] or "jav_actor")
+                eids = json.loads(arow["external_ids_json"] or "{}") if arow["external_ids_json"] else {}
+                if ckind != "jav_actor" or any(k in eids for k in ("stashdb", "fansdb", "tpdb")):
+                    is_non_jav_actor = True
+        if not is_non_jav_actor and all(ord(ch) < 128 for ch in ak):
+            # Pure ASCII English name (e.g. "Lana Rhoades") -> try Western registries first
+            is_non_jav_actor = True
+
+        if is_non_jav_actor:
+            west_res = self._fetch_western_creator_releases(ak, limit=limit)
+            if west_res:
+                return west_res
+
         scraper = getattr(self, "scraper", None)
-        if scraper is None or not actor_name.strip():
+        if scraper is None:
             return []
         import re as _re
         from urllib.parse import quote_plus
@@ -1083,7 +1205,20 @@ class SearchAndCurateService:
                 for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,))
             }
         with self.db.catalog_db() as cconn:
-            owned = {str(r[0]) for r in cconn.execute("SELECT canonical_key FROM catalog_items")}
+            owned: set[str] = set()
+            owned_ext_ids: set[str] = set()
+            owned_west_sigs: set[str] = set()
+            for r in cconn.execute("SELECT canonical_key, external_ids_json, studio, release_date, title FROM catalog_items").fetchall():
+                owned.add(str(r["canonical_key"]))
+                if r["external_ids_json"] and r["external_ids_json"] != "{}":
+                    try:
+                        for ek, ev in (json.loads(r["external_ids_json"]) or {}).items():
+                            if ev:
+                                owned_ext_ids.add(f"{ek}:{ev}")
+                    except Exception:
+                        pass
+                if r["studio"] and r["release_date"]:
+                    owned_west_sigs.add(self._western_scene_dedup_sig(str(r["studio"]), str(r["release_date"]), str(r["title"] or "")))
 
         eff_fetcher = fetcher if callable(fetcher) else self._default_actor_fetcher
         checked = 0
@@ -1100,7 +1235,13 @@ class SearchAndCurateService:
                 discovered = []
             for cand in discovered:
                 ck = str(cand.get("canonical_key") or cand.get("number") or "").strip().upper()
-                if not ck or ck in owned or ck in tombstones:
+                ext_id = str(cand.get("external_id") or "").strip()
+                w_sig = self._western_scene_dedup_sig(
+                    str(cand.get("studio") or ""),
+                    str(cand.get("release_date") or ""),
+                    str(cand.get("title") or ""),
+                )
+                if not ck or ck in owned or ck in tombstones or (ext_id and ext_id in owned_ext_ids) or (cand.get("studio") and cand.get("release_date") and w_sig in owned_west_sigs):
                     continue
                 res = self.ingest_radar_candidate(
                     actor_key=actor,
@@ -1111,19 +1252,26 @@ class SearchAndCurateService:
                     runtime_sec=int(cand.get("runtime_sec") or 0),
                     actors=cand.get("actors") or [actor],
                     tags=cand.get("tags") or [],
+                    studio=str(cand.get("studio") or ""),
+                    cover_url=str(cand.get("cover_url") or ""),
+                    search_query=str(cand.get("search_query") or ""),
+                    external_id=ext_id,
                 )
                 ingested += 1
                 if res["is_compilation"]:
                     folded += 1
                 elif pool_service is not None:
+                    sq = str(cand.get("search_query") or "").strip()
+                    note_txt = f"欧美/创作者追更：{actor}" + (f" · 搜词：{sq}" if sq else "")
+                    pool_ch = "western_radar" if cand.get("is_western") else "actor_radar"
                     pr = pool_service.ingest_items(
                         [{
                             "number": ck,
                             "title": str(cand.get("title") or ck),
-                            "ingest_note": f"演员雷达追更：{actor}",
+                            "ingest_note": note_txt if cand.get("is_western") else f"演员雷达追更：{actor}",
                             "state": "pending",
                         }],
-                        source_channel="actor_radar",
+                        source_channel=pool_ch,
                         user_id=user_id,
                     )
                     enqueued += int(pr.get("inserted_new") or 0)

@@ -539,6 +539,11 @@ class AveraMCPServer:
                     "signature": "api.get_resources(canonical_key: str, *, limit: int = 20) -> list[dict]",
                     "description": "一键读取该影片已嗅探到的优选磁力/ED2K 资源列表。",
                 },
+                {
+                    "name": "api.register_content_type",
+                    "signature": "api.register_content_type(spec: dict) -> dict",
+                    "description": "注册自定义内容大类（如 asmr/cos_video），自动接入分类器、建库大类卡片选择器、片库筛选与智能分组；禁止覆盖内置 8 大类。",
+                },
             ],
             "example_sources_and_actions_plugin": {
                 "manifest.json": sample_manifest,

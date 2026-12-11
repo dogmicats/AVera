@@ -3,9 +3,22 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-11 09:58
+## [0.3.5-m3.5.1] - 2026-12-11 10:52
 
-> 影响前序版本：① 底层媒体底盘升级至 `catalog.db` V4（幂等 `ALTER TABLE` 扩充 `actors` 的 `creator_kind`/`social_handle`/`platform`/`auto_match_enabled` 字段 + 新增 `video_fingerprints` 与 `duplicate_candidates` 视觉指纹去重表），内容类型细分为 **8 大标准大类**（保留 `cn`=`🎬 国产厂牌` 向后兼容，新增 `cn_selfie`=`🔥 国产自拍/网黄` 独立元数据行为契约）；② 添加/编辑底层目录时升级为**建库先选大类 9 宫格图标卡片引导**（混合自动 + 8 大类，选定即展示对应刮削/去重/视图行为提示，提前避免跨类串味与无谓刮削消耗）；③ 新增 **创作者/网黄中枢（Creator Hub）**：支持文件名 + 上级目录别名自动认领（含新建后回溯全库补认领）、冷启动高频词聚类推荐一键认领、`yt-dlp`/`gallery-dl` `.info.json`/`.txt` 社交元数据旁车吸收、乱七八糟搬运文件名清洗与场景标签提取、跳过片头 15% 的 4 帧悬停预览，并在「片库」提供 `🎬 按影片 | 👤 按创作者` 视图切换；④ 新增**本地抗重编码视觉指纹查重引擎（3 模式：重编码改名/带水印、前置赌博广告片头位移、单集撞进合集定位精确秒数）**，严格限定本地物理盘（网盘挂载与 `.strm` 绝对零读取），配套「洗版与视觉查重」左右 4 帧对比工作台，支持按国产画质天梯自动推荐保留原版高清、无损折叠合并（收藏/记忆全继承）与永久忽略防复发；⑤ 底层媒体底盘 V3 仍全量生效（OSHash 64 位防改名移动、物化智能分组与 Deny > Allow 隐私隔离、聚类分诊与极简重做）。
+> 影响前序版本：① 底层媒体底盘升级至 `catalog.db` V5（幂等扩展 `actors` 的 `locked_fields_json`/`profile_source`/`external_ids_json`/`tags_json`/`confidence` 及 `catalog_items` 的 `external_ids_json`/`series_title`/`episode_sort_num`，新增 `creator_packs` 与 `creator_blocklist` 表），实现 **非 JAV「零手填」全自动元数据与创作者建档引擎**；② 原生接入 **Stash-Box 联邦协议（StashDB / FansDB / 自定义端点）+ ThePornDB + 免密钥 Bangumi / DLsite + 离线国产厂牌前缀百科 + 可订阅社区词典包（AVera JSON / Stash 导出 / gfriends 头像索引 / CSV）**，配合「本地多信号自动建档 + 可选 LLM 批量异名归一 + YuNet 神经人脸自动裁 1:1 头像」；「按创作者」页面默认隐藏手动填表，点开卡片即可就地微调并永久锁定、一键合并分裂创作者、一键拉黑误建噪声词；③ 统一追更雷达升级为 **JAV + 欧美 + 海外网黄三合一发片雷达**：关注欧美演员或网黄后自动从 StashDB/FansDB/TPDB 拉取精确发片日历（日期 + 厂牌 + 片名 + 磁力检索词），自动跨源去重、折叠欧美合集/BTS/预告噪音、对比本地已拥有作品并送入订阅池，本地同场景多清晰度文件亦自动元数据合并降重；④ 专为 **NSFW 国产 AI 漫剧（`comic_3d`）与里番** 升级中文数字/括号/合集范围数值分集解析与片库 **「📚 系列折叠模式」**（多集连载收拢为 1 张带追剧进度的系列卡，分集按真实数值排序且合集单独标注，工作室自动归入创作者墙）；⑤ 插件宿主新增 `api.register_content_type(spec)` 槽位（附 `custom_category_asmr` 30 行示例插件并同步至 MCP SDK 规范），允许用户与外部 AI 自由扩展自定义大类并动态渲染至建库卡片、分类器与筛选胶囊。
+
+### Added & Fixed (非 JAV「零手填」全自动元数据引擎、欧美追更雷达降重、国产 AI 漫剧系列折叠与插件自定义大类)
+- **Schema V5、中文 AI 漫剧深度分集解析与插件自定义大类 (`server/db/{schema,connection}.py`, `server/media/classifier.py`, `server/plugins/manager.py`, `server/mcp/server.py`, `plugins-examples/custom_category_asmr/`)**：
+  - `catalog.db` 升至 V5；`classifier.py` 新增运行时线程安全插件大类注册中心（禁止覆盖内置 8 大类），升级 `parse_episode_details()` 支持中文数字（`第十二集`→`E12`/`12.0`）、括号/P 号集数、多集合集范围（`第01-05集合集`→`sort_num=-1.0` 单独标注）与 AI 漫剧工作室提取；
+  - `PluginManager` 暴露 `api.register_content_type()`（热重载清理与故障隔离），新增 `custom_category_asmr` 示例插件并更新 `get_plugin_sdk_spec` 文档。
+- **开放元数据源客户端、零手填建档引擎与字段级锁定 (`server/scraper/{stashbox,tpdb,anime_dlsite}.py`, `server/domains/{cn_studios_seed.json,creator_enrichment.py,creators.py}`, `server/api/v1/creators_router.py`, `server/context.py`, `server/ingest/pipeline.py`)**：
+  - 新增 `StashBoxClient`（StashDB / FansDB / 自定义 Stash-Box，支持本地 `oshash` 反查场景与演员发片日历）、`ThePornDBClient`、`BangumiClient`（免 Key）、`DLsiteClient`（`RJ`/`VJ`/`BJ` 免 Key）与离线 `cn_studios_seed.json`；
+  - 新增 `MetadataProvidersConfigService`（密钥脱敏只写不回显）、`CreatorPackManager`（兼容 `avera_v1` / Stash JSON / `gfriends` / CSV）与 `AutoCreatorBootstrapService`（欧美同场景外部 ID 自动合并降重、高置信度零点击建档、可选 LLM 批量异名合并、本地 YuNet 人脸头像自动提取且严格跳过网盘/STRM）；
+  - `CreatorHubService` 新增 `update_creator_with_lock()`、`merge_creators()` 与 `dismiss_creator_and_block()`（写 `creator_blocklist` 永久不复发）。
+- **欧美/网黄追更雷达跨源降重 + AI 漫剧系列折叠 + 零表单感 Web 控制台 (`server/ai/search_and_curate.py`, `server/domains/{query_builder,smart_groups}.py`, `server/providers/{base,local_dir}.py`, `server/api/v1/{router,groups_router}.py`, `apps/web/{index.html,app.js}`, `tests/test_creator_auto_metadata_and_radar.py`)**：
+  - `SearchAndCurateService` 升级欧美合集/BTS/预告降噪、跨源签名去重（StashDB+TPDB 同片只出 1 条）、本地库存三重核对并带 `search_query` 推入 `western_radar` 订阅池；
+  - `UnifiedQueryBuilder` 新增 `series_collapse=true` 系列聚合卡，`SmartGroupService.list_episodes()` 升级数值排序与合集分离；`GET /api/v1/catalog/content-types` 动态返回内置 8 大类与全部插件大类；
+  - Web UI 收起创作者手建表单、上线创作者详情微调锁定/合并/拉黑/追更弹窗、AI 漫剧系列折叠开关、开放元数据源与词典包配置卡、动态大类建库卡片与雷达搜词一键复制；新增 `tests/test_creator_auto_metadata_and_radar.py` 并重导 OpenAPI。
 
 ### Added & Fixed (建库先选大类引导 + 创作者/网黄中枢第一刀 + 本地抗重编码视觉指纹查重第二刀)
 - **Schema V4 与 8 大标准内容类型契约 (`server/db/{schema,connection}.py`, `server/media/classifier.py`, `server/ingest/pipeline.py`, `server/scraper/quality.py`)**：

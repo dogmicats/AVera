@@ -1,0 +1,1203 @@
+"""Zero-Touch Non-JAV Metadata & Creator Auto-Enrichment Engine.
+
+4-Layer Enrichment Waterfall (strictly honoring `locked_fields_json` & cloud anti-ban guardrails):
+  Layer 1: Open Metadata Registries — StashDB / FansDB (Stash-Box GraphQL), ThePornDB REST,
+           Bangumi API (zero-key), DLsite JSON (zero-key), and offline CN Studio prefix dictionary.
+  Layer 2: Subscribable Community Creator Packs (`avera_v1` JSON, Stash `performers.json`,
+           `gfriends Filetree.json` avatar index, and CSV).
+  Layer 3: Zero-Click Local Auto-Bootstrap (subfolders, `@handles`, sidecars, AI comic-drama studios,
+           recurring tokens >= 2 excluding `creator_blocklist`) + Optional LLM Batch Alias Normalization.
+  Layer 4: Automatic 1:1 Face Avatar Extraction via OpenCV YuNet on local non-cloud preview frames.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+from PIL import Image
+
+from server.config import ProxyRouter
+from server.db.connection import DatabaseManager, utc_now_iso
+from server.domains.creators import (
+    CreatorHubService,
+    _CLUSTER_STOPWORDS,
+    _PURE_DATE_OR_CODE_RE,
+    _TOKEN_EXTRACT_RE,
+    _parse_aliases_json,
+)
+from server.media.classifier import extract_cn_code, parse_episode_details
+from server.media.cloud_guard import is_library_cloud_mount
+from server.media.fingerprint import extract_skip_intro_previews
+from server.scraper.anime_dlsite import BangumiClient, DLsiteClient, extract_dlsite_code
+from server.scraper.cropper import _get_yunet_detector
+from server.scraper.stashbox import FANSDB_DEFAULT_URL, STASHDB_DEFAULT_URL, StashBoxClient
+from server.scraper.tpdb import TPDB_DEFAULT_BASE_URL, ThePornDBClient
+
+_PROVIDERS_SETTINGS_KEY = "non_jav_metadata_providers_v1"
+_SEED_PATH = Path(__file__).resolve().parent / "cn_studios_seed.json"
+_CN_STUDIOS_CACHE: dict[str, str] | None = None
+
+
+def load_cn_studios_map() -> dict[str, str]:
+    global _CN_STUDIOS_CACHE
+    if _CN_STUDIOS_CACHE is not None:
+        return _CN_STUDIOS_CACHE
+    try:
+        data = json.loads(_SEED_PATH.read_text(encoding="utf-8"))
+        _CN_STUDIOS_CACHE = {str(k).upper(): str(v) for k, v in (data.get("studios") or {}).items()}
+    except Exception:
+        _CN_STUDIOS_CACHE = {}
+    return _CN_STUDIOS_CACHE
+
+
+def resolve_cn_studio_by_code(code: str) -> str:
+    """Instant offline Chinese studio resolution (`MD-0234` -> `麻豆传媒`, `91CM-100` -> `91制片厂`)."""
+    c = (code or "").strip().upper()
+    if not c:
+        return ""
+    prefix = c.split("-", 1)[0]
+    m = load_cn_studios_map()
+    if prefix in m:
+        return m[prefix]
+    # Try longest matching prefix
+    for k in sorted(m.keys(), key=len, reverse=True):
+        if prefix.startswith(k):
+            return m[k]
+    return ""
+
+
+def _parse_json_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    try:
+        arr = json.loads(str(raw))
+        return [str(x).strip() for x in arr if str(x).strip()] if isinstance(arr, list) else []
+    except Exception:
+        return []
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(str(raw))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+class MetadataProvidersConfigService:
+    """Stores & masks open non-JAV metadata provider credentials in `user.db:app_settings`."""
+
+    DEFAULT_CONFIG: dict[str, Any] = {
+        "stashdb_enabled": True,
+        "stashdb_url": STASHDB_DEFAULT_URL,
+        "stashdb_api_key": "",
+        "fansdb_enabled": True,
+        "fansdb_url": FANSDB_DEFAULT_URL,
+        "fansdb_api_key": "",
+        "custom_stashbox_url": "",
+        "custom_stashbox_api_key": "",
+        "tpdb_enabled": True,
+        "tpdb_url": TPDB_DEFAULT_BASE_URL,
+        "tpdb_api_key": "",
+        "bangumi_enabled": True,
+        "bangumi_token": "",
+        "dlsite_enabled": True,
+        "auto_bootstrap_creators": True,
+        "auto_yunet_avatar": True,
+    }
+    SECRET_KEYS: tuple[str, ...] = (
+        "stashdb_api_key",
+        "fansdb_api_key",
+        "custom_stashbox_api_key",
+        "tpdb_api_key",
+        "bangumi_token",
+    )
+
+    def __init__(self, db: DatabaseManager) -> None:
+        self.db = db
+
+    def get_raw_config(self) -> dict[str, Any]:
+        cfg = dict(self.DEFAULT_CONFIG)
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?",
+                (_PROVIDERS_SETTINGS_KEY,),
+            ).fetchone()
+        if row and row["value_json"]:
+            try:
+                saved = json.loads(row["value_json"])
+                if isinstance(saved, dict):
+                    cfg.update(saved)
+            except Exception:
+                pass
+        return cfg
+
+    def get_public_config(self) -> dict[str, Any]:
+        """Return safe config for UI: NEVER echoes plaintext API keys!"""
+        raw = self.get_raw_config()
+        pub = dict(raw)
+        for sk in self.SECRET_KEYS:
+            has_val = bool(str(raw.get(sk) or "").strip())
+            pub[sk] = ""
+            pub[f"has_{sk}"] = has_val
+        return pub
+
+    def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        cur = self.get_raw_config()
+        for k, v in (patch or {}).items():
+            if k not in self.DEFAULT_CONFIG:
+                continue
+            if k in self.SECRET_KEYS:
+                sval = str(v or "").strip()
+                # Empty string keeps existing secret; explicit "__CLEAR__" removes it
+                if sval == "__CLEAR__":
+                    cur[k] = ""
+                elif sval and sval != "****":
+                    cur[k] = sval
+            elif isinstance(self.DEFAULT_CONFIG[k], bool):
+                cur[k] = bool(v)
+            else:
+                cur[k] = str(v or "").strip()
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO app_settings(key, value_json, updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                (_PROVIDERS_SETTINGS_KEY, json.dumps(cur, ensure_ascii=False), utc_now_iso()),
+            )
+        return self.get_public_config()
+
+
+def _extract_best_face_avatar(frame_paths: list[Path], out_path: Path) -> bool:
+    """Run OpenCV YuNet on candidate frames, crop clearest face to 256x256 square WebP avatar."""
+    det = _get_yunet_detector()
+    best_crop: Image.Image | None = None
+    best_score = -1.0
+
+    for fp in frame_paths:
+        if not fp.is_file():
+            continue
+        try:
+            with Image.open(fp) as im:
+                rgb = im.convert("RGB")
+                w, h = rgb.size
+                if w < 48 or h < 48:
+                    continue
+                if det is not None:
+                    try:
+                        import numpy as np  # type: ignore
+
+                        arr = np.asarray(rgb)
+                        bgr = arr[:, :, ::-1]
+                        det.setInputSize((w, h))
+                        _, faces = det.detect(bgr)
+                        if faces is not None and len(faces) > 0:
+                            for f in faces:
+                                fx, fy, fw, fh = float(f[0]), float(f[1]), float(f[2]), float(f[3])
+                                fscore = float(f[-1]) if len(f) >= 15 else 0.7
+                                # Prefer large, confident faces
+                                rank = fscore * (1.0 + min(1.0, (fw * fh) / float(w * h) * 8.0))
+                                if rank > best_score:
+                                    best_score = rank
+                                    side = max(fw, fh) * 1.9
+                                    cx = fx + fw * 0.5
+                                    cy = fy + fh * 0.45
+                                    x0 = max(0, int(cx - side * 0.5))
+                                    y0 = max(0, int(cy - side * 0.5))
+                                    x1 = min(w, int(x0 + side))
+                                    y1 = min(h, int(y0 + side))
+                                    if x1 - x0 >= 32 and y1 - y0 >= 32:
+                                        best_crop = rgb.crop((x0, y0, x1, y1)).copy()
+                    except Exception:
+                        pass
+                # Fallback center-upper square crop if YuNet found no face on any frame yet
+                if best_crop is None:
+                    side = min(w, h)
+                    x0 = max(0, (w - side) // 2)
+                    y0 = max(0, int((h - side) * 0.25))
+                    best_crop = rgb.crop((x0, y0, x0 + side, y0 + side)).copy()
+                    best_score = 0.01
+        except Exception:
+            continue
+
+    if best_crop is None:
+        return False
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    best_crop.resize((256, 256), Image.Resampling.LANCZOS).save(out_path, format="WEBP", quality=84, method=1)
+    return out_path.is_file()
+
+
+class CreatorPackManager:
+    """Imports & syncs Community Creator Packs (`avera_v1` JSON, Stash `performers.json`, `gfriends`, CSV)."""
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        creators: CreatorHubService,
+        *,
+        proxy_router: ProxyRouter | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.db = db
+        self.creators = creators
+        self.proxy_router = proxy_router
+        self._transport = transport
+
+    def list_packs(self) -> list[dict[str, Any]]:
+        with self.db.catalog_db() as cconn:
+            return [dict(r) for r in cconn.execute("SELECT * FROM creator_packs ORDER BY updated_at DESC").fetchall()]
+
+    def delete_pack(self, pack_id: str) -> dict[str, Any]:
+        with self.db.catalog_db() as cconn:
+            cur = cconn.execute("DELETE FROM creator_packs WHERE pack_id = ?", (pack_id.strip(),))
+        return {"ok": True, "deleted": cur.rowcount}
+
+    def _parse_pack_entries(self, raw_text: str, *, pack_format: str = "avera_v1", source_url: str = "") -> list[dict[str, Any]]:
+        fmt = (pack_format or "avera_v1").strip().lower()
+        entries: list[dict[str, Any]] = []
+        if fmt == "csv":
+            reader = csv.DictReader(io.StringIO(raw_text))
+            for row in reader:
+                nm = str(row.get("name") or row.get("canonical_name") or "").strip()
+                if not nm:
+                    continue
+                als = [a.strip() for a in re.split(r"[|,，;]", str(row.get("aliases") or "")) if a.strip()]
+                entries.append({
+                    "name": nm,
+                    "aliases": als,
+                    "social_handle": str(row.get("social_handle") or row.get("handle") or "").strip(),
+                    "platform": str(row.get("platform") or "").strip(),
+                    "creator_kind": str(row.get("creator_kind") or "cn_selfie").strip(),
+                    "avatar_url": str(row.get("avatar_url") or "").strip(),
+                    "bio": str(row.get("bio") or "").strip(),
+                    "tags": [t.strip() for t in re.split(r"[|,，]", str(row.get("tags") or "")) if t.strip()],
+                })
+            return entries
+
+        data = json.loads(raw_text)
+        # Format 1: gfriends `Filetree.json` -> { "Content": { "SourceFolder": { "ActorName.jpg": "AI-Fix-..." } } }
+        if fmt == "gfriends" or (isinstance(data, dict) and isinstance(data.get("Content"), dict)):
+            base_url = source_url.rsplit("/", 1)[0] if source_url else ""
+            content = data.get("Content") or {}
+            seen: set[str] = set()
+            for folder, mapping in content.items():
+                if not isinstance(mapping, dict):
+                    continue
+                for fname, rel in mapping.items():
+                    nm = Path(str(fname)).stem.strip()
+                    if not nm or nm.lower() in seen:
+                        continue
+                    seen.add(nm.lower())
+                    rel_s = str(rel or fname).lstrip("/")
+                    av_url = f"{base_url}/Content/{folder}/{rel_s}" if base_url else ""
+                    entries.append({
+                        "name": nm,
+                        "aliases": [],
+                        "avatar_url": av_url,
+                        "creator_kind": "jav_actor",
+                        "avatar_only": True,
+                    })
+            return entries
+
+        # Format 2: Stash performers export JSON (list or {"performers": [...]})
+        raw_list = (
+            data
+            if isinstance(data, list)
+            else ((data.get("creators") or data.get("performers") or []) if isinstance(data, dict) else [])
+        )
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            nm = str(item.get("name") or item.get("canonical_name") or "").strip()
+            if not nm:
+                continue
+            raw_al = item.get("aliases") or item.get("alias_list") or []
+            if isinstance(raw_al, str):
+                als = [a.strip() for a in re.split(r"[,，|;/]", raw_al) if a.strip()]
+            else:
+                als = [str(a).strip() for a in raw_al if str(a).strip()]
+            handles = item.get("handles") or []
+            sh = str(item.get("social_handle") or (handles[0] if handles else "") or "").strip()
+            if isinstance(handles, list):
+                for h in handles:
+                    hs = str(h).strip()
+                    if hs and hs not in als:
+                        als.append(hs)
+            entries.append({
+                "name": nm,
+                "aliases": als,
+                "social_handle": sh,
+                "platform": str(item.get("platform") or (item.get("platforms")[0] if isinstance(item.get("platforms"), list) and item.get("platforms") else "") or "").strip(),
+                "creator_kind": str(item.get("creator_kind") or "cn_selfie").strip(),
+                "avatar_url": str(item.get("avatar_url") or item.get("image") or "").strip(),
+                "bio": str(item.get("bio") or item.get("details") or "").strip()[:400],
+                "tags": [str(t).strip() for t in (item.get("tags") or []) if str(t).strip()][:12],
+            })
+        return entries
+
+    def import_pack_data(
+        self,
+        *,
+        pack_id: str,
+        name: str,
+        raw_text: str,
+        pack_format: str = "avera_v1",
+        source_url: str = "",
+        retroactive_claim: bool = True,
+    ) -> dict[str, Any]:
+        pid = re.sub(r"[^a-zA-Z0-9_-]+", "_", (pack_id or name or "pack").strip()).lower()[:48] or "pack"
+        entries = self._parse_pack_entries(raw_text, pack_format=pack_format, source_url=source_url)
+        now = utc_now_iso()
+        applied = 0
+        claimed_total = 0
+
+        with self.db.catalog_db() as cconn:
+            for e in entries:
+                nm = e["name"]
+                # For `gfriends` avatar_only entries, ONLY enrich existing actors (never bloat actors table with 10k unowned names!)
+                existing = cconn.execute(
+                    "SELECT id, aliases_json, avatar_path, bio_json, social_handle, platform, locked_fields_json, tags_json "
+                    "FROM actors WHERE lower(canonical_name) = lower(?)",
+                    (nm,),
+                ).fetchone()
+                if e.get("avatar_only") and not existing:
+                    continue
+                if existing:
+                    locks = set(_parse_json_list(existing["locked_fields_json"]))
+                    cur_al = _parse_aliases_json(existing["aliases_json"])
+                    new_al = cur_al if "aliases" in locks else list(dict.fromkeys([*cur_al, *(e.get("aliases") or [])]))
+                    new_av = str(existing["avatar_path"] or "")
+                    if "avatar_path" not in locks and not new_av and e.get("avatar_url"):
+                        new_av = e["avatar_url"]
+                    new_sh = str(existing["social_handle"] or "")
+                    if "social_handle" not in locks and not new_sh and e.get("social_handle"):
+                        new_sh = e["social_handle"]
+                    new_pl = str(existing["platform"] or "")
+                    if "platform" not in locks and not new_pl and e.get("platform"):
+                        new_pl = e["platform"]
+                    cur_tags = _parse_json_list(existing["tags_json"])
+                    new_tags = cur_tags if "tags" in locks else list(dict.fromkeys([*cur_tags, *(e.get("tags") or [])]))[:16]
+                    cconn.execute(
+                        "UPDATE actors SET aliases_json=?, avatar_path=?, social_handle=?, platform=?, tags_json=?, updated_at=? WHERE id=?",
+                        (
+                            json.dumps(new_al, ensure_ascii=False),
+                            new_av,
+                            new_sh,
+                            new_pl,
+                            json.dumps(new_tags, ensure_ascii=False),
+                            now,
+                            int(existing["id"]),
+                        ),
+                    )
+                    applied += 1
+                else:
+                    # Insert new creator from pack
+                    bio_j = json.dumps({"bio": e.get("bio") or ""}, ensure_ascii=False) if e.get("bio") else "{}"
+                    cconn.execute(
+                        "INSERT OR IGNORE INTO actors("
+                        "canonical_name, aliases_json, avatar_path, bio_json, creator_kind, social_handle, platform, "
+                        "auto_match_enabled, profile_source, tags_json, confidence, updated_at"
+                        ") VALUES(?,?,?,?,?,?,?,1,'pack',?,'high',?)",
+                        (
+                            nm,
+                            json.dumps(e.get("aliases") or [], ensure_ascii=False),
+                            e.get("avatar_url") or "",
+                            bio_j,
+                            e.get("creator_kind") or "cn_selfie",
+                            e.get("social_handle") or "",
+                            e.get("platform") or "",
+                            json.dumps(e.get("tags") or [], ensure_ascii=False),
+                            now,
+                        ),
+                    )
+                    applied += 1
+
+            cconn.execute(
+                "INSERT INTO creator_packs(pack_id, name, source_url, pack_format, entry_count, enabled, last_synced_at, created_at, updated_at) "
+                "VALUES(?,?,?,?,?,1,?,?,?) "
+                "ON CONFLICT(pack_id) DO UPDATE SET name=excluded.name, source_url=excluded.source_url, "
+                "pack_format=excluded.pack_format, entry_count=excluded.entry_count, last_synced_at=excluded.last_synced_at, updated_at=excluded.updated_at",
+                (pid, name or pid, source_url, pack_format, len(entries), now, now, now),
+            )
+
+        if retroactive_claim:
+            for e in entries:
+                if e.get("avatar_only"):
+                    continue
+                res = self.creators.create_or_update_creator(
+                    name=e["name"],
+                    creator_kind=e.get("creator_kind") or "cn_selfie",
+                    aliases=e.get("aliases") or [],
+                    social_handle=e.get("social_handle") or "",
+                    platform=e.get("platform") or "",
+                    retroactive_claim=True,
+                    profile_source="pack",
+                )
+                claimed_total += int(res.get("claimed_count") or 0)
+
+        return {
+            "ok": True,
+            "pack_id": pid,
+            "entries_parsed": len(entries),
+            "applied": applied,
+            "claimed_items": claimed_total,
+        }
+
+    def sync_remote_pack(self, pack_id: str) -> dict[str, Any]:
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT * FROM creator_packs WHERE pack_id = ?", (pack_id.strip(),)).fetchone()
+        if not row:
+            raise FileNotFoundError(f"词典包不存在：{pack_id}")
+        url = str(row["source_url"] or "").strip()
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("该词典包没有配置远程订阅链接，无法联网同步。")
+        kw: dict[str, Any] = {"timeout": 20.0, "follow_redirects": True, "headers": {"User-Agent": "AVera-CreatorPack/1.0"}}
+        if self._transport is not None:
+            kw["transport"] = self._transport
+        elif self.proxy_router is not None:
+            _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
+            if px:
+                kw["proxy"] = px
+        with httpx.Client(**kw) as hc:
+            resp = hc.get(url)
+        if resp.status_code != 200:
+            raise RuntimeError(f"同步词典包失败：HTTP {resp.status_code}")
+        return self.import_pack_data(
+            pack_id=str(row["pack_id"]),
+            name=str(row["name"]),
+            raw_text=resp.text,
+            pack_format=str(row["pack_format"] or "avera_v1"),
+            source_url=url,
+            retroactive_claim=True,
+        )
+
+
+class AutoCreatorBootstrapService:
+    """Zero-touch Non-JAV Metadata Enrichment + Auto-Creator Bootstrap + LLM Alias Normalization + YuNet Avatars."""
+
+    def __init__(
+        self,
+        db: DatabaseManager,
+        creators: CreatorHubService,
+        providers_cfg: MetadataProvidersConfigService,
+        assets_dir: Path,
+        *,
+        proxy_router: ProxyRouter | None = None,
+        llm_core: Any | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.db = db
+        self.creators = creators
+        self.providers_cfg = providers_cfg
+        self.assets_dir = Path(assets_dir)
+        self.proxy_router = proxy_router
+        self.llm_core = llm_core
+        self._transport = transport
+
+    def _build_clients(self) -> dict[str, Any]:
+        cfg = self.providers_cfg.get_raw_config()
+        stash_clients: list[StashBoxClient] = []
+        if cfg.get("stashdb_enabled") and cfg.get("stashdb_api_key"):
+            stash_clients.append(
+                StashBoxClient(
+                    cfg.get("stashdb_url") or STASHDB_DEFAULT_URL,
+                    cfg["stashdb_api_key"],
+                    source_name="stashdb",
+                    proxy_router=self.proxy_router,
+                    transport=self._transport,
+                )
+            )
+        if cfg.get("fansdb_enabled") and cfg.get("fansdb_api_key"):
+            stash_clients.append(
+                StashBoxClient(
+                    cfg.get("fansdb_url") or FANSDB_DEFAULT_URL,
+                    cfg["fansdb_api_key"],
+                    source_name="fansdb",
+                    proxy_router=self.proxy_router,
+                    transport=self._transport,
+                )
+            )
+        if cfg.get("custom_stashbox_url") and cfg.get("custom_stashbox_api_key"):
+            stash_clients.append(
+                StashBoxClient(
+                    cfg["custom_stashbox_url"],
+                    cfg["custom_stashbox_api_key"],
+                    source_name="stashbox_custom",
+                    proxy_router=self.proxy_router,
+                    transport=self._transport,
+                )
+            )
+        tpdb = (
+            ThePornDBClient(
+                cfg["tpdb_api_key"],
+                base_url=cfg.get("tpdb_url") or TPDB_DEFAULT_BASE_URL,
+                proxy_router=self.proxy_router,
+                transport=self._transport,
+            )
+            if (cfg.get("tpdb_enabled") and cfg.get("tpdb_api_key"))
+            else None
+        )
+        bgm = (
+            BangumiClient(
+                access_token=cfg.get("bangumi_token") or "",
+                proxy_router=self.proxy_router,
+                transport=self._transport,
+            )
+            if cfg.get("bangumi_enabled", True)
+            else None
+        )
+        dlsite = (
+            DLsiteClient(proxy_router=self.proxy_router, transport=self._transport)
+            if cfg.get("dlsite_enabled", True)
+            else None
+        )
+        return {"stash_clients": stash_clients, "tpdb": tpdb, "bgm": bgm, "dlsite": dlsite, "cfg": cfg}
+
+    def _upsert_enriched_performer(self, cconn: Any, perf: dict[str, Any], now: str) -> tuple[int, str]:
+        """Upsert an external performer profile while STRICTLY respecting `locked_fields_json`."""
+        name = str(perf.get("name") or "").strip()
+        if not name:
+            return 0, ""
+        src = str(perf.get("source") or "stashdb")
+        ext_id = str(perf.get("external_id") or "").strip()
+
+        # Look up by external_id first, then canonical_name (case-insensitive)
+        row = None
+        if ext_id:
+            for cand in cconn.execute("SELECT * FROM actors WHERE external_ids_json != '{}'").fetchall():
+                eids = _parse_json_dict(cand["external_ids_json"])
+                if str(eids.get(src) or "") == ext_id:
+                    row = cand
+                    break
+        if row is None:
+            row = cconn.execute(
+                "SELECT * FROM actors WHERE lower(canonical_name) = lower(?)",
+                (name,),
+            ).fetchone()
+
+        if row is not None:
+            aid = int(row["id"])
+            locks = set(_parse_json_list(row["locked_fields_json"]))
+            eids = _parse_json_dict(row["external_ids_json"])
+            if ext_id:
+                eids[src] = ext_id
+            cur_al = _parse_aliases_json(row["aliases_json"])
+            merged_al = cur_al if "aliases" in locks else list(dict.fromkeys([*cur_al, *(perf.get("aliases") or [])]))
+            new_av = str(row["avatar_path"] or "")
+            if "avatar_path" not in locks and perf.get("avatar_url"):
+                new_av = str(perf["avatar_url"])
+            new_gender = str(row["gender"] or "unknown")
+            if "gender" not in locks and perf.get("gender") in ("female", "male"):
+                new_gender = str(perf["gender"])
+            new_bd = str(row["birthday"] or "")
+            if "birthday" not in locks and perf.get("birthday"):
+                new_bd = str(perf["birthday"])
+            new_sh = str(row["social_handle"] or "")
+            if "social_handle" not in locks and perf.get("social_handle"):
+                new_sh = str(perf["social_handle"])
+            new_pl = str(row["platform"] or "")
+            if "platform" not in locks and perf.get("platform"):
+                new_pl = str(perf["platform"])
+            new_bio = str(row["bio_json"] or "{}")
+            if "bio" not in locks and perf.get("bio"):
+                new_bio = json.dumps({"bio": perf["bio"]}, ensure_ascii=False)
+            new_kind = str(row["creator_kind"] or "jav_actor")
+            if "creator_kind" not in locks and new_kind in ("jav_actor", "cn_selfie") and perf.get("creator_kind"):
+                new_kind = str(perf["creator_kind"])
+            cconn.execute(
+                "UPDATE actors SET aliases_json=?, avatar_path=?, gender=?, birthday=?, social_handle=?, platform=?, "
+                "bio_json=?, creator_kind=?, external_ids_json=?, profile_source=?, updated_at=? WHERE id=?",
+                (
+                    json.dumps(merged_al, ensure_ascii=False),
+                    new_av,
+                    new_gender,
+                    new_bd,
+                    new_sh,
+                    new_pl,
+                    new_bio,
+                    new_kind,
+                    json.dumps(eids, ensure_ascii=False),
+                    src if str(row["profile_source"] or "manual") in ("auto_extracted", "manual") else row["profile_source"],
+                    now,
+                    aid,
+                ),
+            )
+            return aid, str(row["canonical_name"])
+
+        eids = {src: ext_id} if ext_id else {}
+        bio_j = json.dumps({"bio": perf.get("bio") or ""}, ensure_ascii=False) if perf.get("bio") else "{}"
+        cur = cconn.execute(
+            "INSERT INTO actors("
+            "canonical_name, aliases_json, birthday, gender, avatar_path, bio_json, "
+            "creator_kind, social_handle, platform, auto_match_enabled, profile_source, external_ids_json, confidence, updated_at"
+            ") VALUES(?,?,?,?,?,?,?,?,?,1,?,?,'high',?)",
+            (
+                name,
+                json.dumps(perf.get("aliases") or [], ensure_ascii=False),
+                str(perf.get("birthday") or ""),
+                str(perf.get("gender") or "unknown"),
+                str(perf.get("avatar_url") or ""),
+                bio_j,
+                str(perf.get("creator_kind") or "western_performer"),
+                str(perf.get("social_handle") or ""),
+                str(perf.get("platform") or ""),
+                src,
+                json.dumps(eids, ensure_ascii=False),
+                now,
+            ),
+        )
+        return int(cur.lastrowid), name
+
+    def _merge_duplicate_item_by_external_id(self, cconn: Any, current_id: int, src: str, ext_scene_id: str, now: str) -> int | None:
+        """If another catalog_item already owns this StashDB/TPDB scene_id, merge current_id's sources into it!"""
+        if not ext_scene_id:
+            return None
+        for row in cconn.execute(
+            "SELECT id, external_ids_json FROM catalog_items WHERE id != ? AND external_ids_json != '{}'",
+            (current_id,),
+        ).fetchall():
+            eids = _parse_json_dict(row["external_ids_json"])
+            if str(eids.get(src) or "") == ext_scene_id:
+                winner_id = int(row["id"])
+                # Re-attach all physical sources to the existing canonical scene (zero duplicate cards!)
+                cconn.execute(
+                    "UPDATE OR IGNORE catalog_sources SET item_id = ?, updated_at = ? WHERE item_id = ?",
+                    (winner_id, now, current_id),
+                )
+                cconn.execute("DELETE FROM catalog_items WHERE id = ?", (current_id,))
+                return winner_id
+        return None
+
+    def enrich_item_non_jav(self, item_id: int) -> dict[str, Any]:
+        """Auto-enrich one non-JAV item via StashDB/FansDB/TPDB/Bangumi/DLsite/CN-Studio seed."""
+        clients = self._build_clients()
+        now = utc_now_iso()
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT * FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
+            if not row:
+                return {"ok": False, "reason": "not_found"}
+            ct = str(row["content_type"] or "jav").lower()
+            locks = set(_parse_json_list(row["locked_fields_json"]))
+            src_row = cconn.execute(
+                "SELECT file_path, oshash, duration_sec FROM catalog_sources WHERE item_id = ? ORDER BY id ASC LIMIT 1",
+                (item_id,),
+            ).fetchone()
+            oshash = str(src_row["oshash"] or "") if src_row else ""
+            dur = int(src_row["duration_sec"] or row["runtime_sec"] or 0) if src_row else int(row["runtime_sec"] or 0)
+            fpath = str(src_row["file_path"] or "") if src_row else ""
+            title = str(row["title"] or "")
+            number = str(row["number"] or "")
+            series_title = str(row["series_title"] or "")
+
+        # 1. CN Studio instant offline prefix enrichment (`MD-0234` -> `麻豆传媒`) + optional TPDB lookup
+        if ct == "cn":
+            code = extract_cn_code(number) or extract_cn_code(fpath)
+            offline_studio = resolve_cn_studio_by_code(code) if code else ""
+            scene: dict[str, Any] | None = None
+            if clients["tpdb"] and code:
+                hits = clients["tpdb"].search_jav(code, limit=3) or clients["tpdb"].search_scenes(code, limit=3)
+                if hits:
+                    scene = hits[0]
+            if scene or offline_studio:
+                with self.db.catalog_db() as cconn:
+                    updates: dict[str, Any] = {"has_metadata": 1, "updated_at": now}
+                    if offline_studio and "studio" not in locks:
+                        updates["studio"] = offline_studio
+                    if scene:
+                        if scene.get("title") and "title" not in locks:
+                            updates["title"] = scene["title"]
+                        if scene.get("plot") and "plot" not in locks:
+                            updates["plot"] = scene["plot"]
+                        if scene.get("studio") and "studio" not in locks and not offline_studio:
+                            updates["studio"] = scene["studio"]
+                        if scene.get("release_date") and "release_date" not in locks:
+                            updates["release_date"] = scene["release_date"]
+                        if scene.get("cover_url") and "poster" not in locks:
+                            updates["poster_path"] = scene["cover_url"]
+                        if scene.get("scene_id"):
+                            eids = _parse_json_dict(row["external_ids_json"])
+                            eids["tpdb"] = scene["scene_id"]
+                            updates["external_ids_json"] = json.dumps(eids, ensure_ascii=False)
+                        if scene.get("performers"):
+                            actor_names = []
+                            for p in scene["performers"]:
+                                aid, anm = self._upsert_enriched_performer(cconn, p, now)
+                                if aid:
+                                    cconn.execute("INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?,?)", (item_id, aid))
+                                    actor_names.append(anm)
+                            if actor_names and "actors" not in locks:
+                                updates["actors_json"] = json.dumps(actor_names, ensure_ascii=False)
+                    set_sql = ", ".join(f"{k}=?" for k in updates)
+                    cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), item_id))
+                return {"ok": True, "item_id": item_id, "provider": "tpdb" if scene else "cn_studio_seed"}
+            return {"ok": True, "item_id": item_id, "matched": False}
+
+        # 2. Anime -> Bangumi (zero API key!)
+        if ct == "anime" and clients["bgm"] is not None:
+            query_term = series_title or title
+            hits = clients["bgm"].search_anime(query_term, limit=3)
+            if hits:
+                h = hits[0]
+                with self.db.catalog_db() as cconn:
+                    eids = _parse_json_dict(row["external_ids_json"])
+                    eids["bangumi"] = h["external_id"]
+                    updates = {"has_metadata": 1, "external_ids_json": json.dumps(eids, ensure_ascii=False), "updated_at": now}
+                    if h.get("title") and "title" not in locks:
+                        ep_no = str(row["episode_no"] or "").strip()
+                        updates["title"] = f"{h['title']} {ep_no}".strip() if ep_no else h["title"]
+                    if h.get("original_title") and "original_title" not in locks:
+                        updates["original_title"] = h["original_title"]
+                    if h.get("plot") and "plot" not in locks:
+                        updates["plot"] = h["plot"]
+                    if h.get("release_date") and "release_date" not in locks:
+                        updates["release_date"] = h["release_date"]
+                    if h.get("cover_url") and "poster" not in locks:
+                        updates["poster_path"] = h["cover_url"]
+                    if h.get("tags") and "tags" not in locks:
+                        cur_t = _parse_json_list(row["tags_json"])
+                        updates["tags_json"] = json.dumps(list(dict.fromkeys([*cur_t, *h["tags"]]))[:20], ensure_ascii=False)
+                    set_sql = ", ".join(f"{k}=?" for k in updates)
+                    cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), item_id))
+                return {"ok": True, "item_id": item_id, "provider": "bangumi", "matched": True}
+
+        # 3. 3D / Comic / Custom ASMR -> DLsite (if RJ/VJ/BJ code present!)
+        dl_code = extract_dlsite_code(f"{number} {title} {fpath}")
+        if dl_code and clients["dlsite"] is not None:
+            work = clients["dlsite"].fetch_work(dl_code)
+            if work:
+                with self.db.catalog_db() as cconn:
+                    eids = _parse_json_dict(row["external_ids_json"])
+                    eids["dlsite"] = work["external_id"]
+                    updates = {"has_metadata": 1, "external_ids_json": json.dumps(eids, ensure_ascii=False), "updated_at": now}
+                    if work.get("title") and "title" not in locks:
+                        updates["title"] = work["title"]
+                    if work.get("plot") and "plot" not in locks:
+                        updates["plot"] = work["plot"]
+                    if work.get("studio") and "studio" not in locks:
+                        updates["studio"] = work["studio"]
+                    if work.get("release_date") and "release_date" not in locks:
+                        updates["release_date"] = work["release_date"]
+                    if work.get("cover_url") and "poster" not in locks:
+                        updates["poster_path"] = work["cover_url"]
+                    if work.get("tags") and "tags" not in locks:
+                        cur_t = _parse_json_list(row["tags_json"])
+                        updates["tags_json"] = json.dumps(list(dict.fromkeys([*cur_t, *work["tags"]]))[:20], ensure_ascii=False)
+                    if work.get("actors"):
+                        for anm in work["actors"]:
+                            aid, _ = self._upsert_enriched_performer(
+                                cconn,
+                                {"name": anm, "source": "dlsite", "creator_kind": "comic_creator"},
+                                now,
+                            )
+                            if aid:
+                                cconn.execute("INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?,?)", (item_id, aid))
+                        if "actors" not in locks:
+                            updates["actors_json"] = json.dumps(work["actors"], ensure_ascii=False)
+                    set_sql = ", ".join(f"{k}=?" for k in updates)
+                    cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), item_id))
+                return {"ok": True, "item_id": item_id, "provider": "dlsite", "matched": True}
+
+        # 4. Western & FansDB/OF/Selfie -> StashDB / FansDB / ThePornDB (OSHash fingerprint FIRST, then text!)
+        if ct in ("western", "cn_selfie"):
+            matched_scene: dict[str, Any] | None = None
+            for sc_cli in clients["stash_clients"]:
+                if oshash:
+                    fp_hits = sc_cli.find_scenes_by_fingerprints(oshash, duration_sec=dur)
+                    if fp_hits:
+                        matched_scene = fp_hits[0]
+                        break
+                if ct == "western" and title:
+                    tx_hits = sc_cli.search_scenes(title, limit=3)
+                    if tx_hits:
+                        matched_scene = tx_hits[0]
+                        break
+            if matched_scene is None and clients["tpdb"] is not None:
+                if oshash:
+                    t_hits = clients["tpdb"].search_scenes(oshash=oshash, limit=3)
+                    if t_hits:
+                        matched_scene = t_hits[0]
+                if matched_scene is None and ct == "western" and title:
+                    t_hits = clients["tpdb"].search_scenes(query=title, limit=3)
+                    if t_hits:
+                        matched_scene = t_hits[0]
+
+            if matched_scene:
+                src_name = matched_scene["source"]
+                scene_id = matched_scene["scene_id"]
+                with self.db.catalog_db() as cconn:
+                    # Metadata-level Western dedup: if another item already owns this scene_id, merge cleanly!
+                    merged_into = self._merge_duplicate_item_by_external_id(cconn, item_id, src_name, scene_id, now)
+                    target_id = merged_into or item_id
+                    trow = cconn.execute("SELECT locked_fields_json, external_ids_json, tags_json FROM catalog_items WHERE id = ?", (target_id,)).fetchone()
+                    tlocks = set(_parse_json_list(trow["locked_fields_json"])) if trow else set()
+                    eids = _parse_json_dict(trow["external_ids_json"]) if trow else {}
+                    eids[src_name] = scene_id
+                    updates = {"has_metadata": 1, "external_ids_json": json.dumps(eids, ensure_ascii=False), "updated_at": now}
+                    if matched_scene.get("title") and "title" not in tlocks:
+                        updates["title"] = matched_scene["title"]
+                    if matched_scene.get("plot") and "plot" not in tlocks:
+                        updates["plot"] = matched_scene["plot"]
+                    if matched_scene.get("studio") and "studio" not in tlocks:
+                        updates["studio"] = matched_scene["studio"]
+                    if matched_scene.get("release_date") and "release_date" not in tlocks:
+                        updates["release_date"] = matched_scene["release_date"]
+                    if matched_scene.get("cover_url") and "poster" not in tlocks:
+                        updates["poster_path"] = matched_scene["cover_url"]
+                    if matched_scene.get("tags") and "tags" not in tlocks:
+                        cur_t = _parse_json_list(trow["tags_json"]) if trow else []
+                        updates["tags_json"] = json.dumps(list(dict.fromkeys([*cur_t, *matched_scene["tags"]]))[:24], ensure_ascii=False)
+                    actor_names = []
+                    for p in matched_scene.get("performers") or []:
+                        aid, anm = self._upsert_enriched_performer(cconn, p, now)
+                        if aid:
+                            cconn.execute("INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?,?)", (target_id, aid))
+                            actor_names.append(anm)
+                    if actor_names and "actors" not in tlocks:
+                        updates["actors_json"] = json.dumps(actor_names, ensure_ascii=False)
+                    set_sql = ", ".join(f"{k}=?" for k in updates)
+                    cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), target_id))
+                return {
+                    "ok": True,
+                    "item_id": target_id,
+                    "merged_into": merged_into,
+                    "provider": src_name,
+                    "matched": True,
+                    "performers_linked": len(actor_names),
+                }
+
+        return {"ok": True, "item_id": item_id, "matched": False}
+
+    def enrich_creator(self, creator_id: int) -> dict[str, Any]:
+        """Query StashDB / FansDB / ThePornDB for one creator profile and enrich unlocked fields."""
+        clients = self._build_clients()
+        now = utc_now_iso()
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT * FROM actors WHERE id = ?", (creator_id,)).fetchone()
+            if not row:
+                raise FileNotFoundError(f"创作者不存在：#{creator_id}")
+            name = str(row["canonical_name"] or "").strip()
+            sh = str(row["social_handle"] or "").strip().lstrip("@")
+            search_terms = [t for t in dict.fromkeys([name, sh]) if t]
+
+        matched_perf: dict[str, Any] | None = None
+        for term in search_terms:
+            for sc in clients["stash_clients"]:
+                hits = sc.find_performers(term, per_page=5)
+                if hits:
+                    # Prefer exact name/alias match
+                    exact = next(
+                        (h for h in hits if h["name"].lower() == term.lower() or any(a.lower() == term.lower() for a in h.get("aliases") or [])),
+                        hits[0],
+                    )
+                    matched_perf = exact
+                    break
+            if matched_perf:
+                break
+            if clients["tpdb"] is not None:
+                hits = clients["tpdb"].search_performers(term, limit=5)
+                if hits:
+                    matched_perf = hits[0]
+                    break
+
+        if not matched_perf:
+            return {"ok": True, "creator_id": creator_id, "matched": False}
+
+        with self.db.catalog_db() as cconn:
+            # Force update on this specific creator_id respecting its locked_fields_json
+            row = cconn.execute("SELECT * FROM actors WHERE id = ?", (creator_id,)).fetchone()
+            locks = set(_parse_json_list(row["locked_fields_json"]))
+            eids = _parse_json_dict(row["external_ids_json"])
+            src = matched_perf["source"]
+            if matched_perf.get("external_id"):
+                eids[src] = matched_perf["external_id"]
+            cur_al = _parse_aliases_json(row["aliases_json"])
+            merged_al = cur_al if "aliases" in locks else list(dict.fromkeys([*cur_al, *(matched_perf.get("aliases") or [])]))
+            new_av = str(row["avatar_path"] or "")
+            if "avatar_path" not in locks and matched_perf.get("avatar_url"):
+                new_av = matched_perf["avatar_url"]
+            new_sh = str(row["social_handle"] or "")
+            if "social_handle" not in locks and matched_perf.get("social_handle"):
+                new_sh = matched_perf["social_handle"]
+            new_pl = str(row["platform"] or "")
+            if "platform" not in locks and matched_perf.get("platform"):
+                new_pl = matched_perf["platform"]
+            new_bio = str(row["bio_json"] or "{}")
+            if "bio" not in locks and matched_perf.get("bio"):
+                new_bio = json.dumps({"bio": matched_perf["bio"]}, ensure_ascii=False)
+            cconn.execute(
+                "UPDATE actors SET aliases_json=?, avatar_path=?, social_handle=?, platform=?, bio_json=?, "
+                "external_ids_json=?, profile_source=?, updated_at=? WHERE id=?",
+                (
+                    json.dumps(merged_al, ensure_ascii=False),
+                    new_av,
+                    new_sh,
+                    new_pl,
+                    new_bio,
+                    json.dumps(eids, ensure_ascii=False),
+                    src,
+                    now,
+                    creator_id,
+                ),
+            )
+        return {"ok": True, "creator_id": creator_id, "matched": True, "provider": src, "external_id": matched_perf.get("external_id")}
+
+    def auto_extract_creator_avatar(self, creator_id: int) -> dict[str, Any]:
+        """Auto-extract a 1:1 YuNet face portrait avatar from a creator's local non-cloud videos (STRICT cloud guard!)."""
+        with self.db.catalog_db() as cconn:
+            arow = cconn.execute("SELECT id, avatar_path, locked_fields_json FROM actors WHERE id = ?", (creator_id,)).fetchone()
+            if not arow:
+                return {"ok": False, "reason": "not_found"}
+            locks = set(_parse_json_list(arow["locked_fields_json"]))
+            if "avatar_path" in locks or str(arow["avatar_path"] or "").strip():
+                return {"ok": True, "skipped": "already_has_or_locked"}
+
+            # Find local non-cloud video sources for this creator
+            rows = cconn.execute(
+                "SELECT cs.file_path, cs.library_key, cs.duration_sec, vf.preview_frames_json "
+                "FROM item_actors ia "
+                "JOIN catalog_sources cs ON cs.item_id = ia.item_id "
+                "LEFT JOIN video_fingerprints vf ON vf.source_id = cs.id "
+                "WHERE ia.actor_id = ? AND cs.is_online = 1 AND cs.file_path != '' "
+                "ORDER BY cs.id DESC LIMIT 6",
+                (creator_id,),
+            ).fetchall()
+
+            lib_cloud_cache: dict[str, bool] = {}
+            cand_frames: list[Path] = []
+            tmp_dir = self.assets_dir / "vhash_previews"
+            for r in rows:
+                lk = str(r["library_key"] or "")
+                fp = Path(str(r["file_path"] or ""))
+                if fp.suffix.lower() == ".strm":
+                    continue
+                if lk not in lib_cloud_cache:
+                    lib_cloud_cache[lk] = is_library_cloud_mount(cconn, lk)
+                if lib_cloud_cache[lk]:
+                    continue  # HARD GUARD: NEVER read cloud-mount videos!
+                # Reuse existing skip-intro preview frames if already computed
+                pv_list = _parse_json_list(r["preview_frames_json"])
+                for p in pv_list:
+                    pp = Path(p)
+                    if pp.is_file():
+                        cand_frames.append(pp)
+                if len(cand_frames) < 4 and fp.is_file():
+                    gen = extract_skip_intro_previews(
+                        fp,
+                        tmp_dir,
+                        key_prefix=f"cr_{creator_id}_{fp.stem[:12]}",
+                        duration_sec=int(r["duration_sec"] or 0),
+                        count=4,
+                    )
+                    cand_frames.extend(Path(g) for g in gen)
+                if len(cand_frames) >= 6:
+                    break
+
+        if not cand_frames:
+            return {"ok": True, "skipped": "no_local_frames"}
+
+        out_av = self.assets_dir / "creator_avatars" / f"creator_avatar_{creator_id}.webp"
+        if not _extract_best_face_avatar(cand_frames[:8], out_av):
+            return {"ok": True, "skipped": "extract_failed"}
+
+        with self.db.catalog_db() as cconn:
+            cconn.execute(
+                "UPDATE actors SET avatar_path = ?, updated_at = ? WHERE id = ? AND avatar_path = ''",
+                (str(out_av), utc_now_iso(), creator_id),
+            )
+        return {"ok": True, "creator_id": creator_id, "avatar_path": str(out_av)}
+
+    def auto_bootstrap_creators(
+        self,
+        *,
+        run_external_enrich: bool = True,
+        run_llm_normalize: bool = True,
+        run_yunet_avatars: bool = True,
+        max_enrich_items: int = 30,
+    ) -> dict[str, Any]:
+        """Zero-Click Creator Bootstrap Pipeline:
+        1. Enrich un-enriched non-JAV items via StashDB / FansDB / TPDB / Bangumi / DLsite / CN seed.
+        2. Auto-promote high-confidence unclaimed creators (studios from AI comic-drama, @handles,
+           subfolders, recurring tokens >= 2 excluding `creator_blocklist`).
+        3. Optional LLM batch alias normalization (merges `XYHH` + `小樱花花` automatically!).
+        4. Auto-extract YuNet 1:1 face avatars for local creators missing avatars.
+        """
+        now = utc_now_iso()
+        enriched_items = 0
+        auto_created = 0
+        auto_claimed = 0
+        llm_merged = 0
+        llm_dropped = 0
+        avatars_extracted = 0
+
+        # Stage 1: External open-metadata enrichment for non-JAV items missing metadata
+        if run_external_enrich:
+            with self.db.catalog_db() as cconn:
+                cand_ids = [
+                    int(r["id"])
+                    for r in cconn.execute(
+                        "SELECT id FROM catalog_items "
+                        "WHERE content_type NOT IN ('jav', 'fc2', 'clip') AND (has_metadata = 0 OR external_ids_json = '{}') "
+                        "ORDER BY updated_at DESC LIMIT ?",
+                        (max(1, min(100, int(max_enrich_items))),),
+                    ).fetchall()
+                ]
+            for iid in cand_ids:
+                res = self.enrich_item_non_jav(iid)
+                if res.get("matched") or res.get("provider"):
+                    enriched_items += 1
+
+        # Stage 2: High-confidence auto-promotion (AI comic-drama studios + cold-start recurring tokens >= 2)
+        with self.db.catalog_db() as cconn:
+            blocked = {
+                str(r["token_norm"]).strip().lower()
+                for r in cconn.execute("SELECT token_norm FROM creator_blocklist").fetchall()
+            }
+            # Extract studios from comic_3d filenames (`【玄机3D工作室】...`)
+            studio_items: dict[str, list[int]] = defaultdict(list)
+            for r in cconn.execute(
+                "SELECT ci.id, cs.file_path FROM catalog_items ci "
+                "JOIN catalog_sources cs ON cs.item_id = ci.id "
+                "WHERE ci.content_type IN ('comic_3d', 'anime') AND cs.file_path != ''"
+            ).fetchall():
+                epd = parse_episode_details(str(r["file_path"]), str(Path(str(r["file_path"])).parent))
+                st = str(epd.get("detected_studio") or "").strip()
+                if st and st.lower() not in blocked and st.lower() not in _CLUSTER_STOPWORDS:
+                    studio_items[st].append(int(r["id"]))
+
+        for st_name, iids in studio_items.items():
+            res = self.creators.create_or_update_creator(
+                name=st_name,
+                creator_kind="comic_creator",
+                retroactive_claim=False,
+                explicit_item_ids=sorted(set(iids)),
+                profile_source="auto_extracted",
+            )
+            if res.get("created"):
+                auto_created += 1
+            auto_claimed += int(res.get("claimed_count") or 0)
+
+        # Promote recurring unclaimed creator tokens (>= 2 items) automatically!
+        sugs = self.creators.suggest_unclaimed_creators(min_count=2, limit=30)
+        for s in sugs:
+            nm = str(s.get("name") or "").strip()
+            if not nm or nm.lower() in blocked:
+                continue
+            res = self.creators.create_or_update_creator(
+                name=nm,
+                creator_kind=str(s.get("creator_kind") or "cn_selfie"),
+                aliases=s.get("aliases") or [],
+                social_handle=str(s.get("social_handle") or ""),
+                retroactive_claim=True,
+                explicit_item_ids=s.get("item_ids") or [],
+                profile_source="auto_extracted",
+            )
+            if res.get("created"):
+                auto_created += 1
+            auto_claimed += int(res.get("claimed_count") or 0)
+
+        # Stage 3: Optional LLM batch alias normalization (tiny token cost, strictly budget/breaker-guarded)
+        if run_llm_normalize and self.llm_core is not None:
+            lres = self.normalize_creators_with_llm()
+            llm_merged = int(lres.get("merged") or 0)
+            llm_dropped = int(lres.get("dropped") or 0)
+
+        # Stage 4: Auto YuNet 1:1 face avatar extraction for local creators still lacking an avatar
+        if run_yunet_avatars and self.providers_cfg.get_raw_config().get("auto_yunet_avatar", True):
+            with self.db.catalog_db() as cconn:
+                no_av_ids = [
+                    int(r["id"])
+                    for r in cconn.execute(
+                        "SELECT id FROM actors WHERE creator_kind != 'jav_actor' AND avatar_path = '' LIMIT 40"
+                    ).fetchall()
+                ]
+            for cid in no_av_ids:
+                ares = self.auto_extract_creator_avatar(cid)
+                if ares.get("avatar_path"):
+                    avatars_extracted += 1
+
+        return {
+            "ok": True,
+            "enriched_items": enriched_items,
+            "auto_created_creators": auto_created,
+            "auto_claimed_items": auto_claimed,
+            "llm_merged": llm_merged,
+            "llm_dropped_noise": llm_dropped,
+            "avatars_extracted": avatars_extracted,
+            "ran_at": now,
+        }
+
+    def normalize_creators_with_llm(self, *, max_creators: int = 30) -> dict[str, Any]:
+        """Single low-cost LLM call to merge split aliases (e.g. `XYHH` + `小樱花花`) & drop garbage tokens."""
+        if self.llm_core is None:
+            return {"ok": True, "skipped": "no_llm"}
+        with self.db.catalog_db() as cconn:
+            rows = [
+                dict(r)
+                for r in cconn.execute(
+                    "SELECT id, canonical_name, aliases_json, social_handle, profile_source, locked_fields_json "
+                    "FROM actors WHERE creator_kind != 'jav_actor' AND profile_source = 'auto_extracted' "
+                    "ORDER BY id DESC LIMIT ?",
+                    (max(2, min(50, int(max_creators))),),
+                ).fetchall()
+            ]
+        if len(rows) < 2:
+            return {"ok": True, "merged": 0, "dropped": 0}
+
+        # Exclude manually locked creators from destructive drops
+        summary_lines = []
+        by_name: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            nm = str(r["canonical_name"])
+            by_name[nm.lower()] = r
+            als = _parse_aliases_json(r["aliases_json"])
+            summary_lines.append(f"- {nm} (handle={r['social_handle'] or 'none'}, aliases={als})")
+
+        sys_prompt = (
+            "You are a media catalog entity normalizer. Given a list of auto-extracted creator names from UGC/selfie videos, "
+            "return ONLY valid JSON: {\"merges\": [{\"keep\": \"CanonicalName\", \"merge\": [\"Alias1\", \"Alias2\"]}], "
+            "\"drop_noise\": [\"NotACreatorWord\"]}. Only merge names that clearly refer to the SAME person "
+            "(e.g. abbreviation/pinyin/handle like XYHH & 小樱花花 & @xyhh). Put generic words (resolution, site ads, clothes) in drop_noise."
+        )
+        user_prompt = "Creators:\n" + "\n".join(summary_lines)
+        try:
+            res = self.llm_core.chat_complete(sys_prompt, user_prompt, pool="backfill", temperature=0.1, max_tokens=600)
+            txt = str((res or {}).get("text") or "").strip()
+            m_json = re.search(r"\{[\s\S]*\}", txt)
+            if not m_json:
+                return {"ok": True, "merged": 0, "dropped": 0}
+            plan = json.loads(m_json.group(0))
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "merged": 0, "dropped": 0}
+
+        merged_n = 0
+        dropped_n = 0
+        for grp in plan.get("merges") or []:
+            if not isinstance(grp, dict):
+                continue
+            keep_row = by_name.get(str(grp.get("keep") or "").strip().lower())
+            if not keep_row:
+                continue
+            m_ids = []
+            for alias_nm in grp.get("merge") or []:
+                ar = by_name.get(str(alias_nm or "").strip().lower())
+                if ar and int(ar["id"]) != int(keep_row["id"]):
+                    m_ids.append(int(ar["id"]))
+            if m_ids:
+                self.creators.merge_creators(int(keep_row["id"]), m_ids)
+                merged_n += len(m_ids)
+
+        for noise_nm in plan.get("drop_noise") or []:
+            nr = by_name.get(str(noise_nm or "").strip().lower())
+            if nr and not _parse_json_list(nr["locked_fields_json"]):
+                self.creators.dismiss_creator_and_block(int(nr["id"]))
+                dropped_n += 1
+
+        return {"ok": True, "merged": merged_n, "dropped": dropped_n}

@@ -423,6 +423,10 @@ class CreatorHubService:
                 "total_duration_sec": tot_dur,
                 "open_duplicates": dup_hits,
                 "bio": _parse_bio_text(a.get("bio_json")),
+                "profile_source": str(a.get("profile_source") or "manual"),
+                "locked_fields": _parse_aliases_json(a.get("locked_fields_json")),
+                "tags": _parse_aliases_json(a.get("tags_json")),
+                "external_ids": json.loads(str(a.get("external_ids_json") or "{}")) if a.get("external_ids_json") else {},
             })
 
         if sort == "name":
@@ -500,6 +504,10 @@ class CreatorHubService:
                 "avatar_url": self._pub_url(str(row["avatar_path"] or "")) or (works[0]["poster"] if works else ""),
                 "item_count": len(works),
                 "open_duplicates": open_dups,
+                "profile_source": str(row["profile_source"] or "manual") if "profile_source" in row.keys() else "manual",
+                "locked_fields": _parse_aliases_json(row["locked_fields_json"]) if "locked_fields_json" in row.keys() else [],
+                "tags": _parse_aliases_json(row["tags_json"]) if "tags_json" in row.keys() else [],
+                "external_ids": json.loads(str(row["external_ids_json"] or "{}")) if "external_ids_json" in row.keys() and row["external_ids_json"] else {},
             },
             "works": works,
         }
@@ -554,6 +562,7 @@ class CreatorHubService:
         auto_match_enabled: bool = True,
         retroactive_claim: bool = True,
         explicit_item_ids: list[int] | None = None,
+        profile_source: str = "manual",
     ) -> dict[str, Any]:
         """Create/update a Creator profile with alias pool and immediately claim matching works."""
         cname = (name or "").strip()
@@ -572,24 +581,33 @@ class CreatorHubService:
                 clean_aliases.append(as_)
 
         claimed_ids: set[int] = set()
+        was_created = False
         with self.db.catalog_db() as cconn:
             existing = cconn.execute(
-                "SELECT id, aliases_json, bio_json FROM actors WHERE canonical_name = ?",
+                "SELECT id, aliases_json, bio_json, locked_fields_json, social_handle, platform "
+                "FROM actors WHERE lower(canonical_name) = lower(?)",
                 (cname,),
             ).fetchone()
             bio_val = json.dumps({"bio": bio.strip()}, ensure_ascii=False) if bio.strip() else "{}"
             if existing:
                 actor_id = int(existing["id"])
-                merged_al = list(dict.fromkeys([*_parse_aliases_json(existing["aliases_json"]), *clean_aliases]))
-                final_bio = bio_val if bio.strip() else str(existing["bio_json"] or "{}")
+                locks = set(_parse_aliases_json(existing["locked_fields_json"]))
+                merged_al = (
+                    _parse_aliases_json(existing["aliases_json"])
+                    if ("aliases" in locks and profile_source != "manual")
+                    else list(dict.fromkeys([*_parse_aliases_json(existing["aliases_json"]), *clean_aliases]))
+                )
+                final_bio = str(existing["bio_json"] or "{}") if ("bio" in locks and profile_source != "manual") else (bio_val if bio.strip() else str(existing["bio_json"] or "{}"))
+                final_sh = str(existing["social_handle"] or "") if ("social_handle" in locks and profile_source != "manual") else (sh or str(existing["social_handle"] or ""))
+                final_pl = str(existing["platform"] or "") if ("platform" in locks and profile_source != "manual") else (platform.strip() or str(existing["platform"] or ""))
                 cconn.execute(
                     "UPDATE actors SET aliases_json = ?, creator_kind = ?, social_handle = ?, platform = ?, "
                     "bio_json = ?, auto_match_enabled = ?, updated_at = ? WHERE id = ?",
                     (
                         json.dumps(merged_al, ensure_ascii=False),
                         ckind,
-                        sh,
-                        platform.strip(),
+                        final_sh,
+                        final_pl,
                         final_bio,
                         1 if auto_match_enabled else 0,
                         now,
@@ -598,9 +616,10 @@ class CreatorHubService:
                 )
                 clean_aliases = merged_al
             else:
+                was_created = True
                 cur = cconn.execute(
-                    "INSERT INTO actors(canonical_name, aliases_json, creator_kind, social_handle, platform, bio_json, auto_match_enabled, updated_at) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
+                    "INSERT INTO actors(canonical_name, aliases_json, creator_kind, social_handle, platform, bio_json, auto_match_enabled, profile_source, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
                     (
                         cname,
                         json.dumps(clean_aliases, ensure_ascii=False),
@@ -609,6 +628,7 @@ class CreatorHubService:
                         platform.strip(),
                         bio_val,
                         1 if auto_match_enabled else 0,
+                        (profile_source or "manual").strip(),
                         now,
                     ),
                 )
@@ -650,6 +670,7 @@ class CreatorHubService:
 
         return {
             "ok": True,
+            "created": was_created,
             "creator_id": actor_id,
             "name": cname,
             "creator_kind": ckind,
@@ -658,6 +679,210 @@ class CreatorHubService:
             "claimed_count": len(claimed_ids),
             "claimed_item_ids": sorted(claimed_ids),
         }
+
+    def update_creator_with_lock(
+        self,
+        creator_id: int,
+        *,
+        name: str | None = None,
+        aliases: list[str] | None = None,
+        social_handle: str | None = None,
+        platform: str | None = None,
+        bio: str | None = None,
+        avatar_path: str | None = None,
+        creator_kind: str | None = None,
+        tags: list[str] | None = None,
+        auto_match_enabled: bool | None = None,
+        retroactive_claim: bool = True,
+    ) -> dict[str, Any]:
+        """Inline user override: updates edited fields AND permanently locks them in `locked_fields_json`."""
+        now = utc_now_iso()
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT * FROM actors WHERE id = ?", (creator_id,)).fetchone()
+            if not row:
+                raise FileNotFoundError(f"创作者不存在：#{creator_id}")
+            locks = set(_parse_aliases_json(row["locked_fields_json"]))
+            updates: dict[str, Any] = {"updated_at": now}
+            old_name = str(row["canonical_name"])
+            new_name = old_name
+
+            if name is not None and name.strip() and name.strip() != old_name:
+                new_name = name.strip()
+                updates["canonical_name"] = new_name
+                locks.add("canonical_name")
+                # Keep old name as alias so existing filenames still match!
+                cur_al = _parse_aliases_json(row["aliases_json"])
+                if old_name not in cur_al:
+                    cur_al.append(old_name)
+                if aliases is None:
+                    updates["aliases_json"] = json.dumps(cur_al, ensure_ascii=False)
+                # Update actors_json on linked catalog_items
+                for it_row in cconn.execute(
+                    "SELECT ci.id, ci.actors_json FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id WHERE ia.actor_id = ?",
+                    (creator_id,),
+                ).fetchall():
+                    arr = json.loads(it_row["actors_json"] or "[]")
+                    arr = [new_name if x == old_name else x for x in arr]
+                    cconn.execute("UPDATE catalog_items SET actors_json = ? WHERE id = ?", (json.dumps(list(dict.fromkeys(arr)), ensure_ascii=False), int(it_row["id"])))
+
+            if aliases is not None:
+                clean_al = [str(a).strip() for a in aliases if str(a).strip() and str(a).strip().lower() != new_name.lower()]
+                updates["aliases_json"] = json.dumps(list(dict.fromkeys(clean_al)), ensure_ascii=False)
+                locks.add("aliases")
+            if social_handle is not None:
+                sh = social_handle.strip()
+                if sh and not sh.startswith("@") and re.match(r"^[a-zA-Z0-9_]{2,32}$", sh):
+                    sh = f"@{sh}"
+                updates["social_handle"] = sh
+                locks.add("social_handle")
+            if platform is not None:
+                updates["platform"] = platform.strip()
+                locks.add("platform")
+            if bio is not None:
+                updates["bio_json"] = json.dumps({"bio": bio.strip()}, ensure_ascii=False)
+                locks.add("bio")
+            if avatar_path is not None:
+                updates["avatar_path"] = avatar_path.strip()
+                locks.add("avatar_path")
+            if creator_kind is not None and creator_kind in VALID_CREATOR_KINDS:
+                updates["creator_kind"] = creator_kind
+                locks.add("creator_kind")
+            if tags is not None:
+                clean_t = [str(t).strip() for t in tags if str(t).strip()][:20]
+                updates["tags_json"] = json.dumps(list(dict.fromkeys(clean_t)), ensure_ascii=False)
+                locks.add("tags")
+            if auto_match_enabled is not None:
+                updates["auto_match_enabled"] = 1 if auto_match_enabled else 0
+
+            updates["locked_fields_json"] = json.dumps(sorted(locks), ensure_ascii=False)
+            set_sql = ", ".join(f"{k} = ?" for k in updates)
+            cconn.execute(f"UPDATE actors SET {set_sql} WHERE id = ?", (*updates.values(), creator_id))
+
+        claimed = 0
+        if retroactive_claim and (aliases is not None or name is not None or social_handle is not None):
+            det = self.get_creator_detail(creator_id)["creator"]
+            res = self.create_or_update_creator(
+                name=det["name"],
+                creator_kind=det["creator_kind"],
+                aliases=det["aliases"],
+                social_handle=det["social_handle"],
+                platform=det["platform"],
+                retroactive_claim=True,
+                profile_source="manual",
+            )
+            claimed = int(res.get("claimed_count") or 0)
+
+        return {"ok": True, "creator_id": creator_id, "locked_fields": sorted(locks), "claimed_count": claimed}
+
+    def merge_creators(self, keep_id: int, merge_ids: list[int]) -> dict[str, Any]:
+        """Losslessly merge split creator profiles (`merge_ids`) into `keep_id` and lock merged aliases."""
+        mids = [int(x) for x in (merge_ids or []) if int(x) != int(keep_id)]
+        if not mids:
+            return {"ok": True, "keep_id": keep_id, "merged": 0}
+        now = utc_now_iso()
+        with self.db.catalog_db() as cconn:
+            keep = cconn.execute("SELECT * FROM actors WHERE id = ?", (keep_id,)).fetchone()
+            if not keep:
+                raise FileNotFoundError(f"目标创作者不存在：#{keep_id}")
+            keep_name = str(keep["canonical_name"])
+            all_aliases = _parse_aliases_json(keep["aliases_json"])
+            all_tags = _parse_aliases_json(keep["tags_json"])
+            all_locks = set(_parse_aliases_json(keep["locked_fields_json"]))
+            all_eids = json.loads(str(keep["external_ids_json"] or "{}")) if keep["external_ids_json"] else {}
+            keep_avatar = str(keep["avatar_path"] or "")
+            keep_handle = str(keep["social_handle"] or "")
+            keep_plat = str(keep["platform"] or "")
+            old_names: set[str] = set()
+            merged_count = 0
+
+            for mid in mids:
+                mrow = cconn.execute("SELECT * FROM actors WHERE id = ?", (mid,)).fetchone()
+                if not mrow:
+                    continue
+                merged_count += 1
+                mnm = str(mrow["canonical_name"]).strip()
+                if mnm and mnm.lower() != keep_name.lower():
+                    old_names.add(mnm)
+                    all_aliases.append(mnm)
+                for al in _parse_aliases_json(mrow["aliases_json"]):
+                    if al.lower() != keep_name.lower():
+                        all_aliases.append(al)
+                msh = str(mrow["social_handle"] or "").strip()
+                if msh:
+                    if not keep_handle:
+                        keep_handle = msh
+                    elif msh.lower() != keep_handle.lower():
+                        all_aliases.append(msh)
+                if not keep_plat and mrow["platform"]:
+                    keep_plat = str(mrow["platform"])
+                if not keep_avatar and mrow["avatar_path"]:
+                    keep_avatar = str(mrow["avatar_path"])
+                all_tags.extend(_parse_aliases_json(mrow["tags_json"]))
+                if mrow["external_ids_json"]:
+                    for k, v in (json.loads(mrow["external_ids_json"]) or {}).items():
+                        all_eids.setdefault(k, v)
+                # Re-link all item_actors to keep_id
+                item_ids = [
+                    int(r["item_id"])
+                    for r in cconn.execute("SELECT item_id FROM item_actors WHERE actor_id = ?", (mid,)).fetchall()
+                ]
+                for iid in item_ids:
+                    cconn.execute("INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?,?)", (iid, keep_id))
+                    irow = cconn.execute("SELECT actors_json FROM catalog_items WHERE id = ?", (iid,)).fetchone()
+                    if irow:
+                        arr = [keep_name if x in old_names else x for x in json.loads(irow["actors_json"] or "[]")]
+                        if keep_name not in arr:
+                            arr.append(keep_name)
+                        cconn.execute(
+                            "UPDATE catalog_items SET actors_json = ?, updated_at = ? WHERE id = ?",
+                            (json.dumps(list(dict.fromkeys(arr)), ensure_ascii=False), now, iid),
+                        )
+                cconn.execute("DELETE FROM actors WHERE id = ?", (mid,))
+
+            all_locks.add("aliases")
+            cconn.execute(
+                "UPDATE actors SET aliases_json=?, avatar_path=?, social_handle=?, platform=?, "
+                "tags_json=?, external_ids_json=?, locked_fields_json=?, updated_at=? WHERE id=?",
+                (
+                    json.dumps(list(dict.fromkeys(all_aliases)), ensure_ascii=False),
+                    keep_avatar,
+                    keep_handle,
+                    keep_plat,
+                    json.dumps(list(dict.fromkeys(all_tags))[:20], ensure_ascii=False),
+                    json.dumps(all_eids, ensure_ascii=False),
+                    json.dumps(sorted(all_locks), ensure_ascii=False),
+                    now,
+                    keep_id,
+                ),
+            )
+        return {"ok": True, "keep_id": keep_id, "keep_name": keep_name, "merged": merged_count, "aliases": list(dict.fromkeys(all_aliases))}
+
+    def dismiss_creator_and_block(self, creator_id: int) -> dict[str, Any]:
+        """Delete a bogus auto-extracted creator card and permanently block its name in `creator_blocklist`."""
+        now = utc_now_iso()
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT id, canonical_name, aliases_json FROM actors WHERE id = ?", (creator_id,)).fetchone()
+            if not row:
+                raise FileNotFoundError(f"创作者不存在：#{creator_id}")
+            cname = str(row["canonical_name"]).strip()
+            blocked_tokens = [cname.lower()]
+            for al in _parse_aliases_json(row["aliases_json"]):
+                if al.strip():
+                    blocked_tokens.append(al.strip().lower())
+            for tok in set(blocked_tokens):
+                cconn.execute(
+                    "INSERT OR IGNORE INTO creator_blocklist(token_norm, reason, created_at) VALUES(?,?,?)",
+                    (tok, "user_dismissed", now),
+                )
+            # Remove actor name from linked catalog_items.actors_json
+            for it_row in cconn.execute(
+                "SELECT ci.id, ci.actors_json FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id WHERE ia.actor_id = ?",
+                (creator_id,),
+            ).fetchall():
+                arr = [x for x in json.loads(it_row["actors_json"] or "[]") if x != cname]
+                cconn.execute("UPDATE catalog_items SET actors_json = ? WHERE id = ?", (json.dumps(arr, ensure_ascii=False), int(it_row["id"])))
+            cconn.execute("DELETE FROM actors WHERE id = ?", (creator_id,))
+        return {"ok": True, "dismissed_id": creator_id, "blocked_name": cname}
 
     def suggest_unclaimed_creators(
         self,
@@ -680,6 +905,8 @@ class CreatorHubService:
                     known_names.add(sh_r.lstrip("@"))
                 for al in _parse_aliases_json(r["aliases_json"]):
                     known_names.add(al.lower())
+            for br in cconn.execute("SELECT token_norm FROM creator_blocklist").fetchall():
+                known_names.add(str(br["token_norm"] or "").strip().lower())
             claimed_item_ids = {
                 int(r["item_id"]) for r in cconn.execute("SELECT DISTINCT item_id FROM item_actors").fetchall()
             }

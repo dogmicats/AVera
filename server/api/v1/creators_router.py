@@ -56,6 +56,58 @@ class DedupResolvePayload(BaseModel):
     confirmed: bool = False
 
 
+class CreatorPatchPayload(BaseModel):
+    name: str | None = None
+    aliases: list[str] | None = None
+    social_handle: str | None = None
+    platform: str | None = None
+    bio: str | None = None
+    avatar_path: str | None = None
+    creator_kind: str | None = None
+    tags: list[str] | None = None
+    auto_match_enabled: bool | None = None
+    retroactive_claim: bool = True
+
+
+class CreatorMergePayload(BaseModel):
+    merge_ids: list[int] = Field(..., min_length=1)
+
+
+class AutoBootstrapPayload(BaseModel):
+    run_external_enrich: bool = True
+    run_llm_normalize: bool = True
+    run_yunet_avatars: bool = True
+    max_enrich_items: int = Field(default=30, ge=1, le=100)
+
+
+class MetadataProvidersPatchPayload(BaseModel):
+    stashdb_enabled: bool | None = None
+    stashdb_url: str | None = None
+    stashdb_api_key: str | None = None
+    fansdb_enabled: bool | None = None
+    fansdb_url: str | None = None
+    fansdb_api_key: str | None = None
+    custom_stashbox_url: str | None = None
+    custom_stashbox_api_key: str | None = None
+    tpdb_enabled: bool | None = None
+    tpdb_url: str | None = None
+    tpdb_api_key: str | None = None
+    bangumi_enabled: bool | None = None
+    bangumi_token: str | None = None
+    dlsite_enabled: bool | None = None
+    auto_bootstrap_creators: bool | None = None
+    auto_yunet_avatar: bool | None = None
+
+
+class CreatorPackImportPayload(BaseModel):
+    pack_id: str = ""
+    name: str = Field(..., min_length=1, max_length=80)
+    pack_format: str = Field(default="avera_v1", pattern="^(avera_v1|stash_json|gfriends|csv)$")
+    source_url: str = ""
+    raw_text: str = ""
+    retroactive_claim: bool = True
+
+
 def build_creators_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1-creators-dedup"])
 
@@ -156,6 +208,189 @@ def build_creators_router() -> APIRouter:
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.patch("/creators/{creator_id}")
+    def patch_creator_with_lock(
+        creator_id: int,
+        payload: CreatorPatchPayload,
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Inline user override: updates creator fields AND permanently locks them against auto-overwrite."""
+        try:
+            res = ctx.creators.update_creator_with_lock(
+                creator_id,
+                name=payload.name,
+                aliases=payload.aliases,
+                social_handle=payload.social_handle,
+                platform=payload.platform,
+                bio=payload.bio,
+                avatar_path=payload.avatar_path,
+                creator_kind=payload.creator_kind,
+                tags=payload.tags,
+                auto_match_enabled=payload.auto_match_enabled,
+                retroactive_claim=payload.retroactive_claim,
+            )
+            return res
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/creators/{creator_id}/merge")
+    def merge_creators_api(
+        creator_id: int,
+        payload: CreatorMergePayload,
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            res = ctx.creators.merge_creators(creator_id, payload.merge_ids)
+            try:
+                ctx.smart_groups.recompute_all(user_id=principal.user_id)
+            except Exception:
+                pass
+            return res
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/creators/{creator_id}/dismiss")
+    def dismiss_creator_api(
+        creator_id: int,
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Delete a bogus auto-extracted creator card and permanently block it in `creator_blocklist`."""
+        try:
+            return ctx.creators.dismiss_creator_and_block(creator_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/creators/{creator_id}/enrich")
+    def enrich_single_creator_api(
+        creator_id: int,
+        _principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            res = ctx.creator_enrichment.enrich_creator(creator_id)
+            if not res.get("matched"):
+                av = ctx.creator_enrichment.auto_extract_creator_avatar(creator_id)
+                res["avatar_fallback"] = av
+            return res
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/creators/auto-bootstrap")
+    def auto_bootstrap_creators_api(
+        payload: AutoBootstrapPayload | None = None,
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Zero-Touch Auto-Bootstrap: enrich non-JAV items + auto-create creators + optional LLM alias merge + YuNet avatars."""
+        body = payload or AutoBootstrapPayload()
+        res = ctx.creator_enrichment.auto_bootstrap_creators(
+            run_external_enrich=body.run_external_enrich,
+            run_llm_normalize=body.run_llm_normalize,
+            run_yunet_avatars=body.run_yunet_avatars,
+            max_enrich_items=body.max_enrich_items,
+        )
+        try:
+            ctx.smart_groups.recompute_all(user_id=principal.user_id)
+        except Exception:
+            pass
+        return res
+
+    # --- Open Non-JAV Metadata Providers Config & Community Creator Packs ---
+
+    @router.get("/metadata/providers")
+    def get_metadata_providers_config(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, "config": ctx.metadata_providers_cfg.get_public_config()}
+
+    @router.put("/metadata/providers")
+    def update_metadata_providers_config(
+        payload: MetadataProvidersPatchPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        patch = {k: v for k, v in payload.model_dump().items() if v is not None}
+        cfg = ctx.metadata_providers_cfg.update_config(patch)
+        return {"ok": True, "config": cfg}
+
+    @router.get("/metadata/creator-packs")
+    def list_creator_packs(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        items = ctx.creator_packs.list_packs()
+        return {"ok": True, "items": items, "total": len(items)}
+
+    @router.post("/metadata/creator-packs")
+    def import_or_subscribe_creator_pack(
+        payload: CreatorPackImportPayload,
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            if payload.raw_text.strip():
+                res = ctx.creator_packs.import_pack_data(
+                    pack_id=payload.pack_id or payload.name,
+                    name=payload.name,
+                    raw_text=payload.raw_text,
+                    pack_format=payload.pack_format,
+                    source_url=payload.source_url,
+                    retroactive_claim=payload.retroactive_claim,
+                )
+            elif payload.source_url.strip():
+                # Register then sync immediately
+                pid = (payload.pack_id or payload.name).strip()
+                res = ctx.creator_packs.import_pack_data(
+                    pack_id=pid,
+                    name=payload.name,
+                    raw_text="[]" if payload.pack_format != "csv" else "name,aliases\n",
+                    pack_format=payload.pack_format,
+                    source_url=payload.source_url.strip(),
+                    retroactive_claim=False,
+                )
+                res = ctx.creator_packs.sync_remote_pack(res["pack_id"])
+            else:
+                raise ValueError("请提供词典 JSON/CSV 文本或远程订阅链接。")
+            try:
+                ctx.smart_groups.recompute_all(user_id=principal.user_id)
+            except Exception:
+                pass
+            return res
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/metadata/creator-packs/{pack_id}/sync")
+    def sync_creator_pack_api(
+        pack_id: str,
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            res = ctx.creator_packs.sync_remote_pack(pack_id)
+            try:
+                ctx.smart_groups.recompute_all(user_id=principal.user_id)
+            except Exception:
+                pass
+            return res
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/metadata/creator-packs/{pack_id}")
+    def delete_creator_pack_api(
+        pack_id: str,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.creator_packs.delete_pack(pack_id)
 
     # --- Local Perceptual Video Dedup (抗重编码 / 广告片头 / 单集撞合集) ---
 

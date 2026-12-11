@@ -14,6 +14,7 @@ from server.db.schema import (
     CATALOG_MIGRATIONS,
     CATALOG_SCHEMA_V3_COLUMNS,
     CATALOG_SCHEMA_V4_COLUMNS,
+    CATALOG_SCHEMA_V5_COLUMNS,
     USER_MIGRATIONS,
     USER_SCHEMA_V6_COLUMNS,
 )
@@ -200,6 +201,8 @@ class DatabaseManager:
                     self._ensure_table_columns(conn, CATALOG_SCHEMA_V3_COLUMNS)
                 elif db_label == "catalog" and ver == 4:
                     self._ensure_table_columns(conn, CATALOG_SCHEMA_V4_COLUMNS)
+                elif db_label == "catalog" and ver == 5:
+                    self._ensure_table_columns(conn, CATALOG_SCHEMA_V5_COLUMNS)
                 conn.executescript(sql)
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_migrations(version, applied_at, note) VALUES(?,?,?)",

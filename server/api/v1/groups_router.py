@@ -16,7 +16,7 @@ from server.api.v1.router import (
     resolve_allowed_library_keys,
 )
 from server.context import AppContext
-from server.media.classifier import CONTENT_TYPE_META, normalize_content_type
+from server.media.classifier import get_all_content_type_meta, normalize_content_type
 
 
 class SmartGroupCreatePayload(BaseModel):
@@ -81,7 +81,8 @@ def build_groups_router() -> APIRouter:
         """Return the 7 canonical content types with live counts (respecting private isolation & RBAC)."""
         hidden_ids = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
-        counts: dict[str, int] = {k: 0 for k in CONTENT_TYPE_META}
+        all_meta = get_all_content_type_meta()
+        counts: dict[str, int] = {k: 0 for k in all_meta}
         with ctx.db.catalog_db() as cconn:
             allowed_iids: set[int] | None = None
             if allowed_libs is not None:
@@ -111,7 +112,7 @@ def build_groups_router() -> APIRouter:
                 **meta,
                 "count": int(counts.get(k, 0)),
             }
-            for k, meta in CONTENT_TYPE_META.items()
+            for k, meta in all_meta.items()
         ]
         return {"items": items, "total": sum(counts.values())}
 
@@ -323,11 +324,12 @@ def build_groups_router() -> APIRouter:
     @router.get("/catalog/items/{canonical_key}/episodes")
     def get_item_episodes(
         canonical_key: str,
-        _principal: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.smart_groups.list_episodes(
             canonical_key,
+            user_id=principal.user_id,
             sign_fn=lambda iid: ctx.sign_media_urls(iid),
         )
 
