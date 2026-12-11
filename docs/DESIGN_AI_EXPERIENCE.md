@@ -74,7 +74,11 @@ flowchart TD
 ### 2.1 字幕获取三级自动级联
 1. **已有外挂中文字幕**：直接读取并正常挂载；
 2. **MKV / MP4 内封软字幕**：`ffmpeg -map 0:s:0 -f srt -` 1 秒无损抽文本用于分析，播放保留原内封轨；
-3. **无外挂 / 硬字幕压制版（如 `-C`）**：复用可插拔 `SubtitleProvider` 字幕寻源引擎（**出厂默认预装并启用 `xunlei`（迅雷字幕）与 `javzimu` 两个内置源**，并支持插件扩展其他字幕站）按番号抓公开 SRT（v3 评分 ≥ 75 落库）；硬字幕影片拉取到的文本标为 **`analysis_only`**——**只供剧情拆解，绝不挂载到播放器与刷一刷以防双层重影**；
+3. **无外挂 / 硬字幕压制版（如 `-C`）**：复用可插拔 `SubtitleProvider` 字幕寻源引擎——**出厂默认预装并启用 3 个内置源：`xunlei`（迅雷字幕）、`javzimu`（中文站）与 `avsubtitles`（`avsubtitles.com` 日语原轴源）**，并支持插件扩展其他字幕站：
+   - **分级优先级**：`本地外挂中字 > 内封中字 > xunlei / javzimu 高分中字（≥ 75） > avsubtitles.com 高分日语原轴（≥ 75）`；
+   - **日语原轴独立评分适配**：保持语言排序中字绝对优先（`chs < chs&eng < cht < jpn < eng`），但对 `lang_tag == "jpn"` 候选在内容评分时以**有效日文覆盖率（假名 + 日文汉字 `_jp_ratio`）**替代 `_cn_ratio`，杜绝因含假名误扣 25 分导致优质日字落选；
+   - **日字解锁双飞轮**：① 日语原轴可直接喂给 `analyze_chapters`，由 LLM **免整份翻译一步产出中文剧情章节、桥段标签与中译金句**（零额外翻译开销、精度高于机翻）；② 播放器字幕菜单针对纯日字影片露出按需按钮 **`[AI 精译为中字 / 中日双语]`**（分块翻译后按 `sha256` 永久缓存在 `/data/subtitles/`，严守 7 道防烧钱保险丝；若后续中字源补到优质人工中字可自动升级，绝不覆盖用户手选轨）；
+   - 硬字幕影片拉取到的文本标为 **`analysis_only`**——**只供剧情拆解，绝不挂载到播放器与刷一刷以防双层重影**；
 4. **可选外挂 ASR**：对接 OpenAI `/v1/audio/transcriptions` 兼容容器（推荐 `SenseVoice-Small` / `Faster-Whisper large-v3-turbo`），硬字幕标 `analysis_only`，生肉片可选生成外挂软字幕。
 
 ### 2.2 整份压缩 SRT + 行号索引拆解
@@ -119,8 +123,9 @@ flowchart TD
 
 ## 5. 剧照视觉拆解、活体演员宇宙与视觉频道
 
-### 5.1 轻量视觉底座
-- 外接可选开源多模态容器（`immich-machine-learning` / `mt-photos-ai`，推荐 `SigLIP2` 多语言 ONNX，低配备选 `Chinese-CLIP`）+ 嵌入式 **`sqlite-vec`** 向量索引（10 万张剧照 int8 量化约 75MB，零独立向量库进程，直接与业务 SQL 联合过滤）。
+### 5.1 轻量视觉底座（NAS 外挂容器 / 零 Docker 桌面一体机按需 ONNX 包双轨齐备）
+- **NAS / Docker 路线**：外接可选开源多模态容器（`immich-machine-learning` / `mt-photos-ai`，推荐 `SigLIP2` 多语言 ONNX，低配备选 `Chinese-CLIP`）+ 嵌入式 **`sqlite-vec`** 向量索引（10 万张剧照 int8 量化约 75MB，零独立向量库进程，直接与业务 SQL 联合过滤）；
+- **Windows / macOS 零 Docker 桌面一体机路线（随 V1.0 首发一次性交付）**：基础安装包保持轻量不塞重模型；在「设置 → 本地 AI 扩展」提供**一键免 Docker 下载独立 ONNX 视觉推理扩展包（ONNX Runtime + int8 量化 `SigLIP2`，约 400–600MB；Windows 自动走 DirectML 调用 N/A/核显硬件加速免装 CUDA，macOS 自动走 CoreML / Apple Silicon 加速）**，未下载前静默优雅降级，点一下即在本机无 Docker 满血解锁以文搜剧照/以图找图/视觉频道/剧照衣橱。
 - **零样本矩阵点积拆解（`0.1ms/张，0 Token`）**：自动过滤 `now printing` / 广告废图、余弦 `> 0.96` 连拍去重、提取场景/穿搭/光影氛围/单人近景特写分；支持单图「找类似画风」与眼缘画像聚类。
 
 ### 5.2 活体演员宇宙（Living Actor Universe）

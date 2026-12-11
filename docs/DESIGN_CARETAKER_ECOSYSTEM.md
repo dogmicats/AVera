@@ -50,7 +50,7 @@
 2. **四棒分级自动流水线（每棒独立可配 `immediate | night_only | off`，全异步不阻塞扫库）**：
    - **第 1 棒 · 入库分流与秒级 Tier 0 刮削**：已有 NFO 秒吸收并标 `tier0_status='complete'`；无 NFO 裸视频标 `tier0_status='pending_scrape'`，标准番号立刻异步跑 **Tier 0 刮削**（3 秒出封面/标题/演员，失败进分诊收件箱），脏命名（`is_non_standard=1`）直接自动入分诊收件箱；同步触发插件事件 `on_ingest` / `on_scrape_done`、自动调用 `pool.reconcile_fulfilled()` 核销订阅池心愿并继承备注、检测同番号新旧版本自动标出洗版候选，若该非只读本地库显式开启 `organizer.enabled=1 && auto_on_tier0=1` 则自动执行规范命名整理；
    - **第 2 棒 · 零成本即时预热（0 Token）**：秒级提取 OKLCH 动态色卡、128KB 图片尺寸探针与 `banner_ok` 标志、关联同目录外挂字幕；本地物理库 MKV/MP4 自动 1 秒无损抽内嵌软字幕文本（网盘库严禁抽轨）；
-   - **第 3 棒 · 自动字幕寻源**：若仍无可用字幕，优先走内置 **`xunlei`（迅雷）+ `javzimu`** 择优拉取（v3 ≥ 75 落库）；`-C` 硬字幕影片自动标 `analysis_only=1`（仅供剧情拆解防重影）；
+   - **第 3 棒 · 自动字幕寻源**：若仍无可用字幕，优先走内置 **`xunlei`（迅雷）+ `javzimu`（中文）**，未命中中字时自动降级走第 3 默认插件 **`avsubtitles`（`avsubtitles.com` 日语原轴，按日文 `_jp_ratio` 评分 ≥ 75 落库）**；`-C` 硬字幕影片自动标 `analysis_only=1`（仅供剧情拆解防重影）；
    - **第 4 棒 · 受预算与 7 道保险丝保护的 AI 自动加工**：
      - 标题/简介仍含日文 → 自动排队 **LLM 补译**并刷新 `catalog_fts`；
      - 已有可用字幕（≥30 行）→ 自动排队 **LLM 剧情分章节（`analyze_chapters`）**生成秒级剧情时间线、AI 桥段标签与金句（**视觉轻小说故事模式仍保持点开再生成的懒加载**，绝不预跑烧 Token）；
@@ -65,7 +65,7 @@
 
 ### 2.1 池内分来源分区与池级推送策略（Multi-Source Channels & Auto-Push vs Manual）
 订阅池支持 5 类内置来源频道与插件/用户自定义子池（如 `ltx_cracked`、`fav_actor_auto`），**每个池子独立维护开关、拉取频率、过滤规则、分发策略与计数统计**：
-1. **演员追更雷达**（`actor_radar`）：关注演员的新片预告、未入库新作与历史缺片（含多因子合集降噪与眼缘高亮）；
+1. **多维追更雷达（`actor_radar` & 五维订阅）**：支持按 **演员（自动联动 `AVWIKI` 曾用名防改名断更）/ 标题关键词 / 厂牌 / 导演 / 系列** 五维订阅；支持**「只追新作（默认，不盲拉历史全集）」与「历史全量查漏」双轨切换**；内置一键开启的**预设噪音排除词模板**（`BEST / 合集 / 精选 / 写真 / VR / 総集編`）；配套**全网聚合发现搜索**（并发检索多个配置源并自动合并去重、直标「已在库 / 池中 / 墓碑」状态）与眼缘高亮；
 2. **外部想看与片单导入**（`userscript_import`）：经油猴浏览器伴侣单条拉入或**一键整页导入的 JavDB 想看/片单**；
 3. **RSS / 论坛推荐流**（`rss_forum`）：接入外部资讯流、论坛影评流等通用订阅源；
 4. **洗版与破解升级源**（`quality_upgrade`）：库内主动洗版巡检 + 外部破解/高码源插件（如 LTX 破解流插件）推送的候选；
@@ -159,24 +159,37 @@
 
 ---
 
-## 6. AVera 原生 MCP Server（放弃内置 Copilot，把 MCP 做到业内第一）
+## 6. AVera 原生 MCP Server（Agent-Native 富交互零切换，把 MCP 做到业内第一）
 
-> **明确取舍**：AVera **不内置多轮聊天 Copilot**（不自建脆弱的 Agent Harness，保持客户端极致纯粹与观影沉浸感），而是把服务端原生的 **MCP Server** 打磨为 2026 年 AI 时代最具传播力的开放接口。
+> **明确取舍**：AVera **坚决不内置多轮聊天 Copilot 或弱化版多步工具循环**（既避免额外消耗用户 API 余额烧钱，又不与满血外部 AI 抢活），而是把服务端原生 **MCP Server + 9 类全场景实时推送画布 + 外部 AI 一键带上下文唤起指引** 打磨成 2026 年 AI 时代最强、最省钱的双向零切换交互体系。
 
-### 6.1 接入形态与安全分权
-- **零额外进程**：随 `server/` 原生暴露标准 MCP 端点（Streamable HTTP / SSE，同时配套轻量 CLI），开箱对接 Claude Desktop、Antigravity、Cursor、Hermes 等任意主流 AI 客户端。
-- **三档作用域令牌**：
-  - `read`（只读查询：搜片、看口味、查统计、读管家战报）；
-  - `curate`（策展与任务：加想看、建片单、打标签、触发刮削/字幕/闲时任务）；
-  - `admin`（配置调优与清理：改刮削优先级/前后缀清洗规则、执行批量修正）。
-- **高危操作强制 `dry_run` 两段确认**：凡涉及修改刮削规则、批量修改元数据或清理冗余版本，MCP 工具强制先返回 `dry_run` 影响范围与前后对比预览，由用户确认后再提交执行。
+### 6.1 接入形态、30 秒傻瓜式向导与安全分权
+- **零额外进程 & 零额外 API 费**：随 `server/` 原生暴露标准 MCP 端点（Streamable HTTP / SSE，配套轻量 stdio CLI），直接消费用户已订阅的 **Antigravity / Claude Desktop / Cursor / Codex / 外部机器人** 满血模型额度（AVera 侧 0 Token 消耗）；
+- **30 秒傻瓜式接入向导与带上下文一键唤起**：
+  - 工作台「AI 助手 & MCP」页内置主流客户端一键生成并复制完整配置 JSON（自动带入服务器地址与作用域令牌），并附 6–8 条可点击复制的「场景化灵感提示卡」；
+  - 在 `Ctrl+K` 指挥框、影片详情页、演员页、管家异常次级页提供极克制的 **`[交给我的 AI 助手 ↗]`** 按钮：点击自动把当前浏览焦点同步至服务端内存态 `client_context` 并一键唤起用户预设的外部 AI 工具（未配置时弹 10 秒快速引导）；
+- **三档作用域令牌 + 多用户隐私继承**：
+  - `read`（只读查询与上下文读取）、`curate`（策展、追更、字幕与实时界面推送）、`admin`（规则/配置调优、清理与插件沙盒）；
+  - 全部 MCP 工具**严格继承所属用户的 `allowed_library_ids` 分库授权与 `private` 隐藏分组隔离**，高危变更一律强制 `dry_run` 两段预览确认。
 
-### 6.2 核心 MCP 工具面（Tool Surface）
-- **检索与策展**：`search_smart`（三维语义+结构化检索）、`get_item_detail`（含剧情章节/色卡/版本）、`get_actor_profile`（含衣橱/雷达缺片）、`get_taste_profile`、`manage_collections`、`manage_wanted`；
-- **刮削与配置调优**：`inspect_scrape_diagnostics`（查看失败或不满样本的原始抓取与治理过程）、`test_scraper_rules`（Dry-Run 试跑新清洗规则/优先级链）、`update_scraper_config`、`fix_item_match`；
-- **自治管家与故障排查**：`get_caretaker_digest`（获取今日成果与全部 SLA 状态）、`get_sanitized_incident`（拉取脱敏故障诊断包）、`trigger_caretaker_job`（立即或排入闲时执行补全/补译/洗版扫描）；
-- **AI Agent 自然语言开发与调试插件（Plugin Co-Creation）**：让用户直接用自然语言指挥外部 AI Agent 替自己定制私人插件（如 LTX 破解抓取入池 + 115 离线推送）：
-  - `get_plugin_sdk_spec`（`read`）：返回六槽位 `manifest.json` Schema、`PluginHostAPI` 全部方法签名与官方样板代码，保证任意外部 AI 100% 遵循规范；
-  - `write_plugin_draft`（`admin`，强制 `dry_run=true` 先预览完整代码与目录清单，且受独立开关 **`AVERA_MCP_ALLOW_PLUGIN_WRITE=1` 默认关闭** 保护）：严格限定仅可写入外部 `/plugins/<plugin_id>/` 目录（严禁路径穿越、严禁碰主仓）；
-  - `test_plugin_sandbox`（`admin`）：在隔离边界内校验 `manifest.json`、试加载 `plugin.py` 并干跑指定抓取/动作回调，将运行输出与报错栈返给 AI 迭代修复；
-  - `reload_plugins`（`admin`）：热重载上线；所有私密凭据（如 115 Cookie）必须在 `manifest.json` 声明为 `"format": "password"`，**由用户自己在 AVera 前端界面填写，严禁经由 AI 对话明文传递**。
+### 6.2 拒绝“外卖式吐单片”：9 类全场景实时遥控画布（SSE）与 `avera://` 深链
+为彻底消灭用户在“外部 AI 聊天窗 ↔ AVera 客户端”之间反复复制番号切窗口的割裂感，在线客户端维持轻量长连接 **`GET /api/v1/events/stream`（SSE）**（按用户/设备隔离，设置可一键开关「允许 AI 联动当前界面」）。外部 AI 推理完毕调用 **`present_to_client(view_type, payload)`** 后，0.2 秒实时驱动 AVera 屏幕渲染对应高定交互页，并同步生成可复用 7 天的 `ai_stage` 快照与 `avera://` 深链兜底：
+
+| `view_type` | 客户端实时呈现形态（满足多片/清单/次级页/审批等全部真实意图） |
+|---|---|
+| **`curated_stage`** | **分组专题舞台**：按章节/主题分组展示多部影片、每片专属推荐理由与推荐起播秒数，底部一键固化为正式片单 / 全加稍后再看 / 进刷一刷 |
+| **`filtered_view`** | **活筛选片库页**：直接切到已预填勾选好复杂多维筛选条件（含年份/版本/字幕/色彩/分组）的片库/剧照/视觉频道页，支持继续手动微调与翻页 |
+| **`actor_spotlight`** | **演员对比专场**：渲染多演员对比墙（头像/代表作/衣橱/一键关注）或直达单演员指定 Tab（衣橱/反差盲盒/缺片雷达） |
+| **`clip_playlist`** | **跨片名场面连播队列**：把多部影片的精确 `[start_ms, end_ms]` 剧情片段串成连播队列即点即看 |
+| **`navigate_subpage`** | **直达任意次级菜单**：精准跳转管家战报明细、刮削收件箱、洗版对比、订阅池指定子池、字幕管理或用户权限页并高亮目标项 |
+| **`triage_deck`** | **极速滑卡审片台**：直接把 AI 筛出的洗版/追更/清理候选送入 Y/N/S 滑卡台极速拍板 |
+| **`action_proposal`** | **批量变更审批抽屉**：展示批量打标、清洗规则修改、空目录/冗余旧版清理的可视化前后对比，供用户在界面勾选确认后执行 |
+| **`item_play`** | **单片直达 / 空降起播**：直达影片详情、开启视觉轻小说故事模式或直接起播空降精确毫秒 |
+| **`insight_board`** | **可视化观影洞察页**：渲染带图表与代表作直达入口的原生口味/年度对比卡片页 |
+
+### 6.3 核心 MCP 工具面（25 个全能工具）
+- **深度检索、上下文与全局认知**：`search_smart`、`query_catalog_advanced`（任意组合条件/版本/LTX/字幕/评分/排除词/聚合统计）、`list_libraries_and_groups`（库结构/物化智能分组/创作者中心）、`get_client_context`（读取当前活跃客户端正在看的影片/演员/分组与播放秒数）、`get_item_detail`、`get_actor_profile`、`get_taste_profile`；
+- **实时呈现与策展闭环**：`present_to_client`（上述 9 类 SSE 推送 + `ai_stage` 深链）、`manage_collections`、`manage_wanted`、`manage_subscriptions`（自然语言增删改五维追更与噪音排除规则）、`search_and_fetch_subtitles`（跨 `xunlei`/`javzimu`/`avsubtitles` 找字幕、评估并落库/触发精译）；
+- **刮削、洗版与清理治理**：`inspect_scrape_diagnostics`、`test_scraper_rules`、`update_scraper_config`、`fix_item_match`、`find_upgrade_and_dedup`（LTX/破解洗版与视觉/番号去重分析）、`run_housekeeping_preview`（空目录/孤儿/冗余清理强制先预览）；
+- **自治管家与故障排查**：`get_caretaker_digest`、`get_sanitized_incident`、`trigger_caretaker_job`；
+- **AI Agent 自然语言开发与调试插件（Plugin Co-Creation）**：`get_plugin_sdk_spec`、`write_plugin_draft`（强制 `dry_run=true` + `AVERA_MCP_ALLOW_PLUGIN_WRITE=1` 默认关闭 + 锁死外部 `/plugins/` 目录）、`test_plugin_sandbox`、`reload_plugins`（115 Cookie 等私密凭据必须声明 `"format": "password"` 由用户在界面填写，绝不经 AI 对话明文传递）。
