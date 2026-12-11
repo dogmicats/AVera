@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from server.media.cn_parser import parse_cn_metadata, studio_prefixes
+
 CONTENT_TYPE_META: dict[str, dict[str, Any]] = {
     "jav": {
         "code": "jav",
@@ -123,7 +125,7 @@ CONTENT_TYPE_META: dict[str, dict[str, Any]] = {
         "hint": "竖屏短片直通入库，不进收件箱、不污染长片统计与推荐",
     },
 }
-VALID_CONTENT_TYPES = set(CONTENT_TYPE_META.keys())
+VALID_CONTENT_TYPES = set(CONTENT_TYPE_META.keys()) | {"cn_studio"}
 
 # Thread-safe runtime registry for plugin-registered custom content types (NEVER overwrites built-ins)
 _CUSTOM_CT_LOCK = threading.Lock()
@@ -203,7 +205,7 @@ def get_all_content_type_meta() -> dict[str, dict[str, Any]]:
 
 def get_valid_content_types() -> set[str]:
     with _CUSTOM_CT_LOCK:
-        return set(CONTENT_TYPE_META.keys()) | set(_CUSTOM_CONTENT_TYPES.keys())
+        return set(VALID_CONTENT_TYPES) | set(_CUSTOM_CONTENT_TYPES.keys())
 
 
 def _match_custom_content_type(combined_hay: str, filename: str) -> str:
@@ -388,7 +390,7 @@ def normalize_content_type(raw: str | None) -> str:
         "动漫": "anime",
         "国产": "cn",
         "国产厂牌": "cn",
-        "cn_studio": "cn",
+        "cn_studio": "cn_studio",
         "chinese": "cn",
         "madou": "cn",
         "国产自拍": "cn_selfie",
@@ -673,6 +675,10 @@ def classify_media_item(
 
     # Level 2: Explicit Storage Source / Directory default content_type (strongest user insurance!)
     dir_ct = normalize_content_type(dir_default_type)
+    if dir_ct in ("cn", "cn_selfie", "cn_studio") and (
+        parse_cn_metadata(fname).get("cn_code") or studio in studio_prefixes().values()
+    ):
+        return _with_ep("cn_studio", "high", "explicit_cn_studio", scrape_jav=False, triage=False, meta_exp=True)
     if dir_ct:
         return _with_ep(
             dir_ct,

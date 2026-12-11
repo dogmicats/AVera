@@ -82,6 +82,7 @@ def build_groups_router() -> APIRouter:
         hidden_ids = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         all_meta = get_all_content_type_meta()
+        all_meta.pop("cn_studio", None)  # The existing `cn` UI entry includes this precise storage type.
         counts: dict[str, int] = {k: 0 for k in all_meta}
         with ctx.db.catalog_db() as cconn:
             allowed_iids: set[int] | None = None
@@ -105,6 +106,8 @@ def build_groups_router() -> APIRouter:
                 if allowed_iids is not None and iid not in allowed_iids:
                     continue
                 ct = normalize_content_type(r["content_type"] or "") or "jav"
+                if ct == "cn_studio":
+                    ct = "cn"  # Compatibility: keep the existing studio category and its count.
                 counts[ct] = counts.get(ct, 0) + 1
         items = [
             {

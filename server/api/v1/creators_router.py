@@ -81,6 +81,10 @@ class AutoBootstrapPayload(BaseModel):
     max_enrich_items: int = Field(default=30, ge=1, le=100)
 
 
+class ReparseNonJavPayload(BaseModel):
+    library_key: str = ""
+
+
 class MetadataProvidersPatchPayload(BaseModel):
     stashdb_enabled: bool | None = None
     stashdb_url: str | None = None
@@ -308,6 +312,14 @@ def build_creators_router() -> APIRouter:
             return ctx.creator_enrichment.crop_actor_portrait_avatar(creator_id, image_path=image_path)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/creators/reparse-non-jav")
+    def reparse_non_jav_api(
+        payload: ReparseNonJavPayload | None = None,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.creator_enrichment.reparse_non_jav_catalog((payload or ReparseNonJavPayload()).library_key)
 
     @router.post("/creators/auto-bootstrap")
     def auto_bootstrap_creators_api(

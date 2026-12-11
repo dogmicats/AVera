@@ -19,8 +19,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.media.metadata_common import ascii_tag_matches
 
-VALID_CREATOR_KINDS = ("jav_actor", "cn_selfie", "cn_studio", "twitter_creator", "onlyfans", "3d_artist", "fc2_seller")
+VALID_CREATOR_KINDS = ("jav_actor", "western_star", "cn_selfie", "cn_studio", "twitter_creator", "onlyfans", "3d_artist", "fc2_seller")
 
 # Noise phrases stripped from chaotic uploader filenames
 _NOISE_BRACKET_RE = re.compile(
@@ -94,7 +95,7 @@ def clean_selfie_filename(stem: str, parent_name: str = "") -> dict[str, Any]:
     tags: list[str] = list(dict.fromkeys(hashtags))
     hay_low = hay.lower()
     for kw in _SCENE_TAG_KEYWORDS:
-        if kw.lower() in hay_low and kw not in tags:
+        if (ascii_tag_matches(kw, hay) if kw.isascii() else kw.lower() in hay_low) and kw not in tags:
             tags.append(kw)
 
     return {
@@ -356,7 +357,8 @@ class CreatorHubService:
                 "FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id "
                 "ORDER BY ci.updated_at DESC"
             ).fetchall():
-                if ct_filter and str(row["content_type"] or "jav").lower() != ct_filter:
+                row_ct = str(row["content_type"] or "jav").lower()
+                if ct_filter and row_ct != ct_filter and not (ct_filter == "cn" and row_ct == "cn_studio"):
                     continue
                 actor_items[int(row["actor_id"])].append(dict(row))
 
@@ -514,13 +516,15 @@ class CreatorHubService:
 
     def _bind_creator_to_item(self, cconn: sqlite3.Connection, item_id: int, actor_id: int, creator_name: str, now: str) -> bool:
         row = cconn.execute(
-            "SELECT canonical_key, number, title, plot, actors_json, tags_json, studio, series "
+            "SELECT canonical_key, number, title, plot, actors_json, tags_json, studio, series, locked_fields_json "
             "FROM catalog_items WHERE id = ?",
             (item_id,),
         ).fetchone()
         if not row:
             return False
         actors = json.loads(row["actors_json"] or "[]")
+        if {"actors", "actors_json"} & set(json.loads(row["locked_fields_json"] or "[]")) and creator_name not in actors:
+            return False
         changed = False
         if creator_name not in actors:
             actors.append(creator_name)

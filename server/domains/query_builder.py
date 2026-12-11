@@ -760,6 +760,8 @@ class UnifiedQueryBuilder:
             if normalize_content_type(c)
         ]
         req_marks_filter = _parse_str_csv(str(params.get("marks") or ""), max_items=8)
+        if "cn" in content_types_filter and "cn_studio" not in content_types_filter:
+            content_types_filter.append("cn_studio")
         orientation_filter = str(params.get("orientation") or "").strip().lower()
         duration_bucket = str(params.get("duration_bucket") or "").strip().lower()
         has_metadata_raw = params.get("has_metadata")

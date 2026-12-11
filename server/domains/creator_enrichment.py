@@ -32,6 +32,10 @@ from server.domains.creators import (
     _TOKEN_EXTRACT_RE,
     _parse_aliases_json,
 )
+from server.domains.local_metadata import LOCAL_TYPES, apply_local_metadata, migrate_group_keys, parse_local_metadata, refresh_local_fts, rekey_local_item
+from server.db.canonical_merge import migrate_user_canonical_key
+from server.media.classifier import normalize_content_type
+from server.media.metadata_common import fingerprint_key
 from server.media.classifier import extract_cn_code, parse_episode_details
 from server.media.cloud_guard import is_library_cloud_mount
 from server.media.fingerprint import extract_skip_intro_previews
@@ -755,7 +759,7 @@ class AutoCreatorBootstrapService:
                     new_bio,
                     new_kind,
                     json.dumps(eids, ensure_ascii=False),
-                    src if str(row["profile_source"] or "manual") in ("auto_extracted", "manual") else row["profile_source"],
+                    src if str(row["profile_source"] or "manual") in ("auto_extracted", "manual", "local_parser") else row["profile_source"],
                     now,
                     aid,
                 ),
@@ -791,22 +795,99 @@ class AutoCreatorBootstrapService:
         if not ext_scene_id:
             return None
         for row in cconn.execute(
-            "SELECT id, external_ids_json FROM catalog_items WHERE id != ? AND external_ids_json != '{}'",
+            "SELECT id, canonical_key, locked_fields_json, external_ids_json FROM catalog_items WHERE id != ? AND external_ids_json != '{}'",
             (current_id,),
         ).fetchall():
             eids = _parse_json_dict(row["external_ids_json"])
             if str(eids.get(src) or "") == ext_scene_id:
                 winner_id = int(row["id"])
+                current = cconn.execute("SELECT canonical_key, locked_fields_json FROM catalog_items WHERE id=?", (current_id,)).fetchone()
+                # An automatic registry match must not discard either work's
+                # manual field locks. Leave both independently usable in this case.
+                if not current or _parse_json_list(current["locked_fields_json"]) or _parse_json_list(row["locked_fields_json"]):
+                    return None
+                migrate_user_canonical_key(self.db, current["canonical_key"], row["canonical_key"])
+                migrate_group_keys(cconn, current["canonical_key"], row["canonical_key"])
                 # Re-attach all physical sources to the existing canonical scene (zero duplicate cards!)
                 cconn.execute(
                     "UPDATE OR IGNORE catalog_sources SET item_id = ?, updated_at = ? WHERE item_id = ?",
                     (winner_id, now, current_id),
                 )
+                cconn.execute("INSERT OR IGNORE INTO item_actors(item_id,actor_id) SELECT ?,actor_id FROM item_actors WHERE item_id=?", (winner_id, current_id))
+                cconn.execute("INSERT OR IGNORE INTO group_members(group_id,item_id,membership_source) SELECT group_id,?,membership_source FROM group_members WHERE item_id=?", (winner_id, current_id))
+                cconn.execute("UPDATE video_fingerprints SET item_id=? WHERE item_id=?", (winner_id, current_id))
+                cconn.execute("DELETE FROM catalog_fts WHERE rowid=?", (current_id,))
                 cconn.execute("DELETE FROM catalog_items WHERE id = ?", (current_id,))
                 return winner_id
         return None
 
     def enrich_item_non_jav(self, item_id: int) -> dict[str, Any]:
+        """Commit the offline baseline before attempting any registry connection."""
+        local = self._parse_local_item(item_id)
+        try:
+            result = self._enrich_item_non_jav_online(item_id)
+        except (httpx.HTTPError, OSError):
+            result = {"ok": True, "item_id": item_id, "matched": False, "online_unavailable": True}
+        target_id = int(result.get("item_id") or item_id)
+        with self.db.catalog_db() as conn:
+            refresh_local_fts(conn, target_id)
+        if local and not result.get("provider"):
+            result["provider"] = "local_structured"
+        return result
+
+    def _parse_local_item(self, item_id: int, library_key: str = "") -> bool:
+        with self.db.catalog_db() as conn:
+            row = conn.execute("SELECT * FROM catalog_items WHERE id=?", (item_id,)).fetchone()
+            if not row:
+                return False
+            sources = conn.execute(
+                "SELECT cs.*, l.root_path, l.config_json FROM catalog_sources cs "
+                "LEFT JOIN libraries l ON l.library_key=cs.library_key "
+                "WHERE cs.item_id=? AND cs.file_path!='' AND cs.provider IN ('local','strm') "
+                "AND (?='' OR cs.library_key=?) ORDER BY cs.id",
+                (item_id, library_key, library_key),
+            ).fetchall()
+        applied = False
+        for source in sources:
+            locks = set(_parse_json_list(row["locked_fields_json"]))
+            default = normalize_content_type(_parse_json_dict(source["config_json"]).get("default_content_type", ""))
+            ct = str(row["content_type"] or "")
+            if "content_type" not in locks and default in LOCAL_TYPES and ct not in LOCAL_TYPES:
+                ct = default
+            if ct not in LOCAL_TYPES:
+                continue
+            path = str(source["file_path"])
+            metadata = parse_local_metadata(path, str(source["root_path"] or ""), ct)
+            metadata["_authoritative"] = _parse_json_dict(source["media_info_json"]).get("metadata_source") == "nfo"
+            if not applied:
+                key = metadata.get("cn_code") or fingerprint_key(path, str(source["oshash"] or ""))
+                # Existing FP keys remain stable even when an offline source loses
+                # its hash or its mount path changes.
+                if metadata.get("cn_code") or not str(row["canonical_key"]).startswith("FP-"):
+                    rekey_local_item(self.db, item_id, key)
+            with self.db.catalog_db() as conn:
+                if "content_type" not in locks and ct != row["content_type"]:
+                    conn.execute("UPDATE catalog_items SET content_type=? WHERE id=?", (ct, item_id))
+                apply_local_metadata(conn, item_id, metadata, ct, path)
+                if "number" not in locks:
+                    conn.execute("UPDATE catalog_items SET number=?, is_non_standard=1 WHERE id=?", (metadata.get("cn_code") or Path(path).stem[:64], item_id))
+                conn.execute("UPDATE item_completeness SET tier0_status='complete' WHERE item_id=?", (item_id,))
+                refresh_local_fts(conn, item_id)
+            applied = True
+        return applied
+
+    def reparse_non_jav_catalog(self, library_key: str = "") -> dict[str, Any]:
+        """Reparse stored paths only: zero network and zero media/mount reads."""
+        with self.db.catalog_db() as conn:
+            ids = [int(r[0]) for r in conn.execute(
+                "SELECT DISTINCT item_id FROM catalog_sources WHERE file_path!='' "
+                "AND provider IN ('local','strm') AND (?='' OR library_key=?) ORDER BY item_id",
+                (library_key, library_key),
+            )]
+        reparsed = sum(self._parse_local_item(iid, library_key) for iid in ids)
+        return {"ok": True, "reparsed_items": reparsed, "library_key": library_key}
+
+    def _enrich_item_non_jav_online(self, item_id: int) -> dict[str, Any]:
         """Auto-enrich one non-JAV item via StashDB/FansDB/TPDB/Bangumi/DLsite/CN-Studio seed."""
         clients = self._build_clients()
         now = utc_now_iso()
@@ -828,7 +909,7 @@ class AutoCreatorBootstrapService:
             series_title = str(row["series_title"] or "")
 
         # 1. CN Studio instant offline prefix enrichment (`MD-0234` -> `麻豆传媒`) + optional TPDB lookup
-        if ct == "cn":
+        if ct in ("cn", "cn_studio"):
             code = extract_cn_code(number) or extract_cn_code(fpath)
             offline_studio = resolve_cn_studio_by_code(code) if code else ""
             scene: dict[str, Any] | None = None
@@ -856,7 +937,7 @@ class AutoCreatorBootstrapService:
                             eids = _parse_json_dict(row["external_ids_json"])
                             eids["tpdb"] = scene["scene_id"]
                             updates["external_ids_json"] = json.dumps(eids, ensure_ascii=False)
-                        if scene.get("performers"):
+                        if scene.get("performers") and not ({"actors", "actors_json"} & locks):
                             actor_names = []
                             for p in scene["performers"]:
                                 aid, anm = self._upsert_enriched_performer(cconn, p, now)
@@ -920,7 +1001,7 @@ class AutoCreatorBootstrapService:
                     if work.get("tags") and "tags" not in locks:
                         cur_t = _parse_json_list(row["tags_json"])
                         updates["tags_json"] = json.dumps(list(dict.fromkeys([*cur_t, *work["tags"]]))[:20], ensure_ascii=False)
-                    if work.get("actors"):
+                    if work.get("actors") and not ({"actors", "actors_json"} & locks):
                         for anm in work["actors"]:
                             aid, _ = self._upsert_enriched_performer(
                                 cconn,
@@ -944,7 +1025,7 @@ class AutoCreatorBootstrapService:
                     if fp_hits:
                         matched_scene = fp_hits[0]
                         break
-                if ct == "western" and title:
+                if title:
                     tx_hits = sc_cli.search_scenes(title, limit=3)
                     if tx_hits:
                         matched_scene = tx_hits[0]
@@ -954,7 +1035,7 @@ class AutoCreatorBootstrapService:
                     t_hits = clients["tpdb"].search_scenes(oshash=oshash, limit=3)
                     if t_hits:
                         matched_scene = t_hits[0]
-                if matched_scene is None and ct == "western" and title:
+                if matched_scene is None and title:
                     t_hits = clients["tpdb"].search_scenes(query=title, limit=3)
                     if t_hits:
                         matched_scene = t_hits[0]
@@ -985,7 +1066,7 @@ class AutoCreatorBootstrapService:
                         cur_t = _parse_json_list(trow["tags_json"]) if trow else []
                         updates["tags_json"] = json.dumps(list(dict.fromkeys([*cur_t, *matched_scene["tags"]]))[:24], ensure_ascii=False)
                     actor_names = []
-                    for p in matched_scene.get("performers") or []:
+                    for p in (matched_scene.get("performers") or []) if not ({"actors", "actors_json"} & tlocks) else []:
                         aid, anm = self._upsert_enriched_performer(cconn, p, now)
                         if aid:
                             cconn.execute("INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?,?)", (target_id, aid))
@@ -1166,6 +1247,7 @@ class AutoCreatorBootstrapService:
         llm_merged = 0
         llm_dropped = 0
         avatars_extracted = 0
+        reparsed = self.reparse_non_jav_catalog()
 
         # Stage 0: Built-in gfriends avatar index auto-sync (zero-click, 7-day cache)
         gfriends_synced = 0
@@ -1272,6 +1354,7 @@ class AutoCreatorBootstrapService:
         return {
             "ok": True,
             "gfriends_synced": gfriends_synced,
+            "reparsed_items": reparsed["reparsed_items"],
             "enriched_items": enriched_items,
             "auto_created_creators": auto_created,
             "auto_claimed_items": auto_claimed,
@@ -1451,6 +1534,15 @@ class AutoCreatorBootstrapService:
                     kw["proxy"] = px
             return kw
 
+        def _connection_message(exc: Exception) -> str:
+            detail = str(exc)
+            cause = exc.__cause__ or exc.__context__
+            if cause:
+                detail += " " + str(cause)
+            if isinstance(exc, httpx.ConnectError) and re.search(r"ssl|eof|tls", detail, re.I):
+                return '直连被重置（TLS EOF），请在「网络与代理」中填写刮削代理后重试'
+            return f"无法连接（请检查「网络与代理」中的刮削代理）：{type(exc).__name__}"
+
         def _test_stashbox(key_id: str, label: str, url: str, api_key: str) -> dict[str, Any]:
             if not url:
                 return {"provider": key_id, "label": label, "ok": False, "configured": False, "message": "未填写接口地址"}
@@ -1474,7 +1566,7 @@ class AutoCreatorBootstrapService:
                 return {"provider": key_id, "label": label, "ok": False, "configured": True, "status_code": resp.status_code, "latency_ms": ms, "message": f"服务端返回 HTTP {resp.status_code}"}
             except Exception as exc:
                 ms = int((_time.perf_counter() - t0) * 1000)
-                return {"provider": key_id, "label": label, "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": f"无法连接（请检查「网络与代理」中的刮削代理）：{type(exc).__name__}"}
+                return {"provider": key_id, "label": label, "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": _connection_message(exc)}
 
         def _test_tpdb() -> dict[str, Any]:
             url = (str(raw_cfg.get("tpdb_url") or TPDB_DEFAULT_BASE_URL).rstrip("/")) + "/performers?per_page=1"
@@ -1494,7 +1586,7 @@ class AutoCreatorBootstrapService:
                 return {"provider": "tpdb", "label": "ThePornDB", "ok": False, "configured": True, "status_code": resp.status_code, "latency_ms": ms, "message": f"服务端返回 HTTP {resp.status_code}"}
             except Exception as exc:
                 ms = int((_time.perf_counter() - t0) * 1000)
-                return {"provider": "tpdb", "label": "ThePornDB", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": f"无法连接（请检查刮削代理）：{type(exc).__name__}"}
+                return {"provider": "tpdb", "label": "ThePornDB", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": _connection_message(exc)}
 
         def _test_bangumi() -> dict[str, Any]:
             url = "https://api.bgm.tv/v0/subjects/1"
@@ -1512,7 +1604,7 @@ class AutoCreatorBootstrapService:
                 return {"provider": "bangumi", "label": "Bangumi (里番免密钥)", "ok": False, "configured": True, "status_code": resp.status_code, "latency_ms": ms, "message": f"返回 HTTP {resp.status_code}"}
             except Exception as exc:
                 ms = int((_time.perf_counter() - t0) * 1000)
-                return {"provider": "bangumi", "label": "Bangumi (里番免密钥)", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": f"无法连接：{type(exc).__name__}"}
+                return {"provider": "bangumi", "label": "Bangumi (里番免密钥)", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": _connection_message(exc)}
 
         def _test_dlsite() -> dict[str, Any]:
             url = "https://www.dlsite.com/maniax/api/=/product.json?workno=RJ01000001&locale=zh_CN"
@@ -1526,7 +1618,7 @@ class AutoCreatorBootstrapService:
                 return {"provider": "dlsite", "label": "DLsite (3D/音声免密钥)", "ok": False, "configured": True, "status_code": resp.status_code, "latency_ms": ms, "message": f"返回 HTTP {resp.status_code}"}
             except Exception as exc:
                 ms = int((_time.perf_counter() - t0) * 1000)
-                return {"provider": "dlsite", "label": "DLsite (3D/音声免密钥)", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": f"无法连接（请检查刮削代理）：{type(exc).__name__}"}
+                return {"provider": "dlsite", "label": "DLsite (3D/音声免密钥)", "ok": False, "configured": True, "status_code": 0, "latency_ms": ms, "message": _connection_message(exc)}
 
         def _test_gfriends() -> dict[str, Any]:
             t0 = _time.perf_counter()

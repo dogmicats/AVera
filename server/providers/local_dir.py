@@ -14,13 +14,15 @@ import os
 import re
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from server.db.canonical import parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.creator_enrichment import resolve_cn_studio_by_code
+from server.domains.local_metadata import parse_local_metadata, register_local_creators, rekey_local_item
+from server.media.metadata_common import fingerprint_key
 from server.domains.creators import (
     clean_selfie_filename,
     match_creators_for_path,
@@ -540,6 +542,8 @@ class LocalDirProvider:
             nfo_path = _find_companion_nfo(file_path, parent_snap)
             nfo = parse_nfo_file(nfo_path) if nfo_path else {}
             has_nfo = bool(nfo)
+            if has_nfo:
+                media_info["metadata_source"] = "nfo"
             # Absorb yt-dlp / gallery-dl `.info.json` or `.txt` tweet sidecars for UGC/selfie files (local only!)
             social_meta: dict[str, Any] = {}
             if not has_nfo and not is_cloud_mount and not is_strm:
@@ -590,6 +594,25 @@ class LocalDirProvider:
             if affix_hits:
                 affix_rule_hits += len(affix_hits)
                 media_info["affix_hits"] = affix_hits
+            # Resolve the library/type BEFORE identity-based deduplication: generic
+            # JAV regex matches such as HAD-010 or EMMA-1080 are not scene IDs.
+            preliminary = classify_media_item(
+                file_path=str(file_path), filename=file_path.name, number=identity.number,
+                is_non_standard=identity.is_non_standard, dir_default_type=lib_default_ct,
+                studio=str(nfo.get("studio") or ""), has_nfo=has_nfo,
+            )
+            structured = parse_local_metadata(str(file_path), str(root), preliminary.content_type)
+            parsed_cn_code = str(structured.get("cn_code") or "")
+            non_jav_identity = preliminary.content_type in ("western", "cn", "cn_studio", "cn_selfie", "anime", "comic_3d", "clip") or lib_default_ct in ("western", "cn_selfie", "anime", "comic_3d", "clip")
+            if non_jav_identity:
+                identity.is_non_standard = True
+                identity.canonical_key = parsed_cn_code or fingerprint_key(file_path, oshash)
+                identity.number = parsed_cn_code or file_path.stem[:64]
+            if not has_nfo:
+                # Sidecars override filename heuristics when they supply a field.
+                for key in ("title", "studio", "actors", "release_date", "tags", "series"):
+                    if structured.get(key) and not nfo.get(key):
+                        nfo[key] = structured[key]
             poster, fanart, stills = _find_companion_art(file_path, parent_snap)
             has_sub = _has_companion_subtitle(file_path, parent_snap)
             vtags = list(identity.version_tags)
@@ -622,6 +645,8 @@ class LocalDirProvider:
                     old_fp = str(ps["file_path"] or "")
                     ps_ck = str(ps["canonical_key"] or "")
                     ps_ns = int(ps["is_non_standard"] or 0)
+                    if parsed_cn_code and ps_ck != parsed_cn_code:
+                        continue
                     # Never merge two distinct explicit standard JAV numbers even if test/stub bytes match
                     if not identity.is_non_standard and ps_ns == 0 and ps_ck != identity.canonical_key:
                         continue
@@ -679,12 +704,17 @@ class LocalDirProvider:
                 tags=list(nfo.get("tags") or []),
                 has_nfo=has_nfo,
             )
-            cn_code = extract_cn_code(file_path.stem) if cls.content_type == "cn" else ""
+            if structured.get("upgraded_content_type"):
+                cls = replace(cls, content_type="cn_studio", should_scrape_jav=False, should_triage=False)
+            cn_code = parsed_cn_code or (extract_cn_code(file_path.stem) if cls.content_type in ("cn", "cn_studio") else "")
 
             # Determine canonical_key (anti-collision for non-standard files; reuse healed Work if byte-identical copy)
             if healed_item_id is not None and healed_ck:
                 eff_ck = healed_ck
                 eff_number = identity.number
+            elif non_jav_identity:
+                eff_ck = cn_code or fingerprint_key(file_path, oshash)
+                eff_number = cn_code or file_path.stem[:64]
             elif identity.is_non_standard:
                 eff_ck = build_non_standard_canonical_key(
                     filename=file_path.name,
@@ -712,12 +742,21 @@ class LocalDirProvider:
                 ep_sort_num = float(epd["episode_sort_num"] or ep_sort_num)
                 ep_studio = epd["detected_studio"] or ep_studio
 
-            offline_cn_studio = resolve_cn_studio_by_code(cn_code) if (cls.content_type == "cn" and cn_code) else ""
+            offline_cn_studio = resolve_cn_studio_by_code(cn_code) if (cls.content_type in ("cn", "cn_studio") and cn_code) else ""
+            if non_jav_identity:
+                with self.db.catalog_db() as conn:
+                    prior = conn.execute(
+                        "SELECT ci.id, ci.canonical_key FROM catalog_sources cs JOIN catalog_items ci ON ci.id=cs.item_id WHERE cs.provider=? AND cs.external_id=?",
+                        (source_provider, norm_path),
+                    ).fetchone()
+                if prior and prior["canonical_key"] != eff_ck:
+                    if not rekey_local_item(self.db, int(prior["id"]), eff_ck):
+                        eff_ck = prior["canonical_key"]
             # One file per transaction bounds writer hold time; all filesystem I/O
             # above is complete before acquiring SQLite's writer lock.
             with self.db.catalog_db() as conn:
                 existing_row = conn.execute(
-                    "SELECT id, title, locked_fields_json, content_type FROM catalog_items WHERE canonical_key = ?",
+                    "SELECT * FROM catalog_items WHERE canonical_key = ?",
                     (eff_ck,),
                 ).fetchone()
                 existing_source = conn.execute(
@@ -726,6 +765,9 @@ class LocalDirProvider:
                 ).fetchone()
                 is_new_item = existing_row is None
                 is_new_source = existing_source is None
+                authoritative = bool(existing_row and json.loads(existing_row["external_ids_json"] or "{}")) and not has_nfo and not social_meta
+                if authoritative:
+                    nfo = {}
 
                 # 3-Lane Ingest Routing:
                 # - Lane A: Standard JAV/FC2 with NFO -> complete
@@ -742,17 +784,23 @@ class LocalDirProvider:
                 # Never overwrite an already-scraped title with a raw filename stem when no NFO exists
                 ugc_clean = (
                     clean_selfie_filename(file_path.stem, file_path.parent.name if file_path.parent else "")
-                    if cls.content_type in ("cn_selfie", "cn", "clip", "comic_3d")
+                    if cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip", "comic_3d")
                     else {}
                 )
                 # Auto-claim known Creators / 网黄 via filename OR parent-folder alias matching!
                 matched_creators = (
                     match_creators_for_path(conn, file_path, title=str(nfo.get("title") or ugc_clean.get("clean_title") or ""))
-                    if cls.content_type in ("cn_selfie", "cn", "clip", "comic_3d", "western", "fc2")
+                    if cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip", "comic_3d", "western", "fc2")
                     else []
                 )
-                merged_actors = list(dict.fromkeys([*(nfo.get("actors") or []), *matched_creators]))
+                existing_locks = set(json.loads(existing_row["locked_fields_json"] or "[]")) if existing_row else set()
+                local_actors = register_local_creators(conn, structured, cls.content_type) if not authoritative and not ({"actors", "actors_json"} & existing_locks) else []
+                sidecar_actors = (nfo.get("actors") or []) if (has_nfo or social_meta) else []
+                merged_actors = list(dict.fromkeys([*sidecar_actors, *local_actors, *matched_creators]))
                 merged_tags = list(dict.fromkeys([*(nfo.get("tags") or []), *(ugc_clean.get("tags") or [])]))
+                if authoritative:
+                    merged_actors = json.loads(existing_row["actors_json"] or "[]")
+                    merged_tags = json.loads(existing_row["tags_json"] or "[]")
                 if ugc_clean.get("watermark_penalty"):
                     media_info["watermark_penalty"] = 1
 
@@ -760,10 +808,11 @@ class LocalDirProvider:
                 resolved_title = nfo.get("title") or (
                     "" if (existing_row and str(existing_row["title"] or "").strip()) else fallback_title
                 )
-                resolved_studio = nfo.get("studio") or offline_cn_studio or ep_studio
-                resolved_series = nfo.get("series") or ep_series_title
+                resolved_studio = "" if authoritative else (nfo.get("studio") or offline_cn_studio or ep_studio)
+                resolved_series = "" if authoritative else (nfo.get("series") or ep_series_title)
                 has_meta_flag = bool(
                     nfo.get("plot") or merged_actors or resolved_studio or nfo.get("release_date") or bool(social_meta)
+                    or structured.get("title") or structured.get("tags")
                 )
                 item_id = upsert_catalog_item(
                     conn,

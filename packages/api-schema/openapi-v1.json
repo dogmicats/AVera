@@ -4288,6 +4288,56 @@
         }
       }
     },
+    "/api/v1/creators/reparse-non-jav": {
+      "post": {
+        "tags": [
+          "v1-creators-dedup"
+        ],
+        "summary": "Reparse Non Jav Api",
+        "operationId": "reparse_non_jav_api_api_v1_creators_reparse_non_jav_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReparseNonJavPayload"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Reparse Non Jav Api Api V1 Creators Reparse Non Jav Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/creators/auto-bootstrap": {
       "post": {
         "tags": [
@@ -27714,6 +27764,17 @@
           "source_id"
         ],
         "title": "RecyclePayload"
+      },
+      "ReparseNonJavPayload": {
+        "properties": {
+          "library_key": {
+            "type": "string",
+            "title": "Library Key",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "ReparseNonJavPayload"
       },
       "ResetPasswordPayload": {
         "properties": {

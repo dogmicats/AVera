@@ -101,6 +101,8 @@ def evaluate_filter_on_item(
 
     # 1. Content Types (OR within list)
     cts = [normalize_content_type(c) for c in (flt.get("content_types") or []) if normalize_content_type(c)]
+    if "cn" in cts:
+        cts.append("cn_studio")
     if cts:
         item_ct = normalize_content_type(row.get("content_type") or "") or "jav"
         if item_ct not in cts:

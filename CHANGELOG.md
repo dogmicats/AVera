@@ -3,9 +3,14 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 00:34
+## [0.3.5-m3.5.1] - 2026-12-12 01:41
 
-> 影响前序版本：① 本轮第一性原理专家会诊收紧 4 项安全默认边界——油猴伴侣 `userscript` 令牌禁止调用 `/mcp` 管理接口（需签发专用 MCP `read/curate/admin` 令牌）；投屏令牌严格绑定签发用户权限与目标影片不再放行跨库读取；共享字幕删除要求具备元数据编辑或管理员权限；GIF 截取禁止直接对网盘/STRM 源跑 ffmpeg 防触发风控。② 启动时自动核验并修复历史 `catalog_fts` 行号漂移，全程零破坏既有片库数据。
+> 影响前序版本：① 欧美（`western`）与国产自拍（`cn_selfie`）大类彻底停止误走 JAV 番号正则（不再将 `Had 10` / `Oct 11` / `emma1080` / `hls_1080p` 误拆成假番号），统一按内容指纹锚定；国产库内若含已登记厂牌编号（如 `TMY-0032` / `MD-0234`）自动升格为 `cn_studio` 并匹配官方厂牌名；② 修正短英文标签（`OL` / `JK` / `VR` 等）的词边界匹配，彻底消除 `HongKongDoll` / `OnlyFans` 被误打 `OL` 标签的问题；③ 新增本地离线结构化解析引擎，无论是否配置外部代理，扫库即出厂牌、演员/创作者、日期、干净标题与标签，配好代理后仍可无缝在线升级 StashDB / FansDB / ThePornDB 资料。
+
+### Added & Fixed (国产与欧美离线+在线双层结构化元数据引擎 + 存量一键无损重解析)
+- **欧美结构化解析引擎 (`server/media/western_parser.py`, `server/media/metadata_common.py`)**：原生支持场景点分命名（`Deeper.23.03.09.Nicole.Doshi...`）、方括号厂牌（`[PrimalFetish]` / `[Blacked]`）、双横线 `@Studio`（`Rebecca Volpetti -- @PornWorld -- ...`）、横线分段（`BackRoomCastingCouch - Veronica - ...` / `Avery Cristy - The View Ep 4`）及演员子目录继承（`.../Rebel Rhyder/rebel1080.mp4`），内置 ~80 个主流欧美厂牌规范词典、英文日期解析与编码垃圾词清洗。
+- **国产自拍/网黄/厂牌结构化解析引擎 (`server/media/cn_parser.py`, `server/media/classifier.py`)**：自动识别文件夹与括号创作者别名（如 `【HongKongDoll】玩偶姐姐`、`Onlyfans-nana_taipei-Collection`、`~Mr.rich~`、`探花郎李寻欢`）、自动降噪垃圾文件名回退父目录标题、自动识别国产厂牌编号并关联 `cn_studios_seed.json`，全英文短标签升级为严格词边界正则杜绝 `OL` 误伤。
+- **扫库/补全/存量重解析全链路打通 (`server/domains/local_metadata.py`, `server/providers/local_dir.py`, `server/domains/{creator_enrichment,creators,query_builder,smart_groups}.py`, `server/api/v1/{creators_router,groups_router}.py`, `tests/test_cn_western_metadata_engine.py`)**：扫库与 `enrich_item_non_jav()` 均先以离线结构化解析打底并自动建/关联创作者与演员档案，配好代理后自动在线升级且严守人工锁定；新增 `POST /api/v1/creators/reparse-non-jav`（并接入 `auto-bootstrap`）支持对存量国产/欧美库一键无损修复假番号、清误标签、补齐演员/厂牌/创作者并同步重建 FTS；优化直连 TLS EOF 报错提示并同步 OpenAPI 至 510 条路径。
 
 ### Hardened & Fixed (架构师 + Codex CLI 第一性原理全仓会诊 18 项深水缺陷清零)
 - **数据库底座、FTS 索引身份与高并发稳定性 (`server/db/{connection,canonical_merge}.py`, `server/providers/{base,local_dir}.py`, `server/scraper/translator.py`, `server/app.py`, `server/mcp/router.py`)**:

@@ -1,0 +1,137 @@
+"""Persist offline parser results without bypassing item/creator locks or blocklists."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any
+
+from server.db.connection import utc_now_iso
+from server.db.canonical_merge import migrate_user_canonical_key
+from server.media.cn_parser import parse_cn_metadata
+from server.media.metadata_common import ascii_tag_matches
+from server.media.western_parser import parse_western_metadata
+
+LOCAL_TYPES = {"western", "cn", "cn_studio", "cn_selfie"}
+
+
+def migrate_group_keys(conn: sqlite3.Connection, old_key: str, new_key: str) -> None:
+    for group in conn.execute("SELECT id, include_keys_json, exclude_keys_json FROM smart_groups").fetchall():
+        updates = {}
+        for field in ("include_keys_json", "exclude_keys_json"):
+            keys = json.loads(group[field] or "[]")
+            if old_key in keys:
+                updates[field] = json.dumps(list(dict.fromkeys(new_key if key == old_key else key for key in keys)), ensure_ascii=False)
+        if updates:
+            conn.execute("UPDATE smart_groups SET " + ", ".join(f"{key}=?" for key in updates) + " WHERE id=?", (*updates.values(), group["id"]))
+
+
+def rekey_local_item(db: Any, item_id: int, new_key: str) -> bool:
+    """Keep the item ID and every source/relationship; never merge on a guess."""
+    with db.catalog_db() as conn:
+        row = conn.execute("SELECT canonical_key, locked_fields_json FROM catalog_items WHERE id=?", (item_id,)).fetchone()
+        if not row or row["canonical_key"] == new_key:
+            return False
+        if "canonical_key" in json.loads(row["locked_fields_json"] or "[]"):
+            return False
+        if conn.execute("SELECT id FROM catalog_items WHERE canonical_key=?", (new_key,)).fetchone():
+            return False
+        old_key = row["canonical_key"]
+        migrate_user_canonical_key(db, old_key, new_key)
+        conn.execute("UPDATE catalog_items SET canonical_key=? WHERE id=?", (new_key, item_id))
+        migrate_group_keys(conn, old_key, new_key)
+        refresh_local_fts(conn, item_id)
+    return True
+
+
+def parse_local_metadata(path: str, root: str, content_type: str) -> dict[str, Any]:
+    if content_type == "western":
+        return parse_western_metadata(path, root)
+    if content_type in LOCAL_TYPES:
+        return parse_cn_metadata(path, root)
+    return {}
+
+
+def register_local_creators(conn: sqlite3.Connection, metadata: dict[str, Any], content_type: str) -> list[str]:
+    """Resolve existing aliases before creating profiles; never resurrect dismissed names."""
+    names = []
+    blocked = {r[0].casefold() for r in conn.execute("SELECT token_norm FROM creator_blocklist")}
+    for name in metadata.get("actors") or []:
+        aliases = metadata.get("creator_aliases", []) if name == metadata.get("creator_name") else []
+        terms = {n.casefold() for n in [name, *aliases]}
+        if terms & blocked:
+            continue
+        row = conn.execute("SELECT * FROM actors WHERE lower(canonical_name) = lower(?)", (name,)).fetchone()
+        if row is None:
+            for candidate in conn.execute("SELECT * FROM actors"):
+                known = {candidate["canonical_name"].casefold(), *[str(a).casefold() for a in json.loads(candidate["aliases_json"] or "[]")]}
+                if known & terms:
+                    row = candidate
+                    break
+        kind = "western_star" if content_type == "western" else ("twitter_creator" if metadata.get("platform") == "twitter" else "cn_selfie")
+        now = utc_now_iso()
+        if row is None:
+            conn.execute(
+                "INSERT INTO actors(canonical_name, aliases_json, creator_kind, platform, profile_source, auto_match_enabled, updated_at) VALUES(?,?,?,?,?,1,?)",
+                (name, json.dumps(aliases, ensure_ascii=False), kind, metadata.get("platform", ""), "local_parser", now),
+            )
+            names.append(name)
+        else:
+            locks = set(json.loads(row["locked_fields_json"] or "[]"))
+            updates: dict[str, Any] = {}
+            if "aliases" not in locks and "aliases_json" not in locks:
+                updates["aliases_json"] = json.dumps(list(dict.fromkeys([*json.loads(row["aliases_json"] or "[]"), *aliases])), ensure_ascii=False)
+            if "creator_kind" not in locks and row["creator_kind"] == "jav_actor":
+                updates["creator_kind"] = kind
+            if "platform" not in locks and not row["platform"] and metadata.get("platform"):
+                updates["platform"] = metadata["platform"]
+            if updates:
+                conn.execute("UPDATE actors SET " + ", ".join(f"{key}=?" for key in updates) + " WHERE id=?", (*updates.values(), row["id"]))
+            names.append(row["canonical_name"])
+    return list(dict.fromkeys(names))
+
+
+def refresh_local_fts(conn: sqlite3.Connection, item_id: int) -> None:
+    row = conn.execute("SELECT * FROM catalog_items WHERE id=?", (item_id,)).fetchone()
+    if not row:
+        return
+    conn.execute("DELETE FROM catalog_fts WHERE rowid=?", (item_id,))
+    conn.execute(
+        "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) VALUES(?,?,?,?,?,?,?,?,?)",
+        (item_id, row["canonical_key"], row["number"], row["title"], row["plot"], " ".join(json.loads(row["actors_json"] or "[]")), " ".join(json.loads(row["tags_json"] or "[]")), row["studio"], row["series"]),
+    )
+
+
+def apply_local_metadata(conn: sqlite3.Connection, item_id: int, metadata: dict[str, Any], content_type: str, evidence: str = "") -> None:
+    row = conn.execute("SELECT * FROM catalog_items WHERE id=?", (item_id,)).fetchone()
+    if not row:
+        return
+    locks = set(json.loads(row["locked_fields_json"] or "[]"))
+    updates: dict[str, Any] = {}
+    # A successful registry/NFO enrichment has precedence over filename heuristics.
+    authoritative = bool(json.loads(row["external_ids_json"] or "{}")) or bool(metadata.get("_authoritative"))
+    for field in ("title", "studio", "series", "release_date"):
+        if field in locks or (field == "release_date" and "release" in locks):
+            continue
+        if metadata.get(field) and (not row[field] or not authoritative):
+            updates[field] = metadata[field]
+    if metadata.get("upgraded_content_type") and "content_type" not in locks:
+        updates["content_type"] = metadata["upgraded_content_type"]
+    if "actors" not in locks and "actors_json" not in locks:
+        actors = register_local_creators(conn, metadata, content_type)
+        actors = list(dict.fromkeys([*json.loads(row["actors_json"] or "[]"), *actors]))
+        updates["actors_json"] = json.dumps(actors, ensure_ascii=False)
+        for name in actors:
+            actor = conn.execute("SELECT id FROM actors WHERE canonical_name=?", (name,)).fetchone()
+            if actor:
+                conn.execute("INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?,?)", (item_id, actor[0]))
+    if "tags" not in locks and "tags_json" not in locks:
+        tags = json.loads(row["tags_json"] or "[]")
+        if not ascii_tag_matches("OL", evidence):
+            tags = [t for t in tags if t.upper() != "OL"]
+        updates["tags_json"] = json.dumps(list(dict.fromkeys([*tags, *metadata.get("tags", [])])), ensure_ascii=False)
+    if any(metadata.get(f) for f in ("title", "studio", "actors", "tags", "release_date")):
+        updates["has_metadata"] = 1
+    if updates:
+        updates["updated_at"] = utc_now_iso()
+        conn.execute("UPDATE catalog_items SET " + ", ".join(f"{key}=?" for key in updates) + " WHERE id=?", (*updates.values(), item_id))
+    refresh_local_fts(conn, item_id)
