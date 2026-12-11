@@ -34,7 +34,7 @@ def _creator(text: str) -> tuple[str, list[str], str]:
     m = re.search(r"(探花郎[\u4e00-\u9fff]{2,5})(?=\d|[-_ ])", text)
     if m:
         return m[1], [], platform
-    m = re.search(r"@([A-Za-z0-9_]{3,32})", text)
+    m = re.search(r"(?<![A-Za-z0-9.])@([A-Za-z][A-Za-z0-9_]{2,31})", text)
     if m:
         return m[1], [], "twitter"
     return "", [], platform

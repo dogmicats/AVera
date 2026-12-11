@@ -1212,10 +1212,17 @@ class AutoCreatorBootstrapService:
                     break
 
         if not cand_frames:
+            # Fast fallback: smart-crop existing local frame poster/cover using YuNet
+            fb = self.crop_actor_portrait_avatar(creator_id)
+            if fb.get("ok") and fb.get("avatar_path"):
+                return {"ok": True, "creator_id": creator_id, "avatar_path": fb["avatar_path"], "method": fb.get("method")}
             return {"ok": True, "skipped": "no_local_frames"}
 
         out_av = self.assets_dir / "creator_avatars" / f"creator_avatar_{creator_id}.webp"
         if not _extract_best_face_avatar(cand_frames[:8], out_av):
+            fb = self.crop_actor_portrait_avatar(creator_id)
+            if fb.get("ok") and fb.get("avatar_path"):
+                return {"ok": True, "creator_id": creator_id, "avatar_path": fb["avatar_path"], "method": fb.get("method")}
             return {"ok": True, "skipped": "extract_failed"}
 
         with self.db.catalog_db() as cconn:
