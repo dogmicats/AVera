@@ -1589,6 +1589,159 @@ input:focus, .glass-select:focus {
   pointer-events: none;
 }
 
+/* Category-First 1-Tap Onboarding Picker, Creator Hub & Perceptual Dedup Workbench */
+.cat-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 8px;
+}
+
+.cat-pick-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 10px 8px;
+  border-radius: var(--radius);
+  background: var(--bg-root);
+  border: 1px solid var(--stroke);
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.cat-pick-btn span {
+  font-size: 20px;
+  line-height: 1;
+}
+
+.cat-pick-btn.active {
+  border-color: var(--accent-ink);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.seg-toggle {
+  display: inline-flex;
+  background: var(--bg-root);
+  border: 1px solid var(--stroke);
+  border-radius: var(--r-pill);
+  padding: 2px;
+  flex: none;
+}
+
+.seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  padding: 6px 12px;
+  border-radius: var(--r-pill);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.seg-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.creator-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 12px;
+}
+
+.creator-card {
+  padding: 12px;
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  border: 1px solid var(--stroke);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+  transition: border-color 140ms ease;
+}
+
+.creator-card:hover {
+  border-color: var(--accent-ink);
+}
+
+.creator-previews {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
+.creator-previews img {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  object-fit: cover;
+  border-radius: 6px;
+  background: var(--card-hi);
+}
+
+.dedup-cand-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.dedup-pair-card {
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--bg-root);
+  border: 1px solid var(--stroke-hi);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dedup-sides {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+@media (max-width: 720px) {
+  .dedup-sides {
+    grid-template-columns: 1fr;
+  }
+}
+
+.dedup-side-box {
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--bg-raised);
+  border: 1px solid var(--stroke);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dedup-side-box.recommended {
+  border-color: var(--accent-ink);
+  background: color-mix(in srgb, var(--accent-soft) 22%, var(--bg-raised));
+}
+
+.dedup-frames {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
+.dedup-frames img {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: 6px;
+  background: var(--card-hi);
+}
+
 .hidden {
   display: none !important;
 }

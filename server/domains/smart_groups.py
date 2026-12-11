@@ -917,7 +917,7 @@ class SmartGroupService:
         candidates: list[dict[str, Any]] = []
 
         # 1. Per content_type groups (only types that actually have >= 1 item!)
-        ct_order = ["jav", "fc2", "anime", "cn", "western", "comic_3d", "clip"]
+        ct_order = ["jav", "fc2", "anime", "cn", "cn_selfie", "western", "comic_3d", "clip"]
         for ct in ct_order:
             meta = CONTENT_TYPE_META[ct]
             candidates.append({
@@ -927,7 +927,7 @@ class SmartGroupService:
                 "view_mode": meta.get("default_view") or "auto",
                 "visibility_mode": "hide_home" if ct == "clip" else "normal",
                 "filter": {"content_types": [ct]},
-                "reason": "按内容类型自动归类",
+                "reason": meta.get("hint") or "按内容类型自动归类",
             })
 
         # 2. High-value feature groups

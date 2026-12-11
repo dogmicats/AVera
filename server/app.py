@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from server.api.v1.creators_router import build_creators_router
 from server.api.v1.groups_router import build_groups_router
 from server.api.v1.m2_router import build_m2_router
 from server.api.v1.m3_router import build_m3_router
@@ -88,6 +89,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
 
     app.include_router(build_v1_router())
     app.include_router(build_groups_router())
+    app.include_router(build_creators_router())
     app.include_router(build_m2_router())
     app.include_router(build_m3_router())
     app.include_router(build_m35_router())

@@ -3,9 +3,23 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-11 03:00
+## [0.3.5-m3.5.1] - 2026-12-11 09:58
 
-> 影响前序版本：① 底层媒体底盘升级至 `catalog.db` V3（幂等 `ALTER TABLE` + `smart_groups` / `group_members` 物化索引），全量接入 **OSHash 64 位本地内容指纹**（仅限本地盘，网盘挂载与 `.strm` 严格零字节读取）、**7 大标准内容类型分类器**（`jav`/`fc2`/`anime`/`cn`/`western`/`comic_3d`/`clip`）、**Anitomy 风格多集关联**与**无冲突非标 Key**；② 前端「片库」收敛为第一性原理单一概念——**筛选即分组（Saved-Filter `分组`）**：顶部置顶分组条 + 3 行图标化筛选胶囊（类型 / 目录 / 特征）+ 实时计数预览一键「存为分组」（支持相对路径 `{library_key, rel_prefix}` 抗换盘、手工钉入/永久踢出、`normal`/`hide_home`/`private` 三级隐身与 Deny > Allow 硬隔离、2:3/16:9/9:16 自适应卡片比例）+ 零空分组「智能推荐分组」；③ 异常分诊收件箱升级为**三通道入库防刷屏 + 按广告前缀/同目录聚类一键批处理**；短片 `clip` 自动排除在长片观影统计、首页每日推荐与洗版查重之外；④ 详情弹窗补齐一键改类型并锁定、非标小视频「提升为正式番号」（撞已入库作品自动无损合并零重复卡片）、同系列多集切换与一键踢出当前分组；「搬家」页精简掉冗长概念文字墙。
+> 影响前序版本：① 底层媒体底盘升级至 `catalog.db` V4（幂等 `ALTER TABLE` 扩充 `actors` 的 `creator_kind`/`social_handle`/`platform`/`auto_match_enabled` 字段 + 新增 `video_fingerprints` 与 `duplicate_candidates` 视觉指纹去重表），内容类型细分为 **8 大标准大类**（保留 `cn`=`🎬 国产厂牌` 向后兼容，新增 `cn_selfie`=`🔥 国产自拍/网黄` 独立元数据行为契约）；② 添加/编辑底层目录时升级为**建库先选大类 9 宫格图标卡片引导**（混合自动 + 8 大类，选定即展示对应刮削/去重/视图行为提示，提前避免跨类串味与无谓刮削消耗）；③ 新增 **创作者/网黄中枢（Creator Hub）**：支持文件名 + 上级目录别名自动认领（含新建后回溯全库补认领）、冷启动高频词聚类推荐一键认领、`yt-dlp`/`gallery-dl` `.info.json`/`.txt` 社交元数据旁车吸收、乱七八糟搬运文件名清洗与场景标签提取、跳过片头 15% 的 4 帧悬停预览，并在「片库」提供 `🎬 按影片 | 👤 按创作者` 视图切换；④ 新增**本地抗重编码视觉指纹查重引擎（3 模式：重编码改名/带水印、前置赌博广告片头位移、单集撞进合集定位精确秒数）**，严格限定本地物理盘（网盘挂载与 `.strm` 绝对零读取），配套「洗版与视觉查重」左右 4 帧对比工作台，支持按国产画质天梯自动推荐保留原版高清、无损折叠合并（收藏/记忆全继承）与永久忽略防复发；⑤ 底层媒体底盘 V3 仍全量生效（OSHash 64 位防改名移动、物化智能分组与 Deny > Allow 隐私隔离、聚类分诊与极简重做）。
+
+### Added & Fixed (建库先选大类引导 + 创作者/网黄中枢第一刀 + 本地抗重编码视觉指纹查重第二刀)
+- **Schema V4 与 8 大标准内容类型契约 (`server/db/{schema,connection}.py`, `server/media/classifier.py`, `server/ingest/pipeline.py`, `server/scraper/quality.py`)**：
+  - `catalog.db` 升至 V4：幂等扩展 `actors` 表增加 `creator_kind`/`social_handle`/`platform`/`auto_match_enabled`，新增 `video_fingerprints`（8 点比例 64 位切边 dHash + 滑动窗口关键帧序列 + 4 帧预览 + 帧率/码率/编码/水印扣分）与 `duplicate_candidates`（去重候选与永久忽略防复发）；
+  - `classifier.py` 拆清 `cn`（国产厂牌）与 `cn_selfie`（国产自拍/网黄），为全部 8 大类提供 `CONTENT_TYPE_META` 行为配置（`scraper_mode`/`creator_centric`/`perceptual_dedup`/`default_view`/`hint`）；`pipeline.py` 支持 `cn_selfie` 直通跳过 JAV 刮削并自动生成 4 帧跳过片头预览图；`quality.py` 自动跳过 `cn_selfie` 避免与旧 JAV 洗版混杂。
+- **创作者/网黄中枢、别名自动认领与社交旁车吸收 (`server/domains/creators.py`, `server/media/fingerprint.py`, `server/providers/local_dir.py`, `server/domains/smart_groups.py`, `server/api/v1/creators_router.py`)**：
+  - 新增 `CreatorHubService`、`clean_selfie_filename()`、`detect_watermark_penalty()`（支持排除「无水印/去水印」防误伤）、`parse_sidecar_social_meta()` 与 `match_creators_for_path()`；扫描本地自拍/非 JAV 目录时自动吸收同目录 `.info.json`/`.json`/`.txt` 并按文件名+父目录自动认领已知网黄；
+  - 暴露 `GET/POST /api/v1/creators`、`GET /api/v1/creators/suggestions`（冷启动高频词聚类推荐）、`POST /api/v1/creators/claim-suggestion` 与 `GET /api/v1/creators/{id}`；`SmartGroupService.recommend_starter_groups()` 同步推荐 `🔥 国产自拍 / 网黄`。
+- **本地抗重编码 3 模式视觉指纹查重 (`server/media/vhash.py`, `server/api/v1/creators_router.py`, `server/context.py`, `server/app.py`)**：
+  - `vhash.py` 实现切外圈 6% 边抗角落水印的 64 位 dHash（`compute_frame_dhash` 使用 `gray.tobytes()` 零弃用告警）、跳过前 15% 片头的 8 点比例指纹与自适应步长滑动窗口关键帧比对（完整覆盖 `exact_reencode`、`intro_shifted` 与 `subclip_in_compilation` 三种模式）；
+  - `PerceptualDedupService` 严格跳过 `is_cloud_mount=True` 与 `.strm`（零读取防风控）；暴露 `POST /api/v1/dedup/index`、`POST /api/v1/dedup/scan`、`GET /api/v1/dedup/candidates` 与 `POST /api/v1/dedup/candidates/{id}/resolve`（`merge_fold` 无损合并来源与用户记忆 / `dismiss` 永久忽略）。
+- **Web 控制台建库分类卡片、按创作者浏览与左右视觉查重工作台 + 真 ffmpeg 回归 (`apps/web/{index.html,styles.css,app.js}`, `tests/test_creator_hub_and_perceptual_dedup.py`, `packages/api-schema/openapi-v1.json`)**：
+  - 「接入」页新增 9 宫格大类引导卡片与实时行为说明并在目录卡片显示已锁定大类徽标；「片库」页新增 `🎬 按影片 | 👤 按创作者` 视图切换、冷启动推荐条、快捷新建与别名认领栏；「洗版与整理」页新增国产自拍/网黄视觉去重左右 4 帧对比工作台；
+  - 新增 `tests/test_creator_hub_and_perceptual_dedup.py` 使用真实 `ffmpeg` 合成 720p 原版、360p 角落水印重编码改名版、前置 4 秒彩条片头版、26 秒大合集嵌入版与不同场景对照视频，端到端实证 3 模式 100% 检出、零误报、推荐保留原版、无损合并收藏、永久忽略与网盘零读取；重导 OpenAPI（475 paths）。
 
 ### Added & Fixed (第一性原理统一媒体底盘 V2：OSHash 抗改名移动、7 大内容类型、物化智能分组与隐私隔离、聚类分诊与极简重做)
 - **数据模型与指纹/分类内核 (`server/db/{schema,connection}.py`, `server/media/{fingerprint,classifier}.py`, `server/providers/{base,local_dir}.py`, `server/scraper/cropper.py`, `server/ingest/pipeline.py`)**：

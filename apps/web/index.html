@@ -372,16 +372,43 @@
           </div>
         </div>
 
-        <!-- Search + Quick Scrape + View Ratio -->
+        <!-- Search + Browse Mode (Films vs Creators) + View Ratio -->
         <div class="search-bar">
-          <input id="cat-search" type="search" placeholder="搜番号、标题、演员或标签…" />
-          <select id="cat-view-mode" class="glass-select" style="width: 128px; flex: none;" aria-label="卡片比例">
+          <div class="seg-toggle" id="cat-browse-mode" role="tablist">
+            <button type="button" class="seg-btn active" data-bmode="films">🎬 按影片</button>
+            <button type="button" class="seg-btn" data-bmode="creators">👤 按创作者</button>
+          </div>
+          <input id="cat-search" type="search" placeholder="搜番号、网黄、标题、演员或标签…" />
+          <select id="cat-view-mode" class="glass-select" style="width: 124px; flex: none;" aria-label="卡片比例">
             <option value="auto">📐 自动比例</option>
             <option value="poster_2x3">竖版 2:3</option>
             <option value="landscape_16x9">横屏 16:9</option>
             <option value="shorts_9x16">竖屏 9:16</option>
           </select>
           <button id="btn-cat-search" class="glass-btn">搜索</button>
+        </div>
+
+        <!-- Creator Hub View (Shown when switching to `👤 按创作者`) -->
+        <div id="creator-hub-wrap" class="hidden">
+          <div id="creator-suggestions-wrap" class="step-box hidden" style="margin-bottom: 12px;">
+            <div class="label-strong" style="margin-bottom: 8px;">✨ 自动发现的疑似网黄 / 创作者（一键建卡归拢，以后永远自动认）</div>
+            <div id="creator-suggestions-list" class="cluster-grid" style="margin-bottom: 0;"></div>
+          </div>
+          <div class="row-actions tight" style="margin: 0 0 12px;" data-admin-only="1">
+            <input id="cr-new-name" type="text" placeholder="创作者名（如 XYHH）" style="width: 160px; padding: 7px 10px;" />
+            <input id="cr-new-aliases" type="text" placeholder="别名（逗号分隔，如 小樱花花,@xyhh）" style="width: 240px; padding: 7px 10px;" />
+            <select id="cr-new-kind" class="glass-select" style="width: 145px; padding: 7px 10px;">
+              <option value="cn_selfie">🔥 国产自拍/网黄</option>
+              <option value="twitter_creator">🐦 推特创作者</option>
+              <option value="cn_studio">🎬 国产厂牌演员</option>
+              <option value="3d_artist">🧊 3D/漫剧作者</option>
+              <option value="onlyfans">🌍 OnlyFans/欧美</option>
+              <option value="fc2_seller">📹 FC2 卖家</option>
+            </select>
+            <button id="btn-cr-create" type="button" class="btn-primary avera-cta-primary">+ 建卡并自动认领</button>
+            <span id="cr-msg" class="status-msg"></span>
+          </div>
+          <div id="creator-grid" class="creator-card-grid"></div>
         </div>
 
         <details class="adv-box" style="margin: 0 0 12px;">
@@ -432,7 +459,26 @@
 
         <!-- Unified Add / Edit Resource Library drawer -->
         <div id="lib-admin-box" class="step-box hidden" style="margin-top: 14px;">
-          <div id="lib-form-title" class="label-strong">添加资源库（全程默认只读，绝不改动原盘文件）</div>
+          <div id="lib-form-title" class="label-strong">添加目录 / 片源（全程只读，绝不改动原盘文件）</div>
+
+          <!-- Step 1: 1-Tap Category-First Picker (Prevents cross-contamination & cuts server load) -->
+          <div style="margin: 10px 0 6px;">
+            <div class="dim" style="font-size: 12px; margin-bottom: 6px;">① 这个目录主要放什么内容？（提前选大类，绝不串味也更省性能）</div>
+            <div id="lib-cat-cards" class="cat-picker-grid">
+              <button type="button" class="cat-pick-btn active" data-ctype=""><span>✨</span><strong>混合自动</strong></button>
+              <button type="button" class="cat-pick-btn" data-ctype="jav"><span>🇯🇵</span><strong>JAV</strong></button>
+              <button type="button" class="cat-pick-btn" data-ctype="fc2"><span>📹</span><strong>FC2</strong></button>
+              <button type="button" class="cat-pick-btn" data-ctype="anime"><span>🎨</span><strong>里番</strong></button>
+              <button type="button" class="cat-pick-btn" data-ctype="cn"><span>🎬</span><strong>国产厂牌</strong></button>
+              <button type="button" class="cat-pick-btn" data-ctype="cn_selfie"><span>🔥</span><strong>国产自拍/网黄</strong></button>
+              <button type="button" class="cat-pick-btn" data-ctype="western"><span>🌍</span><strong>欧美</strong></button>
+              <button type="button" class="cat-pick-btn" data-ctype="comic_3d"><span>🧊</span><strong>3D/漫剧</strong></button>
+              <button type="button" class="cat-pick-btn" data-ctype="clip"><span>📱</span><strong>小视频</strong></button>
+            </div>
+            <div id="lib-cat-hint" class="field-hint" style="margin-top: 6px;">✨ 混合自动：入库时自动识别全部 8 大内容类型。</div>
+          </div>
+
+          <div class="dim" style="font-size: 12px; margin: 10px 0 6px;">② 选择接入方式与目录路径</div>
           <div class="source-pills" id="lib-provider-pills">
             <button type="button" class="source-pill active" data-provider="local">本地硬盘 / NAS 目录</button>
             <button type="button" class="source-pill" data-provider="strm">网盘虚拟库（.strm 零风控）</button>
@@ -442,12 +488,12 @@
           <p id="lib-provider-hint" class="field-hint" style="margin: 8px 0 12px;"></p>
 
           <div class="form-grid two-col">
-            <label>资源库名称
-              <input id="lib-name" type="text" placeholder="例如：NAS 本地总盘" />
+            <label>目录名称
+              <input id="lib-name" type="text" placeholder="例如：国产自拍 / 推特网黄" />
             </label>
             <label id="lib-root-wrap">
               <span id="lib-root-label">文件夹路径（对应容器内挂载点）</span>
-              <input id="lib-root" type="text" placeholder="例如 /media" />
+              <input id="lib-root" type="text" placeholder="例如 /media/国产自拍" />
             </label>
             <label id="lib-apikey-wrap" class="hidden">
               <span>API 密钥（在 Emby / Jellyfin 后台生成，编辑时留空保持不变）</span>
@@ -464,19 +510,7 @@
                 <option value="full">同步观影记忆并保留为远端播放源（同本地物理文件自动优先本地去重）</option>
               </select>
             </label>
-            <label id="lib-default-ctype-wrap">
-              <span>目录默认内容类型（保底兜底）</span>
-              <select id="lib-default-ctype" class="glass-select">
-                <option value="">✨ 自动识别（推荐）</option>
-                <option value="jav">🇯🇵 JAV</option>
-                <option value="fc2">📹 FC2</option>
-                <option value="anime">🎨 里番</option>
-                <option value="cn">🇨🇳 国产</option>
-                <option value="western">🌍 欧美</option>
-                <option value="comic_3d">🧊 3D / 漫剧</option>
-                <option value="clip">📱 小视频 / 私藏</option>
-              </select>
-            </label>
+            <input id="lib-default-ctype" type="hidden" value="" />
           </div>
           <div id="lib-show-media-wrap" style="margin-top: 8px;">
             <label class="inline-check" style="font-size: 12px;">
@@ -733,6 +767,21 @@
               </div>
             </details>
           </div>
+        </div>
+
+        <!-- Knife 2: Local Perceptual Video Dedup Workbench (Anti-Reencode / Intro-Shift / Subclip-in-Compilation) -->
+        <div id="dedup-workbench-card" class="channel-card" style="margin-top: 14px;">
+          <div class="channel-head">
+            <div>
+              <div class="label-strong">③ 国产自拍 / 网黄抗重编码视觉去重（仅本地盘，网盘自动跳过防风控）</div>
+              <div class="field-hint">即使换了文件名、重压编码、压低分辨率、加了角落水印或赌场片头，也能并排对比画面揪出重复版并保留最高画质。</div>
+            </div>
+            <div class="row-actions tight" style="margin-top: 0;">
+              <button id="btn-dedup-run" type="button" class="btn-primary avera-cta-primary">🔍 扫描视觉指纹并查重</button>
+            </div>
+          </div>
+          <div id="dedup-msg" class="inline-notice hidden"></div>
+          <div id="dedup-cand-list" class="dedup-cand-list"></div>
         </div>
       </section>
 
@@ -1173,11 +1222,12 @@
           <div class="step-box" style="margin-top: 10px; padding: 10px 12px;">
             <div class="row-actions tight" style="margin-top: 0; align-items: center;">
               <span class="dim" style="font-size: 12px;">类型：</span>
-              <select id="det-ctype-select" class="glass-select" style="width: 145px; padding: 6px 10px;">
+              <select id="det-ctype-select" class="glass-select" style="width: 158px; padding: 6px 10px;">
                 <option value="jav">🇯🇵 JAV</option>
                 <option value="fc2">📹 FC2</option>
                 <option value="anime">🎨 里番</option>
-                <option value="cn">🇨🇳 国产</option>
+                <option value="cn">🎬 国产厂牌</option>
+                <option value="cn_selfie">🔥 国产自拍/网黄</option>
                 <option value="western">🌍 欧美</option>
                 <option value="comic_3d">🧊 3D/漫剧</option>
                 <option value="clip">📱 小视频</option>

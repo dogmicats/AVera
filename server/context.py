@@ -26,6 +26,7 @@ from server.config import (
 from server.db.backup import BackupManager
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.migrate_v3 import LegacyMigrationEngine
+from server.domains.creators import CreatorHubService
 from server.domains.discovery import DiscoveryDomainService
 from server.domains.media_experience import MediaExperienceDomainService
 from server.domains.preferences_qr import PreferencesAndQRService
@@ -41,6 +42,7 @@ from server.media.signing import MediaSigner
 from server.media.media_optimizer import MediaSlimmerService
 from server.media.streaming import CloudBlockCache
 from server.media.thumbs import THUMB_ASSET_VERSION, ThumbnailPipeline
+from server.media.vhash import PerceptualDedupService
 from server.network.discovery import LanDiscoveryService
 from server.plugins.manager import PluginManager
 from server.providers.emby_jellyfin import EmbyJellyfinProvider
@@ -165,6 +167,8 @@ class AppContext:
 
         # M3.5 Unified Domain Services (canonical_key-centered, shared by /api/v1/* and /api/user/*)
         self.smart_groups = SmartGroupService(self.db)
+        self.creators = CreatorHubService(self.db)
+        self.perceptual_dedup = PerceptualDedupService(self.db, settings.assets_dir, quality_mgr=self.quality)
         self.query_builder = UnifiedQueryBuilder(self.db, smart_groups=self.smart_groups)
         self.discovery = DiscoveryDomainService(
             self.db,
@@ -195,6 +199,8 @@ class AppContext:
             self.shorts,
             self.query_builder,
             self.smart_groups,
+            self.creators,
+            self.perceptual_dedup,
             self.discovery,
             self.media_exp,
             self.search_stats_tier,

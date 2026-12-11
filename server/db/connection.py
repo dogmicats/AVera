@@ -13,6 +13,7 @@ from server.config import SQLITE_BUSY_TIMEOUT_MS
 from server.db.schema import (
     CATALOG_MIGRATIONS,
     CATALOG_SCHEMA_V3_COLUMNS,
+    CATALOG_SCHEMA_V4_COLUMNS,
     USER_MIGRATIONS,
     USER_SCHEMA_V6_COLUMNS,
 )
@@ -137,12 +138,16 @@ class DatabaseManager:
         if self._current_version(self.catalog_path) >= 1:
             with self.catalog_db() as cconn:
                 self._ensure_table_columns(cconn, CATALOG_SCHEMA_V3_COLUMNS)
+                self._ensure_table_columns(cconn, CATALOG_SCHEMA_V4_COLUMNS)
         cat_ver = self._run_migrations(
             self.catalog_path, "catalog", catalog_migrations or CATALOG_MIGRATIONS
         )
         if cat_ver >= 3:
             with self.catalog_db() as cconn:
                 self._ensure_table_columns(cconn, CATALOG_SCHEMA_V3_COLUMNS)
+        if cat_ver >= 4:
+            with self.catalog_db() as cconn:
+                self._ensure_table_columns(cconn, CATALOG_SCHEMA_V4_COLUMNS)
         usr_ver = self._run_migrations(
             self.user_path, "user", user_migrations or USER_MIGRATIONS
         )
@@ -193,6 +198,8 @@ class DatabaseManager:
                     self._ensure_table_columns(conn, USER_SCHEMA_V6_COLUMNS)
                 elif db_label == "catalog" and ver == 3:
                     self._ensure_table_columns(conn, CATALOG_SCHEMA_V3_COLUMNS)
+                elif db_label == "catalog" and ver == 4:
+                    self._ensure_table_columns(conn, CATALOG_SCHEMA_V4_COLUMNS)
                 conn.executescript(sql)
                 conn.execute(
                     "INSERT OR REPLACE INTO schema_migrations(version, applied_at, note) VALUES(?,?,?)",

@@ -95,11 +95,12 @@ def classify_orientation(width: int, height: int) -> str:
     return "square"
 
 
-def probe_video_meta(path: Path, *, timeout: float = 3.0) -> dict[str, Any]:
-    """Lightweight local `ffprobe` read of duration, resolution, orientation, and embedded title.
+def probe_video_meta(path: Path, *, timeout: float = 3.0, timeout_sec: float | None = None) -> dict[str, Any]:
+    """Lightweight local `ffprobe` read of duration, resolution, fps, bitrate, codec, orientation, and embedded title.
 
     Gracefully returns `{}` when `ffprobe` is missing or the file is not a valid media container.
     """
+    eff_timeout = float(timeout_sec if timeout_sec is not None else timeout)
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         return {}
@@ -122,7 +123,7 @@ def probe_video_meta(path: Path, *, timeout: float = 3.0) -> dict[str, Any]:
             ],
             capture_output=True,
             text=True,
-            timeout=timeout,
+            timeout=eff_timeout,
             check=False,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
@@ -166,11 +167,38 @@ def probe_video_meta(path: Path, *, timeout: float = 3.0) -> dict[str, Any]:
                 dur = int(round(float(s0.get("duration") or 0.0)))
             except (TypeError, ValueError):
                 pass
+    fps = 0.0
+    bitrate_kbps = 0
+    codec = ""
+    if streams and isinstance(streams[0], dict):
+        s0 = streams[0]
+        codec = str(s0.get("codec_name") or "").lower()
+        r_rate = str(s0.get("avg_frame_rate") or s0.get("r_frame_rate") or "")
+        if "/" in r_rate:
+            try:
+                num_s, den_s = r_rate.split("/", 1)
+                if float(den_s) > 0:
+                    fps = round(float(num_s) / float(den_s), 2)
+            except (TypeError, ValueError):
+                fps = 0.0
+        try:
+            br_raw = int(s0.get("bit_rate") or fmt.get("bit_rate") or 0)
+            bitrate_kbps = max(0, br_raw // 1000)
+        except (TypeError, ValueError):
+            bitrate_kbps = 0
+    if bitrate_kbps <= 0 and dur > 0:
+        try:
+            bitrate_kbps = max(0, int((p.stat().st_size * 8) / (dur * 1000)))
+        except OSError:
+            bitrate_kbps = 0
     title = str((fmt.get("tags") or {}).get("title") or "").strip()
     return {
         "duration_sec": max(0, dur),
         "width": max(0, width),
         "height": max(0, height),
+        "fps": fps,
+        "bitrate_kbps": bitrate_kbps,
+        "codec": codec,
         "orientation": classify_orientation(width, height),
         "embedded_title": title,
     }
@@ -248,3 +276,82 @@ def extract_smart_frame_poster(
         except OSError:
             pass
     return ""
+
+
+def extract_skip_intro_previews(
+    video_path: Path,
+    dst_dir: Path,
+    *,
+    key_prefix: str = "",
+    duration_sec: int = 0,
+    count: int = 4,
+    timeout: float = 12.0,
+) -> list[str]:
+    """Extract 4 crisp WebP preview frames skipping the first 15% (avoids casino/gambling intros & black frames).
+
+    STRICTLY for local physical drives only (NEVER call on cloud mounts or `.strm`).
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return []
+    src = Path(video_path)
+    if not src.is_file():
+        return []
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    key = (key_prefix or "").strip() or hashlib.sha256(f"{src.resolve()}|{src.stat().st_size}".encode("utf-8")).hexdigest()[:14]
+
+    n = max(1, min(6, int(count or 4)))
+    dur = max(1, int(duration_sec or 0))
+    if dur <= 2:
+        ratios = [0.2]
+    else:
+        # Spread cleanly across 18% .. 85% (skips opening 15% ad intros & closing credits!)
+        ratios = [0.18 + (0.67 * i / max(1, n - 1)) for i in range(n)]
+
+    out_paths: list[str] = []
+    for idx, frac in enumerate(ratios):
+        out_p = dst_dir / f"v4_prev_{key}_{idx}.webp"
+        if out_p.is_file() and out_p.stat().st_size > 150:
+            out_paths.append(str(out_p).replace("\\", "/"))
+            continue
+        seek_t = round(max(0.0, dur * frac), 2)
+        tmp_p = out_p.with_suffix(".tmp.webp")
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    str(seek_t),
+                    "-i",
+                    str(src),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale='min(480,iw)':-2",
+                    "-c:v",
+                    "libwebp",
+                    "-quality",
+                    "76",
+                    "-y",
+                    str(tmp_p),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode == 0 and tmp_p.is_file() and tmp_p.stat().st_size > 150:
+                os.replace(tmp_p, out_p)
+                out_paths.append(str(out_p).replace("\\", "/"))
+        except Exception:
+            pass
+        finally:
+            try:
+                tmp_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return out_paths

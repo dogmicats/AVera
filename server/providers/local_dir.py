@@ -9,6 +9,7 @@ Guardrails enforced:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -19,6 +20,11 @@ from typing import Any
 
 from server.db.canonical import parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.domains.creators import (
+    clean_selfie_filename,
+    match_creators_for_path,
+    parse_sidecar_social_meta,
+)
 from server.media.classifier import (
     build_non_standard_canonical_key,
     classify_media_item,
@@ -531,6 +537,46 @@ class LocalDirProvider:
                 nfo_path = _find_companion_nfo(file_path, parent_snap)
                 nfo = parse_nfo_file(nfo_path) if nfo_path else {}
                 has_nfo = bool(nfo)
+                # Absorb yt-dlp / gallery-dl `.info.json` or `.txt` tweet sidecars for UGC/selfie files (local only!)
+                social_meta: dict[str, Any] = {}
+                if not has_nfo and not is_cloud_mount and not is_strm:
+                    social_meta = parse_sidecar_social_meta(file_path)
+                    if social_meta:
+                        sc_name = str(social_meta.get("creator_name") or social_meta.get("creator") or "").strip()
+                        nfo = {
+                            "title": social_meta.get("title") or "",
+                            "plot": social_meta.get("plot") or "",
+                            "actors": [sc_name] if sc_name else [],
+                            "tags": list(social_meta.get("tags") or []),
+                            "release_date": social_meta.get("release_date") or "",
+                            "runtime_sec": int(social_meta.get("duration_sec") or 0),
+                        }
+                        if sc_name:
+                            # Ensure sidecar creator is registered in actors as creator_kind='cn_selfie'/'twitter_creator'
+                            sc_handle = str(social_meta.get("social_handle") or "").strip()
+                            sc_plat = str(social_meta.get("platform") or "").strip()
+                            sc_kind = "twitter_creator" if sc_plat == "twitter" else "cn_selfie"
+                            init_aliases = [x for x in (sc_handle, sc_handle.lstrip("@")) if x]
+                            conn.execute(
+                                "INSERT OR IGNORE INTO actors(canonical_name, aliases_json, creator_kind, social_handle, platform, auto_match_enabled, updated_at) "
+                                "VALUES(?,?,?,?,?,1,?)",
+                                (sc_name, json.dumps(init_aliases, ensure_ascii=False), sc_kind, sc_handle, sc_plat, now),
+                            )
+                            if init_aliases:
+                                arow = conn.execute(
+                                    "SELECT id, aliases_json FROM actors WHERE canonical_name = ?",
+                                    (sc_name,),
+                                ).fetchone()
+                                if arow:
+                                    try:
+                                        cur_al = list(json.loads(arow["aliases_json"] or "[]"))
+                                    except Exception:
+                                        cur_al = []
+                                    merged_al = list(dict.fromkeys([*cur_al, *init_aliases]))
+                                    conn.execute(
+                                        "UPDATE actors SET aliases_json = ?, updated_at = ? WHERE id = ?",
+                                        (json.dumps(merged_al, ensure_ascii=False), now, int(arow["id"])),
+                                    )
                 identity, affix_hits = self.affix.parse_with_learned_rules(
                     file_path,
                     explicit_number=nfo.get("number", ""),
@@ -675,11 +721,28 @@ class LocalDirProvider:
                     t0_status = "pending_scrape"
 
                 # Never overwrite an already-scraped title with a raw filename stem when no NFO exists
+                ugc_clean = (
+                    clean_selfie_filename(file_path.stem, file_path.parent.name if file_path.parent else "")
+                    if cls.content_type in ("cn_selfie", "cn", "clip", "comic_3d")
+                    else {}
+                )
+                # Auto-claim known Creators / 网黄 via filename OR parent-folder alias matching!
+                matched_creators = (
+                    match_creators_for_path(conn, file_path, title=str(nfo.get("title") or ugc_clean.get("clean_title") or ""))
+                    if cls.content_type in ("cn_selfie", "cn", "clip", "comic_3d", "western", "fc2")
+                    else []
+                )
+                merged_actors = list(dict.fromkeys([*(nfo.get("actors") or []), *matched_creators]))
+                merged_tags = list(dict.fromkeys([*(nfo.get("tags") or []), *(ugc_clean.get("tags") or [])]))
+                if ugc_clean.get("watermark_penalty"):
+                    media_info["watermark_penalty"] = 1
+
+                fallback_title = ugc_clean.get("clean_title") or file_path.stem
                 resolved_title = nfo.get("title") or (
-                    "" if (existing_row and str(existing_row["title"] or "").strip()) else file_path.stem
+                    "" if (existing_row and str(existing_row["title"] or "").strip()) else fallback_title
                 )
                 has_meta_flag = bool(
-                    nfo.get("plot") or nfo.get("actors") or nfo.get("studio") or nfo.get("release_date")
+                    nfo.get("plot") or merged_actors or nfo.get("studio") or nfo.get("release_date") or bool(social_meta)
                 )
                 item_id = upsert_catalog_item(
                     conn,
@@ -688,8 +751,8 @@ class LocalDirProvider:
                     title=resolved_title,
                     original_title=nfo.get("original_title", ""),
                     plot=nfo.get("plot", ""),
-                    actors=nfo.get("actors") or [],
-                    tags=nfo.get("tags") or [],
+                    actors=merged_actors,
+                    tags=merged_tags,
                     studio=nfo.get("studio", ""),
                     series=nfo.get("series", ""),
                     publisher=nfo.get("publisher", ""),

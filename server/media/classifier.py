@@ -24,14 +24,87 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-CONTENT_TYPE_META: dict[str, dict[str, str]] = {
-    "jav": {"code": "jav", "label": "JAV", "icon": "🇯🇵", "default_view": "poster_2x3"},
-    "fc2": {"code": "fc2", "label": "FC2", "icon": "📹", "default_view": "landscape_16x9"},
-    "anime": {"code": "anime", "label": "里番", "icon": "🎨", "default_view": "poster_2x3"},
-    "cn": {"code": "cn", "label": "国产", "icon": "🇨🇳", "default_view": "landscape_16x9"},
-    "western": {"code": "western", "label": "欧美", "icon": "🌍", "default_view": "landscape_16x9"},
-    "comic_3d": {"code": "comic_3d", "label": "3D/漫剧", "icon": "🧊", "default_view": "landscape_16x9"},
-    "clip": {"code": "clip", "label": "小视频", "icon": "📱", "default_view": "shorts_9x16"},
+CONTENT_TYPE_META: dict[str, dict[str, Any]] = {
+    "jav": {
+        "code": "jav",
+        "label": "JAV",
+        "icon": "🇯🇵",
+        "default_view": "poster_2x3",
+        "scraper_mode": "jav",
+        "creator_centric": False,
+        "perceptual_dedup": False,
+        "hint": "自动番号归一、多源刮削、竖版人脸裁图与中字匹配",
+    },
+    "fc2": {
+        "code": "fc2",
+        "label": "FC2",
+        "icon": "📹",
+        "default_view": "landscape_16x9",
+        "scraper_mode": "fc2",
+        "creator_centric": True,
+        "perceptual_dedup": False,
+        "hint": "按 FC2 番号与卖家识别，横屏展示不误切封面",
+    },
+    "anime": {
+        "code": "anime",
+        "label": "里番",
+        "icon": "🎨",
+        "default_view": "poster_2x3",
+        "scraper_mode": "none",
+        "creator_centric": False,
+        "perceptual_dedup": True,
+        "hint": "跳过 JAV 刮削，自动识别 OVA/分集并防同名 01.mp4 撞车",
+    },
+    "cn": {
+        "code": "cn",
+        "label": "国产厂牌",
+        "icon": "🎬",
+        "default_view": "landscape_16x9",
+        "scraper_mode": "cn_studio",
+        "creator_centric": True,
+        "perceptual_dedup": True,
+        "hint": "识别麻豆/糖心/91制片厂/星空等厂牌编号，跳过 JAV 刮削",
+    },
+    "cn_selfie": {
+        "code": "cn_selfie",
+        "label": "国产自拍/网黄",
+        "icon": "🔥",
+        "default_view": "shorts_9x16",
+        "scraper_mode": "creator_only",
+        "creator_centric": True,
+        "perceptual_dedup": True,
+        "hint": "按网黄/推特别名自动归拢、跳过片头抽封面、支持抗重编码视觉去重",
+    },
+    "western": {
+        "code": "western",
+        "label": "欧美",
+        "icon": "🌍",
+        "default_view": "landscape_16x9",
+        "scraper_mode": "none",
+        "creator_centric": True,
+        "perceptual_dedup": True,
+        "hint": "识别欧美厂牌/OF 命名，横屏展示不误切封面",
+    },
+    "comic_3d": {
+        "code": "comic_3d",
+        "label": "3D/漫剧",
+        "icon": "🧊",
+        "default_view": "landscape_16x9",
+        "scraper_mode": "none",
+        "creator_centric": True,
+        "perceptual_dedup": True,
+        "hint": "识别 3D/MMD/同人漫剧与作者，支持抗重编码视觉去重",
+    },
+    "clip": {
+        "code": "clip",
+        "label": "小视频",
+        "icon": "📱",
+        "default_view": "shorts_9x16",
+        "scraper_mode": "none",
+        "creator_centric": True,
+        "perceptual_dedup": True,
+        "hint": "竖屏短片直通入库，不进收件箱、不污染长片统计与推荐",
+    },
 }
 VALID_CONTENT_TYPES = set(CONTENT_TYPE_META.keys())
 
@@ -49,8 +122,13 @@ _CN_CODE_RE = re.compile(
     re.I,
 )
 _CN_KW_RE = re.compile(
-    r"(?:麻豆|糖心|果冻传媒|天美传媒|星空传媒|蜜桃传媒|精东影业|91制片厂|杏吧|探花|国产(?:原创|自拍|传媒|精品)?|"
-    r"玩偶姐姐|hongkongdoll|nana[_\s-]?taipei|小宝寻花|大象传媒|乌鸦传媒|葫芦影业|香蕉视频|扣扣传媒|冠希传媒)",
+    r"(?:麻豆|糖心|果冻传媒|天美传媒|星空传媒|蜜桃传媒|精东影业|91制片厂|杏吧|探花|国产(?:原创|传媒|精品)|"
+    r"大象传媒|乌鸦传媒|葫芦影业|香蕉视频|扣扣传媒|冠希传媒)",
+    re.I,
+)
+_CN_SELFIE_KW_RE = re.compile(
+    r"(?:国产自拍|推特(?:网黄|网红|大神|女神|福利姬|反差)?|网黄|福利姬|电报流出|tg流出|微信群流出|"
+    r"91大神|反差婊|母狗|玩偶姐姐|hongkongdoll|nana[_\s-]?taipei|小宝寻花|微博福利|推特合集|网黄合集|自拍合集)",
     re.I,
 )
 
@@ -148,8 +226,18 @@ def normalize_content_type(raw: str | None) -> str:
         "里番": "anime",
         "动漫": "anime",
         "国产": "cn",
+        "国产厂牌": "cn",
+        "cn_studio": "cn",
         "chinese": "cn",
         "madou": "cn",
+        "国产自拍": "cn_selfie",
+        "网黄": "cn_selfie",
+        "推特网黄": "cn_selfie",
+        "自拍": "cn_selfie",
+        "selfie": "cn_selfie",
+        "twitter": "cn_selfie",
+        "onlyfans": "cn_selfie",
+        "福利姬": "cn_selfie",
         "欧美": "western",
         "us": "western",
         "eu": "western",
@@ -175,6 +263,8 @@ def infer_dir_default_content_type(name: str = "", path: str = "") -> str:
         return "anime"
     if _COMIC_3D_RE.search(hay):
         return "comic_3d"
+    if _CN_SELFIE_KW_RE.search(hay):
+        return "cn_selfie"
     if _CN_KW_RE.search(hay):
         return "cn"
     if _WESTERN_KW_RE.search(hay):
@@ -333,6 +423,9 @@ def classify_media_item(
     m_cn = _CN_CODE_RE.search(fname) or _CN_CODE_RE.search(number or "")
     if m_cn or _CN_KW_RE.search(combined):
         return _with_ep("cn", "high", "cn_studio_pattern", scrape_jav=False, triage=False, meta_exp=True)
+
+    if _CN_SELFIE_KW_RE.search(combined):
+        return _with_ep("cn_selfie", "high", "cn_selfie_pattern", scrape_jav=False, triage=False, meta_exp=False)
 
     if _COMIC_3D_RE.search(combined):
         return _with_ep("comic_3d", "high", "comic_3d_pattern", scrape_jav=False, triage=False, meta_exp=False)

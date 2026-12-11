@@ -513,7 +513,7 @@ class AutoIngestPipeline:
         number = str(item["number"]) if item else ck
         t0_status = str(comp["tier0_status"]) if comp else ""
         content_type = str(item["content_type"] or "").strip().lower() if item else ""
-        is_non_jav_direct = content_type in ("anime", "cn", "western", "comic_3d", "clip")
+        is_non_jav_direct = content_type in ("anime", "cn", "cn_selfie", "western", "comic_3d", "clip")
 
         if is_ns:
             # Dirty/ambiguous JAV filename directly routed into Scrape Triage Inbox
@@ -648,13 +648,13 @@ class AutoIngestPipeline:
             "cloud_guarded": is_cloud or is_strm,
         }
 
-        # 0. Auto non-black frame thumbnail for unscraped local videos missing poster_path (STRICTLY skipped on cloud/strm!)
+        # 0. Auto non-black skip-intro frame thumbnail for unscraped local videos missing poster_path (STRICTLY skipped on cloud/strm!)
         if not is_cloud and not is_strm:
             try:
-                from server.media.fingerprint import extract_smart_frame_poster
+                from server.media.fingerprint import extract_skip_intro_previews, extract_smart_frame_poster
                 with self.db.catalog_db() as cconn:
                     prow = cconn.execute(
-                        "SELECT id, poster_path, runtime_sec FROM catalog_items WHERE canonical_key = ?",
+                        "SELECT id, poster_path, extrafanart_json, runtime_sec, content_type FROM catalog_items WHERE canonical_key = ?",
                         (ck,),
                     ).fetchone()
                     src_fp = str(job.get("file_path") or "")
@@ -667,16 +667,26 @@ class AutoIngestPipeline:
                             src_fp = str(srow["file_path"]) if srow else ""
                         if src_fp and Path(src_fp).is_file() and Path(src_fp).stat().st_size >= 16_384:
                             frame_dir = self.db.db_dir.parent / "assets" / "frame_posters"
-                            out_frame = frame_dir / f"{int(prow['id'])}_frame.webp"
-                            fres = extract_smart_frame_poster(
-                                src_fp,
-                                out_frame,
+                            out_poster = extract_smart_frame_poster(
+                                Path(src_fp),
+                                frame_dir,
                                 duration_sec=int(prow["runtime_sec"] or 0),
                             )
-                            if fres.get("ok") and fres.get("output_path"):
+                            if out_poster:
+                                upd_extra = prow["extrafanart_json"] or "[]"
+                                if str(prow["content_type"] or "").lower() in ("cn_selfie", "clip", "cn", "comic_3d") and upd_extra == "[]":
+                                    prevs = extract_skip_intro_previews(
+                                        Path(src_fp),
+                                        frame_dir,
+                                        key_prefix=f"item_{int(prow['id'])}",
+                                        duration_sec=int(prow["runtime_sec"] or 0),
+                                        count=4,
+                                    )
+                                    if prevs:
+                                        upd_extra = json.dumps(prevs, ensure_ascii=False)
                                 cconn.execute(
-                                    "UPDATE catalog_items SET poster_path = ?, updated_at = ? WHERE id = ?",
-                                    (str(fres["output_path"]), utc_now_iso(), int(prow["id"])),
+                                    "UPDATE catalog_items SET poster_path = ?, extrafanart_json = ?, updated_at = ? WHERE id = ?",
+                                    (out_poster, upd_extra, utc_now_iso(), int(prow["id"])),
                                 )
                                 out["frame_poster_ok"] = True
             except Exception:

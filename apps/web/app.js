@@ -1169,10 +1169,10 @@
       if ($("lib-emby-sync-mode")) $("lib-emby-sync-mode").value = cfg.sync_mode || "memory_only";
       if ($("lib-emby-jav-only")) $("lib-emby-jav-only").checked = cfg.only_jav_pattern !== false;
       if ($("lib-show-as-media")) $("lib-show-as-media").checked = lib.show_as_media_library !== false;
-      if ($("lib-default-ctype")) $("lib-default-ctype").value = cfg.default_content_type || "";
+      selectLibCategoryCard(cfg.default_content_type || "");
       $("btn-lib-add").textContent = "保存修改";
     } else {
-      if (titleEl) titleEl.textContent = "添加资源库（全程默认只读，绝不改动原盘文件）";
+      if (titleEl) titleEl.textContent = "添加目录 / 片源（全程只读，绝不改动原盘文件）";
       if (pills) pills.classList.remove("hidden");
       updateProviderForm("local");
       $("lib-name").value = "";
@@ -1182,8 +1182,8 @@
       if ($("lib-emby-sync-mode")) $("lib-emby-sync-mode").value = "memory_only";
       if ($("lib-emby-jav-only")) $("lib-emby-jav-only").checked = true;
       if ($("lib-show-as-media")) $("lib-show-as-media").checked = true;
-      if ($("lib-default-ctype")) $("lib-default-ctype").value = "";
-      $("btn-lib-add").textContent = "保存资源库";
+      selectLibCategoryCard("");
+      $("btn-lib-add").textContent = "保存目录";
     }
     box.classList.remove("hidden");
     box.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -1615,7 +1615,8 @@
     const ctBadges = {
       fc2: "📹 FC2",
       anime: "🎨 里番",
-      cn: "🇨🇳 国产",
+      cn: "🎬 国产厂牌",
+      cn_selfie: "🔥 国产自拍",
       western: "🌍 欧美",
       comic_3d: "🧊 3D/漫剧",
       clip: "📱 小视频",
@@ -2146,12 +2147,24 @@
         typePill.className = "safe-pill";
         const isMemOnly = (lib.config || {}).sync_mode === "memory_only";
         const pureResTag = lib.show_as_media_library === false ? " · 纯资源库" : "";
+        const ctLabels = {
+          jav: "🇯🇵 JAV",
+          fc2: "📹 FC2",
+          anime: "🎨 里番",
+          cn: "🎬 国产厂牌",
+          cn_selfie: "🔥 国产自拍",
+          western: "🌍 欧美",
+          comic_3d: "🧊 3D/漫剧",
+          clip: "📱 小视频",
+        };
+        const libDefCt = (lib.config || {}).default_content_type || "";
+        const catTag = ctLabels[libDefCt] ? ` · ${ctLabels[libDefCt]}` : "";
         typePill.textContent =
           (lib.provider === "emby" || lib.provider === "jellyfin"
             ? (isMemOnly ? `🧠 ${PROVIDER_CN[lib.provider] || lib.provider}·仅记忆` : `🎬 ${PROVIDER_CN[lib.provider] || lib.provider}`)
             : isCloudLib
               ? "☁️ 网盘防风控"
-              : "💾 本地硬盘") + pureResTag;
+              : "💾 本地硬盘") + catTag + pureResTag;
         head.appendChild(nm);
         head.appendChild(typePill);
         card.appendChild(head);
@@ -2677,7 +2690,7 @@
       setStatus("sgrp-msg", "", false);
       // Suggest crisp default group name
       const parts = [];
-      const ctNames = { jav: "JAV", fc2: "FC2", anime: "里番", cn: "国产", western: "欧美", comic_3d: "3D漫剧", clip: "小视频" };
+      const ctNames = { jav: "JAV", fc2: "FC2", anime: "里番", cn: "国产厂牌", cn_selfie: "国产自拍", western: "欧美", comic_3d: "3D漫剧", clip: "小视频" };
       for (const ct of activeContentTypes) parts.push(ctNames[ct] || ct);
       if (activeLibraryName) parts.push(activeLibraryName);
       for (const fc of FEATURE_CHIPS) {
@@ -2763,11 +2776,14 @@
     if (mode === "auto") {
       if (activeGroupObj && activeGroupObj.view_mode && activeGroupObj.view_mode !== "auto") {
         mode = activeGroupObj.view_mode;
-      } else if (activeContentTypes.size === 1 && activeContentTypes.has("clip")) {
+      } else if (
+        activeContentTypes.size === 1 &&
+        (activeContentTypes.has("clip") || activeContentTypes.has("cn_selfie"))
+      ) {
         mode = "shorts_9x16";
       } else if (
         activeContentTypes.size > 0 &&
-        Array.from(activeContentTypes).every((x) => ["anime", "western", "comic_3d"].includes(x))
+        Array.from(activeContentTypes).every((x) => ["anime", "western", "comic_3d", "cn"].includes(x))
       ) {
         mode = "landscape_16x9";
       } else {
@@ -2775,6 +2791,305 @@
       }
     }
     grid.setAttribute("data-view-mode", mode);
+  }
+
+  // --- Category-First Onboarding Picker, Creator Hub & Local Perceptual Dedup Workbench ---
+
+  const CAT_HINTS = {
+    "": "✨ 混合自动：入库时自动识别全部 8 大内容类型。",
+    jav: "🇯🇵 JAV：启用番号归一、多源刮削、竖版人脸裁图与中字自动匹配。",
+    fc2: "📹 FC2：按 FC2 番号与卖家识别，横屏比例展示。",
+    anime: "🎨 里番：跳过 JAV 刮削，自动识别 OVA/分集并防不同文件夹 01.mp4 撞车。",
+    cn: "🎬 国产厂牌：识别麻豆/糖心/91制片厂/星空等编号，跳过 JAV 刮削。",
+    cn_selfie: "🔥 国产自拍/网黄：跳过 JAV 刮削，按网黄别名自动归拢、跳过片头抽封面，支持抗重编码视觉去重。",
+    western: "🌍 欧美：识别欧美厂牌与 OF 命名，横屏比例展示不误切封面。",
+    comic_3d: "🧊 3D/漫剧：识别 3D/MMD/同人漫剧与作者，支持抗重编码视觉去重。",
+    clip: "📱 小视频：竖屏直通入库，不进收件箱、不污染长片统计与每日推荐。",
+  };
+
+  function selectLibCategoryCard(ctype) {
+    const val = String(ctype || "");
+    if ($("lib-default-ctype")) $("lib-default-ctype").value = val;
+    document.querySelectorAll("#lib-cat-cards .cat-pick-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.ctype === val);
+    });
+    if ($("lib-cat-hint")) $("lib-cat-hint").textContent = CAT_HINTS[val] || CAT_HINTS[""];
+  }
+
+  document.querySelectorAll("#lib-cat-cards .cat-pick-btn").forEach((btn) => {
+    btn.addEventListener("click", () => selectLibCategoryCard(btn.dataset.ctype || ""));
+  });
+
+  let catalogBrowseMode = "films"; // "films" | "creators"
+
+  function setCatalogBrowseMode(mode) {
+    catalogBrowseMode = mode === "creators" ? "creators" : "films";
+    document.querySelectorAll("#cat-browse-mode .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.bmode === catalogBrowseMode);
+    });
+    if ($("creator-hub-wrap")) $("creator-hub-wrap").classList.toggle("hidden", catalogBrowseMode !== "creators");
+    if ($("cat-grid")) $("cat-grid").classList.toggle("hidden", catalogBrowseMode === "creators");
+    if (catalogBrowseMode === "creators") {
+      loadCreatorsHub();
+    } else {
+      loadCatalog();
+    }
+  }
+
+  document.querySelectorAll("#cat-browse-mode .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setCatalogBrowseMode(btn.dataset.bmode));
+  });
+
+  async function loadCreatorsHub() {
+    const grid = $("creator-grid");
+    const sugWrap = $("creator-suggestions-wrap");
+    const sugList = $("creator-suggestions-list");
+    if (!grid) return;
+    const q = $("cat-search") ? $("cat-search").value.trim() : "";
+    const ct = activeContentTypes.size === 1 ? Array.from(activeContentTypes)[0] : "";
+    try {
+      const [cRes, sRes] = await Promise.all([
+        api(`/creators?creator_kind=all&content_type=${encodeURIComponent(ct)}&q=${encodeURIComponent(q)}&limit=60`),
+        api("/creators/suggestions").catch(() => ({ items: [] })),
+      ]);
+
+      // Cold-start suggestions
+      if (sugWrap && sugList) {
+        const sugs = sRes.items || [];
+        sugWrap.classList.toggle("hidden", !sugs.length);
+        sugList.textContent = "";
+        for (const sg of sugs.slice(0, 6)) {
+          const card = document.createElement("div");
+          card.className = "cluster-card";
+          const hd = document.createElement("strong");
+          hd.textContent = `🔥 疑似创作者「${sg.name}」 · ${sg.count} 部视频`;
+          const sub = document.createElement("div");
+          sub.className = "dim";
+          sub.style.fontSize = "12px";
+          sub.textContent = `示例：${(sg.sample_titles || []).slice(0, 2).join(" / ")}`;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn-primary avera-cta-primary";
+          btn.textContent = `一键建卡归拢「${sg.name}」`;
+          btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            await api("/creators/claim-suggestion", {
+              method: "POST",
+              body: JSON.stringify({
+                name: sg.name,
+                item_ids: sg.item_ids,
+                aliases: sg.aliases || [],
+                social_handle: sg.social_handle || "",
+                creator_kind: sg.creator_kind || "cn_selfie",
+              }),
+            });
+            setStatus("cr-msg", `✓ 已创建「${sg.name}」并自动归拢 ${sg.count} 部视频，今后同名新片将自动识别。`, false);
+            loadCreatorsHub();
+          });
+          card.appendChild(hd);
+          card.appendChild(sub);
+          card.appendChild(btn);
+          sugList.appendChild(card);
+        }
+      }
+
+      grid.textContent = "";
+      const creators = cRes.items || [];
+      if (!creators.length) {
+        const em = document.createElement("div");
+        em.className = "empty-state";
+        em.textContent = "暂无创作者档案：可在上方输入网黄名和别名一键建卡自动认领，或先接入国产自拍目录。";
+        grid.appendChild(em);
+        return;
+      }
+      for (const cr of creators) {
+        const card = document.createElement("div");
+        card.className = "creator-card";
+        const hd = document.createElement("div");
+        hd.className = "library-card-head";
+        const nm = document.createElement("strong");
+        nm.textContent = `${cr.name}${cr.social_handle ? ` (${cr.social_handle})` : ""}`;
+        const pill = document.createElement("span");
+        pill.className = "safe-pill";
+        pill.textContent = `${cr.item_count} 部${cr.open_duplicates > 0 ? ` · ${cr.open_duplicates} 组重复` : ""}`;
+        hd.appendChild(nm);
+        hd.appendChild(pill);
+        card.appendChild(hd);
+
+        if ((cr.aliases || []).length) {
+          const al = document.createElement("div");
+          al.className = "dim";
+          al.style.fontSize = "12px";
+          al.textContent = `自动认领别名：${cr.aliases.join(" / ")}`;
+          card.appendChild(al);
+        }
+        if ((cr.preview_posters || []).length) {
+          const pv = document.createElement("div");
+          pv.className = "creator-previews";
+          for (const u of cr.preview_posters.slice(0, 4)) {
+            const img = document.createElement("img");
+            img.src = u.startsWith("/") ? `.${u}` : u;
+            img.loading = "lazy";
+            pv.appendChild(img);
+          }
+          card.appendChild(pv);
+        }
+        card.addEventListener("click", () => {
+          activeActorFilter = cr.name;
+          setCatalogBrowseMode("films");
+        });
+        grid.appendChild(card);
+      }
+    } catch (err) {
+      grid.textContent = `加载创作者列表失败：${err.message}`;
+    }
+  }
+
+  if ($("btn-cr-create")) {
+    $("btn-cr-create").addEventListener("click", async () => {
+      const name = $("cr-new-name").value.trim();
+      const aliases = ($("cr-new-aliases").value || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      const kind = $("cr-new-kind").value;
+      if (!name) {
+        setStatus("cr-msg", "请填写创作者名称（如 XYHH）。", true);
+        return;
+      }
+      try {
+        const res = await api("/creators", {
+          method: "POST",
+          body: JSON.stringify({ name, aliases, creator_kind: kind, retroactive_claim: true }),
+        });
+        $("cr-new-name").value = "";
+        $("cr-new-aliases").value = "";
+        setStatus("cr-msg", `✓ 已创建「${res.name}」，自动认领现有影片 ${res.claimed_count || 0} 部！`, false);
+        loadCreatorsHub();
+      } catch (err) {
+        setStatus("cr-msg", err.message, true);
+      }
+    });
+  }
+
+  async function loadDedupCandidates() {
+    const wrap = $("dedup-cand-list");
+    if (!wrap) return;
+    try {
+      const res = await api("/dedup/candidates?status=open");
+      const items = res.items || [];
+      wrap.textContent = "";
+      if (!items.length) {
+        const em = document.createElement("div");
+        em.className = "dim";
+        em.style.fontSize = "12px";
+        em.textContent = "暂无待确认的视觉重复候选。点右上角「🔍 扫描视觉指纹并查重」即可对本地国产自拍/里番/小视频做抗重编码查重。";
+        wrap.appendChild(em);
+        return;
+      }
+      for (const c of items) {
+        const card = document.createElement("div");
+        card.className = "dedup-pair-card";
+        const hd = document.createElement("div");
+        hd.className = "library-card-head";
+        const badge = document.createElement("strong");
+        badge.textContent = `${c.match_label} · 视觉相似度 ${c.confidence}%`;
+        const rec = document.createElement("span");
+        rec.className = "safe-pill";
+        rec.textContent = `⭐ 推荐保留 ${c.recommended_keep === "a" ? "版本 A" : "版本 B"}`;
+        hd.appendChild(badge);
+        hd.appendChild(rec);
+        card.appendChild(hd);
+
+        const sides = document.createElement("div");
+        sides.className = "dedup-sides";
+        for (const [label, sideKey, sideObj] of [["版本 A", "a", c.side_a], ["版本 B", "b", c.side_b]]) {
+          const sb = document.createElement("div");
+          sb.className = `dedup-side-box${c.recommended_keep === sideKey ? " recommended" : ""}`;
+          const st = document.createElement("strong");
+          st.textContent = `${label}：${sideObj.file_name || sideObj.title || ""}`;
+          const sm = document.createElement("div");
+          sm.className = "dim";
+          sm.style.fontSize = "12px";
+          sm.textContent = `${sideObj.quality_label || ""} · 时长 ${sideObj.duration_sec || 0}s · ${fmtSize(sideObj.file_size || 0)}`;
+          sb.appendChild(st);
+          sb.appendChild(sm);
+          if ((sideObj.preview_frames || []).length) {
+            const fr = document.createElement("div");
+            fr.className = "dedup-frames";
+            for (const u of sideObj.preview_frames.slice(0, 4)) {
+              const img = document.createElement("img");
+              img.src = u.startsWith("/") ? `.${u}` : u;
+              img.loading = "lazy";
+              fr.appendChild(img);
+            }
+            sb.appendChild(fr);
+          }
+          sides.appendChild(sb);
+        }
+        card.appendChild(sides);
+
+        const acts = document.createElement("div");
+        acts.className = "row-actions tight";
+        acts.style.marginTop = "2px";
+        const keepA = document.createElement("button");
+        keepA.className = c.recommended_keep === "a" ? "btn-primary avera-cta-primary" : "glass-btn";
+        keepA.textContent = "保留 A 并合并多版本";
+        keepA.addEventListener("click", async () => {
+          await api(`/dedup/candidates/${c.id}/resolve`, {
+            method: "POST",
+            body: JSON.stringify({ action: "merge_fold", keep_side: "a" }),
+          });
+          showNotice("dedup-msg", "✓ 已将版本 B 折叠合并到版本 A 名下（收藏与记录无损合并）。", false);
+          loadDedupCandidates();
+        });
+        const keepB = document.createElement("button");
+        keepB.className = c.recommended_keep === "b" ? "btn-primary avera-cta-primary" : "glass-btn";
+        keepB.textContent = "保留 B 并合并多版本";
+        keepB.addEventListener("click", async () => {
+          await api(`/dedup/candidates/${c.id}/resolve`, {
+            method: "POST",
+            body: JSON.stringify({ action: "merge_fold", keep_side: "b" }),
+          });
+          showNotice("dedup-msg", "✓ 已将版本 A 折叠合并到版本 B 名下（收藏与记录无损合并）。", false);
+          loadDedupCandidates();
+        });
+        const dism = document.createElement("button");
+        dism.className = "glass-btn";
+        dism.textContent = "不是同一段（不再提示）";
+        dism.addEventListener("click", async () => {
+          await api(`/dedup/candidates/${c.id}/resolve`, {
+            method: "POST",
+            body: JSON.stringify({ action: "dismiss" }),
+          });
+          loadDedupCandidates();
+        });
+        acts.appendChild(keepA);
+        acts.appendChild(keepB);
+        acts.appendChild(dism);
+        card.appendChild(acts);
+        wrap.appendChild(card);
+      }
+    } catch {}
+  }
+
+  if ($("btn-dedup-run")) {
+    $("btn-dedup-run").addEventListener("click", async () => {
+      const btn = $("btn-dedup-run");
+      btn.disabled = true;
+      showNotice("dedup-msg", "正在为本地国产自拍/里番/小视频计算视觉指纹并查重（网盘自动跳过）…", false);
+      try {
+        const idx = await api("/dedup/index", { method: "POST", body: JSON.stringify({ limit: 100 }) });
+        const scn = await api("/dedup/scan", { method: "POST", body: JSON.stringify({}) });
+        showNotice(
+          "dedup-msg",
+          `✓ 查重完成：新算视觉指纹 ${idx.indexed || 0} 部（跳过网盘 ${idx.skipped_cloud || 0} 部 · 复用已有 ${idx.skipped_existing || 0} 部），当前待确认重复 ${scn.open_candidates || 0} 组。`,
+          false
+        );
+        await loadDedupCandidates();
+      } catch (err) {
+        showNotice("dedup-msg", `查重失败：${err.message}`, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
   }
 
   if ($("btn-reclassify-all")) {
@@ -3037,8 +3352,14 @@
     }
   });
 
-  $("btn-lib-refresh").addEventListener("click", loadCatalog);
-  $("btn-cat-search").addEventListener("click", loadCatalog);
+  $("btn-lib-refresh").addEventListener("click", () => {
+    if (catalogBrowseMode === "creators") loadCreatorsHub();
+    else loadCatalog();
+  });
+  $("btn-cat-search").addEventListener("click", () => {
+    if (catalogBrowseMode === "creators") loadCreatorsHub();
+    else loadCatalog();
+  });
 
   // --- Tab 3: 4 Real Network Channels & Path Mapping ---
 
@@ -4158,6 +4479,7 @@
 
       populateHourSelects();
       llmPresets = cRes.presets || [];
+      loadDedupCandidates();
       const cfg = cRes.config || {};
       const matchedPreset = llmPresets.find((p) => p.base_url && cfg.base_url && p.base_url === cfg.base_url);
       const pid = matchedPreset ? matchedPreset.id : (cfg.base_url ? "custom" : "deepseek");

@@ -1144,10 +1144,61 @@ CREATE INDEX IF NOT EXISTS idx_catalog_items_ctype ON catalog_items(content_type
 CREATE INDEX IF NOT EXISTS idx_catalog_items_epgroup ON catalog_items(episode_group_key);
 """
 
+CATALOG_SCHEMA_V4_COLUMNS: list[tuple[str, str, str]] = [
+    ("actors", "creator_kind", "TEXT NOT NULL DEFAULT 'jav_actor'"),
+    ("actors", "social_handle", "TEXT NOT NULL DEFAULT ''"),
+    ("actors", "platform", "TEXT NOT NULL DEFAULT ''"),
+    ("actors", "auto_match_enabled", "INTEGER NOT NULL DEFAULT 1"),
+]
+
+CATALOG_SCHEMA_V4 = """
+CREATE TABLE IF NOT EXISTS video_fingerprints (
+    source_id           INTEGER PRIMARY KEY REFERENCES catalog_sources(id) ON DELETE CASCADE,
+    item_id             INTEGER NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+    library_key         TEXT NOT NULL DEFAULT '',
+    oshash              TEXT NOT NULL DEFAULT '',
+    duration_sec        INTEGER NOT NULL DEFAULT 0,
+    width               INTEGER NOT NULL DEFAULT 0,
+    height              INTEGER NOT NULL DEFAULT 0,
+    fps                 REAL NOT NULL DEFAULT 0,
+    bitrate_kbps        INTEGER NOT NULL DEFAULT 0,
+    codec               TEXT NOT NULL DEFAULT '',
+    vhash_hex           TEXT NOT NULL DEFAULT '',
+    keyframe_seq_json   TEXT NOT NULL DEFAULT '[]',
+    preview_frames_json TEXT NOT NULL DEFAULT '[]',
+    watermark_penalty   INTEGER NOT NULL DEFAULT 0,
+    computed_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS duplicate_candidates (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_a_id         INTEGER NOT NULL REFERENCES catalog_sources(id) ON DELETE CASCADE,
+    source_b_id         INTEGER NOT NULL REFERENCES catalog_sources(id) ON DELETE CASCADE,
+    item_a_id           INTEGER NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+    item_b_id           INTEGER NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+    match_kind          TEXT NOT NULL DEFAULT 'exact_reencode', -- exact_reencode | intro_shifted | subclip_in_compilation
+    confidence          REAL NOT NULL DEFAULT 0.0,
+    hamming_avg         REAL NOT NULL DEFAULT 64.0,
+    offset_sec          REAL NOT NULL DEFAULT 0.0,
+    recommended_keep    TEXT NOT NULL DEFAULT 'a',              -- a | b
+    status              TEXT NOT NULL DEFAULT 'open',           -- open | merged | dismissed
+    detail_json         TEXT NOT NULL DEFAULT '{}',
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    UNIQUE(source_a_id, source_b_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_video_fp_item ON video_fingerprints(item_id);
+CREATE INDEX IF NOT EXISTS idx_video_fp_dur ON video_fingerprints(duration_sec);
+CREATE INDEX IF NOT EXISTS idx_dup_cand_status ON duplicate_candidates(status, confidence DESC);
+CREATE INDEX IF NOT EXISTS idx_actors_creator_kind ON actors(creator_kind);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
     (3, "Unified Media Chassis V2: oshash fingerprints, 7-type classifier, multi-episode groups & materialized smart_groups", CATALOG_SCHEMA_V3),
+    (4, "Creator Hub & Local Perceptual Video Dedup (vHash, keyframe sliding-window & duplicate_candidates)", CATALOG_SCHEMA_V4),
 ]
 
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
