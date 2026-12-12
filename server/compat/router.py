@@ -228,8 +228,9 @@ def build_compat_router() -> APIRouter:
                     tuple(lkeys),
                 ).fetchall()
             latest_marks = _marks_map_for_ids(cconn, [int(r["id"]) for r in latest])
-            # P1-11: Per-library latest shelf rows for HarmonyOS home page
+            # P1-11: Per-library latest shelf rows + distinct real covers per library (NEVER identical fallback!)
             lib_rows: list[dict[str, Any]] = []
+            used_lib_cover_ids: set[int] = set()
             for lib in libs:
                 l_items = cconn.execute(
                     "SELECT DISTINCT ci.* FROM catalog_items ci "
@@ -238,12 +239,103 @@ def build_compat_router() -> APIRouter:
                     (lib["key"],),
                 ).fetchall()
                 l_marks = _marks_map_for_ids(cconn, [int(r["id"]) for r in l_items])
+                l_cards = [_item_card(r, ctx, marks=l_marks.get(int(r["id"]), [])) for r in l_items]
                 lib_rows.append({
                     "library_id": lib["id"],
                     "library_key": lib["key"],
                     "name": lib["name"],
                     "count": lib["count"],
-                    "items": [_item_card(r, ctx, marks=l_marks.get(int(r["id"]), [])) for r in l_items],
+                    "items": l_cards,
+                })
+                # Pick a distinct real cover from THIS library's own items (prefer landscape fanart for 16:9 card)
+                cover_candidates = [
+                    (int(r["id"]), str(r["fanart_path"] or ""), str(r["poster_path"] or ""))
+                    for r in l_items
+                    if (r["fanart_path"] or r["poster_path"])
+                ]
+                if not cover_candidates:
+                    extra_rows = cconn.execute(
+                        "SELECT DISTINCT ci.id, ci.fanart_path, ci.poster_path "
+                        "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id = ci.id "
+                        "WHERE cs.library_key = ? AND (ci.fanart_path != '' OR ci.poster_path != '') "
+                        "ORDER BY ci.id DESC LIMIT 12",
+                        (lib["key"],),
+                    ).fetchall()
+                    cover_candidates = [
+                        (int(r["id"]), str(r["fanart_path"] or ""), str(r["poster_path"] or ""))
+                        for r in extra_rows
+                    ]
+                # Prefer an item with fanart not yet used by another library card
+                ordered_cands = sorted(
+                    cover_candidates,
+                    key=lambda x: (1 if x[0] in used_lib_cover_ids else 0, 0 if x[1] else 1),
+                )
+                lib_posters: list[str] = []
+                for cid, fpath, ppath in ordered_cands[:3]:
+                    urls = ctx.sign_media_urls(cid)
+                    u = urls["thumb_orig"] if fpath else (urls["thumb_md"] if ppath else "")
+                    if u:
+                        if not lib_posters:
+                            used_lib_cover_ids.add(cid)
+                        lib_posters.append(u)
+                lib["cover"] = lib_posters[0] if lib_posters else ""
+                lib["posters"] = lib_posters
+
+            # Modern Home View: Non-empty Content Categories with distinct real covers
+            hidden_ids = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
+            cat_cks_map: dict[str, list[str]] = {}
+            for ck_v, ct_v in visible_categories(cconn, allowed_libs, hidden_ids):
+                cat_cks_map.setdefault(ct_v, []).append(str(ck_v))
+            if cat_cks_map.get("cn") and cat_cks_map.get("cn_studio"):
+                cat_cks_map["cn"] = list(dict.fromkeys(cat_cks_map["cn"] + cat_cks_map["cn_studio"]))
+            elif cat_cks_map.get("cn_studio") and not cat_cks_map.get("cn"):
+                cat_cks_map["cn"] = list(cat_cks_map["cn_studio"])
+            cat_labels = {
+                "jav": "日本影片（JAV）",
+                "fc2": "FC2",
+                "cn_selfie": "国产自拍 / 网黄",
+                "cn": "国产厂牌",
+                "western": "欧美影片",
+                "anime": "里番动漫",
+                "comic_3d": "AI 漫剧 / 3D",
+                "clip": "小视频",
+            }
+            all_ct_meta = get_all_content_type_meta()
+            for ck_extra in sorted(cat_cks_map.keys() - set(cat_labels.keys()) - {"cn_studio"}):
+                cat_labels[ck_extra] = str(all_ct_meta.get(ck_extra, {}).get("label") or ck_extra)
+            content_categories: list[dict[str, Any]] = []
+            used_cat_cover_ids: set[int] = set()
+            for ct_key, ct_lbl in cat_labels.items():
+                cks_list = cat_cks_map.get(ct_key) or []
+                if not cks_list:
+                    continue
+                sample_cks = cks_list[-60:]
+                ph = ",".join("?" * len(sample_cks))
+                c_rows = cconn.execute(
+                    f"SELECT id, fanart_path, poster_path FROM catalog_items "
+                    f"WHERE canonical_key IN ({ph}) AND (fanart_path != '' OR poster_path != '') "
+                    f"ORDER BY updated_at DESC, id DESC LIMIT 12",
+                    tuple(sample_cks),
+                ).fetchall()
+                c_sorted = sorted(
+                    c_rows,
+                    key=lambda r: (1 if int(r["id"]) in used_cat_cover_ids else 0, 0 if r["fanart_path"] else 1),
+                )
+                c_posters: list[str] = []
+                for cr in c_sorted[:3]:
+                    cid = int(cr["id"])
+                    urls = ctx.sign_media_urls(cid)
+                    u = urls["thumb_orig"] if cr["fanart_path"] else urls["thumb_md"]
+                    if u:
+                        if not c_posters:
+                            used_cat_cover_ids.add(cid)
+                        c_posters.append(u)
+                content_categories.append({
+                    "key": ct_key,
+                    "label": ct_lbl,
+                    "count": len(cks_list),
+                    "cover": c_posters[0] if c_posters else "",
+                    "posters": c_posters,
                 })
         with ctx.db.user_db() as uconn:
             cw_rows = uconn.execute(
@@ -332,6 +424,7 @@ def build_compat_router() -> APIRouter:
             "recommend": daily_cards or cards,
             "daily": daily_cards or cards,
             "libraries": libs,
+            "content_categories": content_categories,
             "rows": lib_rows,
             "home_date": banners_res["day"],
             "generated_at": utc_now_iso(),

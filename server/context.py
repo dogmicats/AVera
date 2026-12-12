@@ -155,6 +155,7 @@ class AppContext:
             sniffer=self.sniffer,
         )
         self.caretaker.plugin_manager = self.plugins
+        self.quality.plugin_manager = self.plugins
         self.pool.event_emitter = self.plugins.emit_event
         self.caretaker.event_emitter = self.plugins.emit_event
         self.plugins.reload_all()

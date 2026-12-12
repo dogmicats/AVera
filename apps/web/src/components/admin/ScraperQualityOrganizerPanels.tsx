@@ -103,8 +103,12 @@ export const AdvancedFold: React.FC<{
  * ========================================================================= */
 export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = ({ onOpenMigration }) => {
   const { pushToast } = useApp();
+  const [showProtected, setShowProtected] = useState(false);
   const { data: libs = [], refetch: refetchLibs } = useQuery({ queryKey: ['v1-libs'], queryFn: fetchV1Libraries });
-  const { data: redundant, refetch: refetchRed } = useQuery({ queryKey: ['v1-quality-red'], queryFn: fetchQualityRedundant });
+  const { data: redundant, refetch: refetchRed } = useQuery({
+    queryKey: ['v1-quality-red', showProtected],
+    queryFn: () => fetchQualityRedundant(showProtected),
+  });
   const { data: bin, refetch: refetchBin } = useQuery({ queryKey: ['v1-recycle-bin'], queryFn: fetchRecycleBin });
   const { data: ledger = [], refetch: refetchLedger } = useQuery({ queryKey: ['v1-org-ledger'], queryFn: fetchOrganizerLedger });
   const { data: pipelineCfg, refetch: refetchPipeline } = useQuery({ queryKey: ['v1-ingest-pipeline-cfg'], queryFn: fetchIngestPipelineConfig });
@@ -277,6 +281,20 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
           }
         />
 
+        {(redundant?.plugin_protected_count ?? 0) > 0 ? (
+          <div className="px-4 py-2.5 rounded-xl bg-emerald-500/[0.08] border border-emerald-400/25 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-emerald-200">
+              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>
+                已由备份归档插件自动豁免 <strong className="tabular-nums">{redundant?.plugin_protected_count}</strong> 组本地+网盘双备份或归档影片（可在「系统与安全 → 插件生态」调整规则）
+              </span>
+            </div>
+            <GlassCapsule size="sm" active={showProtected} onClick={() => setShowProtected((v) => !v)}>
+              {showProtected ? '隐藏已豁免项' : '查看已豁免项'}
+            </GlassCapsule>
+          </div>
+        ) : null}
+
         {groups.length === 0 ? (
           <div className="p-5 rounded-2xl bg-emerald-500/[0.06] border border-emerald-400/20 flex items-center gap-3 text-xs text-emerald-200">
             <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
@@ -399,6 +417,15 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
                         >
                           {g.wash_reason === 'duplicate_same_tier' ? '同级重复' : '画质升级'}
                         </span>
+                        {g.protected_reason ? (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/20 text-emerald-200 shrink-0">
+                            已豁免 · {g.protected_reason}
+                          </span>
+                        ) : g.is_cross_storage_backup ? (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.08] text-[var(--text-dim)] shrink-0">
+                            本地+网盘跨盘
+                          </span>
+                        ) : null}
                         <span className="text-sm font-semibold text-white truncate">{g.title}</span>
                       </div>
                       {g.reclaimable_bytes ? (

@@ -3,11 +3,10 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   BookOpen,
-  ChevronDown,
   ChevronRight,
-  ChevronUp,
   FolderOpen,
   Info,
+  Layers,
   Play,
   Sparkles,
   Wand2,
@@ -35,7 +34,23 @@ export const HomePage: React.FC = () => {
   const [heroIdx, setHeroIdx] = useState(0);
   const [deckTab, setDeckTab] = useState<'recommend' | 'plot'>('recommend');
   const [reasonsOpen, setReasonsOpen] = useState(false);
-  const [showPhysicalLibs, setShowPhysicalLibs] = useState(true);
+  const [catalogMode, setCatalogModeState] = useState<'modern' | 'classic'>(() => {
+    try {
+      const saved = localStorage.getItem('avera_home_catalog_mode');
+      if (saved === 'classic' || saved === 'modern') return saved;
+    } catch {
+      // ignore
+    }
+    return 'modern';
+  });
+  const setCatalogMode = (next: 'modern' | 'classic') => {
+    setCatalogModeState(next);
+    try {
+      localStorage.setItem('avera_home_catalog_mode', next);
+    } catch {
+      // ignore
+    }
+  };
 
   const orderedModules = React.useMemo(
     () => normalizeHomeModules(cloudPrefs.home_modules),
@@ -236,129 +251,202 @@ export const HomePage: React.FC = () => {
       </section>
     ) : null,
 
-    libraries: (home?.libraries && home.libraries.length > 0) || smartGroups.some((g) => g.pinned !== false && g.visibility_mode !== 'private') ? (
+    libraries: (home?.content_categories && home.content_categories.length > 0) || (home?.libraries && home.libraries.length > 0) || smartGroups.some((g) => g.pinned !== false && g.visibility_mode !== 'private') ? (
       <section className="space-y-6">
-        {/* 首页分组（仅展示设为显示在首页且非私密的分组，无长文案引导卡） */}
         {(() => {
           const homeGroups = smartGroups.filter((g) => g.pinned !== false && g.visibility_mode !== 'private');
-          if (homeGroups.length === 0) return null;
+          const categories = home?.content_categories ?? [];
+          const hasModern = categories.length > 0 || homeGroups.length > 0;
+          const activeMode = hasModern ? catalogMode : 'classic';
+
           return (
-            <div>
+            <>
               <SectionHeader
-                title="分组"
-                badge={`${homeGroups.length} 个`}
+                title={activeMode === 'modern' ? '片库与分组' : '文件夹'}
+                badge={
+                  activeMode === 'modern'
+                    ? `${categories.length} 个大类${homeGroups.length > 0 ? ` · ${homeGroups.length} 个分组` : ''}`
+                    : `${home?.libraries?.length ?? 0} 个`
+                }
                 action={
-                  <GlassCapsule size="sm" onClick={() => navigate('/library')}>
-                    <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 新建分组 <ChevronRight className="w-3.5 h-3.5" />
-                  </GlassCapsule>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {hasModern && (home?.libraries?.length ?? 0) > 0 ? (
+                      <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle">
+                        <GlassCapsule
+                          size="sm"
+                          active={activeMode === 'modern'}
+                          onClick={() => setCatalogMode('modern')}
+                        >
+                          <Layers className="w-3.5 h-3.5" /> 大类与分组
+                        </GlassCapsule>
+                        <GlassCapsule
+                          size="sm"
+                          active={activeMode === 'classic'}
+                          onClick={() => setCatalogMode('classic')}
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" /> 经典文件夹
+                        </GlassCapsule>
+                      </div>
+                    ) : null}
+                    <GlassCapsule size="sm" onClick={() => navigate('/library')}>
+                      全部片库 <ChevronRight className="w-3.5 h-3.5" />
+                    </GlassCapsule>
+                  </div>
                 }
               />
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                {homeGroups.map((g) => {
-                  const cover = transport.resolveMediaUrl(g.preview_posters?.[0] || home?.recommend?.[0]?.fanart);
-                  return (
-                    <div
-                      key={g.group_key}
-                      onClick={() => navigate(`/library?group=${encodeURIComponent(g.group_key)}`)}
-                      className="group cursor-pointer select-none"
-                    >
-                      <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[rgba(var(--ink-rgb),0.45)] group-hover:border-[var(--accent)] transition-all shadow-lg">
-                        {cover ? (
-                          <img
-                            src={cover}
-                            alt={g.name}
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                          />
-                        ) : (
-                          <div className="w-full h-full bg-[var(--card)]" />
-                        )}
-                        <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
-                        <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
-                          <div className="min-w-0">
-                            <div className="text-sm font-bold text-white pill-shadow-text truncate">
-                              {g.icon ? `${g.icon} ` : ''}
-                              {g.name}
+
+              {activeMode === 'modern' ? (
+                <div className="space-y-5">
+                  {/* 内容大类卡片（各自独立真封面） */}
+                  {categories.length > 0 ? (
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                      {categories.map((cat) => {
+                        const cover = cat.cover || cat.posters?.[0] ? transport.resolveMediaUrl(cat.cover || cat.posters?.[0]) : '';
+                        return (
+                          <div
+                            key={cat.key}
+                            onClick={() => navigate(`/library?ct=${encodeURIComponent(cat.key)}`)}
+                            className="group cursor-pointer select-none"
+                          >
+                            <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] group-hover:border-[var(--accent)] transition-all shadow-lg">
+                              {cover ? (
+                                <img
+                                  src={cover}
+                                  alt={cat.label}
+                                  loading="lazy"
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                                />
+                              ) : (
+                                <div className="w-full h-full bg-gradient-to-br from-[var(--card)] via-white/[0.04] to-black/60 flex items-center justify-center text-2xl font-bold text-white/15">
+                                  {cat.label.slice(0, 2)}
+                                </div>
+                              )}
+                              <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                              <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
+                                <div className="min-w-0">
+                                  <div className="text-sm font-bold text-white pill-shadow-text truncate">
+                                    {cat.label}
+                                  </div>
+                                  <div className="text-[11px] text-white/80 tabular-nums">
+                                    {cat.count.toLocaleString()} 部
+                                  </div>
+                                </div>
+                                <ChevronRight className="w-4 h-4 text-white/80 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                              </div>
                             </div>
-                            <div className="text-[11px] text-white/80 tabular-nums">{g.item_count} 部</div>
                           </div>
-                          <ChevronRight className="w-4 h-4 text-white/80 group-hover:translate-x-0.5 transition-transform shrink-0" />
-                        </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  {/* 用户固定到首页的自建分组 */}
+                  {homeGroups.length > 0 ? (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-[var(--text-dim)]">我的分组</span>
+                        <button
+                          type="button"
+                          onClick={() => navigate('/library')}
+                          className="text-[var(--ink)] hover:underline cursor-pointer"
+                        >
+                          去片库新建 →
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                        {homeGroups.map((g) => {
+                          const cover = g.preview_posters?.[0] ? transport.resolveMediaUrl(g.preview_posters[0]) : '';
+                          return (
+                            <div
+                              key={g.group_key}
+                              onClick={() => navigate(`/library?group=${encodeURIComponent(g.group_key)}`)}
+                              className="group cursor-pointer select-none"
+                            >
+                              <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[rgba(var(--ink-rgb),0.45)] group-hover:border-[var(--accent)] transition-all shadow-lg">
+                                {cover ? (
+                                  <img
+                                    src={cover}
+                                    alt={g.name}
+                                    loading="lazy"
+                                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                                  />
+                                ) : (
+                                  <div className="w-full h-full bg-gradient-to-br from-[var(--soft)] via-[var(--card)] to-black/60 flex items-center justify-center text-2xl font-bold text-white/20">
+                                    {g.name.slice(0, 2)}
+                                  </div>
+                                )}
+                                <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                                <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
+                                  <div className="min-w-0">
+                                    <div className="text-sm font-bold text-white pill-shadow-text truncate">
+                                      {g.icon ? `${g.icon} ` : ''}
+                                      {g.name}
+                                    </div>
+                                    <div className="text-[11px] text-white/80 tabular-nums">{g.item_count} 部</div>
+                                  </div>
+                                  <ChevronRight className="w-4 h-4 text-white/80 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-            </div>
+                  ) : null}
+                </div>
+              ) : (
+                /* 经典 Emby 文件夹视图（每库各自独立真封面，无封面走优雅暗纹占位、绝不全部重复贴图） */
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  {(home?.libraries ?? []).map((lib) => {
+                    const rawCover = lib.cover || lib.posters?.[0] || '';
+                    const cover = rawCover ? transport.resolveMediaUrl(rawCover) : '';
+                    const displayName = lib.disambiguator ? `${lib.name} · ${lib.disambiguator}` : lib.name;
+                    return (
+                      <div
+                        key={lib.id}
+                        onClick={() => navigate(`/library?lib=${lib.id}`)}
+                        className="group cursor-pointer select-none"
+                      >
+                        <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] group-hover:border-[rgba(var(--ink-rgb),0.5)] transition-all">
+                          {cover ? (
+                            <img
+                              src={cover}
+                              alt={displayName}
+                              loading="lazy"
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                            />
+                          ) : (
+                            <div className="w-full h-full bg-gradient-to-br from-[var(--card)] via-white/[0.04] to-black/60 flex items-center justify-center text-xl font-bold text-white/15">
+                              {lib.name.slice(0, 3)}
+                            </div>
+                          )}
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
+                          <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
+                            <div className="min-w-0">
+                              <div className="text-sm font-bold text-white pill-shadow-text truncate">{displayName}</div>
+                              <div className="text-[11px] text-white/75 tabular-nums">{lib.count} 部</div>
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-white/70 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                          </div>
+                        </div>
+                        {cover ? (
+                          <div className="h-7 overflow-hidden rounded-b-2xl pointer-events-none -mt-0.5">
+                            <img
+                              src={cover}
+                              alt=""
+                              aria-hidden="true"
+                              className="w-full aspect-[16/9] object-cover -scale-y-100 lib-reflection-mask opacity-75"
+                            />
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
           );
         })()}
-
-        {/* 文件夹视图（克制简洁，无工程括号黑话） */}
-        {home?.libraries && home.libraries.length > 0 ? (
-          <div>
-            <SectionHeader
-              title={smartGroups.some((g) => g.pinned !== false && g.visibility_mode !== 'private') ? '文件夹' : '媒体库'}
-              badge={smartGroups.some((g) => g.pinned !== false && g.visibility_mode !== 'private') ? `${home.libraries.length} 个` : undefined}
-              action={
-                <div className="flex items-center gap-2">
-                  {smartGroups.some((g) => g.pinned !== false && g.visibility_mode !== 'private') ? (
-                    <GlassCapsule size="sm" onClick={() => setShowPhysicalLibs((v) => !v)}>
-                      <FolderOpen className="w-3.5 h-3.5" />
-                      {showPhysicalLibs ? <>收起 <ChevronUp className="w-3.5 h-3.5" /></> : <>展开 <ChevronDown className="w-3.5 h-3.5" /></>}
-                    </GlassCapsule>
-                  ) : null}
-                  <GlassCapsule size="sm" onClick={() => navigate('/library')}>
-                    全部片库 <ChevronRight className="w-3.5 h-3.5" />
-                  </GlassCapsule>
-                </div>
-              }
-            />
-            {showPhysicalLibs ? (
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                {home.libraries.map((lib) => {
-                  const cover = transport.resolveMediaUrl(lib.cover || lib.posters?.[0] || home.recommend?.[0]?.fanart);
-                  const displayName = lib.disambiguator ? `${lib.name} · ${lib.disambiguator}` : lib.name;
-                  return (
-                    <div
-                      key={lib.id}
-                      onClick={() => navigate(`/library?lib=${lib.id}`)}
-                      className="group cursor-pointer select-none"
-                    >
-                      <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] group-hover:border-[rgba(var(--ink-rgb),0.5)] transition-all">
-                        {cover ? (
-                          <img
-                            src={cover}
-                            alt={displayName}
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                          />
-                        ) : (
-                          <div className="w-full h-full bg-[var(--card)]" />
-                        )}
-                        <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
-                        <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
-                          <div>
-                            <div className="text-sm font-bold text-white pill-shadow-text">{displayName}</div>
-                            <div className="text-[11px] text-white/75 tabular-nums">{lib.count} 部</div>
-                          </div>
-                          <ChevronRight className="w-4 h-4 text-white/70 group-hover:translate-x-0.5 transition-transform" />
-                        </div>
-                      </div>
-                      {cover ? (
-                        <div className="h-7 overflow-hidden rounded-b-2xl pointer-events-none -mt-0.5">
-                          <img
-                            src={cover}
-                            alt=""
-                            aria-hidden="true"
-                            className="w-full aspect-[16/9] object-cover -scale-y-100 lib-reflection-mask opacity-75"
-                          />
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
       </section>
     ) : null,
 

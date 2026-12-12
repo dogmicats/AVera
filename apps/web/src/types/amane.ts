@@ -260,6 +260,13 @@ export interface HomeData {
   banners: MediaItem[];
   rows: HomeRow[];
   libraries: LibraryInfo[];
+  content_categories?: Array<{
+    key: string;
+    label: string;
+    count: number;
+    cover?: string;
+    posters?: string[];
+  }>;
   generated_at: string;
   home_date?: string;
 }

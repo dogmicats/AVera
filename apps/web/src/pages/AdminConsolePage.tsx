@@ -217,7 +217,7 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onOpenMigration: () => vo
 
   const { data: digest, refetch, isLoading } = useQuery({ queryKey: ['v1-caretaker-digest'], queryFn: fetchCaretakerDigest });
   const { data: inbox, refetch: refetchInbox } = useQuery({ queryKey: ['v1-triage-inbox'], queryFn: () => fetchTriageInbox('open') });
-  const { data: redundant } = useQuery({ queryKey: ['v1-quality-red'], queryFn: fetchQualityRedundant });
+  const { data: redundant } = useQuery({ queryKey: ['v1-quality-red'], queryFn: () => fetchQualityRedundant(false) });
   const { data: libs = [] } = useQuery({ queryKey: ['v1-libs'], queryFn: fetchV1Libraries });
 
   const jobs = Array.isArray(digest?.jobs) ? digest.jobs : [];

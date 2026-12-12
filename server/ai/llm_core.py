@@ -36,7 +36,7 @@ LLM_TASK_SLOTS = {
     "plot_split": "剧情章节拆解与桥段打标",
     "story": "视觉轻小说写文",
     "creator_norm": "创作者别名归一与噪声清洗",
-    "vision": "剧照视觉理解（多模态）",
+    "vision": "剧照视觉理解（预留 · 当前走本机视觉模型）",
 }
 _TASK_ALIASES = {
     "smart_search": "search", "query_expand": "search",

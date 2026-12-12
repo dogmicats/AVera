@@ -3,9 +3,22 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 22:02
+## [0.3.5-m3.5.1] - 2026-12-12 22:18
 
-> 影响前序版本：① 补齐管理工作台「AI 与字幕」顶栏「默认模型」快捷切换下拉（直接读取统一多模型方案池，一键切换已保存的 DeepSeek / Gemini 等默认模型）；② 修复切到「片库」等顶级路由时沿用上一页滚动高度导致落在页面中段的问题（保留浏览器后退滚动位置）；③ 修复影片详情页丢失「导演」及旧版 `amane.db` 复数 `directors` 列迁入遗漏（同步补全详情页头图与右侧归属卡的导演、系列、制作商与发行商点击跳转），并同步合入本地伴生海报重绑与远程封面永久本地化 WebP（`05736fa`）。
+> 影响前序版本：① 片源配置大类卡片由 5 类细分为完整 8 大类（拆分「里番动漫」与「AI 漫剧 / 3D」、独立「国产厂牌（麻豆/糖心等）」与「FC2」）；② 首页修复全部媒体库封面回退到同一张推荐图的问题（改为各库/各大类独立选取不同真封面），并新增「大类与分组 / 经典文件夹」双视图一键切换；③ 影片详情页去除头图与右侧信息卡重复，补齐「同番号前缀作品」视觉关联入口并仅在库内 ≥ 2 部时展示关联卡；④ 洗版引擎新增跨盘双备份标识与插件过滤钩子（`register_wash_filter`），实战落地内置示例插件 `local_cloud_archive`（「本地+网盘备份归档管家」），自动豁免本地+网盘双备份及归档目录影片并在详情页「更多」提供一键归档动作；同步将 LLM 路由中的多模态槽位明确标注为「预留 · 当前走本机视觉模型」。
+
+### Upgraded & Fixed (8 大类拆分 + 首页独立封面与双视图 + 详情页去重与同番号前缀 + 本地/网盘备份归档插件)
+- **片源配置 8 大类细化 (`apps/web/src/components/admin/CategorySourceConfigPanel.tsx`)**:
+  - 拆分为 `日本影片（JAV）`、`FC2`、`国产自拍 / 网黄`、`国产厂牌（麻豆 / 糖心等）`、`欧美影片`、`里番动漫`、`AI 漫剧 / 3D`、`小视频 / 其他混合`（外加插件自定义大类），优化目录归属推断。
+- **首页独立真封面 + 新/旧双视图切换 (`server/compat/router.py`, `apps/web/src/pages/HomePage.tsx`, `apps/web/src/types/amane.ts`)**:
+  - `/api/user/home` 为每个 `libraries` 条目与每个非空 `content_categories` 大类独立选取去重真封面（杜绝全员共用首张推荐图）；前端 `HomePage` 新增持久化「大类与分组 / 经典文件夹」双模式切换。
+- **详情页去重与同番号前缀补齐 (`server/domains/discovery.py`, `apps/web/src/pages/DetailPage.tsx`, `server/ai/llm_core.py`)**:
+  - `get_item_facets()` 新增 `prefix_block`（含部数与预览海报）与单对象 `director`（含部数与预览海报）；`DetailPage` 移除头图重复字段、在「演职员与归属」补齐可点番号前缀，下方关联探索卡补齐「同番号前缀作品」且仅展示 `count >= 2` 有效合集；多模态槽位明确标注当前不消耗云端 API。
+- **洗版插件钩子与「本地+网盘备份归档管家」插件 (`server/plugins/manager.py`, `server/scraper/quality.py`, `server/api/v1/m2_router.py`, `server/context.py`, `plugins-examples/local_cloud_archive/{manifest.json,plugin.py}`, `apps/web/src/components/admin/ScraperQualityOrganizerPanels.tsx`)**:
+  - `PluginManager` 新增故障隔离 `register_wash_filter` / `apply_wash_filters` 钩子并挂载到 `QualityVersionManager`；洗版接口新增 `is_cross_storage_backup`、`plugin_protected_count` 与 `?include_protected=true`；
+  - 落地真实可配置插件 `local_cloud_archive`（默认启用，可在管理台配置开关与归档目录，支持详情页一键归档/取消归档与洗版自动豁免），补齐端到端单测 `tests/test_wave123_backend.py`。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-12 22:02)
 
 ### Fixed & Integrated (默认模型顶栏切换 + 切页置顶 + 详情页导演/系列补全 + 图片本地化合入)
 - **LLM 顶栏快捷切换默认模型 (`apps/web/src/pages/AdminConsolePage.tsx`)**:

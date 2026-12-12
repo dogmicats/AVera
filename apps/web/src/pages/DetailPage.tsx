@@ -356,45 +356,7 @@ export const DetailPage: React.FC = () => {
                   {detail.runtime > 600 ? Math.round(detail.runtime / 60) : detail.runtime} 分钟
                 </span>
               ) : null}
-              {detail.studio ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    navigate(`/library?facetKind=studio&facetName=${encodeURIComponent(detail.studio || '')}`, {
-                      state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
-                    })
-                  }
-                  className="text-xs text-[var(--text-dim)] hover:text-white cursor-pointer"
-                >
-                  · {detail.studio}
-                </button>
-              ) : null}
-              {detail.series ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    navigate(`/library?facetKind=series&facetName=${encodeURIComponent(detail.series || '')}`, {
-                      state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
-                    })
-                  }
-                  className="text-xs text-[var(--ink)] hover:underline cursor-pointer"
-                >
-                  · 系列：{detail.series}
-                </button>
-              ) : null}
-              {detail.director ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    navigate(`/library?facetKind=director&facetName=${encodeURIComponent(detail.director || '')}`, {
-                      state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
-                    })
-                  }
-                  className="text-xs text-[var(--text-dim)] hover:text-white cursor-pointer"
-                >
-                  · 导演：{detail.director}
-                </button>
-              ) : null}
+              {detail.studio ? <span className="text-xs text-[var(--text-dim)]">· {detail.studio}</span> : null}
               {detail.score ? (
                 <span className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--gold)] tabular-nums">
                   <Star className="w-3.5 h-3.5 fill-current" /> {detail.score.toFixed(1)}
@@ -653,6 +615,22 @@ export const DetailPage: React.FC = () => {
                     ))}
                   </div>
                 </div>
+                {typeof itemFacets?.prefix === 'string' && itemFacets.prefix ? (
+                  <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
+                    <span className="text-[var(--text-faint)]">番号前缀</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate(`/library?prefix=${encodeURIComponent(String(itemFacets.prefix))}`, {
+                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                        })
+                      }
+                      className="text-[var(--ink)] hover:underline cursor-pointer font-mono"
+                    >
+                      {String(itemFacets.prefix)}
+                    </button>
+                  </div>
+                ) : null}
                 {detail.series ? (
                   <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
                     <span className="text-[var(--text-faint)]">系列</span>
@@ -711,52 +689,77 @@ export const DetailPage: React.FC = () => {
             </div>
           </div>
 
-          {/* 同系列 / 同片商 / 同导演 关联入口块（对照鸿蒙 ItemFacetBlocks） */}
-          {itemFacets && (itemFacets.series || itemFacets.studio || itemFacets.director) ? (
-            <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              {([
-                ['series', '同系列合集', itemFacets.series],
-                ['studio', '同片商作品', itemFacets.studio],
-                ['director', '同导演作品', itemFacets.director],
-              ] as const)
-                .filter(([, , blk]) => Boolean(blk && typeof blk === 'object' && (blk as { name?: string }).name))
-                .map(([fk, label, rawBlk]) => {
-                  const blk = rawBlk as { name: string; count?: number; posters?: string[] };
-                  return (
-                    <button
-                      key={fk}
-                      type="button"
-                      onClick={() =>
-                        navigate(`/library?facetKind=${fk}&facetName=${encodeURIComponent(blk.name)}`, {
-                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
-                        })
-                      }
-                      className="glass-card p-4 text-left flex items-center justify-between gap-3 hover:border-[var(--ink)] cursor-pointer transition-colors"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[11px] text-[var(--text-faint)]">{label}</div>
-                        <div className="text-sm font-bold text-white truncate mt-0.5">{blk.name}</div>
-                        <div className="text-[11px] text-[var(--ink)] tabular-nums mt-0.5">
-                          库内 {blk.count ?? 0} 部 →
-                        </div>
+          {/* 同番号前缀 / 同系列 / 同片商 / 同导演 关联入口块（仅展示库内 >= 2 部的有效合集，消除单条重复） */}
+          {(() => {
+            if (!itemFacets) return null;
+            const entries: Array<{
+              key: string;
+              label: string;
+              blk: { name: string; count?: number; posters?: string[] };
+              url: string;
+            }> = [];
+            const prefixBlk = itemFacets.prefix_block as { name?: string; count?: number; posters?: string[] } | undefined;
+            if (prefixBlk?.name && Number(prefixBlk.count || 0) >= 2) {
+              entries.push({
+                key: 'prefix',
+                label: '同番号前缀作品',
+                blk: { name: prefixBlk.name, count: prefixBlk.count, posters: prefixBlk.posters },
+                url: `/library?prefix=${encodeURIComponent(prefixBlk.name)}`,
+              });
+            }
+            for (const [fk, label, raw] of [
+              ['series', '同系列合集', itemFacets.series],
+              ['studio', '同片商作品', itemFacets.studio],
+              ['director', '同导演作品', itemFacets.director],
+            ] as const) {
+              const blk = raw as { name?: string; count?: number; posters?: string[] } | undefined;
+              if (blk?.name && Number(blk.count || 0) >= 2) {
+                entries.push({
+                  key: fk,
+                  label,
+                  blk: { name: blk.name, count: blk.count, posters: blk.posters },
+                  url: `/library?facetKind=${fk}&facetName=${encodeURIComponent(blk.name)}`,
+                });
+              }
+            }
+            if (entries.length === 0) return null;
+            return (
+              <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {entries.map((ent) => (
+                  <button
+                    key={ent.key}
+                    type="button"
+                    onClick={() =>
+                      navigate(ent.url, {
+                        state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                      })
+                    }
+                    className="glass-card p-4 text-left flex items-center justify-between gap-3 hover:border-[var(--ink)] cursor-pointer transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[11px] text-[var(--text-faint)]">{ent.label}</div>
+                      <div className="text-sm font-bold text-white truncate mt-0.5">{ent.blk.name}</div>
+                      <div className="text-[11px] text-[var(--ink)] tabular-nums mt-0.5">
+                        库内 {ent.blk.count ?? 0} 部 →
                       </div>
-                      {Array.isArray(blk.posters) && blk.posters.length > 0 ? (
-                        <div className="flex -space-x-2 shrink-0">
-                          {blk.posters.slice(0, 3).map((p, i) => (
-                            <img
-                              key={`${p}-${i}`}
-                              src={transport.resolveMediaUrl(p)}
-                              alt=""
-                              className="w-8 h-11 rounded object-cover border border-black/70"
-                            />
-                          ))}
-                        </div>
-                      ) : null}
-                    </button>
-                  );
-                })}
-            </section>
-          ) : null}
+                    </div>
+                    {Array.isArray(ent.blk.posters) && ent.blk.posters.length > 0 ? (
+                      <div className="flex -space-x-2 shrink-0">
+                        {ent.blk.posters.slice(0, 3).map((p, i) => (
+                          <img
+                            key={`${p}-${i}`}
+                            src={transport.resolveMediaUrl(p)}
+                            alt=""
+                            className="w-8 h-11 rounded object-cover border border-black/70"
+                          />
+                        ))}
+                      </div>
+                    ) : null}
+                  </button>
+                ))}
+              </section>
+            );
+          })()}
 
           {/* 预告片入口严格随 capabilities.trailersEnabled 默认隐藏 */}
           {capabilities?.trailersEnabled && detail.trailers && detail.trailers.length > 0 ? (

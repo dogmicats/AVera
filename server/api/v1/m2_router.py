@@ -528,10 +528,11 @@ def build_m2_router() -> APIRouter:
 
     @router.get("/quality/redundant")
     def quality_redundant(
+        include_protected: bool = Query(default=False),
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.quality.scan_redundant_versions()
+        return ctx.quality.scan_redundant_versions(include_plugin_protected=include_protected)
 
     @router.get("/quality/redundant/export")
     def quality_redundant_export(

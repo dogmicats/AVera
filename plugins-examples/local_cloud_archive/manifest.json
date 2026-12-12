@@ -1,0 +1,45 @@
+{
+  "id": "local_cloud_archive",
+  "name": "本地+网盘备份归档管家",
+  "version": "1.0.0",
+  "slot": "actions",
+  "default_enabled": true,
+  "description": "针对「本地盘 + 网盘双备份」与「归档」习惯：自动从智能洗版清单中豁免本地与网盘双份备份及已归档影片，并在影片详情页「更多」菜单提供一键归档（支持按需移动网盘副本到归档目录）。",
+  "author": "AVera Official Example",
+  "entry": "plugin.py",
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "protect_cross_storage_backups": {
+        "type": "boolean",
+        "title": "洗版自动豁免「本地盘 + 网盘」双份备份影片",
+        "default": true
+      },
+      "archive_library_keywords": {
+        "type": "string",
+        "title": "自动豁免洗版的归档目录关键字（逗号分隔）",
+        "default": "归档,archive,备份"
+      },
+      "cloud_archive_dir": {
+        "type": "string",
+        "title": "网盘归档目标目录（如 /media2/已归档；留空仅标记归档不移动文件）",
+        "default": ""
+      }
+    }
+  },
+  "actions": [
+    {
+      "id": "archive_film",
+      "label": "📦 归档（双盘备份豁免洗版）",
+      "placement": "detail",
+      "requires_admin": true
+    },
+    {
+      "id": "unarchive_film",
+      "label": "↩ 取消归档标记",
+      "placement": "detail",
+      "requires_admin": true
+    }
+  ],
+  "hooks": []
+}

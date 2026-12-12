@@ -1334,23 +1334,43 @@ class DiscoveryDomainService:
                     blk["posters"] = [sign_fn(int(pr["id"])).get("thumb_md", "") for pr in p_rows]
                 return blk
 
+            prefix_b: dict[str, Any] | None = None
+            if prefix:
+                p_cnt = int(
+                    cconn.execute(
+                        "SELECT COUNT(*) FROM catalog_items WHERE UPPER(number) LIKE ? OR UPPER(number) = ?",
+                        (f"{prefix}-%", prefix),
+                    ).fetchone()[0]
+                )
+                prefix_b = {"id": stable_facet_id("prefix", prefix), "name": prefix, "count": p_cnt}
+                if sign_fn:
+                    p_rows = cconn.execute(
+                        "SELECT id FROM catalog_items WHERE (UPPER(number) LIKE ? OR UPPER(number) = ?) AND poster_path != '' "
+                        "ORDER BY release_date DESC, id DESC LIMIT 3",
+                        (f"{prefix}-%", prefix),
+                    ).fetchall()
+                    prefix_b["posters"] = [sign_fn(int(pr["id"])).get("thumb_md", "") for pr in p_rows]
+
             series_b = _dim_block("series", str(row["series"] or ""), include_posters=True)
-            studio_b = _dim_block("studio", str(row["studio"] or ""))
+            studio_b = _dim_block("studio", str(row["studio"] or ""), include_posters=True)
             pub_b = _dim_block("publisher", str(row["publisher"] or ""))
             dir_v = str(row["director"] or "").strip()
+            director_b = _dim_block("director", dir_v, include_posters=True)
             tags = [
                 {"id": stable_facet_id("tag", str(t)), "name": str(t), "count": 0}
                 for t in json.loads(row["tags_json"] or "[]")
                 if str(t).strip()
             ]
-            directors = [{"id": stable_facet_id("director", dir_v), "name": dir_v, "count": 0}] if dir_v else []
+            directors = [director_b] if director_b else []
         return {
             "id": iid,
             "canonical_key": canonical_key,
             "prefix": prefix,
+            "prefix_block": prefix_b,
             "series": series_b,
             "studio": studio_b,
             "publisher": pub_b,
+            "director": director_b,
             "tags": tags,
             "user_tags": [],
             "directors": directors,

@@ -212,9 +212,10 @@ def quality_score_of(version_tags: list[str], file_size: int = 0, has_external_s
 
 
 class QualityVersionManager:
-    def __init__(self, db: DatabaseManager, assets_dir: Path) -> None:
+    def __init__(self, db: DatabaseManager, assets_dir: Path, *, plugin_manager: Any = None) -> None:
         self.db = db
         self.assets_dir = Path(assets_dir)
+        self.plugin_manager = plugin_manager
 
     def _resolve_same_volume_recycle_dir(self, orig_path: Path, library_root: str = "") -> Path:
         """Choose `<library_root>/.avera_recycle` if same volume as `orig_path`, else `<orig_path.parent>/.avera_recycle`."""
@@ -224,10 +225,9 @@ class QualityVersionManager:
                 return lib_p / RECYCLE_DIR_NAME
         return orig_path.parent / RECYCLE_DIR_NAME
 
-    def scan_redundant_versions(self) -> dict[str, Any]:
+    def scan_redundant_versions(self, *, include_plugin_protected: bool = False) -> dict[str, Any]:
         """Find genuinely redundant multi-version items (strictly excluding multi-disc/scene/episode parts & phantom 0B sources)."""
         groups: list[dict[str, Any]] = []
-        total_reclaimable = 0
         cloud_keys, cloud_roots = get_cloud_mount_scope(self.db)
 
         with self.db.catalog_db() as conn:
@@ -347,11 +347,12 @@ class QualityVersionManager:
                 if not redundant_all or best_overall is None:
                     continue
                 reclaim_bytes = sum(r["file_size"] for r in redundant_all)
-                total_reclaimable += reclaim_bytes
                 best_lbl = str(best_overall.get("quality_label") or "")
                 same_tier_all = all(str(r.get("quality_label") or "") == best_lbl for r in redundant_all)
                 wash_reason = "duplicate_same_tier" if same_tier_all else "quality_upgrade"
                 red_libs = sorted({str(r.get("library_name") or r.get("library_key") or "") for r in redundant_all if (r.get("library_name") or r.get("library_key"))})
+                best_is_cloud = bool(best_overall.get("is_cloud_mount"))
+                is_cross_storage = any(bool(r.get("is_cloud_mount")) != best_is_cloud for r in redundant_all)
                 groups.append({
                     "canonical_key": item["canonical_key"],
                     "title": item["title"],
@@ -360,22 +361,35 @@ class QualityVersionManager:
                     "reclaimable_bytes": reclaim_bytes,
                     "wash_reason": wash_reason,
                     "same_library": all(r.get("library_key") == best_overall.get("library_key") for r in redundant_all),
+                    "is_cross_storage_backup": is_cross_storage,
                     "can_recycle_direct": any(bool(r.get("can_recycle_direct")) for r in redundant_all),
                     "has_readonly_or_cloud": any(bool(r.get("is_cloud_mount") or r.get("read_only")) for r in redundant_all),
                     "library_names": red_libs,
                 })
 
+        protected_groups: list[dict[str, Any]] = []
+        if self.plugin_manager is not None and hasattr(self.plugin_manager, "apply_wash_filters"):
+            active_groups, protected_groups = self.plugin_manager.apply_wash_filters(groups)
+            if include_plugin_protected:
+                groups = active_groups + protected_groups
+            else:
+                groups = active_groups
+
+        total_reclaimable = sum(int(g.get("reclaimable_bytes") or 0) for g in groups)
         summary = {
             "duplicate_same_tier_groups": sum(1 for g in groups if g["wash_reason"] == "duplicate_same_tier"),
             "quality_upgrade_groups": sum(1 for g in groups if g["wash_reason"] == "quality_upgrade"),
             "local_writable_groups": sum(1 for g in groups if g["can_recycle_direct"]),
             "cloud_or_readonly_groups": sum(1 for g in groups if g["has_readonly_or_cloud"]),
+            "cross_storage_backup_groups": sum(1 for g in groups if g.get("is_cross_storage_backup")),
+            "plugin_protected_groups": len(protected_groups),
         }
         return {
             "ok": True,
             "duplicate_groups": len(groups),
             "reclaimable_bytes": total_reclaimable,
             "reclaimable_gb": round(total_reclaimable / float(1024 ** 3), 2),
+            "plugin_protected_count": len(protected_groups),
             "summary": summary,
             "groups": groups,
             "export_url": "/api/v1/quality/redundant/export",

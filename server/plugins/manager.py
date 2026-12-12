@@ -97,6 +97,7 @@ class PluginManager:
         self._action_handlers: dict[str, dict[str, Any]] = {}
         self._event_hooks: dict[str, list[tuple[str, Any]]] = {}
         self._schedule_handlers: dict[str, dict[str, Any]] = {}
+        self._wash_filters: list[tuple[str, Any]] = []
 
     def _make_http_client(
         self,
@@ -216,6 +217,11 @@ class PluginManager:
             """Register a custom content_type category (dynamically visible in Classifier, Onboarding Picker & Filters)."""
             return register_custom_content_type(spec, plugin_id=plugin_id)
 
+        def register_wash_filter(fn: Any) -> None:
+            """Register a wash-engine filter callback `(groups) -> set[str] | dict[str, str]` to protect/exclude groups."""
+            if callable(fn):
+                self._wash_filters.append((plugin_id, fn))
+
         return SimpleNamespace(
             plugin_id=plugin_id,
             config=dict(config),
@@ -228,6 +234,7 @@ class PluginManager:
             get_http_client=get_http_client,
             get_resources=get_resources,
             register_content_type=register_content_type,
+            register_wash_filter=register_wash_filter,
         )
 
     def _discover_dirs(self) -> list[tuple[str, Path]]:
@@ -249,6 +256,7 @@ class PluginManager:
         self._action_handlers.clear()
         self._event_hooks.clear()
         self._schedule_handlers.clear()
+        self._wash_filters.clear()
         clear_all_custom_content_types()
 
         now = utc_now_iso()
@@ -454,6 +462,7 @@ class PluginManager:
             register_schedule=_sb_register_schedule,
             get_http_client=lambda channel="scraper_proxy", **kw: self._make_http_client(channel=channel, **kw),
             get_resources=_sb_get_resources,
+            register_wash_filter=lambda _fn: None,
         )
 
         mod_name = f"avera_plugin_sandbox_{pid.replace('-', '_')}_{uuid.uuid4().hex[:8]}"
@@ -591,6 +600,53 @@ class PluginManager:
             except Exception as exc:
                 results.append({"plugin_id": pid, "ok": False, "error": str(exc)})
         return results
+
+    def apply_wash_filters(
+        self, groups: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Run fault-isolated wash-engine filters registered by enabled plugins.
+
+        Each callback returns a `set[str]` of canonical_keys or a `dict[str, str]` mapping
+        `canonical_key -> human_reason`. Protected groups are separated cleanly.
+        """
+        if not self._wash_filters or not groups:
+            return groups, []
+        protected_map: dict[str, dict[str, str]] = {}
+        for pid, fn in self._wash_filters:
+            try:
+                res = fn(groups)
+            except Exception:
+                continue
+            if isinstance(res, dict):
+                for ck, reason in res.items():
+                    key = str(ck or "").strip()
+                    if key and key not in protected_map:
+                        protected_map[key] = {
+                            "canonical_key": key,
+                            "plugin_id": pid,
+                            "reason": str(reason or "由插件自动豁免"),
+                        }
+            elif isinstance(res, (set, list, tuple)):
+                for ck in res:
+                    key = str(ck or "").strip()
+                    if key and key not in protected_map:
+                        protected_map[key] = {
+                            "canonical_key": key,
+                            "plugin_id": pid,
+                            "reason": "由插件自动豁免",
+                        }
+        if not protected_map:
+            return groups, []
+        kept: list[dict[str, Any]] = []
+        protected: list[dict[str, Any]] = []
+        for g in groups:
+            ck = str(g.get("canonical_key") or "")
+            if ck in protected_map:
+                info = protected_map[ck]
+                protected.append({**g, "protected_by_plugin": info["plugin_id"], "protected_reason": info["reason"]})
+            else:
+                kept.append(g)
+        return kept, protected
 
     def capabilities_summary(self) -> dict[str, Any]:
         plugins = self.list_plugins()

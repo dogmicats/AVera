@@ -707,9 +707,12 @@ export interface QualityRedundantGroup {
   reclaimable_bytes?: number;
   wash_reason?: 'duplicate_same_tier' | 'quality_upgrade' | string;
   same_library?: boolean;
+  is_cross_storage_backup?: boolean;
   can_recycle_direct?: boolean;
   has_readonly_or_cloud?: boolean;
   library_names?: string[];
+  protected_by_plugin?: string;
+  protected_reason?: string;
 }
 
 export interface QualityRedundantSummary {
@@ -717,16 +720,20 @@ export interface QualityRedundantSummary {
   quality_upgrade_groups: number;
   local_writable_groups: number;
   cloud_or_readonly_groups: number;
+  cross_storage_backup_groups?: number;
+  plugin_protected_groups?: number;
 }
 
-export async function fetchQualityRedundant(): Promise<{
+export async function fetchQualityRedundant(includeProtected = false): Promise<{
   duplicate_groups: number;
   reclaimable_gb: number;
   reclaimable_bytes?: number;
+  plugin_protected_count?: number;
   summary?: QualityRedundantSummary;
   groups: QualityRedundantGroup[];
 }> {
-  const raw = await transport.request<Record<string, unknown>>('/api/v1/quality/redundant');
+  const qs = includeProtected ? '?include_protected=true' : '';
+  const raw = await transport.request<Record<string, unknown>>(`/api/v1/quality/redundant${qs}`);
   const rawGroups = Array.isArray(raw.groups) ? (raw.groups as Array<Record<string, unknown>>) : [];
   const groups: QualityRedundantGroup[] = rawGroups.map((g) => {
     const red = Array.isArray(g.redundant)
@@ -743,15 +750,19 @@ export async function fetchQualityRedundant(): Promise<{
       reclaimable_bytes: Number(g.reclaimable_bytes ?? 0),
       wash_reason: typeof g.wash_reason === 'string' ? g.wash_reason : 'quality_upgrade',
       same_library: Boolean(g.same_library),
+      is_cross_storage_backup: Boolean(g.is_cross_storage_backup),
       can_recycle_direct: Boolean(g.can_recycle_direct),
       has_readonly_or_cloud: Boolean(g.has_readonly_or_cloud),
       library_names: Array.isArray(g.library_names) ? (g.library_names as string[]) : [],
+      protected_by_plugin: typeof g.protected_by_plugin === 'string' ? g.protected_by_plugin : undefined,
+      protected_reason: typeof g.protected_reason === 'string' ? g.protected_reason : undefined,
     };
   });
   return {
     duplicate_groups: Number(raw.duplicate_groups ?? groups.length),
     reclaimable_gb: Number(raw.reclaimable_gb ?? 0),
     reclaimable_bytes: Number(raw.reclaimable_bytes ?? 0),
+    plugin_protected_count: Number(raw.plugin_protected_count ?? 0),
     summary: raw.summary as QualityRedundantSummary | undefined,
     groups,
   };

@@ -636,3 +636,99 @@ def test_compat_item_detail_returns_director_series_publisher_and_legacy_plural_
     assert detail["studio"] == "S1 NO.1 STYLE"
     assert detail["publisher"] == "S1"
 
+    # Verify /api/v1/catalog/items/{ck}/facets includes prefix_block & director with counts
+    facets = client.get("/api/v1/catalog/items/SSIS-900/facets", headers=admin).json()
+    assert facets["prefix"] == "SSIS"
+    assert facets["prefix_block"]["name"] == "SSIS" and facets["prefix_block"]["count"] == 2
+    assert facets["director"]["name"] == "松嶋クロス" and facets["director"]["count"] == 1
+
+
+def test_home_distinct_covers_and_local_cloud_archive_plugin(client, tmp_path):
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    loc_dir = tmp_path / "local_jav"
+    cld_dir = tmp_path / "cloud_jav"
+    loc_dir.mkdir()
+    cld_dir.mkdir()
+    f_loc = loc_dir / "SSIS-777.mp4"
+    f_cld = cld_dir / "SSIS-777.mp4"
+    f_same1 = loc_dir / "ABP-100.mp4"
+    f_same2 = loc_dir / "ABP-100-720p.mp4"
+    for fp, sz in ((f_loc, 9000), (f_cld, 9000), (f_same1, 8000), (f_same2, 4000)):
+        fp.write_bytes(b"x" * sz)
+
+    with ctx.db.catalog_db() as db:
+        db.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, read_only, config_json, created_at, updated_at) "
+            "VALUES('loc_lib', '本地JAV', 'local', ?, 0, '{\"is_cloud_mount\":false}', '2026-12-12', '2026-12-12')",
+            (str(loc_dir),),
+        )
+        db.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, read_only, config_json, created_at, updated_at) "
+            "VALUES('cld_lib', '网盘JAV', 'local', ?, 1, '{\"is_cloud_mount\":true}', '2026-12-12', '2026-12-12')",
+            (str(cld_dir),),
+        )
+        i1 = int(db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, poster_path, fanart_path, created_at, updated_at) "
+            "VALUES('SSIS-777', 'SSIS-777', 'Backup Film', 'jav', 'p1.jpg', 'f1.jpg', '2026-12-12', '2026-12-12')"
+        ).lastrowid)
+        i2 = int(db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, poster_path, fanart_path, created_at, updated_at) "
+            "VALUES('ABP-100', 'ABP-100', 'Local Dup Film', 'jav', 'p2.jpg', 'f2.jpg', '2026-12-12', '2026-12-12')"
+        ).lastrowid)
+        db.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, version_tags_json, created_at, updated_at) "
+            "VALUES(?, 'loc_lib', 'local', ?, 9000, 1, '[\"1080P\"]', '2026-12-12', '2026-12-12')",
+            (i1, str(f_loc)),
+        )
+        db.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, version_tags_json, created_at, updated_at) "
+            "VALUES(?, 'cld_lib', 'local', ?, 9000, 1, '[\"1080P\"]', '2026-12-12', '2026-12-12')",
+            (i1, str(f_cld)),
+        )
+        db.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, version_tags_json, created_at, updated_at) "
+            "VALUES(?, 'loc_lib', 'local', ?, 8000, 1, '[\"1080P\"]', '2026-12-12', '2026-12-12')",
+            (i2, str(f_same1)),
+        )
+        db.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, version_tags_json, created_at, updated_at) "
+            "VALUES(?, 'loc_lib', 'local', ?, 4000, 1, '[\"720P\"]', '2026-12-12', '2026-12-12')",
+            (i2, str(f_same2)),
+        )
+
+    # 1. /api/user/home assigns DISTINCT covers to loc_lib and cld_lib AND populates content_categories
+    home = client.get("/api/user/home", headers=admin).json()
+    lib_covers = {l["key"]: l["cover"] for l in home["libraries"]}
+    assert lib_covers["loc_lib"] and lib_covers["cld_lib"]
+    assert lib_covers["loc_lib"] != lib_covers["cld_lib"]
+    assert any(c["key"] == "jav" and c["count"] == 2 and c["cover"] for c in home["content_categories"])
+
+    # 2. local_cloud_archive plugin auto-protects SSIS-777 (local+cloud dual backup) while keeping ABP-100 in wash!
+    wash = client.get("/api/v1/quality/redundant", headers=admin).json()
+    assert [g["canonical_key"] for g in wash["groups"]] == ["ABP-100"]
+    assert wash["plugin_protected_count"] == 1
+    wash_all = client.get("/api/v1/quality/redundant?include_protected=true", headers=admin).json()
+    assert {g["canonical_key"] for g in wash_all["groups"]} == {"ABP-100", "SSIS-777"}
+
+    # 3. Invoking DetailPage plugin action `archive_film` on ABP-100 immediately protects it from wash!
+    act = client.post(
+        "/api/v1/plugins/local_cloud_archive/actions/archive_film",
+        headers=admin,
+        json={"payload": {"canonical_key": "ABP-100"}},
+    ).json()
+    assert act["ok"] is True and act["result"]["archived"] is True
+    wash_after = client.get("/api/v1/quality/redundant", headers=admin).json()
+    assert wash_after["groups"] == []
+    assert wash_after["plugin_protected_count"] == 2
+
+    # 4. Unarchiving restores ABP-100 back to wash list
+    uact = client.post(
+        "/api/v1/plugins/local_cloud_archive/actions/unarchive_film",
+        headers=admin,
+        json={"payload": {"canonical_key": "ABP-100"}},
+    ).json()
+    assert uact["ok"] is True and uact["result"]["archived"] is False
+    assert [g["canonical_key"] for g in client.get("/api/v1/quality/redundant", headers=admin).json()["groups"]] == ["ABP-100"]
+
+

@@ -38,11 +38,14 @@ interface CategorySlot {
 }
 
 const DEFAULT_CATEGORIES: CategorySlot[] = [
-  { id: 'jav', title: '日本影片（JAV / FC2）', primaryType: 'jav', matchTypes: ['jav', 'fc2'] },
-  { id: 'cn_selfie', title: '网黄与自拍', primaryType: 'cn_selfie', matchTypes: ['cn_selfie', 'cn', 'cn_studio'] },
+  { id: 'jav', title: '日本影片（JAV）', primaryType: 'jav', matchTypes: ['jav'] },
+  { id: 'fc2', title: 'FC2', primaryType: 'fc2', matchTypes: ['fc2'] },
+  { id: 'cn_selfie', title: '国产自拍 / 网黄', primaryType: 'cn_selfie', matchTypes: ['cn_selfie'] },
+  { id: 'cn', title: '国产厂牌（麻豆 / 糖心等）', primaryType: 'cn', matchTypes: ['cn', 'cn_studio'] },
   { id: 'western', title: '欧美影片', primaryType: 'western', matchTypes: ['western'] },
-  { id: 'anime', title: '里番 / 漫剧', primaryType: 'anime', matchTypes: ['anime', 'comic_3d'] },
-  { id: 'mixed', title: '其他 / 混合', primaryType: '', matchTypes: ['', 'clip'] },
+  { id: 'anime', title: '里番动漫', primaryType: 'anime', matchTypes: ['anime'] },
+  { id: 'comic_3d', title: 'AI 漫剧 / 3D', primaryType: 'comic_3d', matchTypes: ['comic_3d'] },
+  { id: 'mixed', title: '小视频 / 其他混合', primaryType: '', matchTypes: ['', 'clip'] },
 ];
 
 const SCAN_INTERVAL_OPTIONS: Array<{ value: number; label: string }> = [
@@ -60,10 +63,13 @@ function inferCategoryId(lib: AveraLibrary, customIds: Set<string>): string {
     if (hit) return hit.id;
   }
   const hay = `${lib.name || ''} ${lib.root_path || ''}`.toLowerCase();
-  if (/(里番|anime|hentai|漫剧|3d|mmd|comic)/.test(hay)) return 'anime';
+  if (/(漫剧|ai短剧|3d|mmd|sfm|vam|comic_3d|dlsite)/.test(hay)) return 'comic_3d';
+  if (/(里番|anime|hentai|ova)/.test(hay)) return 'anime';
+  if (/(fc2)/.test(hay)) return 'fc2';
   if (/(欧美|western|onlyfans|brazzers|vixen|blacked)/.test(hay)) return 'western';
-  if (/(网黄|自拍|国产|推特|twitter|cn_selfie|91|麻豆|糖心)/.test(hay)) return 'cn_selfie';
-  if (/(jav|fc2|破解|无码|流出|giga|有码|归档)/.test(hay)) return 'jav';
+  if (/(国产厂牌|麻豆|糖心|星空|天美|精东|91制片|cn_studio)/.test(hay)) return 'cn';
+  if (/(网黄|自拍|国产|推特|twitter|cn_selfie)/.test(hay)) return 'cn_selfie';
+  if (/(jav|破解|无码|流出|giga|有码|归档)/.test(hay)) return 'jav';
   return 'mixed';
 }
 
