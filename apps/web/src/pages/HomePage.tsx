@@ -1,10 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BookOpen,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
+  FolderOpen,
   Info,
+  Layers,
   Play,
   Sparkles,
   Wand2,
@@ -12,7 +16,7 @@ import {
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { fetchHome, fetchPlotTags } from '@/api/client';
-import { normalizeHomeModules } from '@/api/averaV1';
+import { applyRecommendedGroupsV1, fetchSmartGroupsV1, normalizeHomeModules } from '@/api/averaV1';
 import { formatTime } from '@/adapters/player';
 import {
   AmbientBackdrop,
@@ -28,10 +32,21 @@ import { useApp } from '@/state/appStore';
 
 export const HomePage: React.FC = () => {
   const navigate = useNavigate();
-  const { cardTitleFields, cloudPrefs, authUser } = useApp();
+  const qc = useQueryClient();
+  const { cardTitleFields, cloudPrefs, authUser, pushToast } = useApp();
+  const isAdmin = authUser?.role === 'admin';
   const [heroIdx, setHeroIdx] = useState(0);
   const [deckTab, setDeckTab] = useState<'recommend' | 'plot'>('recommend');
   const [reasonsOpen, setReasonsOpen] = useState(false);
+  const [guideDismissed, setGuideDismissed] = useState(() => {
+    try {
+      return localStorage.getItem('avera_hide_group_guide') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [applyingGroups, setApplyingGroups] = useState(false);
+  const [showPhysicalLibs, setShowPhysicalLibs] = useState(true);
 
   const orderedModules = React.useMemo(
     () => normalizeHomeModules(cloudPrefs.home_modules),
@@ -41,6 +56,12 @@ export const HomePage: React.FC = () => {
   const { data: home, isLoading, isError, refetch, isFetching } = useQuery({
     queryKey: ['home'],
     queryFn: () => fetchHome(false),
+  });
+
+  const { data: smartGroups = [] } = useQuery({
+    queryKey: ['smart-groups'],
+    queryFn: fetchSmartGroupsV1,
+    enabled: !transport.isDemoMode(),
   });
 
   const { data: plotTags = [] } = useQuery({
@@ -226,58 +247,184 @@ export const HomePage: React.FC = () => {
       </section>
     ) : null,
 
-    libraries: home?.libraries && home.libraries.length > 0 ? (
-      <section>
-        <SectionHeader
-          title="媒体库"
-          action={
-            <GlassCapsule size="sm" onClick={() => navigate('/library')}>
-              进入全部片库 <ChevronRight className="w-3.5 h-3.5" />
-            </GlassCapsule>
-          }
-        />
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-          {home.libraries.map((lib) => {
-            const cover = transport.resolveMediaUrl(lib.cover || lib.posters?.[0] || home.recommend?.[0]?.fanart);
-            return (
-              <div
-                key={lib.id}
-                onClick={() => navigate(`/library?lib=${lib.id}`)}
-                className="group cursor-pointer select-none"
-              >
-                <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] group-hover:border-[rgba(var(--ink-rgb),0.5)] transition-all">
-                  {cover ? (
-                    <img
-                      src={cover}
-                      alt={lib.name}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                    />
-                  ) : (
-                    <div className="w-full h-full bg-[var(--card)]" />
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
-                  <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
-                    <div>
-                      <div className="text-sm font-bold text-white pill-shadow-text">{lib.name}</div>
-                      <div className="text-[11px] text-white/75 tabular-nums">{lib.count} 部</div>
+    libraries: (home?.libraries && home.libraries.length > 0) || smartGroups.length > 0 ? (
+      <section className="space-y-6">
+        {/* AVera 独创：不受硬盘目录束缚的智能分组（有分组直接置顶；尚无分组时给出高亮引导卡） */}
+        {smartGroups.length > 0 ? (
+          <div>
+            <SectionHeader
+              title="智能分组"
+              badge="不受目录限制 · 自动更新"
+              action={
+                <GlassCapsule size="sm" onClick={() => navigate('/library')}>
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 筛选新建分组 <ChevronRight className="w-3.5 h-3.5" />
+                </GlassCapsule>
+              }
+            />
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+              {smartGroups.map((g) => {
+                const cover = transport.resolveMediaUrl(g.preview_posters?.[0] || home?.recommend?.[0]?.fanart);
+                return (
+                  <div
+                    key={g.group_key}
+                    onClick={() => navigate(`/library?group=${encodeURIComponent(g.group_key)}`)}
+                    className="group cursor-pointer select-none"
+                  >
+                    <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[rgba(var(--ink-rgb),0.45)] group-hover:border-[var(--accent)] transition-all shadow-lg">
+                      {cover ? (
+                        <img
+                          src={cover}
+                          alt={g.name}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                        />
+                      ) : (
+                        <div className="w-full h-full bg-[var(--card)]" />
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                      <div className="absolute top-2.5 left-3">
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--accent)] text-[var(--on-accent)]">
+                          智能分组
+                        </span>
+                      </div>
+                      <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
+                        <div className="min-w-0">
+                          <div className="text-sm font-bold text-white pill-shadow-text truncate">
+                            {g.icon ? `${g.icon} ` : ''}
+                            {g.name}
+                          </div>
+                          <div className="text-[11px] text-white/80 tabular-nums">{g.item_count} 部</div>
+                        </div>
+                        <ChevronRight className="w-4 h-4 text-white/80 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                      </div>
                     </div>
-                    <ChevronRight className="w-4 h-4 text-white/70 group-hover:translate-x-0.5 transition-transform" />
                   </div>
-                </div>
-                {cover ? (
-                  <div className="h-7 overflow-hidden rounded-b-2xl pointer-events-none -mt-0.5">
-                    <img
-                      src={cover}
-                      alt=""
-                      aria-hidden="true"
-                      className="w-full aspect-[16/9] object-cover -scale-y-100 lib-reflection-mask opacity-75"
-                    />
-                  </div>
-                ) : null}
+                );
+              })}
+            </div>
+          </div>
+        ) : !guideDismissed ? (
+          <div className="relative rounded-3xl p-5 md:p-6 border border-[rgba(var(--ink-rgb),0.45)] bg-gradient-to-r from-[var(--soft)] via-white/[0.04] to-transparent backdrop-blur-xl flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1.5 max-w-2xl">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[var(--accent)] text-[var(--on-accent)]">
+                <Layers className="w-3 h-3" /> AVera 独创 · 摆脱硬盘目录束缚
               </div>
-            );
-          })}
-        </div>
+              <div className="text-base md:text-lg font-bold text-white">
+                试试「智能分组」——不再被 Emby 式文件夹绑死
+              </div>
+              <p className="text-xs text-[var(--text-dim)] leading-relaxed">
+                下方默认保留你熟悉的物理媒体库；同时你可以按大类、网黄、标签或评分自由组合生成动态分组挂在首页，新片自动归类、换硬盘改路径永不失效。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {isAdmin ? (
+                <PrimaryCta
+                  size="sm"
+                  disabled={applyingGroups}
+                  onClick={async () => {
+                    setApplyingGroups(true);
+                    try {
+                      const res = await applyRecommendedGroupsV1();
+                      await qc.invalidateQueries({ queryKey: ['smart-groups'] });
+                      pushToast(`已为你一键生成 ${res.created_count || 0} 个首页智能分组`, 'accent');
+                    } catch {
+                      pushToast('生成推荐分组失败，请稍后重试', 'danger');
+                    } finally {
+                      setApplyingGroups(false);
+                    }
+                  }}
+                >
+                  <Sparkles className="w-3.5 h-3.5" /> {applyingGroups ? '生成中…' : '一键生成推荐分组'}
+                </PrimaryCta>
+              ) : null}
+              <GlassCapsule size="sm" edgeLight onClick={() => navigate('/library')}>
+                去片库自由筛选创建 <ChevronRight className="w-3.5 h-3.5" />
+              </GlassCapsule>
+              <button
+                type="button"
+                aria-label="暂时收起引导"
+                onClick={() => {
+                  setGuideDismissed(true);
+                  try {
+                    localStorage.setItem('avera_hide_group_guide', '1');
+                  } catch {
+                    // ignore storage error
+                  }
+                }}
+                className="p-1.5 rounded-full text-[var(--text-dim)] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* 物理媒体库（默认 Emby 习惯兼容；有智能分组后可一键折叠） */}
+        {home?.libraries && home.libraries.length > 0 ? (
+          <div>
+            <SectionHeader
+              title={smartGroups.length > 0 ? '物理媒体库（按文件夹）' : '媒体库'}
+              badge={smartGroups.length > 0 ? `${home.libraries.length} 个目录` : undefined}
+              action={
+                <div className="flex items-center gap-2">
+                  {smartGroups.length > 0 ? (
+                    <GlassCapsule size="sm" onClick={() => setShowPhysicalLibs((v) => !v)}>
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      {showPhysicalLibs ? <>收起目录 <ChevronUp className="w-3.5 h-3.5" /></> : <>展开目录 <ChevronDown className="w-3.5 h-3.5" /></>}
+                    </GlassCapsule>
+                  ) : null}
+                  <GlassCapsule size="sm" onClick={() => navigate('/library')}>
+                    进入全部片库 <ChevronRight className="w-3.5 h-3.5" />
+                  </GlassCapsule>
+                </div>
+              }
+            />
+            {showPhysicalLibs ? (
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                {home.libraries.map((lib) => {
+                  const cover = transport.resolveMediaUrl(lib.cover || lib.posters?.[0] || home.recommend?.[0]?.fanart);
+                  const displayName = lib.disambiguator ? `${lib.name} · ${lib.disambiguator}` : lib.name;
+                  return (
+                    <div
+                      key={lib.id}
+                      onClick={() => navigate(`/library?lib=${lib.id}`)}
+                      className="group cursor-pointer select-none"
+                    >
+                      <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] group-hover:border-[rgba(var(--ink-rgb),0.5)] transition-all">
+                        {cover ? (
+                          <img
+                            src={cover}
+                            alt={displayName}
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                          />
+                        ) : (
+                          <div className="w-full h-full bg-[var(--card)]" />
+                        )}
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
+                        <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
+                          <div>
+                            <div className="text-sm font-bold text-white pill-shadow-text">{displayName}</div>
+                            <div className="text-[11px] text-white/75 tabular-nums">{lib.count} 部</div>
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-white/70 group-hover:translate-x-0.5 transition-transform" />
+                        </div>
+                      </div>
+                      {cover ? (
+                        <div className="h-7 overflow-hidden rounded-b-2xl pointer-events-none -mt-0.5">
+                          <img
+                            src={cover}
+                            alt=""
+                            aria-hidden="true"
+                            className="w-full aspect-[16/9] object-cover -scale-y-100 lib-reflection-mask opacity-75"
+                          />
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </section>
     ) : null,
 

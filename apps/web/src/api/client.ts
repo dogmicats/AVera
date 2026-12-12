@@ -112,6 +112,8 @@ export async function fetchHome(fresh = false): Promise<HomeData> {
 
 export interface BrowseQueryParams {
   contentType?: string;
+  seriesCollapse?: boolean;
+  groupKey?: string;
   limit?: number;
   offset?: number;
   q?: string;
@@ -193,6 +195,8 @@ export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResu
   if (params.q?.trim()) sp.set('q', params.q.trim());
   if (params.qmode && params.qmode !== 'and') sp.set('qmode', params.qmode);
   if (params.contentType) sp.set('content_type', params.contentType);
+  if (params.seriesCollapse) sp.set('series_collapse', '1');
+  if (params.groupKey?.trim()) sp.set('group_key', params.groupKey.trim());
   if (params.sort) sp.set('sort', params.sort);
   if (params.order) sp.set('order', params.order);
 

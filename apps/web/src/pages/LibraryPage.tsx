@@ -26,7 +26,7 @@ import {
 import { COLOR_MOOD_SWATCHES } from '@/design/palettes';
 import { transport } from '@/adapters/transport';
 import { fetchBrowse, fetchClientConfig, toggleFavorite } from '@/api/client';
-import { fetchTopFacetSuggestions } from '@/api/averaV1';
+import { createSmartGroupV1, fetchSmartGroupsV1, fetchTopFacetSuggestions } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
 import {
   AmbientBackdrop,
@@ -37,6 +37,7 @@ import {
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
+import { CreatorWallView } from '@/components/media/CreatorWallView';
 import { ContentChannels, channelLabel } from '@/components/media/ContentChannels';
 import type { LayoutMode, LibraryInfo, MediaItem } from '@/types/amane';
 
@@ -106,16 +107,40 @@ export const LibraryPage: React.FC = () => {
   const location = useLocation();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs } = useApp();
+  const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs, authUser } = useApp();
+  const isAdmin = authUser?.role === 'admin';
   const navState = (location.state as { returnTo?: string; returnLabel?: string } | null) || null;
 
   const savedView = savedViews.find((view) => view.id === searchParams.get('sv'));
   const contentType = searchParams.get('ct') ?? savedView?.contentType ?? '';
+  const activeGroupKey = searchParams.get('group')?.trim() || '';
+  const groups = useQuery({
+    queryKey: ['smart-groups'], queryFn: fetchSmartGroupsV1, enabled: !!activeGroupKey,
+  });
+  const activeGroup = groups.data?.find(g => g.group_key === activeGroupKey);
+  const exitGroup = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('group');
+    setSearchParams(next, { state: location.state });
+  };
+  const seriesChannel = contentType === 'anime' || contentType === 'comic_3d';
+  const [cnViewMode, setCnViewMode] = useState<'creators' | 'videos'>('creators');
+  const [westernViewMode, setWesternViewMode] = useState<'videos' | 'creators'>('videos');
+  const [seriesCollapse, setSeriesCollapse] = useState(seriesChannel);
+  const creatorKind = contentType === 'cn_selfie' && cnViewMode === 'creators' ? 'cn_selfie'
+    : contentType === 'western' && westernViewMode === 'creators' ? 'western_performer' : null;
+  const resetChannelView = (key: string) => {
+    setCnViewMode('creators');
+    setWesternViewMode('videos');
+    setSeriesCollapse(key === 'anime' || key === 'comic_3d');
+  };
+  useEffect(() => { resetChannelView(contentType); }, [contentType]);
   const shortForm = contentType === 'cn_selfie' || contentType === 'clip';
   const markOptions = !contentType || contentType === 'jav' ? MARK_OPTIONS : shortForm ? [] : ['中字'];
   const [expandedLibraries, setExpandedLibraries] = useState(false);
   const [showFilters, setShowFilters] = useState(true);
   const selectChannel = (key: string) => {
+    resetChannelView(key);
     const next = new URLSearchParams(searchParams);
     if (key || savedView?.contentType) next.set('ct', key);
     else next.delete('ct');
@@ -159,6 +184,7 @@ export const LibraryPage: React.FC = () => {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [savePopoverOpen, setSavePopoverOpen] = useState(false);
   const [saveName, setSaveName] = useState('');
+  const [saving, setSaving] = useState(false);
   const savePopoverRef = useRef<HTMLDivElement | null>(null);
   const [colorMood, setColorMood] = useState('');
   const [manualLayout, setLayout] = useState<LayoutMode>();
@@ -187,6 +213,7 @@ export const LibraryPage: React.FC = () => {
   // A channel click updates the URL without reapplying the rest of a saved view.
   const sourceParams = new URLSearchParams(searchParams);
   sourceParams.delete('ct');
+  sourceParams.delete('group');
   const source = sourceParams.toString();
   useEffect(() => {
     const sv = savedView;
@@ -292,18 +319,28 @@ export const LibraryPage: React.FC = () => {
   const { data: hotTags = [] } = useQuery({
     queryKey: ['lib-hot-tags'],
     queryFn: () => fetchTopFacetSuggestions('tag', '', 14),
-    enabled: showAdvanced,
+    enabled: showAdvanced && !creatorKind,
     staleTime: 5 * 60 * 1000,
   });
 
   const activeSwatch = COLOR_MOOD_SWATCHES.find((s) => s.id === colorMood);
   const activeAge = AGE_BANDS.find((a) => a.key === ageBand);
   const effectiveQuery = [q.trim(), activeSwatch?.keywords[0]].filter(Boolean).join(' ');
-  const libraries = [...(cfg?.libraries ?? [])];
-  if (contentType) {
-    libraries.sort((a, b) => Number(b.default_content_type === contentType) - Number(a.default_content_type === contentType));
-  }
+  const previousChannel = useRef(contentType);
+  useEffect(() => {
+    if (!cfg || previousChannel.current === contentType) return;
+    previousChannel.current = contentType;
+    if (contentType) {
+      const matching = new Set(cfg.libraries.filter(lib => (lib.content_type_counts?.[contentType] ?? 0) > 0).map(lib => lib.id));
+      setLibraryIds(ids => ids.filter(id => matching.has(id)));
+    }
+  }, [cfg, contentType]);
+  const libraries = (cfg?.libraries ?? []).filter(lib =>
+    !contentType || libraryIds.includes(lib.id) || (lib.content_type_counts?.[contentType] ?? 0) > 0);
   const visibleLibraries = expandedLibraries ? libraries : libraries.filter((lib, i) => i < 8 || libraryIds.includes(lib.id));
+  // Group membership currently omits years. Intersect saved bounds with any further filtering.
+  const from = [activeGroup?.filter.year_from, yearFrom.trim()].filter(Boolean).sort().at(-1);
+  const to = [activeGroup?.filter.year_to, yearTo.trim()].filter(Boolean).sort()[0];
 
   const {
     data,
@@ -314,11 +351,14 @@ export const LibraryPage: React.FC = () => {
     hasNextPage,
     isFetchingNextPage,
   } = useInfiniteQuery({
+    enabled: !creatorKind && (!activeGroupKey || !!activeGroup),
     queryKey: [
       'browse',
       {
         effectiveQuery,
         contentType,
+        seriesCollapse,
+        activeGroupKey,
         qmode,
         sort,
         order,
@@ -330,8 +370,8 @@ export const LibraryPage: React.FC = () => {
         watchLaterOnly,
         multiOnly,
         onlineOnly,
-        yearFrom,
-        yearTo,
+        from,
+        to,
         prefix,
         studio,
         series,
@@ -354,6 +394,8 @@ export const LibraryPage: React.FC = () => {
         offset: pageParam,
         q: effectiveQuery,
         contentType,
+        seriesCollapse: seriesChannel && seriesCollapse,
+        groupKey: activeGroupKey,
         qmode,
         sort,
         order,
@@ -365,8 +407,8 @@ export const LibraryPage: React.FC = () => {
         watchLater: watchLaterOnly || undefined,
         multiVersion: multiOnly || undefined,
         onlineOnly: onlineOnly || undefined,
-        yearFrom: yearFrom.trim() || undefined,
-        yearTo: yearTo.trim() || undefined,
+        yearFrom: from,
+        yearTo: to,
         prefix: prefix.trim() || undefined,
         studio: studio.trim() || undefined,
         series: series.trim() || undefined,
@@ -397,7 +439,7 @@ export const LibraryPage: React.FC = () => {
 
   // TanStack Virtual 万级列表窗口行虚拟化（联动云端 grid_columns 列数偏好）
   const cols = useGridCols(layout, Number(cloudPrefs.grid_columns || 4));
-  const rowCount = layout === 'masonry' ? 0 : Math.ceil(items.length / Math.max(1, cols));
+  const rowCount = creatorKind || layout === 'masonry' ? 0 : Math.ceil(items.length / Math.max(1, cols));
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   const rowVirtualizer = useWindowVirtualizer({
@@ -487,11 +529,36 @@ export const LibraryPage: React.FC = () => {
     setSavePopoverOpen((v) => !v);
   };
 
-  const confirmSaveView = () => {
+  const confirmSaveView = async () => {
+    if (saving) return;
     const finalName = saveName.trim();
     if (!finalName) {
       pushToast('请先给这组筛选起个名字', 'danger');
       return;
+    }
+    const libraryKeys = libraries.filter(lib => libraryIds.includes(lib.id) && lib.key).map(lib => lib.key);
+    if (isAdmin && libraryKeys.length === libraryIds.length) {
+      setSaving(true);
+      try {
+        await createSmartGroupV1({
+          name: finalName, pinned: true,
+          filter: {
+            content_types: contentType ? [contentType] : undefined,
+            libraries: libraryKeys, marks, min_rating: minRating, q: effectiveQuery,
+            year_from: from, year_to: to, studio: studio.trim(), tags: tagNames,
+            series: series.trim(), prefix: prefix.trim(), state: watchState,
+            min_score: minScore, online_only: onlineOnly, multi_version: multiOnly || undefined,
+          },
+        });
+        setSavePopoverOpen(false);
+        void qc.invalidateQueries({ queryKey: ['smart-groups'] });
+        pushToast(`已将「${finalName}」添加到首页智能分组`, 'accent');
+        return;
+      } catch {
+        // Keep the complete local filter if the server cannot save it.
+      } finally {
+        setSaving(false);
+      }
     }
     addSavedView({
       name: finalName,
@@ -526,7 +593,7 @@ export const LibraryPage: React.FC = () => {
       maleMin: maleMin > 0 ? maleMin : undefined,
     });
     setSavePopoverOpen(false);
-    pushToast(`已保存「${finalName}」到左侧「常用筛选」`, 'accent');
+    pushToast(isAdmin ? '智能分组未能保存，已存入本机「常用筛选」' : `已保存「${finalName}」到左侧「常用筛选」`, 'accent');
   };
 
   function resetAdvancedOnly() {
@@ -590,14 +657,28 @@ export const LibraryPage: React.FC = () => {
               </GlassCapsule>
             ) : null}
             <h1 className="text-2xl font-bold text-white tracking-tight">
-              {facetName ? `${facetName}` : collectionId > 0 ? `清单 #${collectionId}` : '媒体库'}
+              {activeGroup
+                ? `${activeGroup.icon || '✨'} ${activeGroup.name}`
+                : facetName
+                  ? `${facetName}`
+                  : collectionId > 0
+                    ? `清单 #${collectionId}`
+                    : '媒体库'}
             </h1>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--soft)] text-[var(--ink)] tabular-nums">
-              {total} 部
-            </span>
+            {!creatorKind ? (
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--soft)] text-[var(--ink)] tabular-nums">
+                {total} {seriesCollapse ? '个系列' : '部'}
+              </span>
+            ) : null}
+            {activeGroupKey ? (
+              <GlassCapsule size="sm" onClick={exitGroup}>
+                退出智能分组 <X className="w-3 h-3" />
+              </GlassCapsule>
+            ) : null}
           </div>
         </div>
 
+        {!creatorKind ? (
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1 p-1 rounded-2xl glass-bar edge-light-subtle edge-light">
             <GlassIconButton
@@ -637,18 +718,41 @@ export const LibraryPage: React.FC = () => {
               <List className="w-4 h-4" />
             </GlassIconButton>
           </div>
-
         </div>
+        ) : null}
       </div>
 
       {cfg?.content_types?.length ? (
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <ContentChannels channels={cfg.content_types} value={contentType} onChange={selectChannel} />
-          {contentType === 'cn_selfie' && (
-            <GlassCapsule size="sm" className="shrink-0" onClick={() => navigate('/actors')}>
-              <Users className="w-3.5 h-3.5" /> 创作者中枢
-            </GlassCapsule>
-          )}
+          {contentType === 'cn_selfie' ? (
+            <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle shrink-0">
+              <GlassCapsule size="sm" active={cnViewMode === 'creators'} onClick={() => setCnViewMode('creators')}>
+                <Users className="w-3.5 h-3.5" /> 按网黄
+              </GlassCapsule>
+              <GlassCapsule size="sm" active={cnViewMode === 'videos'} onClick={() => setCnViewMode('videos')}>
+                全部视频
+              </GlassCapsule>
+            </div>
+          ) : contentType === 'western' ? (
+            <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle shrink-0">
+              <GlassCapsule size="sm" active={westernViewMode === 'videos'} onClick={() => setWesternViewMode('videos')}>
+                全部影片
+              </GlassCapsule>
+              <GlassCapsule size="sm" active={westernViewMode === 'creators'} onClick={() => setWesternViewMode('creators')}>
+                <Users className="w-3.5 h-3.5" /> 按演员/厂牌
+              </GlassCapsule>
+            </div>
+          ) : seriesChannel ? (
+            <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle shrink-0">
+              <GlassCapsule size="sm" active={seriesCollapse} onClick={() => setSeriesCollapse(true)}>
+                按系列折叠
+              </GlassCapsule>
+              <GlassCapsule size="sm" active={!seriesCollapse} onClick={() => setSeriesCollapse(false)}>
+                全部单集
+              </GlassCapsule>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -656,7 +760,8 @@ export const LibraryPage: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex-1 basis-full sm:basis-52 sm:mr-auto">
             <Search className="w-4 h-4 text-[var(--text-dim)] absolute left-3 top-1/2 -translate-y-1/2" />
-            <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜番号 / 标题 / 演员…"
+            <input value={q} onChange={(e) => setQ(e.target.value)}
+              placeholder={creatorKind ? '搜索网黄、创作者名或别名…' : '搜番号 / 标题 / 演员…'}
               aria-label="搜索媒体库"
               className="w-full pl-9 pr-8 py-2 rounded-xl bg-[var(--bg-root)] border border-[var(--stroke)] text-sm placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]" />
             {q && (
@@ -666,6 +771,8 @@ export const LibraryPage: React.FC = () => {
               </button>
             )}
           </div>
+          {!creatorKind ? (
+          <>
           <div className="flex items-center gap-1">
             <label className="inline-flex items-center rounded-xl bg-[var(--bg-raised)] border border-[var(--stroke-hi)] pl-3 pr-2 text-xs text-[var(--text-dim)]">
               排序：
@@ -706,7 +813,7 @@ export const LibraryPage: React.FC = () => {
               edgeLight
               active={savePopoverOpen}
               onClick={openSaveFilterPopover}
-              title="将当前筛选条件存为分组，下次一键打开"
+              title="将当前筛选存为首页智能分组，不受硬盘目录限制"
             >
               <BookmarkPlus className="w-3.5 h-3.5 text-[var(--ink)]" /> 存为分组
             </GlassCapsule>
@@ -714,9 +821,13 @@ export const LibraryPage: React.FC = () => {
             {savePopoverOpen ? (
               <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-3rem)] p-4 rounded-2xl bg-[var(--bg-raised)] backdrop-blur-2xl border border-[var(--stroke-hi)] edge-light z-50 space-y-3 shadow-2xl">
                 <div>
-                  <div className="text-xs font-semibold text-[var(--text-primary)]">保存到左侧「常用筛选」</div>
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                    {isAdmin ? '保存为首页「智能分组」' : '保存到左侧「常用筛选」'}
+                  </div>
                   <div className="text-[11px] text-[var(--text-dim)] mt-0.5">
-                    保存后可从首页侧栏的「常用筛选」一键打开。
+                    {isAdmin
+                      ? '不受硬盘目录限制，会像媒体库一样挂在首页并自动随新片更新。'
+                      : '保存后可从侧栏「常用筛选」一键切回。'}
                   </div>
                 </div>
                 {currentFilterSummary.length > 0 ? (
@@ -746,16 +857,18 @@ export const LibraryPage: React.FC = () => {
                     placeholder="起个好记的名字，如：未看中字高分"
                     className="flex-1 min-w-0 px-3 py-1.5 rounded-xl bg-[var(--card)] border border-[var(--stroke-hi)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
                   />
-                  <PrimaryCta size="sm" onClick={confirmSaveView}>
-                    保存
+                  <PrimaryCta size="sm" disabled={saving} onClick={confirmSaveView}>
+                    {saving ? '保存中…' : '保存'}
                   </PrimaryCta>
                 </div>
               </div>
             ) : null}
           </div>
+          </>
+          ) : null}
         </div>
 
-        {showFilters && (
+        {!creatorKind && showFilters && (
           <div className="space-y-2 pt-3 border-t border-[var(--stroke)]">
             {libraries.length > 0 && (
               <div className="flex items-start gap-2">
@@ -793,7 +906,7 @@ export const LibraryPage: React.FC = () => {
         )}
 
         {/* 多维更多筛选抽屉（观看状态 / 发行年份 / 评分与前缀 / 阵容与年龄 / 归属与标签叠加） */}
-        {showAdvanced ? (
+        {!creatorKind && showAdvanced ? (
           <div className="pt-3.5 border-t border-[var(--stroke)] space-y-3 text-xs">
             {/* 第 1 行：观看状态 + 资源条件 + 多词匹配 */}
             <div className="flex flex-wrap items-center gap-2.5">
@@ -1047,7 +1160,7 @@ export const LibraryPage: React.FC = () => {
           </div>
         ) : null}
 
-        {filters.length > 0 && (
+        {!creatorKind && filters.length > 0 && (
           <div className="flex items-start gap-3 pt-2 border-t border-[var(--stroke)]">
             <div className="flex flex-wrap gap-1.5 min-w-0">
               {filters.map(({ label, remove }, i) => (
@@ -1065,7 +1178,11 @@ export const LibraryPage: React.FC = () => {
         )}
       </div>
 
-      {/* 影片内容区：TanStack Virtual 虚拟化网格/行/列表 + Masonry 瀑布流 */}
+      {/* 主内容区：网黄/演员原生人物墙 OR 虚拟化海报/系列折叠墙 */}
+      {creatorKind ? (
+        <CreatorWallView creatorKind={creatorKind} searchQuery={q} isAdmin={isAdmin} />
+      ) : (
+      <>
       <div ref={listContainerRef}>
         {isError && !items.length ? (
           <EmptyGlassState title="媒体库暂时无法加载" desc="请检查连接和访问权限后重试。"
@@ -1178,13 +1295,20 @@ export const LibraryPage: React.FC = () => {
                       style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
                     >
                       {rowSlice.map((item) => (
-                        <PosterCard
-                          key={item.id}
-                          item={item}
-                          list={items}
-                          variant={layout === 'justified' ? 'landscape' : 'poster'}
-                          onQuickFav={handleQuickFav}
-                        />
+                        <div key={item.id} className="relative">
+                          <PosterCard
+                            item={item}
+                            list={items}
+                            variant={layout === 'justified' ? 'landscape' : 'poster'}
+                            onQuickFav={handleQuickFav}
+                          />
+                          {item.series_episode_count && item.series_episode_count > 1 ? (
+                            <span className="pointer-events-none absolute top-2 left-2 z-10 px-2 py-0.5 rounded-full text-[11px] font-bold bg-[var(--accent)] text-[var(--on-accent)] shadow-md tabular-nums">
+                              共 {item.series_episode_count} 集
+                              {item.series_watched_count ? ` · 已看 ${item.series_watched_count}` : ''}
+                            </span>
+                          ) : null}
+                        </div>
                       ))}
                     </div>
                   )}
@@ -1203,6 +1327,8 @@ export const LibraryPage: React.FC = () => {
           </GlassCapsule>
         </div>
       ) : null}
+      </>
+      )}
     </div>
   );
 };

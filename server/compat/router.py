@@ -21,7 +21,7 @@ from server.context import AppContext
 from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
 from server.domains.query_builder import BadFilterError, visible_categories
-from server.media.classifier import get_all_content_type_meta
+from server.media.classifier import catalog_content_type, get_all_content_type_meta
 from server.media.cloud_guard import looks_like_cloud_mount
 from server.providers.base import compute_marks, source_filename
 from server.rbac import assert_item_allowed, resolve_allowed_library_keys
@@ -116,12 +116,19 @@ def build_compat_router() -> APIRouter:
     router = APIRouter(prefix="/api/user", tags=["compat-legacy"])
 
     def _list_libraries_with_counts(cconn, allowed_libs: set[str] | None = None) -> list[dict[str, Any]]:
-        cnt_map = {
-            str(r["library_key"]): int(r["cnt"])
-            for r in cconn.execute(
-                "SELECT library_key, COUNT(DISTINCT item_id) AS cnt FROM catalog_sources GROUP BY library_key"
-            ).fetchall()
-        }
+        ct_map: dict[str, Counter[str]] = {}
+        for row in cconn.execute(
+            "SELECT cs.library_key, ci.content_type, COUNT(DISTINCT cs.item_id) AS cnt "
+            "FROM catalog_sources cs JOIN catalog_items ci ON ci.id = cs.item_id "
+            "GROUP BY cs.library_key, ci.content_type"
+        ):
+            counts = ct_map.setdefault(row["library_key"], Counter())
+            counts[catalog_content_type(row["content_type"])] += row["cnt"]
+        # Count each work once before expanding the legacy cn channel.
+        cnt_map = {key: sum(counts.values()) for key, counts in ct_map.items()}
+        for counts in ct_map.values():
+            if counts["cn"]:
+                counts["cn"] += counts["cn_studio"]
         libraries = []
         groups = {}
         for r in cconn.execute("SELECT id, library_key, name, provider, config_json, root_path FROM libraries ORDER BY id"):
@@ -140,6 +147,7 @@ def build_compat_router() -> APIRouter:
             lib = {
                 "id": int(r["id"]), "key": r["library_key"], "name": r["name"],
                 "provider": provider, "count": cnt_map.get(r["library_key"], 0),
+                "content_type_counts": ct_map.get(r["library_key"], {}),
                 "is_cloud_mount": bool(cloud),
                 "default_content_type": str(config.get("default_content_type") or ""),
                 "disambiguator": "",
@@ -334,16 +342,32 @@ def build_compat_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         qp = dict(request.query_params)
+        # Only the v1 projection carries the query builder's folded episode counts.
+        folded = qp.get("series_collapse") == "1"
         try:
             res = ctx.query_builder.query_items(
                 qp,
                 user_id=principal.user_id,
                 sign_fn=lambda iid: ctx.sign_media_urls(iid),
-                card_style="compat",
+                card_style="v1" if folded else "compat",
                 allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
             )
         except BadFilterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if folded and res["items"]:
+            keys = [card["canonical_key"] for card in res["items"]]
+            with ctx.db.user_db() as uconn:
+                history = {row["canonical_key"]: row for row in uconn.execute(
+                    "SELECT canonical_key, position, duration FROM history WHERE user_id = ? "
+                    f"AND canonical_key IN ({','.join('?' for _ in keys)})", (principal.user_id, *keys),
+                )}
+            for card in res["items"]:
+                h = history.get(card["canonical_key"])
+                card.update(release=card["release_date"], runtime=card["runtime_sec"],
+                            position=h["position"] if h else 0, duration=h["duration"] if h else 0)
+                if card.get("is_series_card"):
+                    card["series_episode_count"] = card["episode_count"]
+                    card["series_watched_count"] = card["watched_episodes"]
         if qp.get("q") and qp.get("qmode", "and").lower() != "or":
             ctx.search_stats_tier.record_search_miss(str(qp["q"]), int(res["total"]), user_id=principal.user_id)
         return res

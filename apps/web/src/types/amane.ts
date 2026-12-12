@@ -17,6 +17,9 @@ export interface MediaItem {
   tags?: string[];
   studio?: string;
   series?: string;
+  series_episode_count?: number;
+  series_watched_count?: number;
+  series_episodes?: unknown[];
   director?: string;
   release?: string;
   release_date?: string;
@@ -227,6 +230,8 @@ export interface ItemDetail extends MediaItem {
 }
 
 export interface LibraryInfo {
+  key?: string;
+  content_type_counts?: Record<string, number>;
   is_cloud_mount?: boolean;
   default_content_type?: string;
   disambiguator?: string;

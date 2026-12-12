@@ -1,4 +1,5 @@
 import { transport } from '@/adapters/transport';
+import type { MediaItem } from '@/types/amane';
 import type {
   AdminUserRecord,
   AuthSecuritySettings,
@@ -10,6 +11,112 @@ import type {
  * AVera Official `/api/v1/*` Complete Typed Client
  * Strictly adheres to Cookie + X-AVera-CSRF (Web) / Keyring Bearer (Desktop)
  * ========================================================================= */
+
+export interface CreatorV1 {
+  id: number;
+  name: string;
+  avatar_url?: string;
+  preview_posters?: string[];
+  platform?: string;
+  item_count: number;
+  open_duplicates: number;
+}
+
+interface CreatorSuggestion {
+  name: string;
+  count: number;
+  item_ids: number[];
+  creator_kind: string;
+}
+
+export interface DedupSide {
+  title?: string;
+  quality_label?: string;
+  preview_frames?: string[];
+  missing?: boolean;
+}
+
+interface SmartGroup {
+  group_key: string;
+  icon: string;
+  name: string;
+  item_count: number;
+  preview_posters: string[];
+  filter: { year_from?: string; year_to?: string };
+}
+
+type Page<T> = { items: T[]; total: number };
+type DedupCandidate = { id: number; confidence: number; side_a: DedupSide; side_b: DedupSide };
+
+function postV1<T = { ok: boolean }>(path: string, payload: object) {
+  return transport.request<T>(`/api/v1/${path}`, { method: 'POST', body: JSON.stringify(payload) });
+}
+
+export function fetchCreatorsV1(params: {
+  creator_kind?: string; q?: string; sort?: string; limit?: number; offset?: number;
+}) {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== '') query.set(key, String(value));
+  }
+  return transport.request<Page<CreatorV1>>(`/api/v1/creators?${query}`);
+}
+
+export function fetchCreatorDetailV1(creatorId: number) {
+  return transport.request<{ creator: CreatorV1; works: MediaItem[] }>(`/api/v1/creators/${creatorId}`);
+}
+
+export function fetchCreatorSuggestionsV1(limit = 16) {
+  return transport.request<Page<CreatorSuggestion>>(`/api/v1/creators/suggestions?limit=${limit}`);
+}
+
+export function claimCreatorSuggestionV1(name: string, suggestion?: CreatorSuggestion) {
+  return postV1('creators/claim-suggestion', {
+    name, creator_kind: suggestion?.creator_kind, item_ids: suggestion?.item_ids,
+  });
+}
+
+export function dismissCreatorSuggestionV1(name: string) {
+  return postV1('creators/dismiss-suggestion', { name, token: name });
+}
+
+export function unlinkCreatorWorkV1(creatorId: number, itemId: number) {
+  return transport.request<{ ok: boolean }>(`/api/v1/creators/${creatorId}/works/${itemId}`, { method: 'DELETE' });
+}
+
+export function cropCreatorAvatarV1(creatorId: number) {
+  return postV1(`creators/${creatorId}/crop-avatar`, {});
+}
+
+export function fetchDedupCandidatesV1(status = 'open', limit = 40) {
+  return transport.request<Page<DedupCandidate>>(
+    `/api/v1/dedup/candidates?status=${encodeURIComponent(status)}&limit=${limit}`,
+  );
+}
+
+export function resolveDedupCandidateV1(candId: number, action: 'merge_keep_a' | 'merge_keep_b' | 'dismiss') {
+  // The server folds versions without recycling either media file.
+  return postV1(`dedup/candidates/${candId}/resolve`, action === 'dismiss'
+    ? { action } : { action: 'merge_fold', keep_side: action === 'merge_keep_a' ? 'a' : 'b' });
+}
+
+export async function fetchSmartGroupsV1() {
+  const res = await transport.request<Page<SmartGroup>>('/api/v1/groups?include_previews=true');
+  return res.items;
+}
+
+export function createSmartGroupV1(payload: {
+  name: string; icon?: string; filter: Record<string, unknown>; pinned?: boolean;
+}) {
+  return postV1<{ ok: boolean; group: SmartGroup }>('groups', payload);
+}
+
+export async function applyRecommendedGroupsV1() {
+  const { items: recs } = await transport.request<Page<{ group_key: string }>>('/api/v1/groups/recommendations');
+  return postV1<{ created_count: number }>('groups/apply-recommendations', {
+    group_keys: recs.map((r) => r.group_key),
+  });
+}
 
 // --- 1. Cloud User Preferences (Theme / Card Title Fields / Grid & Still Columns / Home Modules) ---
 export const DEFAULT_HOME_MODULE_KEYS = ['hero', 'continue', 'libraries', 'recommend', 'rows'] as const;

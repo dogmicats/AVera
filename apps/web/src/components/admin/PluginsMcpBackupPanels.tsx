@@ -617,7 +617,7 @@ export function LlmProfilePool({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <PrimaryCta size="sm" onClick={() => void saveProfile()}>保存方案</PrimaryCta>
-          <GlassCapsule size="sm" onClick={() => void test()}>测试草稿</GlassCapsule>
+          <GlassCapsule size="sm" onClick={() => void test()}>测试连通</GlassCapsule>
           {editing && <GlassCapsule size="sm" onClick={() => edit()}>取消编辑</GlassCapsule>}
           <span role="status" className="text-[var(--ink)]">{draftResult}</span>
         </div>

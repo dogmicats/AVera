@@ -3,9 +3,20 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 20:39
+## [0.3.5-m3.5.1] - 2026-12-12 20:52
 
-> 影响前序版本：① 「已用 AI 拆解的影片」现在严格仅展示在库影片，过滤无封面孤儿 `LEGACY-ID-*` 记录；② 旧版 `AMATEUR`（`SIRO` / `300MIUM` / `259LUXU` 等日系素人番号）统一归入 `JAV` 大类，彻底消除外露英文 `amateur` 分类胶囊；③ 管理后台「AI 与字幕」合并为唯一模型配置表单（含推荐模型下拉、手动切换、支持看图开关、测试连通与「保存为默认 / 仅加入方案池」双按钮），消除上下两套重复表单冲突。
+> 影响前序版本：① 媒体库选中任意内容大类（如 `JAV` / `国产自拍·网黄` / `欧美` / `里番`）时，「目录」行现在严格只展示真正包含该大类影片的目录，并自动清除不匹配的旧目录选择；② 进入「国产自拍/网黄」频道时，主视图默认改为「按网黄人物头像墙」（移除跳去 JAV 女优页的错误入口），点人下钻看 TA 的全部视频并内置视觉查重抽屉；进入「里番 / 3D·AI漫剧」时默认开启「按系列折叠连载卡」；③ 首页在保留 Emby 式物理媒体库默认兼容的同时，置顶呈现「智能分组」卡片墙或高亮引导卡（支持一键生成推荐分组）；④ `LLMCore.test_profile()` 对 Gemini / OpenAI / OpenRouter 不再附带 DeepSeek 专属 `thinking` 参数，并在 HTTP 错误（含 404）时脱敏透出上游真实原因与 `/models` 可用模型示例。
+
+### Upgraded & Fixed (大类原生主视图 + 严格按大类过滤目录 + 首页智能分组高亮引导 + Gemini 404 精准诊断)
+- **按大类严格过滤目录 & 系列折叠回传 (`server/compat/router.py`, `apps/web/src/types/amane.ts`, `apps/web/src/api/client.ts`)**:
+  - `_list_libraries_with_counts()` 增加 `content_type_counts`（按归一化大类统计各目录实有部数），`/api/user/browse?series_collapse=1` 透传 `series_episode_count` / `series_watched_count`。
+- **大类原生默认主视图 (`apps/web/src/components/media/CreatorWallView.tsx`, `apps/web/src/pages/LibraryPage.tsx`, `apps/web/src/api/averaV1.ts`)**:
+  - 新增 `CreatorWallView`：支持圆形头像网黄/创作者卡片墙、原地点击下钻浏览单人作品与重裁头像/移出作品、折叠待归集一键建卡与内嵌视觉查重对比合并抽屉；
+  - `LibraryPage` 移除错误的 `/actors` 跳转，改为：`国产自拍/网黄` 默认「按网黄」视图（可切「全部视频」）、`里番/3D漫剧` 默认「按系列折叠」（卡片显示 `共 N 集` 徽章，可切「全部单集」）、`欧美` 支持切「按演员/厂牌」，且「存为分组」为管理员直连 `POST /api/v1/groups` 落盘首页智能分组。
+- **首页「智能分组」高亮引导 + Emby 兼容默认 (`apps/web/src/pages/HomePage.tsx`)**:
+  - 尚无分组时在物理媒体库上方呈现可关闭液态玻璃高亮引导卡（支持「✨ 一键生成推荐分组」或跳片库自建）；已有分组时置顶展示「智能分组」卡片墙并允许一键折叠/展开下方物理目录。
+- **Gemini/OpenAI 连通测试加固 (`server/ai/llm_core.py`, `apps/web/src/components/admin/PluginsMcpBackupPanels.tsx`)**:
+  - 跳过对 Google Gemini / OpenAI / OpenRouter 注入 DeepSeek 专属 `thinking` 字段；`test_profile()` 解析并脱敏显示 Google/OpenAI 错误详情，遇 404 时自动探测 `/models` 列出可用模型示例；统一清理「测试草稿」文案为「测试连通」。
 
 ### Fixed (孤儿拆解记录过滤 + `AMATEUR` 归入 JAV + LLM 表单去重统一)
 - `server/ai/subtitles.py` (`list_analyzed_films`): 始终跳过不在 `catalog_items` 中的孤儿 `canonical_key`，杜绝无封面 `LEGACY-ID-*` 浮至列表首页；`server/db/migrate_v3.py` (`migrate_user_db_incremental`) 无条件保留 `amane.db` 真实归一化番号以便未来入库自动挂载；

@@ -421,7 +421,14 @@ class LLMCore:
     def _post_chat(self, profile: dict[str, Any], body: dict[str, Any], timeout: float) -> httpx.Response:
         base = profile["base_url"].rstrip("/")
         signature = (base, profile["model"])
-        if profile["disable_thinking"] and signature not in self._no_thinking_endpoints:
+        base_low = base.lower()
+        # Only inject DeepSeek/Volcengine-style `thinking` toggle on endpoints that support it;
+        # Google Gemini / OpenAI / OpenRouter reject unknown `thinking` keys.
+        skip_thinking = any(
+            host in base_low
+            for host in ("generativelanguage.googleapis.com", "api.openai.com", "openrouter.ai", "api.anthropic.com")
+        )
+        if profile["disable_thinking"] and not skip_thinking and signature not in self._no_thinking_endpoints:
             body["thinking"] = {"type": "disabled"}
         url = f"{base}/chat/completions"
         headers = {"Content-Type": "application/json"}
@@ -440,6 +447,54 @@ class LLMCore:
                 body.pop("thinking")
                 resp = client.post(url, headers=headers, json=body)
             return resp
+
+    @staticmethod
+    def _extract_error_detail(resp: httpx.Response, secret: str) -> str:
+        msg = ""
+        try:
+            data = resp.json()
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                data = data[0]
+            if isinstance(data, dict):
+                err = data.get("error")
+                if isinstance(err, dict):
+                    msg = str(err.get("message") or err.get("status") or "").strip()
+                elif isinstance(err, str):
+                    msg = err.strip()
+                elif isinstance(data.get("message"), str):
+                    msg = data["message"].strip()
+        except Exception:
+            msg = ""
+        if msg and secret:
+            msg = msg.replace(secret, "***")
+        return msg[:180]
+
+    def _probe_available_models(self, profile: dict[str, Any]) -> list[str]:
+        base = profile["base_url"].rstrip("/")
+        url = f"{base}/models"
+        headers = {"Authorization": f"Bearer {profile['api_key'].strip()}"} if profile["api_key"].strip() else {}
+        _, proxy = self.proxy_router.resolve(url, channel="ai_proxy")
+        kwargs: dict[str, Any] = {"timeout": 5.0, "trust_env": False}
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        elif proxy:
+            kwargs["proxy"] = proxy
+        try:
+            with httpx.Client(**kwargs) as client:
+                r = client.get(url, headers=headers)
+            if not r.is_success:
+                return []
+            body = r.json()
+            rows = body.get("data") if isinstance(body, dict) else (body if isinstance(body, list) else [])
+            ids: list[str] = []
+            for row in rows or []:
+                if isinstance(row, dict) and row.get("id"):
+                    mid = str(row["id"]).removeprefix("models/")
+                    if any(k in mid.lower() for k in ("gemini", "gpt", "deepseek", "qwen", "claude", "llama")):
+                        ids.append(mid)
+            return ids[:6]
+        except Exception:
+            return []
 
     def test_profile(self, profile_id: str = "", draft: dict[str, Any] | None = None) -> dict[str, Any]:
         """Test the requested endpoint only. A draft must never change saved routes or the breaker."""
@@ -460,9 +515,18 @@ class LLMCore:
         start = time.perf_counter()
         try:
             with self._serial_lock:
-                response = self._post_chat(profile, body, 8.0)
+                response = self._post_chat(profile, body, 10.0)
             if not response.is_success:
-                result["error"] = f"模型测试失败（HTTP {response.status_code}），请检查服务地址、权限和余额。"
+                detail = self._extract_error_detail(response, profile["api_key"].strip())
+                hint = ""
+                if response.status_code == 404:
+                    avail = self._probe_available_models(profile)
+                    if avail:
+                        hint = f"（当前可用模型示例：{', '.join(avail[:4])}）"
+                if detail:
+                    result["error"] = f"模型测试失败（HTTP {response.status_code}：{detail}）{hint}"
+                else:
+                    result["error"] = f"模型测试失败（HTTP {response.status_code}），请检查模型名、服务地址或权限。{hint}"
             elif isinstance(response.json()["choices"][0]["message"], dict):
                 result["ok"] = True
             else:
