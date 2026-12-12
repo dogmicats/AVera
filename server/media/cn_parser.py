@@ -36,7 +36,7 @@ def strip_ad_domains(text: str) -> str:
     cleaned, count = _AD_DOMAIN.subn(" ", text)
     if count:
         cleaned = re.sub(r"(?:号上传)?HD增强版", " ", cleaned, flags=re.I)
-        cleaned = cleaned.strip(" -_")
+        cleaned = cleaned.strip(" -_").lstrip(".")
     return cleaned
 
 
@@ -88,17 +88,23 @@ def _creator(text: str) -> tuple[str, list[str], str]:
     return "", [], platform
 
 
+def _strip_promo_bracket(m: re.Match[str]) -> str:
+    compact = re.sub(r"\s+", "", m.group(1))
+    return " " if _PROMO_BRACKET_RE.fullmatch("【" + compact + "】") else m.group(0)
+
+
 def parse_cn_metadata(file_path: str | Path, library_root: str | Path = "") -> dict[str, Any]:
     stem, parents = path_context(file_path, library_root)
+    prefixes = studio_prefixes()
+    code_re = re.compile(r"(?<![A-Za-z0-9])(" + "|".join(re.escape(p) for p in sorted(prefixes, key=len, reverse=True)) + r")[ _.-]?(\d{2,5})(?!\d)", re.I)
+    # A domain can consume the whole hyphenated/dotted label, including a studio code.
+    cm = code_re.search(" / ".join([stem, *parents]))
     serial = _AD_SERIAL.fullmatch(stem.strip())
     stem = strip_ad_domains(stem)
     parents = [strip_ad_domains(parent) for parent in parents]
     texts = [stem, *parents]
     hay = " / ".join(texts)
     result: dict[str, Any] = dict(title="", studio="", actors=[], creator_name="", creator_aliases=[], platform="", release_date="", tags=[], cn_code="", upgraded_content_type="")
-    prefixes = studio_prefixes()
-    code_re = re.compile(r"(?<![A-Za-z0-9])(" + "|".join(re.escape(p) for p in sorted(prefixes, key=len, reverse=True)) + r")[ _.-]?(\d{2,5})(?!\d)", re.I)
-    cm = code_re.search(hay)
     if cm:
         result.update(cn_code=f"{cm[1].upper()}-{cm[2]}", studio=prefixes[cm[1].upper()], upgraded_content_type="cn_studio")
     else:
@@ -148,7 +154,7 @@ def parse_cn_metadata(file_path: str | Path, library_root: str | Path = "") -> d
                 text = after
     text = re.sub(
         r"[【\[]([^】\]]{2,40})[】\]]",
-        lambda m: " " if _PROMO_BRACKET_RE.fullmatch(f"【{re.sub(r'\s+', '', m.group(1))}】") else m.group(0),
+        _strip_promo_bracket,
         text,
     )
     if name:

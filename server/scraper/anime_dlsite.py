@@ -40,9 +40,11 @@ class BangumiClient:
         self.access_token = (access_token or "").strip()
         self.proxy_router = proxy_router
         self._transport = transport
+        self.last_network_error = False
         self.timeout = max(3.0, min(25.0, float(timeout)))
 
     def search_anime(self, keyword: str, *, limit: int = 5) -> list[dict[str, Any]]:
+        self.last_network_error = False
         q = (keyword or "").strip()
         if not q:
             return []
@@ -58,6 +60,7 @@ class BangumiClient:
         if self._transport is not None:
             kw["transport"] = self._transport
         elif self.proxy_router is not None:
+            kw["trust_env"] = False
             _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
             if px:
                 kw["proxy"] = px
@@ -73,6 +76,9 @@ class BangumiClient:
                 return []
             body = resp.json()
             rows = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), list) else []
+        except (httpx.HTTPError, OSError):
+            self.last_network_error = True
+            return []
         except Exception:
             return []
 
@@ -127,9 +133,11 @@ class DLsiteClient:
     ) -> None:
         self.proxy_router = proxy_router
         self._transport = transport
+        self.last_network_error = False
         self.timeout = max(3.0, min(25.0, float(timeout)))
 
     def fetch_work(self, code: str) -> dict[str, Any] | None:
+        self.last_network_error = False
         workno = extract_dlsite_code(code)
         if not workno:
             return None
@@ -146,6 +154,7 @@ class DLsiteClient:
         if self._transport is not None:
             kw["transport"] = self._transport
         elif self.proxy_router is not None:
+            kw["trust_env"] = False
             _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
             if px:
                 kw["proxy"] = px
@@ -158,6 +167,9 @@ class DLsiteClient:
             item = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else None)
             if not isinstance(item, dict) or not item.get("work_name"):
                 return None
+        except (httpx.HTTPError, OSError):
+            self.last_network_error = True
+            return None
         except Exception:
             return None
 

@@ -254,6 +254,7 @@ class StashBoxClient:
         self.source_name = (source_name or "stashdb").strip().lower()
         self.proxy_router = proxy_router
         self._transport = transport
+        self.last_network_error = False
         self.timeout = max(3.0, min(30.0, float(timeout)))
 
     @property
@@ -261,6 +262,7 @@ class StashBoxClient:
         return bool(self.endpoint and self.api_key)
 
     def _gql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        self.last_network_error = False
         if not self.configured:
             return {}
         kw: dict[str, Any] = {
@@ -275,6 +277,7 @@ class StashBoxClient:
         if self._transport is not None:
             kw["transport"] = self._transport
         elif self.proxy_router is not None:
+            kw["trust_env"] = False
             _ch, px = self.proxy_router.resolve(self.endpoint, channel="scraper_proxy")
             if px:
                 kw["proxy"] = px
@@ -286,6 +289,9 @@ class StashBoxClient:
             body = resp.json()
             if isinstance(body, dict) and isinstance(body.get("data"), dict):
                 return body["data"]
+        except (httpx.HTTPError, OSError):
+            self.last_network_error = True
+            return {}
         except Exception:
             return {}
         return {}

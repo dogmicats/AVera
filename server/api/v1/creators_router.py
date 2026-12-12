@@ -16,6 +16,7 @@ from server.api.v1.router import (
     require_user,
 )
 from server.context import AppContext
+from server.rbac import resolve_allowed_library_keys
 
 
 class CreatorUpsertPayload(BaseModel):
@@ -144,10 +145,11 @@ def build_creators_router() -> APIRouter:
         sort: str = Query(default="count_desc"),
         limit: int = Query(default=60, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
-        _user: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.creators.list_creators(
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
             creator_kind=creator_kind,
             content_type=content_type,
             q=q,
@@ -187,10 +189,12 @@ def build_creators_router() -> APIRouter:
     def suggest_creators(
         min_count: int = Query(default=2, ge=2, le=20),
         limit: int = Query(default=20, ge=1, le=60),
-        _user: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        items = ctx.creators.suggest_unclaimed_creators(min_count=min_count, limit=limit)
+        items = ctx.creators.suggest_unclaimed_creators(
+            min_count=min_count, limit=limit, allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
         return {"ok": True, "items": items, "total": len(items)}
 
     @router.post("/creators/dismiss-suggestion")
@@ -245,12 +249,13 @@ def build_creators_router() -> APIRouter:
     @router.get("/creators/{creator_id}")
     def get_creator_detail(
         creator_id: int,
-        _user: AuthPrincipal = Depends(require_user),
+        principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
             return ctx.creators.get_creator_detail(
                 creator_id,
+                allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
                 sign_fn=lambda iid: ctx.sign_media_urls(iid),
             )
         except FileNotFoundError as exc:

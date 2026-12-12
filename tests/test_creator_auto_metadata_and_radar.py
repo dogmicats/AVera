@@ -386,7 +386,7 @@ def test_03_zero_touch_bootstrap_llm_merge_override_lock_packs_and_custom_plugin
     ctx = app.state.ctx
     ctx.ingest_pipeline.stop_worker()
 
-    # Drop chaotic selfie videos for 2 split names (`XYHH` & `小樱花花`) + 1 bogus noise token (`超清剪辑`)
+    # Drop chaotic selfie videos for 2 split names (`XYHH` & `小樱花花`) + 1 subtle bogus token (`某搬运号`)
     selfie_dir = tmp_path / "selfies"
     selfie_dir.mkdir()
     for idx, fname in enumerate([
@@ -394,8 +394,8 @@ def test_03_zero_touch_bootstrap_llm_merge_override_lock_packs_and_custom_plugin
         "XYHH_酒店_02.mp4",
         "小樱花花_旗袍_01.mp4",
         "小樱花花_白丝_02.mp4",
-        "超清剪辑_杂项_01.mp4",
-        "超清剪辑_杂项_02.mp4",
+        "某搬运号_杂项_01.mp4",
+        "某搬运号_杂项_02.mp4",
     ], start=1):
         (selfie_dir / fname).write_bytes(bytes([idx * 23 % 251]) * 5000 + fname.encode())
 
@@ -408,13 +408,13 @@ def test_03_zero_touch_bootstrap_llm_merge_override_lock_packs_and_custom_plugin
     }).status_code == 200
     assert client.post("/api/v1/libraries/selfie-auto/scan", headers=hdrs).status_code == 200
 
-    # Mock LLM normalizer returning merge of `XYHH` + `小樱花花` & drop of `超清剪辑`
+    # Mock LLM normalizer returning merge of `XYHH` + `小樱花花` & drop of `某搬运号`
     class _MockLLM:
         def chat_complete(self, sys_p, user_p, **_kw):
             return {
                 "text": json.dumps({
                     "merges": [{"keep": "XYHH", "merge": ["小樱花花"]}],
-                    "drop_noise": ["超清剪辑"],
+                    "drop_noise": ["某搬运号"],
                 }, ensure_ascii=False)
             }
 
@@ -429,20 +429,20 @@ def test_03_zero_touch_bootstrap_llm_merge_override_lock_packs_and_custom_plugin
     assert boot["llm_merged"] == 1
     assert boot["llm_dropped_noise"] == 1
 
-    # `XYHH` now owns all 4 works (`XYHH` + `小樱花花`), and `超清剪辑` is gone & permanently blocklisted!
+    # `XYHH` now owns all 4 works (`XYHH` + `小樱花花`), and `某搬运号` is gone & permanently blocklisted!
     crs = client.get("/api/v1/creators?creator_kind=all").json()["items"]
     names = {c["name"] for c in crs}
     assert "XYHH" in names
     assert "小樱花花" not in names
-    assert "超清剪辑" not in names
+    assert "某搬运号" not in names
     xyhh = next(c for c in crs if c["name"] == "XYHH")
     assert xyhh["item_count"] == 4
 
-    # Re-running bootstrap MUST NOT resurrect blocklisted `超清剪辑`!
+    # Re-running bootstrap MUST NOT resurrect blocklisted `某搬运号`!
     boot2 = client.post("/api/v1/creators/auto-bootstrap", headers=hdrs, json={
         "run_external_enrich": False, "run_llm_normalize": False, "run_yunet_avatars": False,
     }).json()
-    assert "超清剪辑" not in {c["name"] for c in client.get("/api/v1/creators?creator_kind=all").json()["items"]}
+    assert "某搬运号" not in {c["name"] for c in client.get("/api/v1/creators?creator_kind=all").json()["items"]}
 
     # Inline user override with field lock (`PATCH /api/v1/creators/{id}`) -> survives Community CreatorPack import!
     patch_r = client.patch(f"/api/v1/creators/{xyhh['id']}", headers=hdrs, json={

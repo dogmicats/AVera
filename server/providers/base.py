@@ -14,6 +14,15 @@ from server.db.connection import utc_now_iso
 MARK_ORDER: tuple[str, ...] = ("无码", "流出", "LTX", "破解", "中字", "4K")
 
 
+def source_filename(raw: str) -> str:
+    """Return a display name without a local/UNC directory, URL authority or query."""
+    path = (raw or "").replace("\\", "/")
+    if "://" in path:
+        path = path.split("://", 1)[1].partition("/")[2]
+    path = path.partition("?")[0].partition("#")[0]
+    return re.sub(r"^[A-Za-z]:", "", path.rsplit("/", 1)[-1])
+
+
 def canonical_source_path(raw: str | Path) -> str:
     """Canonical path string shared by LocalDirProvider & LegacyAmaneProvider.
 

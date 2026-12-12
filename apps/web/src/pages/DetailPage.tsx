@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { filmSourceDisplay } from '../adapters/sourceDisplay.js';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -928,6 +929,11 @@ export const DetailPage: React.FC = () => {
                     }))
                 ).map((st) => {
                   const needExt = mayNeedExternalPlayer(st.name);
+                  const { label, copyPath } = filmSourceDisplay(
+                    detail.sources?.find((s) => s.id === st.file_id),
+                    detail.files.find((f) => f.id === st.file_id),
+                    authUser?.role === 'admin',
+                  );
                   const streamAbs = transport.resolveAbsolutePlayUrl(detail.id, st.key);
                   return (
                     <div
@@ -935,7 +941,7 @@ export const DetailPage: React.FC = () => {
                       className="p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-white truncate">{st.name}</span>
+                        <span className="text-xs font-semibold text-white truncate" title={label}>{label}</span>
                         <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">
                           {formatBytes(st.size)}
                         </span>
@@ -948,6 +954,18 @@ export const DetailPage: React.FC = () => {
                           {needExt ? <span className="text-[var(--gold)]">· 建议 libmpv / 外部播</span> : null}
                         </div>
                         <div className="flex items-center gap-1.5">
+                          {copyPath && (
+                            <GlassCapsule size="sm" onClick={async () => {
+                              try {
+                                await navigator.clipboard.writeText(copyPath);
+                                pushToast('路径已复制', 'accent');
+                              } catch {
+                                pushToast('请手动选择上方路径复制', 'info');
+                              }
+                            }}>
+                              <Copy className="w-3 h-3" /> 复制路径
+                            </GlassCapsule>
+                          )}
                           <GlassCapsule
                             size="sm"
                             onClick={() => navigate(`/play/${detail.id}?key=${encodeURIComponent(st.key)}`)}

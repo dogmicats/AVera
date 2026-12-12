@@ -260,7 +260,7 @@ def fetch_remote_image_cached(
         )
         if not ok:
             raise PermissionError(f"Blocked unsafe remote image URL: {reason}")
-        client_kwargs: dict[str, Any] = {"timeout": 15.0, "follow_redirects": False}
+        client_kwargs: dict[str, Any] = {"timeout": 15.0, "follow_redirects": False, "trust_env": False}
         if proxy:
             client_kwargs["proxy"] = proxy
         try:

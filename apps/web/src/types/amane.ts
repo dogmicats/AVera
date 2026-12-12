@@ -56,7 +56,8 @@ export interface MediaItem {
 export interface MediaSourceItem {
   id: number;
   library_key: string;
-  file_path: string;
+  file_path?: string;
+  filename?: string;
   desktop_smb_path?: string;
   file_size: number;
   duration_sec?: number;

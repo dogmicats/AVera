@@ -2100,7 +2100,7 @@
 
         const pathEl = document.createElement("div");
         pathEl.className = "source-diag-path";
-        pathEl.textContent = fullPath || "（仅元数据档案，未绑定本地路径）";
+        pathEl.textContent = fullPath || s.filename || "已授权在线片源";
         li.appendChild(pathEl);
 
         fList.appendChild(li);

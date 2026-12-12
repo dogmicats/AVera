@@ -113,6 +113,7 @@ class PluginManager:
         }
         if self.proxy_router is not None:
             _eff_ch, px = self.proxy_router.resolve(target_url or "https://example.com", channel=channel)
+            kw["trust_env"] = False
             if px:
                 kw["proxy"] = px
         return httpx.Client(**kw)

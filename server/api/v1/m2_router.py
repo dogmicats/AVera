@@ -415,7 +415,7 @@ def build_m2_router() -> APIRouter:
         url = f"{base}/models"
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         _ch, proxy = ctx.proxy_router.resolve(url, channel="ai_proxy")
-        kwargs: dict[str, Any] = {"timeout": 8.0}
+        kwargs: dict[str, Any] = {"timeout": 8.0, "trust_env": False}
         if proxy:
             kwargs["proxy"] = proxy
         t0 = time.perf_counter()

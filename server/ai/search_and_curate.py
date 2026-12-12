@@ -1183,6 +1183,7 @@ class SearchAndCurateService:
             kw: dict[str, Any] = {"timeout": 8.0, "follow_redirects": True}
             if proxy_router is not None:
                 _ch, px = proxy_router.resolve(url, channel="scraper_proxy")
+                kw["trust_env"] = False
                 if px:
                     kw["proxy"] = px
             try:
@@ -1420,6 +1421,7 @@ class SearchAndCurateService:
                 kw["transport"] = transport
             elif getattr(self, "proxy_router", None) is not None:
                 _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
+                kw["trust_env"] = False
                 if px:
                     kw["proxy"] = px
             with httpx.Client(**kw) as hc:

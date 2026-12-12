@@ -53,6 +53,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                 except asyncio.TimeoutError:
                     continue
 
+        ctx.creator_enrichment.resume_sweeps()
         ctx.ingest_pipeline.start_worker()
         ctx.lan_discovery.start()
         task = asyncio.create_task(_watchdog_loop(), name="avera-sla-watchdog")
@@ -60,6 +61,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             yield
         finally:
             stop_evt.set()
+            await asyncio.to_thread(ctx.creator_enrichment.stop_background_sweep)
             ctx.lan_discovery.stop()
             ctx.ingest_pipeline.stop_worker()
             task.cancel()

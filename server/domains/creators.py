@@ -408,6 +408,27 @@ def match_creators_for_path(
     return matched
 
 
+def _library_scope(keys: set[str] | None) -> tuple[str, tuple[str, ...]]:
+    """A source predicate shared by work, duplicate and suggestion queries."""
+    if keys is None:
+        return "1", ()
+    if not keys:
+        return "0", ()
+    return f"library_key IN ({','.join('?' for _ in keys)})", tuple(keys)
+
+
+def _visible_duplicates(keys: set[str] | None) -> tuple[str, tuple[str, ...]]:
+    # A visible work can also have a private copy. Check both actual sources.
+    if keys is None:
+        return "", ()
+    scope, params = _library_scope(keys)
+    return (
+        f" AND source_a_id IN (SELECT id FROM catalog_sources WHERE {scope})"
+        f" AND source_b_id IN (SELECT id FROM catalog_sources WHERE {scope})",
+        params * 2,
+    )
+
+
 class CreatorHubService:
     """Manages Creator/网黄 profiles, aliases, retroactive claiming & cold-start clustering."""
 
@@ -431,11 +452,15 @@ class CreatorHubService:
         limit: int = 60,
         offset: int = 0,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """List creators/performers with live work counts, duration, aliases, previews & duplicate badges."""
         q_low = (q or "").strip().lower()
         ct_filter = (content_type or "").strip().lower()
         kind_filter = (creator_kind or "").strip().lower()
+        scope, params = _library_scope(allowed_library_keys)
+        visible = "" if allowed_library_keys is None else f"WHERE ci.id IN (SELECT item_id FROM catalog_sources WHERE {scope}) "
+        dup_scope, dup_params = _visible_duplicates(allowed_library_keys)
 
         with self.db.catalog_db() as cconn:
             # Aggregate item stats per actor_id
@@ -444,7 +469,7 @@ class CreatorHubService:
                 "SELECT ia.actor_id, ci.id AS item_id, ci.canonical_key, ci.content_type, "
                 "ci.runtime_sec, ci.poster_path, ci.fanart_path, ci.updated_at "
                 "FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id "
-                "ORDER BY ci.updated_at DESC"
+                f"{visible}ORDER BY ci.updated_at DESC", params,
             ).fetchall():
                 row_ct = str(row["content_type"] or "jav").lower()
                 if ct_filter and row_ct != ct_filter and not (ct_filter == "cn" and row_ct == "cn_studio"):
@@ -454,7 +479,8 @@ class CreatorHubService:
             # Count open perceptual duplicates per item_id
             dup_by_item: Counter[int] = Counter()
             for dr in cconn.execute(
-                "SELECT item_a_id, item_b_id FROM duplicate_candidates WHERE status = 'open'"
+                "SELECT item_a_id, item_b_id FROM duplicate_candidates WHERE status = 'open'" + dup_scope,
+                dup_params,
             ).fetchall():
                 dup_by_item[int(dr["item_a_id"])] += 1
                 dup_by_item[int(dr["item_b_id"])] += 1
@@ -485,7 +511,7 @@ class CreatorHubService:
             aid = int(a["id"])
             ckind = str(a.get("creator_kind") or "jav_actor")
             items = actor_items.get(aid, [])
-            if ct_filter and not items:
+            if (ct_filter or allowed_library_keys is not None) and not items:
                 continue
             cname = str(a.get("canonical_name") or "")
             sh = str(a.get("social_handle") or "")
@@ -568,7 +594,14 @@ class CreatorHubService:
         creator_id: int,
         *,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
+        scope, params = _library_scope(allowed_library_keys)
+        works_sql = "SELECT item_id FROM item_actors WHERE actor_id=?"
+        if allowed_library_keys is not None:
+            works_sql += f" AND item_id IN (SELECT item_id FROM catalog_sources WHERE {scope})"
+        work_params = (creator_id, *params)
+        dup_scope, dup_params = _visible_duplicates(allowed_library_keys)
         with self.db.catalog_db() as cconn:
             row = cconn.execute("SELECT * FROM actors WHERE id = ?", (creator_id,)).fetchone()
             if not row:
@@ -578,17 +611,19 @@ class CreatorHubService:
                 dict(r)
                 for r in cconn.execute(
                     "SELECT ci.id, ci.canonical_key, ci.number, ci.title, ci.content_type, ci.runtime_sec, "
-                    "ci.release_date, ci.studio, ci.poster_path, ci.fanart_path, ci.updated_at FROM item_actors ia "
-                    "JOIN catalog_items ci ON ci.id = ia.item_id WHERE ia.actor_id = ? "
+                    "ci.release_date, ci.studio, ci.poster_path, ci.fanart_path, ci.updated_at FROM catalog_items ci "
+                    f"WHERE ci.id IN ({works_sql}) "
                     "ORDER BY ci.release_date DESC, ci.updated_at DESC, ci.id DESC LIMIT 120",
-                    (creator_id,),
+                    work_params,
                 ).fetchall()
             ]
-            total = cconn.execute("SELECT COUNT(*) FROM item_actors WHERE actor_id=?", (creator_id,)).fetchone()[0]
+            if allowed_library_keys is not None and not items:
+                raise FileNotFoundError(f"创作者不存在：#{creator_id}")
+            total = cconn.execute(f"SELECT COUNT(*) FROM ({works_sql})", work_params).fetchone()[0]
             open_dups = cconn.execute(
-                "WITH works AS (SELECT item_id FROM item_actors WHERE actor_id=?) "
+                f"WITH works AS ({works_sql}) "
                 "SELECT COUNT(*) FROM duplicate_candidates WHERE status='open' "
-                "AND (item_a_id IN works OR item_b_id IN works)", (creator_id,),
+                "AND (item_a_id IN works OR item_b_id IN works)" + dup_scope, (*work_params, *dup_params),
             ).fetchone()[0]
 
         works = []
@@ -1059,6 +1094,7 @@ class CreatorHubService:
         content_types: tuple[str, ...] = ("cn_selfie", "cn", "clip", "comic_3d", "western"),
         min_count: int = 2,
         limit: int = 20,
+        allowed_library_keys: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """High-precision structural creator discovery with T->S normalization & identical-item-set collapse."""
         ct_set = {c.lower() for c in content_types}
@@ -1101,15 +1137,19 @@ class CreatorHubService:
                 int(r["item_id"]) for r in cconn.execute("SELECT DISTINCT item_id FROM item_actors").fetchall()
             }
             paths_by_item: dict[int, list[str]] = defaultdict(list)
-            for sr in cconn.execute("SELECT item_id, file_path FROM catalog_sources WHERE file_path != ''").fetchall():
-                paths_by_item[int(sr["item_id"])].append(str(sr["file_path"]))
+            scope, params = _library_scope(allowed_library_keys)
+            for sr in cconn.execute(f"SELECT item_id, file_path FROM catalog_sources WHERE {scope}", params):
+                paths = paths_by_item[int(sr["item_id"])]
+                if sr["file_path"]:
+                    paths.append(str(sr["file_path"]))
 
             unclaimed_rows = [
                 dict(r)
                 for r in cconn.execute(
                     "SELECT id, canonical_key, title, number, content_type FROM catalog_items"
                 ).fetchall()
-                if int(r["id"]) not in claimed_item_ids and str(r["content_type"] or "jav").lower() in ct_set
+                if (allowed_library_keys is None or int(r["id"]) in paths_by_item)
+                and int(r["id"]) not in claimed_item_ids and str(r["content_type"] or "jav").lower() in ct_set
             ]
 
         def _is_valid_candidate(raw_tok: str) -> tuple[str, str] | None:

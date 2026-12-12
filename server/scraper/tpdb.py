@@ -106,6 +106,7 @@ class ThePornDBClient:
         self.base_url = (base_url or TPDB_DEFAULT_BASE_URL).strip().rstrip("/")
         self.proxy_router = proxy_router
         self._transport = transport
+        self.last_network_error = False
         self.timeout = max(3.0, min(30.0, float(timeout)))
 
     @property
@@ -113,6 +114,7 @@ class ThePornDBClient:
         return bool(self.base_url and self.api_key)
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.last_network_error = False
         if not self.configured:
             return {}
         url = f"{self.base_url}{path}"
@@ -128,6 +130,7 @@ class ThePornDBClient:
         if self._transport is not None:
             kw["transport"] = self._transport
         elif self.proxy_router is not None:
+            kw["trust_env"] = False
             _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
             if px:
                 kw["proxy"] = px
@@ -138,6 +141,9 @@ class ThePornDBClient:
                 return {}
             body = resp.json()
             return body if isinstance(body, dict) else {}
+        except (httpx.HTTPError, OSError):
+            self.last_network_error = True
+            return {}
         except Exception:
             return {}
 

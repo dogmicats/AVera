@@ -3,9 +3,24 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 18:48
+## [0.3.5-m3.5.1] - 2026-12-12 19:22
 
-> 影响前序版本：① 修复非 JAV 新片（欧美/里番/3D/自拍）在流水线 Stage 1 因 `is_non_standard=1` 被截胡进 JAV 收件箱而未自动触发在线刮削的根因缺陷，并接入自治管家 `metadata_enrich` 定时补齐与配置/测通后自动唤醒；② 「待归集创作者」彻底废除中文全句分词聚类，改为结构位打分 + 繁简归一 + 同集合坍缩，杜绝单广告文件夹爆出多张垃圾卡；③ 影片详情「文件来源与排查信息」补齐中文媒体库名、完整路径、一键复制、大小、在线状态与裂图兜底；④ 片库卡片统一欧美（`厂牌 · 日期`）、国产厂牌（`编号 · 厂牌`）、网黄/自拍（`创作者 · 日期`）三段式规范展示，参考 JAV 视觉秩序且零改原盘文件。
+> 影响前序版本：① 多用户分库权限进一步收口至创作者体系（`GET /api/v1/creators`、`GET /api/v1/creators/{id}`、`GET /api/v1/creators/suggestions`）：受限用户仅可见授权库内的作品计数、封面与建议，访问无授权作品的创作者统一返回 404；② 影片详情（`GET /api/v1/catalog/items/{ck}` 与兼容详情接口）对普通 viewer 账号隐藏原始宿主机/SMB 绝对路径与 `emby_raw_path`，仅返回安全文件名，管理员保留完整路径与一键复制按钮。
+
+### Hardened & Fixed (`gpt-6.3-astra` 增量代码巡检 R1–R10 全清零)
+- **R1 / R7 / R8 / R9 非 JAV 后台自动刮削巡检修复与加固 (`server/domains/creator_enrichment.py`, `server/scraper/{stashbox,tpdb,anime_dlsite}.py`, `server/app.py`)**:
+  - **R1**：修复 `run_pending_non_jav_sweep()` 误读 `clients["bangumi"]`（实际键为 `"bgm"`）导致自动补刮静默抛出 `KeyError` 的 P0 缺陷；
+  - **R7**：改为按 `id < cursor` 游标分批扫描，避免前 48 部进入冷却后饿死更早入库的存量影片；
+  - **R8**：`StashBoxClient` / `ThePornDBClient` / `BangumiClient` / `DLsiteClient` 区分网络错误与真实未命中；网络不可用时改为 10 分钟短重试并在连续 3 次网络故障时自动熔断中止本轮，不再误判为 24h 冷却；
+  - **R9**：统一后台单飞锁并接入 FastAPI lifespan 优雅停机等待（`stop_background_sweep` / `resume_sweeps`）。
+- **R2 / R3 多用户分库隔离与片源路径收口 (`server/api/v1/{creators_router,router}.py`, `server/domains/creators.py`, `server/compat/router.py`, `server/providers/base.py`, `apps/web/src/{pages/DetailPage.tsx,adapters/sourceDisplay.js,types/amane.ts}`, `apps/legacy-dev/app.js`)**:
+  - **R2**：创作者列表、创作者详情与待归集建议全链路接入 `resolve_allowed_library_keys()`，过滤未授权库作品、封面签名与重复计数；
+  - **R3**：`get_catalog_item()` 与兼容详情接口按角色分级序列化片源，viewer 走白名单字段仅返安全 `filename`，admin 保留完整诊断路径与复制按钮，React 详情页与 `/legacy-dev` 同步适配。
+- **R4 / R5 / R6 / R10 兼容性、代理路由、网盘防护与国产解析加固 (`server/media/{cn_parser,vhash}.py`, `server/config.py`, `server/**` HTTP 客户端)**:
+  - **R4**：消除 `cn_parser.py` Python 3.12 专属 f-string 反斜杠语法，恢复 Python 3.11 AST 完整兼容；
+  - **R5**：`ProxyRouter.resolve()` 按协议区分 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 并严格遵守 `NO_PROXY`（域名后缀、端口、IP/CIDR、`*`），全仓使用 `ProxyRouter` 的 `httpx.Client` 显式加 `trust_env=False` 防止绕过 `local_direct` 与 `NO_PROXY`；
+  - **R6**：`vhash.py` 接入 `get_cloud_mount_scope` + `is_path_on_cloud_mount` 拦截嵌套挂载于网盘目录下的路径，零误碰网盘；
+  - **R10**：`cn_parser.py` 在剥离广告域名前优先提取国产厂牌编号（如 `MD-0234-fulibl.net-Title.mp4`），避免编号被连字符域名正则吞掉；新增 32 项专项回归测试 `tests/test_astra_review_r1_r10.py`。
 
 ### Fixed & Upgraded (非 JAV 自动刮削闭环 + 高精度待归集引擎 + 影片详情排查面板 + 欧美/国产统一规范展示)
 - **非 JAV 自动在线刮削全链路打通 (`server/ingest/pipeline.py`, `server/context.py`, `server/caretaker/service.py`, `server/domains/creator_enrichment.py`, `server/api/v1/creators_router.py`)**:

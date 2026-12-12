@@ -186,6 +186,7 @@ class BaseScraperAdapter:
             req_headers.update(headers)
         kwargs: dict[str, Any] = {
             "timeout": timeout,
+            "trust_env": False,
             "follow_redirects": True,
             "headers": req_headers,
         }

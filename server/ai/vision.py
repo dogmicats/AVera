@@ -201,6 +201,7 @@ class VisionIntelligenceService:
             kw["transport"] = self._transport
         elif self.proxy_router is not None:
             _ch, px = self.proxy_router.resolve(url, channel="ai_proxy")
+            kw["trust_env"] = False
             if px:
                 kw["proxy"] = px
         return kw
@@ -693,6 +694,7 @@ class VisionIntelligenceService:
                     kw["transport"] = self._transport
                 elif self.proxy_router is not None:
                     _ch, px = self.proxy_router.resolve(ref, channel="scraper_proxy")
+                    kw["trust_env"] = False
                     if px:
                         kw["proxy"] = px
                 with httpx.Client(**kw) as client:

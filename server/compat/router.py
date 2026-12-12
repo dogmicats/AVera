@@ -20,7 +20,7 @@ from server.context import AppContext
 from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
 from server.domains.query_builder import BadFilterError
-from server.providers.base import compute_marks
+from server.providers.base import compute_marks, source_filename
 from server.rbac import assert_item_allowed, resolve_allowed_library_keys
 
 
@@ -340,7 +340,7 @@ def build_compat_router() -> APIRouter:
         data["files"] = [
             {
                 "id": int(s["id"]),
-                "path": s["file_path"],
+                "path": s["file_path"] if principal.role == "admin" else source_filename(s["file_path"]),
                 "size": int(s["file_size"]),
                 "duration": int(s["duration_sec"]),
                 "is_online": bool(s["is_online"]),

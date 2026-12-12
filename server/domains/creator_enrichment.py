@@ -16,6 +16,8 @@ import csv
 import io
 import json
 import re
+import threading
+import time as _time
 import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -511,6 +513,7 @@ class CreatorPackManager:
         if self._transport is not None:
             kw["transport"] = self._transport
         elif self.proxy_router is not None:
+            kw["trust_env"] = False
             _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
             if px:
                 kw["proxy"] = px
@@ -559,6 +562,7 @@ class CreatorPackManager:
             if self._transport is not None:
                 kw["transport"] = self._transport
             elif self.proxy_router is not None:
+                kw["trust_env"] = False
                 _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
                 if px:
                     kw["proxy"] = px
@@ -663,8 +667,9 @@ class AutoCreatorBootstrapService:
         self.proxy_router = proxy_router
         self.llm_core = llm_core
         self._transport = transport
-        import threading as _threading
-        self._sweep_lock = _threading.Lock()
+        self._sweep_lock = threading.Lock()
+        self._sweep_stop = threading.Event()
+        self._sweep_thread: threading.Thread | None = None
         self._sweep_running = False
         self._sweep_cooldowns: dict[int, float] = {}
 
@@ -946,13 +951,27 @@ class AutoCreatorBootstrapService:
             number = str(row["number"] or "")
             series_title = str(row["series_title"] or "")
 
+        # Capture each result before another query (e.g. a title fallback) resets the flag.
+        network_failures: list[bool] = []
+
+        def record(client: Any, result: Any) -> Any:
+            network_failures.append(getattr(client, "last_network_error", False) is True)
+            return result
+
+        def miss() -> dict[str, Any]:
+            result = {"ok": True, "item_id": item_id, "matched": False}
+            if network_failures and all(network_failures):
+                result["online_unavailable"] = True
+            return result
+
         # 1. CN Studio instant offline prefix enrichment (`MD-0234` -> `麻豆传媒`) + optional TPDB lookup
         if ct in ("cn", "cn_studio"):
             code = extract_cn_code(number) or extract_cn_code(fpath)
             offline_studio = resolve_cn_studio_by_code(code) if code else ""
             scene: dict[str, Any] | None = None
             if clients["tpdb"] and code:
-                hits = clients["tpdb"].search_jav(code, limit=3) or clients["tpdb"].search_scenes(code, limit=3)
+                tpdb = clients["tpdb"]
+                hits = record(tpdb, tpdb.search_jav(code, limit=3)) or record(tpdb, tpdb.search_scenes(code, limit=3))
                 if hits:
                     scene = hits[0]
             if scene or offline_studio:
@@ -987,12 +1006,13 @@ class AutoCreatorBootstrapService:
                     set_sql = ", ".join(f"{k}=?" for k in updates)
                     cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), item_id))
                 return {"ok": True, "item_id": item_id, "provider": "tpdb" if scene else "cn_studio_seed"}
-            return {"ok": True, "item_id": item_id, "matched": False}
+            return miss()
 
         # 2. Anime -> Bangumi (zero API key!)
         if ct == "anime" and clients["bgm"] is not None:
             query_term = series_title or title
-            hits = clients["bgm"].search_anime(query_term, limit=3)
+            bgm = clients["bgm"]
+            hits = record(bgm, bgm.search_anime(query_term, limit=3)) if query_term.strip() else []
             if hits:
                 h = hits[0]
                 with self.db.catalog_db() as cconn:
@@ -1020,7 +1040,8 @@ class AutoCreatorBootstrapService:
         # 3. 3D / Comic / Custom ASMR -> DLsite (if RJ/VJ/BJ code present!)
         dl_code = extract_dlsite_code(f"{number} {title} {fpath}")
         if dl_code and clients["dlsite"] is not None:
-            work = clients["dlsite"].fetch_work(dl_code)
+            dlsite = clients["dlsite"]
+            work = record(dlsite, dlsite.fetch_work(dl_code))
             if work:
                 with self.db.catalog_db() as cconn:
                     eids = _parse_json_dict(row["external_ids_json"])
@@ -1060,12 +1081,13 @@ class AutoCreatorBootstrapService:
             match_provenance = "fingerprint"
             if oshash:
                 for client in clients["stash_clients"]:
-                    hits = client.find_scenes_by_fingerprints(oshash, duration_sec=dur)
+                    hits = record(client, client.find_scenes_by_fingerprints(oshash, duration_sec=dur))
                     if hits:
                         matched_scene = hits[0]
                         break
                 if matched_scene is None and clients["tpdb"] is not None:
-                    hits = clients["tpdb"].search_scenes(oshash=oshash, limit=3)
+                    tpdb = clients["tpdb"]
+                    hits = record(tpdb, tpdb.search_scenes(oshash=oshash, limit=3))
                     if hits:
                         matched_scene = hits[0]
 
@@ -1077,6 +1099,7 @@ class AutoCreatorBootstrapService:
                 for client in providers:
                     hits = (client.search_scenes(query=title, limit=5) if client is clients["tpdb"]
                             else client.search_scenes(title, limit=5))
+                    record(client, hits)
                     candidates.extend(hits)
                     supported = [h for h in hits if _corroborates_scene(row, dur, h)]
                     if len(supported) == 1:
@@ -1140,7 +1163,7 @@ class AutoCreatorBootstrapService:
                     "performers_linked": len(actor_names),
                 }
 
-        return {"ok": True, "item_id": item_id, "matched": False}
+        return miss()
 
     def enrich_creator(self, creator_id: int) -> dict[str, Any]:
         """Query StashDB / FansDB / ThePornDB for one creator profile and enrich unlocked fields."""
@@ -1579,8 +1602,6 @@ class AutoCreatorBootstrapService:
         overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Live connectivity & API key verification for StashDB / FansDB / Custom StashBox / TPDB / Bangumi / DLsite."""
-        import time as _time
-
         raw_cfg = self.providers_cfg.get_raw_config()
         ov = overrides or {}
         for k, v in ov.items():
@@ -1592,6 +1613,7 @@ class AutoCreatorBootstrapService:
             if self._transport is not None:
                 kw["transport"] = self._transport
             elif self.proxy_router is not None:
+                kw["trust_env"] = False
                 _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
                 if px:
                     kw["proxy"] = px
@@ -1731,8 +1753,19 @@ class AutoCreatorBootstrapService:
 
     def run_pending_non_jav_sweep(self, *, limit: int = 12, cooldown_sec: float = 86400.0) -> dict[str, Any]:
         """Bounded autonomous enrichment sweep for un-enriched Western / Anime / 3D items."""
-        import time as _time
+        with self._sweep_lock:
+            # Reserve the gap between Thread.start() and the worker entering this method.
+            reserved = self._sweep_thread is not None and self._sweep_thread is not threading.current_thread()
+            if self._sweep_running or reserved:
+                return {"ok": True, "skipped_reason": "already_running", "attempted": 0, "matched": 0}
+            self._sweep_running = True
+        try:
+            return self._run_non_jav_sweep(max(1, int(limit)), cooldown_sec)
+        finally:
+            with self._sweep_lock:
+                self._sweep_running = False
 
+    def _run_non_jav_sweep(self, limit: int, cooldown_sec: float) -> dict[str, Any]:
         cfg = self.providers_cfg.get_raw_config()
         if not cfg.get("auto_bootstrap_creators", True):
             return {"ok": True, "attempted": 0, "matched": 0, "skipped_reason": "disabled"}
@@ -1741,7 +1774,7 @@ class AutoCreatorBootstrapService:
         target_cts: list[str] = []
         if clients["stash_clients"] or clients["tpdb"] is not None:
             target_cts.append("western")
-        if clients["bangumi"] is not None:
+        if clients["bgm"] is not None:
             target_cts.append("anime")
         if clients["dlsite"] is not None:
             target_cts.append("comic_3d")
@@ -1750,39 +1783,48 @@ class AutoCreatorBootstrapService:
 
         now_ts = _time.monotonic()
         ph = ",".join("?" * len(target_cts))
-        with self.db.catalog_db() as cconn:
-            rows = cconn.execute(
-                f"SELECT id FROM catalog_items "
-                f"WHERE LOWER(COALESCE(content_type,'')) IN ({ph}) "
-                f"AND COALESCE(external_ids_json, '{{}}') IN ('', '{{}}') "
-                f"ORDER BY id DESC LIMIT ?",
-                (*target_cts, max(1, int(limit)) * 4),
-            ).fetchall()
-
+        batch_size = min(500, max(64, limit * 4))
+        cursor = None
         picked: list[int] = []
-        with self._sweep_lock:
-            for r in rows:
-                iid = int(r[0])
-                last_try = self._sweep_cooldowns.get(iid, 0.0)
-                if last_try and (now_ts - last_try) < cooldown_sec:
-                    continue
-                picked.append(iid)
-                if len(picked) >= max(1, int(limit)):
+        with self.db.catalog_db() as cconn:
+            while len(picked) < limit and not self._sweep_stop.is_set():
+                before = "AND id < ? " if cursor is not None else ""
+                params = (*target_cts, cursor) if cursor is not None else tuple(target_cts)
+                rows = cconn.execute(
+                    f"SELECT id FROM catalog_items WHERE LOWER(COALESCE(content_type,'')) IN ({ph}) "
+                    "AND COALESCE(external_ids_json, '{}') IN ('', '{}') "
+                    f"{before}ORDER BY id DESC LIMIT ?",
+                    (*params, batch_size),
+                ).fetchall()
+                with self._sweep_lock:
+                    for row in rows:
+                        iid = int(row[0])
+                        last_try = self._sweep_cooldowns.get(iid)
+                        if last_try is not None and now_ts - last_try < cooldown_sec:
+                            continue
+                        picked.append(iid)
+                        if len(picked) >= limit:
+                            break
+                if len(rows) < batch_size:
                     break
+                cursor = int(rows[-1][0])
 
         attempted = 0
         matched = 0
         online_errors = 0
         for iid in picked:
+            if self._sweep_stop.is_set():
+                break
             attempted += 1
             res = self.enrich_item_non_jav(iid)
+            attempt_ts = _time.monotonic()
             with self._sweep_lock:
                 # Shorter 10-minute cooldown when network/proxy was temporarily down vs 24h on miss/ambiguous
                 if res.get("online_unavailable"):
                     online_errors += 1
-                    self._sweep_cooldowns[iid] = now_ts - max(0.0, cooldown_sec - 600.0)
+                    self._sweep_cooldowns[iid] = attempt_ts - max(0.0, cooldown_sec - 600.0)
                 else:
-                    self._sweep_cooldowns[iid] = now_ts
+                    self._sweep_cooldowns[iid] = attempt_ts
             if res.get("matched"):
                 matched += 1
             if online_errors >= 3:
@@ -1791,14 +1833,6 @@ class AutoCreatorBootstrapService:
 
     def start_background_enrich_sweep(self, *, limit: int = 30) -> bool:
         """Single-flight background wake-up when providers become configured or pass connectivity test."""
-        import threading as _threading
-
-        with self._sweep_lock:
-            if self._sweep_running:
-                return False
-            self._sweep_running = True
-            self._sweep_cooldowns.clear()
-
         def _worker() -> None:
             try:
                 self.run_pending_non_jav_sweep(limit=limit)
@@ -1806,8 +1840,30 @@ class AutoCreatorBootstrapService:
                 pass
             finally:
                 with self._sweep_lock:
-                    self._sweep_running = False
+                    self._sweep_thread = None
 
-        t = _threading.Thread(target=_worker, name="avera-nonjav-enrich-sweep", daemon=True)
-        t.start()
+        with self._sweep_lock:
+            if self._sweep_running or self._sweep_thread is not None:
+                return False
+            self._sweep_stop.clear()
+            self._sweep_cooldowns.clear()
+            self._sweep_thread = threading.Thread(target=_worker, name="avera-nonjav-enrich-sweep", daemon=True)
+            try:
+                self._sweep_thread.start()
+            except RuntimeError:
+                self._sweep_thread = None
+                raise
         return True
+
+    def stop_background_sweep(self, timeout: float = 3.0) -> None:
+        with self._sweep_lock:
+            self._sweep_stop.set()
+            worker = self._sweep_thread
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=timeout)
+
+    def resume_sweeps(self) -> None:
+        """Rearm a reused app without reviving a worker still draining after shutdown."""
+        with self._sweep_lock:
+            if not self._sweep_running and self._sweep_thread is None:
+                self._sweep_stop.clear()

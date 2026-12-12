@@ -104,6 +104,62 @@ class ProxyChannelsConfig:
     ai_proxy: str = ""
 
 
+def _matches_no_proxy(host: str, port: int | None) -> bool:
+    host = host.rstrip(".").lower()
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    for entry in (os.getenv("no_proxy") or os.getenv("NO_PROXY") or "").split(","):
+        rule = entry.strip().lower()
+        if rule == "*":
+            return True
+        if rule.startswith("["):
+            literal, sep, suffix = rule[1:].partition("]")
+            if not sep or (suffix and suffix != f":{port}"):
+                continue
+            rule = literal
+        elif rule.count(":") == 1:
+            rule, expected = rule.split(":")
+            if expected != str(port):
+                continue
+        rule = rule.strip(".")
+        if not rule:
+            continue
+        if address is not None:
+            try:
+                if address in ipaddress.ip_network(rule, strict=False):
+                    return True
+            except ValueError:
+                continue
+        elif host == rule or host.endswith("." + rule):
+            return True
+    return False
+
+
+def _environment_proxy(target: urllib.parse.ParseResult) -> str | None:
+    scheme = target.scheme.lower()
+    port = target.port or {"http": 80, "https": 443}.get(scheme)
+    if _matches_no_proxy(target.hostname or "", port):
+        return None
+    names = (f"{scheme}_proxy", "all_proxy") if scheme in {"http", "https"} else ("all_proxy",)
+    for name in names:
+        for key in (name, name.upper()):
+            candidate = os.getenv(key, "").strip()
+            if not candidate or any(ch.isspace() for ch in candidate):
+                continue
+            try:
+                proxy = urllib.parse.urlsplit(candidate)
+                if (
+                    proxy.scheme in {"http", "https", "socks5", "socks5h"}
+                    and proxy.hostname and proxy.port != 0 and not proxy.netloc.endswith(":")
+                ):
+                    return candidate
+            except ValueError:
+                continue  # Invalid IPv6 literal or port. Never log proxy credentials.
+    return None
+
+
 class ProxyRouter:
     """Resolves the exact proxy (or forced direct) per channel and target URL."""
 
@@ -149,16 +205,7 @@ class ProxyRouter:
         configured = self.cfg.scraper_proxy.strip()
         if configured:
             return "scraper_proxy", configured
-        env_proxy = (
-            os.environ.get("HTTPS_PROXY")
-            or os.environ.get("https_proxy")
-            or os.environ.get("HTTP_PROXY")
-            or os.environ.get("http_proxy")
-            or os.environ.get("ALL_PROXY")
-            or os.environ.get("all_proxy")
-            or ""
-        ).strip()
-        return "scraper_proxy", (env_proxy or None)
+        return "scraper_proxy", _environment_proxy(parsed)
 
     def masked_dict(self) -> dict[str, Any]:
         return {

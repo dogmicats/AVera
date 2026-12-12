@@ -385,6 +385,7 @@ class SubtitleProvider(ABC):
             kw["transport"] = self._transport
         elif self.proxy_router is not None:
             _ch, px = self.proxy_router.resolve(url, channel="scraper_default")
+            kw["trust_env"] = False
             if px:
                 kw["proxy"] = px
         return httpx.Client(**kw)
@@ -581,6 +582,7 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
             kw["transport"] = self._transport
         elif self.proxy_router is not None:
             _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
+            kw["trust_env"] = False
             if px:
                 kw["proxy"] = px
         return httpx.Client(**kw)

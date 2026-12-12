@@ -31,7 +31,7 @@ from PIL import Image
 from server.db.canonical_merge import migrate_user_canonical_key
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.creators import detect_watermark_penalty
-from server.media.cloud_guard import is_library_cloud_mount
+from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.fingerprint import extract_skip_intro_previews, probe_video_meta
 
 _PROPORTIONAL_POINTS: tuple[float, ...] = (0.18, 0.28, 0.38, 0.48, 0.58, 0.68, 0.78, 0.88)
@@ -482,13 +482,14 @@ class PerceptualDedupService:
             }
 
         indexed = 0
+        cloud_keys, cloud_roots = get_cloud_mount_scope(self.db)
         preview_dir = self.assets_dir / "vhash_previews"
         for r in srcs:
             sid = int(r["source_id"])
             if sid in existing or int(r["is_strm"] or 0) == 1:
                 continue
             lk = str(r["library_key"] or "")
-            if lk and is_library_cloud_mount(self.db, lk):
+            if lk in cloud_keys or is_path_on_cloud_mount(r["file_path"], cloud_roots):
                 continue
             fp_path = Path(str(r["file_path"] or ""))
             if not fp_path.is_file():
@@ -567,7 +568,7 @@ class PerceptualDedupService:
         skipped_cloud = 0
         skipped_existing = 0
         failed = 0
-        cloud_cache: dict[str, bool] = {}
+        cloud_keys, cloud_roots = get_cloud_mount_scope(self.db)
 
         for r in rows:
             if indexed >= lim:
@@ -580,9 +581,7 @@ class PerceptualDedupService:
                 skipped_cloud += 1
                 continue
             lk = str(r["library_key"] or "")
-            if lk not in cloud_cache:
-                cloud_cache[lk] = is_library_cloud_mount(self.db, lk) if lk else False
-            if cloud_cache[lk]:
+            if lk in cloud_keys or is_path_on_cloud_mount(r["file_path"], cloud_roots):
                 skipped_cloud += 1
                 continue
             if not force and sid in existing_fps:

@@ -27,7 +27,7 @@ from server.media.cloud_guard import is_library_cloud_mount, looks_like_cloud_mo
 from server.media.image_proxy import _url_matches_origin_base
 from server.media.streaming import direct_play_response, web_remux_response
 from server.media.thumbs import THUMB_ASSET_VERSION
-from server.providers.base import canonical_source_path, compute_marks
+from server.providers.base import canonical_source_path, compute_marks, source_filename
 from server.rbac import (
     assert_can_cast,
     assert_can_download,
@@ -81,6 +81,21 @@ class _RemotePlayback(Response):
             if started:
                 raise
             raise HTTPException(status_code=502, detail="Remote playback unavailable") from exc
+
+
+def _viewer_source(source: dict[str, Any]) -> dict[str, Any]:
+    safe = {key: source[key] for key in (
+        "id", "item_id", "library_key", "library_name", "provider", "is_online", "is_strm",
+        "is_cloud_mount", "file_size", "disc_part", "version_tags", "play_direct", "play_remux",
+    )}
+    safe["filename"] = source_filename(source["file_path"])
+    # Providers also store diagnostics such as emby_raw_path inside media_info.
+    info = source["media_info"]
+    safe["media_info"] = {key: info[key] for key in (
+        "container", "definition", "mosaic", "width", "height", "codec", "resolution", "fps",
+        "duration_sec", "bitrate_kbps", "audio_codec", "metadata_source", "strm_zero_probe", "watermark_penalty",
+    ) if isinstance(info, dict) and key in info and isinstance(info[key], (str, int, float))}
+    return safe
 
 
 def get_ctx(request: Request) -> AppContext:
@@ -729,7 +744,7 @@ def build_v1_router() -> APIRouter:
         effective_channel, proxy_url = ctx.proxy_router.resolve(payload.target_url, channel=payload.channel)
         t0 = time.perf_counter()
         try:
-            kwargs: dict[str, Any] = {"timeout": 8.0, "follow_redirects": True}
+            kwargs: dict[str, Any] = {"timeout": 8.0, "follow_redirects": True, "trust_env": False}
             if proxy_url:
                 kwargs["proxy"] = proxy_url
             with httpx.Client(**kwargs) as client:
@@ -1529,7 +1544,8 @@ def build_v1_router() -> APIRouter:
             s["is_cloud_mount"] = bool(lcfg.get("is_cloud_mount") or looks_like_cloud_mount(str(s.get("library_root") or s.get("file_path") or "")))
             s["version_tags"] = json.loads(s.pop("version_tags_json", "[]") or "[]")
             s["media_info"] = json.loads(s.pop("media_info_json", "{}") or "{}")
-            s["desktop_smb_path"] = ctx.path_mapper.to_desktop_smb(s["file_path"])
+            if principal.role == "admin":
+                s["desktop_smb_path"] = ctx.path_mapper.to_desktop_smb(s["file_path"])
             s["play_direct"] = ctx.signer.signed_stream_url(f"/api/v1/media/play/{s['id']}?mode=direct")
             s["play_remux"] = ctx.signer.signed_stream_url(f"/api/v1/media/play/{s['id']}?mode=remux")
 
@@ -1616,7 +1632,7 @@ def build_v1_router() -> APIRouter:
             "scrape_sources": cached_sources,
             "trailers": signed_trailers,
             "trailer_sources_raw": raw_trailers if ctx.settings.trailers_enabled else [],
-            "sources": srcs,
+            "sources": srcs if principal.role == "admin" else [_viewer_source(s) for s in srcs],
             "favorite": bool(fav),
             "rating": int(rating["score"]) if rating else 0,
             "history": dict(hist) if hist else None,

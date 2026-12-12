@@ -370,7 +370,7 @@ class LLMCore:
             headers["Authorization"] = f"Bearer {self.cfg.api_key.strip()}"
 
         _ch, proxy = self.proxy_router.resolve(url, channel="ai_proxy")
-        client_kwargs: dict[str, Any] = {"timeout": self.cfg.timeout_sec}
+        client_kwargs: dict[str, Any] = {"timeout": self.cfg.timeout_sec, "trust_env": False}
         if self._transport is not None:
             client_kwargs["transport"] = self._transport
         elif proxy:

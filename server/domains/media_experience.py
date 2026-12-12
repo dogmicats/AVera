@@ -26,6 +26,7 @@ from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.discovery import decode_base64_image
 from server.media.cloud_guard import is_library_cloud_mount
 from server.media.streaming import CloudBlockCache
+from server.providers.base import source_filename
 from server.providers.fs_probe import PathState, probe_path
 
 PREVIEW_VERSION = 3
@@ -1180,7 +1181,7 @@ class MediaExperienceDomainService:
                 continue
             sid = int(s["id"])
             fp = str(s["file_path"] or "")
-            name = Path(fp).name if fp else f"source-{sid}"
+            name = source_filename(fp) or f"source-{sid}"
             vtags = json.loads(s["version_tags_json"] or "[]")
             mi = json.loads(s["media_info_json"] or "{}")
             urls = sign_play_fn(sid) if sign_play_fn else {}

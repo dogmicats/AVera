@@ -552,6 +552,7 @@ class CaretakerService:
                             kw_s: dict[str, Any] = {"timeout": 10.0, "follow_redirects": True}
                             if proxy_router is not None:
                                 _ch, px = proxy_router.resolve(off_url, channel="scraper_proxy")
+                                kw_s["trust_env"] = False
                                 if px:
                                     kw_s["proxy"] = px
                             with _httpx.Client(**kw_s) as hc:
@@ -612,6 +613,7 @@ class CaretakerService:
                             kw: dict[str, Any] = {"timeout": 10.0, "follow_redirects": True}
                             if proxy_router is not None:
                                 _ch, px = proxy_router.resolve(remote_u, channel="scraper_proxy")
+                                kw["trust_env"] = False
                                 if px:
                                     kw["proxy"] = px
                             with _httpx.Client(**kw) as hc:

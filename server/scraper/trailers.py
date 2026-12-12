@@ -62,7 +62,7 @@ class TrailerProxyService:
         if request.headers.get("range"):
             req_headers["Range"] = request.headers["range"]
 
-        kwargs: dict[str, Any] = {"timeout": 20.0, "follow_redirects": True}
+        kwargs: dict[str, Any] = {"timeout": 20.0, "follow_redirects": True, "trust_env": False}
         if self._transport is not None:
             kwargs["transport"] = self._transport
         elif proxy:

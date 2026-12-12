@@ -67,7 +67,7 @@ class EmbyJellyfinProvider:
 
     def _client(self, base_url: str) -> httpx.Client:
         _channel, proxy = self.proxy_router.resolve(base_url, channel="local_direct")
-        kwargs: dict[str, Any] = {"timeout": 30.0}
+        kwargs: dict[str, Any] = {"timeout": 30.0, "trust_env": False}
         if self._transport is not None:
             kwargs["transport"] = self._transport
         elif proxy:

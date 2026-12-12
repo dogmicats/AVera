@@ -261,6 +261,7 @@ class ScraperEngine:
                 referer = "https://www.javbus.com/"
             _eff, proxy = self.proxy_router.resolve(u, channel="scraper_proxy")
             kwargs: dict[str, Any] = {
+                "trust_env": False,
                 "timeout": 12.0,
                 "follow_redirects": True,
                 "headers": {"User-Agent": BROWSER_UA, "Referer": referer},
@@ -329,6 +330,7 @@ class ScraperEngine:
                 referer = "https://www.javbus.com/"
             _eff, proxy = self.proxy_router.resolve(u, channel="scraper_proxy")
             kwargs: dict[str, Any] = {
+                "trust_env": False,
                 "timeout": 10.0,
                 "follow_redirects": True,
                 "headers": {"User-Agent": BROWSER_UA, "Referer": referer},

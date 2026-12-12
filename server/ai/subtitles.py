@@ -1085,6 +1085,7 @@ class SubtitlePlotService:
             }
             if self.proxy_router is not None:
                 _ch, px = self.proxy_router.resolve(cur_url, channel="scraper_proxy")
+                client_kwargs["trust_env"] = False
                 if px:
                     client_kwargs["proxy"] = px
             with httpx.Client(**client_kwargs) as client:
