@@ -3,9 +3,16 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 17:26
+## [0.3.5-m3.5.1] - 2026-12-12 17:42
 
-> 影响前序版本：① 「片库 → 按创作者」默认与全链路（列表、批量归入、合并候选）彻底排除 `jav_actor`（日本女优不混入创作者墙），并将 `twitter_creator` 与 `cn_selfie` 统一归并为单一「网黄 / 自拍」分类（Twitter / OnlyFans 作为平台属性展示，不再分裂）；② 片库页副标题与保存分组说明精准统一为「已保存的分组会像媒体库一样显示在首页」；③ 创作者冷启动建议彻底停止把欧美自由英文标题逐词切分，并屏蔽英语停用词与广告站域名前缀，支持一键永久忽略；④ Emby / Jellyfin 远端播片改本机流代理不泄露 `api_key`，全局重复候选收紧为管理员权限，纯文本模糊检索不再自动合并影片。
+> 影响前序版本：① 「片库 → 按创作者」默认与全链路彻底排除 `jav_actor` 并统一「网黄 / 自拍」分类；② 本地非网盘网黄/自拍/欧美新片入库后自动在 Stage 2 计算视觉指纹（`video_fingerprints`），创作者页与详情弹窗直达视觉查重入口；③ `ProxyRouter` 在未配置应用内 `scraper_proxy` 时自动兜底读取容器 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`（仍强制绕过局域网），并升级 TLS EOF 诊断提示（涵盖旁路由/透明代理域名漏规则）；④ 媒体库扫描若命中单次上限（`truncated=true`），界面明确警示而非静默提示完成。
+
+### Fixed & Upgraded (视觉去重自动化与创作者直达 + 代理诊断与环境代理兜底 + 扫描截断显式告警)
+- **视觉指纹自动入库与创作者页直达去重 (`server/media/vhash.py`, `server/ingest/pipeline.py`, `server/context.py`, `apps/web/{index.html,app.js}`)**:
+  - `vhash.py` 将 `cn_studio` 纳入 `_DEFAULT_DEDUP_CTYPES` 并新增 `index_single_item()`；`AutoIngestPipeline` 第 2 棒为本地物理盘非 JAV 新片自动计算视觉指纹（严禁触碰网盘/STRM）；
+  - 创作者卡片新增 `🔁N重复` 角标，创作者工具栏与创作者详情弹窗新增一键「🔍 视觉查重 / TA 的作品查重」按钮直达 4 帧并排对比合并工作台；扫库若被单次上限截断（`truncated=true`），明确提示用户继续扫描或放开上限。
+- **代理环境兜底与旁路由规则漏配精准诊断 (`server/config.py`, `server/domains/creator_enrichment.py`)**:
+  - `ProxyRouter.resolve()` 在 `scraper_proxy` 留空时自动兜底读取容器环境代理变量；`test_provider()` 遇到 TLS EOF 时精准提示检查旁路由是否漏加 `stashdb.org` / `api.theporndb.net` 规则或在应用内填写代理。
 
 ### Upgraded (片库交互与创作者管理台全面打磨 + 创作者分类去 JAV 与网黄/推特统一)
 - **创作者分类收敛与体验补齐 (`server/domains/creators.py`, `server/media/western_parser.py`, `apps/web/{index.html,app.js,styles.css}`, `tests/test_catalog_creator_ux_overhaul.py`)**:

@@ -35,7 +35,7 @@ from server.media.cloud_guard import is_library_cloud_mount
 from server.media.fingerprint import extract_skip_intro_previews, probe_video_meta
 
 _PROPORTIONAL_POINTS: tuple[float, ...] = (0.18, 0.28, 0.38, 0.48, 0.58, 0.68, 0.78, 0.88)
-_DEFAULT_DEDUP_CTYPES: tuple[str, ...] = ("cn_selfie", "cn", "clip", "comic_3d", "anime", "western")
+_DEFAULT_DEDUP_CTYPES: tuple[str, ...] = ("cn_selfie", "cn", "cn_studio", "clip", "comic_3d", "anime", "western")
 
 
 def compute_frame_dhash(img: Image.Image) -> int:
@@ -454,6 +454,72 @@ class PerceptualDedupService:
         if not s:
             return ""
         return str(self.image_url_fn(s)) if callable(self.image_url_fn) else s
+
+    def index_single_item(self, canonical_key: str) -> dict[str, Any]:
+        """Compute perceptual vHash for one newly ingested LOCAL non-cloud non-JAV item (zero cloud reads)."""
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute(
+                "SELECT id, content_type FROM catalog_items WHERE canonical_key = ?",
+                (canonical_key,),
+            ).fetchone()
+            if not row:
+                return {"ok": False, "skipped": True, "reason": "not_found"}
+            ct = str(row["content_type"] or "jav").lower()
+            if ct not in _DEFAULT_DEDUP_CTYPES:
+                return {"ok": True, "skipped": True, "reason": "content_type_not_dedup"}
+            iid = int(row["id"])
+            srcs = [
+                dict(r)
+                for r in cconn.execute(
+                    "SELECT id AS source_id, library_key, file_path, oshash, is_strm, file_size "
+                    "FROM catalog_sources WHERE item_id = ? AND is_online = 1 AND provider = 'local'",
+                    (iid,),
+                ).fetchall()
+            ]
+            existing = {
+                int(r["source_id"])
+                for r in cconn.execute("SELECT source_id FROM video_fingerprints WHERE item_id = ?", (iid,)).fetchall()
+            }
+
+        indexed = 0
+        preview_dir = self.assets_dir / "vhash_previews"
+        for r in srcs:
+            sid = int(r["source_id"])
+            if sid in existing or int(r["is_strm"] or 0) == 1:
+                continue
+            lk = str(r["library_key"] or "")
+            if lk and is_library_cloud_mount(self.db, lk):
+                continue
+            fp_path = Path(str(r["file_path"] or ""))
+            if not fp_path.is_file():
+                continue
+            vres = compute_video_vhash(fp_path, preview_dir=preview_dir, key_prefix=f"src_{sid}")
+            if not vres.get("ok"):
+                continue
+            now = utc_now_iso()
+            with self.db.catalog_db() as cconn:
+                cconn.execute(
+                    "INSERT INTO video_fingerprints("
+                    "source_id, item_id, library_key, oshash, duration_sec, width, height, fps, bitrate_kbps, "
+                    "codec, vhash_hex, keyframe_seq_json, preview_frames_json, watermark_penalty, computed_at"
+                    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(source_id) DO UPDATE SET "
+                    "oshash=excluded.oshash, duration_sec=excluded.duration_sec, width=excluded.width, "
+                    "height=excluded.height, fps=excluded.fps, bitrate_kbps=excluded.bitrate_kbps, "
+                    "codec=excluded.codec, vhash_hex=excluded.vhash_hex, keyframe_seq_json=excluded.keyframe_seq_json, "
+                    "preview_frames_json=excluded.preview_frames_json, watermark_penalty=excluded.watermark_penalty, "
+                    "computed_at=excluded.computed_at",
+                    (
+                        sid, iid, lk, str(r["oshash"] or ""),
+                        int(vres["duration_sec"]), int(vres["width"]), int(vres["height"]),
+                        float(vres["fps"]), int(vres["bitrate_kbps"]), str(vres["codec"]),
+                        str(vres["vhash_hex"]), json.dumps(vres["keyframes"], ensure_ascii=False),
+                        json.dumps(vres["preview_frames"], ensure_ascii=False),
+                        detect_watermark_penalty(fp_path.stem), now,
+                    ),
+                )
+            indexed += 1
+        return {"ok": True, "indexed": indexed}
 
     def index_local_fingerprints(
         self,

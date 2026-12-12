@@ -422,6 +422,7 @@
               <option value="count_desc">作品数最多</option><option value="recent">最近更新</option>
               <option value="name_asc">名称 A-Z</option>
             </select>
+            <button id="btn-cr-dedup-run" type="button" class="glass-btn" data-admin-only="1" title="对本地非网盘自拍/欧美视频建立视觉指纹并检出重编码、加片头或合集重复">🔍 视觉查重</button>
             <button id="btn-cr-auto-bootstrap" type="button" class="glass-btn" data-admin-only="1">✨ 自动整理与补全档案</button>
           </div>
           <div id="cr-msg" class="status-msg" role="status"></div>
@@ -1394,6 +1395,7 @@
         <div id="cr-det-msg" class="inline-notice hidden" role="status"></div>
         <div class="creator-toolbar" id="cr-det-actions">
           <button id="btn-cr-det-filter" class="btn-primary avera-cta-primary">🎬 只看 TA 的作品</button>
+          <button id="btn-cr-det-dedup" class="glass-btn" data-admin-only="1" title="对该创作者名下的本地视频建立视觉指纹并查找重复/搬运版本">🔍 TA 的作品查重</button>
           <button id="btn-cr-det-follow" class="glass-btn">📡 追更</button>
           <button id="btn-cr-edit" class="glass-btn" data-admin-only="1" aria-expanded="false" aria-controls="cr-edit-drawer">✏️ 编辑与合并</button>
           <button id="btn-cr-det-enrich" class="glass-btn" data-admin-only="1">🌐 联网刷新</button>

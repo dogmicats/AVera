@@ -2418,11 +2418,12 @@
               if (enqN > 0) extras.push(`已推入后台刮削流水线 ${enqN} 部`);
               if (skipCloud > 0) extras.push(`网盘防风控跳过已入库 ${skipCloud} 部`);
               if (skipSidecar > 0) extras.push(`自动过滤花絮/短片 ${skipSidecar} 份`);
+              if (sres.truncated) extras.push("⚠️ 已达单次扫描上限，目录仍有未扫文件，请再点一次扫描或调大上限");
               const extraTxt = extras.length ? `（${extras.join(" · ")}）` : "";
               setStatus(
                 "lib-msg",
                 `✓ 扫描完成：新增发现 ${newN} 部、共核对 ${sres.items_upserted || sres.items_synced || sres.items_imported || 0} 部影片${extraTxt}。`,
-                false
+                Boolean(sres.truncated)
               );
               await loadCatalog();
               await loadIngestPipelineStatus();
@@ -3606,7 +3607,8 @@
         const pill = document.createElement("span");
         pill.className = "safe-pill";
         const lockTag = (cr.locked_fields || []).length ? " 🔒" : "";
-        pill.textContent = `${cr.item_count} 部${lockTag}`;
+        const dupTag = Number(cr.open_duplicates || 0) > 0 ? ` · 🔁${cr.open_duplicates}重复` : "";
+        pill.textContent = `${cr.item_count} 部${dupTag}${lockTag}`;
         hd.appendChild(left);
         hd.appendChild(pill);
         card.appendChild(hd);
@@ -3898,6 +3900,69 @@
       const nm = $("cr-edit-name") ? $("cr-edit-name").value.trim() : "";
       $("creator-detail-modal").classList.add("hidden");
       jumpToCreatorFilms(nm);
+    });
+  }
+  if ($("btn-cr-det-dedup")) {
+    $("btn-cr-det-dedup").addEventListener("click", async () => {
+      if (!activeCreatorDetailId) return;
+      const btn = $("btn-cr-det-dedup");
+      btn.disabled = true;
+      showNotice("cr-det-msg", "正在对该创作者本地视频建立视觉指纹并查重（自动跳过网盘源）…", false);
+      try {
+        const idxRes = await api("/dedup/index", {
+          method: "POST",
+          body: JSON.stringify({ creator_id: activeCreatorDetailId, limit: 200 }),
+        });
+        const scanRes = await api("/dedup/scan", {
+          method: "POST",
+          body: JSON.stringify({ creator_id: activeCreatorDetailId }),
+        });
+        const found = Number(scanRes.open_candidates || 0);
+        const newFound = Number(scanRes.new_candidates || 0);
+        showNotice(
+          "cr-det-msg",
+          `✓ 视觉查重完成：新提取指纹 ${idxRes.indexed || 0} 部、已比对 ${scanRes.compared_sources || 0} 部、发现待处理重复 ${found} 组（本轮新增 ${newFound} 组）。${found > 0 ? "可切到「洗版与整理」并排对比一键合并。" : "暂未发现重复搬运版本。"}`,
+          false
+        );
+        loadCreatorsHub();
+        if (found > 0 && typeof loadDedupCandidates === "function") loadDedupCandidates();
+      } catch (err) {
+        showNotice("cr-det-msg", err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if ($("btn-cr-dedup-run")) {
+    $("btn-cr-dedup-run").addEventListener("click", async () => {
+      const btn = $("btn-cr-dedup-run");
+      btn.disabled = true;
+      setStatus("cr-msg", "正在对本地网黄/自拍/欧美视频建立视觉指纹并扫描重复（网盘严格跳过）…", false);
+      try {
+        const idxRes = await api("/dedup/index", {
+          method: "POST",
+          body: JSON.stringify({ limit: 300 }),
+        });
+        const scanRes = await api("/dedup/scan", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        const found = Number(scanRes.open_candidates || 0);
+        setStatus(
+          "cr-msg",
+          `✓ 视觉查重完成：新建指纹 ${idxRes.indexed || 0} 部、比对 ${scanRes.compared_sources || 0} 部、当前待处理重复 ${found} 组${found > 0 ? "（已准备 4 帧对比，正在打开洗版与整理工作台…）" : "。"}`,
+          false
+        );
+        loadCreatorsHub();
+        if (found > 0) {
+          if (typeof loadDedupCandidates === "function") await loadDedupCandidates();
+          switchTab("quality");
+        }
+      } catch (err) {
+        setStatus("cr-msg", err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
     });
   }
   if ($("btn-cr-det-follow")) {

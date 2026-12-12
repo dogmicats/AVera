@@ -1599,7 +1599,7 @@ class AutoCreatorBootstrapService:
             if cause:
                 detail += " " + str(cause)
             if isinstance(exc, httpx.ConnectError) and re.search(r"ssl|eof|tls", detail, re.I):
-                return '直连被重置（TLS EOF），请在「网络与代理」中填写刮削代理后重试'
+                return '直连被重置（TLS EOF）：若 NAS 使用旁路由/分流代理，请将 stashdb.org 与 api.theporndb.net 加入代理规则，或在「网络与代理」填写刮削代理后重试'
             return f"无法连接（请检查「网络与代理」中的刮削代理）：{type(exc).__name__}"
 
         def _test_stashbox(key_id: str, label: str, url: str, api_key: str) -> dict[str, Any]:

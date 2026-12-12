@@ -146,7 +146,19 @@ class ProxyRouter:
         if channel == "site_proxy":
             return "site_proxy", None
 
-        return "scraper_proxy", (self.cfg.scraper_proxy.strip() or None)
+        configured = self.cfg.scraper_proxy.strip()
+        if configured:
+            return "scraper_proxy", configured
+        env_proxy = (
+            os.environ.get("HTTPS_PROXY")
+            or os.environ.get("https_proxy")
+            or os.environ.get("HTTP_PROXY")
+            or os.environ.get("http_proxy")
+            or os.environ.get("ALL_PROXY")
+            or os.environ.get("all_proxy")
+            or ""
+        ).strip()
+        return "scraper_proxy", (env_proxy or None)
 
     def masked_dict(self) -> dict[str, Any]:
         return {

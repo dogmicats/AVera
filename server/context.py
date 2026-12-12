@@ -178,6 +178,7 @@ class AppContext:
         self.smart_groups = SmartGroupService(self.db)
         self.creators = CreatorHubService(self.db)
         self.perceptual_dedup = PerceptualDedupService(self.db, settings.assets_dir, quality_mgr=self.quality)
+        self.ingest_pipeline.perceptual_dedup = self.perceptual_dedup
         self.query_builder = UnifiedQueryBuilder(self.db, smart_groups=self.smart_groups)
         self.discovery = DiscoveryDomainService(
             self.db,

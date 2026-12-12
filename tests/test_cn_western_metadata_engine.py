@@ -199,7 +199,8 @@ def test_enrich_offline_baseline_locks_and_tls_guidance(engine, tmp_path):
         assert not conn.execute("SELECT id FROM actors WHERE canonical_name='Nicole Doshi'").fetchone()
     for name in ("stashdb", "fansdb", "tpdb", "bangumi", "dlsite"):
         response = service.test_provider(name)
-        assert response["results"][0]["message"] == '直连被重置（TLS EOF），请在「网络与代理」中填写刮削代理后重试'
+        assert "直连被重置（TLS EOF）" in response["results"][0]["message"]
+        assert "刮削代理" in response["results"][0]["message"]
 
 
 def test_creator_aliases_link_every_work_and_bootstrap(engine, tmp_path):

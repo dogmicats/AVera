@@ -87,6 +87,7 @@ class AutoIngestPipeline:
         self.quality = quality
         self.organizer = organizer
         self.plugins = plugins
+        self.perceptual_dedup: Any = None
 
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -753,6 +754,15 @@ class AutoIngestPipeline:
                     out["embedded_sub_extracted"] = True
         except Exception:
             pass
+
+        # 4. Auto perceptual video fingerprinting for local non-JAV videos (STRICTLY skipped on cloud/strm!)
+        if self.perceptual_dedup is not None and not is_cloud and not is_strm:
+            try:
+                vres = self.perceptual_dedup.index_single_item(ck)
+                if vres and int(vres.get("indexed") or 0) > 0:
+                    out["vhash_indexed"] = int(vres["indexed"])
+            except Exception:
+                pass
 
         return out
 
