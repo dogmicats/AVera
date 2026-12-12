@@ -241,12 +241,20 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/item/{item_id}/similar")
     def compat_item_similar(item_id: int, limit: int = 12, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        return ctx.discovery.get_item_similar(ck, limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+        assert_item_allowed(ctx, principal, canonical_key=ck)
+        return ctx.discovery.get_item_similar(
+            ck, limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/item/{item_id}/siblings")
-    def compat_item_siblings(item_id: int, limit: int = 40, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_item_siblings(item_id: int, limit: int = 40, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        return ctx.discovery.get_item_siblings(ck, limit=limit, sign_fn=_sign_fn(ctx))
+        assert_item_allowed(ctx, principal, canonical_key=ck)
+        return ctx.discovery.get_item_siblings(
+            ck, limit=limit, sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/item/{item_id}/facets")
     def compat_item_facets(item_id: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

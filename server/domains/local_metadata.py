@@ -6,7 +6,7 @@ import sqlite3
 from typing import Any
 
 from server.db.connection import utc_now_iso
-from server.db.canonical_merge import migrate_user_canonical_key
+from server.domains.creators import CreatorMatchIndex
 from server.media.cn_parser import parse_cn_metadata
 from server.media.metadata_common import ascii_tag_matches
 from server.media.western_parser import parse_western_metadata
@@ -25,9 +25,29 @@ def migrate_group_keys(conn: sqlite3.Connection, old_key: str, new_key: str) -> 
             conn.execute("UPDATE smart_groups SET " + ", ".join(f"{key}=?" for key in updates) + " WHERE id=?", (*updates.values(), group["id"]))
 
 
+def migrate_catalog_key_references(conn: sqlite3.Connection, old_key: str, new_key: str) -> None:
+    """Move catalog references and journal the user-side change in the caller's transaction."""
+    if old_key == new_key:
+        return
+    migrate_group_keys(conn, old_key, new_key)
+    conn.execute(
+        "DELETE FROM catalog_comments AS old WHERE canonical_key=? AND EXISTS ("
+        "SELECT 1 FROM catalog_comments dest WHERE dest.canonical_key=? "
+        "AND dest.source=old.source AND dest.body=old.body)", (old_key, new_key),
+    )
+    conn.execute("UPDATE catalog_comments SET canonical_key=? WHERE canonical_key=?", (new_key, old_key))
+    conn.execute("UPDATE OR IGNORE scrape_raw_cache SET canonical_key=? WHERE canonical_key=?", (new_key, old_key))
+    conn.execute("DELETE FROM scrape_raw_cache WHERE canonical_key=?", (old_key,))
+    conn.execute(
+        "INSERT OR IGNORE INTO pending_key_migrations(old_key, new_key, created_at) VALUES(?,?,?)",
+        (old_key, new_key, utc_now_iso()),
+    )
+
+
 def rekey_local_item(db: Any, item_id: int, new_key: str) -> bool:
     """Keep the item ID and every source/relationship; never merge on a guess."""
     with db.catalog_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT canonical_key, locked_fields_json FROM catalog_items WHERE id=?", (item_id,)).fetchone()
         if not row or row["canonical_key"] == new_key:
             return False
@@ -36,10 +56,10 @@ def rekey_local_item(db: Any, item_id: int, new_key: str) -> bool:
         if conn.execute("SELECT id FROM catalog_items WHERE canonical_key=?", (new_key,)).fetchone():
             return False
         old_key = row["canonical_key"]
-        migrate_user_canonical_key(db, old_key, new_key)
         conn.execute("UPDATE catalog_items SET canonical_key=? WHERE id=?", (new_key, item_id))
-        migrate_group_keys(conn, old_key, new_key)
+        migrate_catalog_key_references(conn, old_key, new_key)
         refresh_local_fts(conn, item_id)
+    db.replay_key_migrations()
     return True
 
 
@@ -51,22 +71,21 @@ def parse_local_metadata(path: str, root: str, content_type: str) -> dict[str, A
     return {}
 
 
-def register_local_creators(conn: sqlite3.Connection, metadata: dict[str, Any], content_type: str) -> list[str]:
+def register_local_creators(
+    conn: sqlite3.Connection, metadata: dict[str, Any], content_type: str,
+    actor_cache: CreatorMatchIndex | None = None,
+) -> list[str]:
     """Resolve existing aliases before creating profiles; never resurrect dismissed names."""
+    if not metadata.get("actors"):
+        return []
     names = []
-    blocked = {r[0].casefold() for r in conn.execute("SELECT token_norm FROM creator_blocklist")}
+    cache = actor_cache if actor_cache is not None else CreatorMatchIndex(conn)
     for name in metadata.get("actors") or []:
         aliases = metadata.get("creator_aliases", []) if name == metadata.get("creator_name") else []
         terms = {n.casefold() for n in [name, *aliases]}
-        if terms & blocked:
+        if terms & cache.blocked:
             continue
-        row = conn.execute("SELECT * FROM actors WHERE lower(canonical_name) = lower(?)", (name,)).fetchone()
-        if row is None:
-            for candidate in conn.execute("SELECT * FROM actors"):
-                known = {candidate["canonical_name"].casefold(), *[str(a).casefold() for a in json.loads(candidate["aliases_json"] or "[]")]}
-                if known & terms:
-                    row = candidate
-                    break
+        row = cache.lookup(name, terms)
         kind = "western_star" if content_type == "western" else ("twitter_creator" if metadata.get("platform") == "twitter" else "cn_selfie")
         now = utc_now_iso()
         if row is None:
@@ -74,6 +93,7 @@ def register_local_creators(conn: sqlite3.Connection, metadata: dict[str, Any], 
                 "INSERT INTO actors(canonical_name, aliases_json, creator_kind, platform, profile_source, auto_match_enabled, updated_at) VALUES(?,?,?,?,?,1,?)",
                 (name, json.dumps(aliases, ensure_ascii=False), kind, metadata.get("platform", ""), "local_parser", now),
             )
+            cache.refresh(conn, name)
             names.append(name)
         else:
             locks = set(json.loads(row["locked_fields_json"] or "[]"))
@@ -84,8 +104,10 @@ def register_local_creators(conn: sqlite3.Connection, metadata: dict[str, Any], 
                 updates["creator_kind"] = kind
             if "platform" not in locks and not row["platform"] and metadata.get("platform"):
                 updates["platform"] = metadata["platform"]
+            updates = {k: v for k, v in updates.items() if row[k] != v}
             if updates:
                 conn.execute("UPDATE actors SET " + ", ".join(f"{key}=?" for key in updates) + " WHERE id=?", (*updates.values(), row["id"]))
+                cache.refresh(conn, row["canonical_name"])
             names.append(row["canonical_name"])
     return list(dict.fromkeys(names))
 
@@ -101,7 +123,10 @@ def refresh_local_fts(conn: sqlite3.Connection, item_id: int) -> None:
     )
 
 
-def apply_local_metadata(conn: sqlite3.Connection, item_id: int, metadata: dict[str, Any], content_type: str, evidence: str = "") -> None:
+def apply_local_metadata(
+    conn: sqlite3.Connection, item_id: int, metadata: dict[str, Any], content_type: str,
+    evidence: str = "", actor_cache: CreatorMatchIndex | None = None,
+) -> None:
     row = conn.execute("SELECT * FROM catalog_items WHERE id=?", (item_id,)).fetchone()
     if not row:
         return
@@ -117,7 +142,7 @@ def apply_local_metadata(conn: sqlite3.Connection, item_id: int, metadata: dict[
     if metadata.get("upgraded_content_type") and "content_type" not in locks:
         updates["content_type"] = metadata["upgraded_content_type"]
     if "actors" not in locks and "actors_json" not in locks:
-        actors = register_local_creators(conn, metadata, content_type)
+        actors = register_local_creators(conn, metadata, content_type, actor_cache)
         actors = list(dict.fromkeys([*json.loads(row["actors_json"] or "[]"), *actors]))
         updates["actors_json"] = json.dumps(actors, ensure_ascii=False)
         for name in actors:

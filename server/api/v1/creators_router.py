@@ -508,7 +508,7 @@ def build_creators_router() -> APIRouter:
     def dedup_list_candidates(
         status: str = Query(default="open"),
         limit: int = Query(default=50, ge=1, le=200),
-        _user: AuthPrincipal = Depends(require_user),
+        _user: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         items = ctx.perceptual_dedup.list_candidates(status=status, limit=limit)

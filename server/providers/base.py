@@ -316,7 +316,7 @@ def upsert_catalog_source(
     now = utc_now_iso()
     vtags_json = json.dumps(sorted(set(version_tags or [])), ensure_ascii=False)
     minfo_json = json.dumps(media_info or {}, ensure_ascii=False)
-    conn.execute(
+    row = conn.execute(
         """
         INSERT INTO catalog_sources(
             item_id, provider, external_id, library_key, file_path, stream_ref,
@@ -341,6 +341,7 @@ def upsert_catalog_source(
             video_width=CASE WHEN excluded.video_width > 0 THEN excluded.video_width ELSE catalog_sources.video_width END,
             video_height=CASE WHEN excluded.video_height > 0 THEN excluded.video_height ELSE catalog_sources.video_height END,
             updated_at=excluded.updated_at
+        RETURNING id
         """,
         (
             item_id,
@@ -364,9 +365,5 @@ def upsert_catalog_source(
             now,
             now,
         ),
-    )
-    row = conn.execute(
-        "SELECT id FROM catalog_sources WHERE provider=? AND library_key=? AND file_path=? AND external_id=?",
-        (provider, library_key, file_path, external_id),
     ).fetchone()
     return int(row["id"]) if row else 0

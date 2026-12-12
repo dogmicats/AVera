@@ -22,8 +22,9 @@ import io
 import json
 import shutil
 import subprocess
+from itertools import combinations
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator, NamedTuple
 
 from PIL import Image
 
@@ -212,6 +213,7 @@ def _sliding_window_match(
     *,
     max_avg_hamming: float = 11.5,
     min_aligned_frames: int = 4,
+    valid_short: list[tuple[int, int]] | None = None,
 ) -> tuple[float, float, int] | None:
     """Find best alignment of `short_seq` inside `long_seq`.
 
@@ -220,7 +222,8 @@ def _sliding_window_match(
     if len(short_seq) < min_aligned_frames or len(long_seq) < min_aligned_frames:
         return None
     # Filter trivial solid frames out of query points
-    valid_short = [(t, h) for t, h in short_seq if not _is_trivial_hash(h)]
+    if valid_short is None:
+        valid_short = [(t, h) for t, h in short_seq if not _is_trivial_hash(h)]
     if len(valid_short) < min_aligned_frames:
         return None
 
@@ -262,18 +265,81 @@ def _sliding_window_match(
     return best
 
 
+class _DecodedFingerprint(NamedTuple):
+    source_id: int
+    item_id: int
+    duration_sec: int
+    blocks: list[int]
+    non_trivial_blocks: dict[int, int]
+    kf_seq: list[tuple[int, int]]
+    non_trivial_kf: list[tuple[int, int]]
+    raw: dict[str, Any]
+
+
+def _decode_fingerprint(fp: dict[str, Any]) -> _DecodedFingerprint:
+    blocks = _parse_vhash_blocks(str(fp.get("vhash_hex") or ""))
+    seq = _parse_kf_seq(str(fp.get("keyframe_seq_json") or "[]"))
+    return _DecodedFingerprint(
+        int(fp.get("source_id") or 0), int(fp.get("item_id") or 0), int(fp.get("duration_sec") or 0),
+        blocks, {i: h for i, h in enumerate(blocks) if not _is_trivial_hash(h)},
+        seq, [(t, h) for t, h in seq if not _is_trivial_hash(h)], fp,
+    )
+
+
+def _candidate_pairs(fps: list[_DecodedFingerprint]) -> Iterator[tuple[int, int]]:
+    if len(fps) <= 250:
+        yield from combinations(range(len(fps)), 2)
+        return
+
+    # Duration order bounds exact matches. Keep only one source's candidate set at a time.
+    order = sorted((fp.duration_sec, i) for i, fp in enumerate(fps) if fp.duration_sec > 0)
+    bands: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    left = 0
+    for pos, (dur, i) in enumerate(order):
+        fp = fps[i]
+        candidates = set()
+        if len(fp.non_trivial_blocks) >= 4:
+            while left < pos:
+                start = order[left][0]
+                if dur <= start + max(3, int(start * 0.06 / 0.94)) + 1:
+                    break
+                left += 1
+            for jpos in range(left, pos):
+                j = order[jpos][1]
+                if len(fps[j].blocks) == len(fp.blocks) and len(fps[j].non_trivial_blocks) >= 4:
+                    candidates.add(j)
+        if fp.non_trivial_kf:
+            # Six disjoint bands plus a whole-frame key for common partial bands.
+            for h in {h for _, h in fp.non_trivial_kf}:
+                keys = [(shift, (h >> shift) & 0x7ff) for shift in range(0, 64, 11)]
+                keys.append((-1, h))
+                for key in keys:
+                    bucket = bands.setdefault(key, [])
+                    if len(bucket) >= 64:
+                        continue
+                    # A matching alignment averaging <=11.5 must contain a pair
+                    # at distance <=11. Discard unrelated partial-band collisions.
+                    for j, other in bucket:
+                        if j != i and (other ^ h).bit_count() <= 11:
+                            candidates.add(j)
+                    bucket.append((i, h))
+        for j in sorted(candidates):
+            yield (j, i) if j < i else (i, j)
+
+
 def compare_video_fingerprints(fp_a: dict[str, Any], fp_b: dict[str, Any]) -> dict[str, Any] | None:
     """Compare two local video fingerprints across all 3 dedup modes.
 
     Returns match dict `{match_kind, confidence, hamming_avg, offset_sec}` or None.
     """
-    dur_a = int(fp_a.get("duration_sec") or 0)
-    dur_b = int(fp_b.get("duration_sec") or 0)
+    return _compare_decoded_fingerprints(_decode_fingerprint(fp_a), _decode_fingerprint(fp_b))
+
+
+def _compare_decoded_fingerprints(a: _DecodedFingerprint, b: _DecodedFingerprint) -> dict[str, Any] | None:
+    dur_a, dur_b = a.duration_sec, b.duration_sec
     if dur_a <= 0 or dur_b <= 0:
         return None
-
-    blocks_a = _parse_vhash_blocks(str(fp_a.get("vhash_hex") or ""))
-    blocks_b = _parse_vhash_blocks(str(fp_b.get("vhash_hex") or ""))
+    blocks_a, blocks_b = a.blocks, b.blocks
 
     # Mode 1: Exact re-encode / resize / watermark (same duration within max(3s, 6%))
     dur_diff = abs(dur_a - dur_b)
@@ -281,9 +347,8 @@ def compare_video_fingerprints(fp_a: dict[str, Any], fp_b: dict[str, Any]) -> di
     min_dur = min(dur_a, dur_b)
     if blocks_a and len(blocks_a) == len(blocks_b) and dur_diff <= max(3, int(max_dur * 0.06)):
         valid_dists = [
-            hamming_distance_64(ha, hb)
-            for ha, hb in zip(blocks_a, blocks_b)
-            if not _is_trivial_hash(ha) and not _is_trivial_hash(hb)
+            hamming_distance_64(ha, b.non_trivial_blocks[i])
+            for i, ha in a.non_trivial_blocks.items() if i in b.non_trivial_blocks
         ]
         if len(valid_dists) >= 4:
             avg_h = sum(valid_dists) / float(len(valid_dists))
@@ -298,20 +363,9 @@ def compare_video_fingerprints(fp_a: dict[str, Any], fp_b: dict[str, Any]) -> di
                 }
 
     # Mode 2 & 3: Sliding-window keyframe alignment (intro shift OR subclip inside compilation)
-    seq_a = _parse_kf_seq(str(fp_a.get("keyframe_seq_json") or "[]"))
-    seq_b = _parse_kf_seq(str(fp_b.get("keyframe_seq_json") or "[]"))
-    if not seq_a or not seq_b:
-        return None
-
-    # Always slide shorter sequence across longer sequence
-    if dur_a <= dur_b:
-        short_seq, long_seq = seq_a, seq_b
-        swapped = False
-    else:
-        short_seq, long_seq = seq_b, seq_a
-        swapped = True
-
-    win = _sliding_window_match(short_seq, long_seq, max_avg_hamming=11.5, min_aligned_frames=4)
+    swapped = dur_a > dur_b
+    short, long = (b, a) if swapped else (a, b)
+    win = _sliding_window_match(short.kf_seq, long.kf_seq, valid_short=short.non_trivial_kf)
     if win is None:
         return None
     avg_h, off_sec, matched_n = win
@@ -570,69 +624,65 @@ class PerceptualDedupService:
                 for r in cconn.execute("SELECT source_a_id, source_b_id, status FROM duplicate_candidates").fetchall()
             }
 
-            new_found = 0
-            n = len(fps)
-            for i in range(n):
-                a = fps[i]
-                for j in range(i + 1, n):
-                    b = fps[j]
-                    # Skip sources already folded under the exact same Work item
-                    if int(a["item_id"]) == int(b["item_id"]):
-                        continue
-                    pair = (min(int(a["source_id"]), int(b["source_id"])), max(int(a["source_id"]), int(b["source_id"])))
-                    if existing_status.get(pair) in ("dismissed", "merged"):
-                        continue
+        decoded = [_decode_fingerprint(fp) for fp in fps]
+        new_found = 0
+        pending = []
 
-                    m = compare_video_fingerprints(a, b)
-                    if not m:
-                        continue
-
-                    sa_obj, sb_obj = (a, b) if int(a["source_id"]) == pair[0] else (b, a)
-                    qa, qa_lbl = score_selfie_quality(sa_obj, int(sa_obj.get("file_size") or 0))
-                    qb, qb_lbl = score_selfie_quality(sb_obj, int(sb_obj.get("file_size") or 0))
-                    rec_keep = "a" if qa >= qb else "b"
-                    detail = {
-                        "quality_a": qa,
-                        "quality_a_label": qa_lbl,
-                        "quality_b": qb,
-                        "quality_b_label": qb_lbl,
-                        "frames_compared": m.get("frames_compared", 0),
-                        "compilation_side": m.get("compilation_side", ""),
-                    }
-                    cconn.execute(
+        def flush() -> None:
+            nonlocal new_found
+            with self.db.catalog_db() as cconn:
+                for params in pending:
+                    cursor = cconn.execute(
                         "INSERT INTO duplicate_candidates("
                         "source_a_id, source_b_id, item_a_id, item_b_id, match_kind, confidence, hamming_avg, "
                         "offset_sec, recommended_keep, status, detail_json, created_at, updated_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,'open',?,?,?) "
+                        ") SELECT ?,?,?,?,?,?,?,?,?,'open',?,?,? "
+                        "WHERE EXISTS (SELECT 1 FROM catalog_sources WHERE id=? AND item_id=? AND is_online=1) "
+                        "AND EXISTS (SELECT 1 FROM catalog_sources WHERE id=? AND item_id=? AND is_online=1) "
                         "ON CONFLICT(source_a_id, source_b_id) DO UPDATE SET "
                         "match_kind=excluded.match_kind, confidence=excluded.confidence, hamming_avg=excluded.hamming_avg, "
                         "offset_sec=excluded.offset_sec, recommended_keep=excluded.recommended_keep, "
-                        "detail_json=excluded.detail_json, updated_at=excluded.updated_at",
-                        (
-                            int(sa_obj["source_id"]),
-                            int(sb_obj["source_id"]),
-                            int(sa_obj["item_id"]),
-                            int(sb_obj["item_id"]),
-                            str(m["match_kind"]),
-                            float(m["confidence"]),
-                            float(m["hamming_avg"]),
-                            float(m["offset_sec"]),
-                            rec_keep,
-                            json.dumps(detail, ensure_ascii=False),
-                            now,
-                            now,
-                        ),
+                        "detail_json=excluded.detail_json, updated_at=excluded.updated_at WHERE duplicate_candidates.status='open'",
+                        params,
                     )
-                    if pair not in existing_status:
+                    if cursor.rowcount and params[:2] not in existing_status:
                         new_found += 1
+            pending.clear()
 
+        for i, j in _candidate_pairs(decoded):
+            a, b = decoded[i], decoded[j]
+            pair = (a.source_id, b.source_id)
+            if a.item_id == b.item_id or existing_status.get(pair) in ("dismissed", "merged"):
+                continue
+            m = _compare_decoded_fingerprints(a, b)
+            if not m:
+                continue
+            qa, qa_lbl = score_selfie_quality(a.raw, int(a.raw.get("file_size") or 0))
+            qb, qb_lbl = score_selfie_quality(b.raw, int(b.raw.get("file_size") or 0))
+            detail = {
+                "quality_a": qa, "quality_a_label": qa_lbl,
+                "quality_b": qb, "quality_b_label": qb_lbl,
+                "frames_compared": m.get("frames_compared", 0),
+                "compilation_side": m.get("compilation_side", ""),
+            }
+            pending.append((
+                *pair, a.item_id, b.item_id, m["match_kind"], m["confidence"], m["hamming_avg"],
+                m["offset_sec"], "a" if qa >= qb else "b", json.dumps(detail, ensure_ascii=False), now, now,
+                a.source_id, a.item_id, b.source_id, b.item_id,
+            ))
+            if len(pending) == 200:
+                flush()
+        if pending:
+            flush()
+
+        with self.db.catalog_db() as cconn:
             open_cnt = int(
                 cconn.execute("SELECT COUNT(*) FROM duplicate_candidates WHERE status = 'open'").fetchone()[0]
             )
 
         return {
             "ok": True,
-            "compared_sources": n,
+            "compared_sources": len(decoded),
             "new_candidates": new_found,
             "open_candidates": open_cnt,
         }

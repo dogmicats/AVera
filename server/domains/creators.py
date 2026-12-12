@@ -272,12 +272,82 @@ def _parse_bio_text(raw: Any) -> str:
     return str(raw)
 
 
+class CreatorMatchIndex:
+    """One scan's actor snapshot, indexed by full normalized aliases and their lengths."""
+
+    _COLUMNS = ("id, canonical_name, aliases_json, social_handle, auto_match_enabled, "
+                "creator_kind, locked_fields_json, platform")
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.blocked = {r[0].casefold() for r in conn.execute("SELECT token_norm FROM creator_blocklist")}
+        self.rows: dict[int, sqlite3.Row] = {}
+        self._canonical: dict[str, set[int]] = defaultdict(set)
+        self._terms: dict[str, set[int]] = defaultdict(set)
+        self._by_length: dict[int, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
+        self._aliases: dict[int, list[str]] = {}
+        for row in conn.execute(f"SELECT {self._COLUMNS} FROM actors"):
+            self.add_or_update(row)
+
+    def refresh(self, conn: sqlite3.Connection, name: str) -> None:
+        row = conn.execute(f"SELECT {self._COLUMNS} FROM actors WHERE canonical_name=?", (name,)).fetchone()
+        if row:
+            self.add_or_update(row)
+
+    def add_or_update(self, row: sqlite3.Row) -> None:
+        aid = int(row["id"])
+        old = self.rows.get(aid)
+        for entry, adding in ((old, False), (row, True)):
+            if entry is None:
+                continue
+            name = entry["canonical_name"]
+            handle = str(entry["social_handle"] or "").strip()
+            terms = [name, *_parse_aliases_json(entry["aliases_json"])]
+            aliases = [*terms, handle, handle.lstrip("@")]
+            buckets = [self._canonical[name.casefold()], *(self._terms[t.casefold()] for t in terms)]
+            if entry["auto_match_enabled"]:
+                for alias in aliases:
+                    bare = alias.strip().lower().removeprefix("@")
+                    if len(bare) >= 2:
+                        buckets.append(self._by_length[len(bare)][bare])
+            if adding:
+                self.rows[aid] = entry
+                self._aliases[aid] = aliases
+                for bucket in buckets:
+                    bucket.add(aid)
+            else:
+                for bucket in buckets:
+                    bucket.discard(aid)
+
+    def lookup(self, name: str, terms: set[str]) -> sqlite3.Row | None:
+        matches = self._canonical.get(name.casefold())
+        if not matches:
+            matches = {aid for term in terms for aid in self._terms.get(term, ())}
+        return self.rows[min(matches)] if matches else None
+
+    def match(self, hay: str, only_non_jav: bool) -> list[str]:
+        text = hay.lower()
+        candidates = set()
+        for size, aliases in self._by_length.items():
+            for pos in range(len(text) - size + 1):
+                candidates.update(aliases.get(text[pos:pos + size], ()))
+        matches = []
+        for aid in sorted(candidates):
+            row = self.rows[aid]
+            if only_non_jav and row["creator_kind"] == "jav_actor":
+                continue
+            name = row["canonical_name"].strip()
+            if name and any(_alias_matches_text(a, hay) for a in self._aliases[aid]):
+                matches.append(name)
+        return list(dict.fromkeys(matches))
+
+
 def match_creators_for_path(
     conn: sqlite3.Connection,
     file_path: str | Path,
     *,
     title: str = "",
     only_non_jav_creators: bool = True,
+    creator_index: CreatorMatchIndex | None = None,
 ) -> list[str]:
     """Return matching Creator `canonical_name`s for a file path (filename + 2 parent folders) and title."""
     p = Path(str(file_path or ""))
@@ -291,6 +361,9 @@ def match_creators_for_path(
     hay = " / ".join(x for x in parts if x)
     if not hay.strip():
         return []
+
+    if creator_index is not None:
+        return creator_index.match(hay, only_non_jav_creators)
 
     where = "WHERE auto_match_enabled = 1"
     if only_non_jav_creators:

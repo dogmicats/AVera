@@ -8,7 +8,17 @@ Key invariants:
 
 from __future__ import annotations
 
-CATALOG_SCHEMA_V1 = """
+PENDING_KEY_MIGRATIONS = """
+CREATE TABLE IF NOT EXISTS pending_key_migrations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    old_key TEXT NOT NULL,
+    new_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(old_key, new_key)
+);
+"""
+
+CATALOG_SCHEMA_V1 = PENDING_KEY_MIGRATIONS + """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version    INTEGER PRIMARY KEY,
     applied_at TEXT NOT NULL,

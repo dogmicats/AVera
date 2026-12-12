@@ -3,9 +3,23 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 01:41
+## [0.3.5-m3.5.1] - 2026-12-12 11:45
 
-> 影响前序版本：① 欧美（`western`）与国产自拍（`cn_selfie`）大类彻底停止误走 JAV 番号正则（不再将 `Had 10` / `Oct 11` / `emma1080` / `hls_1080p` 误拆成假番号），统一按内容指纹锚定；国产库内若含已登记厂牌编号（如 `TMY-0032` / `MD-0234`）自动升格为 `cn_studio` 并匹配官方厂牌名；② 修正短英文标签（`OL` / `JK` / `VR` 等）的词边界匹配，彻底消除 `HongKongDoll` / `OnlyFans` 被误打 `OL` 标签的问题；③ 新增本地离线结构化解析引擎，无论是否配置外部代理，扫库即出厂牌、演员/创作者、日期、干净标题与标签，配好代理后仍可无缝在线升级 StashDB / FansDB / ThePornDB 资料。
+> 影响前序版本：① Emby / Jellyfin 远端播片由携带 `api_key` 的 302 跳转升级为服务端流式代理（`Range` 透传、凭据仅走服务端 `X-Emby-Token` 请求头且校验同源），客户端不再拿到明文上游密钥；② 全局重复候选查询（`GET /api/v1/dedup/candidates`）收紧为管理员权限，避免受限普通账号窥探全库绝对路径；③ 欧美/自拍纯文本模糊检索命中不再触发自动合并，仅允许指纹命中或经厂牌/演员/日期/时长独立交叉印证的唯一命中自动合并；④ 欧美（`western`）与国产自拍（`cn_selfie`）大类彻底停止误走 JAV 番号正则，短英文标签改为严格词边界匹配。
+
+### Hardened & Optimized (`gpt-6.3-astra` 第一性原理深度巡检 12 项实锤优化全清零)
+- **多用户分库权限与上游凭据安全 (`server/api/v1/{router,m3_router,m35_router,creators_router}.py`, `server/compat/m35_compat.py`, `server/domains/discovery.py`)**:
+  - **F1**：`v1_streams()` 补传 `allowed_library_keys`、`stream-choice` 补 `assert_item_allowed`、GIF 导出在 `source_id` 与自动选源双分支强制按分库权限过滤；
+  - **F2**：远端 Emby/Jellyfin 播片替换为 `_RemotePlayback` ASGI 流代理，强制校验上游同源且 `follow_redirects=False`，凭据仅放 `X-Emby-Token` 头，彻底消除 302 外泄 `api_key`；
+  - **F4 & F5**：`GET /api/v1/dedup/candidates` 改为 `require_admin`；`get_item_similar` 与 `get_item_siblings`（原生与兼容双路由）全部接入 `assert_item_allowed` 与 `catalog_sources` 分库 `EXISTS` 过滤，并用 SQL 预筛+轻量列读取替代全表 `SELECT *`。
+- **数据安全、跨库一致性与网盘防风控 (`server/domains/{creator_enrichment,local_metadata}.py`, `server/db/{schema,connection}.py`, `server/providers/{base,local_dir}.py`, `server/media/media_optimizer.py`)**:
+  - **F3**：追踪 `match_provenance`（`fingerprint` / `text_corroborated` / `text_ambiguous`），引入 `_corroborates_scene()` 校验唯一独立交叉印证信号，杜绝模糊文本命中触发毁灭性自动合并；
+  - **F6**：在 `catalog.db` 新增 `pending_key_migrations` 崩溃恢复日志表并在 `init_and_migrate()` 自动重放；`rekey_local_item` 与自动合并先在 `catalog.db` 事务内迁移 `smart_groups` / `catalog_comments` / `scrape_raw_cache` 并记日志，提交后再幂等迁移 `user.db`，杜绝目录失败留孤儿历史；
+  - **F7 & F8**：云盘分批截断扫描不再把已跳过存量计入 `effective_limit` 且仅持久化完全扫完目录的 `mtime`，防止剩余文件被永久跳过；`media_optimizer.py` 启动前加载 `cloud_roots` 跳过全部云盘路径 `is_file()` 探测，并将全部文件探查移出 SQLite 写锁、改为短事务分批提交。
+- **万级大库性能消除 O(N²) 与 ReDoS (`server/media/{western_parser,vhash}.py`, `server/providers/local_dir.py`, `server/domains/{creators,local_metadata}.py`, `tests/test_astra_63_optimizations.py`)**:
+  - **F9**：修复 `western_parser.py` 嵌套数字重复导致的指数级回溯（线性 `\d[\d _-]*`）；
+  - **F10 & F11**：`local_dir.py` 源文件查询补齐 `(provider, library_key, file_path, external_id)` 命中唯一索引并复用单次查询；`creators.py` & `local_metadata.py` 引入批次级 `CreatorMatchIndex` 缓存，消除每文件全表扫 `actors`；
+  - **F12**：`vhash.py:scan_duplicates()` 改为「短读事务 → 纯内存一次预解码 + 时长滑动窗口/关键帧分桶 LSH 候选剪枝（1,000 条指纹候选对缩减 94.1%） → 短分批写事务」，彻底释放比对期间数据库写锁；新增 `tests/test_astra_63_optimizations.py` 17 条回归用例，全量 `pytest` 213/213 通过。
 
 ### Added & Fixed (国产与欧美离线+在线双层结构化元数据引擎 + 存量一键无损重解析)
 - **欧美结构化解析引擎 (`server/media/western_parser.py`, `server/media/metadata_common.py`)**：原生支持场景点分命名（`Deeper.23.03.09.Nicole.Doshi...`）、方括号厂牌（`[PrimalFetish]` / `[Blacked]`）、双横线 `@Studio`（`Rebecca Volpetti -- @PornWorld -- ...`）、横线分段（`BackRoomCastingCouch - Veronica - ...` / `Avery Cristy - The View Ep 4`）及演员子目录继承（`.../Rebel Rhyder/rebel1080.mp4`），内置 ~80 个主流欧美厂牌规范词典、英文日期解析与编码垃圾词清洗。

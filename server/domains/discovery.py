@@ -25,6 +25,8 @@ from server.db.text_norm import norm_query
 from server.domains.query_builder import UnifiedQueryBuilder, _age_at_release, _best_score_of, _parse_str_csv
 from server.providers.base import compute_marks
 
+# Match Python str.strip() including non-ASCII whitespace.
+_STRIP_CHARS = '\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000'
 FACET_KINDS = ("tag", "series", "studio", "publisher", "director", "user_tag")
 RATING_KINDS = {"tag", "series", "studio", "publisher", "director", "actor"}
 MAX_COLLECTIONS = 60
@@ -1173,18 +1175,32 @@ class DiscoveryDomainService:
     # 3. Item Relations (`similar`, `siblings`, `facets`) & `meta_override`
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _related_library_filter(allowed: list[str] | set[str] | None) -> tuple[str, list[str]]:
+        if allowed is None:
+            return "", []
+        return (
+            " AND EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id = catalog_items.id "
+            f"AND cs.library_key IN ({','.join('?' * len(allowed))}))",
+            sorted(allowed),
+        )
+
     def get_item_similar(
         self,
         canonical_key: str,
         *,
         limit: int = 12,
         user_id: int = 1,
+        allowed_library_keys: list[str] | set[str] | None = None,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Exact legacy formula (`core/logic.py:3355`): 40*series + 12*actors + 3*tags + 6*studio + 2*year."""
+        if allowed_library_keys is not None and not allowed_library_keys:
+            return {"items": []}
+        scope, keys = self._related_library_filter(allowed_library_keys)
         lim = max(1, min(int(limit or 12), 24))
         with self.db.catalog_db() as cconn:
-            base = cconn.execute("SELECT * FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
+            base = cconn.execute(f"SELECT series, studio, actors_json, tags_json, release_date FROM catalog_items WHERE canonical_key = ?{scope}", (canonical_key, *keys)).fetchone()
             if not base:
                 return {"items": []}
             base_actors = set(json.loads(base["actors_json"] or "[]")[:8])
@@ -1193,12 +1209,35 @@ class DiscoveryDomainService:
             base_studio = str(base["studio"] or "").strip()
             base_year = str(base["release_date"] or "")[:4]
 
+            filters = []
+            params: list[Any] = [canonical_key, *keys]
+            for column, value in (("series", base_series), ("studio", base_studio)):
+                if value:
+                    filters.append(f"trim({column}, ?) = ?")
+                    params.extend([_STRIP_CHARS, value])
+            if base_year:
+                filters.append("substr(release_date, 1, 4) = ?")
+                params.append(base_year)
+            if base_tags:
+                filters.append("tags_json != '[]'")
+            if base_actors:
+                # Some imports/manual edits have actors_json without item_actors.
+                marks = ",".join("?" * len(base_actors))
+                filters.append(
+                    "id IN (SELECT ia.item_id FROM item_actors ia JOIN actors a ON a.id=ia.actor_id "
+                    f"WHERE a.canonical_name IN ({marks})) OR "
+                    f"EXISTS (SELECT 1 FROM json_each(actors_json) WHERE value IN ({marks}))"
+                )
+                params.extend([*base_actors, *base_actors])
+            if not filters:
+                return {"items": []}
             candidates = cconn.execute(
-                "SELECT * FROM catalog_items WHERE canonical_key != ?",
-                (canonical_key,),
+                "SELECT id, series, studio, release_date, actors_json, tags_json FROM catalog_items "
+                f"WHERE canonical_key != ?{scope} AND ({' OR '.join(filters)})",
+                params,
             ).fetchall()
 
-        scored: list[tuple[int, str, dict[str, Any]]] = []
+        scored: list[tuple[int, str, int]] = []
         for r in candidates:
             actors = set(json.loads(r["actors_json"] or "[]"))
             tags = set(json.loads(r["tags_json"] or "[]"))
@@ -1212,12 +1251,20 @@ class DiscoveryDomainService:
             sc += 12 * len(base_actors & actors)
             sc += 3 * len(base_tags & tags)
             if sc > 0:
-                scored.append((sc, str(r["release_date"] or ""), dict(r)))
+                scored.append((sc, str(r["release_date"] or ""), int(r["id"])))
 
-        scored.sort(key=lambda t: (t[1], int(t[2]["id"])), reverse=True)
-        scored.sort(key=lambda t: t[0], reverse=True)
-        top_rows = [t[2] for t in scored[:lim]]
-        items = [self._row_to_simple_card(r, sign_fn=sign_fn) for r in top_rows]
+        ids = [iid for _, _, iid in sorted(scored, reverse=True)[:lim]]
+        if not ids:
+            return {"items": []}
+        # Only fetch plots and card metadata for winners.
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, studio, series, "
+                "release_date, runtime_sec, content_type, scores_json, poster_path, fanart_path, updated_at "
+                f"FROM catalog_items WHERE id IN ({','.join('?' * len(ids))}){scope}", (*ids, *keys),
+            )
+            cards = {r["id"]: dict(r) for r in rows}
+        items = [self._row_to_simple_card(cards[i], sign_fn=sign_fn) for i in ids if i in cards]
         return {"items": items}
 
     def get_item_siblings(
@@ -1225,18 +1272,22 @@ class DiscoveryDomainService:
         canonical_key: str,
         *,
         limit: int = 40,
+        allowed_library_keys: list[str] | set[str] | None = None,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        if allowed_library_keys is not None and not allowed_library_keys:
+            return {"series_id": 0, "name": "", "items": [], "total": 0}
+        scope, keys = self._related_library_filter(allowed_library_keys)
         lim = max(1, min(int(limit or 40), 80))
         with self.db.catalog_db() as cconn:
-            base = cconn.execute("SELECT id, series FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
+            base = cconn.execute(f"SELECT id, series FROM catalog_items WHERE canonical_key = ?{scope}", (canonical_key, *keys)).fetchone()
             if not base or not str(base["series"] or "").strip():
                 return {"series_id": 0, "name": "", "items": [], "total": 0}
             sname = str(base["series"]).strip()
             rows = cconn.execute(
                 "SELECT id, canonical_key, number, title, release_date, poster_path, scores_json, actors_json "
-                "FROM catalog_items WHERE series = ? ORDER BY release_date DESC, id DESC LIMIT ?",
-                (sname, lim),
+                f"FROM catalog_items WHERE series = ?{scope} ORDER BY release_date DESC, id DESC LIMIT ?",
+                (sname, *keys, lim),
             ).fetchall()
         items = [
             {

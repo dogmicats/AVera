@@ -90,7 +90,7 @@ def _parse_scene(raw: str) -> dict[str, Any]:
 def parse_western_metadata(file_path: str | Path, library_root: str | Path = "") -> dict[str, Any]:
     stem, parents = path_context(file_path, library_root)
     result = _parse_scene(stem)
-    junk = not result["title"] or result["title"].isdigit() or bool(re.fullmatch(r"(?:\d+[ _-]*)+|[A-Za-z]+\d+(?:p)?", stem, re.I))
+    junk = not result["title"] or result["title"].isdigit() or bool(re.fullmatch(r"\d[\d _-]*|[A-Za-z]+\d+p?", stem, re.I))
     for folder in parents:
         inherited = _parse_scene(folder)
         for field in ("studio", "release_date", "series"):

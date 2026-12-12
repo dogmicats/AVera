@@ -473,11 +473,21 @@ def test_item11_emby_user_id_remote_thumb_and_stream_fallback(tmp_path: Path, mo
         item = cconn.execute("SELECT id FROM catalog_items WHERE canonical_key = 'EMBY-099'").fetchone()
         src = cconn.execute("SELECT id FROM catalog_sources WHERE item_id = ?", (item["id"],)).fetchone()
 
-    # Playback fallback to Emby stream_ref with api_key when local disk not mounted
-    r_play = client.get(f"/api/v1/media/play/{src['id']}", headers=admin_hdr, follow_redirects=False)
-    assert r_play.status_code == 302
-    assert "http://emby.lan:8096/Videos/emby-99/stream" in r_play.headers["location"]
-    assert "api_key=emby-secret-key" in r_play.headers["location"]
+    # Remote fallback keeps credentials on the server while serving the synced stream.
+    original_async_client = httpx.AsyncClient
+
+    def playback(req: httpx.Request) -> httpx.Response:
+        assert str(req.url) == "http://emby.lan:8096/Videos/emby-99/stream?static=true"
+        assert req.headers["X-Emby-Token"] == "emby-secret-key"
+        return httpx.Response(200, content=b"video", headers={"Content-Type": "video/mp4"})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx, "AsyncClient", lambda **kw: original_async_client(
+            transport=httpx.MockTransport(playback), **kw,
+        ))
+        r_play = client.get(f"/api/v1/media/play/{src['id']}", headers=admin_hdr, follow_redirects=False)
+    assert r_play.status_code == 200 and r_play.content == b"video"
+    assert "location" not in r_play.headers and "emby-secret-key" not in str(r_play.headers)
 
     # Remote HTTP poster cached into assets_dir/posters/remote_*.png and rendered as WebP
     png_bytes = _make_png_bytes(120, 180)

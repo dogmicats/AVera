@@ -346,11 +346,19 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/catalog/items/{canonical_key}/similar")
     def v1_item_similar(canonical_key: str, limit: int = 12, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_item_similar(canonical_key, limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        return ctx.discovery.get_item_similar(
+            canonical_key, limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/catalog/items/{canonical_key}/siblings")
-    def v1_item_siblings(canonical_key: str, limit: int = 40, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_item_siblings(canonical_key, limit=limit, sign_fn=_sign_fn(ctx))
+    def v1_item_siblings(canonical_key: str, limit: int = 40, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        return ctx.discovery.get_item_siblings(
+            canonical_key, limit=limit, sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/catalog/items/{canonical_key}/facets")
     def v1_item_facets(canonical_key: str, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -638,14 +646,19 @@ def build_m35_router() -> APIRouter:
     @router.get("/streams/{canonical_key}")
     def v1_streams(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         assert_item_allowed(ctx, principal, canonical_key=canonical_key)
-        return ctx.media_exp.list_streams(canonical_key, sign_play_fn=_sign_play_fn(ctx))
+        return ctx.media_exp.list_streams(
+            canonical_key, sign_play_fn=_sign_play_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/stream-choice/{canonical_key}")
     def v1_get_stream_choice(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         return ctx.media_exp.get_stream_choice(canonical_key, user_id=principal.user_id)
 
     @router.put("/stream-choice/{canonical_key}")
     async def v1_put_stream_choice(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         body = await request.json()
         return ctx.media_exp.set_stream_choice(canonical_key, str(body.get("file_key") or ""), user_id=principal.user_id)
 

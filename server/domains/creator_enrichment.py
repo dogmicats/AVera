@@ -16,6 +16,7 @@ import csv
 import io
 import json
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable
@@ -27,13 +28,13 @@ from server.config import ProxyRouter
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.creators import (
     CreatorHubService,
+    CreatorMatchIndex,
     _CLUSTER_STOPWORDS,
     _PURE_DATE_OR_CODE_RE,
     _TOKEN_EXTRACT_RE,
     _parse_aliases_json,
 )
-from server.domains.local_metadata import LOCAL_TYPES, apply_local_metadata, migrate_group_keys, parse_local_metadata, refresh_local_fts, rekey_local_item
-from server.db.canonical_merge import migrate_user_canonical_key
+from server.domains.local_metadata import LOCAL_TYPES, apply_local_metadata, migrate_catalog_key_references, parse_local_metadata, refresh_local_fts, rekey_local_item
 from server.media.classifier import normalize_content_type
 from server.media.metadata_common import fingerprint_key
 from server.media.classifier import extract_cn_code, parse_episode_details
@@ -614,6 +615,33 @@ class CreatorPackManager:
         return "\ufeff" + buf.getvalue()
 
 
+def _registry_text(value: Any) -> str:
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def _corroborates_scene(row: Any, duration: int, scene: dict[str, Any]) -> bool:
+    title = _registry_text(row["title"])
+    if not title or title != _registry_text(scene.get("title")):
+        return False
+    studio, other_studio = _registry_text(row["studio"]), _registry_text(scene.get("studio"))
+    date, other_date = str(row["release_date"] or "")[:10], str(scene.get("release_date") or "")[:10]
+    if studio and other_studio and studio != other_studio:
+        return False
+    if date and other_date and date != other_date:
+        return False
+    actors = {_registry_text(name) for name in _parse_json_list(row["actors_json"])} - {""}
+    performers = {_registry_text(p.get("name")) for p in scene.get("performers") or []}
+    performers.update(_registry_text(name) for name in scene.get("actors") or [])
+    runtime = int(scene.get("runtime_sec") or scene.get("duration_sec") or 0)
+    return bool(
+        (studio and studio == other_studio)
+        or (len(date) == 10 and date == other_date)
+        or actors.intersection(performers)
+        or (duration > 0 and runtime > 0 and abs(runtime - duration) <= 3)
+    )
+
+
 class AutoCreatorBootstrapService:
     """Zero-touch Non-JAV Metadata Enrichment + Auto-Creator Bootstrap + LLM Alias Normalization + YuNet Avatars."""
 
@@ -806,8 +834,7 @@ class AutoCreatorBootstrapService:
                 # manual field locks. Leave both independently usable in this case.
                 if not current or _parse_json_list(current["locked_fields_json"]) or _parse_json_list(row["locked_fields_json"]):
                     return None
-                migrate_user_canonical_key(self.db, current["canonical_key"], row["canonical_key"])
-                migrate_group_keys(cconn, current["canonical_key"], row["canonical_key"])
+                migrate_catalog_key_references(cconn, current["canonical_key"], row["canonical_key"])
                 # Re-attach all physical sources to the existing canonical scene (zero duplicate cards!)
                 cconn.execute(
                     "UPDATE OR IGNORE catalog_sources SET item_id = ?, updated_at = ? WHERE item_id = ?",
@@ -823,7 +850,7 @@ class AutoCreatorBootstrapService:
 
     def enrich_item_non_jav(self, item_id: int) -> dict[str, Any]:
         """Commit the offline baseline before attempting any registry connection."""
-        local = self._parse_local_item(item_id)
+        local = self._parse_local_item(item_id, preserve_existing=True)
         try:
             result = self._enrich_item_non_jav_online(item_id)
         except (httpx.HTTPError, OSError):
@@ -835,7 +862,10 @@ class AutoCreatorBootstrapService:
             result["provider"] = "local_structured"
         return result
 
-    def _parse_local_item(self, item_id: int, library_key: str = "") -> bool:
+    def _parse_local_item(
+        self, item_id: int, library_key: str = "", actor_cache: CreatorMatchIndex | None = None,
+        *, preserve_existing: bool = False,
+    ) -> bool:
         with self.db.catalog_db() as conn:
             row = conn.execute("SELECT * FROM catalog_items WHERE id=?", (item_id,)).fetchone()
             if not row:
@@ -858,7 +888,10 @@ class AutoCreatorBootstrapService:
                 continue
             path = str(source["file_path"])
             metadata = parse_local_metadata(path, str(source["root_path"] or ""), ct)
-            metadata["_authoritative"] = _parse_json_dict(source["media_info_json"]).get("metadata_source") == "nfo"
+            # Registry searches must compare against existing metadata. Explicit reparse
+            # batches may still replace filename heuristics with newer parser results.
+            preserve = preserve_existing and ct in ("western", "cn_selfie")
+            metadata["_authoritative"] = preserve or _parse_json_dict(source["media_info_json"]).get("metadata_source") == "nfo"
             if not applied:
                 key = metadata.get("cn_code") or fingerprint_key(path, str(source["oshash"] or ""))
                 # Existing FP keys remain stable even when an offline source loses
@@ -868,8 +901,8 @@ class AutoCreatorBootstrapService:
             with self.db.catalog_db() as conn:
                 if "content_type" not in locks and ct != row["content_type"]:
                     conn.execute("UPDATE catalog_items SET content_type=? WHERE id=?", (ct, item_id))
-                apply_local_metadata(conn, item_id, metadata, ct, path)
-                if "number" not in locks:
+                apply_local_metadata(conn, item_id, metadata, ct, path, actor_cache=actor_cache)
+                if "number" not in locks and not (preserve and row["number"]):
                     conn.execute("UPDATE catalog_items SET number=?, is_non_standard=1 WHERE id=?", (metadata.get("cn_code") or Path(path).stem[:64], item_id))
                 conn.execute("UPDATE item_completeness SET tier0_status='complete' WHERE item_id=?", (item_id,))
                 refresh_local_fts(conn, item_id)
@@ -884,7 +917,8 @@ class AutoCreatorBootstrapService:
                 "AND provider IN ('local','strm') AND (?='' OR library_key=?) ORDER BY item_id",
                 (library_key, library_key),
             )]
-        reparsed = sum(self._parse_local_item(iid, library_key) for iid in ids)
+            actor_cache = CreatorMatchIndex(conn)
+        reparsed = sum(self._parse_local_item(iid, library_key, actor_cache) for iid in ids)
         return {"ok": True, "reparsed_items": reparsed, "library_key": library_key}
 
     def _enrich_item_non_jav_online(self, item_id: int) -> dict[str, Any]:
@@ -1018,34 +1052,49 @@ class AutoCreatorBootstrapService:
 
         # 4. Western & FansDB/OF/Selfie -> StashDB / FansDB / ThePornDB (OSHash fingerprint FIRST, then text!)
         if ct in ("western", "cn_selfie"):
-            matched_scene: dict[str, Any] | None = None
-            for sc_cli in clients["stash_clients"]:
-                if oshash:
-                    fp_hits = sc_cli.find_scenes_by_fingerprints(oshash, duration_sec=dur)
-                    if fp_hits:
-                        matched_scene = fp_hits[0]
+            matched_scene = None
+            match_provenance = "fingerprint"
+            if oshash:
+                for client in clients["stash_clients"]:
+                    hits = client.find_scenes_by_fingerprints(oshash, duration_sec=dur)
+                    if hits:
+                        matched_scene = hits[0]
                         break
-                if title:
-                    tx_hits = sc_cli.search_scenes(title, limit=3)
-                    if tx_hits:
-                        matched_scene = tx_hits[0]
+                if matched_scene is None and clients["tpdb"] is not None:
+                    hits = clients["tpdb"].search_scenes(oshash=oshash, limit=3)
+                    if hits:
+                        matched_scene = hits[0]
+
+            if matched_scene is None and title:
+                candidates = []
+                providers = [*clients["stash_clients"]]
+                if clients["tpdb"] is not None:
+                    providers.append(clients["tpdb"])
+                for client in providers:
+                    hits = (client.search_scenes(query=title, limit=5) if client is clients["tpdb"]
+                            else client.search_scenes(title, limit=5))
+                    candidates.extend(hits)
+                    supported = [h for h in hits if _corroborates_scene(row, dur, h)]
+                    if len(supported) == 1:
+                        matched_scene = supported[0]
+                        match_provenance = "text_corroborated"
                         break
-            if matched_scene is None and clients["tpdb"] is not None:
-                if oshash:
-                    t_hits = clients["tpdb"].search_scenes(oshash=oshash, limit=3)
-                    if t_hits:
-                        matched_scene = t_hits[0]
-                if matched_scene is None and title:
-                    t_hits = clients["tpdb"].search_scenes(query=title, limit=3)
-                    if t_hits:
-                        matched_scene = t_hits[0]
+                    if len(supported) > 1:
+                        break
+                if candidates and matched_scene is None:
+                    return {
+                        "ok": True, "item_id": item_id, "matched": False, "ambiguous": True,
+                        "match_provenance": "text_ambiguous", "candidates": candidates,
+                    }
 
             if matched_scene:
                 src_name = matched_scene["source"]
                 scene_id = matched_scene["scene_id"]
                 with self.db.catalog_db() as cconn:
-                    # Metadata-level Western dedup: if another item already owns this scene_id, merge cleanly!
-                    merged_into = self._merge_duplicate_item_by_external_id(cconn, item_id, src_name, scene_id, now)
+                    cconn.execute("BEGIN IMMEDIATE")
+                    merged_into = None
+                    if match_provenance in ("fingerprint", "text_corroborated"):
+                        merged_into = self._merge_duplicate_item_by_external_id(cconn, item_id, src_name, scene_id, now)
                     target_id = merged_into or item_id
                     trow = cconn.execute("SELECT locked_fields_json, external_ids_json, tags_json FROM catalog_items WHERE id = ?", (target_id,)).fetchone()
                     tlocks = set(_parse_json_list(trow["locked_fields_json"])) if trow else set()
@@ -1075,10 +1124,13 @@ class AutoCreatorBootstrapService:
                         updates["actors_json"] = json.dumps(actor_names, ensure_ascii=False)
                     set_sql = ", ".join(f"{k}=?" for k in updates)
                     cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), target_id))
+                if merged_into:
+                    self.db.replay_key_migrations()
                 return {
                     "ok": True,
                     "item_id": target_id,
                     "merged_into": merged_into,
+                    "match_provenance": match_provenance,
                     "provider": src_name,
                     "matched": True,
                     "performers_linked": len(actor_names),

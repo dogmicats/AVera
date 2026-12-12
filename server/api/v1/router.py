@@ -13,7 +13,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from server.auth import AuthPrincipal, is_lan_ip
@@ -23,6 +23,7 @@ from server.db.canonical import normalize_number
 from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
 from server.media.cloud_guard import is_library_cloud_mount, looks_like_cloud_mount
+from server.media.image_proxy import _url_matches_origin_base
 from server.media.streaming import direct_play_response, web_remux_response
 from server.media.thumbs import THUMB_ASSET_VERSION
 from server.providers.base import canonical_source_path, compute_marks
@@ -34,6 +35,51 @@ from server.rbac import (
     assert_source_allowed,
     resolve_allowed_library_keys,
 )
+
+
+class _RemotePlayback(Response):
+    """Open and close both upstream resources inside the ASGI response lifetime."""
+
+    def __init__(self, request: Request, url: str, cfg: dict[str, Any], attachment: bool):
+        super().__init__()
+        base = str(cfg.get("server_url") or cfg.get("base_url") or "").strip()
+        if not _url_matches_origin_base(url, base):
+            raise HTTPException(status_code=502, detail="Invalid playback origin")
+        parsed = urlparse(url)
+        if parsed.username is not None or parsed.netloc.lower() != urlparse(base).netloc.lower():
+            raise HTTPException(status_code=502, detail="Invalid playback origin")
+        query = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k.lower() != "api_key"]
+        self.url = urlunparse(parsed._replace(query=urlencode(query), fragment=""))
+        self.method = request.method
+        self.attachment = attachment
+        self.upstream_headers = {"Accept-Encoding": "identity"}
+        if cfg.get("api_key"):
+            self.upstream_headers["X-Emby-Token"] = str(cfg["api_key"]).strip()
+        if request.headers.get("range"):
+            self.upstream_headers["Range"] = request.headers["range"]
+
+    async def __call__(self, scope, receive, send):
+        started = False
+        try:
+            async with httpx.AsyncClient(follow_redirects=False, timeout=60) as client:
+                async with client.stream(self.method, self.url, headers=self.upstream_headers) as upstream:
+                    if upstream.status_code not in (200, 206, 416):
+                        raise HTTPException(status_code=502, detail="Remote playback unavailable")
+                    headers = {
+                        k: upstream.headers[k]
+                        for k in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
+                        if k in upstream.headers
+                    }
+                    if self.attachment:
+                        headers["Content-Disposition"] = "attachment"
+                    started = True
+                    await StreamingResponse(
+                        upstream.aiter_bytes(), status_code=upstream.status_code, headers=headers,
+                    )(scope, receive, send)
+        except httpx.HTTPError as exc:
+            if started:
+                raise
+            raise HTTPException(status_code=502, detail="Remote playback unavailable") from exc
 
 
 def get_ctx(request: Request) -> AppContext:
@@ -1748,6 +1794,23 @@ def build_v1_router() -> APIRouter:
             return None
         return ctx.auth.authenticate_request(request, enforce_csrf=False)
 
+    def _remote_media_response(ctx, src, file_path, request, attachment) -> Response | None:
+        stream_url = str(src["stream_ref"] or "")
+        if src["provider"] in ("emby", "jellyfin"):
+            if not stream_url or (src["file_path"] and not src["is_strm"] and file_path.is_file()):
+                return None
+            with ctx.db.catalog_db() as conn:
+                lib = conn.execute(
+                    "SELECT config_json, root_path FROM libraries WHERE library_key = ?", (src["library_key"],),
+                ).fetchone()
+            cfg = json.loads(lib["config_json"] or "{}") if lib else {}
+            if lib and not cfg.get("base_url"):
+                cfg["base_url"] = lib["root_path"]
+            return _RemotePlayback(request, stream_url, cfg, attachment)
+        if src["is_strm"] and stream_url.startswith(("http://", "https://")):
+            return RedirectResponse(url=stream_url, status_code=302)
+        return None
+
     @router.get("/media/play/{source_id}")
     @router.head("/media/play/{source_id}", include_in_schema=False)
     def play_media(
@@ -1775,30 +1838,10 @@ def build_v1_router() -> APIRouter:
             raise HTTPException(status_code=404, detail="Media source not found")
         if int(src["is_online"]) == 0:
             raise HTTPException(status_code=404, detail="Media source is currently offline (cold drive unmounted)")
-        # .strm virtual cloud sources: direct 302 redirect to stream_ref (zero server proxying / zero ban risk)
-        if int(src["is_strm"]) == 1 and str(src["stream_ref"] or "").startswith(("http://", "https://")):
-            return RedirectResponse(url=str(src["stream_ref"]), status_code=302)
         file_path = ctx.resolve_local_media_path(src["file_path"]) if str(src["file_path"] or "").strip() else Path("")
-        # Remote Emby/Jellyfin fallback when media volume is not locally mounted on the AVera host
-        if (
-            str(src["provider"] or "") in ("emby", "jellyfin")
-            and (not str(src["file_path"] or "").strip() or not file_path.is_file())
-            and str(src["stream_ref"] or "").startswith(("http://", "https://"))
-        ):
-            stream_url = str(src["stream_ref"])
-            with ctx.db.catalog_db() as cconn:
-                lib = cconn.execute(
-                    "SELECT config_json FROM libraries WHERE library_key = ?",
-                    (src["library_key"],),
-                ).fetchone()
-            cfg = json.loads(lib["config_json"] or "{}") if lib else {}
-            api_key = str(cfg.get("api_key") or "").strip()
-            if api_key:
-                parsed = urlparse(stream_url)
-                qs = dict(parse_qsl(parsed.query, keep_blank_values=True))
-                qs.setdefault("api_key", api_key)
-                stream_url = urlunparse(parsed._replace(query=urlencode(qs)))
-            return RedirectResponse(url=stream_url, status_code=302)
+        remote = _remote_media_response(ctx, src, file_path, request, bool(download or dl))
+        if remote is not None:
+            return remote
         is_cloud = is_library_cloud_mount(ctx.db, str(src["library_key"] or ""))
         cloud_cache = ctx.play_cache if is_cloud else None
         if mode == "remux" and not (download or dl):
@@ -1834,9 +1877,10 @@ def build_v1_router() -> APIRouter:
             raise HTTPException(status_code=404, detail="Media source not found")
         if int(src["is_online"]) == 0:
             raise HTTPException(status_code=404, detail="Media source is currently offline (cold drive unmounted)")
-        if int(src["is_strm"]) == 1 and str(src["stream_ref"] or "").startswith(("http://", "https://")):
-            return RedirectResponse(url=str(src["stream_ref"]), status_code=302)
         file_path = ctx.resolve_local_media_path(src["file_path"]) if str(src["file_path"] or "").strip() else Path("")
+        remote = _remote_media_response(ctx, src, file_path, request, True)
+        if remote is not None:
+            return remote
         is_cloud = is_library_cloud_mount(ctx.db, str(src["library_key"] or ""))
         cloud_cache = ctx.play_cache if is_cloud else None
         return direct_play_response(file_path, request, cloud_cache=cloud_cache, as_attachment=True)

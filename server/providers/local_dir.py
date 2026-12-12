@@ -25,6 +25,7 @@ from server.domains.local_metadata import parse_local_metadata, register_local_c
 from server.media.metadata_common import fingerprint_key
 from server.domains.creators import (
     clean_selfie_filename,
+    CreatorMatchIndex,
     match_creators_for_path,
     parse_sidecar_social_meta,
 )
@@ -350,6 +351,8 @@ class LocalDirProvider:
                 "ok": False,
                 "library_key": library_key,
                 "root_online": False,
+                "truncated": False,
+                "dir_mtimes": {},
                 "mount_status": "unavailable",
                 "scanned": 0,
                 "items_upserted": 0,
@@ -373,6 +376,8 @@ class LocalDirProvider:
                 "ok": True,
                 "library_key": library_key,
                 "root_online": False,
+                "truncated": False,
+                "dir_mtimes": {},
                 "mount_status": "missing_enoent",
                 "scanned": 0,
                 "items_upserted": 0,
@@ -402,6 +407,9 @@ class LocalDirProvider:
 
         # Collect candidate video files (with optional directory mtime diff acceleration & cloud-safe throttling)
         dir_mtimes: dict[str, int] = {}
+        last_file_index: dict[str, int] = {}
+        incomplete_dirs: set[str] = set()
+        truncated = False
         skipped_unchanged_dirs = 0
         skipped_sidecar_files = 0
         video_files: list[Path] = []
@@ -435,6 +443,7 @@ class LocalDirProvider:
                             skipped_sidecar_files += 1
                             continue
                         video_files.append(fp)
+                        last_file_index[norm_dir] = len(video_files)
 
         seen_paths: set[str] = set()
         scanned = 0
@@ -469,6 +478,7 @@ class LocalDirProvider:
                     if not lib_default_ct:
                         lib_default_ct = infer_dir_default_content_type(str(root), str(lrow["name"] or ""))
 
+            creator_index = CreatorMatchIndex(conn)
             known_cloud_sources: dict[str, tuple[int, int, int]] = {}
             if is_cloud_mount:
                 for kr in conn.execute(
@@ -481,10 +491,8 @@ class LocalDirProvider:
                         int(kr["is_online"] or 0),
                     )
 
+        processed = 0
         for file_path in video_files:
-            if is_sidecar_video_file(file_path):
-                skipped_sidecar_files += 1
-                continue
             norm_path = canonical_source_path(file_path)
             rel_path = compute_rel_path(file_path, root)
             # Cloud-mount zero-risk fast path: NEVER open .nfo or stat() already-known files!
@@ -500,17 +508,17 @@ class LocalDirProvider:
                             "UPDATE catalog_sources SET is_online = 1, updated_at = ? WHERE id = ?",
                             (now, src_id),
                         )
-                if effective_limit > 0 and scanned >= effective_limit:
-                    break
+                processed += 1
                 continue
 
+            if effective_limit > 0 and scanned - skipped_existing_cloud >= effective_limit:
+                truncated = True
+                break
+            processed += 1
             if not file_path.is_file():
+                incomplete_dirs.add(canonical_source_path(file_path.parent))
                 continue
             ext = file_path.suffix.lower()
-            if ext not in VIDEO_EXTS:
-                continue
-            if effective_limit > 0 and scanned >= effective_limit:
-                break
 
             is_strm = ext == ".strm"
             oshash = ""
@@ -585,6 +593,7 @@ class LocalDirProvider:
                                 "UPDATE actors SET aliases_json = ?, updated_at = ? WHERE id = ?",
                                 (json.dumps(merged_al, ensure_ascii=False), now, int(arow["id"])),
                             )
+                    creator_index.refresh(conn, sc_name)
             with self.db.catalog_db() as conn:
                 identity, affix_hits = self.affix.parse_with_learned_rules(
                     file_path,
@@ -627,20 +636,22 @@ class LocalDirProvider:
             moved_source_id: int | None = None
             healed_item_id: int | None = None
             healed_ck: str = ""
-            if oshash and not is_cloud_mount and not is_strm:
-                with self.db.catalog_db() as conn:
-                    prev_srcs = []
-                    already_here = conn.execute(
-                        "SELECT id FROM catalog_sources WHERE provider = ? AND external_id = ?",
-                        (source_provider, norm_path),
-                    ).fetchone()
-                    if not already_here:
-                        prev_srcs = conn.execute(
-                            "SELECT cs.id, cs.item_id, cs.file_path, cs.library_key, ci.canonical_key, ci.is_non_standard "
-                            "FROM catalog_sources cs JOIN catalog_items ci ON ci.id = cs.item_id "
-                            "WHERE cs.oshash = ? AND cs.provider = ? ORDER BY cs.id ASC",
-                            (oshash, source_provider),
-                        ).fetchall()
+            with self.db.catalog_db() as conn:
+                existing_source = conn.execute(
+                    "SELECT catalog_sources.id, item_id, ci.canonical_key FROM catalog_sources "
+                    "JOIN catalog_items ci ON ci.id = catalog_sources.item_id "
+                    "WHERE provider = ? AND library_key = ? AND file_path = ? AND external_id = ?",
+                    (source_provider, library_key, norm_path, norm_path),
+                ).fetchone()
+                prev_srcs = []
+                if not existing_source and oshash and not is_cloud_mount and not is_strm:
+                    prev_srcs = conn.execute(
+                        "SELECT cs.id, cs.item_id, cs.file_path, cs.library_key, ci.canonical_key, ci.is_non_standard "
+                        "FROM catalog_sources cs JOIN catalog_items ci ON ci.id = cs.item_id "
+                        "WHERE cs.oshash = ? AND cs.provider = ? ORDER BY cs.id ASC",
+                        (oshash, source_provider),
+                    ).fetchall()
+            if prev_srcs:
                 for ps in prev_srcs:
                     old_fp = str(ps["file_path"] or "")
                     ps_ck = str(ps["canonical_key"] or "")
@@ -743,25 +754,15 @@ class LocalDirProvider:
                 ep_studio = epd["detected_studio"] or ep_studio
 
             offline_cn_studio = resolve_cn_studio_by_code(cn_code) if (cls.content_type in ("cn", "cn_studio") and cn_code) else ""
-            if non_jav_identity:
-                with self.db.catalog_db() as conn:
-                    prior = conn.execute(
-                        "SELECT ci.id, ci.canonical_key FROM catalog_sources cs JOIN catalog_items ci ON ci.id=cs.item_id WHERE cs.provider=? AND cs.external_id=?",
-                        (source_provider, norm_path),
-                    ).fetchone()
-                if prior and prior["canonical_key"] != eff_ck:
-                    if not rekey_local_item(self.db, int(prior["id"]), eff_ck):
-                        eff_ck = prior["canonical_key"]
+            if non_jav_identity and existing_source and existing_source["canonical_key"] != eff_ck:
+                if not rekey_local_item(self.db, int(existing_source["item_id"]), eff_ck):
+                    eff_ck = existing_source["canonical_key"]
             # One file per transaction bounds writer hold time; all filesystem I/O
             # above is complete before acquiring SQLite's writer lock.
             with self.db.catalog_db() as conn:
                 existing_row = conn.execute(
                     "SELECT * FROM catalog_items WHERE canonical_key = ?",
                     (eff_ck,),
-                ).fetchone()
-                existing_source = conn.execute(
-                    "SELECT id FROM catalog_sources WHERE provider = ? AND external_id = ?",
-                    (source_provider, norm_path),
                 ).fetchone()
                 is_new_item = existing_row is None
                 is_new_source = existing_source is None
@@ -789,12 +790,14 @@ class LocalDirProvider:
                 )
                 # Auto-claim known Creators / 网黄 via filename OR parent-folder alias matching!
                 matched_creators = (
-                    match_creators_for_path(conn, file_path, title=str(nfo.get("title") or ugc_clean.get("clean_title") or ""))
+                    match_creators_for_path(conn, file_path, creator_index=creator_index, title=str(nfo.get("title") or ugc_clean.get("clean_title") or ""))
                     if cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip", "comic_3d", "western", "fc2")
                     else []
                 )
                 existing_locks = set(json.loads(existing_row["locked_fields_json"] or "[]")) if existing_row else set()
-                local_actors = register_local_creators(conn, structured, cls.content_type) if not authoritative and not ({"actors", "actors_json"} & existing_locks) else []
+                local_actors = []
+                if not authoritative and not ({"actors", "actors_json"} & existing_locks):
+                    local_actors = register_local_creators(conn, structured, cls.content_type, actor_cache=creator_index)
                 sidecar_actors = (nfo.get("actors") or []) if (has_nfo or social_meta) else []
                 merged_actors = list(dict.fromkeys([*sidecar_actors, *local_actors, *matched_creators]))
                 merged_tags = list(dict.fromkeys([*(nfo.get("tags") or []), *(ugc_clean.get("tags") or [])]))
@@ -846,6 +849,9 @@ class LocalDirProvider:
                     has_metadata=has_meta_flag,
                 )
 
+                for name in sidecar_actors:
+                    if creator_index.lookup(name, set()) is None:
+                        creator_index.refresh(conn, name)
                 seen_paths.add(norm_path)
                 upsert_catalog_source(
                     conn,
@@ -893,6 +899,14 @@ class LocalDirProvider:
                 items_seen.add(item_id)
                 scanned += 1
 
+        # A partially visited directory must remain dirty for the next incremental pass.
+        completed_dir_mtimes = {}
+        for directory, mtime in dir_mtimes.items():
+            if last_file_index.get(directory, 0) <= processed and directory not in incomplete_dirs:
+                completed_dir_mtimes[directory] = mtime
+            elif prev_dir_mtimes and directory in prev_dir_mtimes:
+                completed_dir_mtimes[directory] = prev_dir_mtimes[directory]
+
         # Probe missing paths without holding a SQLite writer across slow mounts.
         marked_offline = 0
         mount_protected = 0
@@ -939,7 +953,8 @@ class LocalDirProvider:
             "new_canonical_keys": new_canonical_keys,
             "non_standard_keys": non_standard_keys,
             "new_entries": new_entries,
-            "dir_mtimes": dir_mtimes,
+            "dir_mtimes": completed_dir_mtimes,
+            "truncated": truncated,
             "skipped_unchanged_dirs": skipped_unchanged_dirs,
             "skipped_sidecar_files": skipped_sidecar_files,
             "skipped_existing_cloud": skipped_existing_cloud,

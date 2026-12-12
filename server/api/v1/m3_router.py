@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from server.api.v1.router import get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
 from server.context import AppContext
-from server.rbac import assert_can_download, assert_can_use_ai, assert_item_allowed, resolve_allowed_library_keys
+from server.rbac import assert_can_download, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
 
 
 class StoryRequest(BaseModel):
@@ -1435,6 +1435,9 @@ def build_m3_router() -> APIRouter:
         start_sec = float((body or {}).get("start_sec") or 0.0)
         duration_sec = int((body or {}).get("duration_sec") or 5)
         source_id = (body or {}).get("source_id")
+        allowed_keys = resolve_allowed_library_keys(ctx, principal)
+        if source_id:
+            assert_source_allowed(ctx, principal, int(source_id))
 
         from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 
@@ -1463,10 +1466,16 @@ def build_m3_router() -> APIRouter:
                     "WHERE item_id = ? AND is_online = 1 ORDER BY id",
                     (int(item_id),),
                 ).fetchall()
+                if allowed_keys is not None:
+                    sources = [s for s in sources if s["library_key"] in allowed_keys]
+                    if not sources:
+                        raise HTTPException(status_code=403, detail="No authorized source")
                 srow = next(
                     (s for s in sources if s["provider"] == "local" and s["file_path"] and not cloud_or_strm(s)),
                     sources[0] if sources else None,
                 )
+        if srow and allowed_keys is not None and srow["library_key"] not in allowed_keys:
+            raise HTTPException(status_code=403, detail="No authorized source")
         if srow and cloud_or_strm(srow):
             raise HTTPException(
                 status_code=400,

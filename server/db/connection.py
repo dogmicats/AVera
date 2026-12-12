@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import shutil
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -12,6 +13,7 @@ from typing import Iterator
 from server.config import SQLITE_BUSY_TIMEOUT_MS
 from server.db.schema import (
     CATALOG_MIGRATIONS,
+    PENDING_KEY_MIGRATIONS,
     CATALOG_SCHEMA_V3_COLUMNS,
     CATALOG_SCHEMA_V4_COLUMNS,
     CATALOG_SCHEMA_V5_COLUMNS,
@@ -63,6 +65,7 @@ class DatabaseManager:
         self.backups_dir = Path(backups_dir)
         self.db_dir.mkdir(parents=True, exist_ok=True)
         self.backups_dir.mkdir(parents=True, exist_ok=True)
+        self._key_migration_lock = threading.Lock()
         self.catalog_path = self.db_dir / "catalog.db"
         self.user_path = self.db_dir / "user.db"
 
@@ -168,8 +171,23 @@ class DatabaseManager:
         if usr_ver >= 6:
             with self.user_db() as uconn:
                 self._ensure_table_columns(uconn, USER_SCHEMA_V6_COLUMNS)
+        with self.catalog_db() as conn:
+            conn.execute(PENDING_KEY_MIGRATIONS)
+        self.replay_key_migrations()
         self.ensure_fts_rowid_aligned()
         return {"catalog_version": cat_ver, "user_version": usr_ver}
+
+    def replay_key_migrations(self) -> None:
+        """Process committed key changes in order, including chains such as A -> B -> C."""
+        from server.db.canonical_merge import migrate_user_canonical_key
+
+        with self._key_migration_lock:
+            with self.catalog_db() as conn:
+                pending = conn.execute("SELECT id, old_key, new_key FROM pending_key_migrations ORDER BY id").fetchall()
+            for row in pending:
+                migrate_user_canonical_key(self, row["old_key"], row["new_key"])
+                with self.catalog_db() as conn:
+                    conn.execute("DELETE FROM pending_key_migrations WHERE id=?", (row["id"],))
 
     def _current_version(self, db_path: Path) -> int:
         if not db_path.exists() or db_path.stat().st_size == 0:

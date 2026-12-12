@@ -12,6 +12,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import sqlite3
 import threading
 import time
 import uuid
@@ -21,6 +22,7 @@ from typing import Any
 from PIL import Image, ImageOps
 
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 
 SLIMMER_STATE_KEY = "media_slimmer_job_state"
 WEBP_MAX_EDGE = 1280
@@ -352,7 +354,7 @@ class MediaSlimmerService:
         t.start()
         return {"ok": True, "accepted": True, "already_running": False, "progress": self.get_progress()}
 
-    def _find_legacy_amane_db(self, explicit: Path | None = None) -> Path | None:
+    def _find_legacy_amane_db(self, explicit: Path | None = None, *, cloud_roots: list[str]) -> Path | None:
         cands: list[Path] = []
         if explicit:
             cands.append(explicit)
@@ -361,7 +363,7 @@ class MediaSlimmerService:
             cands.extend([p / "amane.db", p / "data" / "amane.db", p])
         cands.extend([Path("/legacy/amane-data/amane.db"), Path("/legacy/amane-data/data/amane.db")])
         for c in cands:
-            if c.is_file() and c.suffix.lower() == ".db":
+            if c.suffix.lower() == ".db" and not is_path_on_cloud_mount(c, cloud_roots) and c.is_file():
                 return c
         return None
 
@@ -379,7 +381,8 @@ class MediaSlimmerService:
         self._update(force=True, phase="link_dedup", phase_label="① 正在对齐片库封面与单一最优源剧照（不截断数量）…", percent=8)
         url_to_rel: dict[str, str] = {}
         stem_to_rel: dict[str, str] = {}
-        amane_db = self._find_legacy_amane_db(legacy_amane_db)
+        _, cloud_roots = get_cloud_mount_scope(self.db)
+        amane_db = self._find_legacy_amane_db(legacy_amane_db, cloud_roots=cloud_roots)
         if amane_db is not None:
             try:
                 with open_legacy_ro(amane_db) as lconn:
@@ -395,24 +398,26 @@ class MediaSlimmerService:
         def _norm_abs(p: Path) -> str:
             return str(p).replace("\\", "/").lower()
 
-        def _resolve_if_local_resource(u: str) -> str:
+        def _resolve_if_local_resource(u: str, *, locked: bool = False) -> str:
             nonlocal linked_stills_local
             s = (u or "").strip()
             if not s:
                 return ""
-            if "/api/resources/" in s:
+            if is_path_on_cloud_mount(s, cloud_roots):
+                return s
+            if not locked and "/api/resources/" in s:
                 stem = s.split("/api/resources/")[-1].strip("/").split("?")[0]
                 rel = stem_to_rel.get(stem) or (f"{stem[:2]}/{stem}.jpg" if len(stem) >= 2 else "")
                 if rel:
                     for ext_cand in (Path(rel).with_suffix(".webp"), Path(rel)):
                         cand = res_dir / ext_cand
-                        if cand.is_file():
+                        if not is_path_on_cloud_mount(cand, cloud_roots) and cand.is_file():
                             return str(cand).replace("\\", "/")
-            if s.startswith(("http://", "https://")) and s in url_to_rel:
+            if not locked and s.startswith(("http://", "https://")) and s in url_to_rel:
                 rel = url_to_rel[s]
                 for ext_cand in (Path(rel).with_suffix(".webp"), Path(rel)):
                     cand = res_dir / ext_cand
-                    if cand.is_file():
+                    if not is_path_on_cloud_mount(cand, cloud_roots) and cand.is_file():
                         linked_stills_local += 1
                         return str(cand).replace("\\", "/")
             # Auto-heal any prior interrupted run where `.jpg` was already converted to `.webp` on disk!
@@ -428,61 +433,76 @@ class MediaSlimmerService:
             rows = cconn.execute(
                 "SELECT id, poster_path, fanart_path, extrafanart_json, locked_fields_json FROM catalog_items"
             ).fetchall()
-            for idx, r in enumerate(rows, 1):
-                if idx % 300 == 0:
-                    self._check_cancel()
-                try:
-                    locks = set(json.loads(r["locked_fields_json"] or "[]"))
-                except Exception:
-                    locks = set()
+            avatars = cconn.execute("SELECT id, avatar_path FROM actors WHERE avatar_path != ''").fetchall()
 
-                updates: dict[str, Any] = {}
-                p_cur = str(r["poster_path"] or "").strip()
-                f_cur = str(r["fanart_path"] or "").strip()
-                p_new = _resolve_if_local_resource(p_cur) if ("poster" not in locks) else p_cur
-                f_new = _resolve_if_local_resource(f_cur) if ("fanart" not in locks) else f_cur
-                # Even for locked fields, if a prior run already replaced .jpg -> .webp on disk, heal the extension!
-                if "poster" in locks and p_cur and not p_cur.startswith(("http://", "https://")):
-                    sp = Path(p_cur)
-                    if sp.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp") and not sp.is_file() and sp.with_suffix(".webp").is_file():
-                        p_new = str(sp.with_suffix(".webp")).replace("\\", "/")
-                if "fanart" in locks and f_cur and not f_cur.startswith(("http://", "https://")):
-                    sp = Path(f_cur)
-                    if sp.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp") and not sp.is_file() and sp.with_suffix(".webp").is_file():
-                        f_new = str(sp.with_suffix(".webp")).replace("\\", "/")
-                if p_new and p_new != p_cur:
-                    updates["poster_path"] = p_new
-                if f_new and f_new != f_cur:
-                    updates["fanart_path"] = f_new
+        pending = []
+        for idx, r in enumerate(rows, 1):
+            if idx % 300 == 0:
+                self._check_cancel()
+            try:
+                locks = set(json.loads(r["locked_fields_json"] or "[]"))
+            except Exception:
+                locks = set()
 
-                raw_stills = r["extrafanart_json"] or "[]"
-                best_stills = pick_single_best_stills(raw_stills)
-                resolved_stills = [_resolve_if_local_resource(u) for u in best_stills]
-                resolved_stills = [u for u in resolved_stills if u]
-                new_stills_json = json.dumps(resolved_stills, ensure_ascii=False)
-                if "extrafanart" not in locks and new_stills_json != raw_stills:
-                    updates["extrafanart_json"] = new_stills_json
-                    deduped_items += 1
+            updates: dict[str, Any] = {}
+            p_cur = str(r["poster_path"] or "").strip()
+            f_cur = str(r["fanart_path"] or "").strip()
+            # Locked fields allow extension recovery only, never resource substitution.
+            p_new = _resolve_if_local_resource(p_cur, locked="poster" in locks)
+            f_new = _resolve_if_local_resource(f_cur, locked="fanart" in locks)
+            if p_new and p_new != p_cur:
+                updates["poster_path"] = p_new
+            if f_new and f_new != f_cur:
+                updates["fanart_path"] = f_new
 
-                if updates:
-                    updates["updated_at"] = now
-                    set_sql = ", ".join(f"{k} = ?" for k in updates)
-                    cconn.execute(f"UPDATE catalog_items SET {set_sql} WHERE id = ?", (*updates.values(), int(r["id"])))
+            raw_stills = r["extrafanart_json"] or "[]"
+            best_stills = pick_single_best_stills(raw_stills)
+            resolved_stills = [_resolve_if_local_resource(u) for u in best_stills]
+            resolved_stills = [u for u in resolved_stills if u]
+            new_stills_json = json.dumps(resolved_stills, ensure_ascii=False)
+            if "extrafanart" not in locks and new_stills_json != raw_stills:
+                updates["extrafanart_json"] = new_stills_json
+                deduped_items += 1
 
-                for val in (p_new or p_cur, f_new or f_cur, *resolved_stills):
-                    if val and not val.startswith(("http://", "https://")):
-                        keep_abs_paths.add(_norm_abs(Path(val)))
+            if updates:
+                updates["updated_at"] = now
+                set_sql = ", ".join(f"{k} = ?" for k in updates)
+                # Do not overwrite a concurrent edit or a newly locked field.
+                pending.append((
+                    f"UPDATE catalog_items SET {set_sql} WHERE id=? AND locked_fields_json=? "
+                    "AND poster_path=? AND fanart_path=? AND extrafanart_json=?",
+                    (*updates.values(), r["id"], r["locked_fields_json"], r["poster_path"],
+                     r["fanart_path"], r["extrafanart_json"]),
+                ))
 
-            # Protect & auto-heal ALL actor avatars so Phase 2 NEVER prunes them as orphans!
-            for ar in cconn.execute("SELECT id, avatar_path FROM actors WHERE avatar_path != ''").fetchall():
-                a_cur = str(ar["avatar_path"] or "").strip()
-                a_new = _resolve_if_local_resource(a_cur)
-                if a_new and a_new != a_cur:
-                    cconn.execute("UPDATE actors SET avatar_path = ?, updated_at = ? WHERE id = ?", (a_new, now, int(ar["id"])))
-                final_av = a_new or a_cur
-                if final_av and not final_av.startswith(("http://", "https://")):
-                    keep_abs_paths.add(_norm_abs(Path(final_av)))
+            for val in (p_new or p_cur, f_new or f_cur, *resolved_stills):
+                if val and not val.startswith(("http://", "https://")):
+                    keep_abs_paths.add(_norm_abs(Path(val)))
 
+        # Protect & auto-heal ALL actor avatars so Phase 2 NEVER prunes them as orphans!
+        for idx, ar in enumerate(avatars, 1):
+            if idx % 300 == 0:
+                self._check_cancel()
+            a_cur = str(ar["avatar_path"] or "").strip()
+            a_new = _resolve_if_local_resource(a_cur)
+            if a_new and a_new != a_cur:
+                pending.append((
+                    "UPDATE actors SET avatar_path=?, updated_at=? WHERE id=? AND avatar_path=?",
+                    (a_new, now, ar["id"], ar["avatar_path"]),
+                ))
+            final_av = a_new or a_cur
+            if final_av and not final_av.startswith(("http://", "https://")):
+                keep_abs_paths.add(_norm_abs(Path(final_av)))
+
+        for offset in range(0, len(pending), 200):
+            self._check_cancel()
+            with self.db.catalog_db() as cconn:
+                for sql, params in pending[offset:offset + 200]:
+                    if not cconn.execute(sql, params).rowcount:
+                        # A stale snapshot is unsafe for the following orphan-pruning step.
+                        raise RuntimeError("Media references changed during optimization. Please retry.")
+
+        user_refs = []
         with self.db.user_db() as uconn:
             for tbl, col in (
                 ("meta_override", "cover"),
@@ -491,22 +511,28 @@ class MediaSlimmerService:
                 ("still_embeddings", "still_ref"),
             ):
                 try:
-                    for rr in uconn.execute(f"SELECT {col} FROM {tbl} WHERE {col} != ''").fetchall():
-                        v = str(rr[0] or "").strip()
-                        if v and not v.startswith(("http://", "https://")):
-                            vp = Path(v)
-                            keep_abs_paths.add(_norm_abs(vp))
-                            if vp.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp"):
-                                wp = vp.with_suffix(".webp")
-                                if wp.is_file():
-                                    keep_abs_paths.add(_norm_abs(wp))
-                                    if not vp.is_file():
-                                        try:
-                                            uconn.execute(f"UPDATE {tbl} SET {col} = ? WHERE {col} = ?", (str(wp).replace("\\", "/"), v))
-                                        except Exception:
-                                            pass
-                except Exception:
-                    pass
+                    refs = uconn.execute(f"SELECT {col} FROM {tbl} WHERE {col} != ''").fetchall()
+                except sqlite3.OperationalError:
+                    continue
+                user_refs.extend((tbl, col, str(rr[0]).strip()) for rr in refs)
+
+        rewrites = []
+        for tbl, col, v in user_refs:
+            if not v or v.startswith(("http://", "https://")):
+                continue
+            vp = Path(v)
+            keep_abs_paths.add(_norm_abs(vp))
+            if not is_path_on_cloud_mount(v, cloud_roots) and vp.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp"):
+                wp = vp.with_suffix(".webp")
+                if wp.is_file():
+                    keep_abs_paths.add(_norm_abs(wp))
+                    if not vp.is_file():
+                        rewrites.append((tbl, col, wp.as_posix(), v))
+        for offset in range(0, len(rewrites), 200):
+            self._check_cancel()
+            with self.db.user_db() as uconn:
+                for tbl, col, new_path, old_path in rewrites[offset:offset + 200]:
+                    uconn.execute(f"UPDATE OR IGNORE {tbl} SET {col} = ? WHERE {col} = ?", (new_path, old_path))
 
         # Phase 2: Remove ONLY truly unreferenced orphan / redundant multi-site duplicates in assets/resources
         self._check_cancel()
@@ -521,7 +547,7 @@ class MediaSlimmerService:
         freed_bytes = 0
         kept_files_to_check: list[Path] = []
 
-        if res_dir.is_dir():
+        if not is_path_on_cloud_mount(res_dir, cloud_roots) and res_dir.is_dir():
             dirs_to_prune: list[Path] = []
             stack = [res_dir]
             scanned_res = 0
@@ -533,6 +559,8 @@ class MediaSlimmerService:
                     with os.scandir(cur) as it:
                         for entry in it:
                             try:
+                                if is_path_on_cloud_mount(entry.path, cloud_roots):
+                                    continue
                                 if entry.is_dir(follow_symlinks=False):
                                     stack.append(Path(entry.path))
                                     continue
@@ -570,7 +598,7 @@ class MediaSlimmerService:
         # Also scan AVera's own managed stills/ and posters/ directories (works for ALL users: Emby, Local NFO, Pure AVera!)
         # Strictly NEVER touches user media disks (/media/...); only operates inside self.assets_dir.
         for extra_dir in (stills_dir, posters_dir):
-            if not extra_dir.is_dir():
+            if is_path_on_cloud_mount(extra_dir, cloud_roots) or not extra_dir.is_dir():
                 continue
             dirs_to_prune_ex: list[Path] = []
             stack = [extra_dir]
@@ -582,6 +610,8 @@ class MediaSlimmerService:
                     with os.scandir(cur) as it:
                         for entry in it:
                             try:
+                                if is_path_on_cloud_mount(entry.path, cloud_roots):
+                                    continue
                                 if entry.is_dir(follow_symlinks=False):
                                     stack.append(Path(entry.path))
                                 elif entry.is_file(follow_symlinks=False):
