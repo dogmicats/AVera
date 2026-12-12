@@ -40,7 +40,7 @@ def visible_categories(conn, allowed_library_keys: set[str] | None, hidden_ids: 
 
 
 CORE_SORTS: dict[str, tuple[str, str]] = {
-    "recent": ("m.updated_at", "desc"),
+    "recent": ("m.created_at", "desc"),
     "release": ("m.release_date", "desc"),
     "number": ("m.number", "asc"),
     "score": ("_best_score", "desc"),
@@ -1134,10 +1134,10 @@ class UnifiedQueryBuilder:
 
             def _sort_val(entry: dict[str, Any]) -> Any:
                 r = entry["row"]
-                if sort_key in ("recent", "updated_at"):
+                if sort_key in ("recent", "created_at"):
+                    return str(r["created_at"] or r["updated_at"] or "")
+                if sort_key == "updated_at":
                     return str(r["updated_at"] or "")
-                if sort_key == "created_at":
-                    return str(r["created_at"] or "")
                 if sort_key == "release":
                     return str(r["release_date"] or "")
                 if sort_key == "number":

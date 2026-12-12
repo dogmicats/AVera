@@ -36,6 +36,16 @@ class RulePackPayload(BaseModel):
     pack: dict[str, Any]
 
 
+class ScraperSourcePatchPayload(BaseModel):
+    enabled: bool | None = None
+    domains: list[str] | None = None
+    channel: str | None = None
+
+
+class FieldPriorityPatchPayload(BaseModel):
+    field_priority: dict[str, list[str]]
+
+
 class TriageFixPayload(BaseModel):
     manual_number: str = Field(min_length=2)
     learn_affix: bool = True
@@ -212,13 +222,21 @@ def build_m2_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         src_map = ctx.rule_packs.active.get("sources") or {}
+        snap = ctx.scraper.breaker.snapshot_all()
+        health_by_source = {str(h.get("source_id") or ""): h for h in snap if h.get("source_id")}
         source_meta = [
             {
                 "source_id": sid,
                 "label": str(cfg.get("label") or sid),
                 "tier": int(cfg.get("tier", 0)),
                 "channel": str(cfg.get("channel") or "scraper_proxy"),
-                "enabled": bool(cfg.get("enabled", True)) and bool(cfg.get("domains")),
+                "enabled": bool(cfg.get("enabled", True)),
+                "domains": list(cfg.get("domains") or []),
+                "route_prefixes": list(cfg.get("route_prefixes") or []),
+                "state": str((health_by_source.get(sid) or {}).get("state") or "healthy"),
+                "consecutive_failures": int((health_by_source.get(sid) or {}).get("consecutive_failures") or 0),
+                "cooldown_remaining_sec": int((health_by_source.get(sid) or {}).get("cooldown_remaining_sec") or 0),
+                "last_error": str((health_by_source.get(sid) or {}).get("last_error") or ""),
             }
             for sid, cfg in src_map.items()
         ]
@@ -226,8 +244,64 @@ def build_m2_router() -> APIRouter:
             "rule_pack_version": ctx.rule_packs.active.get("version", ""),
             "configured_sources": list(src_map.keys()),
             "sources_meta": source_meta,
-            "health": ctx.scraper.breaker.snapshot_all(),
+            "health": snap,
+            "health_by_source": health_by_source,
+            "field_priority": dict(ctx.rule_packs.active.get("field_priority") or {}),
         }
+
+    @router.put("/scraper/sources/{source_id}")
+    def scraper_source_update(
+        source_id: str,
+        payload: ScraperSourcePatchPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        import copy
+
+        pack = copy.deepcopy(ctx.rule_packs.active)
+        sources = pack.get("sources") or {}
+        if source_id not in sources:
+            raise HTTPException(status_code=404, detail=f"未知刮削源：{source_id}")
+        entry = dict(sources[source_id])
+        if payload.enabled is not None:
+            entry["enabled"] = bool(payload.enabled)
+        if payload.domains is not None:
+            clean_domains = [
+                str(d).strip().rstrip("/")
+                for d in payload.domains
+                if str(d).strip().startswith(("http://", "https://"))
+            ]
+            entry["domains"] = clean_domains
+        if payload.channel is not None and payload.channel.strip() in ("scraper_proxy", "site_proxy", "local_direct", "ai_proxy"):
+            entry["channel"] = payload.channel.strip()
+        sources[source_id] = entry
+        pack["sources"] = sources
+        try:
+            res = ctx.rule_packs.hot_reload(pack)
+        except RulePackValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "source_id": source_id, "source": entry, "rule_pack": res}
+
+    @router.put("/scraper/field-priority")
+    def scraper_field_priority_update(
+        payload: FieldPriorityPatchPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        import copy
+
+        pack = copy.deepcopy(ctx.rule_packs.active)
+        fp = dict(pack.get("field_priority") or {})
+        for k, chain in payload.field_priority.items():
+            clean = [str(s).strip() for s in (chain or []) if str(s).strip()]
+            if clean:
+                fp[str(k).strip()] = clean
+        pack["field_priority"] = fp
+        try:
+            res = ctx.rule_packs.hot_reload(pack)
+        except RulePackValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "field_priority": fp, "rule_pack": res}
 
     @router.post("/scraper/sources/{source_id}/reset")
     def scraper_source_reset(

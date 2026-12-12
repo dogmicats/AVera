@@ -730,11 +730,21 @@ class GigaOfficialAdapter(BaseScraperAdapter):
                 if r0.status_code in (403, 429, 503):
                     self._check_response(r0)
 
-                # Search both exact code and unpadded variant (e.g. THP-43 & THP-043)
-                candidates = [canonical_key]
-                m_pad = re.match(r"^([A-Za-z]+)-0+(\d+)$", canonical_key)
-                if m_pad:
-                    candidates.append(f"{m_pad.group(1)}-{m_pad.group(2)}")
+                # Search exact code, unpadded variant, hyphenless variant, and 3-digit padded variant
+                candidates: list[str] = [canonical_key]
+                m_parts = re.match(r"^([A-Za-z]+)-(\d+)$", canonical_key)
+                if m_parts:
+                    pfx, num_s = m_parts.group(1), m_parts.group(2)
+                    num_i = int(num_s)
+                    for cand in (
+                        f"{pfx}{num_s}",
+                        f"{pfx}-{num_i}",
+                        f"{pfx}{num_i}",
+                        f"{pfx}-{num_i:03d}",
+                        f"{pfx}{num_i:03d}",
+                    ):
+                        if cand not in candidates:
+                            candidates.append(cand)
 
                 product_id = ""
                 for kw in candidates:

@@ -306,6 +306,60 @@ class AutoIngestPipeline:
             ]
         for r in recent:
             r.pop("stage_results_json", None)
+            sr = r.get("stage_results") or {}
+            st1 = sr.get("stage1") if isinstance(sr, dict) else {}
+            if not isinstance(st1, dict):
+                st1 = {}
+            st_state = str(r.get("state") or "")
+            if st_state in ("pending", "running", "deferred_night", "failed"):
+                outcome = st_state
+            elif st1.get("triage_routed"):
+                outcome = "triage"
+            elif r.get("is_non_standard"):
+                outcome = "non_standard"
+            elif st1.get("scraped") or r.get("has_nfo"):
+                outcome = "scraped"
+            else:
+                outcome = "done"
+            r["outcome"] = outcome
+            r["scrape_error"] = str(st1.get("scrape_error") or r.get("last_error") or "")
+
+        # Attach item_id + library_name + per-library monitor state
+        lib_monitors: list[dict[str, Any]] = []
+        lib_name_map: dict[str, str] = {}
+        ck_id_map: dict[str, int] = {}
+        try:
+            with self.db.catalog_db() as cconn:
+                for lr in cconn.execute(
+                    "SELECT library_key, name, provider, root_path, config_json, last_scan_at FROM libraries ORDER BY id ASC"
+                ).fetchall():
+                    lkey = str(lr["library_key"])
+                    lname = str(lr["name"] or lkey)
+                    lib_name_map[lkey] = lname
+                    lcfg = json.loads(lr["config_json"] or "{}")
+                    is_cloud = is_library_cloud_mount(self.db, lkey)
+                    lib_monitors.append({
+                        "library_key": lkey,
+                        "name": lname,
+                        "provider": str(lr["provider"] or "local"),
+                        "is_cloud_mount": is_cloud,
+                        "auto_scan_interval_sec": 0 if is_cloud else int(lcfg.get("auto_scan_interval_sec", 600)),
+                        "last_scan_at": str(lr["last_scan_at"] or ""),
+                    })
+                cks = [str(r["canonical_key"]) for r in recent if r.get("canonical_key")]
+                if cks:
+                    ph = ",".join("?" * len(cks))
+                    for cr in cconn.execute(
+                        f"SELECT id, canonical_key FROM catalog_items WHERE canonical_key IN ({ph})",
+                        tuple(cks),
+                    ).fetchall():
+                        ck_id_map[str(cr["canonical_key"])] = int(cr["id"])
+        except Exception:
+            pass
+        for r in recent:
+            r["library_name"] = lib_name_map.get(str(r.get("library_key") or ""), str(r.get("library_key") or ""))
+            r["item_id"] = ck_id_map.get(str(r.get("canonical_key") or ""), 0)
+
         return {
             "ok": True,
             "worker_alive": bool(self._worker_thread and self._worker_thread.is_alive()),
@@ -321,6 +375,7 @@ class AutoIngestPipeline:
             },
             "today": self.today_metrics(),
             "recent_jobs": recent,
+            "library_monitors": lib_monitors,
         }
 
     # ------------------------------------------------------------------

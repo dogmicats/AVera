@@ -5413,6 +5413,103 @@
         }
       }
     },
+    "/api/v1/scraper/sources/{source_id}": {
+      "put": {
+        "tags": [
+          "v1-m2-scraper"
+        ],
+        "summary": "Scraper Source Update",
+        "operationId": "scraper_source_update_api_v1_scraper_sources__source_id__put",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Source Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScraperSourcePatchPayload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Scraper Source Update Api V1 Scraper Sources  Source Id  Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/scraper/field-priority": {
+      "put": {
+        "tags": [
+          "v1-m2-scraper"
+        ],
+        "summary": "Scraper Field Priority Update",
+        "operationId": "scraper_field_priority_update_api_v1_scraper_field_priority_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FieldPriorityPatchPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Scraper Field Priority Update Api V1 Scraper Field Priority Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/scraper/sources/{source_id}/reset": {
       "post": {
         "tags": [
@@ -27500,6 +27597,25 @@
         "type": "object",
         "title": "EmbyPreviewViewsPayload"
       },
+      "FieldPriorityPatchPayload": {
+        "properties": {
+          "field_priority": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Field Priority"
+          }
+        },
+        "type": "object",
+        "required": [
+          "field_priority"
+        ],
+        "title": "FieldPriorityPatchPayload"
+      },
       "GroupItemMemberPayload": {
         "properties": {
           "canonical_key": {
@@ -29399,6 +29515,48 @@
           "number"
         ],
         "title": "ScrapeRequest"
+      },
+      "ScraperSourcePatchPayload": {
+        "properties": {
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "domains": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Domains"
+          },
+          "channel": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Channel"
+          }
+        },
+        "type": "object",
+        "title": "ScraperSourcePatchPayload"
       },
       "SelfPasswordPayload": {
         "properties": {

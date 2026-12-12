@@ -3,7 +3,22 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 22:40
+## [0.3.5-m3.5.1] - 2026-12-12 23:02
+
+> 影响前序版本：① 修复搬家向导弹窗滚动时外层 `edge-light` 发光边框横切内容的样式 Bug，完整还原 6 大平台身份迁入引导（Amane-Harmony / 原版 Amane / Emby·Jellyfin 本地混用指引 / 本地 NFO·MDCx·JavSP / Jvedio / JavBoss·Stash·其它）与 4 卡人话对账单（彻底移除裸英文表名）；② 彻底修复刮削源健康把数组下标显示成 `0 1 2 3 4 5 6 7` 的 Bug，并将刮削重构为任天堂式「刮削与自动入库中心」（默认透明入库流水 + 展开 4 项专业配置：17 源启停与熔断复位、镜像池编辑与测速、四阶段自动化与网盘定向通知 Webhook、字段优先级与去噪规则）；③ 修复片库「最近入库」排序严格按首次入库时间（`created_at`），不再被后台维护更新旧片顶掉；④ 补齐 `GigaOfficialAdapter` 去横杠/补零候选搜索，并修复整理落盘界面策略预设键（`actor_hierarchy` / `flat_number`）。
+
+### Upgraded & Fixed (6 身份无痛搬家 + 任天堂式刮削中心 + 入库透明流水 + 网盘定向快扫 + GIGA/排序修复)
+- **数据搬家抽屉样式修复与 6 大生态迁入完整还原 (`apps/web/src/pages/AdminConsolePage.tsx`, `apps/web/src/components/admin/MigrationWizardPanel.tsx`, `apps/web/src/components/admin/MigrationAndCaretakerPanels.tsx`)**:
+  - 外层 `edge-light` 与内层滚动区彻底解耦，修复弹窗滚动边框横切 Bug；
+  - 完整呈现 6 大身份卡（`Amane-Harmony`、`原版 Amane`、`Emby / Jellyfin` 含「本地刮削 + Emby 播片」互补指引、`本地目录 / NFO`、`Jvedio`、`JavBoss / Stash / 其它工具`），对账单收口为 4 卡人话汇总 + 全中文可展开明细。
+- **任天堂式「刮削与自动入库中心」+ 透明入库流水 + 网盘定向通知 (`apps/web/src/components/admin/ScraperCenterPanel.tsx`, `apps/web/src/components/admin/ScraperQualityOrganizerPanels.tsx`, `apps/web/src/api/averaV1.ts`, `server/api/v1/m2_router.py`, `server/ingest/pipeline.py`)**:
+  - `GET /api/v1/ingest/pipeline/status` 补齐 `outcome`（精准区分 `scraped` / `triage` / `non_standard` / `failed`，不再把刮削未命中标成 `done`）、`scrape_error`、`item_id` 与各盘 `library_monitors`；
+  - `GET /api/v1/scraper/sources/health` 返回按源聚合的 `sources_meta` 与 `field_priority`，新增 `PUT /api/v1/scraper/sources/{source_id}` 启停热更新与 `PUT /api/v1/scraper/field-priority`；
+  - 前端默认呈现透明 4 步入库流水、各盘防风控状态与单号试刮，展开「高级刮削配置」提供 17 源启停/熔断复位、镜像池自定义与测速、刮削专用代理、四阶段自动化与网盘 Webhook/子目录秒扫、字段优先级与去噪规则；整理落盘面板新增模板与落盘模式选择器并修正 `actor_hierarchy` / `flat_number` 预设键。
+- **最近入库排序与 GIGA 番号候选增强 (`server/domains/query_builder.py`, `server/scraper/adapters.py`, `server/scraper/field_registry.py`)**:
+  - `CORE_SORTS["recent"]` 改为 `m.created_at DESC` 防止后台维护刷新旧片顶掉刚入库新片；`GigaOfficialAdapter` 增加去横杠与 3 位补零候选（覆盖 `SPSG-06` 等编号），同步补全 `field_registry.py` GIGA 前缀并更新 `packages/api-schema/openapi-v1.json`（534 路径）及 `tests/test_wave123_backend.py`。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-12 22:40)
 
 > 影响前序版本：① 影片详情页「主演」升级为带圆形头像与拍摄年龄（`XX岁`）的可点名片，点进直接跳转演员详情页；下方「同系列作品」标题与「同番号前缀作品 / 同片商作品」彻底解耦；② 修复点击导演后筛选失效返回全库的 Bug；③ 补齐 `/api/user/chapters/{id}` 与 `/api/user/chapters/analyze` 兼容路由，已迁移的 10,166 部 AI 剧情章节立即可见；④ 旧版数据迁移补齐漏搬的 `translations.db`（`translations` 表）、`user_tags` / `metadata_user_tags`、维度与演员 `is_favorite` 及 `img_dims` / `name_pinyin`；⑤ 管理工作台正式移植旧网页打磨好的多平台无痛搬家向导（Amane 断点进度条 + Emby 精准挑库 + Jvedio 上传 + 图库瘦身）与「自动入库与刮削状态」工作卡（放回「片库与清理」主视线内，含集群批量待确认、试刮与镜像测速）。
 

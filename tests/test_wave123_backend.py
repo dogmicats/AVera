@@ -839,4 +839,55 @@ def test_director_facet_actor_age_chapters_compat_and_full_legacy_migration(clie
     assert an["ok"] is True and an["status"] in ("ok", "no_plot")
 
 
+def test_scraper_center_controls_pipeline_outcome_and_recent_sort_by_created_at(client):
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+
+    # 1. GET /api/v1/scraper/sources/health exposes named sources_meta + health_by_source + field_priority
+    h = client.get("/api/v1/scraper/sources/health", headers=admin).json()
+    meta_by_id = {s["source_id"]: s for s in h["sources_meta"]}
+    assert "javbus" in meta_by_id and "giga" in meta_by_id
+    assert meta_by_id["giga"]["label"] and "field_priority" in h
+
+    # 2. PUT /api/v1/scraper/sources/javbus toggles enabled & PUT /api/v1/scraper/field-priority hot-reloads
+    upd = client.put("/api/v1/scraper/sources/javbus", headers=admin, json={"enabled": False}).json()
+    assert upd["ok"] is True and upd["source"]["enabled"] is False
+    h2 = client.get("/api/v1/scraper/sources/health", headers=admin).json()
+    assert next(s for s in h2["sources_meta"] if s["source_id"] == "javbus")["enabled"] is False
+    # Restore enabled=True
+    client.put("/api/v1/scraper/sources/javbus", headers=admin, json={"enabled": True})
+
+    fp = client.put("/api/v1/scraper/field-priority", headers=admin, json={"field_priority": {"title": ["javbus", "javdb"]}}).json()
+    assert fp["ok"] is True and fp["field_priority"]["title"] == ["javbus", "javdb"]
+
+    # 3. Pipeline status surfaces triage outcome accurately (NOT fake 'done') + library_monitors
+    with ctx.db.user_db() as uconn:
+        uconn.execute(
+            "INSERT INTO ingest_pipeline_jobs(canonical_key, library_key, file_path, has_nfo, is_non_standard, "
+            "stage, state, stage_results_json, attempts, last_error, created_at, updated_at, finished_at) "
+            "VALUES('SPSG-06', 'lib-4', '/media/giga/SPSG-06.mp4', 0, 0, 4, 'done', ?, 1, '', '2026-12-12T13:39:39Z', '2026-12-12T13:39:45Z', '2026-12-12T13:39:45Z')",
+            (json.dumps({"stage1": {"scraped": False, "triage_routed": True, "scrape_error": "线上数据源未收录 SPSG-06"}}),),
+        )
+    st = client.get("/api/v1/ingest/pipeline/status", headers=admin).json()
+    assert st["ok"] is True and isinstance(st["library_monitors"], list)
+    job = next(j for j in st["recent_jobs"] if j["canonical_key"] == "SPSG-06")
+    assert job["outcome"] == "triage"
+    assert "SPSG-06" in job["scrape_error"]
+
+    # 4. 'recent' sort orders strictly by created_at DESC (old film updated later must NOT push down newly ingested film!)
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('OLD-001', 'OLD-001', 'Old Film', 'jav', '2026-01-01T00:00:00Z', '2026-12-12T23:59:59Z')"
+        )
+        cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('NEW-002', 'NEW-002', 'Brand New Film', 'jav', '2026-12-12T20:00:00Z', '2026-12-12T20:00:01Z')"
+        )
+    br = client.get("/api/user/browse", params={"sort": "recent", "limit": 5}, headers=admin).json()
+    nums = [it["number"] for it in br["items"]]
+    assert nums.index("NEW-002") < nums.index("OLD-001")
+
+
+
 

@@ -630,8 +630,18 @@ export async function fetchStorageReport(): Promise<Record<string, unknown>> {
   return transport.request('/api/v1/storage');
 }
 
-export async function fetchScraperMirrors(): Promise<Record<string, unknown>> {
+export async function fetchScraperMirrors(): Promise<{ ok?: boolean; pools?: Record<string, string[]>; active?: Record<string, string> }> {
   return transport.request('/api/v1/scraper/mirrors');
+}
+
+export async function updateScraperMirrors(payload: {
+  pools?: Record<string, string[]>;
+  active?: Record<string, string>;
+}): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/scraper/mirrors', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function speedTestScraperMirrors(source = 'all', autoSwitch = true): Promise<Record<string, unknown>> {
@@ -639,6 +649,37 @@ export async function speedTestScraperMirrors(source = 'all', autoSwitch = true)
     method: 'POST',
     body: JSON.stringify({ source, auto_switch: autoSwitch }),
     timeoutMs: 60000,
+  });
+}
+
+export async function updateScraperSourceConfig(
+  sourceId: string,
+  patch: { enabled?: boolean; domains?: string[]; channel?: string },
+): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/scraper/sources/${encodeURIComponent(sourceId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function updateScraperFieldPriority(
+  fieldPriority: Record<string, string[]>,
+): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/scraper/field-priority', {
+    method: 'PUT',
+    body: JSON.stringify({ field_priority: fieldPriority }),
+  });
+}
+
+export async function rollbackScraperRules(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/scraper/rules/rollback', { method: 'POST' });
+}
+
+export async function notifyLibrarySubpath(libraryKey: string, subpath = ''): Promise<Record<string, unknown>> {
+  const qs = subpath.trim() ? `?subpath=${encodeURIComponent(subpath.trim())}` : '';
+  return transport.request(`/api/v1/libraries/${encodeURIComponent(libraryKey)}/notify${qs}`, {
+    method: 'POST',
+    timeoutMs: 120000,
   });
 }
 

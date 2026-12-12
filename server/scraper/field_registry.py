@@ -45,7 +45,7 @@ class FieldRegistry:
             FieldSpec(
                 "giga_tags",
                 2,
-                route_prefixes=("GIGA", "GHKO", "GHPM", "GHTK", "GINE", "GIRO", "GRED", "GSAD", "GTJ", "GVRD", "ZMAR"),
+                route_prefixes=("GIGA", "THP", "GIGP", "SPSG", "GRET", "GHKR", "GHKO", "GHKP", "GHPM", "GHTK", "GINE", "GIRO", "GRED", "GSAD", "GTJ", "GVRD", "ZMAR", "TBSS", "ZEAA", "TBB"),
                 description="GIGA 官网细粒度标签（仅按厂牌前缀触发）",
             ),
             FieldSpec("trailer_urls", 2, description="多源预告片流地址（默认隐藏开关控制）"),

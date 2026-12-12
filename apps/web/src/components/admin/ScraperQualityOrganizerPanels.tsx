@@ -63,7 +63,7 @@ import {
   type TriageInboxItem,
 } from '@/api/averaV1';
 import { CategorySourceConfigPanel } from '@/components/admin/CategorySourceConfigPanel';
-import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
+import { ScraperCenterPanel } from '@/components/admin/ScraperCenterPanel';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
 import { EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
@@ -104,363 +104,6 @@ export const AdvancedFold: React.FC<{
 /* =========================================================================
  * 自动入库与刮削状态工作卡（放在「片库与清理」主视线内：一眼看进度，点开即用）
  * ========================================================================= */
-const ScraperAutomationCard: React.FC<{
-  inboxItems: TriageInboxItem[];
-  refetchInbox: () => Promise<unknown>;
-}> = ({ inboxItems, refetchInbox }) => {
-  const { pushToast } = useApp();
-  const [subPanel, setSubPanel] = useState<'none' | 'triage' | 'scrape' | 'slim'>(() =>
-    inboxItems.length > 0 ? 'triage' : 'none',
-  );
-  const { data: pipeStatus, refetch: refetchPipe } = useQuery({
-    queryKey: ['v1-ingest-pipeline-status'],
-    queryFn: () => fetchIngestPipelineStatus(12),
-    refetchInterval: 10000,
-  });
-  const { data: health, refetch: refetchHealth } = useQuery({
-    queryKey: ['v1-scraper-health'],
-    queryFn: fetchScraperSourcesHealth,
-    enabled: subPanel === 'scrape',
-  });
-  const { data: clusterRes, refetch: refetchClusters } = useQuery({
-    queryKey: ['v1-triage-clusters'],
-    queryFn: fetchTriageClusters,
-    enabled: subPanel === 'triage' && inboxItems.length > 0,
-  });
-
-  const [selectedTriageIds, setSelectedTriageIds] = useState<number[]>([]);
-  const [triageBusy, setTriageBusy] = useState(false);
-  const [fixDrafts, setFixDrafts] = useState<Record<number, string>>({});
-  const [manualNum, setManualNum] = useState('');
-  const [scrapeRes, setScrapeRes] = useState<string>('');
-  const [scrapeBusy, setScrapeBusy] = useState(false);
-  const [mirrorMsg, setMirrorMsg] = useState<string>('');
-  const [mirrorBusy, setMirrorBusy] = useState(false);
-
-  const counts = ((pipeStatus?.counts || pipeStatus?.summary || {}) as Record<string, number>);
-  const queuedN = Number(counts.queued ?? counts.pending ?? 0);
-  const runningN = Number(counts.running ?? 0);
-  const doneN = Number(counts.done ?? counts.completed ?? 0);
-  const failedN = Number(counts.failed ?? counts.error ?? 0);
-  const recentJobs = Array.isArray(pipeStatus?.recent) ? (pipeStatus.recent as Array<Record<string, unknown>>) : [];
-  const clusters = clusterRes?.clusters || [];
-  const healthList = Object.entries((health?.health as Record<string, Record<string, unknown>>) || {});
-
-  const visibleInbox = inboxItems.slice(0, 50);
-  const allVisSelected = visibleInbox.length > 0 && visibleInbox.every((i) => selectedTriageIds.includes(i.id));
-
-  const runBatchTriage = async (action: 'ignore' | 'non_standard' | 'retry' | 'purge_sidecars') => {
-    if (action !== 'purge_sidecars' && selectedTriageIds.length === 0) {
-      pushToast('请先勾选至少 1 条待确认记录', 'info');
-      return;
-    }
-    setTriageBusy(true);
-    try {
-      const res = await batchTriageAction(selectedTriageIds, action);
-      const affected = Number((res as { affected?: number; updated?: number; purged?: number }).affected ?? (res as { purged?: number }).purged ?? selectedTriageIds.length);
-      pushToast(
-        action === 'purge_sidecars'
-          ? `已清理 ${affected} 条误扫花絮/非正片`
-          : action === 'retry'
-            ? `已重新提交 ${affected} 条刮削`
-            : action === 'non_standard'
-              ? `已将 ${affected} 条标为私藏非标影片`
-              : `已忽略 ${affected} 条`,
-        'accent',
-      );
-      setSelectedTriageIds([]);
-      await Promise.all([refetchInbox(), refetchClusters(), refetchPipe()]);
-    } catch (e) {
-      pushToast(e instanceof Error ? e.message : '批量处理失败', 'danger');
-    } finally {
-      setTriageBusy(false);
-    }
-  };
-
-  return (
-    <section className="glass-card p-5 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2 text-sm font-bold text-white">
-            <span className={`w-2 h-2 rounded-full ${runningN > 0 ? 'bg-[var(--ink)] animate-pulse' : 'bg-emerald-400'}`} />
-            自动入库与刮削状态
-            <span className="px-2 py-0.5 rounded-full text-[11px] bg-white/[0.06] text-[var(--text-dim)] font-normal tabular-nums">
-              {runningN > 0 ? `进行中 ${runningN} · 排队 ${queuedN}` : queuedN > 0 ? `排队 ${queuedN}` : '后台待命'}
-              {doneN > 0 ? ` · 已完成 ${doneN}` : ''}
-              {failedN > 0 ? ` · 失败 ${failedN}` : ''}
-            </span>
-          </div>
-          {recentJobs.length > 0 ? (
-            <div className="text-[11px] text-[var(--text-faint)] truncate max-w-2xl">
-              最近动态：{String(recentJobs[0].canonical_key || recentJobs[0].stage || '')}（{String(recentJobs[0].status || '')}）
-            </div>
-          ) : null}
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <GlassCapsule
-            size="sm"
-            active={subPanel === 'triage'}
-            onClick={() => setSubPanel((v) => (v === 'triage' ? 'none' : 'triage'))}
-          >
-            <Inbox className="w-3.5 h-3.5 text-amber-300" />
-            待确认收件箱 {inboxItems.length > 0 ? `(${inboxItems.length})` : ''}
-          </GlassCapsule>
-          <GlassCapsule
-            size="sm"
-            active={subPanel === 'scrape'}
-            onClick={() => setSubPanel((v) => (v === 'scrape' ? 'none' : 'scrape'))}
-          >
-            <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 试刮与镜像测速
-          </GlassCapsule>
-          <GlassCapsule
-            size="sm"
-            active={subPanel === 'slim'}
-            onClick={() => setSubPanel((v) => (v === 'slim' ? 'none' : 'slim'))}
-          >
-            <HardDrive className="w-3.5 h-3.5" /> 图库瘦身
-          </GlassCapsule>
-          <GlassCapsule size="sm" onClick={() => { void refetchPipe(); void refetchInbox(); }}>
-            <RefreshCw className="w-3.5 h-3.5" />
-          </GlassCapsule>
-        </div>
-      </div>
-
-      {/* 子面板 1：批量待确认收件箱（集群折叠 + 批量处理 + 清理花絮） */}
-      {subPanel === 'triage' ? (
-        <div className="pt-3 border-t border-[var(--stroke)] space-y-3 text-xs">
-          {inboxItems.length === 0 ? (
-            <div className="py-4 text-center text-[var(--text-dim)]">
-              当前没有待确认的文件，全部影片均已自动识别归档。
-            </div>
-          ) : (
-            <>
-              {clusters.length > 0 ? (
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-[11px] text-[var(--text-faint)]">同类扎堆快捷处理：</span>
-                  {clusters.slice(0, 6).map((c) => (
-                    <div
-                      key={`${c.cluster_type}-${c.cluster_key}`}
-                      className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-400/25 text-[11px]"
-                    >
-                      <span className="text-amber-200 font-medium truncate max-w-[180px]">
-                        {c.cluster_key} ({c.count})
-                      </span>
-                      <button
-                        type="button"
-                        disabled={triageBusy}
-                        onClick={async () => {
-                          setTriageBusy(true);
-                          try {
-                            await resolveTriageCluster({
-                              cluster_type: c.cluster_type === 'prefix' ? 'prefix' : 'folder',
-                              cluster_key: c.cluster_key,
-                              action: 'ignore',
-                              triage_ids: c.triage_ids,
-                            });
-                            pushToast(`已批量忽略「${c.cluster_key}」(${c.count} 条)`, 'accent');
-                            await Promise.all([refetchInbox(), refetchClusters()]);
-                          } finally {
-                            setTriageBusy(false);
-                          }
-                        }}
-                        className="text-[var(--text-dim)] hover:text-white cursor-pointer"
-                      >
-                        整组忽略
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-
-              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-white/[0.03] border border-[var(--stroke)]">
-                <div className="flex flex-wrap items-center gap-2">
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer text-white">
-                    <input
-                      type="checkbox"
-                      checked={allVisSelected}
-                      onChange={() =>
-                        setSelectedTriageIds(allVisSelected ? [] : visibleInbox.map((i) => i.id))
-                      }
-                      className="accent-[var(--accent)]"
-                    />
-                    全选本批 ({visibleInbox.length})
-                  </label>
-                  <GlassCapsule size="sm" disabled={triageBusy} onClick={() => void runBatchTriage('purge_sidecars')}>
-                    清理误扫花絮
-                  </GlassCapsule>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <GlassCapsule size="sm" disabled={triageBusy || selectedTriageIds.length === 0} onClick={() => void runBatchTriage('retry')}>
-                    批量重刮 ({selectedTriageIds.length})
-                  </GlassCapsule>
-                  <GlassCapsule size="sm" disabled={triageBusy || selectedTriageIds.length === 0} onClick={() => void runBatchTriage('non_standard')}>
-                    批量标为私藏
-                  </GlassCapsule>
-                  <GlassCapsule size="sm" disabled={triageBusy || selectedTriageIds.length === 0} onClick={() => void runBatchTriage('ignore')}>
-                    批量忽略
-                  </GlassCapsule>
-                </div>
-              </div>
-
-              <div className="space-y-2 max-h-[360px] overflow-y-auto pr-1">
-                {visibleInbox.map((it) => {
-                  const checked = selectedTriageIds.includes(it.id);
-                  return (
-                    <div
-                      key={it.id}
-                      className="p-3 rounded-xl bg-black/30 border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2"
-                    >
-                      <label className="flex items-start gap-2.5 min-w-0 flex-1 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() =>
-                            setSelectedTriageIds((prev) =>
-                              prev.includes(it.id) ? prev.filter((x) => x !== it.id) : [...prev, it.id],
-                            )
-                          }
-                          className="mt-1 accent-[var(--accent)] shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <div className="font-mono text-white truncate">{it.file_path}</div>
-                          {it.fix_hint ? <div className="text-[11px] text-[var(--text-dim)] mt-0.5">{it.fix_hint}</div> : null}
-                        </div>
-                      </label>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <input
-                          value={fixDrafts[it.id] ?? it.guessed_number ?? ''}
-                          onChange={(e) => setFixDrafts((p) => ({ ...p, [it.id]: e.target.value }))}
-                          placeholder="正确番号"
-                          className="px-2.5 py-1 rounded-lg bg-white/[0.07] border border-[var(--stroke)] text-white w-32"
-                        />
-                        <PrimaryCta
-                          size="sm"
-                          onClick={async () => {
-                            const num = (fixDrafts[it.id] ?? it.guessed_number ?? '').trim();
-                            if (!num) return;
-                            await fixTriageItem(it.id, num, true);
-                            pushToast(`已纠正为 ${num} 并重刮`, 'accent');
-                            await refetchInbox();
-                          }}
-                        >
-                          纠偏
-                        </PrimaryCta>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </>
-          )}
-        </div>
-      ) : null}
-
-      {/* 子面板 2：单号试刮、镜像池一键测速切源、刮削源健康 */}
-      {subPanel === 'scrape' ? (
-        <div className="pt-3 border-t border-[var(--stroke)] space-y-3 text-xs">
-          <div className="flex flex-wrap gap-2">
-            <input
-              value={manualNum}
-              onChange={(e) => setManualNum(e.target.value)}
-              placeholder="输入番号试刮（如 MIDA-649，不写库）"
-              className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-            />
-            <PrimaryCta
-              size="sm"
-              disabled={!manualNum.trim() || scrapeBusy}
-              onClick={async () => {
-                setScrapeBusy(true);
-                setScrapeRes('试刮中…');
-                try {
-                  const r = await runManualScrape({ number: manualNum.trim(), use_cache: true, persist: false });
-                  const merged = (r.merged || r) as Record<string, unknown>;
-                  const title = String(merged.title || '未命中标题');
-                  const studio = String(merged.studio || '');
-                  setScrapeRes(`命中：${title}${studio ? ` · ${studio}` : ''}`);
-                } catch (e) {
-                  setScrapeRes(e instanceof Error ? e.message : '试刮未命中');
-                } finally {
-                  setScrapeBusy(false);
-                }
-              }}
-            >
-              <Sparkles className="w-3.5 h-3.5" /> {scrapeBusy ? '试刮中…' : '立即试刮'}
-            </PrimaryCta>
-            <GlassCapsule
-              size="sm"
-              disabled={mirrorBusy}
-              onClick={async () => {
-                setMirrorBusy(true);
-                setMirrorMsg('测速中…');
-                try {
-                  const r = await speedTestScraperMirrors('all', true);
-                  const active = (r.active || {}) as Record<string, string>;
-                  const summary = Object.entries(active).map(([k, v]) => `${k} → ${v}`).join(' · ');
-                  setMirrorMsg(summary ? `已自动切换最快镜像：${summary}` : '镜像测速完成');
-                  pushToast('镜像池测速与切源已完成', 'accent');
-                } catch (e) {
-                  setMirrorMsg(e instanceof Error ? e.message : '测速失败');
-                } finally {
-                  setMirrorBusy(false);
-                }
-              }}
-            >
-              {mirrorBusy ? '测速中…' : '⚡ 镜像池一键测速切源'}
-            </GlassCapsule>
-          </div>
-          {scrapeRes ? <div className="text-[var(--ink)]">{scrapeRes}</div> : null}
-          {mirrorMsg ? <div className="text-emerald-300">{mirrorMsg}</div> : null}
-          {healthList.length > 0 ? (
-            <div className="flex flex-wrap gap-2 pt-1">
-              {healthList.map(([sid, st]) => {
-                const stateStr = String(st.state || 'healthy');
-                const ok = stateStr === 'healthy' || stateStr === 'closed' || stateStr === 'ok';
-                return (
-                  <div
-                    key={sid}
-                    className="px-3 py-1.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center gap-2"
-                  >
-                    <span className={`w-1.5 h-1.5 rounded-full ${ok ? 'bg-emerald-400' : 'bg-amber-400'}`} />
-                    <span className="text-white">{sid}</span>
-                    <span className="text-[var(--text-faint)]">{ok ? '正常' : stateStr}</span>
-                    {!ok ? (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await resetScraperSource(sid);
-                          pushToast(`已复位 ${sid}`, 'accent');
-                          await refetchHealth();
-                        }}
-                        className="text-[var(--ink)] hover:underline cursor-pointer"
-                      >
-                        复位
-                      </button>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
-      {/* 子面板 3：图库无损瘦身 */}
-      {subPanel === 'slim' ? (
-        <div className="pt-3 border-t border-[var(--stroke)]">
-          <MediaSlimmerCard />
-        </div>
-      ) : null}
-    </section>
-  );
-};
-
-/* =========================================================================
- * 片库与清理（第一性原理重构）：
- * 1. 按大类归口添加文件夹
- * 2. 自动入库与刮削状态（进度条 + 批量待确认收件箱 + 试刮与镜像测速 + 图库瘦身）
- * 3. 智能洗版与安全回收站
- * 4. 底部折叠专家区：本地整理 / 自动化调度 / 桌面 SMB 路径映射 / 文件名清洗规则
- * ========================================================================= */
 export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = ({ onOpenMigration }) => {
   const { pushToast } = useApp();
   const [showProtected, setShowProtected] = useState(false);
@@ -485,6 +128,8 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
   const [batchBusy, setBatchBusy] = useState(false);
 
   const [orgLib, setOrgLib] = useState('');
+  const [orgPreset, setOrgPreset] = useState<'actor_hierarchy' | 'flat_number'>('actor_hierarchy');
+  const [orgMode, setOrgMode] = useState<'hardlink' | 'move' | 'copy'>('hardlink');
   const [orgBusy, setOrgBusy] = useState(false);
   const [orgPreview, setOrgPreview] = useState<{
     can_execute?: boolean;
@@ -611,7 +256,7 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
       />
 
       {/* 2. 自动入库与刮削状态（进度一眼看清 + 批量待确认 + 试刮/测速 + 图库瘦身） */}
-      <ScraperAutomationCard inboxItems={inboxItems} refetchInbox={refetchInbox} />
+      <ScraperCenterPanel libs={libs} inboxItems={inboxItems} refetchInbox={refetchInbox} />
 
       {/* 3. 智能洗版与同卷安全回收站（分组筛选 + 批量多选 + 导出清单） */}
       <section className="glass-card p-6 space-y-4">
@@ -989,11 +634,11 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
         </div>
       </section>
 
-      {/* 3. 本地文件整理（默认保守折叠，先预览再执行，随时撤销） */}
+      {/* 3. 本地文件更名与规范落盘（可选 · 先预览改前→改后清单再执行，随时整批撤销） */}
       <AdvancedFold
-        title="本地文件规范整理（可选 · 默认关闭保护原盘）"
-        subtitle="按「演员/番号」目录规整命名；执行前强制干跑预览改动清单，执行后可整批一键撤销"
-        badge={ledger.length > 0 ? `${ledger.length} 条可撤销记录` : '已保护关闭'}
+        title="本地文件更名与规范落盘（可选 · 默认保护原盘）"
+        subtitle="支持按「演员/番号」或「番号」自动更名落盘（强制保留 -UC/-C/-4K/-CD1 防覆盖，伴生字幕同步搬家，执行后可一键整批撤销）"
+        badge={ledger.length > 0 ? `${ledger.length} 批可撤销` : '先预览再落盘'}
       >
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <select
@@ -1003,10 +648,38 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
           >
             {libs.map((l) => (
               <option key={l.library_key} value={l.library_key} className="bg-[#161215]">
-                {l.name}
+                {l.name} {l.mount_read_only ? '(容器只读)' : l.is_cloud_mount ? '(网盘跳过)' : ''}
               </option>
             ))}
           </select>
+          <select
+            value={orgPreset}
+            onChange={(e) => setOrgPreset(e.target.value as 'actor_hierarchy' | 'flat_number')}
+            className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+          >
+            <option value="actor_hierarchy" className="bg-[#161215]">模板：演员/番号/番号-版本-分集</option>
+            <option value="flat_number" className="bg-[#161215]">模板：番号/番号-版本-分集</option>
+          </select>
+          <select
+            value={orgMode}
+            onChange={(e) => setOrgMode(e.target.value as 'hardlink' | 'move' | 'copy')}
+            className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+          >
+            <option value="hardlink" className="bg-[#161215]">模式：同盘硬链（保种零额外占空间）</option>
+            <option value="move" className="bg-[#161215]">模式：直接移动更名</option>
+            <option value="copy" className="bg-[#161215]">模式：复制一份</option>
+          </select>
+          {orgLib ? (
+            <GlassCapsule
+              size="sm"
+              onClick={async () => {
+                await saveOrganizerPolicy(orgLib, { enabled: true, preset: orgPreset, mode: orgMode });
+                pushToast('已保存并启用该目录的更名落盘策略（刮削完成后也可自动整理）', 'accent');
+              }}
+            >
+              启用整理策略
+            </GlassCapsule>
+          ) : null}
           <GlassCapsule
             size="sm"
             disabled={!orgLib || orgBusy}
@@ -1046,17 +719,6 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
             >
               <Wrench className="w-3.5 h-3.5" /> 第 2 步：确认执行整理
             </PrimaryCta>
-          ) : null}
-          {orgLib ? (
-            <GlassCapsule
-              size="sm"
-              onClick={async () => {
-                await saveOrganizerPolicy(orgLib, { enabled: true, preset: 'actor_number', mode: 'hardlink' });
-                pushToast('已启用安全硬链整理策略（不破坏原盘保种）', 'accent');
-              }}
-            >
-              启用安全硬链策略
-            </GlassCapsule>
           ) : null}
         </div>
 
@@ -1397,56 +1059,6 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
             保存发现配置
           </PrimaryCta>
         </div>
-      </div>
-
-      <div className="pt-3 border-t border-[var(--stroke)] space-y-3">
-        <div className="flex items-center justify-between">
-          <span className="font-semibold text-white flex items-center gap-1.5">
-            <ShieldCheck className="w-3.5 h-3.5 text-[var(--ink)]" /> 刮削源健康与单号试刮
-          </span>
-          <GlassCapsule size="sm" onClick={() => void refetchHealth()}>刷新状态</GlassCapsule>
-        </div>
-        <div className="flex gap-2">
-          <input value={manualNum} onChange={(e) => setManualNum(e.target.value)} placeholder="输入番号试刮（不写库）" className="flex-1 px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-          <GlassCapsule
-            size="sm"
-            disabled={!manualNum.trim()}
-            onClick={async () => {
-              setScrapeMsg('试刮中…');
-              try {
-                const r = await runManualScrape({ number: manualNum.trim(), use_cache: true, persist: false });
-                const title = String((r.merged as Record<string, unknown>)?.title || r.title || '完成');
-                setScrapeMsg(`命中：${title}`);
-              } catch (e) {
-                setScrapeMsg(e instanceof Error ? e.message : '未命中');
-              }
-            }}
-          >
-            <Sparkles className="w-3 h-3" /> 试刮
-          </GlassCapsule>
-        </div>
-        {scrapeMsg ? <div className="text-[var(--ink)]">{scrapeMsg}</div> : null}
-        {healthList.length > 0 ? (
-          <div className="flex flex-wrap gap-2">
-            {healthList.map(([sid, st]) => (
-              <div key={sid} className="px-3 py-1.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center gap-2">
-                <span className="text-white">{sid}</span>
-                <span className="text-[var(--text-faint)]">{String(st.state || 'ok')}</span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await resetScraperSource(sid);
-                    pushToast(`已复位 ${sid}`, 'accent');
-                    await refetchHealth();
-                  }}
-                  className="text-[var(--ink)] hover:underline cursor-pointer"
-                >
-                  复位
-                </button>
-              </div>
-            ))}
-          </div>
-        ) : null}
       </div>
     </div>
   );

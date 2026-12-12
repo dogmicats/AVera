@@ -1,0 +1,1126 @@
+import React, { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import {
+  CheckCircle2,
+  ClipboardCopy,
+  Cloud,
+  ExternalLink,
+  FolderSync,
+  Globe,
+  HardDrive,
+  Inbox,
+  RefreshCw,
+  RotateCcw,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Webhook,
+  Zap,
+} from 'lucide-react';
+import {
+  batchTriageAction,
+  createAffixRule,
+  deleteAffixRule,
+  fetchAffixRules,
+  fetchIngestPipelineConfig,
+  fetchIngestPipelineStatus,
+  fetchProxies,
+  fetchScraperMirrors,
+  fetchScraperSourcesHealth,
+  fetchTriageClusters,
+  fixTriageItem,
+  notifyLibrarySubpath,
+  resetScraperSource,
+  resolveTriageCluster,
+  rollbackScraperRules,
+  runManualScrape,
+  saveProxies,
+  speedTestScraperMirrors,
+  testProxyChannel,
+  updateIngestPipelineConfig,
+  updateScraperFieldPriority,
+  updateScraperMirrors,
+  updateScraperSourceConfig,
+  type AveraLibrary,
+  type TriageInboxItem,
+} from '@/api/averaV1';
+import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
+import { useApp } from '@/state/appStore';
+import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
+
+interface SourceMetaEntry {
+  source_id: string;
+  label: string;
+  tier: number;
+  channel: string;
+  enabled: boolean;
+  domains: string[];
+  state: string;
+  consecutive_failures: number;
+  cooldown_remaining_sec: number;
+  last_error: string;
+}
+
+interface RecentPipelineJob {
+  canonical_key: string;
+  library_key: string;
+  library_name?: string;
+  item_id?: number;
+  file_path?: string;
+  stage: number;
+  state: string;
+  outcome?: string;
+  scrape_error?: string;
+  has_nfo?: boolean;
+  updated_at?: string;
+  stage_results?: Record<string, Record<string, unknown>>;
+}
+
+interface LibraryMonitorEntry {
+  library_key: string;
+  name: string;
+  provider: string;
+  is_cloud_mount: boolean;
+  auto_scan_interval_sec: number;
+  last_scan_at: string;
+}
+
+const SOURCE_STATE_LABEL: Record<string, { text: string; dot: string; textCls: string }> = {
+  healthy: { text: '正常', dot: 'bg-emerald-400', textCls: 'text-emerald-300' },
+  closed: { text: '正常', dot: 'bg-emerald-400', textCls: 'text-emerald-300' },
+  ok: { text: '正常', dot: 'bg-emerald-400', textCls: 'text-emerald-300' },
+  degraded: { text: '降级重试', dot: 'bg-amber-400', textCls: 'text-amber-300' },
+  tripped: { text: '熔断冷却', dot: 'bg-rose-400', textCls: 'text-rose-300' },
+  open: { text: '熔断冷却', dot: 'bg-rose-400', textCls: 'text-rose-300' },
+};
+
+const OUTCOME_BADGE: Record<string, { label: string; cls: string }> = {
+  scraped: { label: '刮削完成', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/30' },
+  done: { label: '已处理', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/30' },
+  triage: { label: '未命中 · 待确认', cls: 'bg-amber-500/15 text-amber-200 border-amber-400/35' },
+  non_standard: { label: '私藏非标', cls: 'bg-sky-500/15 text-sky-200 border-sky-400/30' },
+  failed: { label: '处理失败', cls: 'bg-rose-500/15 text-rose-300 border-rose-400/35' },
+  running: { label: '处理中…', cls: 'bg-[rgba(var(--accent-rgb),0.22)] text-[var(--ink)] border-[var(--ink)]' },
+  pending: { label: '排队等待', cls: 'bg-white/10 text-[var(--text-dim)] border-white/15' },
+  deferred_night: { label: '待夜间窗口', cls: 'bg-indigo-500/15 text-indigo-200 border-indigo-400/30' },
+};
+
+const FIELD_LABELS: Record<string, string> = {
+  title: '影片标题',
+  plot: '剧情简介',
+  actors: '主演名单',
+  poster_url: '竖版海报',
+  fanart_url: '横版封面',
+  extrafanart: '预览剧照',
+  tags: '影片标签',
+  studio: '制作片商',
+};
+
+const MIRROR_LABELS: Record<string, string> = {
+  javbus: 'JavBus 镜像池',
+  javdb: 'JavDB 镜像池',
+  avsubtitles: '字幕源镜像',
+  gfriends: 'Gfriends 演员头像库',
+};
+
+function fmtShortTime(iso: string): string {
+  if (!iso) return '尚未扫描';
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso.slice(0, 16);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch {
+    return iso.slice(0, 16);
+  }
+}
+
+export const ScraperCenterPanel: React.FC<{
+  libs: AveraLibrary[];
+  inboxItems: TriageInboxItem[];
+  refetchInbox: () => Promise<unknown>;
+}> = ({ libs, inboxItems, refetchInbox }) => {
+  const navigate = useNavigate();
+  const { pushToast } = useApp();
+
+  // 第 1 层（默认开箱即用）：流水线透明追踪 / 待确认批量处理 / 高级刮削配置 / 图库瘦身
+  const [activeTab, setActiveTab] = useState<'none' | 'timeline' | 'triage' | 'pro' | 'slim'>(() =>
+    inboxItems.length > 0 ? 'timeline' : 'none',
+  );
+  const [proTab, setProTab] = useState<'sources' | 'mirrors' | 'automation' | 'fields'>('sources');
+
+  const { data: pipeStatus, refetch: refetchPipe } = useQuery({
+    queryKey: ['v1-ingest-pipeline-status'],
+    queryFn: () => fetchIngestPipelineStatus(16),
+    refetchInterval: 10000,
+  });
+  const { data: healthData, refetch: refetchHealth } = useQuery({
+    queryKey: ['v1-scraper-health'],
+    queryFn: fetchScraperSourcesHealth,
+    enabled: activeTab === 'pro',
+  });
+  const { data: mirrorsData, refetch: refetchMirrors } = useQuery({
+    queryKey: ['v1-scraper-mirrors'],
+    queryFn: fetchScraperMirrors,
+    enabled: activeTab === 'pro' && proTab === 'mirrors',
+  });
+  const { data: proxiesData, refetch: refetchProxies } = useQuery({
+    queryKey: ['v1-proxies'],
+    queryFn: fetchProxies,
+    enabled: activeTab === 'pro' && proTab === 'mirrors',
+  });
+  const { data: pipeCfg, refetch: refetchPipeCfg } = useQuery({
+    queryKey: ['v1-ingest-pipeline-cfg'],
+    queryFn: fetchIngestPipelineConfig,
+    enabled: activeTab === 'pro' && proTab === 'automation',
+  });
+  const { data: affixes = [], refetch: refetchAffix } = useQuery({
+    queryKey: ['v1-affixes'],
+    queryFn: fetchAffixRules,
+    enabled: activeTab === 'pro' && proTab === 'fields',
+  });
+  const { data: clusterRes, refetch: refetchClusters } = useQuery({
+    queryKey: ['v1-triage-clusters'],
+    queryFn: fetchTriageClusters,
+    enabled: activeTab === 'triage' && inboxItems.length > 0,
+  });
+
+  // 试刮状态
+  const [manualNum, setManualNum] = useState('');
+  const [scrapeBusy, setScrapeBusy] = useState(false);
+  const [scrapePreview, setScrapePreview] = useState<{
+    ok: boolean;
+    number: string;
+    title?: string;
+    studio?: string;
+    release_date?: string;
+    actors?: string[];
+    source_hits?: string[];
+    source_errors?: Record<string, string>;
+    error?: string;
+  } | null>(null);
+
+  // 批量待确认状态
+  const [selectedTriageIds, setSelectedTriageIds] = useState<number[]>([]);
+  const [triageBusy, setTriageBusy] = useState(false);
+  const [fixDrafts, setFixDrafts] = useState<Record<number, string>>({});
+
+  // 高级配置草稿状态
+  const [mirrorDrafts, setMirrorDrafts] = useState<Record<string, string>>({});
+  const [speedResult, setSpeedResult] = useState<Record<string, unknown> | null>(null);
+  const [mirrorBusy, setMirrorBusy] = useState(false);
+  const [scraperProxy, setScraperProxy] = useState('');
+  const [proxyTestMsg, setProxyTestMsg] = useState('');
+  const [webhookLibKey, setWebhookLibKey] = useState('');
+  const [notifySubpath, setNotifySubpath] = useState('');
+  const [notifyBusy, setNotifyBusy] = useState(false);
+  const [fieldDrafts, setFieldDrafts] = useState<Record<string, string>>({});
+  const [newAffix, setNewAffix] = useState('');
+
+  useEffect(() => {
+    if (!webhookLibKey && libs.length > 0) {
+      const cloudFirst = libs.find((l) => l.is_cloud_mount) || libs[0];
+      setWebhookLibKey(cloudFirst.library_key);
+    }
+  }, [libs, webhookLibKey]);
+
+  useEffect(() => {
+    if (proxiesData) setScraperProxy(proxiesData.scraper_proxy || '');
+  }, [proxiesData]);
+
+  useEffect(() => {
+    if (mirrorsData?.pools) {
+      const next: Record<string, string> = {};
+      for (const [k, urls] of Object.entries(mirrorsData.pools)) {
+        next[k] = (urls || []).join('\n');
+      }
+      setMirrorDrafts(next);
+    }
+  }, [mirrorsData]);
+
+  useEffect(() => {
+    const fp = (healthData?.field_priority || {}) as Record<string, string[]>;
+    if (Object.keys(fp).length > 0) {
+      const next: Record<string, string> = {};
+      for (const k of Object.keys(FIELD_LABELS)) {
+        if (Array.isArray(fp[k])) next[k] = fp[k].join(', ');
+      }
+      setFieldDrafts(next);
+    }
+  }, [healthData]);
+
+  const queue = ((pipeStatus?.queue || {}) as Record<string, number>);
+  const today = ((pipeStatus?.today || {}) as Record<string, number>);
+  const recentJobs = (Array.isArray(pipeStatus?.recent_jobs) ? pipeStatus.recent_jobs : []) as RecentPipelineJob[];
+  const libMonitors = (Array.isArray(pipeStatus?.library_monitors) ? pipeStatus.library_monitors : []) as LibraryMonitorEntry[];
+  const sourcesMeta = (Array.isArray(healthData?.sources_meta) ? healthData.sources_meta : []) as SourceMetaEntry[];
+  const clusters = clusterRes?.clusters || [];
+
+  const runningN = Number(queue.running || 0);
+  const pendingN = Number(queue.pending || 0);
+  const failedN = Number(queue.failed || 0);
+
+  const visibleInbox = inboxItems.slice(0, 50);
+  const allVisSelected = visibleInbox.length > 0 && visibleInbox.every((i) => selectedTriageIds.includes(i.id));
+
+  const runBatchTriage = async (action: 'ignore' | 'non_standard' | 'retry' | 'purge_sidecars') => {
+    if (action !== 'purge_sidecars' && selectedTriageIds.length === 0) {
+      pushToast('请先勾选至少 1 条待确认记录', 'info');
+      return;
+    }
+    setTriageBusy(true);
+    try {
+      const res = await batchTriageAction(selectedTriageIds, action);
+      const affected = Number((res as { affected?: number; purged?: number }).affected ?? (res as { purged?: number }).purged ?? selectedTriageIds.length);
+      pushToast(
+        action === 'purge_sidecars'
+          ? `已清理 ${affected} 条误扫花絮/非正片`
+          : action === 'retry'
+            ? `已重新提交 ${affected} 条刮削`
+            : action === 'non_standard'
+              ? `已将 ${affected} 条标为私藏非标影片`
+              : `已忽略 ${affected} 条`,
+        'accent',
+      );
+      setSelectedTriageIds([]);
+      await Promise.all([refetchInbox(), refetchClusters(), refetchPipe()]);
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '批量处理失败', 'danger');
+    } finally {
+      setTriageBusy(false);
+    }
+  };
+
+  const handleTestScrape = async (targetNumber?: string, persist = false) => {
+    const num = (targetNumber ?? manualNum).trim();
+    if (!num) return;
+    setScrapeBusy(true);
+    setScrapePreview(null);
+    try {
+      const r = await runManualScrape({ number: num, use_cache: !persist, persist });
+      const merged = (r.merged || {}) as Record<string, unknown>;
+      const rawErrors = (r.source_errors || r.errors || {}) as Record<string, string>;
+      const hits = Array.isArray(r.sources_hit)
+        ? (r.sources_hit as string[])
+        : Object.values((merged.field_sources as Record<string, string>) || {});
+      setScrapePreview({
+        ok: Boolean(merged.title || merged.studio || (Array.isArray(merged.actors) && merged.actors.length > 0)),
+        number: String(merged.number || num),
+        title: String(merged.title || ''),
+        studio: String(merged.studio || ''),
+        release_date: String(merged.release_date || ''),
+        actors: Array.isArray(merged.actors) ? (merged.actors as string[]) : [],
+        source_hits: Array.from(new Set(hits)),
+        source_errors: rawErrors,
+      });
+      if (persist) {
+        pushToast(`已对 ${num} 重新执行刮削并更新入库`, 'accent');
+        await Promise.all([refetchPipe(), refetchInbox()]);
+      }
+    } catch (e) {
+      setScrapePreview({
+        ok: false,
+        number: num,
+        error: e instanceof Error ? e.message : '试刮失败',
+      });
+    } finally {
+      setScrapeBusy(false);
+    }
+  };
+
+  const webhookOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://你的NAS地址:8780';
+  const webhookUrl = webhookLibKey
+    ? `${webhookOrigin}/api/v1/libraries/${encodeURIComponent(webhookLibKey)}/notify${notifySubpath.trim() ? `?subpath=${encodeURIComponent(notifySubpath.trim())}` : ''}`
+    : '';
+
+  return (
+    <section className="glass-card p-5 space-y-4">
+      {/* 顶栏：一眼看清后台入库与刮削实况（默认零打扰） */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-white">
+            <span className={`w-2 h-2 rounded-full ${runningN > 0 ? 'bg-[var(--ink)] animate-pulse' : 'bg-emerald-400'}`} />
+            <span>刮削与自动入库中心</span>
+            <span className="px-2 py-0.5 rounded-full text-[11px] bg-white/[0.06] text-[var(--text-dim)] font-normal tabular-nums">
+              {runningN > 0 ? `处理中 ${runningN} · 排队 ${pendingN}` : pendingN > 0 ? `排队 ${pendingN}` : '后台自动值守中'}
+              {today.new_ingested > 0 ? ` · 今日新入库 ${today.new_ingested}` : ''}
+              {today.auto_scraped > 0 ? ` · 自动刮削 ${today.auto_scraped}` : ''}
+              {failedN > 0 ? ` · 失败 ${failedN}` : ''}
+            </span>
+          </div>
+          {/* 各盘监控状态极简胶囊 */}
+          {libMonitors.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--text-faint)]">
+              <span className="inline-flex items-center gap-1 text-emerald-300/90">
+                <HardDrive className="w-3 h-3" />
+                本地盘每 {Math.max(1, Math.round((pipeCfg?.auto_scan_interval_sec ?? 600) / 60))} 分钟自动差量巡检（{libMonitors.filter((m) => !m.is_cloud_mount).length} 个）
+              </span>
+              <span>·</span>
+              <span className="inline-flex items-center gap-1 text-sky-300/90">
+                <Cloud className="w-3 h-3" />
+                网盘已防风控隔离，仅事件通知或手动触发（{libMonitors.filter((m) => m.is_cloud_mount).length} 个）
+              </span>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <GlassCapsule
+            size="sm"
+            active={activeTab === 'timeline'}
+            onClick={() => setActiveTab((v) => (v === 'timeline' ? 'none' : 'timeline'))}
+          >
+            <FolderSync className="w-3.5 h-3.5 text-[var(--ink)]" />
+            入库流水 {recentJobs.length > 0 ? `(${recentJobs.length})` : ''}
+          </GlassCapsule>
+          <GlassCapsule
+            size="sm"
+            active={activeTab === 'triage'}
+            onClick={() => setActiveTab((v) => (v === 'triage' ? 'none' : 'triage'))}
+          >
+            <Inbox className="w-3.5 h-3.5 text-amber-300" />
+            待确认 {inboxItems.length > 0 ? `(${inboxItems.length})` : ''}
+          </GlassCapsule>
+          <GlassCapsule
+            size="sm"
+            active={activeTab === 'pro'}
+            onClick={() => setActiveTab((v) => (v === 'pro' ? 'none' : 'pro'))}
+          >
+            <Settings2 className="w-3.5 h-3.5 text-[var(--ink)]" /> 高级刮削配置
+          </GlassCapsule>
+          <GlassCapsule
+            size="sm"
+            active={activeTab === 'slim'}
+            onClick={() => setActiveTab((v) => (v === 'slim' ? 'none' : 'slim'))}
+          >
+            <HardDrive className="w-3.5 h-3.5" /> 图库瘦身
+          </GlassCapsule>
+          <GlassCapsule size="sm" title="刷新状态" onClick={() => { void refetchPipe(); void refetchInbox(); }}>
+            <RefreshCw className="w-3.5 h-3.5" />
+          </GlassCapsule>
+        </div>
+      </div>
+
+      {/* 随手可用的单号实时试刮条（永远顺手、零干扰） */}
+      <div className="flex flex-wrap gap-2 text-xs">
+        <input
+          value={manualNum}
+          onChange={(e) => setManualNum(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void handleTestScrape();
+          }}
+          placeholder="输入任意番号立即试刮核验（如 MIDA-649、SPSG-06，默认不写库）"
+          className="flex-1 min-w-[220px] px-3.5 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+        />
+        <PrimaryCta size="sm" disabled={!manualNum.trim() || scrapeBusy} onClick={() => void handleTestScrape(undefined, false)}>
+          <Sparkles className="w-3.5 h-3.5" /> {scrapeBusy ? '试刮中…' : '立即试刮'}
+        </PrimaryCta>
+      </div>
+
+      {scrapePreview ? (
+        <div className="p-3.5 rounded-2xl bg-black/30 border border-[var(--stroke)] text-xs space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-white">
+              {scrapePreview.ok ? (
+                <span className="text-emerald-300">✓ 命中 {scrapePreview.number}</span>
+              ) : (
+                <span className="text-amber-300">未命中 {scrapePreview.number}</span>
+              )}
+              {scrapePreview.title ? <span className="ml-2 text-white/95">{scrapePreview.title}</span> : null}
+            </div>
+            {scrapePreview.ok ? (
+              <GlassCapsule size="sm" disabled={scrapeBusy} onClick={() => void handleTestScrape(scrapePreview.number, true)}>
+                写入片库并覆盖更新
+              </GlassCapsule>
+            ) : null}
+          </div>
+          {scrapePreview.ok ? (
+            <div className="text-[11px] text-[var(--text-dim)] flex flex-wrap gap-3">
+              {scrapePreview.studio ? <span>片商：{scrapePreview.studio}</span> : null}
+              {scrapePreview.release_date ? <span>发行：{scrapePreview.release_date}</span> : null}
+              {scrapePreview.actors && scrapePreview.actors.length > 0 ? <span>主演：{scrapePreview.actors.join('、')}</span> : null}
+              {scrapePreview.source_hits && scrapePreview.source_hits.length > 0 ? (
+                <span className="text-emerald-300">命中源：{scrapePreview.source_hits.join(' / ')}</span>
+              ) : null}
+            </div>
+          ) : null}
+          {scrapePreview.error ? <div className="text-[11px] text-rose-300">{scrapePreview.error}</div> : null}
+          {scrapePreview.source_errors && Object.keys(scrapePreview.source_errors).length > 0 ? (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {Object.entries(scrapePreview.source_errors).map(([sid, msg]) => (
+                <span key={sid} className="px-2 py-0.5 rounded-lg bg-white/[0.04] text-[10px] text-[var(--text-faint)]">
+                  {sid}：{msg}
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* ==================== 面板 1：透明入库流水线（彻底解决“到底扫到没/刮到没”黑盒） ==================== */}
+      {activeTab === 'timeline' ? (
+        <div className="pt-3 border-t border-[var(--stroke)] space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-white">最近新发现与自动入库流水</span>
+            <span className="text-[11px] text-[var(--text-faint)]">每条清晰展示 4 步结果；未命中会标明真实原因，绝不报假喜</span>
+          </div>
+          {recentJobs.length === 0 ? (
+            <div className="py-5 text-center text-[var(--text-dim)]">
+              暂无近期新增入库流水。往本地文件夹放入新片后，最多 10 分钟会自动出现在这里。
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+              {recentJobs.map((job) => {
+                const outcome = job.outcome || job.state || 'done';
+                const badge = OUTCOME_BADGE[outcome] || OUTCOME_BADGE.done;
+                const st1 = job.stage_results?.stage1 || {};
+                const st3 = job.stage_results?.stage3 || {};
+                const st4 = job.stage_results?.stage4 || {};
+                return (
+                  <div
+                    key={`${job.canonical_key}-${job.updated_at}`}
+                    className="p-3 rounded-xl bg-black/30 border border-[var(--stroke)] space-y-1.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span className="font-mono font-bold text-white">{job.canonical_key}</span>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] border ${badge.cls}`}>{badge.label}</span>
+                        {job.library_name ? (
+                          <span className="text-[10px] text-[var(--text-faint)]">来源：{job.library_name}</span>
+                        ) : null}
+                        <span className="text-[10px] text-[var(--text-faint)] tabular-nums">{fmtShortTime(job.updated_at || '')}</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <GlassCapsule size="sm" disabled={scrapeBusy} onClick={() => void handleTestScrape(job.canonical_key, true)}>
+                          重刮
+                        </GlassCapsule>
+                        {job.item_id && job.item_id > 0 ? (
+                          <GlassCapsule size="sm" onClick={() => navigate(`/item/${job.item_id}`)}>
+                            <ExternalLink className="w-3 h-3" /> 详情
+                          </GlassCapsule>
+                        ) : null}
+                      </div>
+                    </div>
+                    {job.file_path ? (
+                      <div className="text-[10px] font-mono text-[var(--text-faint)] truncate">{job.file_path}</div>
+                    ) : null}
+                    {/* 4 步进度小胶囊 */}
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                      <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300">① 发现入库 ✓</span>
+                      <span
+                        className={`px-2 py-0.5 rounded ${
+                          st1.scraped || job.has_nfo
+                            ? 'bg-emerald-500/10 text-emerald-300'
+                            : st1.triage_routed
+                              ? 'bg-amber-500/15 text-amber-200'
+                              : 'bg-white/[0.05] text-[var(--text-faint)]'
+                        }`}
+                      >
+                        ② 刮削 {st1.scraped ? '命中 ✓' : job.has_nfo ? '读 NFO ✓' : st1.triage_routed ? '未命中 → 收件箱' : '跳过'}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded ${
+                          st3.matched ? 'bg-emerald-500/10 text-emerald-300' : 'bg-white/[0.05] text-[var(--text-faint)]'
+                        }`}
+                      >
+                        ③ 字幕 {st3.matched ? '已配 ✓' : '无新字幕'}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded ${
+                          st4.chapters_status === 'ok' ? 'bg-emerald-500/10 text-emerald-300' : 'bg-white/[0.05] text-[var(--text-faint)]'
+                        }`}
+                      >
+                        ④ AI {st4.chapters_status === 'ok' ? '已拆解 ✓' : '按需/跳过'}
+                      </span>
+                    </div>
+                    {job.scrape_error ? (
+                      <div className="text-[11px] text-amber-200/90 bg-amber-500/10 px-2.5 py-1.5 rounded-lg">
+                        原因：{job.scrape_error}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {/* ==================== 面板 2：批量待确认收件箱 ==================== */}
+      {activeTab === 'triage' ? (
+        <div className="pt-3 border-t border-[var(--stroke)] space-y-3 text-xs">
+          {inboxItems.length === 0 ? (
+            <div className="py-5 text-center text-[var(--text-dim)]">当前没有待确认的文件，全部影片已自动识别归档。</div>
+          ) : (
+            <>
+              {clusters.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] text-[var(--text-faint)]">同类扎堆快捷处理：</span>
+                  {clusters.slice(0, 6).map((c) => (
+                    <div
+                      key={`${c.cluster_type}-${c.cluster_key}`}
+                      className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-400/25 text-[11px]"
+                    >
+                      <span className="text-amber-200 font-medium truncate max-w-[180px]">
+                        {c.cluster_key} ({c.count})
+                      </span>
+                      <button
+                        type="button"
+                        disabled={triageBusy}
+                        onClick={async () => {
+                          setTriageBusy(true);
+                          try {
+                            await resolveTriageCluster({
+                              cluster_type: c.cluster_type === 'prefix' ? 'prefix' : 'folder',
+                              cluster_key: c.cluster_key,
+                              action: 'ignore',
+                              triage_ids: c.triage_ids,
+                            });
+                            pushToast(`已批量忽略「${c.cluster_key}」(${c.count} 条)`, 'accent');
+                            await Promise.all([refetchInbox(), refetchClusters()]);
+                          } finally {
+                            setTriageBusy(false);
+                          }
+                        }}
+                        className="text-[var(--text-dim)] hover:text-white cursor-pointer"
+                      >
+                        整组忽略
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-white/[0.03] border border-[var(--stroke)]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer text-white">
+                    <input
+                      type="checkbox"
+                      checked={allVisSelected}
+                      onChange={() => setSelectedTriageIds(allVisSelected ? [] : visibleInbox.map((i) => i.id))}
+                      className="accent-[var(--accent)]"
+                    />
+                    全选本批 ({visibleInbox.length})
+                  </label>
+                  <GlassCapsule size="sm" disabled={triageBusy} onClick={() => void runBatchTriage('purge_sidecars')}>
+                    清理误扫花絮
+                  </GlassCapsule>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <GlassCapsule size="sm" disabled={triageBusy || selectedTriageIds.length === 0} onClick={() => void runBatchTriage('retry')}>
+                    批量重刮 ({selectedTriageIds.length})
+                  </GlassCapsule>
+                  <GlassCapsule size="sm" disabled={triageBusy || selectedTriageIds.length === 0} onClick={() => void runBatchTriage('non_standard')}>
+                    批量标为私藏
+                  </GlassCapsule>
+                  <GlassCapsule size="sm" disabled={triageBusy || selectedTriageIds.length === 0} onClick={() => void runBatchTriage('ignore')}>
+                    批量忽略
+                  </GlassCapsule>
+                </div>
+              </div>
+
+              <div className="space-y-2 max-h-[360px] overflow-y-auto pr-1">
+                {visibleInbox.map((it) => {
+                  const checked = selectedTriageIds.includes(it.id);
+                  return (
+                    <div
+                      key={it.id}
+                      className="p-3 rounded-xl bg-black/30 border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <label className="flex items-start gap-2.5 min-w-0 flex-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setSelectedTriageIds((prev) =>
+                              prev.includes(it.id) ? prev.filter((x) => x !== it.id) : [...prev, it.id],
+                            )
+                          }
+                          className="mt-1 accent-[var(--accent)] shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-mono text-white truncate">{it.file_path}</div>
+                          {it.fix_hint ? <div className="text-[11px] text-[var(--text-dim)] mt-0.5">{it.fix_hint}</div> : null}
+                        </div>
+                      </label>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <input
+                          value={fixDrafts[it.id] ?? it.guessed_number ?? ''}
+                          onChange={(e) => setFixDrafts((p) => ({ ...p, [it.id]: e.target.value }))}
+                          placeholder="正确番号"
+                          className="px-2.5 py-1 rounded-lg bg-white/[0.07] border border-[var(--stroke)] text-white w-32"
+                        />
+                        <PrimaryCta
+                          size="sm"
+                          onClick={async () => {
+                            const num = (fixDrafts[it.id] ?? it.guessed_number ?? '').trim();
+                            if (!num) return;
+                            await fixTriageItem(it.id, num, true);
+                            pushToast(`已纠正为 ${num} 并重刮`, 'accent');
+                            await refetchInbox();
+                          }}
+                        >
+                          纠偏重刮
+                        </PrimaryCta>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      ) : null}
+
+      {/* ==================== 面板 3：高级刮削配置（任天堂式“高上限”专业控制力） ==================== */}
+      {activeTab === 'pro' ? (
+        <div className="pt-3 border-t border-[var(--stroke)] space-y-4 text-xs">
+          {/* 4 个清晰专业分区 */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { id: 'sources' as const, label: `数据源与健康 (${sourcesMeta.length || 17})` },
+              { id: 'mirrors' as const, label: '镜像池与代理' },
+              { id: 'automation' as const, label: '自动化与网盘通知' },
+              { id: 'fields' as const, label: '字段优先级与去噪' },
+            ].map((t) => (
+              <GlassCapsule key={t.id} size="sm" active={proTab === t.id} onClick={() => setProTab(t.id)}>
+                {t.label}
+              </GlassCapsule>
+            ))}
+          </div>
+
+          {/* 3A. 17 个数据源启停、分级、真实健康状态与一键复位（彻底修复 0 1 2 3 乱码） */}
+          {proTab === 'sources' ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
+                <span>
+                  T0 主源默认并发查询，T1 备源与 T2 厂牌专源按番号前缀精准触发；单源被挡会自动冷却跳过，不阻塞其他源。
+                </span>
+                <div className="flex items-center gap-2">
+                  <GlassCapsule
+                    size="sm"
+                    onClick={async () => {
+                      try {
+                        await rollbackScraperRules();
+                        pushToast('已回滚到上一版刮削规则包', 'accent');
+                        await refetchHealth();
+                      } catch (e) {
+                        pushToast(e instanceof Error ? e.message : '暂无可回滚版本', 'info');
+                      }
+                    }}
+                  >
+                    <RotateCcw className="w-3 h-3" /> 回滚上一版规则
+                  </GlassCapsule>
+                  <GlassCapsule size="sm" onClick={() => void refetchHealth()}>刷新健康</GlassCapsule>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {sourcesMeta.map((src) => {
+                  const st = SOURCE_STATE_LABEL[src.state] || SOURCE_STATE_LABEL.healthy;
+                  const needReset = src.state !== 'healthy' && src.state !== 'closed' && src.state !== 'ok';
+                  const tierLabel = src.tier === 0 ? 'T0 主源' : src.tier === 1 ? 'T1 备源' : 'T2 专源';
+                  return (
+                    <div
+                      key={src.source_id}
+                      className={[
+                        'p-3 rounded-xl border flex flex-col justify-between gap-2',
+                        src.enabled ? 'bg-white/[0.04] border-[var(--stroke)]' : 'bg-white/[0.015] border-white/10 opacity-65',
+                      ].join(' ')}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className={`w-2 h-2 rounded-full shrink-0 ${src.enabled ? st.dot : 'bg-white/30'}`} />
+                            <span className="font-semibold text-white">{src.label}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-white/[0.07] text-[10px] text-[var(--text-faint)]">
+                              {tierLabel}
+                            </span>
+                          </div>
+                          <div className="text-[10px] text-[var(--text-faint)] mt-1 truncate">
+                            {src.domains.length > 0 ? src.domains.join(' · ') : '未配置域名（自建插件按需启用）'}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className={`text-[10px] font-semibold ${src.enabled ? st.textCls : 'text-[var(--text-faint)]'}`}>
+                            {!src.enabled
+                              ? '已停用'
+                              : needReset && src.cooldown_remaining_sec > 0
+                                ? `${st.text} (${src.cooldown_remaining_sec}s)`
+                                : st.text}
+                          </span>
+                          {needReset ? (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await resetScraperSource(src.source_id);
+                                pushToast(`已复位 ${src.label}，立即恢复可用`, 'accent');
+                                await refetchHealth();
+                              }}
+                              className="px-2 py-0.5 rounded-lg bg-[rgba(var(--accent-rgb),0.2)] text-[var(--ink)] hover:bg-[rgba(var(--accent-rgb),0.32)] text-[10px] cursor-pointer"
+                            >
+                              复位
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await updateScraperSourceConfig(src.source_id, { enabled: !src.enabled });
+                              pushToast(`${src.label} 已${!src.enabled ? '启用' : '停用'}`, 'accent');
+                              await refetchHealth();
+                            }}
+                            className={`px-2 py-0.5 rounded-lg text-[10px] cursor-pointer border ${
+                              src.enabled
+                                ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+                                : 'bg-white/[0.06] border-white/15 text-[var(--text-dim)]'
+                            }`}
+                          >
+                            {src.enabled ? '开启中' : '已关闭'}
+                          </button>
+                        </div>
+                      </div>
+                      {src.last_error && needReset ? (
+                        <div className="text-[10px] text-amber-200/85 bg-black/30 px-2 py-1 rounded truncate" title={src.last_error}>
+                          最近报错：{src.last_error}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          {/* 3B. 镜像池编辑 + 全源一键测速切源 + 刮削专用代理 */}
+          {proTab === 'mirrors' ? (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-white">刮削镜像池（被墙或 403 时自动测速切源）</div>
+                  <div className="text-[11px] text-[var(--text-faint)]">每行一个完整域名，保存即时生效</div>
+                </div>
+                <PrimaryCta
+                  size="sm"
+                  disabled={mirrorBusy}
+                  onClick={async () => {
+                    setMirrorBusy(true);
+                    try {
+                      const r = await speedTestScraperMirrors('all', true);
+                      setSpeedResult(r);
+                      pushToast('镜像池全源测速完成，已自动切换到最快可用域名', 'accent');
+                      await refetchMirrors();
+                    } catch (e) {
+                      pushToast(e instanceof Error ? e.message : '测速失败', 'danger');
+                    } finally {
+                      setMirrorBusy(false);
+                    }
+                  }}
+                >
+                  <Zap className="w-3.5 h-3.5" /> {mirrorBusy ? '并发测速中…' : '一键全源测速切最快源'}
+                </PrimaryCta>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {Object.entries(mirrorDrafts).map(([k, textVal]) => {
+                  const activeUrl = mirrorsData?.active?.[k] || '';
+                  return (
+                    <div key={k} className="p-3 rounded-xl bg-white/[0.03] border border-[var(--stroke)] space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-white">{MIRROR_LABELS[k] || k}</span>
+                        {activeUrl ? (
+                          <span className="text-[10px] text-emerald-300 truncate max-w-[200px]">当前：{activeUrl}</span>
+                        ) : null}
+                      </div>
+                      <textarea
+                        rows={3}
+                        value={textVal}
+                        onChange={(e) => setMirrorDrafts((p) => ({ ...p, [k]: e.target.value }))}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-black/30 border border-[var(--stroke)] text-white font-mono text-[11px]"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+              <div>
+                <GlassCapsule
+                  size="sm"
+                  onClick={async () => {
+                    const pools: Record<string, string[]> = {};
+                    for (const [k, v] of Object.entries(mirrorDrafts)) {
+                      const list = v.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+                      if (list.length > 0) pools[k] = list;
+                    }
+                    await updateScraperMirrors({ pools });
+                    pushToast('镜像池列表已保存生效', 'accent');
+                    await refetchMirrors();
+                  }}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" /> 保存自定义镜像池
+                </GlassCapsule>
+              </div>
+
+              {speedResult ? (
+                <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-400/25 text-[11px] text-emerald-200 space-y-1">
+                  <div className="font-semibold">最新测速选源结果：</div>
+                  <div className="flex flex-wrap gap-3">
+                    {Object.entries((speedResult.active || {}) as Record<string, string>).map(([k, v]) => (
+                      <span key={k}>{MIRROR_LABELS[k] || k} → <strong>{v}</strong></span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {/* 刮削专用代理通道（不用再跑去“系统与安全”翻找） */}
+              <div className="pt-3 border-t border-[var(--stroke)] space-y-2">
+                <div className="font-semibold text-white flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5 text-[var(--ink)]" /> 刮削专用代理（仅作用于刮削源，不影响局域网播片）
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    value={scraperProxy}
+                    onChange={(e) => setScraperProxy(e.target.value)}
+                    placeholder="如 http://127.0.0.1:7890 或 socks5://192.168.x.x:7891（留空走系统环境代理/直连）"
+                    className="flex-1 min-w-[240px] px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                  />
+                  <PrimaryCta
+                    size="sm"
+                    onClick={async () => {
+                      await saveProxies({ scraper_proxy: scraperProxy.trim() });
+                      pushToast('刮削代理已保存', 'accent');
+                      await refetchProxies();
+                    }}
+                  >
+                    保存代理
+                  </PrimaryCta>
+                  <GlassCapsule
+                    size="sm"
+                    onClick={async () => {
+                      setProxyTestMsg('测通中…');
+                      try {
+                        const r = await testProxyChannel('scraper', 'https://www.google.com/generate_204');
+                        setProxyTestMsg(r.ok ? `连通正常 (${String(r.latency_ms ?? '-')}ms)` : '连通异常');
+                      } catch (e) {
+                        setProxyTestMsg(e instanceof Error ? e.message : '测通失败');
+                      }
+                    }}
+                  >
+                    测通刮削出口
+                  </GlassCapsule>
+                </div>
+                {proxyTestMsg ? <div className="text-[11px] text-[var(--ink)]">{proxyTestMsg}</div> : null}
+              </div>
+            </div>
+          ) : null}
+
+          {/* 3C. 四阶段自动化策略 + 网盘实时定向通知 Webhook & 子目录快扫 */}
+          {proTab === 'automation' ? (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {([
+                  ['stage1_scrape', '① 自动刮削与核销'],
+                  ['stage2_warmup', '② 封面色卡与本地字幕'],
+                  ['stage3_subtitle', '③ 在线自动补中字'],
+                  ['stage4_ai', '④ AI 补译与剧情章节'],
+                ] as const).map(([field, label]) => (
+                  <label key={field} className="p-3 rounded-xl bg-white/[0.03] border border-[var(--stroke)] space-y-1.5">
+                    <span className="block text-[11px] text-[var(--text-dim)]">{label}</span>
+                    <select
+                      value={String(pipeCfg?.[field] || 'immediate')}
+                      onChange={async (e) => {
+                        await updateIngestPipelineConfig({ [field]: e.target.value });
+                        pushToast(`${label} 策略已更新`, 'accent');
+                        await refetchPipeCfg();
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-black/40 border border-[var(--stroke)] text-white"
+                    >
+                      <option value="immediate" className="bg-[#16131c]">新片入库即时执行</option>
+                      <option value="night_only" className="bg-[#16131c]">仅夜间静默执行</option>
+                      <option value="off" className="bg-[#16131c]">关闭自动</option>
+                    </select>
+                  </label>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-white/[0.03] border border-[var(--stroke)]">
+                <div className="text-[11px] text-[var(--text-dim)]">
+                  本地盘后台自动增量巡检（按目录修改时间差量比对，几乎零磁盘开销；网盘自动跳过防风控）
+                </div>
+                <GlassCapsule
+                  size="sm"
+                  active={pipeCfg?.auto_scan_enabled !== false}
+                  onClick={async () => {
+                    const next = !(pipeCfg?.auto_scan_enabled !== false);
+                    await updateIngestPipelineConfig({ auto_scan_enabled: next });
+                    pushToast(next ? '已开启本地盘定时增量巡检' : '已暂停本地盘定时增量巡检', 'accent');
+                    await refetchPipeCfg();
+                  }}
+                >
+                  {pipeCfg?.auto_scan_enabled !== false ? '本地自动巡检：开启中' : '本地自动巡检：已关闭'}
+                </GlassCapsule>
+              </div>
+
+              {/* 网盘三层监控：定向子目录实时通知 Webhook + 一键指定子目录快扫 */}
+              <div className="p-4 rounded-2xl bg-sky-500/[0.06] border border-sky-400/25 space-y-3">
+                <div className="flex items-center gap-2 font-semibold text-white">
+                  <Webhook className="w-4 h-4 text-sky-300" /> 网盘零风控实时入库（定向子目录通知 / 秒级快扫）
+                </div>
+                <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+                  网盘绝不轮询全盘以防 115 / 阿里 / CD2 风控。你可让 CloudDrive2、OpenList、MoviePilot 或下载器在转存完新片后调用下方地址，<strong>只精准扫那 1 个新子目录</strong>；也可直接填子目录点「只扫这个子目录」秒级入库。
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                  <select
+                    value={webhookLibKey}
+                    onChange={(e) => setWebhookLibKey(e.target.value)}
+                    className="px-3 py-1.5 rounded-xl bg-black/40 border border-[var(--stroke)] text-white"
+                  >
+                    {libs.map((l) => (
+                      <option key={l.library_key} value={l.library_key} className="bg-[#16131c]">
+                        {l.is_cloud_mount ? '☁️ ' : '💾 '}{l.name} ({l.root_path})
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={notifySubpath}
+                    onChange={(e) => setNotifySubpath(e.target.value)}
+                    placeholder="可选：指定相对子目录（如 DONE 或 2026-12）"
+                    className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                  />
+                  <div className="flex items-center gap-2">
+                    <PrimaryCta
+                      size="sm"
+                      disabled={!webhookLibKey || notifyBusy}
+                      onClick={async () => {
+                        setNotifyBusy(true);
+                        try {
+                          const r = await notifyLibrarySubpath(webhookLibKey, notifySubpath);
+                          pushToast(
+                            `定向快扫完成：扫描 ${String(r.scanned ?? 0)} 个文件，新入库 ${String(r.enqueued ?? 0)} 部`,
+                            'accent',
+                          );
+                          await refetchPipe();
+                        } catch (e) {
+                          pushToast(e instanceof Error ? e.message : '定向快扫失败', 'danger');
+                        } finally {
+                          setNotifyBusy(false);
+                        }
+                      }}
+                    >
+                      <Zap className="w-3.5 h-3.5" /> {notifyBusy ? '扫描中…' : '只扫这个子目录'}
+                    </PrimaryCta>
+                    <GlassCapsule
+                      size="sm"
+                      onClick={() => {
+                        if (!webhookUrl) return;
+                        void navigator.clipboard.writeText(`curl -X POST -H "Authorization: Bearer <你的令牌>" "${webhookUrl}"`);
+                        pushToast('已复制 Webhook 通知命令（含认证头占位）', 'accent');
+                      }}
+                    >
+                      <ClipboardCopy className="w-3.5 h-3.5" /> 复制通知命令
+                    </GlassCapsule>
+                  </div>
+                </div>
+                {webhookUrl ? (
+                  <div className="px-3 py-1.5 rounded-lg bg-black/40 font-mono text-[10px] text-sky-200/90 truncate">
+                    POST {webhookUrl}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
+          {/* 3D. 字段合并优先级 + 文件名广告清洗规则 */}
+          {proTab === 'fields' ? (
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="font-semibold text-white">核心字段优先取数顺序</div>
+                    <div className="text-[11px] text-[var(--text-faint)]">多源同时命中时按从左到右顺序采用，用逗号分隔源 ID</div>
+                  </div>
+                  <PrimaryCta
+                    size="sm"
+                    onClick={async () => {
+                      const patch: Record<string, string[]> = {};
+                      for (const [k, v] of Object.entries(fieldDrafts)) {
+                        const arr = v.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+                        if (arr.length > 0) patch[k] = arr;
+                      }
+                      await updateScraperFieldPriority(patch);
+                      pushToast('字段优先级已热更新生效', 'accent');
+                      await refetchHealth();
+                    }}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" /> 保存字段优先级
+                  </PrimaryCta>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {Object.entries(FIELD_LABELS).map(([fk, lbl]) => (
+                    <label key={fk} className="space-y-1">
+                      <span className="text-[11px] text-[var(--text-dim)]">{lbl}</span>
+                      <input
+                        value={fieldDrafts[fk] || ''}
+                        onChange={(e) => setFieldDrafts((p) => ({ ...p, [fk]: e.target.value }))}
+                        className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white font-mono text-[11px]"
+                      />
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-[var(--stroke)] space-y-2">
+                <div className="font-semibold text-white">文件名广告前缀 / 噪词自动剔除 ({affixes.length})</div>
+                <div className="flex gap-2">
+                  <input
+                    value={newAffix}
+                    onChange={(e) => setNewAffix(e.target.value)}
+                    placeholder="添加要剔除的网站前缀或广告词（如 hhd800.com@、at Streamtape.com）"
+                    className="flex-1 px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                  />
+                  <GlassCapsule
+                    size="sm"
+                    onClick={async () => {
+                      if (!newAffix.trim()) return;
+                      await createAffixRule(newAffix.trim());
+                      setNewAffix('');
+                      pushToast('已添加清洗规则', 'accent');
+                      await refetchAffix();
+                    }}
+                  >
+                    添加规则
+                  </GlassCapsule>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {affixes.map((a) => (
+                    <span key={a.id} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.06] text-[11px] text-white/90">
+                      {a.pattern}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await deleteAffixRule(a.id);
+                          await refetchAffix();
+                        }}
+                        className="text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* ==================== 面板 4：图库无损瘦身 ==================== */}
+      {activeTab === 'slim' ? (
+        <div className="pt-3 border-t border-[var(--stroke)]">
+          <MediaSlimmerCard />
+        </div>
+      ) : null}
+    </section>
+  );
+};

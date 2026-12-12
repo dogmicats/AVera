@@ -180,21 +180,33 @@ export const AdminConsolePage: React.FC = () => {
       {tab === 'ai' ? <AiAndSubtitlesTab /> : null}
       {tab === 'system' ? <SystemAndSecurityTab /> : null}
 
-      {/* 旧版 Amane 三步迁移向导抽屉弹窗（需要时一键呼出，用完收起不占日常视野） */}
+      {/* 无痛数据搬家向导弹窗（外层固定玻璃光边，内层独立滚动，杜绝滚动时边框横切内容） */}
       {migrationDrawerOpen ? (
         <div
           className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
           onClick={() => setMigrationDrawerOpen(false)}
         >
           <div
-            className="w-full max-w-4xl max-h-[86vh] overflow-y-auto rounded-3xl glass-bar edge-light p-6 space-y-4"
+            className="w-full max-w-4xl max-h-[88vh] rounded-3xl glass-bar edge-light flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between">
-              <div className="text-base font-bold text-white">无痛数据搬家向导</div>
+            <div className="px-6 py-4 border-b border-[var(--stroke)] flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-2.5">
+                <span className="text-base font-bold text-white">无痛迁入 AVera</span>
+                <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-400/30">
+                  100% 只读保护
+                </span>
+              </div>
               <GlassCapsule size="sm" onClick={() => setMigrationDrawerOpen(false)}>关闭</GlassCapsule>
             </div>
-            <MigrationWizardPanel />
+            <div className="flex-1 overflow-y-auto p-6">
+              <MigrationWizardPanel
+                onGoLibrary={() => {
+                  setMigrationDrawerOpen(false);
+                  switchTab('library');
+                }}
+              />
+            </div>
           </div>
         </div>
       ) : null}
