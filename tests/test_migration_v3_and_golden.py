@@ -301,8 +301,11 @@ def test_full_lossless_migration_incremental_catchup_and_golden(tmp_path: Path) 
         for key in case["required_keys"]:
             assert key in body, f"Golden {case['name']} missing key {key}"
 
-    # Verify Web Console & generated tokens.css are served cleanly
+    # Verify official Web app, temporary /legacy-dev console & generated tokens.css are served cleanly
     assert client.get("/").status_code == 200
+    assert client.get("/legacy-dev").status_code == 200
+    assert client.get("/legacy-dev/app.js").status_code == 200
+    assert client.get("/legacy-dev/styles.css").status_code == 200
     assert "--bg-root: #0B0B0F;" in client.get("/tokens.css").text
 
 
@@ -364,7 +367,11 @@ def test_pyproject_dockerfile_flat_layout_builds_cleanly(tmp_path: Path) -> None
         for fname in ("pyproject.toml", "VERSION", "AGENTS.md"):
             shutil.copy2(REPO_ROOT / fname, stage / fname)
         for drel in ("server", "packages", "apps/web", "apps/userscript", "plugins-examples"):
-            shutil.copytree(REPO_ROOT / drel, stage / drel, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            shutil.copytree(
+                REPO_ROOT / drel,
+                stage / drel,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules", "dist"),
+            )
 
         proc = subprocess.run(
             [

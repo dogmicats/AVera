@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from server.api.v1.creators_router import build_creators_router
@@ -180,11 +180,53 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             headers={"Content-Disposition": 'inline; filename="avera-companion.user.js"'},
         )
 
+    legacy_dir = REPO_ROOT / "apps" / "legacy-dev"
+    if (legacy_dir / "index.html").is_file():
+        @app.get("/legacy-dev", include_in_schema=False)
+        def serve_legacy_dev_index() -> FileResponse:
+            return FileResponse(
+                legacy_dir / "index.html",
+                media_type="text/html",
+                headers={"Cache-Control": "no-cache"},
+            )
+
+        @app.get("/legacy-dev/", include_in_schema=False)
+        def redirect_legacy_dev_slash() -> RedirectResponse:
+            return RedirectResponse(url="../legacy-dev", status_code=307)
+
+        app.mount("/legacy-dev", StaticFiles(directory=str(legacy_dir)), name="legacy-dev-assets")
+
     web_dir = REPO_ROOT / "apps" / "web"
-    if (web_dir / "index.html").is_file():
+    web_dist_dir = web_dir / "dist"
+    if (web_dist_dir / "index.html").is_file():
         @app.get("/", include_in_schema=False)
         def serve_index() -> FileResponse:
-            return FileResponse(web_dir / "index.html", media_type="text/html")
+            return FileResponse(
+                web_dist_dir / "index.html",
+                media_type="text/html",
+                headers={"Cache-Control": "no-cache"},
+            )
+
+        if (web_dist_dir / "app-icon.png").is_file():
+            @app.get("/app-icon.png", include_in_schema=False)
+            def serve_web_app_icon() -> FileResponse:
+                return FileResponse(
+                    web_dist_dir / "app-icon.png",
+                    media_type="image/png",
+                    headers={"Cache-Control": "public, max-age=86400"},
+                )
+
+        if (web_dist_dir / "assets").is_dir():
+            app.mount("/assets", StaticFiles(directory=str(web_dist_dir / "assets")), name="web-dist-assets")
+        app.mount("/web", StaticFiles(directory=str(web_dir)), name="web-assets")
+    elif (web_dir / "index.html").is_file():
+        @app.get("/", include_in_schema=False)
+        def serve_index() -> FileResponse:
+            return FileResponse(
+                web_dir / "index.html",
+                media_type="text/html",
+                headers={"Cache-Control": "no-cache"},
+            )
 
         app.mount("/web", StaticFiles(directory=str(web_dir)), name="web-assets")
     else:

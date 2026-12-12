@@ -1067,7 +1067,7 @@ def test_p1_active_sniffer_and_userscript_enhancements(tmp_path: Path) -> None:
 
         # 3. Userscript includes multi-page gentle importer & direct film detail deep-link!
         us = client.get("/userscript/avera-companion.user.js").text
-        assert "温和翻页导入多页" in us and "findNextPageUrl" in us and "/#/?q=" in us
+        assert "温和翻页导入多页" in us and "findNextPageUrl" in us and ("/#/library?q=" in us or "/#/?q=" in us)
 
 
 def test_cloud_mount_anti_ban_warmup_and_4m_block_cache_playback(tmp_path: Path, monkeypatch) -> None:
