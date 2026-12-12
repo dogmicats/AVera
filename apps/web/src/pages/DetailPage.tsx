@@ -1,0 +1,1388 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  ArrowLeft,
+  BookOpen,
+  Cast,
+  Clock,
+  Copy,
+  Download,
+  Edit3,
+  ExternalLink,
+  FolderPlus,
+  HardDrive,
+  Heart,
+  Image as ImageIcon,
+  MessageSquare,
+  MoreHorizontal,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Send,
+  Sparkles,
+  Star,
+  Subtitles,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { transport } from '@/adapters/transport';
+import {
+  buildExternalPlayerUri,
+  formatBytes,
+  formatMs,
+  formatTime,
+  launchExternalPlayer,
+  mayNeedExternalPlayer,
+} from '@/adapters/player';
+import {
+  clearCustomCover,
+  createCastToken,
+  fetchItemFacetsV1,
+  fetchItemSiblingsV1,
+  recomputeItemMetadata,
+  runPluginAction,
+  uploadCustomCover,
+} from '@/api/averaV1';
+import { MarkBadges } from '@/components/media/MarkBadges';
+import {
+  clearMetaOverride,
+  deleteAnnotation,
+  fetchAnnotations,
+  fetchChapters,
+  fetchHighlights,
+  fetchItemDetail,
+  fetchItemSimilar,
+  fetchItemStreams,
+  fetchSubtitles,
+  importSubtitleUrl,
+  postItemComment,
+  saveMetaOverride,
+  saveOnlineSubtitle,
+  searchOnlineSubtitles,
+  setMyRating,
+  toggleFavorite,
+  toggleWatchLater,
+  triggerAutoSubtitle,
+  triggerChapterAnalyze,
+} from '@/api/client';
+import { useApp } from '@/state/appStore';
+import {
+  AmbientBackdrop,
+  EmptyGlassState,
+  GlassCapsule,
+  GlassIconButton,
+  PrimaryCta,
+  SectionHeader,
+  SkeletonBlock,
+} from '@/components/ui/GlassKit';
+import { PosterCard } from '@/components/media/PosterCard';
+import type { SubtitleSearchResult } from '@/types/amane';
+
+type DetailTab = 'overview' | 'chapters' | 'stills' | 'files';
+
+export const DetailPage: React.FC = () => {
+  const { id } = useParams();
+  const metaId = Number(id || 0);
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const { openTagModal, openLightbox, pushToast, capabilities, cloudPrefs, authUser } = useApp();
+  const isAdmin = !authUser || authUser.role === 'admin';
+  const canCast = isAdmin || authUser?.can_cast !== false;
+  const canEditMeta = isAdmin || authUser?.can_edit_meta === true;
+  const canUseAi = isAdmin || authUser?.can_use_ai !== false;
+
+  const [tab, setTab] = useState<DetailTab>('overview');
+  const [commentText, setCommentText] = useState('');
+  const [analyzing, setAnalyzing] = useState(false);
+  const [rescrapeLoading, setRescrapeLoading] = useState(false);
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [subModalOpen, setSubModalOpen] = useState(false);
+  const [castModal, setCastModal] = useState<{ url: string; expiresAt?: string; token: string } | null>(null);
+  const [castLoading, setCastLoading] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onDown = (ev: PointerEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(ev.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    return () => document.removeEventListener('pointerdown', onDown, true);
+  }, [moreMenuOpen]);
+
+  const { data: detail, isLoading } = useQuery({
+    queryKey: ['item', metaId],
+    queryFn: () => fetchItemDetail(metaId),
+    enabled: metaId > 0,
+  });
+
+  const { data: chapters, refetch: refetchChapters } = useQuery({
+    queryKey: ['chapters', metaId],
+    queryFn: () => fetchChapters(metaId),
+    enabled: metaId > 0,
+  });
+
+  const { data: highlights } = useQuery({
+    queryKey: ['highlights', metaId],
+    queryFn: () => fetchHighlights(metaId),
+    enabled: metaId > 0,
+  });
+
+  const { data: streams = [] } = useQuery({
+    queryKey: ['streams', metaId],
+    queryFn: () => fetchItemStreams(metaId),
+    enabled: metaId > 0,
+  });
+
+  const { data: annotations = [], refetch: refetchAnns } = useQuery({
+    queryKey: ['annotations', metaId],
+    queryFn: () => fetchAnnotations(metaId),
+    enabled: metaId > 0,
+  });
+
+  const { data: similar = [] } = useQuery({
+    queryKey: ['similar', metaId],
+    queryFn: () => fetchItemSimilar(metaId),
+    enabled: metaId > 0,
+  });
+
+  const canonicalKey = detail?.canonical_key || detail?.number || '';
+
+  const { data: siblings = [] } = useQuery({
+    queryKey: ['siblings', canonicalKey],
+    queryFn: () => fetchItemSiblingsV1(canonicalKey),
+    enabled: Boolean(canonicalKey) && !transport.isDemoMode(),
+  });
+
+  const { data: itemFacets } = useQuery({
+    queryKey: ['item-facets', canonicalKey],
+    queryFn: () => fetchItemFacetsV1(canonicalKey),
+    enabled: Boolean(canonicalKey) && !transport.isDemoMode(),
+  });
+
+  const handleCreateCastLink = async () => {
+    if (!detail || transport.isDemoMode()) return;
+    setCastLoading(true);
+    try {
+      const res = await createCastToken(12);
+      const base = (res.base || transport.getRuntimeMeta().activeBase || window.location.origin).replace(/\/+$/, '');
+      const keyParam = streams[0]?.key ? `&key=${encodeURIComponent(streams[0].key)}` : '';
+      const playUrl = `${base}/api/user/play/${detail.id}?ct=${encodeURIComponent(res.token)}${keyParam}`;
+      setCastModal({ url: playUrl, expiresAt: res.expires_at, token: res.token });
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '生成投屏直链失败', 'danger');
+    } finally {
+      setCastLoading(false);
+    }
+  };
+
+  if (isLoading && !detail) {
+    return (
+      <div className="space-y-6">
+        <SkeletonBlock className="h-[380px] rounded-3xl" />
+        <SkeletonBlock className="h-44 rounded-3xl" />
+      </div>
+    );
+  }
+
+  if (!detail) {
+    return <EmptyGlassState title="未找到影片详情" />;
+  }
+
+  const fanartUrl = transport.resolveMediaUrl(detail.fanart || detail.poster);
+  const posterUrl = transport.resolveMediaUrl(detail.poster || detail.fanart);
+  const canResume = (detail.position || 0) > 10;
+  const absPlayUrl = transport.resolveAbsolutePlayUrl(detail.id, streams[0]?.key || '');
+
+  const handleAnalyze = async () => {
+    setAnalyzing(true);
+    try {
+      await triggerChapterAnalyze(detail.id, false);
+      pushToast('已提交 AI 剧情章节拆解任务', 'accent');
+      await refetchChapters();
+    } catch {
+      pushToast('触发拆解失败，请检查管理台 AI 接口配置', 'danger');
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const handlePostComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!commentText.trim()) return;
+    try {
+      await postItemComment(detail.id, commentText.trim());
+      setCommentText('');
+      pushToast('评价已发布', 'accent');
+      void qc.invalidateQueries({ queryKey: ['item', metaId] });
+    } catch {
+      pushToast('发布评价失败', 'danger');
+    }
+  };
+
+  const stillLightboxList = (detail.stills || []).map((url, i) => ({
+    url,
+    title: `${detail.number} · 剧照 #${i + 1}`,
+    subtitle: detail.title,
+    metadataId: detail.id,
+  }));
+
+  return (
+    <div className="relative space-y-8 pb-10">
+      <AmbientBackdrop
+        dominant={detail.palette?.dominant}
+        secondary={detail.palette?.secondary}
+      />
+
+      {/* 顶部电影氛围光头图区 */}
+      <section className="relative rounded-3xl border border-[var(--stroke)] min-h-[360px] md:min-h-[420px] flex items-end shadow-2xl">
+        <div className="absolute inset-0 rounded-3xl overflow-hidden pointer-events-none">
+          <img
+            src={fanartUrl}
+            alt={detail.title}
+            className="w-full h-full object-cover"
+          />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#0B0B0F]/95 via-[#0B0B0F]/72 to-[#0B0B0F]/35" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/35 to-transparent" />
+        </div>
+
+        <GlassIconButton
+          round
+          className="absolute top-4 left-4 z-20"
+          onClick={() => navigate(-1)}
+          title="返回"
+        >
+          <ArrowLeft className="w-4 h-4" />
+        </GlassIconButton>
+
+        <div className="absolute top-4 right-4 z-20 flex flex-wrap items-center gap-2">
+          {canEditMeta && canonicalKey && !transport.isDemoMode() ? (
+            <GlassCapsule
+              size="sm"
+              edgeLight
+              disabled={rescrapeLoading}
+              onClick={async () => {
+                setRescrapeLoading(true);
+                try {
+                  await recomputeItemMetadata(canonicalKey);
+                  pushToast('已完成 3 秒轻量重算与元数据刷新（已保护手动锁定字段）', 'accent');
+                  void qc.invalidateQueries({ queryKey: ['item', metaId] });
+                } catch (e) {
+                  pushToast(e instanceof Error ? e.message : '重算失败', 'danger');
+                } finally {
+                  setRescrapeLoading(false);
+                }
+              }}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${rescrapeLoading ? 'animate-spin' : ''}`} /> 刷新信息
+            </GlassCapsule>
+          ) : null}
+          {canEditMeta && canonicalKey && !transport.isDemoMode() ? (
+            <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium glass-capsule edge-light cursor-pointer">
+              <Upload className="w-3.5 h-3.5" /> 换封面
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const reader = new FileReader();
+                  reader.onload = async () => {
+                    try {
+                      await uploadCustomCover(canonicalKey, String(reader.result || ''));
+                      pushToast('自定义封面已生效并写入锁定字段', 'accent');
+                      void qc.invalidateQueries({ queryKey: ['item', metaId] });
+                    } catch (err) {
+                      pushToast(err instanceof Error ? err.message : '封面上传失败', 'danger');
+                    }
+                  };
+                  reader.readAsDataURL(file);
+                }}
+              />
+            </label>
+          ) : null}
+          {canEditMeta && detail.poster_is_custom && canonicalKey ? (
+            <GlassCapsule
+              size="sm"
+              onClick={async () => {
+                await clearCustomCover(canonicalKey);
+                pushToast('已清除自定义封面，恢复原始海报', 'info');
+                void qc.invalidateQueries({ queryKey: ['item', metaId] });
+              }}
+            >
+              清空封面
+            </GlassCapsule>
+          ) : null}
+          <GlassCapsule size="sm" edgeLight onClick={() => setSubModalOpen(true)}>
+            <Subtitles className="w-3.5 h-3.5 text-[var(--ink)]" /> 字幕管理
+          </GlassCapsule>
+          {canEditMeta ? (
+            <GlassCapsule size="sm" edgeLight onClick={() => setEditModalOpen(true)}>
+              <Edit3 className="w-3.5 h-3.5" /> 编辑元数据
+            </GlassCapsule>
+          ) : null}
+        </div>
+
+        <div className="relative z-10 w-full p-6 md:p-9 flex flex-col md:flex-row gap-6 items-end">
+          <div className="hidden md:block w-44 aspect-[116/164] rounded-2xl overflow-hidden border border-[var(--stroke-hi)] shadow-2xl shrink-0 bg-black/50">
+            <img src={posterUrl} alt={detail.number} className="w-full h-full object-cover" />
+          </div>
+
+          <div className="flex-1 min-w-0 space-y-3.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] tabular-nums">
+                {detail.number}
+              </span>
+              <MarkBadges
+                marks={detail.marks}
+                hasChapters={Boolean(detail.has_chapters)}
+                isOffline={detail.is_online === false}
+                size="sm"
+              />
+              {detail.overridden ? (
+                <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-[var(--gold)]">已本地覆写</span>
+              ) : null}
+              {detail.release ? <span className="text-xs text-[var(--text-dim)] tabular-nums">{detail.release}</span> : null}
+              {detail.runtime ? (
+                <span className="text-xs text-[var(--text-dim)] tabular-nums">
+                  {detail.runtime > 600 ? Math.round(detail.runtime / 60) : detail.runtime} 分钟
+                </span>
+              ) : null}
+              {detail.studio ? <span className="text-xs text-[var(--text-dim)]">· {detail.studio}</span> : null}
+              {detail.score ? (
+                <span className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--gold)] tabular-nums">
+                  <Star className="w-3.5 h-3.5 fill-current" /> {detail.score.toFixed(1)}
+                </span>
+              ) : null}
+            </div>
+
+            <h1 className="text-xl md:text-3xl font-bold text-white leading-snug pill-shadow-text">
+              {detail.title}
+            </h1>
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <PrimaryCta
+                size="lg"
+                onClick={() =>
+                  navigate(
+                    canResume
+                      ? `/play/${detail.id}?t=${Math.floor(detail.position)}`
+                      : `/play/${detail.id}`,
+                  )
+                }
+              >
+                <Play className="w-4 h-4 fill-current shrink-0" />
+                {canResume ? (
+                  <span className="flex flex-col items-start leading-tight text-left">
+                    <span className="text-[13px] font-bold">继续播放</span>
+                    <span className="text-[10px] opacity-85 tabular-nums">{formatTime(detail.position)} 起</span>
+                  </span>
+                ) : (
+                  '立即播放'
+                )}
+              </PrimaryCta>
+
+              {canResume ? (
+                <GlassCapsule size="lg" edgeLight onClick={() => navigate(`/play/${detail.id}?t=0`)}>
+                  <RotateCcw className="w-4 h-4" /> 从头
+                </GlassCapsule>
+              ) : null}
+
+              <GlassCapsule size="lg" edgeLight onClick={() => navigate(`/story/${detail.id}`)}>
+                <BookOpen className="w-4 h-4 text-[var(--ink)]" /> 视觉小说
+              </GlassCapsule>
+
+              <GlassCapsule
+                size="md"
+                active={detail.favorite}
+                onClick={async () => {
+                  await toggleFavorite(detail.id, !detail.favorite);
+                  pushToast(detail.favorite ? '已取消收藏' : '已加入收藏 ♥', 'accent');
+                  void qc.invalidateQueries({ queryKey: ['item', metaId] });
+                }}
+              >
+                <Heart className={`w-4 h-4 ${detail.favorite ? 'fill-current' : ''}`} />
+                {detail.favorite ? '已收藏' : '收藏'}
+              </GlassCapsule>
+
+              <GlassCapsule
+                size="md"
+                active={Boolean(detail.watch_later)}
+                onClick={async () => {
+                  await toggleWatchLater(detail.id, !detail.watch_later);
+                  pushToast(detail.watch_later ? '已移出稍后再看' : '已加入稍后再看', 'accent');
+                  void qc.invalidateQueries({ queryKey: ['item', metaId] });
+                }}
+              >
+                <Clock className="w-4 h-4" /> 稍后再看
+              </GlassCapsule>
+
+              <GlassCapsule size="md" onClick={() => openTagModal(detail)}>
+                <FolderPlus className="w-4 h-4" /> 清单
+              </GlassCapsule>
+
+              {canCast && !transport.isDemoMode() ? (
+                <GlassCapsule size="md" disabled={castLoading} onClick={() => void handleCreateCastLink()}>
+                  <Cast className="w-4 h-4 text-[var(--ink)]" /> {castLoading ? '生成中…' : '投屏直链'}
+                </GlassCapsule>
+              ) : null}
+
+              {/* 外部播放器与扩展插件收纳进「更多 ⋯」，保持头图清爽沉浸 */}
+              <div ref={moreMenuRef} className="relative">
+                <GlassCapsule size="md" active={moreMenuOpen} onClick={() => setMoreMenuOpen((v) => !v)}>
+                  <MoreHorizontal className="w-4 h-4" /> 更多
+                </GlassCapsule>
+                {moreMenuOpen ? (
+                  <div className="absolute right-0 mt-2 w-56 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1 text-xs">
+                    <div className="px-2.5 py-1 text-[10px] text-[var(--text-faint)]">外部播放器</div>
+                    {([
+                      ['mpv', '用 mpv 播放'],
+                      ['potplayer', '用 PotPlayer 播放'],
+                      ['iina', '用 IINA 播放'],
+                    ] as const).map(([proto, lbl]) => (
+                      <button
+                        key={proto}
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void launchExternalPlayer(proto, absPlayUrl);
+                        }}
+                        className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 flex items-center justify-between cursor-pointer"
+                      >
+                        <span>{lbl}</span>
+                        <ExternalLink className="w-3 h-3 text-[var(--text-faint)]" />
+                      </button>
+                    ))}
+                    {(() => {
+                      const acts = (capabilities?.plugins?.actions || []).filter(
+                        (a) => a.placement === 'detail' && (!a.requires_admin || capabilities?.role === 'admin'),
+                      );
+                      if (acts.length === 0) return null;
+                      return (
+                        <>
+                          <div className="my-1 border-t border-[var(--stroke)]" />
+                          <div className="px-2.5 py-1 text-[10px] text-[var(--text-faint)]">扩展插件动作</div>
+                          {acts.map((act) => (
+                            <button
+                              key={`${act.plugin_id}:${act.id}`}
+                              type="button"
+                              onClick={async () => {
+                                setMoreMenuOpen(false);
+                                try {
+                                  const res = await runPluginAction(act.plugin_id, act.id, {
+                                    canonical_key: canonicalKey,
+                                    item_id: detail.id,
+                                    number: detail.number,
+                                  });
+                                  pushToast(`${act.label}：${String(res.message || res.summary || '执行完成')}`, 'accent');
+                                } catch (e) {
+                                  pushToast(e instanceof Error ? e.message : `${act.label} 失败`, 'danger');
+                                }
+                              }}
+                              className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 truncate cursor-pointer"
+                            >
+                              {act.label}
+                            </button>
+                          ))}
+                        </>
+                      );
+                    })()}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 pt-1 text-xs">
+              <div className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-black/45 border border-white/10">
+                <span className="text-[var(--text-dim)] mr-1">我的评分</span>
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <button
+                    key={star}
+                    type="button"
+                    onClick={async () => {
+                      const next = detail.my_rating === star ? 0 : star;
+                      await setMyRating(detail.id, next);
+                      pushToast(next > 0 ? `已打分 ${'★'.repeat(next)}` : '已清除评分', 'accent');
+                      void qc.invalidateQueries({ queryKey: ['item', metaId] });
+                    }}
+                    className="p-0.5 cursor-pointer hover:scale-125 transition-transform"
+                  >
+                    <Star
+                      className={`w-4 h-4 ${
+                        star <= (detail.my_rating || 0)
+                          ? 'text-[var(--gold)] fill-[var(--gold)]'
+                          : 'text-white/25'
+                      }`}
+                    />
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 4 页签 */}
+      <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light w-fit">
+        <GlassCapsule size="sm" active={tab === 'overview'} onClick={() => setTab('overview')}>
+          概览与演职员
+        </GlassCapsule>
+        <GlassCapsule size="sm" active={tab === 'chapters'} onClick={() => setTab('chapters')}>
+          <Sparkles className="w-3.5 h-3.5" /> 剧情章节 ({chapters?.chapters?.length ?? detail.chapter_count ?? 0})
+        </GlassCapsule>
+        <GlassCapsule size="sm" active={tab === 'stills'} onClick={() => setTab('stills')}>
+          <ImageIcon className="w-3.5 h-3.5" /> 剧照与高光 ({(detail.stills?.length || 0) + (highlights?.items?.length || 0)})
+        </GlassCapsule>
+        <GlassCapsule size="sm" active={tab === 'files'} onClick={() => setTab('files')}>
+          <HardDrive className="w-3.5 h-3.5" /> 评价 / 弹幕 / 文件 ({detail.files?.length || 0})
+        </GlassCapsule>
+      </div>
+
+      {/* Tab 1: 概览与演职员 */}
+      {tab === 'overview' ? (
+        <div className="space-y-8">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+            <div className="lg:col-span-2 glass-card p-6 space-y-4">
+              <SectionHeader title="剧情梗概" />
+              <p className="text-sm text-[var(--text-primary)]/90 leading-7 whitespace-pre-wrap">
+                {detail.plot || detail.plot_summary || '暂无剧情简介'}
+              </p>
+
+              {(chapters?.tags?.length || 0) > 0 ? (
+                <div className="pt-2 space-y-2">
+                  <div className="text-xs font-semibold text-[var(--ink)]">AI 剧情桥段</div>
+                  <div className="flex flex-wrap gap-2">
+                    {(chapters?.tags || []).map((t) => (
+                      <GlassCapsule
+                        key={t.id}
+                        size="sm"
+                        active
+                        onClick={() => navigate(`/discover?tab=plot&tag=${t.id}`)}
+                      >
+                        # {t.name}
+                      </GlassCapsule>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {detail.tags && detail.tags.length > 0 ? (
+                <div className="pt-2 flex flex-wrap gap-1.5">
+                  {detail.tags.map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() =>
+                        navigate(`/library?facetKind=tag&facetName=${encodeURIComponent(t)}`, {
+                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                        })
+                      }
+                      className="px-2.5 py-1 rounded-full text-xs bg-white/[0.06] hover:bg-white/[0.14] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="glass-card p-6 space-y-4">
+              <SectionHeader title="演职员与归属" />
+              <div className="space-y-3 text-xs">
+                <div>
+                  <div className="text-[var(--text-faint)] mb-1.5">主演</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(detail.actors || []).map((name) => (
+                      <GlassCapsule
+                        key={name}
+                        size="sm"
+                        onClick={() =>
+                          navigate(`/library?facetKind=actor&facetName=${encodeURIComponent(name)}`, {
+                            state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                          })
+                        }
+                      >
+                        {name}
+                      </GlassCapsule>
+                    ))}
+                  </div>
+                </div>
+                {detail.series ? (
+                  <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
+                    <span className="text-[var(--text-faint)]">系列</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate(`/library?facetKind=series&facetName=${encodeURIComponent(detail.series || '')}`, {
+                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                        })
+                      }
+                      className="text-[var(--ink)] hover:underline cursor-pointer"
+                    >
+                      {detail.series}
+                    </button>
+                  </div>
+                ) : null}
+                {detail.studio ? (
+                  <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
+                    <span className="text-[var(--text-faint)]">制作商</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate(`/library?facetKind=studio&facetName=${encodeURIComponent(detail.studio || '')}`, {
+                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                        })
+                      }
+                      className="text-white hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      {detail.studio}
+                    </button>
+                  </div>
+                ) : null}
+                {detail.director ? (
+                  <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
+                    <span className="text-[var(--text-faint)]">导演</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate(`/library?facetKind=director&facetName=${encodeURIComponent(detail.director || '')}`, {
+                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                        })
+                      }
+                      className="text-white hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      {detail.director}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          </div>
+
+          {/* 同系列 / 同片商 / 同导演 关联入口块（对照鸿蒙 ItemFacetBlocks） */}
+          {itemFacets && (itemFacets.series || itemFacets.studio || itemFacets.director) ? (
+            <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {([
+                ['series', '同系列合集', itemFacets.series],
+                ['studio', '同片商作品', itemFacets.studio],
+                ['director', '同导演作品', itemFacets.director],
+              ] as const)
+                .filter(([, , blk]) => Boolean(blk && typeof blk === 'object' && (blk as { name?: string }).name))
+                .map(([fk, label, rawBlk]) => {
+                  const blk = rawBlk as { name: string; count?: number; posters?: string[] };
+                  return (
+                    <button
+                      key={fk}
+                      type="button"
+                      onClick={() =>
+                        navigate(`/library?facetKind=${fk}&facetName=${encodeURIComponent(blk.name)}`, {
+                          state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                        })
+                      }
+                      className="glass-card p-4 text-left flex items-center justify-between gap-3 hover:border-[var(--ink)] cursor-pointer transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[11px] text-[var(--text-faint)]">{label}</div>
+                        <div className="text-sm font-bold text-white truncate mt-0.5">{blk.name}</div>
+                        <div className="text-[11px] text-[var(--ink)] tabular-nums mt-0.5">
+                          库内 {blk.count ?? 0} 部 →
+                        </div>
+                      </div>
+                      {Array.isArray(blk.posters) && blk.posters.length > 0 ? (
+                        <div className="flex -space-x-2 shrink-0">
+                          {blk.posters.slice(0, 3).map((p, i) => (
+                            <img
+                              key={`${p}-${i}`}
+                              src={transport.resolveMediaUrl(p)}
+                              alt=""
+                              className="w-8 h-11 rounded object-cover border border-black/70"
+                            />
+                          ))}
+                        </div>
+                      ) : null}
+                    </button>
+                  );
+                })}
+            </section>
+          ) : null}
+
+          {/* 预告片入口严格随 capabilities.trailersEnabled 默认隐藏 */}
+          {capabilities?.trailersEnabled && detail.trailers && detail.trailers.length > 0 ? (
+            <section className="glass-card p-5 space-y-3">
+              <SectionHeader title="预告片预览" subtitle="已由服务端配置显式启用" />
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {detail.trailers.map((tUrl, idx) => (
+                  <video
+                    key={tUrl}
+                    src={transport.resolveMediaUrl(tUrl)}
+                    controls
+                    preload="metadata"
+                    className="w-full aspect-video rounded-xl bg-black border border-[var(--stroke)]"
+                    title={`预告片 #${idx + 1}`}
+                  />
+                ))}
+              </div>
+            </section>
+          ) : null}
+
+          {siblings.length > 0 ? (
+            <section>
+              <SectionHeader title="同番号前缀 / 同厂牌关联" badge={`${siblings.length} 部`} />
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
+                {siblings.slice(0, 6).map((s, idx) => (
+                  <PosterCard key={String(s.id || s.canonical_key || idx)} item={s as unknown as typeof detail} />
+                ))}
+              </div>
+            </section>
+          ) : null}
+
+          {similar.length > 0 ? (
+            <section>
+              <SectionHeader title="相似影片推荐" />
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
+                {similar.slice(0, 6).map((s) => (
+                  <PosterCard key={s.id} item={s} list={similar} />
+                ))}
+              </div>
+            </section>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Tab 2: AI 剧情章节（1:1 对齐鸿蒙：不做防剧透折叠，完整展示剧情时间线） */}
+      {tab === 'chapters' ? (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <PrimaryCta
+                size="sm"
+                onClick={() => navigate(`/play/${detail.id}?plotOnly=1`)}
+                disabled={!chapters?.chapters?.length}
+              >
+                <Sparkles className="w-3.5 h-3.5" /> 「只看剧情」自动跳播
+              </PrimaryCta>
+            </div>
+            <GlassCapsule
+              size="sm"
+              title={canUseAi ? undefined : '当前账号未开启 AI 功能'}
+              onClick={() => {
+                if (!canUseAi) {
+                  pushToast('当前账号未开启 AI 拆解权限，请联系管理员', 'danger');
+                  return;
+                }
+                void handleAnalyze();
+              }}
+              disabled={analyzing || !canUseAi}
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
+              {analyzing ? '拆解中…' : chapters?.chapters?.length ? '重新拆解章节' : '立即 AI 拆解章节'}
+            </GlassCapsule>
+          </div>
+
+          {!chapters || chapters.chapters.length === 0 ? (
+            <EmptyGlassState
+              icon={<Sparkles className="w-6 h-6" />}
+              title="尚未生成剧情章节"
+              desc={chapters?.error || '点击右上角「立即 AI 拆解章节」，系统将基于中文字幕自动切分剧情与高潮节点'}
+            />
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {chapters.chapters.map((ch) => (
+                  <div
+                    key={ch.idx}
+                    onClick={() => navigate(`/play/${detail.id}?t=${Math.floor(ch.start_ms / 1000)}`)}
+                    className="glass-card p-4 flex gap-4 cursor-pointer group"
+                  >
+                    <div className="relative w-36 aspect-video rounded-xl overflow-hidden bg-black/50 shrink-0">
+                      {ch.thumb ? (
+                        <img
+                          src={transport.resolveMediaUrl(ch.thumb)}
+                          alt={ch.title}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : null}
+                      <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-bold text-white tabular-nums">
+                        {formatMs(ch.start_ms)}
+                      </span>
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={[
+                            'px-1.5 py-0.5 rounded text-[10px] font-semibold',
+                            ch.kind === 'plot'
+                              ? 'bg-[var(--soft)] text-[var(--ink)]'
+                              : 'bg-[rgba(242,193,78,0.16)] text-[var(--gold)]',
+                          ].join(' ')}
+                        >
+                          {ch.kind === 'plot' ? '剧情幕' : '高潮幕'}
+                        </span>
+                        <span className="text-sm font-semibold text-white truncate group-hover:text-[var(--ink)]">
+                          {ch.title}
+                        </span>
+                      </div>
+                      <p className="text-xs text-[var(--text-dim)] leading-relaxed line-clamp-2">
+                        {ch.detail}
+                      </p>
+                      {ch.quote_text ? (
+                        <p className="text-xs text-[var(--gold)] line-clamp-1">{ch.quote_text}</p>
+                      ) : null}
+                    </div>
+                  </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {/* Tab 3: 剧照与高光时间点（支持高清灯箱浏览） */}
+      {tab === 'stills' ? (
+        <div className="space-y-8">
+          {highlights && highlights.items.length > 0 ? (
+            <section>
+              <SectionHeader title="时间点高光截帧" subtitle="点击关键帧进入灯箱大图或直达对应秒数播放" />
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                {highlights.items.map((h, i) => (
+                  <div
+                    key={h.ms}
+                    onClick={() =>
+                      openLightbox(
+                        highlights.items.map((x) => ({
+                          url: x.url,
+                          title: `${detail.number} · ${formatTime(x.t)}`,
+                          subtitle: detail.title,
+                          metadataId: detail.id,
+                          timestampSec: x.t,
+                        })),
+                        i,
+                      )
+                    }
+                    className="glass-card overflow-hidden cursor-pointer group"
+                  >
+                    <div className="relative aspect-video bg-black/40">
+                      <img
+                        src={transport.resolveMediaUrl(h.url)}
+                        alt={formatTime(h.t)}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                      />
+                      <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-bold text-[var(--ink)] tabular-nums">
+                        {formatTime(h.t)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          ) : null}
+
+          <section>
+            <SectionHeader title="官方与自截剧照" badge={`${detail.stills?.length || 0} 张`} subtitle="点击任意剧照放大查看（支持 ←/→ 切换，列数联动你的剧照偏好）" />
+            <div
+              className="gap-3.5 space-y-3.5"
+              style={{
+                columnCount: Math.max(1, Math.min(4, Number(cloudPrefs.still_columns || 3))),
+              }}
+            >
+              {(detail.stills || []).map((url, idx) => (
+                <div
+                  key={`${url}-${idx}`}
+                  onClick={() => openLightbox(stillLightboxList, idx)}
+                  className="break-inside-avoid rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[var(--ink)] cursor-zoom-in transition-colors"
+                >
+                  <img src={transport.resolveMediaUrl(url)} alt={`剧照 ${idx + 1}`} className="w-full block" />
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
+      ) : null}
+
+      {/* Tab 4: 评价、时间点弹幕与文件版本 */}
+      {tab === 'files' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="space-y-6">
+            <div className="glass-card p-5 space-y-4">
+              <SectionHeader title="可播版本与文件" badge={`${streams.length || detail.files.length} 个`} />
+              <div className="space-y-2.5">
+                {(streams.length > 0
+                  ? streams
+                  : detail.files.map((f) => ({
+                      key: `f${f.id}`,
+                      file_id: f.id,
+                      name: f.path.split('/').pop() || `${detail.number}.mp4`,
+                      size: f.size,
+                      duration: f.duration,
+                      definition: f.definition,
+                      has_subtitle: f.has_external_subtitle,
+                      library: `库 #${f.library_id}`,
+                      content_type: '',
+                      available: !mayNeedExternalPlayer(f.path),
+                      detail: f.mosaic,
+                    }))
+                ).map((st) => {
+                  const needExt = mayNeedExternalPlayer(st.name);
+                  const streamAbs = transport.resolveAbsolutePlayUrl(detail.id, st.key);
+                  return (
+                    <div
+                      key={st.key}
+                      className="p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-white truncate">{st.name}</span>
+                        <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">
+                          {formatBytes(st.size)}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
+                        <div className="flex items-center gap-2">
+                          <span>{st.definition || 'HD'}</span>
+                          <span>· {st.library}</span>
+                          {st.has_subtitle ? <span className="text-emerald-400">· 外挂字幕</span> : null}
+                          {needExt ? <span className="text-[var(--gold)]">· 建议 libmpv / 外部播</span> : null}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <GlassCapsule
+                            size="sm"
+                            onClick={() => navigate(`/play/${detail.id}?key=${encodeURIComponent(st.key)}`)}
+                          >
+                            <Play className="w-3 h-3" /> 播放此版
+                          </GlassCapsule>
+                          <a
+                            href={buildExternalPlayerUri('mpv', streamAbs)}
+                            className="px-2 py-1 rounded-full bg-white/10 text-white hover:bg-white/20"
+                          >
+                            mpv://
+                          </a>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 时间点弹幕笔记 */}
+            <div className="glass-card p-5 space-y-3">
+              <SectionHeader title="时间点弹幕笔记" badge={`${annotations.length} 条`} subtitle="点击直接跳到该秒数播放" />
+              {annotations.length === 0 ? (
+                <div className="text-xs text-[var(--text-faint)] py-3">
+                  暂无时间点笔记，可在播放室中随时记录精彩秒数
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {annotations.map((a) => (
+                    <div
+                      key={a.id}
+                      onClick={() => navigate(`/play/${detail.id}?t=${Math.floor(a.time_sec)}`)}
+                      className="p-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-[var(--stroke)] flex items-center justify-between gap-3 cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="px-2 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] text-[11px] font-bold tabular-nums shrink-0">
+                          {formatTime(a.time_sec)}
+                        </span>
+                        <span className="text-xs text-white truncate">{a.text}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          await deleteAnnotation(detail.id, a.id);
+                          await refetchAnns();
+                        }}
+                        className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="glass-card p-5 space-y-4">
+            <SectionHeader title="观影笔记与评价" badge={`${detail.comments?.length || 0} 条`} />
+            <form onSubmit={(e) => void handlePostComment(e)} className="flex gap-2">
+              <input
+                value={commentText}
+                onChange={(e) => setCommentText(e.target.value)}
+                placeholder="写下你的观影笔记（自动防 XSS 转义）…"
+                className="flex-1 px-3.5 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-xs text-white focus:outline-none focus:border-[var(--ink)]"
+              />
+              <PrimaryCta size="sm" type="submit">
+                <Send className="w-3.5 h-3.5" /> 发布
+              </PrimaryCta>
+            </form>
+            <div className="space-y-2.5">
+              {(detail.comments || []).map((c) => (
+                <div key={c.id} className="p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-[var(--text-faint)]">
+                    <span className="inline-flex items-center gap-1 text-[var(--ink)]">
+                      <MessageSquare className="w-3 h-3" /> {c.mine ? '我的笔记' : '摘录评价'}
+                    </span>
+                    <span className="tabular-nums">{c.created_at}</span>
+                  </div>
+                  <p className="text-xs text-white/90 leading-relaxed whitespace-pre-wrap">{c.body}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* 元数据覆写编辑弹窗 */}
+      {editModalOpen ? (
+        <MetaEditModal
+          detail={detail}
+          onClose={() => setEditModalOpen(false)}
+          onSaved={() => {
+            setEditModalOpen(false);
+            void qc.invalidateQueries({ queryKey: ['item', metaId] });
+          }}
+        />
+      ) : null}
+
+      {/* 单片字幕管理与多源搜字幕弹窗 */}
+      {subModalOpen ? (
+        <ItemSubtitleModal
+          itemId={detail.id}
+          number={detail.number}
+          onClose={() => setSubModalOpen(false)}
+        />
+      ) : null}
+
+      {/* 临时投屏直链弹窗（对照鸿蒙 CastSheet） */}
+      {castModal ? (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+          onClick={() => setCastModal(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg rounded-3xl glass-bar edge-light p-6 space-y-4 shadow-2xl text-xs"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <Cast className="w-4 h-4 text-[var(--ink)]" /> 临时投屏直链（{detail.number}）
+                </h3>
+                <p className="text-[11px] text-[var(--text-dim)] mt-0.5">
+                  仅读权限临时直链，粘贴到电视 / Infuse / PotPlayer / DLNA 即可播放；可在「我的 → 外观与口令」随时吊销。
+                </p>
+              </div>
+              <button type="button" onClick={() => setCastModal(null)} className="p-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-3 rounded-2xl bg-black/40 border border-[var(--stroke)] font-mono text-[11px] text-[var(--ink)] break-all select-all">
+              {castModal.url}
+            </div>
+            <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-faint)]">
+              <span>有效期至：{castModal.expiresAt ? castModal.expiresAt.slice(0, 16).replace('T', ' ') : '12 小时后'}</span>
+              <PrimaryCta
+                size="sm"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(castModal.url);
+                    pushToast('投屏直链已复制到剪贴板', 'accent');
+                  } catch {
+                    pushToast('请手动选中上方链接复制', 'info');
+                  }
+                }}
+              >
+                <Copy className="w-3.5 h-3.5" /> 复制直链
+              </PrimaryCta>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+};
+
+const MetaEditModal: React.FC<{
+  detail: NonNullable<Awaited<ReturnType<typeof fetchItemDetail>>>;
+  onClose: () => void;
+  onSaved: () => void;
+}> = ({ detail, onClose, onSaved }) => {
+  const { pushToast } = useApp();
+  const [title, setTitle] = useState(detail.title || '');
+  const [plot, setPlot] = useState(detail.plot || '');
+  const [series, setSeries] = useState(detail.series || '');
+  const [studio, setStudio] = useState(detail.studio || '');
+  const [tagsText, setTagsText] = useState((detail.tags || []).join(', '));
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4" onClick={onClose}>
+      <div
+        className="w-full max-w-lg rounded-3xl glass-bar edge-light p-6 space-y-4"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="text-xs font-bold text-[var(--ink)]">{detail.number}</div>
+            <h3 className="text-base font-bold text-white">编辑本地元数据覆盖层</h3>
+          </div>
+          <button type="button" onClick={onClose} className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="space-y-3 text-xs">
+          <div>
+            <label className="block text-[var(--text-dim)] mb-1">标题</label>
+            <input
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[var(--text-dim)] mb-1">系列</label>
+              <input
+                value={series}
+                onChange={(e) => setSeries(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-[var(--text-dim)] mb-1">制作商</label>
+              <input
+                value={studio}
+                onChange={(e) => setStudio(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-[var(--text-dim)] mb-1">标签（英文逗号分隔）</label>
+            <input
+              value={tagsText}
+              onChange={(e) => setTagsText(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+            />
+          </div>
+          <div>
+            <label className="block text-[var(--text-dim)] mb-1">剧情简介</label>
+            <textarea
+              rows={4}
+              value={plot}
+              onChange={(e) => setPlot(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between pt-2 border-t border-[var(--stroke)]">
+          <GlassCapsule
+            size="sm"
+            onClick={async () => {
+              await clearMetaOverride(detail.id);
+              pushToast('已恢复上游原始元数据', 'accent');
+              onSaved();
+            }}
+          >
+            恢复原始值
+          </GlassCapsule>
+          <div className="flex gap-2">
+            <GlassCapsule size="sm" onClick={onClose}>
+              取消
+            </GlassCapsule>
+            <PrimaryCta
+              size="sm"
+              onClick={async () => {
+                await saveMetaOverride(detail.id, {
+                  title: title.trim(),
+                  plot: plot.trim(),
+                  series: series.trim(),
+                  studio: studio.trim(),
+                  tags: tagsText
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                });
+                pushToast('本地元数据覆盖已保存', 'accent');
+                onSaved();
+              }}
+            >
+              保存覆写
+            </PrimaryCta>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () => void }> = ({
+  itemId,
+  number,
+  onClose,
+}) => {
+  const { pushToast } = useApp();
+  const [q, setQ] = useState(number);
+  const [urlInput, setUrlInput] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [results, setResults] = useState<SubtitleSearchResult[]>([]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  const { data: owned = [], refetch } = useQuery({
+    queryKey: ['subtitles', itemId],
+    queryFn: () => fetchSubtitles(itemId),
+  });
+
+  const doSearch = async () => {
+    setSearching(true);
+    try {
+      const list = await searchOnlineSubtitles(itemId, q);
+      setResults(list);
+    } catch {
+      pushToast('在线搜索字幕失败', 'danger');
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4" onClick={onClose}>
+      <div
+        className="w-full max-w-2xl max-h-[82vh] flex flex-col rounded-3xl glass-bar edge-light overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-6 py-4 border-b border-[var(--stroke)] flex items-center justify-between">
+          <div>
+            <div className="text-xs font-bold text-[var(--ink)]">{number}</div>
+            <h3 className="text-base font-bold text-white">外挂字幕管理与多源搜索</h3>
+          </div>
+          <div className="flex items-center gap-2">
+            <GlassCapsule
+              size="sm"
+              onClick={async () => {
+                await triggerAutoSubtitle(itemId);
+                pushToast('已提交自动补字幕任务', 'accent');
+              }}
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 一键自动补齐
+            </GlassCapsule>
+            <button type="button" onClick={onClose} className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="p-6 overflow-y-auto space-y-5 text-xs">
+          {/* 已有字幕 */}
+          <div className="space-y-2">
+            <div className="font-semibold text-[var(--text-dim)]">当前已挂载字幕 ({owned.length})</div>
+            {owned.length === 0 ? (
+              <div className="text-[var(--text-faint)]">暂无本地或已保存字幕</div>
+            ) : (
+              <div className="space-y-1.5">
+                {owned.map((s) => (
+                  <div
+                    key={s.id}
+                    className="px-3.5 py-2 rounded-xl bg-white/[0.05] border border-[var(--stroke)] flex items-center justify-between"
+                  >
+                    <span className="text-white truncate">{s.label || s.name}</span>
+                    <span className="text-[11px] text-[var(--ink)] shrink-0 ml-2">{s.source || s.format || 'SUB'}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 在线搜索字幕 */}
+          <div className="space-y-2.5 pt-3 border-t border-[var(--stroke)]">
+            <div className="font-semibold text-[var(--text-dim)]">多源在线搜索</div>
+            <div className="flex gap-2">
+              <input
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder="输入番号搜索字幕站…"
+                className="flex-1 px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              />
+              <PrimaryCta size="sm" onClick={() => void doSearch()} disabled={searching}>
+                <Search className="w-3.5 h-3.5" /> {searching ? '搜索中…' : '搜字幕'}
+              </PrimaryCta>
+            </div>
+            {results.length > 0 ? (
+              <div className="space-y-1.5 max-h-52 overflow-y-auto">
+                {results.map((r, i) => (
+                  <div
+                    key={`${r.provider}-${r.ref}-${i}`}
+                    className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-white font-medium truncate">{r.name}</div>
+                      <div className="text-[11px] text-[var(--text-dim)]">
+                        {r.provider} {r.lang ? `· ${r.lang}` : ''} {r.score ? `· 匹配 ${r.score} 分` : ''}
+                      </div>
+                    </div>
+                    <GlassCapsule
+                      size="sm"
+                      onClick={async () => {
+                        await saveOnlineSubtitle(itemId, r);
+                        pushToast(`已保存字幕：${r.name}`, 'accent');
+                        await refetch();
+                      }}
+                    >
+                      <Download className="w-3 h-3" /> 保存入库
+                    </GlassCapsule>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          {/* URL 导入 */}
+          <div className="space-y-2 pt-3 border-t border-[var(--stroke)]">
+            <div className="font-semibold text-[var(--text-dim)]">通过直链 URL 导入字幕</div>
+            <div className="flex gap-2">
+              <input
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                placeholder="https://.../subtitle.srt"
+                className="flex-1 px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              />
+              <GlassCapsule
+                size="sm"
+                onClick={async () => {
+                  if (!urlInput.trim()) return;
+                  await importSubtitleUrl(itemId, urlInput.trim());
+                  setUrlInput('');
+                  pushToast('字幕 URL 导入成功', 'accent');
+                  await refetch();
+                }}
+              >
+                导入
+              </GlassCapsule>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

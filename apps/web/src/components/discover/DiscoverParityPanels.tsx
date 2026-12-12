@@ -1,0 +1,592 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import {
+  BookOpen,
+  Clock,
+  Flame,
+  FolderPlus,
+  Hash,
+  Heart,
+  Play,
+  Plus,
+  Search,
+  SkipForward,
+  Sparkles,
+  Trash2,
+  Users,
+} from 'lucide-react';
+import { transport } from '@/adapters/transport';
+import {
+  fetchActors,
+  fetchBrowse,
+  toggleActorFavorite,
+  toggleFavorite,
+  toggleWatchLater,
+} from '@/api/client';
+import {
+  createVirtualFacet,
+  deleteVirtualFacet,
+  fetchAnalyzedFilmsV1,
+  fetchSeriesByTags,
+  fetchTopFacetSuggestions,
+  fetchVirtualFacets,
+} from '@/api/averaV1';
+import { MarkBadges } from '@/components/media/MarkBadges';
+import { useApp } from '@/state/appStore';
+import { EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
+
+const LETTERS = ['ALL', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split(''), '#'];
+
+/* =========================================================================
+ * 1. 番号前缀字母字典（继承旧仓 PrefixPage）
+ * ========================================================================= */
+export const PrefixDictPanel: React.FC = () => {
+  const navigate = useNavigate();
+  const [letter, setLetter] = useState('ALL');
+  const [prefixQ, setPrefixQ] = useState('');
+  const { data: browse } = useQuery({
+    queryKey: ['prefix-dict-source'],
+    queryFn: () => fetchBrowse({ limit: 500, offset: 0, sort: 'recent' }),
+  });
+
+  const prefixGroups = useMemo(() => {
+    const counts = new Map<string, { prefix: string; count: number; samplePoster?: string }>();
+    for (const item of browse?.items || []) {
+      const m = (item.number || '').toUpperCase().match(/^([A-Z]{2,8})[-_\s]?\d/);
+      if (!m) continue;
+      const pfx = m[1];
+      const prev = counts.get(pfx);
+      if (prev) {
+        prev.count += 1;
+      } else {
+        counts.set(pfx, { prefix: pfx, count: 1, samplePoster: item.poster || item.fanart });
+      }
+    }
+    return [...counts.values()].sort((a, b) => b.count - a.count || a.prefix.localeCompare(b.prefix));
+  }, [browse]);
+
+  const filtered = prefixGroups.filter((g) => {
+    if (prefixQ.trim() && !g.prefix.includes(prefixQ.trim().toUpperCase())) return false;
+    if (letter === 'ALL') return true;
+    if (letter === '#') return !/^[A-Z]/.test(g.prefix);
+    return g.prefix.startsWith(letter);
+  });
+
+  return (
+    <div className="space-y-4">
+      <SectionHeader
+        title="番号前缀与厂牌字母字典"
+        badge={`${prefixGroups.length} 个前缀`}
+        subtitle="按字母或直接输入前缀定位厂牌系列，支持直达全库筛选"
+        action={
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (prefixQ.trim()) navigate(`/library?q=${encodeURIComponent(`${prefixQ.trim().toUpperCase()}-`)}`);
+            }}
+            className="flex items-center gap-1.5"
+          >
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                value={prefixQ}
+                onChange={(e) => setPrefixQ(e.target.value)}
+                placeholder="搜或直达前缀（如 SSIS）"
+                className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-48"
+              />
+            </div>
+            {prefixQ.trim() ? (
+              <GlassCapsule size="sm" type="submit">
+                直达全库
+              </GlassCapsule>
+            ) : null}
+          </form>
+        }
+      />
+      <div className="flex flex-wrap gap-1">
+        {LETTERS.map((ch) => (
+          <button
+            key={ch}
+            type="button"
+            onClick={() => setLetter(ch)}
+            className={[
+              'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer transition-colors',
+              letter === ch
+                ? 'bg-[var(--accent)] text-[var(--on-accent)]'
+                : 'bg-white/[0.05] text-[var(--text-dim)] hover:text-white hover:bg-white/[0.12]',
+            ].join(' ')}
+          >
+            {ch}
+          </button>
+        ))}
+      </div>
+
+      {filtered.length === 0 ? (
+        <EmptyGlassState icon={<Hash className="w-6 h-6" />} title="该字母下暂无番号前缀" />
+      ) : (
+        <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
+          {filtered.map((g) => (
+            <button
+              key={g.prefix}
+              type="button"
+              onClick={() => navigate(`/library?q=${encodeURIComponent(`${g.prefix}-`)}`)}
+              className="glass-card p-3.5 text-left hover:border-[var(--ink)] cursor-pointer flex items-center justify-between gap-2"
+            >
+              <span className="text-sm font-bold text-white font-mono">{g.prefix}</span>
+              <span className="px-2 py-0.5 rounded-full text-[11px] bg-[var(--soft)] text-[var(--ink)] tabular-nums">
+                {g.count}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* =========================================================================
+ * 2. 按标签找系列（继承旧仓 SeriesByTagPage）
+ * ========================================================================= */
+export const SeriesByTagsPanel: React.FC = () => {
+  const navigate = useNavigate();
+  const [pickedTags, setPickedTags] = useState<string[]>([]);
+  const { data: topTags = [] } = useQuery({
+    queryKey: ['v1-top-tags-sbt'],
+    queryFn: () => fetchTopFacetSuggestions('tag', '', 24),
+  });
+  const { data: series = [], isFetching } = useQuery({
+    queryKey: ['v1-series-by-tags', pickedTags],
+    queryFn: () => fetchSeriesByTags(pickedTags),
+    enabled: pickedTags.length > 0 && !transport.isDemoMode(),
+  });
+
+  const toggle = (name: string) =>
+    setPickedTags((p) => (p.includes(name) ? p.filter((x) => x !== name) : [...p, name]));
+
+  return (
+    <div className="space-y-4">
+      <SectionHeader
+        title="按标签交叉找系列"
+        subtitle="勾选 1–3 个感兴趣标签，自动发现高频命中的系列合集"
+      />
+      <div className="flex flex-wrap gap-1.5">
+        {topTags.map((t) => (
+          <GlassCapsule key={t.name} size="sm" active={pickedTags.includes(t.name)} onClick={() => toggle(t.name)}>
+            {t.name} ({t.count})
+          </GlassCapsule>
+        ))}
+      </div>
+
+      {pickedTags.length === 0 ? (
+        <EmptyGlassState icon={<Sparkles className="w-6 h-6" />} title="请先点选上方标签" desc="支持多标签交集发现宝藏系列" />
+      ) : isFetching ? (
+        <div className="text-xs text-[var(--text-dim)] py-8 text-center">正在匹配系列…</div>
+      ) : series.length === 0 ? (
+        <EmptyGlassState title="未找到同时匹配这些标签的系列" />
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3.5">
+          {series.map((s, idx) => (
+            <div
+              key={String(s.name || idx)}
+              onClick={() => navigate(`/library?facetKind=series&facetName=${encodeURIComponent(String(s.name || ''))}`)}
+              className="glass-card p-4 flex items-center justify-between gap-3 cursor-pointer"
+            >
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-white truncate">{String(s.name || '')}</div>
+                <div className="text-[11px] text-[var(--text-dim)]">匹配 {String(s.matched ?? s.count ?? 0)} 部</div>
+              </div>
+              <span className="text-xs text-[var(--ink)] shrink-0">查看 →</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* =========================================================================
+ * 3. 划卡盲盒（支持键盘 ← 跳过 / ↑ 稍后再看 / → 收藏 / Enter 进详情 + 立体叠卡视觉）
+ * ========================================================================= */
+export const SwipeDiscoveryPanel: React.FC = () => {
+  const navigate = useNavigate();
+  const { pushToast } = useApp();
+  const [kind, setKind] = useState<'media' | 'actor'>('media');
+  const [idx, setIdx] = useState(0);
+
+  const { data: mediaRes } = useQuery({
+    queryKey: ['swipe-media'],
+    queryFn: () => fetchBrowse({ sort: 'random', limit: 40 }),
+    enabled: kind === 'media',
+  });
+  const { data: actorRes } = useQuery({
+    queryKey: ['swipe-actors'],
+    queryFn: () => fetchActors({ sort: 'count', limit: 40 }),
+    enabled: kind === 'actor',
+  });
+
+  const mediaList = mediaRes?.items ?? [];
+  const actorList = actorRes?.items ?? [];
+  const curMedia = mediaList[idx % Math.max(1, mediaList.length)];
+  const nextMedia = mediaList[(idx + 1) % Math.max(1, mediaList.length)];
+  const curActor = actorList[idx % Math.max(1, actorList.length)];
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (kind === 'media' && curMedia) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setIdx((i) => i + 1);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          void toggleWatchLater(curMedia.id, true).then(() => {
+            pushToast(`${curMedia.number} 已加入稍后再看`, 'accent');
+            setIdx((i) => i + 1);
+          });
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          void toggleFavorite(curMedia.id, true).then(() => {
+            pushToast(`${curMedia.number} 已收藏 ♥`, 'accent');
+            setIdx((i) => i + 1);
+          });
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          navigate(`/item/${curMedia.id}`);
+        }
+      } else if (kind === 'actor' && curActor) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setIdx((i) => i + 1);
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          void toggleActorFavorite(curActor.id).then(() => {
+            pushToast(`已收藏演员 ${curActor.name} ♥`, 'accent');
+            setIdx((i) => i + 1);
+          });
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          navigate(`/actors/${curActor.id}`);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [kind, curMedia, curActor, navigate, pushToast]);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light">
+          <GlassCapsule size="sm" active={kind === 'media'} onClick={() => { setKind('media'); setIdx(0); }}>
+            <Flame className="w-3.5 h-3.5" /> 划卡选片
+          </GlassCapsule>
+          <GlassCapsule size="sm" active={kind === 'actor'} onClick={() => { setKind('actor'); setIdx(0); }}>
+            <Users className="w-3.5 h-3.5" /> 划卡选演员
+          </GlassCapsule>
+        </div>
+        <span className="text-[11px] text-[var(--text-faint)] font-mono hidden sm:inline">
+          ← 跳过 · ↑ 稍后再看 · → 收藏 · Enter 详情
+        </span>
+      </div>
+
+      {kind === 'media' && curMedia ? (
+        <div className="relative max-w-xl mx-auto pt-3 pb-4">
+          {/* 立体叠卡背影（下一部预告轮廓） */}
+          {nextMedia && nextMedia.id !== curMedia.id ? (
+            <div className="absolute inset-x-6 top-0 bottom-7 rounded-3xl overflow-hidden border border-white/10 bg-[#15121B] scale-[0.95] opacity-55 pointer-events-none">
+              {(nextMedia.fanart || nextMedia.poster) ? (
+                <img
+                  src={transport.resolveMediaUrl(nextMedia.fanart || nextMedia.poster)}
+                  alt=""
+                  className="w-full h-full object-cover blur-[2px] opacity-40"
+                />
+              ) : null}
+            </div>
+          ) : null}
+
+          <div className="relative glass-card edge-light p-5 space-y-4 shadow-[0_24px_60px_rgba(0,0,0,0.6)]">
+            <div
+              onClick={() => navigate(`/item/${curMedia.id}`)}
+              className="relative aspect-[16/10] rounded-2xl overflow-hidden bg-black/50 cursor-pointer group"
+            >
+              {(curMedia.fanart || curMedia.poster) ? (
+                <img
+                  src={transport.resolveMediaUrl(curMedia.fanart || curMedia.poster)}
+                  alt={curMedia.title}
+                  className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-500"
+                />
+              ) : (
+                <div className="w-full h-full flex items-center justify-center text-2xl font-bold text-white/25 font-mono">
+                  {curMedia.number}
+                </div>
+              )}
+              <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
+              <div className="absolute top-3 left-3">
+                <MarkBadges marks={curMedia.marks} hasChapters={curMedia.has_chapters} size="sm" />
+              </div>
+              <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between gap-2">
+                <span className="px-2.5 py-0.5 rounded-full bg-black/65 backdrop-blur-md text-xs font-bold text-[var(--ink)] tabular-nums border border-white/15">
+                  {curMedia.number}
+                </span>
+                <span className="text-[11px] text-white/75">点击封面查看详情 →</span>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="text-base font-bold text-white line-clamp-2 leading-snug">{curMedia.title}</div>
+              {(curMedia.actors?.length || curMedia.studio) ? (
+                <div className="text-xs text-[var(--text-dim)] truncate">
+                  {[...(curMedia.actors || []), curMedia.studio].filter(Boolean).join(' · ')}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              <GlassCapsule size="md" onClick={() => setIdx((i) => i + 1)}>
+                <SkipForward className="w-4 h-4" /> 跳过
+              </GlassCapsule>
+              <GlassCapsule size="md" onClick={() => navigate(`/play/${curMedia.id}`)}>
+                <Play className="w-4 h-4 fill-current text-[var(--ink)]" /> 立即播放
+              </GlassCapsule>
+              <GlassCapsule
+                size="md"
+                onClick={async () => {
+                  await toggleWatchLater(curMedia.id, true);
+                  pushToast(`${curMedia.number} 已加入稍后再看`, 'accent');
+                  setIdx((i) => i + 1);
+                }}
+              >
+                <Clock className="w-4 h-4" /> 稍后再看
+              </GlassCapsule>
+              <PrimaryCta
+                size="md"
+                onClick={async () => {
+                  await toggleFavorite(curMedia.id, true);
+                  pushToast(`${curMedia.number} 已收藏 ♥`, 'accent');
+                  setIdx((i) => i + 1);
+                }}
+              >
+                <Heart className="w-4 h-4 fill-current" /> 收藏
+              </PrimaryCta>
+            </div>
+          </div>
+        </div>
+      ) : kind === 'actor' && curActor ? (
+        <div className="max-w-sm mx-auto glass-card edge-light p-6 text-center space-y-4 shadow-[0_24px_60px_rgba(0,0,0,0.55)]">
+          <div
+            onClick={() => navigate(`/actors/${curActor.id}`)}
+            className="w-44 h-44 mx-auto rounded-full overflow-hidden border-2 border-[var(--accent-2)] bg-black/40 cursor-pointer shadow-xl"
+          >
+            {curActor.image || curActor.avatar ? (
+              <img src={transport.resolveMediaUrl(curActor.image || curActor.avatar)} alt={curActor.name} className="w-full h-full object-cover" />
+            ) : (
+              <div className="w-full h-full flex items-center justify-center text-3xl font-bold text-white/30">
+                {curActor.name.slice(0, 1)}
+              </div>
+            )}
+          </div>
+          <div>
+            <div className="text-lg font-bold text-white">{curActor.name}</div>
+            <div className="text-xs text-[var(--text-dim)] mt-0.5">收录作品 {curActor.count ?? curActor.media_count ?? 0} 部</div>
+          </div>
+          <div className="flex items-center justify-center gap-3">
+            <GlassCapsule size="md" onClick={() => setIdx((i) => i + 1)}>
+              <SkipForward className="w-4 h-4" /> 下一位
+            </GlassCapsule>
+            <PrimaryCta
+              size="md"
+              onClick={async () => {
+                await toggleActorFavorite(curActor.id);
+                pushToast(`已收藏演员 ${curActor.name} ♥`, 'accent');
+                setIdx((i) => i + 1);
+              }}
+            >
+              <Heart className="w-4 h-4 fill-current" /> 收藏演员
+            </PrimaryCta>
+          </div>
+        </div>
+      ) : (
+        <EmptyGlassState title="暂无可划卡片源" />
+      )}
+    </div>
+  );
+};
+
+/* =========================================================================
+ * 4. 自建虚拟分类管理（继承旧仓 SelfFacetPage）
+ * ========================================================================= */
+export const VirtualFacetsPanel: React.FC = () => {
+  const { pushToast } = useApp();
+  const [kind, setKind] = useState<'tag' | 'series' | 'studio'>('tag');
+  const [name, setName] = useState('');
+  const { data: list = [], refetch } = useQuery({
+    queryKey: ['v1-virtual-facets'],
+    queryFn: fetchVirtualFacets,
+    enabled: !transport.isDemoMode(),
+  });
+
+  return (
+    <div className="glass-card p-6 space-y-4">
+      <SectionHeader
+        title="自建虚拟分类（Self Facets）"
+        badge={`${list.length} 个`}
+        subtitle="无需改动原片 NFO，自由创建专属个人标签/系列/厂牌分类层"
+      />
+      <div className="flex flex-wrap gap-2 text-xs">
+        <select
+          value={kind}
+          onChange={(e) => setKind(e.target.value as typeof kind)}
+          className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+        >
+          <option value="tag" className="bg-[#161215]">虚拟标签</option>
+          <option value="series" className="bg-[#161215]">虚拟系列</option>
+          <option value="studio" className="bg-[#161215]">虚拟厂牌</option>
+        </select>
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="输入自建分类名称…"
+          className="flex-1 min-w-[200px] px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+        />
+        <PrimaryCta
+          size="sm"
+          disabled={!name.trim()}
+          onClick={async () => {
+            await createVirtualFacet(kind, name.trim());
+            setName('');
+            pushToast('自建虚拟分类已创建', 'accent');
+            await refetch();
+          }}
+        >
+          <Plus className="w-3.5 h-3.5" /> 新建分类
+        </PrimaryCta>
+      </div>
+      {list.length === 0 ? (
+        <EmptyGlassState icon={<FolderPlus className="w-6 h-6" />} title="暂未创建自定义虚拟分类" />
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+          {list.map((vf, i) => (
+            <div key={`${String(vf.kind)}-${String(vf.name)}-${i}`} className="px-4 py-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between text-xs">
+              <div>
+                <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] mr-2">
+                  {String(vf.kind)}
+                </span>
+                <span className="font-semibold text-white">{String(vf.name)}</span>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  await deleteVirtualFacet(String(vf.kind), String(vf.name));
+                  pushToast('已删除该虚拟分类', 'info');
+                  await refetch();
+                }}
+                className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* =========================================================================
+ * 5. 已用 AI 拆解的影片总览（对照鸿蒙 v3.0.1.0 AnalyzedFilmsPage）
+ * ========================================================================= */
+export const AnalyzedFilmsPanel: React.FC = () => {
+  const navigate = useNavigate();
+  const [q, setQ] = useState('');
+  const [storyOnly, setStoryOnly] = useState(false);
+
+  const { data, isLoading } = useQuery({
+    queryKey: ['v1-analyzed-films', q, storyOnly],
+    queryFn: () => fetchAnalyzedFilmsV1({ limit: 48, offset: 0, q, story_only: storyOnly }),
+    enabled: !transport.isDemoMode(),
+  });
+
+  const items = data?.items ?? [];
+
+  return (
+    <div className="space-y-4">
+      <SectionHeader
+        title="已用 AI 拆解的影片"
+        badge={`${data?.total ?? items.length} 部`}
+        subtitle="支持按番号/片名/剧情摘要搜索，点「视觉小说」直达图文故事模式"
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder="搜番号、标题或剧情…"
+                className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-48"
+              />
+            </div>
+            <GlassCapsule size="sm" active={storyOnly} onClick={() => setStoryOnly((v) => !v)}>
+              <BookOpen className="w-3.5 h-3.5" /> 仅看已有轻小说
+            </GlassCapsule>
+          </div>
+        }
+      />
+
+      {isLoading ? (
+        <div className="py-10 text-center text-xs text-[var(--text-dim)]">正在加载已拆解影片…</div>
+      ) : items.length === 0 ? (
+        <EmptyGlassState
+          icon={<Sparkles className="w-6 h-6" />}
+          title="暂无匹配的已拆解影片"
+          desc="在影片详情页点击「AI 拆解章节」或在管理台开启自动拆解后，影片会自动汇聚于此。"
+        />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {items.map((it, idx) => {
+            const mid = Number(it.metadata_id || it.item_id || it.id || 0);
+            const poster = String(it.fanart || it.poster || it.thumb || '');
+            return (
+              <div
+                key={`${mid}-${idx}`}
+                onClick={() => mid && navigate(`/item/${mid}`)}
+                className="glass-card p-3.5 flex gap-3.5 cursor-pointer hover:border-[var(--ink)] transition-colors"
+              >
+                <div className="w-24 aspect-[116/164] rounded-xl overflow-hidden bg-black/50 shrink-0">
+                  {poster ? <img src={transport.resolveMediaUrl(poster)} alt="" className="w-full h-full object-cover" /> : null}
+                </div>
+                <div className="min-w-0 flex-1 flex flex-col justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-mono font-bold text-[var(--ink)]">{String(it.number || it.canonical_key || '')}</span>
+                      <span className="text-[10px] text-[var(--text-faint)] tabular-nums">
+                        {Number(it.chapter_count || 0)} 幕
+                      </span>
+                    </div>
+                    <div className="text-xs font-semibold text-white line-clamp-2">{String(it.title || '')}</div>
+                    {it.summary ? (
+                      <p className="text-[11px] text-[var(--text-dim)] line-clamp-2 leading-relaxed">{String(it.summary)}</p>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center justify-end gap-1.5">
+                    {mid > 0 ? (
+                      <GlassCapsule
+                        size="sm"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          navigate(`/story/${mid}`);
+                        }}
+                      >
+                        <BookOpen className="w-3 h-3 text-[var(--ink)]" /> 视觉小说
+                      </GlassCapsule>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};

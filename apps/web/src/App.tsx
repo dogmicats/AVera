@@ -1,0 +1,62 @@
+import React from 'react';
+import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
+import { AppProvider } from '@/state/appStore';
+import { AppShell } from '@/components/layout/AppShell';
+import { HomePage } from '@/pages/HomePage';
+import { LibraryPage } from '@/pages/LibraryPage';
+import { FacetsPage } from '@/pages/FacetsPage';
+import { ActorsPage } from '@/pages/ActorsPage';
+import { ActorDetailPage } from '@/pages/ActorDetailPage';
+import { DiscoverPage } from '@/pages/DiscoverPage';
+import { RadarPage } from '@/pages/RadarPage';
+import { ShortsPage } from '@/pages/ShortsPage';
+import { MinePage } from '@/pages/MinePage';
+import { DetailPage } from '@/pages/DetailPage';
+import { PlayerPage } from '@/pages/PlayerPage';
+import { StoryModePage } from '@/pages/StoryModePage';
+import { AdminConsolePage } from '@/pages/AdminConsolePage';
+import { AdvancedFilterPage } from '@/pages/AdvancedFilterPage';
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 60_000,
+      retry: 1,
+      refetchOnWindowFocus: false,
+    },
+  },
+});
+
+export const App: React.FC = () => (
+  <ErrorBoundary>
+    <QueryClientProvider client={queryClient}>
+      <AppProvider>
+        <HashRouter>
+          <AppShell>
+            <Routes>
+              <Route path="/" element={<HomePage />} />
+              <Route path="/library" element={<LibraryPage />} />
+              <Route path="/facets" element={<FacetsPage />} />
+              <Route path="/actors" element={<ActorsPage />} />
+              <Route path="/actors/:id" element={<ActorDetailPage />} />
+              <Route path="/discover" element={<DiscoverPage />} />
+              <Route path="/radar" element={<RadarPage />} />
+              <Route path="/shorts" element={<ShortsPage />} />
+              <Route path="/mine" element={<MinePage />} />
+              <Route path="/item/:id" element={<DetailPage />} />
+              <Route path="/play/:id" element={<PlayerPage />} />
+              <Route path="/story/:id" element={<StoryModePage />} />
+              <Route path="/admin" element={<AdminConsolePage />} />
+              <Route path="/advanced-filter" element={<AdvancedFilterPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </AppShell>
+        </HashRouter>
+      </AppProvider>
+    </QueryClientProvider>
+  </ErrorBoundary>
+);
+
+export default App;

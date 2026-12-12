@@ -1,0 +1,958 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import {
+  ArrowLeft,
+  Camera,
+  ExternalLink,
+  HardDrive,
+  ListVideo,
+  Maximize,
+  MessageSquarePlus,
+  Minimize2,
+  Pause,
+  PictureInPicture2,
+  Play,
+  RotateCcw,
+  Sparkles,
+  Subtitles,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { isTauriRuntime, transport } from '@/adapters/transport';
+import { desktopBridge, type NativeMpvState } from '@/adapters/desktop';
+import {
+  convertSubtitleToVtt,
+  formatMs,
+  formatTime,
+  getPlayerCapabilities,
+  launchExternalPlayer,
+  mayNeedExternalPlayer,
+  shiftVttTimestamps,
+} from '@/adapters/player';
+import { fetchItemCatalogDetailV1 } from '@/api/averaV1';
+import {
+  createAnnotation,
+  fetchAnnotations,
+  fetchChapters,
+  fetchItemDetail,
+  fetchPreviewMeta,
+  fetchSubtitles,
+  reportHistory,
+  snapHighlightFrame,
+} from '@/api/client';
+import { useApp } from '@/state/appStore';
+import { GlassCapsule, GlassIconButton } from '@/components/ui/GlassKit';
+import type { MediaChapter } from '@/types/amane';
+
+const RATES = [0.75, 1, 1.25, 1.5, 2];
+
+export const PlayerPage: React.FC = () => {
+  const { id } = useParams();
+  const metaId = Number(id || 0);
+  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const { pushToast, prefs, updatePrefs, setMiniPlayer, mpvInfo } = useApp();
+
+  const startSec = Number(searchParams.get('t') || 0);
+  const fileKey = searchParams.get('key') || '';
+  const initialPlotOnly = searchParams.get('plotOnly') === '1';
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const [playing, setPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(startSec);
+  const [duration, setDuration] = useState(0);
+  const [volume, setVolume] = useState(0.9);
+  const [muted, setMuted] = useState(false);
+  const [rate, setRate] = useState(1);
+  const [plotOnly, setPlotOnly] = useState(initialPlotOnly);
+  const [skipBackFrom, setSkipBackFrom] = useState<number | null>(null);
+  const [remuxMode, setRemuxMode] = useState<'auto' | 'direct' | 'remux'>('auto');
+  const [nativeState, setNativeState] = useState<NativeMpvState | null>(null);
+  const [usedSmb, setUsedSmb] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [chromeVisible, setChromeVisible] = useState(true);
+  const [hudText, setHudText] = useState('');
+
+  const [selectedSubId, setSelectedSubId] = useState('');
+  const [rawVtt, setRawVtt] = useState('');
+  const [subOffset, setSubOffset] = useState(0);
+  const [subBlobUrl, setSubBlobUrl] = useState('');
+  const [noteInput, setNoteInput] = useState('');
+  const [hoverBar, setHoverBar] = useState<{ pct: number; sec: number; chapter?: MediaChapter } | null>(null);
+
+  const hideTimerRef = useRef<number | null>(null);
+  const hudTimerRef = useRef<number | null>(null);
+
+  const flashHud = (text: string) => {
+    setHudText(text);
+    if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
+    hudTimerRef.current = window.setTimeout(() => setHudText(''), 1100);
+  };
+
+  const { data: detail } = useQuery({
+    queryKey: ['item', metaId],
+    queryFn: () => fetchItemDetail(metaId),
+    enabled: metaId > 0,
+  });
+
+  const canonicalKey = detail?.canonical_key || detail?.number || '';
+  const { data: v1Detail } = useQuery({
+    queryKey: ['item-v1', canonicalKey],
+    queryFn: () => fetchItemCatalogDetailV1(canonicalKey),
+    enabled: Boolean(canonicalKey) && !transport.isDemoMode(),
+  });
+
+  const { data: chaptersData } = useQuery({
+    queryKey: ['chapters', metaId],
+    queryFn: () => fetchChapters(metaId),
+    enabled: metaId > 0,
+  });
+
+  const { data: subtitles = [] } = useQuery({
+    queryKey: ['subtitles', metaId],
+    queryFn: () => fetchSubtitles(metaId),
+    enabled: metaId > 0,
+  });
+
+  const { data: previewMeta } = useQuery({
+    queryKey: ['preview-meta', metaId],
+    queryFn: () => fetchPreviewMeta(metaId),
+    enabled: metaId > 0,
+  });
+
+  const { data: annotations = [], refetch: refetchAnns } = useQuery({
+    queryKey: ['annotations', metaId],
+    queryFn: () => fetchAnnotations(metaId, fileKey),
+    enabled: metaId > 0,
+  });
+
+  const chapters = chaptersData?.chapters ?? [];
+  const caps = getPlayerCapabilities();
+  const useNativeMpv = isTauriRuntime() && Boolean(mpvInfo?.available);
+  const v1Sources = (v1Detail?.sources as Array<{
+    id?: number;
+    file_path?: string;
+    desktop_smb_path?: string;
+    play_direct?: string;
+    play_remux?: string;
+  }> | undefined) ?? detail?.sources ?? [];
+  const primarySource = v1Sources[0];
+  const needsRemuxInWeb = !useNativeMpv && mayNeedExternalPlayer(primarySource?.file_path || detail?.files?.[0]?.path);
+  const effectiveRemux = remuxMode === 'remux' || (remuxMode === 'auto' && needsRemuxInWeb);
+
+  const signedStreamPath = effectiveRemux
+    ? primarySource?.play_remux || primarySource?.play_direct
+    : primarySource?.play_direct || primarySource?.play_remux;
+
+  const streamUrl = !transport.isDemoMode()
+    ? signedStreamPath
+      ? transport.resolveMediaUrl(signedStreamPath)
+      : transport.resolvePlayUrl(metaId, fileKey)
+    : '';
+  const absPlayUrl = signedStreamPath
+    ? transport.resolveAbsoluteUrl(signedStreamPath)
+    : transport.resolveAbsolutePlayUrl(metaId, fileKey);
+  const totalSec = duration || detail?.duration || 7200;
+
+  // Tauri 2 原生 libmpv 硬解播放加载与 250ms 状态同步 + 退出零残留停止
+  useEffect(() => {
+    if (!useNativeMpv || !absPlayUrl || transport.isDemoMode()) return;
+    let alive = true;
+    const sub = subtitles.find((s) => s.id === selectedSubId);
+    const subAbs = sub?.url ? transport.resolveAbsoluteUrl(sub.url) : '';
+    void desktopBridge
+      .mpvLoad({
+        url: absPlayUrl,
+        title: `${detail?.number || ''} ${detail?.title || ''}`.trim() || `AVera #${metaId}`,
+        startSec,
+        subtitleUrl: subAbs,
+        smbPath: primarySource?.desktop_smb_path || '',
+        authToken: transport.getConfig().token,
+        hwdec: 'auto-safe',
+        vo: 'gpu-next',
+      })
+      .then((res) => {
+        if (!alive || !res) return;
+        setUsedSmb(Boolean(res.used_smb));
+        if (!res.ok && res.error) {
+          pushToast(`libmpv 起播失败：${res.error}`, 'danger');
+        }
+      });
+
+    const poll = window.setInterval(async () => {
+      const st = await desktopBridge.mpvGetState();
+      if (!alive || !st) return;
+      setNativeState(st);
+      setPlaying(st.playing && !st.paused);
+      if (st.duration > 0) setDuration(st.duration);
+      setCurrentTime(st.position);
+      setMuted(st.muted);
+    }, 250);
+
+    return () => {
+      alive = false;
+      window.clearInterval(poll);
+      void desktopBridge.mpvStop();
+    };
+  }, [useNativeMpv, absPlayUrl, metaId, startSec, primarySource?.desktop_smb_path]);
+
+  // 自动隐藏播控栏（3.5s 无鼠标移动且正在播放）
+  const bumpChrome = () => {
+    setChromeVisible(true);
+    if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+    hideTimerRef.current = window.setTimeout(() => {
+      if (videoRef.current && !videoRef.current.paused) setChromeVisible(false);
+    }, 3500);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
+    };
+  }, []);
+
+  // 自动选择第一条外挂字幕
+  useEffect(() => {
+    if (!selectedSubId && subtitles.length > 0) {
+      const def = subtitles.find((s) => s.selected) ?? subtitles[0];
+      if (def) setSelectedSubId(def.id);
+    }
+  }, [subtitles, selectedSubId]);
+
+  useEffect(() => {
+    let active = true;
+    const loadSub = async () => {
+      if (!selectedSubId || transport.isDemoMode()) {
+        setRawVtt('');
+        return;
+      }
+      const sub = subtitles.find((s) => s.id === selectedSubId);
+      const url = sub?.url
+        ? transport.resolveMediaUrl(sub.url)
+        : transport.resolveMediaUrl(`/api/user/subtitle/${selectedSubId}`);
+      try {
+        const resp = await fetch(url, { credentials: 'same-origin' });
+        if (!resp.ok || !active) return;
+        const text = await resp.text();
+        if (active) setRawVtt(convertSubtitleToVtt(text));
+      } catch {
+        if (active) setRawVtt('');
+      }
+    };
+    void loadSub();
+    return () => {
+      active = false;
+    };
+  }, [selectedSubId, subtitles]);
+
+  // 字幕偏移实时生效
+  useEffect(() => {
+    if (!rawVtt) {
+      setSubBlobUrl('');
+      return;
+    }
+    const shifted = shiftVttTimestamps(rawVtt, subOffset);
+    const blob = new Blob([shifted], { type: 'text/vtt' });
+    const url = URL.createObjectURL(blob);
+    setSubBlobUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [rawVtt, subOffset]);
+
+  // 定期上报播放进度
+  useEffect(() => {
+    if (!metaId || transport.isDemoMode()) return;
+    const idTimer = window.setInterval(() => {
+      const v = videoRef.current;
+      if (v && !v.paused && v.currentTime > 5) {
+        void reportHistory(metaId, v.currentTime, v.duration || totalSec, false);
+      }
+    }, 15000);
+    return () => {
+      window.clearInterval(idTimer);
+      const v = videoRef.current;
+      if (v && v.currentTime > 5) {
+        void reportHistory(metaId, v.currentTime, v.duration || totalSec, v.ended);
+      }
+    };
+  }, [metaId, totalSec]);
+
+  // 「只看剧情」自动跳过非剧情幕（带 1.5s 回看胶囊）
+  useEffect(() => {
+    if (!plotOnly || chapters.length === 0) return;
+    const ms = currentTime * 1000;
+    const cur = chapters.find((c) => ms >= c.start_ms && ms < c.end_ms);
+    if (cur && cur.kind !== 'plot') {
+      const nextPlot = chapters.find((c) => c.start_ms >= cur.end_ms && c.kind === 'plot');
+      if (nextPlot) {
+        const prevSec = currentTime;
+        setSkipBackFrom(prevSec);
+        const targetSec = nextPlot.start_ms / 1000;
+        if (useNativeMpv) {
+          void desktopBridge.mpvCommand('seek', targetSec);
+        } else if (videoRef.current) {
+          videoRef.current.currentTime = targetSec;
+        }
+        pushToast(`只看剧情 · 已跳至「${nextPlot.title}」`, 'accent');
+        window.setTimeout(() => setSkipBackFrom((curVal) => (curVal === prevSec ? null : curVal)), 4500);
+      }
+    }
+  }, [plotOnly, currentTime, chapters, pushToast, useNativeMpv]);
+
+  const seekTo = (sec: number) => {
+    const clamped = Math.max(0, Math.min(totalSec, sec));
+    setCurrentTime(clamped);
+    if (useNativeMpv) {
+      void desktopBridge.mpvCommand('seek', clamped);
+    } else if (videoRef.current) {
+      videoRef.current.currentTime = clamped;
+    }
+  };
+
+  const togglePlay = () => {
+    if (useNativeMpv) {
+      void desktopBridge.mpvCommand('toggle');
+      flashHud(playing ? '暂停' : '播放');
+      return;
+    }
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) {
+      void v.play().catch(() => {});
+      flashHud('播放');
+    } else {
+      v.pause();
+      setChromeVisible(true);
+      flashHud('暂停');
+    }
+  };
+
+  const handleSnap = async () => {
+    try {
+      await snapHighlightFrame(metaId, currentTime * 1000);
+      pushToast(`已截帧 ${formatTime(currentTime)} 并收藏到亮点墙`, 'accent');
+    } catch {
+      pushToast('截帧失败（需服务端 ffmpeg 支持）', 'danger');
+    }
+  };
+
+  const handleMinimizeToFloat = () => {
+    setMiniPlayer({
+      metaId,
+      number: detail?.number || `#${metaId}`,
+      title: detail?.title || '',
+      poster: detail?.fanart || detail?.poster,
+      fileKey,
+      currentTime,
+      duration: totalSec,
+      streamUrl,
+    });
+    navigate(-1);
+  };
+
+  const seekStep = prefs.seekStep || 10;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === ' ') {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        seekTo(currentTime + seekStep);
+        flashHud(`+${seekStep}s`);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        seekTo(currentTime - seekStep);
+        flashHud(`-${seekStep}s`);
+      } else if (e.key.toLowerCase() === 'm') {
+        setMuted((v) => !v);
+      } else if (e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleSnap();
+      } else if (e.key === 'Escape') {
+        navigate(-1);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [currentTime, navigate, seekStep]);
+
+  const activeChapter = useMemo(() => {
+    const ms = currentTime * 1000;
+    return chapters.find((c) => ms >= c.start_ms && ms <= c.end_ms);
+  }, [chapters, currentTime]);
+
+  const togglePip = async () => {
+    try {
+      const v = videoRef.current;
+      if (!v) return;
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else if (v.requestPictureInPicture) {
+        await v.requestPictureInPicture();
+      }
+    } catch {
+      pushToast('当前浏览器未开启系统画中画，已可使用应用内迷你小窗', 'info');
+    }
+  };
+
+  const toggleFullscreen = async () => {
+    const el = containerRef.current;
+    if (!el) return;
+    if (!document.fullscreenElement) await el.requestFullscreen?.();
+    else await document.exitFullscreen?.();
+  };
+
+  // 计算进度条悬停雪碧图切片样式
+  let hoverSpriteStyle: React.CSSProperties | null = null;
+  if (hoverBar && previewMeta?.ok && previewMeta.url && (previewMeta.cols || 0) > 0 && (previewMeta.rows || 0) > 0) {
+    const cols = previewMeta.cols!;
+    const rows = previewMeta.rows!;
+    const count = previewMeta.count || cols * rows;
+    const idx = Math.min(count - 1, Math.floor(hoverBar.pct * count));
+    const col = idx % cols;
+    const row = Math.floor(idx / cols);
+    const posX = cols > 1 ? (col / (cols - 1)) * 100 : 0;
+    const posY = rows > 1 ? (row / (rows - 1)) * 100 : 0;
+    hoverSpriteStyle = {
+      backgroundImage: `url("${transport.resolveMediaUrl(previewMeta.url)}")`,
+      backgroundSize: `${cols * 100}% ${rows * 100}%`,
+      backgroundPosition: `${posX}% ${posY}%`,
+      backgroundRepeat: 'no-repeat',
+    };
+  }
+
+  return (
+    <div
+      ref={containerRef}
+      onMouseMove={bumpChrome}
+      className="fixed inset-0 bg-[#07070A] text-white flex overflow-hidden select-none"
+      onWheel={(e) => {
+        if (Math.abs(e.deltaY) < 4) return;
+        const nextVol = Math.max(0, Math.min(1, volume + (e.deltaY < 0 ? 0.05 : -0.05)));
+        setVolume(nextVol);
+        if (videoRef.current) videoRef.current.volume = nextVol;
+        flashHud(`音量 ${Math.round(nextVol * 100)}%`);
+      }}
+    >
+      {/* 字幕样式动态注入（与鸿蒙端 SubStyle 对齐） */}
+      <style>{`
+        video::cue {
+          font-size: ${prefs.subStyle.fontSize}px;
+          color: ${prefs.subStyle.color};
+          background-color: rgba(0, 0, 0, ${prefs.subStyle.bgOpacity});
+          text-shadow: 0 2px 6px rgba(0,0,0,0.95);
+        }
+      `}</style>
+
+      {/* 主画面区 */}
+      <div className="flex-1 relative flex flex-col justify-between min-w-0 bg-black">
+        {/* 顶部悬浮信息栏 */}
+        <div
+          className={[
+            'relative z-20 px-5 py-4 flex items-center justify-between gap-3 bg-gradient-to-b from-black/85 via-black/45 to-transparent transition-opacity duration-300',
+            chromeVisible ? 'opacity-100' : 'opacity-0 pointer-events-none',
+          ].join(' ')}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <GlassIconButton round onClick={() => navigate(-1)} title="返回 (Esc)">
+              <ArrowLeft className="w-4 h-4" />
+            </GlassIconButton>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-[var(--ink)] tabular-nums">{detail?.number}</span>
+                <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-white/80">
+                  {useNativeMpv
+                    ? `libmpv 硬解${nativeState?.hwdec_current ? ` · ${nativeState.hwdec_current}` : ''}${usedSmb ? ' · SMB 直通' : ''}`
+                    : effectiveRemux
+                      ? 'Web Remux (零重编码)'
+                      : 'Web Direct Play'}
+                </span>
+                {activeChapter ? (
+                  <span className="text-xs text-[var(--gold)] truncate">· {activeChapter.title}</span>
+                ) : null}
+              </div>
+              <div className="text-sm font-semibold truncate">{detail?.title}</div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <GlassCapsule
+              size="sm"
+              active={plotOnly}
+              onClick={() => setPlotOnly((v) => !v)}
+              title="自动跳过非剧情段落"
+            >
+              <Sparkles className="w-3.5 h-3.5" /> 只看剧情 {plotOnly ? '开' : '关'}
+            </GlassCapsule>
+            <GlassCapsule size="sm" onClick={handleMinimizeToFloat} title="缩小为应用内悬浮小窗继续逛片库">
+              <Minimize2 className="w-3.5 h-3.5" /> 迷你小窗
+            </GlassCapsule>
+            {!useNativeMpv ? (
+              <GlassCapsule
+                size="sm"
+                active={effectiveRemux}
+                onClick={() => setRemuxMode((m) => (m === 'remux' ? 'direct' : 'remux'))}
+                title="在浏览器直播与服务端零重编码 Remux 间切换"
+              >
+                {effectiveRemux ? 'Remux' : 'Direct'}
+              </GlassCapsule>
+            ) : null}
+            <GlassCapsule
+              size="sm"
+              onClick={() => void launchExternalPlayer(prefs.defaultExternalPlayer, primarySource?.desktop_smb_path || absPlayUrl)}
+              title="唤起本机外部播放器逃生舱"
+            >
+              {prefs.defaultExternalPlayer} 直播 <ExternalLink className="w-3 h-3" />
+            </GlassCapsule>
+            <GlassIconButton
+              round
+              active={drawerOpen}
+              title="切换章节与字幕侧栏"
+              onClick={() => setDrawerOpen((v) => !v)}
+            >
+              <ListVideo className="w-4 h-4" />
+            </GlassIconButton>
+          </div>
+        </div>
+
+        {/* 视频渲染层（Tauri 2 原生 libmpv 硬件直出 / Web HTML5 + Remux） */}
+        <div className="flex-1 relative flex items-center justify-center overflow-hidden" onClick={togglePlay}>
+          {skipBackFrom !== null ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setPlotOnly(false);
+                seekTo(Math.max(0, skipBackFrom - 1.5));
+                setSkipBackFrom(null);
+              }}
+              className="absolute top-5 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-full glass-bar edge-light edge-light-accent text-xs font-semibold text-[var(--ink)] flex items-center gap-2 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> 已自动跳过非剧情段 · 点击回退 1.5s 查看
+            </button>
+          ) : null}
+
+          {useNativeMpv ? (
+            <div className="relative z-10 max-w-xl mx-auto p-6 rounded-3xl glass-bar edge-light text-center space-y-3">
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)] text-xs font-semibold">
+                <HardDrive className="w-3.5 h-3.5" />
+                原生 libmpv 零转码硬解引擎运行中 {usedSmb ? '· 局域网 SMB 直通' : ''}
+              </div>
+              <div className="text-base font-bold text-white">{detail?.number} · {detail?.title}</div>
+              <div className="flex flex-wrap justify-center gap-2 text-[11px] text-[var(--text-dim)] tabular-nums">
+                <span>视频：{nativeState?.video_codec || 'HEVC/H.264 硬件探测中'}</span>
+                <span>· 音频：{nativeState?.audio_codec || '直出'}</span>
+                {nativeState?.width ? <span>· {nativeState.width}×{nativeState.height}</span> : null}
+                <span>· 硬件解码：{nativeState?.hwdec_current || 'auto-safe'}</span>
+                <span>· ASS 特效字幕原生渲染</span>
+              </div>
+              <p className="text-[11px] text-[var(--text-faint)]">
+                底部液态玻璃播控条、章节跳秒与快捷键已实时绑定至原生 libmpv 窗口
+              </p>
+            </div>
+          ) : streamUrl ? (
+            <video
+              ref={videoRef}
+              src={streamUrl}
+              muted={muted}
+              playsInline
+              autoPlay
+              onLoadedMetadata={(e) => {
+                const v = e.currentTarget;
+                setDuration(v.duration || 0);
+                v.volume = volume;
+                v.playbackRate = rate;
+                if (startSec > 0) v.currentTime = startSec;
+              }}
+              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+              onPlay={() => setPlaying(true)}
+              onPause={() => setPlaying(false)}
+              className="w-full h-full object-contain"
+            >
+              {subBlobUrl ? (
+                <track kind="subtitles" src={subBlobUrl} srcLang="zh" label="外挂字幕" default />
+              ) : null}
+            </video>
+          ) : (
+            <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center gap-4">
+              {detail?.fanart ? (
+                <img
+                  src={transport.resolveMediaUrl(detail.fanart)}
+                  alt=""
+                  className="absolute inset-0 w-full h-full object-cover opacity-35 blur-sm"
+                />
+              ) : null}
+              <div className="relative z-10 glass-bar edge-light rounded-3xl p-6 max-w-md space-y-2">
+                <div className="text-base font-bold text-white">离线预览播控画布</div>
+                <p className="text-xs text-[var(--text-dim)] leading-relaxed">
+                  当前处于离线 UI 预览模式。连接实机服务端（:8771 / :8770）后将自动拉流直通播放，并支持雪碧图悬停预览、字幕时间微调与一键唤起本机 mpv / PotPlayer / IINA。
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* 中央轻量 HUD 反馈 */}
+          {hudText ? (
+            <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 px-5 py-2.5 rounded-full glass-bar edge-light text-sm font-semibold text-white">
+              {hudText}
+            </div>
+          ) : null}
+        </div>
+
+        {/* 底部液态玻璃播控条 */}
+        <div
+          className={[
+            'relative z-20 px-5 pb-5 pt-8 bg-gradient-to-t from-black/95 via-black/70 to-transparent space-y-3 transition-opacity duration-300',
+            chromeVisible ? 'opacity-100' : 'opacity-0 pointer-events-none',
+          ].join(' ')}
+        >
+          {/* 章节分色进度条 + 雪碧图悬停气泡 */}
+          <div
+            className="relative h-5 flex items-center cursor-pointer group"
+            onMouseMove={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              const sec = pct * totalSec;
+              const ch = chapters.find((c) => sec * 1000 >= c.start_ms && sec * 1000 <= c.end_ms);
+              setHoverBar({ pct, sec, chapter: ch });
+            }}
+            onMouseLeave={() => setHoverBar(null)}
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              seekTo(pct * totalSec);
+            }}
+          >
+            {hoverBar ? (
+              <div
+                className="absolute bottom-7 -translate-x-1/2 rounded-2xl glass-bar edge-light overflow-hidden pointer-events-none shadow-2xl"
+                style={{ left: `${Math.min(90, Math.max(10, hoverBar.pct * 100))}%` }}
+              >
+                {hoverSpriteStyle ? (
+                  <div className="w-44 aspect-video bg-black" style={hoverSpriteStyle} />
+                ) : null}
+                <div className="px-3 py-1.5 text-[11px] whitespace-nowrap">
+                  <span className="font-bold text-[var(--ink)] tabular-nums">{formatTime(hoverBar.sec)}</span>
+                  {hoverBar.chapter ? (
+                    <span className="ml-2 text-white">{hoverBar.chapter.title}</span>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            <div className="w-full h-1.5 group-hover:h-2.5 transition-all rounded-full bg-white/15 overflow-hidden relative">
+              {chapters.map((ch) => {
+                const left = (ch.start_ms / 1000 / totalSec) * 100;
+                const width = Math.max(1, ((ch.end_ms - ch.start_ms) / 1000 / totalSec) * 100);
+                return (
+                  <div
+                    key={ch.idx}
+                    className="absolute inset-y-0"
+                    style={{
+                      left: `${left}%`,
+                      width: `${width}%`,
+                      background:
+                        ch.kind === 'plot'
+                          ? 'rgba(var(--accent-rgb), 0.36)'
+                          : 'rgba(242, 193, 78, 0.24)',
+                      borderRight: '1px solid rgba(0,0,0,0.65)',
+                    }}
+                  />
+                );
+              })}
+
+              {/* 弹幕笔记标记点 */}
+              {annotations.map((a) => (
+                <div
+                  key={a.id}
+                  className="absolute top-0 bottom-0 w-1 bg-[var(--gold)] z-10"
+                  style={{ left: `${Math.min(99, (a.time_sec / totalSec) * 100)}%` }}
+                />
+              ))}
+
+              <div
+                className="absolute inset-y-0 left-0 rounded-full"
+                style={{
+                  width: `${Math.min(100, (currentTime / Math.max(1, totalSec)) * 100)}%`,
+                  background: 'linear-gradient(90deg, var(--accent), var(--accent-2))',
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <GlassIconButton round onClick={togglePlay} title="播放/暂停 (Space)">
+                {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current" />}
+              </GlassIconButton>
+
+              <GlassIconButton round onClick={() => setMuted((v) => !v)} title="静音 (M)">
+                {muted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </GlassIconButton>
+
+              <span className="text-xs text-white/90 tabular-nums">
+                {formatTime(currentTime)} <span className="text-white/45">/ {formatTime(totalSec)}</span>
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  const next = RATES[(RATES.indexOf(rate) + 1) % RATES.length];
+                  setRate(next);
+                  if (videoRef.current) videoRef.current.playbackRate = next;
+                  flashHud(`${next}x 倍速`);
+                }}
+              >
+                {rate}x
+              </GlassCapsule>
+
+              <GlassCapsule size="sm" onClick={() => void handleSnap()} title="截当前高清帧加入亮点 (S)">
+                <Camera className="w-3.5 h-3.5 text-[var(--ink)]" /> 截帧 (S)
+              </GlassCapsule>
+
+              {caps.supportsPip ? (
+                <GlassIconButton round onClick={() => void togglePip()} title="系统画中画">
+                  <PictureInPicture2 className="w-4 h-4" />
+                </GlassIconButton>
+              ) : null}
+
+              <GlassIconButton round onClick={() => void toggleFullscreen()} title="全屏">
+                <Maximize className="w-4 h-4" />
+              </GlassIconButton>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 右侧抽屉：外挂字幕 & 样式微调 + AI 章节 + 实时时间点笔记 */}
+      {drawerOpen ? (
+        <aside className="flex w-80 shrink-0 flex-col bg-[#111016]/95 border-l border-[var(--stroke)] p-4 gap-4 overflow-y-auto z-30">
+          {/* 1. 字幕轨 + 偏移 + 样式 */}
+          <div className="space-y-2.5">
+            <div className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
+              <Subtitles className="w-4 h-4" /> 外挂字幕与微调
+            </div>
+            <div className="space-y-1">
+              <button
+                type="button"
+                onClick={() => setSelectedSubId('')}
+                className={`w-full px-3 py-1.5 rounded-xl text-left text-xs cursor-pointer ${
+                  selectedSubId === '' ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-white/[0.04] text-[var(--text-dim)]'
+                }`}
+              >
+                关闭字幕
+              </button>
+              {subtitles.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => setSelectedSubId(s.id)}
+                  className={`w-full px-3 py-1.5 rounded-xl text-left text-xs truncate cursor-pointer ${
+                    selectedSubId === s.id
+                      ? 'bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)]'
+                      : 'bg-white/[0.04] text-white/85 hover:bg-white/[0.08]'
+                  }`}
+                >
+                  {s.label || s.name}
+                </button>
+              ))}
+            </div>
+
+            {/* 时间偏移 & 字幕全套样式 & 快进步长（与鸿蒙 SubStyle / PlayerSettings 对齐） */}
+            <div className="p-2.5 rounded-xl bg-white/[0.03] border border-[var(--stroke)] space-y-2.5 text-[11px]">
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--text-dim)]">时间偏移</span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setSubOffset((o) => Number((o - 0.5).toFixed(1)))}
+                    className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
+                  >
+                    -0.5s
+                  </button>
+                  <button
+                    type="button"
+                    title="点击归零"
+                    onClick={() => setSubOffset(0)}
+                    className="w-11 text-center text-[var(--ink)] tabular-nums hover:underline cursor-pointer"
+                  >
+                    {subOffset > 0 ? `+${subOffset}s` : `${subOffset}s`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubOffset((o) => Number((o + 0.5).toFixed(1)))}
+                    className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
+                  >
+                    +0.5s
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--text-dim)]">字幕字号</span>
+                <div className="flex items-center gap-1">
+                  {[16, 20, 24, 28].map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => updatePrefs({ subStyle: { ...prefs.subStyle, fontSize: sz } })}
+                      className={`px-1.5 py-0.5 rounded cursor-pointer ${
+                        prefs.subStyle.fontSize === sz ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-white/10 text-white/70'
+                      }`}
+                    >
+                      {sz}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--text-dim)]">字幕字色</span>
+                <div className="flex items-center gap-1.5">
+                  {[
+                    { c: '#FFFFFF', lbl: '纯白' },
+                    { c: '#F6CD84', lbl: '暖金' },
+                    { c: '#78E2D7', lbl: '青碧' },
+                    { c: '#FF9EBF', lbl: '樱粉' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.c}
+                      type="button"
+                      title={opt.lbl}
+                      onClick={() => updatePrefs({ subStyle: { ...prefs.subStyle, color: opt.c } })}
+                      className={`w-4 h-4 rounded-full border cursor-pointer ${
+                        prefs.subStyle.color === opt.c ? 'border-white scale-110 ring-2 ring-[var(--ink)]' : 'border-white/30'
+                      }`}
+                      style={{ backgroundColor: opt.c }}
+                    />
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--text-dim)]">底色透明</span>
+                <div className="flex items-center gap-1">
+                  {[
+                    { v: 0, lbl: '无底' },
+                    { v: 0.45, lbl: '半透' },
+                    { v: 0.78, lbl: '深底' },
+                  ].map((bg) => (
+                    <button
+                      key={bg.lbl}
+                      type="button"
+                      onClick={() => updatePrefs({ subStyle: { ...prefs.subStyle, bgOpacity: bg.v } })}
+                      className={`px-1.5 py-0.5 rounded cursor-pointer ${
+                        Math.abs(prefs.subStyle.bgOpacity - bg.v) < 0.05 ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-white/10 text-white/70'
+                      }`}
+                    >
+                      {bg.lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-between pt-1.5 border-t border-white/10">
+                <span className="text-[var(--text-dim)]">左右键步长</span>
+                <div className="flex items-center gap-1">
+                  {[5, 10, 15, 30].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => {
+                        updatePrefs({ seekStep: sec });
+                        flashHud(`快进步长 ${sec}s`);
+                      }}
+                      className={`px-1.5 py-0.5 rounded cursor-pointer tabular-nums ${
+                        seekStep === sec ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-white/10 text-white/70'
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 2. AI 章节 */}
+          <div className="space-y-2 pt-3 border-t border-[var(--stroke)]">
+            <div className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
+              <Sparkles className="w-4 h-4" /> AI 剧情章节（{chapters.length} 幕）
+            </div>
+            <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+              {chapters.map((ch) => {
+                const isCur = activeChapter?.idx === ch.idx;
+                return (
+                  <button
+                    key={ch.idx}
+                    type="button"
+                    onClick={() => seekTo(ch.start_ms / 1000)}
+                    className={[
+                      'w-full p-2.5 rounded-xl text-left transition-colors cursor-pointer space-y-1 border',
+                      isCur
+                        ? 'bg-[rgba(var(--accent-rgb),0.2)] border-[rgba(var(--ink-rgb),0.55)]'
+                        : 'bg-white/[0.04] border-transparent hover:bg-white/[0.08]',
+                    ].join(' ')}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className={ch.kind === 'plot' ? 'text-[var(--ink)] font-semibold' : 'text-[var(--gold)]'}>
+                        {ch.kind === 'plot' ? '剧情' : '高潮'}
+                      </span>
+                      <span className="text-[var(--text-dim)] tabular-nums">{formatMs(ch.start_ms)}</span>
+                    </div>
+                    <div className="text-xs font-medium text-white line-clamp-1">{ch.title}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 3. 时间点弹幕笔记 */}
+          <div className="space-y-2 pt-3 border-t border-[var(--stroke)]">
+            <div className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
+              <MessageSquarePlus className="w-4 h-4" /> 在 {formatTime(currentTime)} 记一笔
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!noteInput.trim()) return;
+                await createAnnotation(metaId, currentTime, noteInput.trim(), fileKey);
+                setNoteInput('');
+                pushToast(`已记录时间点笔记 (${formatTime(currentTime)})`, 'accent');
+                await refetchAnns();
+              }}
+              className="flex gap-1.5"
+            >
+              <input
+                value={noteInput}
+                onChange={(e) => setNoteInput(e.target.value)}
+                placeholder="记下当前时间点高光…"
+                className="flex-1 px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-xs text-white focus:outline-none focus:border-[var(--ink)]"
+              />
+              <button type="submit" className="px-2.5 py-1.5 rounded-lg cta-gem text-xs cursor-pointer">
+                记录
+              </button>
+            </form>
+            <div className="space-y-1">
+              {annotations.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  onClick={() => seekTo(a.time_sec)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] text-left text-xs flex items-center gap-2 cursor-pointer"
+                >
+                  <span className="text-[var(--gold)] tabular-nums shrink-0">{formatTime(a.time_sec)}</span>
+                  <span className="text-white/90 truncate">{a.text}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </aside>
+      ) : null}
+    </div>
+  );
+};

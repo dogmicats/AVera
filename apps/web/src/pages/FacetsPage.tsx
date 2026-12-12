@@ -1,0 +1,387 @@
+import React, { useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Heart, Search, Tag } from 'lucide-react';
+import { transport } from '@/adapters/transport';
+import { fetchFacets, fetchPlotTags, toggleFacetFavorite } from '@/api/client';
+import { useApp } from '@/state/appStore';
+import { AmbientBackdrop, EmptyGlassState, GlassCapsule, SkeletonBlock } from '@/components/ui/GlassKit';
+import type { FacetItem } from '@/types/amane';
+
+type FacetKind = 'tag' | 'plot' | 'series' | 'director' | 'studio' | 'user_tag';
+
+const KIND_TABS: Array<{ key: FacetKind; label: string }> = [
+  { key: 'tag', label: '标签' },
+  { key: 'plot', label: '剧情' },
+  { key: 'series', label: '系列' },
+  { key: 'director', label: '导演' },
+  { key: 'studio', label: '制片商' },
+  { key: 'user_tag', label: '我的标签' },
+];
+
+const SORT_OPTIONS: Record<'time' | 'basic', Array<{ key: string; label: string; defOrder: 'asc' | 'desc' }>> = {
+  time: [
+    { key: 'count', label: '作品数', defOrder: 'desc' },
+    { key: 'name', label: '名称', defOrder: 'asc' },
+    { key: 'recent_update', label: '最近更新', defOrder: 'desc' },
+    { key: 'recent_release', label: '最新发布', defOrder: 'desc' },
+    { key: 'random', label: '随机', defOrder: 'desc' },
+  ],
+  basic: [
+    { key: 'count', label: '作品数', defOrder: 'desc' },
+    { key: 'name', label: '名称', defOrder: 'asc' },
+    { key: 'my_rating', label: '我的评分', defOrder: 'desc' },
+  ],
+};
+
+function posterUrlsOf(f: FacetItem): string[] {
+  if (!Array.isArray(f.posters)) return [];
+  return f.posters
+    .map((p) => (typeof p === 'string' ? p : p?.url || ''))
+    .filter(Boolean);
+}
+
+/**
+ * 独立分类页（1:1 对齐旧版鸿蒙 FacetsTab.ets）：
+ * - 标签 / 系列 / 我的标签：3 张海报无缝横向拼贴铺满卡片 + 底部暗渐变压字 + 右上角收藏心
+ * - 导演 / 制片商：宽幅长条卡（最多 8 张海报平铺整条 + 左侧横渐变 + 圆形厂牌 Logo / 首字徽章）
+ * - 剧情：16:10 视觉卡片直达剧情桥段墙
+ */
+export const FacetsPage: React.FC = () => {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { pushToast } = useApp();
+
+  const initialKind = (searchParams.get('kind') as FacetKind) || 'tag';
+  const [kind, setKind] = useState<FacetKind>(
+    KIND_TABS.some((t) => t.key === initialKind) ? initialKind : 'tag',
+  );
+  const [q, setQ] = useState('');
+  const [sortBy, setSortBy] = useState('count');
+  const [order, setOrder] = useState<'asc' | 'desc'>('desc');
+  const [onlyFav, setOnlyFav] = useState(false);
+  const [logoFailed, setLogoFailed] = useState<Record<number, boolean>>({});
+
+  const isLane = kind === 'director' || kind === 'studio';
+  const hasTimeSort = kind === 'tag' || kind === 'series';
+  const sortOpts = hasTimeSort ? SORT_OPTIONS.time : SORT_OPTIONS.basic;
+
+  const { data: facets = [], isLoading: loadingFacets } = useQuery({
+    queryKey: ['facets-page', kind, q, sortBy, order, onlyFav],
+    queryFn: () => fetchFacets(kind, q, { sort: sortBy, order, favorite: onlyFav, limit: 180 }),
+    enabled: kind !== 'plot',
+  });
+
+  const { data: plotTags = [], isLoading: loadingPlot } = useQuery({
+    queryKey: ['facets-plot-tags', q],
+    queryFn: () => fetchPlotTags(q),
+    enabled: kind === 'plot',
+  });
+
+  const switchKind = (next: FacetKind) => {
+    setKind(next);
+    setSortBy('count');
+    setOrder('desc');
+    setSearchParams({ kind: next });
+  };
+
+  const handleToggleFav = async (e: React.MouseEvent, f: FacetItem) => {
+    e.stopPropagation();
+    const cur = Boolean(f.is_favorite ?? f.favorite);
+    try {
+      await toggleFacetFavorite(kind, f.id, !cur);
+      pushToast(!cur ? `已收藏「${f.name}」` : `已取消收藏「${f.name}」`, 'accent');
+      void qc.invalidateQueries({ queryKey: ['facets-page', kind] });
+    } catch {
+      pushToast('更新收藏状态失败', 'danger');
+    }
+  };
+
+  const isLoading = kind === 'plot' ? loadingPlot : loadingFacets;
+
+  return (
+    <div className="space-y-5">
+      <AmbientBackdrop />
+
+      {/* 顶部标题 + 搜索 + 排序与收藏筛选 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <h1 className="text-2xl font-bold text-white tracking-tight">
+            {KIND_TABS.find((t) => t.key === kind)?.label || '分类'}
+          </h1>
+          <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--soft)] text-[var(--ink)] tabular-nums">
+            {kind === 'plot' ? plotTags.length : facets.length}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder={`搜索${KIND_TABS.find((t) => t.key === kind)?.label || '分类'}…`}
+              className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)] w-48"
+            />
+          </div>
+
+          {kind !== 'plot' ? (
+            <>
+              <select
+                value={sortBy}
+                onChange={(e) => {
+                  const opt = sortOpts.find((o) => o.key === e.target.value);
+                  setSortBy(e.target.value);
+                  if (opt) setOrder(opt.defOrder);
+                }}
+                className="px-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
+              >
+                {sortOpts.map((o) => (
+                  <option key={o.key} value={o.key} className="bg-[#161215]">
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+
+              {kind !== 'user_tag' ? (
+                <GlassCapsule size="sm" active={onlyFav} onClick={() => setOnlyFav((v) => !v)}>
+                  <Heart className={`w-3.5 h-3.5 ${onlyFav ? 'fill-current' : ''}`} /> 只看收藏
+                </GlassCapsule>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      </div>
+
+      {/* 一整条玻璃大类切换（标签 / 剧情 / 系列 / 导演 / 制片商 / 我的标签） */}
+      <div className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-full glass-bar edge-light-subtle edge-light w-fit">
+        {KIND_TABS.map((t) => (
+          <GlassCapsule key={t.key} size="sm" active={kind === t.key} onClick={() => switchKind(t.key)}>
+            {t.label}
+          </GlassCapsule>
+        ))}
+      </div>
+
+      {/* 内容区 */}
+      {isLoading ? (
+        <div className={isLane ? 'space-y-3' : 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5'}>
+          {Array.from({ length: isLane ? 6 : 15 }).map((_, i) => (
+            <SkeletonBlock key={i} className={isLane ? 'h-28 rounded-2xl' : 'h-28 rounded-xl'} />
+          ))}
+        </div>
+      ) : kind === 'plot' ? (
+        plotTags.length === 0 ? (
+          <EmptyGlassState icon={<Tag className="w-6 h-6" />} title="暂无剧情分类" />
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            {plotTags.map((tag) => {
+              const cover = tag.cover || tag.covers?.[0];
+              return (
+                <div
+                  key={tag.id}
+                  onClick={() => navigate(`/discover?tab=plot&tag=${tag.id}`)}
+                  className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all"
+                >
+                  {cover ? (
+                    <img
+                      src={transport.resolveMediaUrl(cover)}
+                      alt={tag.name}
+                      loading="lazy"
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                    />
+                  ) : (
+                    <div className="w-full h-full bg-[var(--card-hi)]" />
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F]/95 via-[#0B0B0F]/35 to-transparent" />
+                  <div className="absolute bottom-3 inset-x-3.5 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-bold text-white truncate">{tag.name}</span>
+                      <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">{tag.count || 0} 部</span>
+                    </div>
+                    {tag.hook_quote ? (
+                      <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )
+      ) : facets.length === 0 ? (
+        <EmptyGlassState
+          icon={<Tag className="w-6 h-6" />}
+          title={q ? `没有找到「${q}」` : onlyFav ? '还没有收藏的分类' : '暂无分类数据'}
+        />
+      ) : isLane ? (
+        /* 导演 / 制片商：长条海报拼贴卡（1:1 对齐 FacetsTab.ets LaneCell） */
+        <div className="space-y-3">
+          {facets.map((f) => {
+            const posters = posterUrlsOf(f);
+            const isFav = Boolean(f.is_favorite ?? f.favorite);
+            const subParts = [`${f.count} 部`];
+            if (Array.isArray(f.prefixes) && f.prefixes.length > 0) subParts.push(f.prefixes.join('/'));
+            if (f.last_release) subParts.push(`最近 ${f.last_release}`);
+
+            return (
+              <div
+                key={f.id}
+                onClick={() =>
+                  navigate(`/library?facetKind=${kind}&facetName=${encodeURIComponent(f.name)}`, {
+                    state: { returnTo: '/facets', returnLabel: '返回分类' },
+                  })
+                }
+                className="group relative h-[112px] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] bg-[var(--card-hi)] cursor-pointer transition-all"
+              >
+                {/* 铺满整条的海报墙（优先自定义封面，否则均分展示海报） */}
+                <div className="absolute inset-0 flex">
+                  {f.cover ? (
+                    <img
+                      src={transport.resolveMediaUrl(f.cover)}
+                      alt={f.name}
+                      loading="lazy"
+                      className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-500"
+                    />
+                  ) : posters.length === 0 ? (
+                    <div className="w-full h-full flex items-center justify-center text-2xl font-bold text-[var(--text-faint)]">
+                      {kind === 'director' ? '导' : '厂'}
+                    </div>
+                  ) : (
+                    posters.slice(0, 8).map((p, idx) => (
+                      <img
+                        key={`${f.id}-lp-${idx}`}
+                        src={transport.resolveMediaUrl(p)}
+                        alt=""
+                        loading="lazy"
+                        style={{ width: `${100 / Math.min(8, posters.length)}%` }}
+                        className="h-full object-cover shrink-0"
+                      />
+                    ))
+                  )}
+                </div>
+
+                {/* 左侧到右侧渐变暗幕（文字清晰可读） */}
+                <div
+                  className="absolute inset-0 pointer-events-none"
+                  style={{
+                    background: 'linear-gradient(90deg, rgba(11,11,15,0.92) 0%, rgba(11,11,15,0.68) 42%, rgba(11,11,15,0.08) 100%)',
+                  }}
+                />
+
+                {/* 左下内容区（制片商带圆形 Logo / 首字圆圈） */}
+                <div className="relative z-10 h-full px-4 py-3 flex items-end gap-3 max-w-[65%]">
+                  {kind === 'studio' ? (
+                    <div className="w-11 h-11 rounded-full overflow-hidden bg-[var(--card-hi)] border border-white/20 shrink-0 flex items-center justify-center shadow-lg">
+                      {f.logo && !logoFailed[f.id] ? (
+                        <img
+                          src={transport.resolveMediaUrl(f.logo)}
+                          alt={f.name}
+                          onError={() => setLogoFailed((prev) => ({ ...prev, [f.id]: true }))}
+                          className="w-full h-full object-contain bg-white p-0.5"
+                        />
+                      ) : (
+                        <span className="text-base font-bold text-[var(--accent)]">
+                          {(f.name || '厂').slice(0, 1)}
+                        </span>
+                      )}
+                    </div>
+                  ) : null}
+                  <div className="min-w-0">
+                    <div className="text-base font-bold text-white truncate pill-shadow-text">{f.name}</div>
+                    <div className="text-[11px] text-white/75 truncate mt-0.5 tabular-nums">
+                      {subParts.join(' · ')}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 右上收藏心 */}
+                <button
+                  type="button"
+                  title={isFav ? '取消收藏' : '收藏分类'}
+                  onClick={(e) => void handleToggleFav(e, f)}
+                  className="absolute top-2.5 right-2.5 z-20 w-7 h-7 rounded-full bg-black/55 backdrop-blur-md flex items-center justify-center hover:bg-black/75 cursor-pointer"
+                >
+                  <Heart className={`w-3.5 h-3.5 ${isFav ? 'fill-[var(--accent)] text-[var(--accent)]' : 'text-white/85'}`} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        /* 标签 / 系列 / 我的标签：3 海报并排封面卡（1:1 对齐 FacetsTab.ets Cell） */
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
+          {facets.map((f) => {
+            const posters = posterUrlsOf(f);
+            const isFav = Boolean(f.is_favorite ?? f.favorite);
+            return (
+              <div
+                key={f.id}
+                onClick={() =>
+                  navigate(`/library?facetKind=${kind}&facetName=${encodeURIComponent(f.name)}`, {
+                    state: { returnTo: '/facets', returnLabel: '返回分类' },
+                  })
+                }
+                className="group relative h-[118px] rounded-xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] bg-[var(--card-hi)] cursor-pointer transition-all"
+              >
+                {/* 最多 3 张海报无缝并排铺满卡片 */}
+                <div className="absolute inset-0 flex gap-[1px] bg-black/40">
+                  {f.cover ? (
+                    <img
+                      src={transport.resolveMediaUrl(f.cover)}
+                      alt={f.name}
+                      loading="lazy"
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                    />
+                  ) : posters.length === 0 ? (
+                    <div className="w-full h-full flex items-center justify-center text-xl font-bold text-[var(--text-faint)]">
+                      {kind === 'series' ? '系' : '#'}
+                    </div>
+                  ) : (
+                    posters.slice(0, 3).map((p, idx) => (
+                      <img
+                        key={`${f.id}-fp-${idx}`}
+                        src={transport.resolveMediaUrl(p)}
+                        alt=""
+                        loading="lazy"
+                        style={{ width: `${100 / Math.min(3, posters.length)}%` }}
+                        className="h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                      />
+                    ))
+                  )}
+                </div>
+
+                {/* 底部渐变遮罩 */}
+                <div
+                  className="absolute inset-x-0 bottom-0 h-[66%] pointer-events-none"
+                  style={{
+                    background: 'linear-gradient(180deg, rgba(11,11,15,0) 0%, rgba(11,11,15,0.72) 52%, rgba(11,11,15,0.96) 100%)',
+                  }}
+                />
+
+                {/* 左下标题与计数 */}
+                <div className="absolute inset-x-0 bottom-0 z-10 px-3 pb-2.5 pt-1">
+                  <div className="text-[13px] font-semibold text-white leading-tight line-clamp-2 pill-shadow-text">
+                    {f.name}
+                  </div>
+                  <div className="text-[11px] text-white/75 tabular-nums mt-0.5">{f.count} 部</div>
+                </div>
+
+                {/* 右上收藏心 */}
+                {kind !== 'user_tag' ? (
+                  <button
+                    type="button"
+                    title={isFav ? '取消收藏' : '收藏分类'}
+                    onClick={(e) => void handleToggleFav(e, f)}
+                    className="absolute top-2 right-2 z-20 w-6 h-6 rounded-full bg-black/55 backdrop-blur-md flex items-center justify-center opacity-85 hover:opacity-100 cursor-pointer"
+                  >
+                    <Heart className={`w-3 h-3 ${isFav ? 'fill-[var(--accent)] text-[var(--accent)]' : 'text-white'}`} />
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};

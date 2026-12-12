@@ -1,0 +1,1350 @@
+import { transport } from '@/adapters/transport';
+import type {
+  AdminUserRecord,
+  AuthSecuritySettings,
+  CloudUserPreferences,
+  PublicLoginUser,
+} from '@/types/amane';
+
+/* =========================================================================
+ * AVera Official `/api/v1/*` Complete Typed Client
+ * Strictly adheres to Cookie + X-AVera-CSRF (Web) / Keyring Bearer (Desktop)
+ * ========================================================================= */
+
+// --- 1. Cloud User Preferences (Theme / Card Title Fields / Grid & Still Columns / Home Modules) ---
+export const DEFAULT_HOME_MODULE_KEYS = ['hero', 'continue', 'libraries', 'recommend', 'rows'] as const;
+const VALID_HOME_MODULE_SET = new Set<string>(DEFAULT_HOME_MODULE_KEYS);
+
+/**
+ * 兼容服务端 `home_modules: string[]`（默认 ["hero","continue","banners","libraries","recommend"]）
+ * 以及旧前端对象数组或异常脏数据，始终产出合法非空的有序模块键列表。
+ */
+export function normalizeHomeModules(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return [...DEFAULT_HOME_MODULE_KEYS];
+  }
+  const hasStockBanners = raw.some((x) => x === 'banners');
+  const out: string[] = [];
+  for (const entry of raw) {
+    let key = '';
+    if (typeof entry === 'string') {
+      key = entry.trim();
+    } else if (entry && typeof entry === 'object') {
+      const obj = entry as { key?: unknown; enabled?: unknown };
+      if (obj.enabled === false) continue;
+      if (typeof obj.key === 'string') key = obj.key.trim();
+    }
+    if (key === 'banners') key = 'hero';
+    if (VALID_HOME_MODULE_SET.has(key) && !out.includes(key)) {
+      out.push(key);
+    }
+  }
+  if (out.length === 0) {
+    return [...DEFAULT_HOME_MODULE_KEYS];
+  }
+  // 服务端内置默认值含 banners 而不含 rows：自动补齐分库最新横轨，确保首页完整呈现
+  if (hasStockBanners && !out.includes('rows')) {
+    out.push('rows');
+  }
+  return out;
+}
+
+export async function fetchUserPreferences(): Promise<CloudUserPreferences> {
+  const res = await transport.request<{ ok?: boolean; preferences?: Record<string, unknown> }>('/api/v1/user/preferences');
+  const p = (res.preferences || {}) as Record<string, unknown>;
+  const themeVal = String(p.theme_key || p.theme || 'rose');
+  const rawFields = p.card_title_fields;
+  return {
+    ...(p as Partial<CloudUserPreferences>),
+    theme_key: themeVal,
+    theme: themeVal,
+    card_title_fields: Array.isArray(rawFields) && rawFields.length > 0
+      ? (rawFields as CloudUserPreferences['card_title_fields'])
+      : ['number', 'title', 'actors'],
+    grid_columns: Number(p.grid_columns) || 4,
+    still_columns: Number(p.still_columns) || 3,
+    home_modules: normalizeHomeModules(p.home_modules),
+  };
+}
+
+export async function updateUserPreferences(patch: Partial<CloudUserPreferences>): Promise<CloudUserPreferences> {
+  const payload: Record<string, unknown> = { ...patch };
+  if (patch.theme_key && !patch.theme) {
+    payload.theme = patch.theme_key;
+  }
+  if (patch.home_modules !== undefined) {
+    payload.home_modules = normalizeHomeModules(patch.home_modules);
+  }
+  const res = await transport.request<{ ok?: boolean; preferences?: Record<string, unknown> }>('/api/v1/user/preferences', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+  const p = (res.preferences || payload) as Record<string, unknown>;
+  const themeVal = String(p.theme_key || p.theme || patch.theme_key || 'rose');
+  return {
+    ...(p as Partial<CloudUserPreferences>),
+    theme_key: themeVal,
+    theme: themeVal,
+    card_title_fields: Array.isArray(p.card_title_fields) && p.card_title_fields.length > 0
+      ? (p.card_title_fields as CloudUserPreferences['card_title_fields'])
+      : ['number', 'title', 'actors'],
+    grid_columns: Number(p.grid_columns) || 4,
+    still_columns: Number(p.still_columns) || 3,
+    home_modules: normalizeHomeModules(p.home_modules),
+  };
+}
+
+// --- 2. Libraries, Path Mappings, Network 4-Channel Proxies ---
+export interface AveraLibrary {
+  id: number;
+  library_key: string;
+  name: string;
+  provider: 'local' | 'strm' | 'emby' | 'jellyfin' | 'legacy_amane' | string;
+  root_path: string;
+  read_only: number | boolean;
+  writeback_enabled: number | boolean;
+  is_cloud_mount: number | boolean;
+  item_count?: number;
+  source_count?: number;
+  last_scan_at?: string;
+}
+
+export async function fetchV1Libraries(): Promise<AveraLibrary[]> {
+  const res = await transport.request<{ items?: AveraLibrary[] }>('/api/v1/libraries');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function createV1Library(payload: {
+  library_key: string;
+  name: string;
+  provider: string;
+  root_path: string;
+  read_only?: boolean;
+  is_cloud_mount?: boolean | null;
+  config?: Record<string, unknown>;
+}): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/libraries', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function scanV1Library(libraryKey: string): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/libraries/${encodeURIComponent(libraryKey)}/scan`, {
+    method: 'POST',
+    body: '{}',
+    timeoutMs: 120000,
+  });
+}
+
+export interface PathMappingItem {
+  id: number;
+  name: string;
+  source_prefix: string;
+  target_prefix: string;
+  desktop_smb_prefix: string;
+  priority: number;
+}
+
+export async function fetchPathMappings(): Promise<PathMappingItem[]> {
+  const res = await transport.request<{ items?: PathMappingItem[] }>('/api/v1/path-mappings');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function createPathMapping(payload: Omit<PathMappingItem, 'id'>): Promise<void> {
+  await transport.request('/api/v1/path-mappings', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deletePathMapping(id: number): Promise<void> {
+  await transport.request(`/api/v1/path-mappings/${id}`, { method: 'DELETE' });
+}
+
+export interface ProxyChannelsResp {
+  channels: {
+    local_bypass_hosts?: string[];
+    scraper_proxy?: string;
+    site_proxies?: Record<string, string>;
+    ai_proxy?: string;
+  };
+}
+
+export async function fetchProxies(): Promise<ProxyChannelsResp['channels']> {
+  const res = await transport.request<ProxyChannelsResp>('/api/v1/network/proxies');
+  return res.channels || {};
+}
+
+export async function saveProxies(payload: ProxyChannelsResp['channels']): Promise<ProxyChannelsResp['channels']> {
+  const res = await transport.request<ProxyChannelsResp>('/api/v1/network/proxies', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+  return res.channels || {};
+}
+
+export async function testProxyChannel(channel: string, targetUrl: string): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/network/proxies/test', {
+    method: 'POST',
+    body: JSON.stringify({ channel, target_url: targetUrl }),
+  });
+}
+
+// --- 3. Legacy Amane 3-Step Migration Wizard ---
+export interface MigrationResult {
+  ok: boolean;
+  dry_run?: boolean;
+  summary?: Record<string, number>;
+  tables?: Record<string, number>;
+  catalog_items?: number;
+  sources?: number;
+  warnings?: string[];
+  [k: string]: unknown;
+}
+
+export async function runMigrationDryRun(payload: {
+  legacy_dir: string;
+  legacy_user_dir?: string;
+  translations_db_path?: string;
+  link_mode?: string;
+}): Promise<MigrationResult> {
+  return transport.request('/api/v1/migration/dry-run', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 60000,
+  });
+}
+
+export async function runMigrationExecute(payload: {
+  legacy_dir: string;
+  legacy_user_dir?: string;
+  translations_db_path?: string;
+  link_mode?: string;
+}): Promise<MigrationResult> {
+  return transport.request('/api/v1/migration/run', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 180000,
+  });
+}
+
+export async function runMigrationIncremental(payload: {
+  legacy_dir: string;
+  legacy_user_dir?: string;
+  translations_db_path?: string;
+  link_mode?: string;
+}): Promise<MigrationResult> {
+  return transport.request('/api/v1/migration/incremental', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 120000,
+  });
+}
+
+// --- 4. Caretaker Autonomous Steward (Digest + Jobs + SLA Watchdog + Incidents + Actor Merge) ---
+export interface CaretakerJob {
+  job_id: string;
+  name: string;
+  description?: string;
+  enabled: boolean | number;
+  schedule_mode: string;
+  sla_minutes: number;
+  status: string;
+  last_run_at?: string;
+  last_summary?: string;
+  last_error?: string;
+  fix_hint?: string;
+}
+
+export interface CaretakerIncident {
+  id: number;
+  job_id: string;
+  severity: string;
+  title: string;
+  reason?: string;
+  impact?: string;
+  fix_hint?: string;
+  status: string;
+  created_at: string;
+}
+
+export interface CaretakerDigest {
+  ok: boolean;
+  headline: string;
+  summary?: Record<string, unknown>;
+  jobs: CaretakerJob[];
+  open_incidents: CaretakerIncident[];
+  recent_runs?: Array<Record<string, unknown>>;
+}
+
+export async function fetchCaretakerDigest(): Promise<CaretakerDigest> {
+  return transport.request<CaretakerDigest>('/api/v1/caretaker/digest');
+}
+
+export async function runCaretakerJob(jobId: string): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/caretaker/jobs/${encodeURIComponent(jobId)}/run`, {
+    method: 'POST',
+    body: '{}',
+    timeoutMs: 120000,
+  });
+}
+
+export async function updateCaretakerJob(
+  jobId: string,
+  payload: { enabled?: boolean; schedule_mode?: string; sla_minutes?: number },
+): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/caretaker/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchIncidentDiagnostics(incidentId: number): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/caretaker/incidents/${incidentId}/diagnostics`);
+}
+
+export async function mergeCaretakerActors(sourceName: string, targetName: string): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/caretaker/actors/merge', {
+    method: 'POST',
+    body: JSON.stringify({ source_name: sourceName, target_name: targetName }),
+  });
+}
+
+// --- 5. Scraper 3-Tier Engine, Rule Packs, Affixes, Triage Inbox ---
+export interface TriageInboxItem {
+  id: number;
+  file_path: string;
+  library_key?: string;
+  guessed_number?: string;
+  reason?: string;
+  impact?: string;
+  fix_hint?: string;
+  status: string;
+  created_at?: string;
+}
+
+export async function fetchScraperSourcesHealth(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/scraper/sources/health');
+}
+
+export async function resetScraperSource(sourceId: string): Promise<void> {
+  await transport.request(`/api/v1/scraper/sources/${encodeURIComponent(sourceId)}/reset`, {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+export async function runManualScrape(payload: {
+  number: string;
+  file_path?: string;
+  library_key?: string;
+  use_cache?: boolean;
+  persist?: boolean;
+}): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/scraper/run', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 60000,
+  });
+}
+
+export async function recomputeItemMetadata(canonicalKey: string): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/scraper/recompute/${encodeURIComponent(canonicalKey)}`, {
+    method: 'POST',
+    body: '{}',
+    timeoutMs: 30000,
+  });
+}
+
+export async function fetchTriageInbox(status = 'open'): Promise<{ items: TriageInboxItem[]; total: number }> {
+  return transport.request(`/api/v1/triage/inbox?status=${encodeURIComponent(status)}`);
+}
+
+export async function fixTriageItem(
+  triageId: number,
+  manualNumber: string,
+  learnAffix = true,
+): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/triage/${triageId}/fix`, {
+    method: 'POST',
+    body: JSON.stringify({ manual_number: manualNumber, learn_affix: learnAffix }),
+    timeoutMs: 60000,
+  });
+}
+
+export async function markTriageNonStandard(triageId: number, title: string): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/triage/${triageId}/non-standard`, {
+    method: 'POST',
+    body: JSON.stringify({ title }),
+  });
+}
+
+export async function fetchTriageDiagnostics(triageId: number): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/triage/${triageId}/diagnostics`);
+}
+
+export async function fetchAffixRules(): Promise<Array<{ id: number; pattern: string; kind: string; sample_filename?: string }>> {
+  const res = await transport.request<{ items?: Array<{ id: number; pattern: string; kind: string; sample_filename?: string }> }>('/api/v1/scraper/affixes');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function createAffixRule(pattern: string, kind = 'strip'): Promise<void> {
+  await transport.request('/api/v1/scraper/affixes', {
+    method: 'POST',
+    body: JSON.stringify({ pattern, kind, sample_filename: '' }),
+  });
+}
+
+export async function deleteAffixRule(id: number): Promise<void> {
+  await transport.request(`/api/v1/scraper/affixes/${id}`, { method: 'DELETE' });
+}
+
+// --- 6. Smart Quality Wash-Up & Recycle Bin ---
+export interface QualitySourceEntry {
+  source_id: number;
+  library_key?: string;
+  file_path: string;
+  file_size: number;
+  disc_part?: string;
+  marks?: string[];
+  quality_score?: number;
+  quality_label?: string;
+  is_strm?: boolean;
+}
+
+export interface QualityRedundantGroup {
+  canonical_key: string;
+  number?: string;
+  title?: string;
+  keep_best?: QualitySourceEntry;
+  redundant: QualitySourceEntry[];
+  reclaimable_bytes?: number;
+}
+
+export async function fetchQualityRedundant(): Promise<{
+  duplicate_groups: number;
+  reclaimable_gb: number;
+  reclaimable_bytes?: number;
+  groups: QualityRedundantGroup[];
+}> {
+  const raw = await transport.request<Record<string, unknown>>('/api/v1/quality/redundant');
+  const rawGroups = Array.isArray(raw.groups) ? (raw.groups as Array<Record<string, unknown>>) : [];
+  const groups: QualityRedundantGroup[] = rawGroups.map((g) => {
+    const red = Array.isArray(g.redundant)
+      ? (g.redundant as QualitySourceEntry[])
+      : Array.isArray(g.candidates)
+        ? (g.candidates as QualitySourceEntry[])
+        : [];
+    return {
+      canonical_key: String(g.canonical_key || ''),
+      number: typeof g.number === 'string' ? g.number : String(g.canonical_key || ''),
+      title: typeof g.title === 'string' ? g.title : '',
+      keep_best: (g.keep_best ?? g.keep) as QualitySourceEntry | undefined,
+      redundant: red,
+      reclaimable_bytes: Number(g.reclaimable_bytes ?? 0),
+    };
+  });
+  return {
+    duplicate_groups: Number(raw.duplicate_groups ?? groups.length),
+    reclaimable_gb: Number(raw.reclaimable_gb ?? 0),
+    reclaimable_bytes: Number(raw.reclaimable_bytes ?? 0),
+    groups,
+  };
+}
+
+export async function recycleRedundantSource(sourceId: number, reason = 'smart_washup'): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/quality/recycle', {
+    method: 'POST',
+    body: JSON.stringify({ source_id: sourceId, confirmed: true, reason }),
+  });
+}
+
+export async function fetchRecycleBin(): Promise<{ items: Array<Record<string, unknown>>; total: number }> {
+  return transport.request('/api/v1/quality/recycle-bin');
+}
+
+export async function restoreRecycledFile(recycleId: number): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/quality/recycle-bin/${recycleId}/restore`, {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+// --- 7. Local File Organizer (Dry-Run + Execute + One-Click Rollback) ---
+export async function fetchOrganizerPolicies(): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>('/api/v1/organizer/policies');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function saveOrganizerPolicy(libraryKey: string, policy: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/organizer/policies/${encodeURIComponent(libraryKey)}`, {
+    method: 'PUT',
+    body: JSON.stringify(policy),
+  });
+}
+
+export async function previewOrganizer(libraryKey: string, limit = 50): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/organizer/preview', {
+    method: 'POST',
+    body: JSON.stringify({ library_key: libraryKey, limit }),
+  });
+}
+
+export async function executeOrganizer(libraryKey: string, limit = 50): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/organizer/execute', {
+    method: 'POST',
+    body: JSON.stringify({ library_key: libraryKey, limit }),
+    timeoutMs: 120000,
+  });
+}
+
+export async function fetchOrganizerLedger(): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>('/api/v1/organizer/ledger');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function rollbackOrganizerBatch(batchId: string): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/organizer/batches/${encodeURIComponent(batchId)}/rollback`, {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+// --- 8. Multi-Channel Subscription Pool + Swipe Decision + Tombstones + Magnet/ED2K Sniffer ---
+export interface PoolItem {
+  id: number;
+  canonical_key: string;
+  number: string;
+  title?: string;
+  actor_name?: string;
+  cover?: string;
+  source_channel: string;
+  state: string;
+  upgrade_available?: boolean | number;
+  owned_summary?: string;
+  owned_marks?: string[];
+  links?: Array<{ uri: string; kind?: string; score?: number; label?: string; size_text?: string }>;
+  release_date?: string;
+  created_at?: string;
+}
+
+export async function fetchPoolItems(params: {
+  source_channel?: string;
+  state?: string;
+  limit?: number;
+} = {}): Promise<{ items: PoolItem[]; total: number; counts: Record<string, number> }> {
+  const sp = new URLSearchParams();
+  if (params.source_channel) sp.set('source_channel', params.source_channel);
+  if (params.state) sp.set('state', params.state);
+  if (params.limit) sp.set('limit', String(params.limit));
+  return transport.request(`/api/v1/pool/items?${sp.toString()}`);
+}
+
+export async function decidePoolItem(
+  itemId: number,
+  decision: 'want' | 'tombstone' | 'defer' | 'wanted' | 'ignored' | 'skipped' | 'deferred',
+  reason = '',
+): Promise<Record<string, unknown>> {
+  const mapped: 'want' | 'tombstone' | 'defer' =
+    decision === 'wanted' || decision === 'want'
+      ? 'want'
+      : decision === 'ignored' || decision === 'tombstone'
+        ? 'tombstone'
+        : 'defer';
+  return transport.request(`/api/v1/pool/items/${itemId}/decide`, {
+    method: 'POST',
+    body: JSON.stringify({ decision: mapped, reason }),
+  });
+}
+
+export async function importPoolBatch(
+  sourceChannel: string,
+  items: Array<{ number: string; title?: string; links?: string[]; state?: string }>,
+): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/pool/import-batch', {
+    method: 'POST',
+    body: JSON.stringify({ source_channel: sourceChannel, items }),
+  });
+}
+
+export async function fetchPoolTombstones(): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>('/api/v1/pool/tombstones');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function restoreTombstone(canonicalKey: string): Promise<void> {
+  await transport.request(`/api/v1/pool/tombstones/${encodeURIComponent(canonicalKey)}/restore`, {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+export async function sniffLinksForItem(canonicalKey: string, active = false): Promise<{
+  links?: Array<{ uri: string; kind?: string; score?: number; label?: string; size_text?: string }>;
+  items?: Array<{ uri: string; kind?: string; score?: number; label?: string; size_text?: string }>;
+}> {
+  if (active) {
+    return transport.request(`/api/v1/ingest/sniff/${encodeURIComponent(canonicalKey)}/active`, {
+      method: 'POST',
+      body: '{}',
+      timeoutMs: 30000,
+    });
+  }
+  return transport.request(`/api/v1/ingest/sniff/${encodeURIComponent(canonicalKey)}`);
+}
+
+// --- 9. Plugins Marketplace (Schema-driven Form Rendering) & Native MCP & Sessions ---
+export interface PluginDescriptor {
+  id: string;
+  name: string;
+  version: string;
+  slot: string;
+  description?: string;
+  enabled: boolean;
+  healthy?: boolean;
+  error?: string;
+  config?: Record<string, unknown>;
+  config_schema?: {
+    type?: string;
+    properties?: Record<
+      string,
+      {
+        type?: string;
+        title?: string;
+        description?: string;
+        default?: unknown;
+        enum?: string[];
+        format?: string;
+      }
+    >;
+  };
+  actions?: Array<{ id: string; label: string; placement?: string; requires_admin?: boolean }>;
+}
+
+export async function fetchPlugins(): Promise<{ items: PluginDescriptor[]; summary?: Record<string, unknown> }> {
+  return transport.request('/api/v1/plugins');
+}
+
+export async function updatePluginConfig(
+  pluginId: string,
+  payload: { enabled?: boolean; config?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/plugins/${encodeURIComponent(pluginId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function reloadPlugins(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/plugins/reload', { method: 'POST', body: '{}' });
+}
+
+export async function runPluginAction(
+  pluginId: string,
+  actionId: string,
+  payload: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
+  return transport.request(
+    `/api/v1/plugins/${encodeURIComponent(pluginId)}/actions/${encodeURIComponent(actionId)}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ payload }),
+    },
+  );
+}
+
+export async function fetchMcpInfo(): Promise<Record<string, unknown>> {
+  return transport.request('/mcp/info');
+}
+
+export interface DeviceSessionItem {
+  session_ref: string;
+  session_id?: string;
+  user_id: number;
+  username?: string;
+  display_name?: string;
+  avatar_url?: string;
+  role?: string;
+  device_name: string;
+  device_type: string;
+  ip: string;
+  user_agent?: string;
+  created_at: string;
+  last_seen_at?: string;
+  expires_at?: string;
+  revoked_at?: string;
+  is_active?: boolean;
+  is_disabled?: boolean;
+}
+
+export async function fetchAuthSessions(): Promise<DeviceSessionItem[]> {
+  const res = await transport.request<{ items?: DeviceSessionItem[] }>('/api/v1/auth/sessions');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function revokeAuthSession(sessionRef: string): Promise<void> {
+  await transport.request(`/api/v1/auth/sessions/${encodeURIComponent(sessionRef)}`, { method: 'DELETE' });
+}
+
+// --- 9b. Emby-Grade Multi-User Auth Picker, Admin RBAC & Self-Service ---
+export async function fetchPublicUsers(): Promise<{
+  items: PublicLoginUser[];
+  hidden_reason: string;
+}> {
+  const res = await transport.request<{ items?: PublicLoginUser[]; hidden_reason?: string }>(
+    '/api/v1/auth/public-users',
+    { timeoutMs: 5000, skipAuth: true },
+  );
+  return {
+    items: Array.isArray(res.items) ? res.items : [],
+    hidden_reason: String(res.hidden_reason || ''),
+  };
+}
+
+export async function fetchAdminUsers(): Promise<AdminUserRecord[]> {
+  const res = await transport.request<{ items?: AdminUserRecord[] }>('/api/v1/users');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function createAdminUser(payload: {
+  username: string;
+  password: string;
+  role?: 'admin' | 'viewer';
+  display_name?: string;
+  avatar_url?: string;
+  is_disabled?: boolean;
+  hidden_on_login?: boolean;
+  allowed_library_ids?: string[] | null;
+  can_download?: boolean;
+  can_use_ai?: boolean;
+  ai_daily_budget_usd?: number | null;
+  can_cast?: boolean;
+  can_edit_meta?: boolean;
+  max_concurrent_sessions?: number;
+}): Promise<AdminUserRecord> {
+  const res = await transport.request<{ ok?: boolean; user: AdminUserRecord }>('/api/v1/users', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return res.user;
+}
+
+export async function updateAdminUser(
+  userId: number,
+  patch: Partial<{
+    role: 'admin' | 'viewer';
+    display_name: string;
+    avatar_url: string;
+    is_disabled: boolean;
+    hidden_on_login: boolean;
+    allowed_library_ids: string[] | null;
+    can_download: boolean;
+    can_use_ai: boolean;
+    ai_daily_budget_usd: number | null;
+    can_cast: boolean;
+    can_edit_meta: boolean;
+    max_concurrent_sessions: number;
+  }>,
+): Promise<AdminUserRecord> {
+  const res = await transport.request<{ ok?: boolean; user: AdminUserRecord }>(`/api/v1/users/${userId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+  return res.user;
+}
+
+export async function deleteAdminUser(userId: number): Promise<void> {
+  await transport.request(`/api/v1/users/${userId}`, { method: 'DELETE' });
+}
+
+export async function resetAdminUserPassword(
+  userId: number,
+  newPassword: string,
+  revokeSessions = true,
+): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/users/${userId}/reset-password`, {
+    method: 'POST',
+    body: JSON.stringify({ new_password: newPassword, revoke_sessions: revokeSessions }),
+  });
+}
+
+export async function setAdminUserDisabled(userId: number, disabled: boolean): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/users/${userId}/disable`, {
+    method: 'POST',
+    body: JSON.stringify({ disabled }),
+  });
+}
+
+export async function fetchAdminSessions(activeOnly = true): Promise<DeviceSessionItem[]> {
+  const res = await transport.request<{ items?: DeviceSessionItem[] }>(
+    `/api/v1/admin/sessions?active_only=${activeOnly ? 'true' : 'false'}`,
+  );
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchAuthSettings(): Promise<AuthSecuritySettings> {
+  const res = await transport.request<{ ok?: boolean; settings?: AuthSecuritySettings }>('/api/v1/admin/auth-settings');
+  return (
+    res.settings || {
+      hide_users_on_wan: true,
+      hide_all_public_users: false,
+      session_limit_policy: 'evict_oldest',
+    }
+  );
+}
+
+export async function updateAuthSettings(patch: Partial<AuthSecuritySettings>): Promise<AuthSecuritySettings> {
+  const res = await transport.request<{ ok?: boolean; settings?: AuthSecuritySettings }>('/api/v1/admin/auth-settings', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+  return (
+    res.settings || {
+      hide_users_on_wan: true,
+      hide_all_public_users: false,
+      session_limit_policy: 'evict_oldest',
+    }
+  );
+}
+
+export async function updateMyProfile(payload: {
+  display_name?: string;
+  avatar_url?: string;
+}): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/users/me/profile', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function changeMyPassword(
+  oldPassword: string,
+  newPassword: string,
+): Promise<{ ok: boolean; revoked_other_sessions?: number }> {
+  return transport.request('/api/v1/users/me/password', {
+    method: 'POST',
+    body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+  });
+}
+
+export async function createScopedToken(
+  name: string,
+  scope: 'userscript' | 'mcp:read' | 'mcp:curate' | 'mcp:admin',
+): Promise<{ ok: boolean; token: string; name: string; scope: string }> {
+  return transport.request('/api/v1/auth/tokens', {
+    method: 'POST',
+    body: JSON.stringify({ name, scope }),
+  });
+}
+
+// --- 10. Dual-Pool LLM Budget, Multi-Profiles & Translation Backfill ---
+export interface V1LlmConfigState {
+  base_url?: string;
+  api_key_masked?: string;
+  has_api_key?: boolean;
+  model?: string;
+  temperature?: number;
+  disable_thinking?: boolean;
+  daily_light_token_limit?: number;
+  daily_backfill_token_limit?: number;
+  daily_backfill_item_limit?: number;
+  price_in_per_m?: number;
+  price_out_per_m?: number;
+  window_start_hour?: number;
+  window_end_hour?: number;
+  window_weekday_all?: boolean;
+  paused?: boolean;
+}
+
+export interface V1LlmPresetRaw {
+  id?: string;
+  name?: string;
+  base_url?: string;
+  models?: string[];
+  default_model?: string;
+  price_in_per_m?: number;
+  price_out_per_m?: number;
+  disable_thinking?: boolean;
+}
+
+export interface V1LlmConfigResponse {
+  config: V1LlmConfigState;
+  presets: V1LlmPresetRaw[];
+}
+
+export async function fetchV1LlmConfig(): Promise<V1LlmConfigResponse> {
+  const raw = await transport.request<Record<string, unknown>>('/api/v1/llm/config');
+  const nested = raw?.config && typeof raw.config === 'object' ? (raw.config as V1LlmConfigState) : (raw as V1LlmConfigState);
+  const presets = Array.isArray(raw?.presets) ? (raw.presets as V1LlmPresetRaw[]) : [];
+  return { config: nested || {}, presets };
+}
+
+export async function saveV1LlmConfig(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/llm/config', { method: 'PUT', body: JSON.stringify(payload) });
+}
+
+export async function testV1LlmConfig(payload: { base_url?: string; api_key?: string; model?: string }): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/llm/test', { method: 'POST', body: JSON.stringify(payload), timeoutMs: 20000 });
+}
+
+export async function fetchV1LlmUsage(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/llm/usage');
+}
+
+export async function toggleV1LlmPause(paused: boolean): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/llm/pause?paused=${paused ? 'true' : 'false'}`, { method: 'POST', body: '{}' });
+}
+
+export async function resetV1LlmBreaker(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/llm/reset-breaker', { method: 'POST', body: '{}' });
+}
+
+export async function fetchLlmProfiles(): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>>; profiles?: Array<Record<string, unknown>> }>('/api/v1/llm/profiles');
+  return res.items || res.profiles || [];
+}
+
+export async function upsertLlmProfile(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/llm/profiles', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+export async function activateLlmProfile(name: string): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/llm/profiles/${encodeURIComponent(name)}/activate`, {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+export async function deleteLlmProfile(name: string): Promise<void> {
+  await transport.request(`/api/v1/llm/profiles/${encodeURIComponent(name)}`, { method: 'DELETE' });
+}
+
+export async function fetchTranslatePlan(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/translate/plan');
+}
+
+export async function runTranslateBackfill(limit = 20, ignoreWindow = true): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/translate/backfill', {
+    method: 'POST',
+    body: JSON.stringify({ limit, ignore_window: ignoreWindow }),
+    timeoutMs: 120000,
+  });
+}
+
+// --- 11. Hot Backup, Portable Export/Import & Rollback ---
+export async function fetchBackupList(): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>('/api/v1/backup/list');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function triggerHotBackup(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/backup/hot', { method: 'POST', body: '{}' });
+}
+
+export async function exportV1Backup(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/backup/export');
+}
+
+export async function importV1Backup(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/backup/import', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 60000,
+  });
+}
+
+export async function fetchBackupRollbackInfo(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/backup/rollback-info');
+}
+
+export async function executeBackupRollback(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/backup/rollback', { method: 'POST', body: '{}' });
+}
+
+// --- 12. Dynamic Smart Collections & Moment Playlists ---
+export async function fetchSmartCollections(): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>('/api/v1/collections/smart');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function createSmartCollection(name: string, description: string, rules: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/collections/smart', {
+    method: 'POST',
+    body: JSON.stringify({ name, description, rules }),
+  });
+}
+
+export async function fetchMomentPlaylists(): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>('/api/v1/collections/moments');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function createMomentPlaylist(name: string, description = ''): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/collections/moments', {
+    method: 'POST',
+    body: JSON.stringify({ name, description }),
+  });
+}
+
+export async function addMomentPlaylistItem(
+  playlistId: number,
+  payload: { canonical_key: string; start_ms: number; end_ms: number; label: string; quote_text?: string },
+): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/collections/moments/${playlistId}/items`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+// --- 13. Full 14-Report Stats, Annual Report, Cast Tokens, Virtual Facets, Update Manifest ---
+export async function fetchStatsReport(
+  endpoint:
+    | 'overview'
+    | 'trend'
+    | 'when'
+    | 'heat'
+    | 'calendar'
+    | 'annual'
+    | 'top'
+    | 'tag-hygiene'
+    | 'dropoff'
+    | 'dropcurve'
+    | 'idle'
+    | 'funnel'
+    | 'conflict',
+  query = '',
+): Promise<Record<string, unknown>> {
+  const qs = query ? `?${query}` : '';
+  return transport.request(`/api/v1/stats/${endpoint}${qs}`);
+}
+
+export async function fetchCastTokens(): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{
+    items?: Array<Record<string, unknown>>;
+    data?: { items?: Array<Record<string, unknown>> };
+  }>('/api/v1/cast/tokens');
+  const list = res.data?.items ?? res.items;
+  return Array.isArray(list) ? list : [];
+}
+
+export async function createCastToken(hours = 12): Promise<{
+  token: string;
+  created_at?: string;
+  expires_at?: string;
+  ttl_hours?: number;
+  base?: string;
+}> {
+  const res = await transport.request<{
+    ok?: boolean;
+    data?: { token: string; created_at?: string; expires_at?: string; ttl_hours?: number; base?: string };
+    token?: string;
+  }>('/api/v1/cast/tokens', {
+    method: 'POST',
+    body: JSON.stringify({ hours }),
+  });
+  return res.data || { token: res.token || '' };
+}
+
+export async function revokeCastToken(token: string): Promise<void> {
+  await transport.request(`/api/v1/cast/tokens/${encodeURIComponent(token)}`, { method: 'DELETE' });
+}
+
+export async function fetchUpdateManifest(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/update/manifest');
+}
+
+export async function fetchVirtualFacets(): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ data?: Array<Record<string, unknown>> }>('/api/v1/virtual-facets');
+  return Array.isArray(res.data) ? res.data : [];
+}
+
+export async function createVirtualFacet(kind: string, name: string): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/virtual-facets/create', {
+    method: 'POST',
+    body: JSON.stringify({ kind, name }),
+  });
+}
+
+export async function deleteVirtualFacet(kind: string, name: string): Promise<void> {
+  await transport.request('/api/v1/virtual-facets/delete', {
+    method: 'POST',
+    body: JSON.stringify({ kind, name }),
+  });
+}
+
+export async function fetchMyComments(): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>('/api/v1/comments/mine');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchAllAnnotations(): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>('/api/v1/annotations');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchLikedStills(): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>('/api/v1/stills/liked');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchTopFacetSuggestions(kind = 'tag', q = '', limit = 20): Promise<Array<{ id?: number; name: string; count: number }>> {
+  const sp = new URLSearchParams({ kind, limit: String(limit) });
+  if (q.trim()) sp.set('q', q.trim());
+  const res = await transport.request<{ items?: Array<{ id?: number; name: string; count: number }> }>(`/api/v1/facets/top?${sp.toString()}`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchSeriesByTags(tags: string[]): Promise<Array<Record<string, unknown>>> {
+  const sp = new URLSearchParams({ tags: tags.join(',') });
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>(`/api/v1/facets/series/by-tags?${sp.toString()}`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function uploadCustomCover(canonicalKey: string, dataUrl: string): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/cover/${encodeURIComponent(canonicalKey)}`, {
+    method: 'POST',
+    body: JSON.stringify({ data: dataUrl }),
+  });
+}
+
+export async function clearCustomCover(canonicalKey: string): Promise<void> {
+  await transport.request(`/api/v1/cover/${encodeURIComponent(canonicalKey)}`, { method: 'DELETE' });
+}
+
+export async function fetchItemCatalogDetailV1(canonicalKey: string): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/catalog/items/${encodeURIComponent(canonicalKey)}`);
+}
+
+export async function fetchItemFacetsV1(canonicalKey: string): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/catalog/items/${encodeURIComponent(canonicalKey)}/facets`);
+}
+
+export async function fetchItemSiblingsV1(canonicalKey: string): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>(`/api/v1/catalog/items/${encodeURIComponent(canonicalKey)}/siblings`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+// --- 14. LAN Discovery Admin Hot-Config (`GET/PUT /api/v1/network/discovery`) ---
+export interface LanDiscoveryAdminStatus {
+  enabled: boolean;
+  server_id: string;
+  server_name: string;
+  advertise_url: string;
+  wan_url: string;
+  share_wan_url: boolean;
+  udp_port?: number;
+  mdns_active?: boolean;
+  udp_active?: boolean;
+  local_ipv4s?: string[];
+}
+
+function normalizeLanDiscoveryStatus(raw: Record<string, unknown>): LanDiscoveryAdminStatus {
+  const cfg = (raw.config && typeof raw.config === 'object' ? raw.config : raw) as Record<string, unknown>;
+  const rt = (raw.runtime && typeof raw.runtime === 'object' ? raw.runtime : {}) as Record<string, unknown>;
+  return {
+    enabled: cfg.enabled !== false,
+    server_id: String(cfg.server_id || ''),
+    server_name: String(cfg.server_name || 'AVera Server'),
+    advertise_url: String(cfg.advertise_url || ''),
+    wan_url: String(cfg.wan_url || ''),
+    share_wan_url: Boolean(cfg.share_wan_url),
+    udp_port: Number(rt.udp_bound_port ?? cfg.udp_port ?? 8781),
+    mdns_active: Boolean(rt.mdns_running ?? cfg.mdns_active),
+    udp_active: Boolean(rt.udp_running ?? cfg.udp_active),
+    local_ipv4s: Array.isArray(rt.local_ips) ? (rt.local_ips as string[]) : Array.isArray(cfg.local_ipv4s) ? (cfg.local_ipv4s as string[]) : [],
+  };
+}
+
+export async function fetchLanDiscoveryConfig(): Promise<LanDiscoveryAdminStatus> {
+  const raw = await transport.request<Record<string, unknown>>('/api/v1/network/discovery');
+  return normalizeLanDiscoveryStatus(raw);
+}
+
+export async function updateLanDiscoveryConfig(patch: Partial<LanDiscoveryAdminStatus>): Promise<LanDiscoveryAdminStatus> {
+  const raw = await transport.request<Record<string, unknown>>('/api/v1/network/discovery', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+  return normalizeLanDiscoveryStatus(raw);
+}
+
+// --- 15. Auto-Ingest 4-Stage Flywheel (`GET/PUT /api/v1/ingest/pipeline/*`) ---
+export interface IngestPipelineConfig {
+  stage1_scrape: 'immediate' | 'night_only' | 'off' | string;
+  stage2_warmup: 'immediate' | 'night_only' | 'off' | string;
+  stage3_subtitle: 'immediate' | 'night_only' | 'off' | string;
+  stage4_ai: 'immediate' | 'night_only' | 'off' | string;
+  night_start_hour?: number;
+  night_end_hour?: number;
+  auto_scan_enabled?: boolean;
+  auto_scan_interval_sec?: number;
+  subtitle_min_score?: number;
+}
+
+export async function fetchIngestPipelineConfig(): Promise<IngestPipelineConfig> {
+  const res = await transport.request<{ ok?: boolean; config?: IngestPipelineConfig }>('/api/v1/ingest/pipeline/config');
+  return res.config || {
+    stage1_scrape: 'immediate',
+    stage2_warmup: 'night_only',
+    stage3_subtitle: 'night_only',
+    stage4_ai: 'off',
+  };
+}
+
+export async function updateIngestPipelineConfig(patch: Partial<IngestPipelineConfig>): Promise<IngestPipelineConfig> {
+  const res = await transport.request<{ ok?: boolean; config?: IngestPipelineConfig }>('/api/v1/ingest/pipeline/config', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+  return res.config || (patch as IngestPipelineConfig);
+}
+
+export async function fetchIngestPipelineStatus(limit = 20): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/ingest/pipeline/status?limit=${limit}`);
+}
+
+// --- 16. Pool Channels (`auto_push` / `manual_review`) & Batch Decide ---
+export interface PoolChannelConfig {
+  channel: string;
+  name?: string;
+  is_builtin?: boolean;
+  enabled: boolean;
+  dispatch_mode: 'manual_review' | 'auto_push' | string;
+  poll_interval_minutes?: number;
+  auto_push_filters?: {
+    blocked_keywords?: string[];
+    skip_compilations?: boolean;
+    max_per_run?: number;
+    require_links?: boolean;
+  };
+  counts?: Record<string, number>;
+  pending_count?: number;
+  wanted_count?: number;
+  updated_at?: string;
+}
+
+export async function fetchPoolChannels(): Promise<PoolChannelConfig[]> {
+  const res = await transport.request<{ items?: PoolChannelConfig[]; channels?: PoolChannelConfig[] }>('/api/v1/pool/channels');
+  const list = res.items ?? res.channels;
+  return Array.isArray(list) ? list : [];
+}
+
+export async function createOrUpdatePoolChannel(
+  payload: Partial<PoolChannelConfig> & { channel: string },
+): Promise<{ ok: boolean; channel: PoolChannelConfig }> {
+  return transport.request('/api/v1/pool/channels', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updatePoolChannel(channel: string, patch: Partial<PoolChannelConfig>): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/pool/channels/${encodeURIComponent(channel)}`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function batchDecidePoolItems(payload: {
+  item_ids: number[];
+  decision: 'want' | 'tombstone' | 'defer';
+  reason?: string;
+  trigger_action?: string;
+}): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/pool/items/batch-decide', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+// --- 17. Full Tier List v1 (Current + Generate + Snapshots + Pick + Delete) ---
+export interface TierSlotV1 {
+  score: number;
+  title: string;
+  items: Array<{
+    id: number;
+    kind: string;
+    name: string;
+    number?: string;
+    image?: string;
+    score?: number;
+  }>;
+  more?: number;
+}
+
+export interface TierSnapshotV1 {
+  id: number;
+  created_at: string;
+  title: string;
+  summary: string;
+  total: number;
+  thumbs: string[];
+  picked: boolean;
+  tiers?: TierSlotV1[];
+}
+
+export async function fetchTierCurrentV1(): Promise<{ ok: boolean; reason?: string; data?: TierSnapshotV1 }> {
+  return transport.request('/api/v1/tier/current');
+}
+
+export async function generateTierV1(filters: {
+  kinds?: string[];
+  favorite_only?: boolean;
+  include_unrated?: boolean;
+  rated_days?: number;
+  limit_per_tier?: number;
+  title?: string;
+}): Promise<{ ok: boolean; data?: TierSnapshotV1 }> {
+  return transport.request('/api/v1/tier/generate', {
+    method: 'POST',
+    body: JSON.stringify(filters),
+  });
+}
+
+export async function fetchTierSnapshotsV1(limit = 20): Promise<TierSnapshotV1[]> {
+  const res = await transport.request<{ data?: { items?: TierSnapshotV1[] }; items?: TierSnapshotV1[] }>(
+    `/api/v1/tier/snapshots?limit=${limit}`,
+  );
+  const list = res.data?.items ?? res.items;
+  return Array.isArray(list) ? list : [];
+}
+
+export async function pickTierSnapshotV1(id: number): Promise<void> {
+  await transport.request('/api/v1/tier/pick', {
+    method: 'POST',
+    body: JSON.stringify({ id }),
+  });
+}
+
+export async function deleteTierSnapshotV1(id: number): Promise<void> {
+  await transport.request(`/api/v1/tier/snapshots/${id}`, { method: 'DELETE' });
+}
+
+// --- 18. Actor Stills & AI Analyzed Films ---
+export async function fetchActorStillsV1(actorId: number, limit = 24): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>(
+    `/api/v1/actors/${actorId}/stills?limit=${limit}`,
+  );
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchAnalyzedFilmsV1(params: {
+  limit?: number;
+  offset?: number;
+  q?: string;
+  story_only?: boolean;
+} = {}): Promise<{ items: Array<Record<string, unknown>>; total: number }> {
+  const sp = new URLSearchParams();
+  sp.set('limit', String(params.limit ?? 40));
+  sp.set('offset', String(params.offset ?? 0));
+  if (params.q?.trim()) sp.set('q', params.q.trim());
+  if (params.story_only) sp.set('story_only', '1');
+  const res = await transport.request<{ items?: Array<Record<string, unknown>>; total?: number }>(
+    `/api/v1/ai/chapters?${sp.toString()}`,
+  );
+  return {
+    items: Array.isArray(res.items) ? res.items : [],
+    total: Number(res.total ?? (res.items?.length || 0)),
+  };
+}
