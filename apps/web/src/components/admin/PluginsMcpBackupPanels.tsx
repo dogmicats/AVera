@@ -789,11 +789,11 @@ export const LlmDualPoolPanel: React.FC = () => {
           </div>
           <div className="grid grid-cols-3 gap-2">
             <div>
-              <label className="block text-[var(--text-dim)] mb-1">轻交互日限 Token</label>
+              <label className="block text-[var(--text-dim)] mb-1">日常搜索每日额度上限</label>
               <input type="number" value={lightLimit} onChange={(e) => setLightLimit(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
             </div>
             <div>
-              <label className="block text-[var(--text-dim)] mb-1">回填日限 Token</label>
+              <label className="block text-[var(--text-dim)] mb-1">后台整理每日额度上限</label>
               <input type="number" value={backfillLimit} onChange={(e) => setBackfillLimit(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
             </div>
             <div>
@@ -838,7 +838,10 @@ export const LlmDualPoolPanel: React.FC = () => {
               size="sm"
               onClick={async () => {
                 const r = await runTranslateBackfill(10, true);
-                pushToast(`已提交批量补译：${JSON.stringify(r).slice(0, 80)}`, 'accent');
+                pushToast(
+                `已提交批量补译${typeof (r as { translated?: number }).translated === 'number' ? `（完成 ${(r as { translated?: number }).translated} 部）` : ''}`,
+                'accent',
+              );
                 await refetchTrans();
               }}
             >
@@ -909,7 +912,7 @@ export const BackupAndStoragePanel: React.FC = () => {
             size="sm"
             onClick={async () => {
               await triggerHotBackup();
-              pushToast('SQLite 在线热备快照已创建', 'accent');
+              pushToast('数据库热备份已创建', 'accent');
               await refetchBackups();
               await refetchRb();
             }}
@@ -927,13 +930,13 @@ export const BackupAndStoragePanel: React.FC = () => {
               a.download = `avera-backup-${new Date().toISOString().slice(0, 10)}.json`;
               a.click();
               URL.revokeObjectURL(url);
-              pushToast('已导出 11 类用户资产便携备份 JSON', 'accent');
+              pushToast('已导出个人收藏与配置便携备份文件', 'accent');
             }}
           >
-            <Download className="w-3.5 h-3.5" /> 导出便携备份 JSON
+            <Download className="w-3.5 h-3.5" /> 导出便携备份
           </GlassCapsule>
           <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium glass-capsule cursor-pointer">
-            <Upload className="w-3.5 h-3.5" /> 导入还原 JSON
+            <Upload className="w-3.5 h-3.5" /> 导入还原备份
             <input
               type="file"
               accept="application/json"

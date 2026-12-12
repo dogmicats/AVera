@@ -889,5 +889,64 @@ def test_scraper_center_controls_pipeline_outcome_and_recent_sort_by_created_at(
     assert nums.index("NEW-002") < nums.index("OLD-001")
 
 
+def test_chapter_thumbs_story_compat_and_full_library_subtitle_workbench(client, tmp_path):
+    from PIL import Image
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+
+    # Create a real local fanart image so chapter/story frame fallback serves 200 image/jpeg
+    fanart = tmp_path / "same013_fanart.jpg"
+    Image.new("RGB", (320, 180), color=(220, 80, 130)).save(fanart, format="JPEG")
+
+    with ctx.db.catalog_db() as cconn:
+        iid = int(
+            cconn.execute(
+                "INSERT INTO catalog_items(canonical_key, number, title, content_type, fanart_path, created_at, updated_at) "
+                "VALUES('SAME-013', 'SAME-013', 'Story Test Film', 'jav', ?, '2026-12-12T10:00:00Z', '2026-12-12T10:00:00Z')",
+                (str(fanart),),
+            ).lastrowid
+        )
+    with ctx.db.user_db() as uconn:
+        uconn.execute(
+            "INSERT INTO media_chapters(canonical_key, subtitle_sha256, prompt_ver, summary, chapters_json, status, updated_at) "
+            "VALUES('SAME-013', 'sha-same', 'v1', '潜入调查故事摘要', ?, 'ok', '2026-12-12T10:00:00Z')",
+            (
+                json.dumps([
+                    {"idx": 1, "start_ms": 26000, "end_ms": 260000, "kind": "plot", "title": "潜入开端", "detail": "夜色潜入", "thumb_ms": 53000},
+                    {"idx": 2, "start_ms": 339000, "end_ms": 500000, "kind": "nsfw", "title": "真相揭晓", "detail": "高潮对峙", "thumb_ms": 380000},
+                ], ensure_ascii=False),
+            ),
+        )
+        uconn.execute(
+            "INSERT INTO subtitle_owned(canonical_key, filename, source, provider, created_at) "
+            "VALUES('SAME-013', 'SAME-013.zh.srt', 'online', 'xunlei', '2026-12-12T10:00:00Z')"
+        )
+
+    # 1. GET /api/user/chapters/{id} populates real thumb URLs & /thumb/1 returns 200 image!
+    ch = client.get(f"/api/user/chapters/{iid}", headers=admin).json()
+    assert ch["ok"] is True and len(ch["chapters"]) == 2
+    assert ch["chapters"][0]["thumb"].startswith(f"/api/user/chapters/{iid}/thumb/1")
+    r_th = client.get(ch["chapters"][0]["thumb"], headers=admin)
+    assert r_th.status_code == 200 and r_th.headers["content-type"].startswith("image/")
+
+    # 2. GET /api/user/story/{id}?style=ultimate returns usable visual novel pages + 200 frame!
+    st = client.get(f"/api/user/story/{iid}?style=ultimate", headers=admin).json()
+    assert st["ok"] is True and len(st["pages"]) == 2
+    assert st["pages"][0]["title"] and st["pages"][0]["narration"]
+    assert len(st["pages"][0]["frames"]) == 3
+    r_fr = client.get(st["pages"][0]["frames"][0], headers=admin)
+    assert r_fr.status_code == 200 and r_fr.headers["content-type"].startswith("image/")
+
+    # 3. Full-library subtitle workbench endpoints: health search + global owned ledger
+    hl = client.get("/api/v1/subtitles/health?q=SAME-013", headers=admin).json()
+    assert hl["total"] >= 1 and hl["with_sub"] >= 1
+    assert any(it["canonical_key"] == "SAME-013" and it["status"] == "ok" for it in hl["items"])
+
+    ow = client.get("/api/v1/subtitles/owned", headers=admin).json()
+    assert ow["total"] >= 1 and any(it["canonical_key"] == "SAME-013" for it in ow["items"])
+
+
+
 
 

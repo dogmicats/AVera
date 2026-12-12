@@ -73,6 +73,7 @@ import {
   NetworkAndScraperAdvanced,
 } from '@/components/admin/ScraperQualityOrganizerPanels';
 import { BackupAndStoragePanel, LlmProfilePool, PluginsAndMcpPanel } from '@/components/admin/PluginsMcpBackupPanels';
+import { SubtitleWorkbenchPanel } from '@/components/admin/SubtitleWorkbenchPanel';
 import { UsersAndSessionsPanel } from '@/components/admin/UsersAndSessionsPanel';
 
 type AdminTab = 'overview' | 'library' | 'ai' | 'system';
@@ -1142,28 +1143,11 @@ const AiAndSubtitlesTab: React.FC = () => {
         />
       )}
 
-      {/* 三大核心能力卡片 */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="glass-card p-5 flex flex-col justify-between gap-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2 text-sm font-bold text-white">
-              <Subtitles className="w-4 h-4 text-[var(--ink)]" /> 中文字幕自动补全
-            </div>
-            <p className="text-xs text-[var(--text-dim)] leading-relaxed">
-              当前已覆盖 {subHealth?.with_sub ?? 0} / {subHealth?.total ?? 0} 部，缺失 {subHealth?.missing ?? 0} 部。
-            </p>
-          </div>
-          <PrimaryCta
-            size="sm"
-            onClick={async () => {
-              await triggerAutoSubtitle();
-              pushToast('已提交后台自动补全缺失字幕', 'accent');
-            }}
-          >
-            <Zap className="w-3.5 h-3.5" /> 一键补全缺失字幕
-          </PrimaryCta>
-        </div>
+      {/* 全库字幕管理工作台（缺字幕清单 / 批量寻字队列与任务 / 已存台账 / 字幕源与验证码） */}
+      <SubtitleWorkbenchPanel />
 
+      {/* 剧情拆解、中文补译与剧照视觉理解卡片 */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="glass-card p-5 flex flex-col justify-between gap-4">
           <div className="space-y-1.5">
             <div className="flex items-center gap-2 text-sm font-bold text-white">
@@ -1248,7 +1232,7 @@ const SystemAndSecurityTab: React.FC = () => {
       <PluginsAndMcpPanel />
       <BackupAndStoragePanel />
 
-      <AdvancedFold title="高级：局域网自动发现、网络代理与刮削源测试" subtitle="热配置 UDP 8781 零配置发现、四通道代理或单号试刮；默认正常时无需调整">
+      <AdvancedFold title="高级：局域网自动发现与网络代理" subtitle="默认即用；仅在需要为网络出口配置代理或自定义局域网发现地址时展开">
         <NetworkAndScraperAdvanced />
       </AdvancedFold>
 

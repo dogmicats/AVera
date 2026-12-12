@@ -996,8 +996,7 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
           <div>
             <span className="font-semibold text-white">局域网自动发现（Emby 级零配置嗅探）</span>
             <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
-              UDP {lanCfg?.udp_port ?? 8781} 广播 + mDNS `_avera._tcp.local.` · 永久 ID：
-              <span className="font-mono text-[var(--ink)]">{lanCfg?.server_id || '—'}</span>
+              同一局域网下手机与桌面端自动发现本服务器，无需手填地址
             </div>
           </div>
           <GlassCapsule

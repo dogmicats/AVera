@@ -3,7 +3,21 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 23:02
+## [0.3.5-m3.5.1] - 2026-12-12 23:12
+
+> 影响前序版本：① 海报角标（`破解` / `无码` / `流出` / `中字`）升级为深色高对比胶囊，彻底解决亮底海报上标签看不清的问题；② 补齐章节缩略图、剧情分镜抽帧与视觉轻小说 3 条兼容路由（`/api/user/chapters/{id}/thumb/{idx}`、`/frame/{idx}`、`/api/user/story/{id}`），所有已拆解剧情章节卡片与视觉轻小说即时恢复配图与加载；③ 在「管理工作台 → AI 与字幕」补齐完整「全库字幕管理工作台」（缺字幕检索与批量寻字、单部在线挑字、寻字任务进度与队列、全库已存字幕台账、字幕源与验证码）；④ 全站清理前端暴露的技术黑话（去除「自动防 XSS 转义」「SQLite」「JSON」「UDP/mDNS」「Token」「403」「ffmpeg」等研发措辞）。
+
+### Fixed & Upgraded (高对比角标 + 章节缩略图与视觉轻小说修复 + 全库字幕工作台 + 全站人话清净)
+- **章节缩略图、分镜帧与视觉轻小说兼容接口 (`server/compat/m35_compat.py`, `server/ai/subtitles.py`)**:
+  - 新增 `GET /api/user/chapters/{item_id}/thumb/{idx}` 与 `/frame/{idx}`：本地盘自动缓存 `ffmpeg` 精准时间点截帧，网盘或离线源严格不碰 FUSE、自动降级到去重剧照/横版封面，杜绝黑框缺图；
+  - 新增 `GET /api/user/story/{item_id}` 兼容路由并标准化返回 `idx`/`title`/`narration`/`quote`/`thumb`/`frames`（同时重写旧迁移脚本中的遗留 `metadata_id` 路径），修复视觉轻小说无法加载的问题。
+- **全库字幕管理工作台 (`apps/web/src/components/admin/SubtitleWorkbenchPanel.tsx`, `apps/web/src/pages/AdminConsolePage.tsx`, `server/ai/subtitles.py`, `server/api/v1/m35_router.py`)**:
+  - `health_scan()` 升级为全库精确统计并支持 `q`/`status` 检索，`list_owned()` 支持空 `canonical_key` 返回全库托管字幕台账；
+  - 管理工作台「AI 与字幕」页签正式接入完整字幕工作台（全库缺字幕检索/多选批量寻字/单部在线挑字、自动寻字任务进度条与取消、待配队列、已存台账安全移除、字幕源状态与 JavZimu 验证码提交）。
+- **海报标签高对比度与全站技术黑话清净 (`apps/web/src/components/media/MarkBadges.tsx`, `apps/web/src/pages/DetailPage.tsx`, `apps/web/src/pages/PlayerPage.tsx`, `apps/web/src/components/admin/PluginsMcpBackupPanels.tsx`, `apps/web/src/components/admin/ScraperCenterPanel.tsx`, `apps/web/src/components/admin/ScraperQualityOrganizerPanels.tsx`)**:
+  - `MarkBadges` 改为 `bg-black/82` 高对比描边胶囊；全站清理「自动防 XSS 转义」「SQLite」「JSON」「UDP/mDNS」「Token」「403」「ffmpeg」等面向用户的不当技术术语，同步更新 `packages/api-schema/openapi-v1.json`（537 路径）与 `tests/test_wave123_backend.py`。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-12 23:02)
 
 > 影响前序版本：① 修复搬家向导弹窗滚动时外层 `edge-light` 发光边框横切内容的样式 Bug，完整还原 6 大平台身份迁入引导（Amane-Harmony / 原版 Amane / Emby·Jellyfin 本地混用指引 / 本地 NFO·MDCx·JavSP / Jvedio / JavBoss·Stash·其它）与 4 卡人话对账单（彻底移除裸英文表名）；② 彻底修复刮削源健康把数组下标显示成 `0 1 2 3 4 5 6 7` 的 Bug，并将刮削重构为任天堂式「刮削与自动入库中心」（默认透明入库流水 + 展开 4 项专业配置：17 源启停与熔断复位、镜像池编辑与测速、四阶段自动化与网盘定向通知 Webhook、字段优先级与去噪规则）；③ 修复片库「最近入库」排序严格按首次入库时间（`created_at`），不再被后台维护更新旧片顶掉；④ 补齐 `GigaOfficialAdapter` 去横杠/补零候选搜索，并修复整理落盘界面策略预设键（`actor_hierarchy` / `flat_number`）。
 

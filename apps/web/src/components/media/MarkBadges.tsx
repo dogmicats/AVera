@@ -107,15 +107,15 @@ export const MarkBadges: React.FC<MarkBadgesProps> = ({
 
   const toneForMark = (m: string): string => {
     if (m === '中字' || m === 'CC') {
-      return 'bg-[var(--accent)] text-[var(--on-accent)] border border-white/20';
+      return 'bg-[var(--accent)] text-white border border-white/25 shadow-[0_2px_8px_rgba(0,0,0,0.45)] font-semibold';
     }
     if (m === '无码' || m === '流出') {
-      return 'bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)]';
+      return 'bg-black/82 backdrop-blur-md text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.55)] shadow-[0_2px_8px_rgba(0,0,0,0.5)] font-semibold';
     }
     if (m === '破解') {
-      return 'bg-amber-500/25 text-amber-200 border border-amber-300/35';
+      return 'bg-black/82 backdrop-blur-md text-amber-300 border border-amber-400/55 shadow-[0_2px_8px_rgba(0,0,0,0.5)] font-semibold';
     }
-    return 'bg-black/62 backdrop-blur-md text-white/95 border border-white/15';
+    return 'bg-black/80 backdrop-blur-md text-white border border-white/25 shadow-[0_2px_8px_rgba(0,0,0,0.45)] font-semibold';
   };
 
   return (

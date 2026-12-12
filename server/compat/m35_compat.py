@@ -271,6 +271,129 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         _, ck = resolve_ck_by_id(ctx, item_id)
         return ctx.discovery.get_item_cast(ck)
 
+    def _chapter_frame_response(
+        ctx: AppContext,
+        cid: int,
+        ck: str,
+        idx: int,
+        t_ms: int = 0,
+        slot: int = 0,
+    ) -> Response:
+        """Serve real chapter/story frame: cached ffmpeg snap for local drives -> distinct still/fanart fallback (0 cloud hammering)."""
+        import json as _json
+        import shutil as _shutil
+        import subprocess as _sp
+
+        target_ms = max(0, int(t_ms or 0))
+        if target_ms <= 0:
+            ch_res = ctx.subtitles.get_chapters(ck)
+            if ch_res and ch_res.get("chapters"):
+                ch_list = ch_res["chapters"]
+                hit = next((c for c in ch_list if int(c.get("idx") or 0) == idx), None)
+                if hit is None and 1 <= idx <= len(ch_list):
+                    hit = ch_list[idx - 1]
+                if hit:
+                    target_ms = int(hit.get("thumb_ms") or hit.get("quote_ms") or hit.get("start_ms") or 0)
+
+        cache_dir = ctx.media_exp.frames_dir / "chapters" / str(cid)
+        cache_file = cache_dir / f"c{idx}_s{slot}_{target_ms}.jpg"
+        if cache_file.is_file() and cache_file.stat().st_size > 1024:
+            return FileResponse(cache_file, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+
+        # Step 1: Try fast single-frame seek ONLY on online LOCAL (non-cloud) drives
+        local_video: Path | None = None
+        with ctx.db.catalog_db() as cconn:
+            srcs = cconn.execute(
+                "SELECT library_key, file_path, is_strm, is_online FROM catalog_sources "
+                "WHERE item_id = ? AND is_online = 1 ORDER BY is_strm ASC, file_size DESC",
+                (cid,),
+            ).fetchall()
+            item_row = cconn.execute(
+                "SELECT poster_path, fanart_path, extrafanart_json FROM catalog_items WHERE id = ?",
+                (cid,),
+            ).fetchone()
+        for s in srcs:
+            if int(s["is_strm"] or 0) == 1:
+                continue
+            if is_library_cloud_mount(ctx.db, str(s["library_key"] or "")):
+                continue
+            cand = ctx.resolve_local_media_path(str(s["file_path"] or ""))
+            if cand.is_file():
+                local_video = cand
+                break
+
+        if local_video is not None and _shutil.which("ffmpeg"):
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                tmp_jpg = cache_file.with_suffix(".tmp.jpg")
+                ss_sec = max(1.0, target_ms / 1000.0) if target_ms > 0 else float(max(15, idx * 45))
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-ss", f"{ss_sec:.2f}", "-i", str(local_video),
+                    "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4",
+                    str(tmp_jpg),
+                ]
+                _sp.run(cmd, timeout=8, check=False, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+                if tmp_jpg.is_file() and tmp_jpg.stat().st_size > 1024:
+                    tmp_jpg.replace(cache_file)
+                    return FileResponse(cache_file, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+                tmp_jpg.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        # Step 2: Zero-failure visual fallback -> distinct extrafanart still -> fanart -> poster
+        fallback_candidates: list[str] = []
+        if item_row:
+            try:
+                stills = [str(u) for u in _json.loads(item_row["extrafanart_json"] or "[]") if str(u or "").strip()]
+            except Exception:
+                stills = []
+            if stills:
+                pick_i = (max(0, idx - 1) * 3 + max(0, slot)) % len(stills)
+                fallback_candidates.append(stills[pick_i])
+                fallback_candidates.append(stills[0])
+            for fld in ("fanart_path", "poster_path"):
+                v = str(item_row[fld] or "").strip()
+                if v:
+                    fallback_candidates.append(v)
+
+        for raw in fallback_candidates:
+            if raw.startswith(("http://", "https://")):
+                return RedirectResponse(url=ctx.public_image_url(raw), status_code=302)
+            p = ctx.resolve_local_media_path(raw)
+            if p.is_file():
+                mt = mimetypes.guess_type(str(p))[0] or "image/jpeg"
+                return FileResponse(p, media_type=mt, headers={"Cache-Control": "public, max-age=604800"})
+
+        raise HTTPException(status_code=404, detail="Chapter frame unavailable")
+
+    @router.get("/chapters/{item_id}/thumb/{idx}")
+    def compat_chapter_thumb(
+        item_id: int,
+        idx: int,
+        t: int = 0,
+        principal: AuthPrincipal = Depends(require_user_or_cast),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        if principal.auth_mode not in ("signed", "cast"):
+            assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+        return _chapter_frame_response(ctx, cid, ck, idx, t_ms=t, slot=0)
+
+    @router.get("/chapters/{item_id}/frame/{idx}")
+    def compat_chapter_frame(
+        item_id: int,
+        idx: int,
+        slot: int = 0,
+        t: int = 0,
+        principal: AuthPrincipal = Depends(require_user_or_cast),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        if principal.auth_mode not in ("signed", "cast"):
+            assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+        return _chapter_frame_response(ctx, cid, ck, idx, t_ms=t, slot=slot)
+
     @router.get("/chapters/{item_id}")
     def compat_get_chapters(
         item_id: int,
@@ -297,6 +420,14 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         raw_tags = [str(t) for t in (res.get("ai_tags") or []) if str(t).strip()]
         status = str(res.get("status") or "ok")
         err_msg = "有效中文字幕不足，暂无法生成剧情章节" if status == "no_plot" else ""
+        enriched_chapters: list[dict[str, Any]] = []
+        for pos, raw_ch in enumerate(res.get("chapters") or [], 1):
+            ch = dict(raw_ch)
+            ch_idx = int(ch.get("idx") or pos)
+            ch["idx"] = ch_idx
+            tms = int(ch.get("thumb_ms") or ch.get("quote_ms") or ch.get("start_ms") or 0)
+            ch["thumb"] = f"/api/user/chapters/{cid}/thumb/{ch_idx}?t={tms}"
+            enriched_chapters.append(ch)
         return {
             "ok": True,
             "metadata_id": cid,
@@ -305,10 +436,74 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             "summary": str(res.get("summary") or ""),
             "tags": [{"id": idx, "name": t} for idx, t in enumerate(raw_tags, 1)],
             "ai_tags": raw_tags,
-            "chapters": list(res.get("chapters") or []),
+            "chapters": enriched_chapters,
             "llm_configured": llm_cfg,
             "updated_at": str(res.get("updated_at") or ""),
             "error": err_msg,
+        }
+
+    @router.get("/story/{item_id}")
+    def compat_get_story(
+        item_id: int,
+        style: str = "ultimate",
+        regen: int = 0,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+        if regen:
+            assert_can_use_ai(ctx, principal)
+        res = ctx.subtitles.get_or_generate_story(
+            ck, style=style.strip() or "ultimate", regenerate=bool(regen), user_id=principal.user_id
+        )
+        if not res.get("ok"):
+            return {
+                "ok": False,
+                "metadata_id": cid,
+                "canonical_key": ck,
+                "style": style,
+                "title": "",
+                "pages": [],
+                "error": str(res.get("detail") or "暂无可用视觉轻小说章节"),
+                "llm_configured": ctx.llm.is_configured("story"),
+            }
+        raw_pages = list(res.get("pages") or [])
+        norm_pages: list[dict[str, Any]] = []
+        story_title = ""
+        for pos, raw_pg in enumerate(raw_pages, 1):
+            pg = dict(raw_pg)
+            p_idx = int(pg.get("idx") or pg.get("page") or pos)
+            s_ms = int(pg.get("start_ms") or pg.get("quote_ms") or 0)
+            e_ms = int(pg.get("end_ms") or (s_ms + 60000))
+            if not story_title and pg.get("_story_title"):
+                story_title = str(pg.get("_story_title"))
+            # Rewrite any stale legacy item IDs in thumb/frames to current AVera cid
+            t0 = s_ms + max(0, (e_ms - s_ms) // 6)
+            t1 = s_ms + max(0, (e_ms - s_ms) // 2)
+            t2 = s_ms + max(0, (e_ms - s_ms) * 5 // 6)
+            pg["idx"] = p_idx
+            pg["start_ms"] = s_ms
+            pg["end_ms"] = e_ms
+            pg["title"] = str(pg.get("title") or f"第 {p_idx} 幕")
+            pg["quote"] = str(pg.get("quote") or pg.get("quote_text") or "")
+            pg["thumb"] = f"/api/user/chapters/{cid}/thumb/{p_idx}?t={t0}"
+            pg["frames"] = [
+                f"/api/user/chapters/{cid}/frame/{p_idx}?slot=0&t={t0}",
+                f"/api/user/chapters/{cid}/frame/{p_idx}?slot=1&t={t1}",
+                f"/api/user/chapters/{cid}/frame/{p_idx}?slot=2&t={t2}",
+            ]
+            norm_pages.append(pg)
+        return {
+            "ok": True,
+            "metadata_id": cid,
+            "canonical_key": ck,
+            "style": str(res.get("style") or style),
+            "title": story_title,
+            "cached": bool(res.get("cached", False)),
+            "pages": norm_pages,
+            "updated_at": str(res.get("updated_at") or ""),
+            "llm_configured": ctx.llm.is_configured("story"),
         }
 
     @router.post("/chapters/analyze")

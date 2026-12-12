@@ -733,8 +733,15 @@ def build_m35_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/subtitles/health")
-    def v1_sub_health(limit: int = 500, offset: int = 0, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.subtitles.health_scan(limit=limit, offset=offset)
+    def v1_sub_health(
+        limit: int = 100,
+        offset: int = 0,
+        q: str = "",
+        status: str = "",
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.subtitles.health_scan(limit=limit, offset=offset, q=q, status=status)
 
     @router.get("/subtitles/queue")
     def v1_sub_queue(state: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1171,10 +1178,16 @@ def build_m35_router() -> APIRouter:
         return ctx.subtitles.auto_cancel_task(int((body or {}).get("id") or 0))
 
     @router.get("/subtitles/owned")
-    def v1_sub_owned(canonical_key: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def v1_sub_owned(
+        canonical_key: str = "",
+        q: str = "",
+        limit: int = 200,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
         if canonical_key:
             assert_item_allowed(ctx, principal, canonical_key=canonical_key)
-        return ctx.subtitles.list_owned(canonical_key)
+        return ctx.subtitles.list_owned(canonical_key, q=q, limit=limit)
 
     @router.delete("/subtitles/owned")
     def v1_sub_owned_del(canonical_key: str = Query(...), filename: str = Query(...), _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

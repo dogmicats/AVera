@@ -335,7 +335,7 @@ export const PlayerPage: React.FC = () => {
       await snapHighlightFrame(metaId, currentTime * 1000);
       pushToast(`已截帧 ${formatTime(currentTime)} 并收藏到亮点墙`, 'accent');
     } catch {
-      pushToast('截帧失败（需服务端 ffmpeg 支持）', 'danger');
+      pushToast('截帧失败，请稍后重试', 'danger');
     }
   };
 

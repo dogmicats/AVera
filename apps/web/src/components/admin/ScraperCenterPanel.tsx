@@ -799,7 +799,7 @@ export const ScraperCenterPanel: React.FC<{
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <div className="font-semibold text-white">刮削镜像池（被墙或 403 时自动测速切源）</div>
+                  <div className="font-semibold text-white">刮削镜像池（无法访问或被拦时自动测速切源）</div>
                   <div className="text-[11px] text-[var(--text-faint)]">每行一个完整域名，保存即时生效</div>
                 </div>
                 <PrimaryCta

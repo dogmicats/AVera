@@ -1119,7 +1119,7 @@ export const DetailPage: React.FC = () => {
               <input
                 value={commentText}
                 onChange={(e) => setCommentText(e.target.value)}
-                placeholder="写下你的观影笔记（自动防 XSS 转义）…"
+                placeholder="写下你的观影笔记…"
                 className="flex-1 px-3.5 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-xs text-white focus:outline-none focus:border-[var(--ink)]"
               />
               <PrimaryCta size="sm" type="submit">

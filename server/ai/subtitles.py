@@ -837,10 +837,15 @@ class SubtitlePlotService:
                         c_idx = int(p.get("chapter_idx") or idx)
                         ref_ch = chapters[min(len(chapters) - 1, max(0, c_idx - 1))]
                         pages.append({
+                            "idx": idx,
                             "page": idx,
                             "chapter_idx": ref_ch["idx"],
+                            "title": str(p.get("title") or ref_ch.get("title") or f"第 {idx} 幕"),
+                            "start_ms": int(ref_ch.get("start_ms") or 0),
+                            "end_ms": int(ref_ch.get("end_ms") or 0),
                             "narration": str(p.get("narration") or ref_ch["detail"]),
-                            "quote_text": str(p.get("quote_text") or ref_ch.get("quote_text") or ""),
+                            "quote": str(p.get("quote_text") or p.get("quote") or ref_ch.get("quote_text") or ""),
+                            "quote_text": str(p.get("quote_text") or p.get("quote") or ref_ch.get("quote_text") or ""),
                             "quote_ms": int(ref_ch.get("quote_ms") or ref_ch["start_ms"]),
                             "kind": ref_ch["kind"],
                         })
@@ -858,9 +863,14 @@ class SubtitlePlotService:
         if not pages:
             for idx, ch in enumerate(chapters[:8], 1):
                 pages.append({
+                    "idx": idx,
                     "page": idx,
                     "chapter_idx": ch["idx"],
+                    "title": str(ch.get("title") or f"第 {idx} 幕"),
+                    "start_ms": int(ch.get("start_ms") or 0),
+                    "end_ms": int(ch.get("end_ms") or 0),
                     "narration": f"【{ch['title']}】{ch['detail'] or ch_data.get('summary') or '故事在此悄然推进。'}",
+                    "quote": ch.get("quote_text") or "",
                     "quote_text": ch.get("quote_text") or "",
                     "quote_ms": int(ch.get("quote_ms") or ch["start_ms"]),
                     "kind": ch["kind"],
@@ -1220,12 +1230,31 @@ class SubtitlePlotService:
                 )
         return {"ok": True}
 
-    def list_owned(self, canonical_key: str) -> dict[str, Any]:
+    def list_owned(self, canonical_key: str = "", *, q: str = "", limit: int = 200) -> dict[str, Any]:
+        lim = max(1, min(500, int(limit or 200)))
+        ck_clean = str(canonical_key or "").strip()
+        q_low = str(q or "").strip().lower()
         with self.db.user_db() as uconn:
-            rows = uconn.execute(
-                "SELECT filename, source, provider, created_at FROM subtitle_owned WHERE canonical_key = ? ORDER BY created_at DESC",
-                (canonical_key,),
-            ).fetchall()
+            if ck_clean:
+                rows = uconn.execute(
+                    "SELECT canonical_key, filename, source, provider, created_at FROM subtitle_owned WHERE canonical_key = ? ORDER BY created_at DESC LIMIT ?",
+                    (ck_clean, lim),
+                ).fetchall()
+                total_owned = len(rows)
+            else:
+                total_owned = int(uconn.execute("SELECT COUNT(*) FROM subtitle_owned").fetchone()[0])
+                if q_low:
+                    like = f"%{q_low}%"
+                    rows = uconn.execute(
+                        "SELECT canonical_key, filename, source, provider, created_at FROM subtitle_owned "
+                        "WHERE LOWER(canonical_key) LIKE ? OR LOWER(filename) LIKE ? ORDER BY created_at DESC LIMIT ?",
+                        (like, like, lim),
+                    ).fetchall()
+                else:
+                    rows = uconn.execute(
+                        "SELECT canonical_key, filename, source, provider, created_at FROM subtitle_owned ORDER BY created_at DESC LIMIT ?",
+                        (lim,),
+                    ).fetchall()
         items = []
         for r in rows:
             fn = str(r["filename"])
@@ -1234,13 +1263,14 @@ class SubtitlePlotService:
             cues_n = 0
             sample = ""
             enc = ""
-            if exists:
+            if exists and ck_clean:
                 txt, enc = decode_subtitle_bytes(p.read_bytes())
                 cues = parse_subtitle_cues(txt)
                 cues_n = len(cues)
                 sample = " / ".join(c.text for c in cues[:2])[:120]
             sid = Path(fn).stem if re.match(r"^[0-9a-f]{24}$", Path(fn).stem) else ""
             items.append({
+                "canonical_key": str(r["canonical_key"]),
                 "filename": fn,
                 "source": str(r["source"]),
                 "provider": str(r["provider"]),
@@ -1253,7 +1283,13 @@ class SubtitlePlotService:
                 "subtitle_id": sid,
                 "subtitle_ids": [sid] if sid else [],
             })
-        return {"canonical_key": canonical_key, "items": items, "dirs": 1, "hint": "所有在线保存的字幕均托管于 AVera 独立目录，绝不改动原盘。"}
+        return {
+            "canonical_key": ck_clean,
+            "total": total_owned,
+            "items": items,
+            "dirs": 1,
+            "hint": "所有在线保存的字幕均托管于独立目录，绝不改动原盘。",
+        }
 
     def delete_owned(self, canonical_key: str, filename: str) -> dict[str, Any]:
         fn = Path(filename or "").name
@@ -1286,14 +1322,14 @@ class SubtitlePlotService:
                 rows = uconn.execute("SELECT * FROM subtitle_version ORDER BY id DESC LIMIT 200").fetchall()
         return {"items": [dict(r) for r in rows]}
 
-    def health_scan(self, *, limit: int = 500, offset: int = 0) -> dict[str, Any]:
+    def health_scan(self, *, limit: int = 500, offset: int = 0, q: str = "", status: str = "") -> dict[str, Any]:
         lim = max(1, min(2000, int(limit or 500)))
         off = max(0, int(offset or 0))
+        q_low = str(q or "").strip().lower()
+        st_filter = str(status or "").strip().lower()
         with self.db.catalog_db() as cconn:
-            total = int(cconn.execute("SELECT COUNT(*) FROM catalog_items").fetchone()[0])
-            rows = cconn.execute(
-                "SELECT id, canonical_key, number, title FROM catalog_items ORDER BY id DESC LIMIT ? OFFSET ?",
-                (lim, off),
+            all_rows = cconn.execute(
+                "SELECT id, canonical_key, number, title FROM catalog_items ORDER BY id DESC"
             ).fetchall()
             sub_by_item: dict[int, bool] = {}
             for s in cconn.execute("SELECT item_id, has_external_sub, version_tags_json FROM catalog_sources"):
@@ -1304,46 +1340,58 @@ class SubtitlePlotService:
             owned_cks = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM subtitle_owned")}
             q_states = {str(r["canonical_key"]): str(r["state"]) for r in uconn.execute("SELECT canonical_key, state FROM subtitle_queue")}
 
+        total = len(all_rows)
         counts = {"ok": 0, "none": 0, "foreign": 0}
-        items = []
+        matched: list[dict[str, Any]] = []
         now = utc_now_iso()
-        for r in rows:
+        for r in all_rows:
             ck = str(r["canonical_key"])
             iid = int(r["id"])
             has_cn = ck in owned_cks or sub_by_item.get(iid, False)
             st = "ok" if has_cn else "none"
             counts[st] = counts.get(st, 0) + 1
-            items.append({
+            if st_filter and st != st_filter:
+                continue
+            num_s = str(r["number"] or ck)
+            title_s = str(r["title"] or "")
+            if q_low and q_low not in num_s.lower() and q_low not in title_s.lower() and q_low not in ck.lower():
+                continue
+            matched.append({
                 "metadata_id": iid,
                 "canonical_key": ck,
-                "number": str(r["number"] or ck),
-                "title": str(r["title"] or ""),
+                "number": num_s,
+                "title": title_s,
                 "status": st,
                 "langs": ["chs"] if has_cn else [],
                 "detail": "已有中文字幕" if has_cn else "缺少外挂/缓存中文字幕",
                 "checked_at": now,
                 "queue_state": q_states.get(ck, ""),
             })
+        page_items = matched[off : off + lim]
         return {
-            "items": items,
+            "total": total,
+            "with_sub": counts["ok"],
+            "missing": counts["none"],
+            "matched_total": len(matched),
+            "items": page_items,
             "meta": {
-                "scanned": len(items),
+                "scanned": total,
                 "counts": counts,
                 "checked_at": now,
                 "stale": False,
                 "total": total,
-                "returned": len(items),
+                "returned": len(page_items),
                 "scanning": False,
-                "scan_done": len(items),
+                "scan_done": total,
                 "scan_total": total,
                 "scan_error": "",
                 "scan_mode": "incremental",
-                "scan_reused": len(items),
+                "scan_reused": total,
                 "scan_rescanned": 0,
             },
             "started": False,
             "states": ["ok", "none", "foreign"],
-            "hint": "可勾选缺字幕影片加入队列，由迅雷/Javzimu 批量搜索补全。",
+            "hint": "可勾选缺字幕影片加入队列，由在线字幕源批量搜索补全。",
         }
 
     # --- Subtitle Queue & Batch Auto Tasks ---
