@@ -3,9 +3,14 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 20:22
+## [0.3.5-m3.5.1] - 2026-12-12 20:39
 
-> 影响前序版本：① 后台自动剧情章节拆解（入库第 4 棒、自治管家 `ai_warmup` 与批量回填）默认跳过 `cn_selfie` 与 `clip`（避免对无剧本自拍/小视频空烧 Token 与污染桥段库），单部手动触发仍完全可用；② 新版 React 媒体库页重构为「大类频道切换 + 上行搜索/排序下拉 + 下行有标签分层目录/特征 + 色彩情绪收进更多筛选」，目录超 8 个默认折叠且同名目录自动追加「本地 / 网盘」区分；③ LLM 配置新增多模型方案池与 6 场景独立路由（未配置路由时 100% 沿用全局默认模型）。
+> 影响前序版本：① 「已用 AI 拆解的影片」现在严格仅展示在库影片，过滤无封面孤儿 `LEGACY-ID-*` 记录；② 旧版 `AMATEUR`（`SIRO` / `300MIUM` / `259LUXU` 等日系素人番号）统一归入 `JAV` 大类，彻底消除外露英文 `amateur` 分类胶囊；③ 管理后台「AI 与字幕」合并为唯一模型配置表单（含推荐模型下拉、手动切换、支持看图开关、测试连通与「保存为默认 / 仅加入方案池」双按钮），消除上下两套重复表单冲突。
+
+### Fixed (孤儿拆解记录过滤 + `AMATEUR` 归入 JAV + LLM 表单去重统一)
+- `server/ai/subtitles.py` (`list_analyzed_films`): 始终跳过不在 `catalog_items` 中的孤儿 `canonical_key`，杜绝无封面 `LEGACY-ID-*` 浮至列表首页；`server/db/migrate_v3.py` (`migrate_user_db_incremental`) 无条件保留 `amane.db` 真实归一化番号以便未来入库自动挂载；
+- `server/media/classifier.py` (`alias_map`): 补齐 `"amateur": "jav"`，将旧版 `AMATEUR` 日系素人番号统一归并至 `JAV`；
+- `apps/web/src/{pages/AdminConsolePage.tsx,components/admin/PluginsMcpBackupPanels.tsx}`: 将「模型设置」与「多模型方案池」合并为唯一顶层表单，提供模型下拉选择、一键测通与「保存为默认模型 / 仅加入方案池」，下方仅保留紧凑已保存方案条（支持测通/编辑回填/设为默认/删除）与折叠式 6 场景功能路由；补齐回归单测 `tests/test_wave123_backend.py`。
 
 ### Upgraded & Fixed (旧库 `amane-user-dev` 全量拆表无损迁入 + 大类分空间媒体库重构 + LLM 多模型按功能独立路由)
 - **旧版 `amane-user-dev` 拆表迁移全量适配 (`server/db/migrate_v3.py`, `tests/test_wave123_backend.py`)**:

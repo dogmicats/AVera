@@ -2019,7 +2019,6 @@ class LegacyMigrationEngine:
                 "SELECT legacy_metadata_id, canonical_key FROM catalog_items WHERE legacy_metadata_id IS NOT NULL"
             )}
             if amane_db_path:
-                existing = {r[0] for r in catalog.execute("SELECT canonical_key FROM catalog_items")}
                 with open_legacy_ro(Path(amane_db_path)) as source:
                     cols = {r[1] for r in source.execute("PRAGMA table_info(metadata)")}
                     if "id" in cols:
@@ -2029,8 +2028,7 @@ class LegacyMigrationEngine:
                             d = dict(row)
                             mid = int(d["id"])
                             ck = d.get("canonical_key") or normalize_number(d.get("number") or "") or f"LEGACY-ID-{mid}"
-                            if ck in existing:
-                                keys.setdefault(mid, ck)
+                            keys.setdefault(mid, ck)
 
         missing: set[str] = set()
 

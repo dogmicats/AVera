@@ -333,3 +333,29 @@ def test_profile_fallback_and_aliases():
     assert resolve_profile_for_task(cfg, "story_script")["model"] == "local"
     cfg.default_profile_id = "missing"
     assert resolve_profile_for_task(cfg, "story_script")["model"] == "legacy"
+
+
+def test_analyzed_hides_orphan_legacy_and_normalizes_amateur(client):
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    with ctx.db.catalog_db() as db:
+        db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('SIRO-1690', 'SIRO-1690', 'Amateur JAV Sample', 'AMATEUR', '2026-01-01', '2026-01-01')"
+        )
+    with ctx.db.user_db() as db:
+        db.execute(
+            "INSERT INTO media_chapters(canonical_key, summary, chapters_json, status, updated_at) "
+            "VALUES('SIRO-1690', 'Real summary', '[{\"title\":\"Act 1\"}]', 'ok', '2026-12-01T00:00:00Z')"
+        )
+        db.execute(
+            "INSERT INTO media_chapters(canonical_key, summary, chapters_json, status, updated_at) "
+            "VALUES('LEGACY-ID-11139', 'Orphan summary', '[{\"title\":\"Ghost\"}]', 'ok', '2026-12-12T00:00:00Z')"
+        )
+    res = client.get("/api/v1/ai/chapters?limit=10", headers=admin).json()
+    assert [it["canonical_key"] for it in res["items"]] == ["SIRO-1690"]
+    assert res["total"] == 1
+    assert res["type_counts"] == {"jav": 1}
+    assert "amateur" not in res["type_counts"]
+    cfg_resp = client.get("/api/user/config", headers=admin).json()
+    assert "amateur" not in {c["key"] for c in cfg_resp["content_types"]}

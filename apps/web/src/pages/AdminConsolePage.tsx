@@ -46,9 +46,11 @@ import {
   runTranslateBackfill,
   saveV1LlmConfig,
   testV1LlmConfig,
+  testV1LlmProfile,
   toggleV1LlmPause,
   updateCaretakerJob,
   upsertLlmProfile,
+  type V1LlmProfileItem,
 } from '@/api/averaV1';
 import {
   addSearchAlias,
@@ -456,6 +458,8 @@ const AiAndSubtitlesTab: React.FC = () => {
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [profName, setProfName] = useState('');
+  const [supportsVision, setSupportsVision] = useState(false);
+  const [editingProfileId, setEditingProfileId] = useState('');
   const [testState, setTestState] = useState<{ ok: boolean | null; msg: string }>({ ok: null, msg: '' });
   const [aliasFrom, setAliasFrom] = useState('');
   const [aliasTo, setAliasTo] = useState('');
@@ -622,58 +626,9 @@ const AiAndSubtitlesTab: React.FC = () => {
         </div>
       </div>
 
-      {/* 按需展开的模型与多 Profile 配置区 */}
+      {/* 按需展开的唯一模型配置表单 */}
       {configOpen ? (
         <div className="glass-card p-6 space-y-5 text-xs border-[var(--stroke-hi)]">
-          {poolDefault && <p className="text-[var(--ink)]">当前默认使用「{poolDefault.name}」。保存或切换这里的配置后，将改用上方全局设置。</p>}
-          {/* 已保存的 AI 方案下拉菜单（保存配置时自动沉淀，此处一键切换或删除） */}
-          {profiles.length > 0 ? (
-            <div className="flex flex-wrap items-center gap-2.5 pb-4 border-b border-white/[0.06]">
-              <label htmlFor="llm-saved-profile" className="font-medium text-white/90 shrink-0">
-                已保存的 AI 方案：
-              </label>
-              <select
-                id="llm-saved-profile"
-                value={activeProfileName}
-                onChange={(e) => {
-                  if (e.target.value) void handleActivateSavedProfile(e.target.value);
-                }}
-                className="flex-1 min-w-[220px] max-w-md px-3 py-2 rounded-xl bg-white/[0.07] border border-[var(--stroke-hi)] text-white focus:outline-none focus:border-[var(--accent)] cursor-pointer"
-              >
-                {!activeProfileName ? (
-                  <option value="" className="bg-[#161215] text-white/75">
-                    选择已保存方案一键加载 ({profiles.length} 个)…
-                  </option>
-                ) : null}
-                {profiles.map((p, i) => {
-                  const name = String(p.name || `方案-${i}`);
-                  const detail = [String(p.model || ''), p.api_key_masked ? String(p.api_key_masked) : '']
-                    .filter(Boolean)
-                    .join(' · ');
-                  return (
-                    <option key={name} value={name} className="bg-[#161215] text-white">
-                      {name}
-                      {detail && !name.includes(String(p.model || '')) ? ` (${detail})` : p.api_key_masked ? ` (${String(p.api_key_masked)})` : ''}
-                    </option>
-                  );
-                })}
-              </select>
-              {activeProfileName ? (
-                <GlassCapsule
-                  size="sm"
-                  onClick={async () => {
-                    await deleteLlmProfile(activeProfileName);
-                    pushToast(`已删除方案「${activeProfileName}」`, 'info');
-                    await refetchProfiles();
-                  }}
-                  title="删除当前选中的已保存方案"
-                >
-                  <Trash2 className="w-3.5 h-3.5 text-rose-300" /> 删除该方案
-                </GlassCapsule>
-              ) : null}
-              <span className="text-[11px] text-[var(--text-faint)]">每次点「保存配置」都会自动更新到此处</span>
-            </div>
-          ) : null}
 
           {/* 第 1 步 + 第 2 步：选服务商自动填默认项，只需填写 API Key */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -823,86 +778,202 @@ const AiAndSubtitlesTab: React.FC = () => {
             </div>
           </div>
 
+          {/* 编辑方案提示条 */}
+          {editingProfileId ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--accent)]/40 text-xs">
+              <span className="text-white">
+                正在编辑方案池模型：<strong className="text-[var(--ink)]">{profName || model}</strong>（修改后点「更新该方案」或「设为默认并保存」）
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingProfileId('');
+                  setProfName('');
+                  setApiKey('');
+                  setSupportsVision(false);
+                  setTestState({ ok: null, msg: '' });
+                }}
+                className="text-[var(--ink)] hover:underline cursor-pointer"
+              >
+                取消编辑
+              </button>
+            </div>
+          ) : null}
+
           <div className="flex flex-wrap items-center gap-2">
             <input
               value={profName}
               onChange={(e) => setProfName(e.target.value)}
               placeholder={`方案名称（可选，留空自动命名为「${activePreset && activePreset.id !== 'custom' ? `${activePreset.shortName} · ${model || activePreset.defaultModel}` : model || '自定义方案'}」）`}
-              className="flex-1 min-w-[220px] px-3 py-2 rounded-xl bg-white/[0.05] border border-[var(--stroke)] text-white placeholder:text-[var(--text-faint)]"
+              className="flex-1 min-w-[200px] px-3 py-2 rounded-xl bg-white/[0.05] border border-[var(--stroke)] text-white placeholder:text-[var(--text-faint)]"
             />
-            <PrimaryCta
+            <label className="inline-flex items-center gap-1.5 text-[var(--text-dim)] px-2 py-1 select-none cursor-pointer">
+              <input
+                type="checkbox"
+                checked={supportsVision}
+                onChange={(e) => setSupportsVision(e.target.checked)}
+                className="accent-[var(--accent)]"
+              />
+              支持视觉看图
+            </label>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {(() => {
+              const buildPoolEntry = (cleanUrl: string, cleanModel: string) => {
+                const pool = cfg?.profiles ?? [];
+                const existing = editingProfileId
+                  ? pool.find((p) => p.id === editingProfileId)
+                  : pool.find(
+                      (p) =>
+                        p.base_url.trim().replace(/\/+$/, '') === cleanUrl.replace(/\/+$/, '') &&
+                        p.model.trim() === cleanModel,
+                    );
+                const autoName =
+                  profName.trim() ||
+                  existing?.name ||
+                  (activePreset && activePreset.id !== 'custom' ? `${activePreset.shortName} · ${cleanModel}` : cleanModel);
+                const id = existing?.id || `model-${crypto.getRandomValues(new Uint32Array(2)).join('-')}`;
+                const entry: Record<string, unknown> = {
+                  id,
+                  name: autoName,
+                  base_url: cleanUrl,
+                  model: cleanModel,
+                  supports_vision: supportsVision,
+                  ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+                };
+                if (activePreset && activePreset.id !== 'custom') {
+                  if (activePreset.priceInPerM !== undefined) entry.price_in_per_m = activePreset.priceInPerM;
+                  if (activePreset.priceOutPerM !== undefined) entry.price_out_per_m = activePreset.priceOutPerM;
+                  if (activePreset.disableThinking !== undefined) entry.disable_thinking = activePreset.disableThinking;
+                }
+                const nextPool = pool.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  base_url: p.base_url,
+                  model: p.model,
+                  temperature: p.temperature,
+                  disable_thinking: p.disable_thinking,
+                  price_in_per_m: p.price_in_per_m,
+                  price_out_per_m: p.price_out_per_m,
+                  supports_vision: Boolean(p.supports_vision),
+                }));
+                const idx = existing ? pool.indexOf(existing) : -1;
+                if (idx >= 0) nextPool[idx] = { ...nextPool[idx], ...entry } as (typeof nextPool)[number];
+                else nextPool.push(entry as (typeof nextPool)[number]);
+                return { id, autoName, nextPool };
+              };
+              return (
+                <>
+                  <PrimaryCta
+                    size="sm"
+                    disabled={saving}
+                    onClick={async () => {
+                      const cleanUrl = baseUrl.trim();
+                      const cleanModel = model.trim();
+                      if (!cleanUrl || !cleanModel) {
+                        pushToast('请先选择 AI 服务商并确认模型名与接口地址', 'danger');
+                        return;
+                      }
+                      setSaving(true);
+                      try {
+                        const { id, autoName, nextPool } = buildPoolEntry(cleanUrl, cleanModel);
+                        const payload: Record<string, unknown> = {
+                          base_url: cleanUrl,
+                          model: cleanModel,
+                          ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+                          profiles: nextPool,
+                          default_profile_id: id,
+                        };
+                        if (activePreset && activePreset.id !== 'custom') {
+                          if (activePreset.priceInPerM !== undefined) payload.price_in_per_m = activePreset.priceInPerM;
+                          if (activePreset.priceOutPerM !== undefined) payload.price_out_per_m = activePreset.priceOutPerM;
+                          if (activePreset.disableThinking !== undefined) payload.disable_thinking = activePreset.disableThinking;
+                        }
+                        await saveV1LlmConfig(payload);
+                        await upsertLlmProfile({
+                          base_url: cleanUrl,
+                          model: cleanModel,
+                          ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+                          name: autoName,
+                          activate: false,
+                        }).catch(() => {});
+                        setApiKey('');
+                        setProfName('');
+                        setEditingProfileId('');
+                        setSupportsVision(false);
+                        setShowKey(false);
+                        pushToast(`已保存为默认模型并加入方案池「${autoName}」`, 'accent');
+                        await Promise.all([refetchCfg(), refetchProfiles()]);
+                      } catch (e) {
+                        pushToast(e instanceof Error ? e.message : '保存失败，请检查配置', 'danger');
+                      } finally {
+                        setSaving(false);
+                      }
+                    }}
+                  >
+                    {saving ? '保存中…' : '保存为默认模型'}
+                  </PrimaryCta>
+                  <GlassCapsule
+                    size="sm"
+                    disabled={saving}
+                    onClick={async () => {
+                      const cleanUrl = baseUrl.trim();
+                      const cleanModel = model.trim();
+                      if (!cleanUrl || !cleanModel) {
+                        pushToast('请先选择 AI 服务商并确认模型名与接口地址', 'danger');
+                        return;
+                      }
+                      setSaving(true);
+                      try {
+                        const { autoName, nextPool } = buildPoolEntry(cleanUrl, cleanModel);
+                        await saveV1LlmConfig({ profiles: nextPool });
+                        setApiKey('');
+                        setProfName('');
+                        setEditingProfileId('');
+                        setSupportsVision(false);
+                        setShowKey(false);
+                        pushToast(editingProfileId ? `已更新方案「${autoName}」` : `已加入方案池「${autoName}」（不影响当前默认）`, 'accent');
+                        await refetchCfg();
+                      } catch (e) {
+                        pushToast(e instanceof Error ? e.message : '保存方案失败', 'danger');
+                      } finally {
+                        setSaving(false);
+                      }
+                    }}
+                  >
+                    {editingProfileId ? '更新该方案' : '仅加入方案池'}
+                  </GlassCapsule>
+                </>
+              );
+            })()}
+            <GlassCapsule
               size="sm"
-              disabled={saving}
               onClick={async () => {
                 const cleanUrl = baseUrl.trim();
                 const cleanModel = model.trim();
                 if (!cleanUrl) {
-                  pushToast('请先选择 AI 服务商或填写接口地址', 'danger');
-                  return;
-                }
-                if (!cleanModel) {
-                  pushToast('请先选择或填写模型名', 'danger');
-                  return;
-                }
-                setSaving(true);
-                try {
-                  const payload: Record<string, unknown> = {
-                    base_url: cleanUrl,
-                    model: cleanModel,
-                    ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
-                  };
-                  if (activePreset && activePreset.id !== 'custom') {
-                    if (activePreset.priceInPerM !== undefined) payload.price_in_per_m = activePreset.priceInPerM;
-                    if (activePreset.priceOutPerM !== undefined) payload.price_out_per_m = activePreset.priceOutPerM;
-                    if (activePreset.disableThinking !== undefined) payload.disable_thinking = activePreset.disableThinking;
-                  }
-                  await saveV1LlmConfig({ ...payload, default_profile_id: '' });
-                  // 自动沉淀到已保存方案列表（若已有同端点同模型方案则原地更新，否则自动命名新增）
-                  const existingSame = profiles.find(
-                    (p) =>
-                      String(p.base_url || '').trim().replace(/\/+$/, '') === cleanUrl.replace(/\/+$/, '') &&
-                      String(p.model || '').trim() === cleanModel,
-                  );
-                  const autoName =
-                    profName.trim() ||
-                    (existingSame?.name ? String(existingSame.name) : '') ||
-                    (activePreset && activePreset.id !== 'custom' ? `${activePreset.shortName} · ${cleanModel}` : cleanModel);
-                  await upsertLlmProfile({
-                    ...payload,
-                    name: autoName,
-                    activate: false,
-                  });
-                  setApiKey('');
-                  setProfName('');
-                  setShowKey(false);
-                  pushToast(`已保存并自动加入方案「${autoName}」`, 'accent');
-                  await Promise.all([refetchCfg(), refetchProfiles()]);
-                } catch (e) {
-                  pushToast(e instanceof Error ? e.message : '保存失败，请检查配置', 'danger');
-                } finally {
-                  setSaving(false);
-                }
-              }}
-            >
-              {saving ? '保存中…' : '保存配置'}
-            </PrimaryCta>
-            <GlassCapsule
-              size="sm"
-              onClick={async () => {
-                if (!baseUrl.trim()) {
                   setTestState({ ok: false, msg: '请先选择服务商或填写接口地址' });
                   return;
                 }
                 setTestState({ ok: null, msg: '测通中…' });
                 try {
-                  const r = await testV1LlmConfig({
-                    base_url: baseUrl.trim(),
-                    model: model.trim(),
-                    ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
-                  });
+                  const r = editingProfileId || apiKey.trim() || cleanUrl !== String(cfg?.base_url || '').trim()
+                    ? await testV1LlmProfile({
+                        profile_id: editingProfileId || undefined,
+                        draft: {
+                          base_url: cleanUrl,
+                          model: cleanModel,
+                          ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+                        },
+                      })
+                    : await testV1LlmConfig({
+                        base_url: cleanUrl,
+                        model: cleanModel,
+                        ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+                      });
                   setTestState(
                     r.ok
-                      ? { ok: true, msg: `连通成功 (${String(r.latency_ms ?? 0)}ms)` }
+                      ? { ok: true, msg: `连通成功 (${Math.round(Number(r.latency_ms ?? 0))}ms)` }
                       : { ok: false, msg: `连接失败：${String(r.error || '请检查 API Key 或网络')}` },
                   );
                 } catch (e) {
@@ -933,7 +1004,37 @@ const AiAndSubtitlesTab: React.FC = () => {
         </div>
       ) : null}
 
-      {cfg && <LlmProfilePool cfg={cfg} presets={presets} />}
+      {cfg && (
+        <LlmProfilePool
+          cfg={cfg}
+          presets={presets}
+          hideAddForm
+          onAddNew={() => {
+            setEditingProfileId('');
+            setProfName('');
+            setApiKey('');
+            setSupportsVision(false);
+            setTestState({ ok: null, msg: '' });
+            setConfigOpen(true);
+            setTimeout(() => apiKeyInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
+          }}
+          onEditProfile={(p: V1LlmProfileItem) => {
+            const pid = detectLlmPresetId(p.base_url, presets);
+            const matched = presets.find((x) => x.id === pid);
+            setEditingProfileId(p.id);
+            setPresetId(pid);
+            setBaseUrl(p.base_url);
+            setModel(p.model);
+            setCustomModelMode(Boolean(p.model && matched && matched.models.length > 0 && !matched.models.includes(p.model)));
+            setProfName(p.name);
+            setSupportsVision(Boolean(p.supports_vision));
+            setApiKey('');
+            setTestState({ ok: null, msg: '' });
+            setConfigOpen(true);
+            setTimeout(() => apiKeyInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
+          }}
+        />
+      )}
 
       {/* 三大核心能力卡片 */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

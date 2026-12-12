@@ -384,6 +384,7 @@ def normalize_content_type(raw: str | None) -> str:
         "av": "jav",
         "censored": "jav",
         "uncensored": "jav",
+        "amateur": "jav",
         "hentai": "anime",
         "ova": "anime",
         "里番": "anime",

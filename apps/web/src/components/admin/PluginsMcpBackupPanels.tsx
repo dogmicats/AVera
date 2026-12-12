@@ -369,9 +369,18 @@ function profileFields({ has_api_key, api_key_masked, ...fields }: V1LlmProfileI
   return fields;
 }
 
-export function LlmProfilePool({ cfg, presets }: {
+export function LlmProfilePool({
+  cfg,
+  presets,
+  hideAddForm = false,
+  onEditProfile,
+  onAddNew,
+}: {
   cfg: V1LlmConfigState;
   presets: ReturnType<typeof mergeLlmPresets>;
+  hideAddForm?: boolean;
+  onEditProfile?: (p: V1LlmProfileItem) => void;
+  onAddNew?: () => void;
 }) {
   const { pushToast } = useApp();
   const qc = useQueryClient();
@@ -385,13 +394,19 @@ export function LlmProfilePool({ cfg, presets }: {
   const editing = profiles.find((p) => p.id === editingId);
   const [draft, setDraft] = useState(emptyDraft);
   const [presetId, setPresetId] = useState('');
+  const [customModel, setCustomModel] = useState(false);
   const [busy, setBusy] = useState(false);
   const [tests, setTests] = useState<Record<string, string>>({});
   const [draftResult, setDraftResult] = useState('');
+  const draftPreset = useMemo(() => presets.find((p) => p.id === presetId) || null, [presets, presetId]);
+  const useDraftModelSelect = Boolean(draftPreset && draftPreset.models.length > 0 && !customModel);
 
   const edit = (p?: V1LlmProfileItem) => {
     setEditingId(p?.id || '');
-    setPresetId(p ? detectLlmPresetId(p.base_url, presets) : '');
+    const pid = p ? detectLlmPresetId(p.base_url, presets) : '';
+    const matched = presets.find((x) => x.id === pid);
+    setPresetId(pid);
+    setCustomModel(Boolean(p?.model && matched && matched.models.length > 0 && !matched.models.includes(p.model)));
     setDraft(p ? { name: p.name, base_url: p.base_url, model: p.model, supports_vision: !!p.supports_vision, api_key: '' } : emptyDraft);
     setDraftResult('');
   };
@@ -488,7 +503,20 @@ export function LlmProfilePool({ cfg, presets }: {
 
   return (
     <fieldset disabled={busy} className="glass-card min-w-0 space-y-4 p-5 text-xs">
-      <SectionHeader title="多模型方案池" subtitle="保存常用模型，需要时再为不同功能单独选择。" />
+      <SectionHeader
+        title="多模型方案与按功能路由"
+        subtitle="在上方表单点「加入方案池」即可沉淀多个模型，再按需为不同 AI 功能单独指定。"
+        action={
+          hideAddForm && onAddNew ? (
+            <GlassCapsule size="sm" onClick={onAddNew}>+ 添加新方案</GlassCapsule>
+          ) : undefined
+        }
+      />
+      {profiles.length === 0 ? (
+        <div className="text-[var(--text-dim)]">
+          暂无多模型方案（当前所有功能统一使用上方全局默认模型）。点击「+ 添加新方案」即可保存如 Gemini / DeepSeek 等多套配置。
+        </div>
+      ) : null}
       {profiles.map((p) => (
         <div key={p.id} className="flex flex-wrap items-center gap-2 border-b border-[var(--stroke)] pb-3">
           <div className="min-w-0 flex-1 basis-44">
@@ -504,15 +532,16 @@ export function LlmProfilePool({ cfg, presets }: {
           </div>
           <div className="flex flex-wrap gap-1.5">
             <GlassCapsule size="sm" onClick={() => void test(p)}>测通</GlassCapsule>
-            <GlassCapsule size="sm" onClick={() => edit(p)}>编辑</GlassCapsule>
+            <GlassCapsule size="sm" onClick={() => (onEditProfile ? onEditProfile(p) : edit(p))}>编辑</GlassCapsule>
             <GlassCapsule size="sm" onClick={() => void save({ default_profile_id: p.id === defaultId ? '' : p.id }, '已更新默认模型')}>
-              {p.id === defaultId ? '恢复全局设置' : '设为默认'}
+              {p.id === defaultId ? '取消默认' : '设为默认'}
             </GlassCapsule>
             <GlassCapsule size="sm" className="text-[var(--danger)]" onClick={() => void remove(p)}>删除</GlassCapsule>
           </div>
         </div>
       ))}
 
+      {!hideAddForm ? (
       <div className="space-y-3">
         <div className="font-semibold">{editing ? `编辑「${editing.name}」` : '添加方案'}</div>
         <div className="grid gap-3 sm:grid-cols-2 text-[var(--text-dim)]">
@@ -524,6 +553,7 @@ export function LlmProfilePool({ cfg, presets }: {
             <select className={profileField} value={presetId} onChange={(e) => {
               const preset = presets.find((p) => p.id === e.target.value);
               setPresetId(e.target.value);
+              setCustomModel(false);
               if (preset && preset.id !== 'custom') {
                 changeDraft({ base_url: preset.baseUrl, model: preset.defaultModel, api_key: '' });
               }
@@ -539,8 +569,41 @@ export function LlmProfilePool({ cfg, presets }: {
                 changeDraft({ base_url: e.target.value, api_key: '' });
               }} />
           </label>
-          <label>模型名
-            <input className={profileField} value={draft.model} onChange={(e) => changeDraft({ model: e.target.value })} />
+          <label>
+            <span className="flex items-center justify-between">
+              <span>模型名</span>
+              {draftPreset && draftPreset.models.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setCustomModel((v) => !v)}
+                  className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                >
+                  {customModel ? '切回推荐列表' : '手动输入'}
+                </button>
+              ) : null}
+            </span>
+            {useDraftModelSelect && draftPreset ? (
+              <select
+                className={profileField}
+                value={draftPreset.models.includes(draft.model) ? draft.model : draftPreset.defaultModel}
+                onChange={(e) => {
+                  if (e.target.value === '__custom__') {
+                    setCustomModel(true);
+                    return;
+                  }
+                  changeDraft({ model: e.target.value });
+                }}
+              >
+                {draftPreset.models.map((m) => (
+                  <option key={m} value={m} className="bg-[#161215] text-white">
+                    {m}{m === draftPreset.defaultModel ? '（推荐）' : ''}
+                  </option>
+                ))}
+                <option value="__custom__" className="bg-[#161215] text-white/75">自定义其他模型…</option>
+              </select>
+            ) : (
+              <input className={profileField} value={draft.model} onChange={(e) => changeDraft({ model: e.target.value })} />
+            )}
           </label>
           <label>API Key
             <input type="password" autoComplete="new-password" className={profileField} value={draft.api_key}
@@ -559,6 +622,7 @@ export function LlmProfilePool({ cfg, presets }: {
           <span role="status" className="text-[var(--ink)]">{draftResult}</span>
         </div>
       </div>
+      ) : null}
 
       <div className="border-t border-[var(--stroke)] pt-4">
         <GlassCapsule active={expanded} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>

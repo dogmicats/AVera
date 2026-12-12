@@ -1829,7 +1829,7 @@ class SubtitlePlotService:
             if story_only:
                 sql += " AND canonical_key IN (SELECT canonical_key FROM story_scripts)"
             for rid, ck, summary in uconn.execute(sql + " ORDER BY updated_at DESC, id DESC"):
-                if ck in seen or (ck not in categories and (allowed_library_keys is not None or hidden_ids)):
+                if ck in seen or ck not in categories:
                     continue
                 seen.add(ck)
                 if needle and ck not in matching_keys and needle not in ck.casefold() and needle not in (summary or "").casefold():
