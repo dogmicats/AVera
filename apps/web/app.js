@@ -1697,22 +1697,58 @@
   }
 
   // Standard PosterCard renderer (DESIGN_UI_RULES.md §2.1)
+  function _formatRuntimeLabel(sec) {
+    const rt = Number(sec || 0);
+    if (!rt || rt <= 0) return "";
+    const mins = Math.floor(rt / 60);
+    const secs = rt % 60;
+    return mins >= 60
+      ? `${Math.floor(mins / 60)}:${String(mins % 60).padStart(2, "0")}:${String(secs).padStart(2, "0")}`
+      : `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+
+  function _shouldShowCardCode(it, displayTitle) {
+    const num = String(it.number || "").trim();
+    const ct = String(it.content_type || "jav").toLowerCase();
+    if (!num) return false;
+    if (/^FP-/i.test(num) || num === String(it.canonical_key || "").trim() && !/^[A-Z0-9]{2,8}-\d{2,6}/i.test(num)) {
+      return false;
+    }
+    const normNum = num.replace(/\s+/g, "").toLowerCase();
+    const normTitle = String(displayTitle || "").replace(/\s+/g, "").toLowerCase();
+    if (normNum && normTitle && (normTitle === normNum || normTitle.startsWith(normNum) || normNum.startsWith(normTitle))) {
+      return false;
+    }
+    if (ct === "cn_selfie" || ct === "western" || ct === "clip") {
+      return /^[A-Z]{2,8}-\d{2,6}/i.test(num);
+    }
+    return true;
+  }
+
   function renderFilmCard(it) {
     const card = document.createElement("div");
-    card.className = "item-card";
+    const isSelected = catBatchMode && selectedBatchIds.has(Number(it.id));
+    card.className = `item-card${catBatchMode ? " batch-mode" : ""}${isSelected ? " batch-selected" : ""}`;
+    card.dataset.itemId = String(it.id || "");
 
     const posterWrap = document.createElement("div");
     posterWrap.className = "item-poster-wrap";
+    if (catBatchMode) {
+      const chk = document.createElement("span");
+      chk.className = "item-batch-check";
+      chk.textContent = isSelected ? "✓" : "";
+      posterWrap.appendChild(chk);
+    }
     if (it.has_poster && it.urls && it.urls.thumb_sm) {
       const img = document.createElement("img");
       img.src = `.${it.urls.thumb_sm}`;
-      img.alt = it.number || it.title || "";
+      img.alt = it.title || it.number || "";
       img.loading = "lazy";
       posterWrap.appendChild(img);
     } else {
       const ph = document.createElement("div");
       ph.className = "item-poster-placeholder";
-      ph.textContent = it.number || it.canonical_key || "AVera";
+      ph.textContent = it.title || it.number || it.canonical_key || "AVera";
       posterWrap.appendChild(ph);
     }
 
@@ -1720,6 +1756,7 @@
       fc2: "📹 FC2",
       anime: "🎨 里番",
       cn: "🎬 国产厂牌",
+      cn_studio: "🎬 国产厂牌",
       cn_selfie: "🔥 国产自拍",
       western: "🌍 欧美",
       comic_3d: "🧊 3D/漫剧",
@@ -1739,15 +1776,11 @@
       cb.textContent = [ctBadges[ctKey] || "", it.episode_no || ""].filter(Boolean).join(" · ");
       posterWrap.appendChild(cb);
     }
-    if (it.runtime_sec && Number(it.runtime_sec) > 0) {
-      const rt = Number(it.runtime_sec);
-      const mins = Math.floor(rt / 60);
-      const secs = rt % 60;
+    const durLabel = _formatRuntimeLabel(it.runtime_sec);
+    if (durLabel) {
       const db = document.createElement("span");
       db.className = "item-dur-badge";
-      db.textContent = mins >= 60
-        ? `${Math.floor(mins / 60)}:${String(mins % 60).padStart(2, "0")}:${String(secs).padStart(2, "0")}`
-        : `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+      db.textContent = durLabel;
       posterWrap.appendChild(db);
     }
 
@@ -1767,26 +1800,33 @@
     const body = document.createElement("div");
     body.className = "item-body";
 
-    const head = document.createElement("div");
-    head.className = "item-head";
-    const code = document.createElement("div");
-    code.className = "code";
-    const offlineTag = it.source_count > 0 && !it.is_online ? " · 离线" : "";
-    code.textContent = `${it.number || it.title || it.canonical_key}${offlineTag}`;
-    head.appendChild(code);
-    if (it.score && Number(it.score) > 0) {
-      const sc = document.createElement("span");
-      sc.className = "item-score";
-      sc.textContent = `★ ${Number(it.score).toFixed(1)}`;
-      head.appendChild(sc);
+    const displayTitle = it.is_series_card && it.series_title
+      ? `《${it.series_title}》`
+      : formatDisplayTitle(it, titleTemplate);
+    const showCode = _shouldShowCardCode(it, displayTitle);
+    const offlineTag = it.source_count > 0 && !it.is_online ? "离线" : "";
+    const hasScore = it.score && Number(it.score) > 0;
+
+    if (showCode || hasScore || offlineTag) {
+      const head = document.createElement("div");
+      head.className = "item-head";
+      const code = document.createElement("div");
+      code.className = "code";
+      code.textContent = [showCode ? it.number : "", offlineTag].filter(Boolean).join(" · ");
+      head.appendChild(code);
+      if (hasScore) {
+        const sc = document.createElement("span");
+        sc.className = "item-score";
+        sc.textContent = `★ ${Number(it.score).toFixed(1)}`;
+        head.appendChild(sc);
+      }
+      body.appendChild(head);
     }
-    body.appendChild(head);
 
     const title = document.createElement("div");
     title.className = "title";
-    const displayTitle = it.is_series_card && it.series_title ? `《${it.series_title}》` : formatDisplayTitle(it, titleTemplate);
     title.title = displayTitle;
-    title.textContent = displayTitle;
+    title.textContent = displayTitle || it.number || it.canonical_key;
     body.appendChild(title);
 
     if ((it.marks || []).length) {
@@ -1795,12 +1835,34 @@
 
     const meta = document.createElement("div");
     meta.className = "meta";
-    const locked = (it.locked_fields || []).length ? " · 已锁" : "";
-    meta.textContent = `${(it.actors || []).slice(0, 3).join(", ") || "未知演员"} · ${it.source_count} 片源${locked}`;
+    const actorText = (it.actors || []).slice(0, 3).join(", ");
+    const studioText = !actorText && it.studio ? String(it.studio) : "";
+    const dateText = it.release_date ? String(it.release_date).slice(0, 10) : "";
+    const locked = (it.locked_fields || []).length ? "已锁" : "";
+    const metaParts = [
+      actorText || studioText || "未归集",
+      dateText,
+      `${it.source_count || 0} 片源`,
+      locked,
+    ].filter(Boolean);
+    meta.textContent = metaParts.join(" · ");
     body.appendChild(meta);
 
     card.appendChild(body);
-    card.addEventListener("click", () => openFilmDetail(it.canonical_key));
+    card.addEventListener("click", () => {
+      if (catBatchMode) {
+        const iid = Number(it.id);
+        if (selectedBatchIds.has(iid)) selectedBatchIds.delete(iid);
+        else selectedBatchIds.add(iid);
+        const nowSel = selectedBatchIds.has(iid);
+        card.classList.toggle("batch-selected", nowSel);
+        const chkEl = card.querySelector(".item-batch-check");
+        if (chkEl) chkEl.textContent = nowSel ? "✓" : "";
+        updateBatchBarCount();
+        return;
+      }
+      openFilmDetail(it.canonical_key);
+    });
     return card;
   }
 
@@ -2108,11 +2170,22 @@
 
   let libLoadSeq = 0;
 
+  function _libraryPathHint(rootPath) {
+    const parts = String(rootPath || "").replace(/\\/g, "/").split("/").filter(Boolean);
+    if (parts.length >= 2) return parts[parts.length - 2];
+    return parts[0] || "";
+  }
+
   function renderCatalogLibrariesBar(items) {
     const bar = $("cat-libraries-bar");
     if (!bar) return;
     bar.textContent = "";
     const mediaLibs = (items || []).filter((x) => x.show_as_media_library !== false);
+    const nameCounts = {};
+    for (const lb of mediaLibs) {
+      const nm = String(lb.name || lb.library_key || "").trim();
+      nameCounts[nm] = (nameCounts[nm] || 0) + 1;
+    }
 
     const allBtn = document.createElement("button");
     allBtn.type = "button";
@@ -2123,6 +2196,7 @@
       activeLibraryName = "";
       activeGroupKey = "";
       activeGroupObj = null;
+      catPage = 1;
       renderSmartGroupsBar();
       renderCatalogLibrariesBar(cachedLibraries);
       loadCatalog();
@@ -2135,17 +2209,21 @@
       const isAct = activeLibraryKey === lb.library_key;
       btn.className = `chip clickable${isAct ? " active-coll" : ""}`;
       const prefix = lb.is_cloud_mount ? "☁️ " : (lb.provider === "emby" || lb.provider === "jellyfin" ? "🎬 " : "💾 ");
-      btn.textContent = `${prefix}${lb.name || lb.library_key} (${lb.item_count || 0})`;
+      const baseName = String(lb.name || lb.library_key || "").trim();
+      const dupHint = (nameCounts[baseName] || 0) > 1 ? _libraryPathHint(lb.root_path) : "";
+      btn.textContent = `${prefix}${baseName}${dupHint ? ` · ${dupHint}` : ""} (${lb.item_count || 0})`;
+      btn.title = lb.root_path || lb.library_key || baseName;
       btn.addEventListener("click", () => {
         if (activeLibraryKey === lb.library_key) {
           activeLibraryKey = "";
           activeLibraryName = "";
         } else {
           activeLibraryKey = lb.library_key;
-          activeLibraryName = lb.name || lb.library_key;
+          activeLibraryName = baseName;
         }
         activeGroupKey = "";
         activeGroupObj = null;
+        catPage = 1;
         renderSmartGroupsBar();
         renderCatalogLibrariesBar(cachedLibraries);
         loadCatalog();
@@ -2474,6 +2552,14 @@
   }
 
   let catLoadSeq = 0;
+  let catPage = 1;
+  let catPageSize = 60;
+  let catSort = "recent";
+  let catFiltersCollapsed = false;
+  let catBatchMode = false;
+  let selectedBatchIds = new Set();
+  let cachedCollections = [];
+  let cachedContentTypes = [];
   let activeCollectionId = 0;
   let activeCollectionName = "";
   let activeGroupKey = "";
@@ -2481,6 +2567,195 @@
   let cachedGroups = [];
   let activeContentTypes = new Set();
   let activeFeatureKeys = new Set();
+
+  function countActiveVisualFilters() {
+    let n = activeContentTypes.size + activeFeatureKeys.size;
+    if (activeLibraryKey) n += 1;
+    return n;
+  }
+
+  function updateFilterToggleBtn() {
+    const btn = $("btn-cat-filter-toggle");
+    const box = $("cat-visual-filters");
+    if (!btn || !box) return;
+    if (catalogBrowseMode === "creators") {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.toggle("hidden", catFiltersCollapsed);
+    btn.setAttribute("aria-expanded", String(!catFiltersCollapsed));
+    const cnt = countActiveVisualFilters();
+    btn.textContent = catFiltersCollapsed ? `展开筛选${cnt ? ` (${cnt})` : ""}` : "收起筛选";
+  }
+
+  function renderPagination(container, { page, pageSize, total, onPage, onPageSize, unitLabel = "部" }) {
+    if (!container) return;
+    container.textContent = "";
+    const totalNum = Number(total || 0);
+    const totalPages = Math.max(1, Math.ceil(totalNum / pageSize));
+    if (totalNum <= 0) return;
+
+    const info = document.createElement("span");
+    info.className = "dim";
+    info.style.fontSize = "12px";
+    info.textContent = `共 ${totalNum} ${unitLabel} · 第 ${page} / ${totalPages} 页`;
+    container.appendChild(info);
+
+    const pagesWrap = document.createElement("div");
+    pagesWrap.className = "pag-pages";
+
+    const makeBtn = (label, targetPage, disabled, active) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = `pag-btn${active ? " active" : ""}`;
+      b.textContent = label;
+      b.disabled = Boolean(disabled);
+      b.addEventListener("click", () => onPage(targetPage));
+      return b;
+    };
+
+    pagesWrap.appendChild(makeBtn("上一页", Math.max(1, page - 1), page <= 1, false));
+    const windowPages = new Set([1, totalPages]);
+    for (let p = Math.max(1, page - 2); p <= Math.min(totalPages, page + 2); p++) {
+      windowPages.add(p);
+    }
+    const sortedPages = Array.from(windowPages).sort((a, b) => a - b);
+    let prev = 0;
+    for (const p of sortedPages) {
+      if (prev && p - prev > 1) {
+        const dots = document.createElement("span");
+        dots.className = "dim";
+        dots.textContent = "…";
+        pagesWrap.appendChild(dots);
+      }
+      pagesWrap.appendChild(makeBtn(String(p), p, false, p === page));
+      prev = p;
+    }
+    pagesWrap.appendChild(makeBtn("下一页", Math.min(totalPages, page + 1), page >= totalPages, false));
+
+    if (onPageSize) {
+      const sel = document.createElement("select");
+      sel.className = "glass-select";
+      sel.style.cssText = "width:auto;padding:4px 8px;font-size:12px;";
+      sel.setAttribute("aria-label", "每页显示条数");
+      for (const sz of [40, 60, 100]) {
+        const opt = document.createElement("option");
+        opt.value = String(sz);
+        opt.textContent = `${sz}/页`;
+        if (sz === pageSize) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      sel.addEventListener("change", () => onPageSize(Number(sel.value) || 60));
+      pagesWrap.appendChild(sel);
+    }
+    container.appendChild(pagesWrap);
+  }
+
+  function updateBatchBarCount() {
+    const cnt = $("cat-batch-count");
+    if (cnt) cnt.textContent = `已选 ${selectedBatchIds.size} 部`;
+  }
+
+  function populateBatchSelectors() {
+    const dl = $("batch-creators");
+    if (dl) {
+      dl.textContent = "";
+      for (const c of cachedCreatorsList || []) {
+        const opt = document.createElement("option");
+        opt.value = c.name || "";
+        dl.appendChild(opt);
+      }
+    }
+    const tSel = $("batch-type");
+    if (tSel) {
+      const prev = tSel.value;
+      tSel.textContent = "";
+      const types = cachedContentTypes.length
+        ? cachedContentTypes
+        : [
+            { key: "jav", icon: "🇯🇵", label: "JAV" },
+            { key: "fc2", icon: "📹", label: "FC2" },
+            { key: "anime", icon: "🎨", label: "里番" },
+            { key: "cn", icon: "🎬", label: "国产厂牌" },
+            { key: "cn_selfie", icon: "🔥", label: "国产自拍/网黄" },
+            { key: "western", icon: "🌍", label: "欧美" },
+            { key: "comic_3d", icon: "🧊", label: "3D/漫剧" },
+            { key: "clip", icon: "📱", label: "小视频" },
+          ];
+      for (const ct of types) {
+        const opt = document.createElement("option");
+        opt.value = ct.key;
+        opt.textContent = `${ct.icon || ""} ${ct.label}`.trim();
+        tSel.appendChild(opt);
+      }
+      if (prev) tSel.value = prev;
+    }
+    const gSel = $("batch-group");
+    if (gSel) {
+      const prev = gSel.value;
+      gSel.textContent = "";
+      if (!cachedGroups.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "暂无已保存分组";
+        gSel.appendChild(opt);
+      } else {
+        for (const g of cachedGroups) {
+          const opt = document.createElement("option");
+          opt.value = g.group_key;
+          opt.textContent = `${g.icon || "📁"} ${g.name}`;
+          gSel.appendChild(opt);
+        }
+      }
+      if (prev) gSel.value = prev;
+    }
+    const cSel = $("batch-collection");
+    if (cSel) {
+      const prev = cSel.value;
+      cSel.textContent = "";
+      if (!cachedCollections.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "暂无片单";
+        cSel.appendChild(opt);
+      } else {
+        for (const c of cachedCollections) {
+          const opt = document.createElement("option");
+          opt.value = String(c.id);
+          opt.textContent = c.name;
+          cSel.appendChild(opt);
+        }
+      }
+      if (prev) cSel.value = prev;
+    }
+  }
+
+  function setBatchMode(enabled) {
+    catBatchMode = Boolean(enabled);
+    if (!catBatchMode) selectedBatchIds.clear();
+    const toggleBtn = $("btn-cat-batch-toggle");
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-pressed", String(catBatchMode));
+      toggleBtn.classList.toggle("active-coll", catBatchMode);
+    }
+    const bar = $("cat-batch-bar");
+    if (bar) bar.classList.toggle("hidden", !catBatchMode || catalogBrowseMode === "creators");
+    if (catBatchMode) {
+      if (!cachedCreatorsList.length) {
+        api("/creators?creator_kind=all&limit=200").then((r) => {
+          cachedCreatorsList = r.items || [];
+          populateBatchSelectors();
+        }).catch(() => {});
+      }
+      populateBatchSelectors();
+      updateBatchBarCount();
+    }
+    const grid = $("cat-grid");
+    if (grid && lastCatalogItems.length) {
+      grid.textContent = "";
+      for (const it of lastCatalogItems) grid.appendChild(renderFilmCard(it));
+    }
+  }
 
   const FEATURE_CHIPS = [
     { key: "sub", label: "💬 中字", apply: (f) => { (f.marks = f.marks || []).push("中字"); } },
@@ -2532,6 +2807,7 @@
         else activeFeatureKeys.add(fc.key);
         activeGroupKey = "";
         activeGroupObj = null;
+        catPage = 1;
         renderFeatureFilterChips();
         renderSmartGroupsBar();
         loadCatalog();
@@ -2545,8 +2821,10 @@
     if (!wrap) return;
     try {
       const res = await api("/catalog/content-types");
+      cachedContentTypes = res.items || [];
+      populateBatchSelectors();
       wrap.textContent = "";
-      for (const ct of res.items || []) {
+      for (const ct of cachedContentTypes) {
         const btn = document.createElement("button");
         btn.type = "button";
         const isAct = activeContentTypes.has(ct.key);
@@ -2557,6 +2835,7 @@
           else activeContentTypes.add(ct.key);
           activeGroupKey = "";
           activeGroupObj = null;
+          catPage = 1;
           loadContentTypeChips();
           renderSmartGroupsBar();
           loadCatalog();
@@ -2608,6 +2887,7 @@
       activeFeatureKeys.clear();
       activeActorFilter = "";
       if ($("cat-search")) $("cat-search").value = "";
+      catPage = 1;
       renderSmartGroupsBar();
       renderFeatureFilterChips();
       renderCatalogLibrariesBar(cachedLibraries);
@@ -2631,6 +2911,7 @@
         activeLibraryName = "";
         activeContentTypes.clear();
         activeFeatureKeys.clear();
+        catPage = 1;
         renderSmartGroupsBar();
         renderFeatureFilterChips();
         renderCatalogLibrariesBar(cachedLibraries);
@@ -2727,6 +3008,7 @@
         activeGroupObj = cachedGroups.find((x) => x.group_key === activeGroupKey) || null;
       }
       renderSmartGroupsBar();
+      populateBatchSelectors();
     } catch {}
   }
 
@@ -2983,16 +3265,136 @@
     });
   }
 
+  let activeCreatorKind = "all";
+  let activeCreatorSort = "count_desc";
+  let creatorPage = 1;
+  const creatorPageSize = 48;
+  let allMergeCandidates = [];
+
+  const CREATOR_SOURCE_LABELS = {
+    local_parser: "本地解析",
+    auto_extracted: "自动归集",
+    pack: "社区词典",
+    manual: "手动维护",
+    llm_normalized: "AI 归一",
+    stashdb: "StashDB",
+    fansdb: "FansDB",
+    tpdb: "ThePornDB",
+    bangumi: "Bangumi",
+    dlsite: "DLsite",
+    gfriends: "gfriends",
+  };
+
+  const CONTENT_TYPE_LABELS = {
+    jav: "JAV",
+    fc2: "FC2",
+    anime: "里番",
+    cn: "国产厂牌",
+    cn_studio: "国产厂牌",
+    cn_selfie: "国产自拍",
+    western: "欧美",
+    comic_3d: "3D/漫剧",
+    clip: "小视频",
+  };
+
+  const CREATOR_KIND_FILTERS = [
+    { key: "all", label: "全部" },
+    { key: "cn_selfie", label: "🔥 国产自拍/网黄" },
+    { key: "twitter_creator", label: "🐦 推特" },
+    { key: "western_star", label: "🌍 欧美演员" },
+    { key: "cn_studio", label: "🎬 国产厂牌" },
+    { key: "comic_creator", label: "🧊 AI漫剧/3D" },
+    { key: "fc2_seller", label: "📹 FC2" },
+    { key: "jav_actor", label: "🇯🇵 日本演员" },
+  ];
+
+  const CREATOR_KIND_LABELS = {
+    cn_selfie: "国产自拍",
+    twitter_creator: "推特创作者",
+    western_star: "欧美演员",
+    western_performer: "欧美演员",
+    cn_studio: "国产厂牌",
+    comic_creator: "AI漫剧/3D",
+    fc2_seller: "FC2 卖家",
+    jav_actor: "日本演员",
+  };
+
+  function _creatorAvatarEl(url, name, cls) {
+    const box = document.createElement("div");
+    box.className = cls;
+    if (url) {
+      const img = document.createElement("img");
+      img.src = url.startsWith("/") ? `.${url}` : url;
+      img.alt = name || "";
+      img.loading = "lazy";
+      box.appendChild(img);
+    } else {
+      box.textContent = String(name || "?").trim().slice(0, 1).toUpperCase();
+    }
+    return box;
+  }
+
+  function renderCreatorKindChips() {
+    const wrap = $("creator-kinds");
+    if (!wrap) return;
+    wrap.textContent = "";
+    for (const k of CREATOR_KIND_FILTERS) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = `chip clickable${activeCreatorKind === k.key ? " active-coll" : ""}`;
+      b.textContent = k.label;
+      b.addEventListener("click", () => {
+        activeCreatorKind = k.key;
+        creatorPage = 1;
+        renderCreatorKindChips();
+        loadCreatorsHub();
+      });
+      wrap.appendChild(b);
+    }
+  }
+
   function setCatalogBrowseMode(mode) {
     catalogBrowseMode = mode === "creators" ? "creators" : "films";
+    const isCreators = catalogBrowseMode === "creators";
     document.querySelectorAll("#cat-browse-mode .seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.bmode === catalogBrowseMode);
     });
-    if ($("creator-hub-wrap")) $("creator-hub-wrap").classList.toggle("hidden", catalogBrowseMode !== "creators");
-    if ($("cat-grid")) $("cat-grid").classList.toggle("hidden", catalogBrowseMode === "creators");
-    if (catalogBrowseMode === "creators") {
+    if (isCreators && catBatchMode) setBatchMode(false);
+    const filmOnlyIds = [
+      "btn-cat-filter-toggle",
+      "cat-sort",
+      "btn-cat-series-collapse",
+      "cat-view-mode",
+      "btn-cat-batch-toggle",
+      "cat-batch-bar",
+      "cat-more-tools",
+      "cat-filter-strip",
+      "cat-grid",
+      "cat-pagination",
+    ];
+    for (const id of filmOnlyIds) {
+      const el = $(id);
+      if (!el) continue;
+      if (isCreators) {
+        el.classList.add("hidden");
+      } else if (id !== "cat-batch-bar" && id !== "cat-filter-strip") {
+        el.classList.remove("hidden");
+      }
+    }
+    if ($("cat-visual-filters")) {
+      $("cat-visual-filters").classList.toggle("hidden", isCreators || catFiltersCollapsed);
+    }
+    if ($("creator-hub-wrap")) $("creator-hub-wrap").classList.toggle("hidden", !isCreators);
+    if ($("cat-search")) {
+      $("cat-search").placeholder = isCreators
+        ? "搜创作者名、别名或 @账号…"
+        : "搜番号、网黄、系列名、演员或标签…";
+    }
+    if (isCreators) {
+      renderCreatorKindChips();
       loadCreatorsHub();
     } else {
+      updateFilterToggleBtn();
       loadCatalog();
     }
   }
@@ -3001,55 +3403,117 @@
     btn.addEventListener("click", () => setCatalogBrowseMode(btn.dataset.bmode));
   });
 
+  if ($("creator-sort")) {
+    $("creator-sort").addEventListener("change", () => {
+      activeCreatorSort = $("creator-sort").value || "count_desc";
+      creatorPage = 1;
+      loadCreatorsHub();
+    });
+  }
+
   async function loadCreatorsHub() {
     const grid = $("creator-grid");
     const sugWrap = $("creator-suggestions-wrap");
+    const sugCount = $("creator-suggestions-count");
     const sugList = $("creator-suggestions-list");
+    const pagWrap = $("creator-pagination");
     if (!grid) return;
+    renderCreatorKindChips();
     const q = $("cat-search") ? $("cat-search").value.trim() : "";
-    const ct = activeContentTypes.size === 1 ? Array.from(activeContentTypes)[0] : "";
+    const offset = (creatorPage - 1) * creatorPageSize;
     try {
+      const qs = new URLSearchParams({
+        creator_kind: activeCreatorKind,
+        sort: activeCreatorSort,
+        q,
+        limit: String(creatorPageSize),
+        offset: String(offset),
+      });
       const [cRes, sRes] = await Promise.all([
-        api(`/creators?creator_kind=all&content_type=${encodeURIComponent(ct)}&q=${encodeURIComponent(q)}&limit=60`),
+        api(`/creators?${qs.toString()}`),
         api("/creators/suggestions").catch(() => ({ items: [] })),
       ]);
 
-      // Cold-start suggestions
+      // Compact dismissible cold-start suggestions
       if (sugWrap && sugList) {
         const sugs = sRes.items || [];
         sugWrap.classList.toggle("hidden", !sugs.length);
+        if (sugCount) sugCount.textContent = `${sugs.length} 项`;
         sugList.textContent = "";
-        for (const sg of sugs.slice(0, 6)) {
+        for (const sg of sugs.slice(0, 8)) {
           const card = document.createElement("div");
-          card.className = "cluster-card";
-          const hd = document.createElement("strong");
-          hd.textContent = `🔥 疑似创作者「${sg.name}」 · ${sg.count} 部视频`;
+          card.className = "sug-compact-card";
+
+          const hd = document.createElement("div");
+          hd.className = "sug-compact-head";
+          const nm = document.createElement("strong");
+          nm.textContent = sg.name;
+          const cnt = document.createElement("span");
+          cnt.className = "safe-pill";
+          cnt.textContent = `${sg.count} 部`;
+          hd.appendChild(nm);
+          hd.appendChild(cnt);
+
           const sub = document.createElement("div");
-          sub.className = "dim";
-          sub.style.fontSize = "12px";
-          sub.textContent = `示例：${(sg.sample_titles || []).slice(0, 2).join(" / ")}`;
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "btn-primary avera-cta-primary";
-          btn.textContent = `一键建卡归拢「${sg.name}」`;
-          btn.addEventListener("click", async () => {
-            btn.disabled = true;
-            await api("/creators/claim-suggestion", {
-              method: "POST",
-              body: JSON.stringify({
-                name: sg.name,
-                item_ids: sg.item_ids,
-                aliases: sg.aliases || [],
-                social_handle: sg.social_handle || "",
-                creator_kind: sg.creator_kind || "cn_selfie",
-              }),
-            });
-            setStatus("cr-msg", `✓ 已创建「${sg.name}」并自动归拢 ${sg.count} 部视频，今后同名新片将自动识别。`, false);
-            loadCreatorsHub();
+          sub.className = "sug-compact-sample";
+          sub.title = (sg.sample_titles || []).join(" / ");
+          sub.textContent = (sg.sample_titles || []).slice(0, 2).join(" / ");
+
+          const acts = document.createElement("div");
+          acts.className = "sug-compact-actions";
+
+          const claimBtn = document.createElement("button");
+          claimBtn.type = "button";
+          claimBtn.className = "btn-primary avera-cta-primary";
+          claimBtn.textContent = "✓ 建卡归拢";
+          claimBtn.addEventListener("click", async () => {
+            claimBtn.disabled = true;
+            try {
+              await api("/creators/claim-suggestion", {
+                method: "POST",
+                body: JSON.stringify({
+                  name: sg.name,
+                  item_ids: sg.item_ids,
+                  aliases: sg.aliases || [],
+                  social_handle: sg.social_handle || "",
+                  creator_kind: sg.creator_kind || "cn_selfie",
+                }),
+              });
+              setStatus("cr-msg", `✓ 已创建「${sg.name}」并归拢 ${sg.count} 部作品。`, false);
+              loadCreatorsHub();
+            } catch (err) {
+              setStatus("cr-msg", err.message, true);
+              claimBtn.disabled = false;
+            }
           });
+
+          const dismissBtn = document.createElement("button");
+          dismissBtn.type = "button";
+          dismissBtn.className = "glass-btn";
+          dismissBtn.textContent = "✕ 忽略";
+          dismissBtn.addEventListener("click", async () => {
+            dismissBtn.disabled = true;
+            try {
+              await api("/creators/dismiss-suggestion", {
+                method: "POST",
+                body: JSON.stringify({ token: sg.suggested_key || sg.name }),
+              });
+              card.remove();
+              const left = sugList.children.length;
+              if (sugCount) sugCount.textContent = `${left} 项`;
+              if (!left) sugWrap.classList.add("hidden");
+              setStatus("cr-msg", `已忽略「${sg.name}」，后续不再推荐。`, false);
+            } catch (err) {
+              setStatus("cr-msg", err.message, true);
+              dismissBtn.disabled = false;
+            }
+          });
+
+          acts.appendChild(claimBtn);
+          acts.appendChild(dismissBtn);
           card.appendChild(hd);
           card.appendChild(sub);
-          card.appendChild(btn);
+          card.appendChild(acts);
           sugList.appendChild(card);
         }
       }
@@ -3057,49 +3521,49 @@
       grid.textContent = "";
       const creators = cRes.items || [];
       cachedCreatorsList = creators;
+      populateBatchSelectors();
       if (!creators.length) {
         const em = document.createElement("div");
         em.className = "empty-state";
-        em.textContent = "暂无创作者档案：点右上角「✨ 自动整理与补全档案」即可自动归集网黄、欧美演员与 AI 漫剧工作室并生成人脸头像。";
+        em.textContent = q || activeCreatorKind !== "all"
+          ? "当前筛选下没有匹配的创作者。"
+          : "暂无创作者档案：点右上角「✨ 自动整理与补全档案」即可自动归集。";
         grid.appendChild(em);
+        if (pagWrap) pagWrap.textContent = "";
         return;
       }
-      const srcBadges = {
-        stashdb: "StashDB",
-        fansdb: "FansDB",
-        tpdb: "TPDB",
-        bangumi: "Bangumi",
-        dlsite: "DLsite",
-        pack: "社区词典",
-        auto_extracted: "自动归集",
-        llm_normalized: "AI 归一",
-        manual: "已手改",
-      };
+
       for (const cr of creators) {
         const card = document.createElement("div");
         card.className = "creator-card";
+
         const hd = document.createElement("div");
         hd.className = "library-card-head";
         const left = document.createElement("div");
-        left.style.display = "flex";
-        left.style.alignItems = "center";
-        left.style.gap = "8px";
-        if (cr.avatar_url) {
-          const av = document.createElement("img");
-          av.src = cr.avatar_url.startsWith("/") ? `.${cr.avatar_url}` : cr.avatar_url;
-          av.alt = "";
-          av.style.cssText = "width:34px;height:34px;border-radius:50%;object-fit:cover;flex:none;";
-          av.loading = "lazy";
-          left.appendChild(av);
-        }
+        left.style.cssText = "display:flex;align-items:center;gap:10px;min-width:0;";
+        left.appendChild(_creatorAvatarEl(cr.avatar_url, cr.name, "creator-card-av"));
+
+        const titleWrap = document.createElement("div");
+        titleWrap.style.cssText = "min-width:0;display:flex;flex-direction:column;gap:2px;";
         const nm = document.createElement("strong");
-        nm.textContent = `${cr.name}${cr.social_handle ? ` (${cr.social_handle})` : ""}`;
-        left.appendChild(nm);
+        nm.style.cssText = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+        nm.textContent = cr.name;
+        nm.title = `${cr.name}${cr.social_handle ? ` (${cr.social_handle})` : ""}`;
+        titleWrap.appendChild(nm);
+
+        const subLine = document.createElement("div");
+        subLine.className = "dim";
+        subLine.style.fontSize = "11px";
+        const kindTxt = CREATOR_KIND_LABELS[cr.creator_kind] || "";
+        const srcTxt = CREATOR_SOURCE_LABELS[cr.profile_source] || "";
+        subLine.textContent = [kindTxt, srcTxt, cr.social_handle || ""].filter(Boolean).join(" · ");
+        titleWrap.appendChild(subLine);
+
+        left.appendChild(titleWrap);
         const pill = document.createElement("span");
         pill.className = "safe-pill";
-        const srcTag = srcBadges[cr.profile_source] || "";
-        const lockTag = (cr.locked_fields || []).length ? " · 🔒" : "";
-        pill.textContent = `${cr.item_count} 部${srcTag ? ` · ${srcTag}` : ""}${lockTag}`;
+        const lockTag = (cr.locked_fields || []).length ? " 🔒" : "";
+        pill.textContent = `${cr.item_count} 部${lockTag}`;
         hd.appendChild(left);
         hd.appendChild(pill);
         card.appendChild(hd);
@@ -3107,10 +3571,12 @@
         if ((cr.aliases || []).length) {
           const al = document.createElement("div");
           al.className = "dim";
-          al.style.fontSize = "12px";
-          al.textContent = `自动认领别名：${cr.aliases.join(" / ")}`;
+          al.style.cssText = "font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+          al.textContent = `别名：${cr.aliases.join(" / ")}`;
+          al.title = cr.aliases.join(" / ");
           card.appendChild(al);
         }
+
         if ((cr.preview_posters || []).length) {
           const pv = document.createElement("div");
           pv.className = "creator-previews";
@@ -3122,68 +3588,263 @@
           }
           card.appendChild(pv);
         }
+
+        const foot = document.createElement("div");
+        foot.className = "creator-card-foot";
+        const viewBtn = document.createElement("button");
+        viewBtn.type = "button";
+        viewBtn.className = "glass-btn";
+        viewBtn.textContent = "🎬 看作品";
+        viewBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          activeActorFilter = cr.name;
+          catPage = 1;
+          setCatalogBrowseMode("films");
+        });
+        const detHint = document.createElement("span");
+        detHint.className = "dim";
+        detHint.style.fontSize = "11px";
+        detHint.textContent = "管理档案 →";
+        foot.appendChild(viewBtn);
+        foot.appendChild(detHint);
+        card.appendChild(foot);
+
         card.addEventListener("click", () => openCreatorDetailModal(cr.id));
         grid.appendChild(card);
       }
+
+      renderPagination(pagWrap, {
+        page: creatorPage,
+        pageSize: creatorPageSize,
+        total: Number(cRes.total || creators.length),
+        unitLabel: "位创作者",
+        onPage: (p) => {
+          creatorPage = p;
+          loadCreatorsHub();
+          const sec = $("tab-catalog");
+          if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+        },
+      });
     } catch (err) {
       grid.textContent = `加载创作者列表失败：${err.message}`;
     }
   }
 
-  async function openCreatorDetailModal(creatorId) {
+  function renderMergeSelectOptions(filterText) {
+    const mSel = $("cr-merge-select");
+    if (!mSel) return;
+    const kw = String(filterText || "").trim().toLowerCase();
+    mSel.textContent = "";
+    const ph = document.createElement("option");
+    ph.value = "";
+    ph.textContent = "选择要合并进来的重复档案…";
+    mSel.appendChild(ph);
+    const list = allMergeCandidates.length ? allMergeCandidates : cachedCreatorsList;
+    for (const other of list) {
+      if (Number(other.id) === Number(activeCreatorDetailId)) continue;
+      const hay = `${other.name || ""} ${(other.aliases || []).join(" ")} ${other.social_handle || ""}`.toLowerCase();
+      if (kw && !hay.includes(kw)) continue;
+      const opt = document.createElement("option");
+      opt.value = String(other.id);
+      const als = (other.aliases || []).slice(0, 2).join("/");
+      opt.textContent = `${other.name}${als ? ` (${als})` : ""} · ${other.item_count} 部`;
+      mSel.appendChild(opt);
+    }
+  }
+
+  function renderCreatorDetailAvatar(url, name, bustCache) {
+    const wrap = $("cr-det-avatar");
+    if (!wrap) return;
+    wrap.textContent = "";
+    if (url) {
+      const img = document.createElement("img");
+      const base = url.startsWith("/") ? `.${url}` : url;
+      img.src = bustCache ? `${base}${base.includes("?") ? "&" : "?"}_t=${Date.now()}` : base;
+      img.alt = name || "";
+      wrap.appendChild(img);
+    } else {
+      wrap.textContent = String(name || "?").trim().slice(0, 1).toUpperCase();
+    }
+  }
+
+  async function openCreatorDetailModal(creatorId, opts = {}) {
     activeCreatorDetailId = Number(creatorId);
     const modal = $("creator-detail-modal");
     if (!modal) return;
     modal.classList.remove("hidden");
-    if ($("cr-det-msg")) $("cr-det-msg").classList.add("hidden");
+    if (!opts.keepNotice && $("cr-det-msg")) $("cr-det-msg").classList.add("hidden");
+    if (!opts.keepDrawer && $("cr-edit-drawer")) {
+      $("cr-edit-drawer").classList.add("hidden");
+      if ($("btn-cr-edit")) $("btn-cr-edit").setAttribute("aria-expanded", "false");
+    }
     try {
       const res = await api(`/creators/${creatorId}`);
       const cr = res.creator || {};
-      $("cr-det-name").textContent = `${cr.name}${cr.social_handle ? ` (${cr.social_handle})` : ""}`;
-      const locksTxt = (cr.locked_fields || []).length ? ` · 已锁定 ${(cr.locked_fields || []).join("/")}` : "";
-      $("cr-det-meta").textContent = `${cr.item_count || 0} 部作品 · 来源 ${cr.profile_source || "自动"}${locksTxt}`;
-      if ($("cr-det-avatar")) {
-        $("cr-det-avatar").src = cr.avatar_url ? (cr.avatar_url.startsWith("/") ? `.${cr.avatar_url}` : cr.avatar_url) : "";
+      const works = res.works || [];
+      $("cr-det-name").textContent = `${cr.name || ""}${cr.social_handle ? ` (${cr.social_handle})` : ""}`;
+      const kindLabel = CREATOR_KIND_LABELS[cr.creator_kind] || "";
+      const srcLabel = CREATOR_SOURCE_LABELS[cr.profile_source] || "自动识别";
+      const lockTxt = (cr.locked_fields || []).length ? " · 已锁定" : "";
+      $("cr-det-meta").textContent = [`${cr.item_count || works.length} 部作品`, kindLabel, srcLabel + lockTxt]
+        .filter(Boolean)
+        .join(" · ");
+      renderCreatorDetailAvatar(cr.avatar_url, cr.name, Boolean(opts.bustAvatar));
+
+      const alWrap = $("cr-det-aliases");
+      if (alWrap) {
+        alWrap.textContent = "";
+        for (const a of cr.aliases || []) {
+          const sp = document.createElement("span");
+          sp.className = "chip";
+          sp.style.cssText = "padding:2px 8px;font-size:11px;";
+          sp.textContent = a;
+          alWrap.appendChild(sp);
+        }
       }
+
       if ($("cr-edit-name")) $("cr-edit-name").value = cr.name || "";
       if ($("cr-edit-handle")) $("cr-edit-handle").value = cr.social_handle || "";
       if ($("cr-edit-aliases")) $("cr-edit-aliases").value = (cr.aliases || []).join(", ");
       if ($("cr-edit-bio")) $("cr-edit-bio").value = cr.bio || "";
+      if ($("cr-merge-search")) $("cr-merge-search").value = "";
 
-      const mSel = $("cr-merge-select");
-      if (mSel) {
-        mSel.textContent = "";
-        const ph = document.createElement("option");
-        ph.value = "";
-        ph.textContent = "选择要合并进来的重复创作者…";
-        mSel.appendChild(ph);
-        for (const other of cachedCreatorsList) {
-          if (Number(other.id) === Number(creatorId)) continue;
-          const opt = document.createElement("option");
-          opt.value = String(other.id);
-          opt.textContent = `${other.name} (${other.item_count} 部)`;
-          mSel.appendChild(opt);
-        }
+      if (!allMergeCandidates.length) {
+        api("/creators?creator_kind=all&limit=200").then((r) => {
+          allMergeCandidates = r.items || [];
+          renderMergeSelectOptions($("cr-merge-search") ? $("cr-merge-search").value : "");
+        }).catch(() => {});
+      }
+      renderMergeSelectOptions("");
+
+      if ($("cr-works-heading")) {
+        $("cr-works-heading").textContent = `全部作品（${works.length}）`;
       }
 
       const wWrap = $("cr-det-works");
       if (wWrap) {
         wWrap.textContent = "";
-        for (const w of (res.works || []).slice(0, 30)) {
-          const row = document.createElement("div");
-          row.className = "triage-item";
-          row.style.cursor = "pointer";
-          row.textContent = `${w.title || w.number || w.canonical_key} (${w.content_type})`;
-          row.addEventListener("click", () => {
+        if (!works.length) {
+          const em = document.createElement("div");
+          em.className = "dim";
+          em.style.fontSize = "12px";
+          em.textContent = "暂无已关联作品。";
+          wWrap.appendChild(em);
+        }
+        const isAdmin = currentRole === "admin";
+        for (const w of works) {
+          const card = document.createElement("div");
+          card.className = "cr-work-card";
+
+          const thumb = document.createElement("div");
+          thumb.className = "cr-work-thumb";
+          if (w.poster) {
+            const img = document.createElement("img");
+            img.src = w.poster.startsWith("/") ? `.${w.poster}` : w.poster;
+            img.alt = w.title || "";
+            img.loading = "lazy";
+            thumb.appendChild(img);
+          } else {
+            const ph = document.createElement("div");
+            ph.className = "cr-work-thumb-ph";
+            ph.textContent = w.title || w.number || w.canonical_key;
+            thumb.appendChild(ph);
+          }
+          const ctLbl = CONTENT_TYPE_LABELS[String(w.content_type || "").toLowerCase()] || "";
+          if (ctLbl) {
+            const cb = document.createElement("span");
+            cb.className = "item-ctype-badge";
+            cb.textContent = ctLbl;
+            thumb.appendChild(cb);
+          }
+          const durTxt = _formatRuntimeLabel(w.runtime_sec);
+          if (durTxt) {
+            const db = document.createElement("span");
+            db.className = "item-dur-badge";
+            db.textContent = durTxt;
+            thumb.appendChild(db);
+          }
+          card.appendChild(thumb);
+
+          const body = document.createElement("div");
+          body.className = "cr-work-body";
+          const ttl = document.createElement("div");
+          ttl.className = "cr-work-title";
+          ttl.textContent = w.title || w.number || w.canonical_key;
+          ttl.title = ttl.textContent;
+          body.appendChild(ttl);
+
+          const foot = document.createElement("div");
+          foot.className = "cr-work-foot";
+          const metaSp = document.createElement("span");
+          metaSp.textContent = [w.release_date ? String(w.release_date).slice(0, 10) : "", w.studio || ""].filter(Boolean).join(" · ") || "点击查看";
+          foot.appendChild(metaSp);
+
+          if (isAdmin) {
+            const unlinkBtn = document.createElement("button");
+            unlinkBtn.type = "button";
+            unlinkBtn.className = "cr-work-unlink";
+            unlinkBtn.textContent = "✕ 移出";
+            unlinkBtn.title = "仅解除与该创作者的关联，不删除视频文件";
+            unlinkBtn.addEventListener("click", async (ev) => {
+              ev.stopPropagation();
+              unlinkBtn.disabled = true;
+              try {
+                const uRes = await api(`/creators/${creatorId}/works/${w.id}`, { method: "DELETE" });
+                card.remove();
+                const rem = uRes.remaining_count !== undefined ? uRes.remaining_count : wWrap.children.length;
+                if ($("cr-works-heading")) $("cr-works-heading").textContent = `全部作品（${rem}）`;
+                $("cr-det-meta").textContent = [`${rem} 部作品`, kindLabel, srcLabel + lockTxt].filter(Boolean).join(" · ");
+                showNotice("cr-det-msg", "已将该作品移出此创作者档案（原视频文件未改动）。", false);
+                loadCreatorsHub();
+              } catch (err) {
+                showNotice("cr-det-msg", err.message, true);
+                unlinkBtn.disabled = false;
+              }
+            });
+            foot.appendChild(unlinkBtn);
+          }
+          body.appendChild(foot);
+          card.appendChild(body);
+          card.addEventListener("click", () => {
             modal.classList.add("hidden");
             openFilmDetail(w.canonical_key);
           });
-          wWrap.appendChild(row);
+          wWrap.appendChild(card);
         }
       }
     } catch (err) {
       showNotice("cr-det-msg", err.message, true);
     }
+  }
+
+  if ($("btn-cr-edit")) {
+    $("btn-cr-edit").addEventListener("click", () => {
+      const dr = $("cr-edit-drawer");
+      if (!dr) return;
+      const nowOpen = dr.classList.toggle("hidden") === false;
+      $("btn-cr-edit").setAttribute("aria-expanded", String(nowOpen));
+    });
+  }
+  if ($("cr-merge-search")) {
+    $("cr-merge-search").addEventListener("input", () => renderMergeSelectOptions($("cr-merge-search").value));
+  }
+  if ($("btn-cr-crop")) {
+    $("btn-cr-crop").addEventListener("click", async () => {
+      if (!activeCreatorDetailId) return;
+      const btn = $("btn-cr-crop");
+      btn.disabled = true;
+      showNotice("cr-det-msg", "正在从本地作品中自动检测人脸并重裁 400×400 头像…", false);
+      try {
+        const res = await api(`/creators/${activeCreatorDetailId}/crop-avatar`, { method: "POST" });
+        showNotice("cr-det-msg", res.ok ? "✓ 人脸头像已重新裁剪并更新。" : (res.message || "未检测到清晰正脸，保留现有头像。"), !res.ok);
+        await openCreatorDetailModal(activeCreatorDetailId, { keepNotice: true, bustAvatar: true });
+        loadCreatorsHub();
+      } catch (err) {
+        showNotice("cr-det-msg", err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
   }
 
   if ($("btn-cr-det-close")) {
@@ -3481,6 +4142,8 @@
     try {
       const res = await api("/collections");
       const items = res.items || [];
+      cachedCollections = items;
+      populateBatchSelectors();
       bar.textContent = "";
 
       const allChip = document.createElement("button");
@@ -3490,6 +4153,7 @@
       allChip.addEventListener("click", () => {
         activeCollectionId = 0;
         activeCollectionName = "";
+        catPage = 1;
         loadCollections();
         loadCatalog();
       });
@@ -3504,6 +4168,7 @@
         btn.addEventListener("click", () => {
           activeCollectionId = cid;
           activeCollectionName = c.name || "";
+          catPage = 1;
           loadCollections();
           loadCatalog();
         });
@@ -3549,8 +4214,11 @@
   async function loadCatalog() {
     const seq = ++catLoadSeq;
     const grid = $("cat-grid");
+    const pagWrap = $("cat-pagination");
     const qs = new URLSearchParams();
-    qs.set("limit", "60");
+    qs.set("limit", String(catPageSize));
+    qs.set("offset", String((catPage - 1) * catPageSize));
+    qs.set("sort", catSort || "recent");
     const qRaw = $("cat-search") ? $("cat-search").value.trim() : "";
     if (qRaw) qs.set("q", qRaw);
     if (activeGroupKey) {
@@ -3570,6 +4238,7 @@
 
     if (isSeriesCollapseActive()) qs.set("series_collapse", "1");
     updateSeriesCollapseBtn();
+    updateFilterToggleBtn();
     applyAdaptiveGridViewMode();
 
     const saveBar = $("vf-save-bar");
@@ -3578,7 +4247,7 @@
     const fStrip = $("cat-filter-strip");
     fStrip.textContent = "";
     const hasFilter = Boolean(activeActorFilter || activeCollectionId > 0 || activeGroupKey);
-    fStrip.classList.toggle("hidden", !hasFilter);
+    fStrip.classList.toggle("hidden", !hasFilter || catalogBrowseMode === "creators");
     if (activeGroupKey && activeGroupObj) {
       const chG = document.createElement("span");
       chG.className = "chip clickable active-coll";
@@ -3586,6 +4255,7 @@
       chG.addEventListener("click", () => {
         activeGroupKey = "";
         activeGroupObj = null;
+        catPage = 1;
         renderSmartGroupsBar();
         loadCatalog();
       });
@@ -3594,9 +4264,10 @@
     if (activeActorFilter) {
       const ch = document.createElement("span");
       ch.className = "chip clickable";
-      ch.textContent = `当前筛选演员：${activeActorFilter}  ✕`;
+      ch.textContent = `当前筛选创作者/演员：${activeActorFilter}  ✕`;
       ch.addEventListener("click", () => {
         activeActorFilter = "";
+        catPage = 1;
         loadCatalog();
       });
       fStrip.appendChild(ch);
@@ -3608,6 +4279,7 @@
       ch2.addEventListener("click", () => {
         activeCollectionId = 0;
         activeCollectionName = "";
+        catPage = 1;
         loadCollections();
         loadCatalog();
       });
@@ -3616,8 +4288,9 @@
     try {
       const res = await api(`/catalog/items?${qs.toString()}`);
       if (seq !== catLoadSeq) return;
+      const total = Number(res.total || 0);
       if ($("vf-match-summary")) {
-        $("vf-match-summary").textContent = `当前匹配 ${res.total || 0} 部`;
+        $("vf-match-summary").textContent = `当前匹配 ${total} 部`;
       }
       grid.textContent = "";
       lastCatalogItems = res.items || [];
@@ -3625,7 +4298,7 @@
       for (const it of lastCatalogItems) {
         grid.appendChild(renderFilmCard(it));
       }
-      if (!(res.items || []).length) {
+      if (!lastCatalogItems.length) {
         const empty = document.createElement("div");
         empty.className = "empty-state";
         empty.textContent = activeGroupKey
@@ -3635,13 +4308,120 @@
             : "片库暂时是空的：切到「接入」挂载目录，或切到「搬家」一键导入。";
         grid.appendChild(empty);
       }
+      renderPagination(pagWrap, {
+        page: catPage,
+        pageSize: catPageSize,
+        total,
+        unitLabel: "部",
+        onPage: (p) => {
+          catPage = p;
+          loadCatalog();
+          const sec = $("tab-catalog");
+          if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+        },
+        onPageSize: (sz) => {
+          catPageSize = sz;
+          catPage = 1;
+          loadCatalog();
+        },
+      });
     } catch (err) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
       empty.textContent = `加载片库失败：${err.message}`;
       grid.appendChild(empty);
+      if (pagWrap) pagWrap.textContent = "";
     }
   }
+
+  if ($("btn-cat-filter-toggle")) {
+    $("btn-cat-filter-toggle").addEventListener("click", () => {
+      catFiltersCollapsed = !catFiltersCollapsed;
+      updateFilterToggleBtn();
+    });
+  }
+  if ($("cat-sort")) {
+    $("cat-sort").addEventListener("change", () => {
+      catSort = $("cat-sort").value || "recent";
+      catPage = 1;
+      loadCatalog();
+    });
+  }
+  if ($("btn-cat-batch-toggle")) {
+    $("btn-cat-batch-toggle").addEventListener("click", () => setBatchMode(!catBatchMode));
+  }
+  if ($("cat-batch-done")) {
+    $("cat-batch-done").addEventListener("click", () => setBatchMode(false));
+  }
+  if ($("cat-select-page")) {
+    $("cat-select-page").addEventListener("click", () => {
+      for (const it of lastCatalogItems) selectedBatchIds.add(Number(it.id));
+      updateBatchBarCount();
+      const grid = $("cat-grid");
+      if (grid) {
+        grid.textContent = "";
+        for (const it of lastCatalogItems) grid.appendChild(renderFilmCard(it));
+      }
+    });
+  }
+  if ($("cat-clear-selection")) {
+    $("cat-clear-selection").addEventListener("click", () => {
+      selectedBatchIds.clear();
+      updateBatchBarCount();
+      const grid = $("cat-grid");
+      if (grid) {
+        grid.textContent = "";
+        for (const it of lastCatalogItems) grid.appendChild(renderFilmCard(it));
+      }
+    });
+  }
+  document.querySelectorAll("#cat-batch-bar button[data-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const ids = Array.from(selectedBatchIds);
+      if (!ids.length) {
+        setStatus("cat-batch-msg", "请先勾选至少 1 部影片。", true);
+        return;
+      }
+      const action = btn.dataset.action;
+      const body = { item_ids: ids, action };
+      if (action === "assign_creator") {
+        const name = $("batch-creator") ? $("batch-creator").value.trim() : "";
+        if (!name) {
+          setStatus("cat-batch-msg", "请输入或选择创作者名称。", true);
+          return;
+        }
+        const match = (cachedCreatorsList || []).find((c) => String(c.name || "").toLowerCase() === name.toLowerCase());
+        if (match) body.creator_id = Number(match.id);
+        body.creator_name = name;
+      } else if (action === "set_content_type") {
+        body.content_type = $("batch-type") ? $("batch-type").value : "";
+      } else if (action === "pin_to_group") {
+        body.group_key = $("batch-group") ? $("batch-group").value : "";
+        if (!body.group_key) {
+          setStatus("cat-batch-msg", "请先保存至少一个分组。", true);
+          return;
+        }
+      } else if (action === "add_to_collection") {
+        body.collection_id = Number($("batch-collection") ? $("batch-collection").value : 0);
+        if (!body.collection_id) {
+          setStatus("cat-batch-msg", "请先在「更多工具」里新建一个片单。", true);
+          return;
+        }
+      }
+      btn.disabled = true;
+      try {
+        const res = await api("/catalog/items/batch", { method: "POST", body: JSON.stringify(body) });
+        setStatus("cat-batch-msg", `✓ 批量操作完成（处理 ${res.affected || 0} 部）。`, false);
+        selectedBatchIds.clear();
+        updateBatchBarCount();
+        await Promise.all([loadCatalog(), loadContentTypeChips(), loadCollections(), loadSmartGroups()]);
+      } catch (err) {
+        setStatus("cat-batch-msg", err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
 
   $("btn-lib-add").addEventListener("click", async () => {
     const name = $("lib-name").value.trim();
@@ -3720,9 +4500,28 @@
     else loadCatalog();
   });
   $("btn-cat-search").addEventListener("click", () => {
-    if (catalogBrowseMode === "creators") loadCreatorsHub();
-    else loadCatalog();
+    if (catalogBrowseMode === "creators") {
+      creatorPage = 1;
+      loadCreatorsHub();
+    } else {
+      catPage = 1;
+      loadCatalog();
+    }
   });
+  if ($("cat-search")) {
+    $("cat-search").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        if (catalogBrowseMode === "creators") {
+          creatorPage = 1;
+          loadCreatorsHub();
+        } else {
+          catPage = 1;
+          loadCatalog();
+        }
+      }
+    });
+  }
 
   // --- Tab 3: 4 Real Network Channels & Path Mapping ---
 

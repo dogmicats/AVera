@@ -213,6 +213,10 @@ class UnifiedQueryBuilder:
             s = f"{s}{sep}cv={cache_v}"
         return str(self.image_url_fn(s)) if callable(self.image_url_fn) else s
 
+    def invalidate_catalog(self) -> None:
+        # Multiple edits can share a second-resolution updated_at value.
+        self._snap_sig = None
+
     def _catalog_snapshot(self) -> dict[str, Any]:
         """P2-1: Version-stamped in-process snapshot avoiding redundant 10k-row SQL+JSON scans on repeated queries."""
         with self.db.catalog_db() as cconn:
@@ -1102,7 +1106,11 @@ class UnifiedQueryBuilder:
         # 5. Deterministic sorting (matching legacy SORTS + search relevance prefix)
         if sort_key == "random":
             import random
-            random.shuffle(matched)
+            seed = str(params.get("random_seed") or "")[:64]
+            if seed:
+                random.Random(seed).shuffle(matched)
+            else:
+                random.shuffle(matched)
         else:
             rev = order == "desc"
 

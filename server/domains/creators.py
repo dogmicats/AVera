@@ -19,9 +19,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.media.cn_parser import strip_ad_domains
 from server.media.metadata_common import ascii_tag_matches
 
-VALID_CREATOR_KINDS = ("jav_actor", "western_star", "cn_selfie", "cn_studio", "twitter_creator", "onlyfans", "3d_artist", "fc2_seller")
+VALID_CREATOR_KINDS = ("jav_actor", "western_star", "western_performer", "comic_creator", "cn_selfie", "cn_studio", "twitter_creator", "onlyfans", "3d_artist", "fc2_seller")
 
 # Noise phrases stripped from chaotic uploader filenames
 _NOISE_BRACKET_RE = re.compile(
@@ -64,8 +65,23 @@ _CLUSTER_STOPWORDS: set[str] = {
     "cn", "selfie", "twitter", "telegram", "onlyfans", "fansly", "jav", "fc2", "anime", "western",
     "mp4", "mkv", "mov", "avi", "ts", "1080p", "720p", "2160p", "4k", "60fps", "hevc", "h264", "x264",
     "img", "vid", "mov", "pxl", "dcim", "mmexport", "wechat", "screen", "record", "copy", "final",
-    "其他嘿嘿", "杂项", "未分类", "新番", "里番", "破解", "无码", "中字",
-}
+    "欧美", "其他嘿嘿", "杂项", "未分类", "新番", "里番", "破解", "无码", "中字",
+} | set("""
+the and for with from this that her his she him you are was get gets got out off all one two hot big sex
+xxx porn girl girls boy man woman teen milf mom sis step anal oral cum pov hd uhd full best real home
+made time first very good bad little tiny huge emp shl ep episode version scene collection compilation
+pack series part vol studio present presents feat featuring preview trailer sample free upload uploads
+raw uncensored leaked exclusive vip subs sub dub eng chn jpn com net org xyz tv cc me top site icu club
+fuck fucks fucked dick cock pussy ass tits boobs creampie facial doggy blowjob threesome lesbian solo
+amateur homemade couple wife husband friend sister brother stepmom stepsis school office hotel room bed
+couch car public outdoor shower bath massage casting audition interview behind scenes bonus extra special
+edition director cut extended remastered enhanced uninvited adventures sensual petite squirter nerd
+lifetime punished view dealer prison spider batgirl men into onto over under about after before while where
+when what who how not but just more most some such than then too can will day night love like play hard deep
+wet wild sweet cute young old new black white asian latina blonde brunette redhead busty thick curvy slim
+your they their our its has have had been would could should here there now never only also webrip bluray
+movies movie clip www fulibl guochan2048 x1080x
+""".split())
 _TOKEN_EXTRACT_RE = re.compile(r"@[a-zA-Z0-9_]{3,28}|[a-zA-Z][a-zA-Z0-9_]{2,20}|[\u4e00-\u9fff]{2,8}")
 _PURE_DATE_OR_CODE_RE = re.compile(r"^(?:\d{4,12}|(?:20|19)\d{2}[-_.]?\d{2}[-_.]?\d{0,2}|ep\d+|ova\d+|cd\d+|part\d+)$", re.I)
 
@@ -411,7 +427,7 @@ class CreatorHubService:
         creator_kind: str = "",
         content_type: str = "",
         q: str = "",
-        sort: str = "count",
+        sort: str = "count_desc",
         limit: int = 60,
         offset: int = 0,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
@@ -453,7 +469,9 @@ class CreatorHubService:
                 if kind_filter == "creators":
                     if ckind == "jav_actor":
                         continue
-                elif ckind != kind_filter:
+                elif ckind != kind_filter and {ckind, kind_filter} not in (
+                    {"western_performer", "western_star"}, {"comic_creator", "3d_artist"},
+                ):
                     continue
             items = actor_items.get(aid, [])
             if ct_filter and not items:
@@ -486,6 +504,7 @@ class CreatorHubService:
 
             out.append({
                 "id": aid,
+                "updated_at": str(a.get("updated_at") or ""),
                 "name": cname,
                 "creator_kind": ckind,
                 "social_handle": sh,
@@ -504,7 +523,9 @@ class CreatorHubService:
                 "external_ids": json.loads(str(a.get("external_ids_json") or "{}")) if a.get("external_ids_json") else {},
             })
 
-        if sort == "name":
+        if sort == "recent":
+            out.sort(key=lambda x: (x["updated_at"], x["id"]), reverse=True)
+        elif sort in ("name", "name_asc"):
             out.sort(key=lambda x: x["name"].lower())
         elif sort == "duration":
             out.sort(key=lambda x: (-x["total_duration_sec"], -x["item_count"]))
@@ -530,22 +551,18 @@ class CreatorHubService:
                 dict(r)
                 for r in cconn.execute(
                     "SELECT ci.id, ci.canonical_key, ci.number, ci.title, ci.content_type, ci.runtime_sec, "
-                    "ci.poster_path, ci.updated_at FROM item_actors ia "
-                    "JOIN catalog_items ci ON ci.id = ia.item_id WHERE ia.actor_id = ? ORDER BY ci.updated_at DESC",
+                    "ci.release_date, ci.studio, ci.poster_path, ci.fanart_path, ci.updated_at FROM item_actors ia "
+                    "JOIN catalog_items ci ON ci.id = ia.item_id WHERE ia.actor_id = ? "
+                    "ORDER BY ci.release_date DESC, ci.updated_at DESC, ci.id DESC LIMIT 120",
                     (creator_id,),
                 ).fetchall()
             ]
-            item_ids = [int(x["id"]) for x in items]
-            open_dups = 0
-            if item_ids:
-                ph = ",".join("?" * len(item_ids))
-                open_dups = int(
-                    cconn.execute(
-                        f"SELECT COUNT(*) FROM duplicate_candidates WHERE status = 'open' "
-                        f"AND (item_a_id IN ({ph}) OR item_b_id IN ({ph}))",
-                        (*item_ids, *item_ids),
-                    ).fetchone()[0]
-                )
+            total = cconn.execute("SELECT COUNT(*) FROM item_actors WHERE actor_id=?", (creator_id,)).fetchone()[0]
+            open_dups = cconn.execute(
+                "WITH works AS (SELECT item_id FROM item_actors WHERE actor_id=?) "
+                "SELECT COUNT(*) FROM duplicate_candidates WHERE status='open' "
+                "AND (item_a_id IN works OR item_b_id IN works)", (creator_id,),
+            ).fetchone()[0]
 
         works = []
         for it in items:
@@ -553,7 +570,7 @@ class CreatorHubService:
             poster = (
                 (sign_fn(iid).get("thumb_sm") or "")
                 if sign_fn
-                else self._pub_url(str(it.get("poster_path") or ""))
+                else self._pub_url(str(it.get("poster_path") or it.get("fanart_path") or ""))
             )
             works.append({
                 "id": iid,
@@ -563,6 +580,9 @@ class CreatorHubService:
                 "content_type": str(it.get("content_type") or "jav"),
                 "runtime_sec": int(it.get("runtime_sec") or 0),
                 "poster": poster,
+                "has_poster": bool(it["poster_path"] or it["fanart_path"]),
+                "release_date": it["release_date"] or "",
+                "studio": it["studio"] or "",
             })
 
         return {
@@ -577,7 +597,7 @@ class CreatorHubService:
                 "aliases": als,
                 "bio": _parse_bio_text(row["bio_json"]),
                 "avatar_url": self._pub_url(str(row["avatar_path"] or "")) or (works[0]["poster"] if works else ""),
-                "item_count": len(works),
+                "item_count": total,
                 "open_duplicates": open_dups,
                 "profile_source": str(row["profile_source"] or "manual") if "profile_source" in row.keys() else "manual",
                 "locked_fields": _parse_aliases_json(row["locked_fields_json"]) if "locked_fields_json" in row.keys() else [],
@@ -587,41 +607,74 @@ class CreatorHubService:
             "works": works,
         }
 
-    def _bind_creator_to_item(self, cconn: sqlite3.Connection, item_id: int, actor_id: int, creator_name: str, now: str) -> bool:
-        row = cconn.execute(
-            "SELECT canonical_key, number, title, plot, actors_json, tags_json, studio, series, locked_fields_json "
-            "FROM catalog_items WHERE id = ?",
-            (item_id,),
-        ).fetchone()
+    def unlink_item(self, creator_id: int, item_id: int) -> dict[str, Any]:
+        from server.domains.local_metadata import refresh_local_fts
+
+        with self.db.catalog_db() as cconn:
+            cconn.execute("BEGIN IMMEDIATE")
+            row = cconn.execute(
+                "SELECT a.canonical_name, ci.actors_json FROM item_actors ia "
+                "JOIN actors a ON a.id=ia.actor_id JOIN catalog_items ci ON ci.id=ia.item_id "
+                "WHERE ia.actor_id=? AND ia.item_id=?", (creator_id, item_id),
+            ).fetchone()
+            if not row:
+                raise FileNotFoundError("该作品已不在此创作者名下，请刷新列表。")
+            cconn.execute("DELETE FROM item_actors WHERE actor_id=? AND item_id=?", (creator_id, item_id))
+            actors = [a for a in json.loads(row["actors_json"] or "[]")
+                      if a.strip().casefold() != row["canonical_name"].strip().casefold()]
+            now = utc_now_iso()
+            cconn.execute("UPDATE catalog_items SET actors_json=?, updated_at=? WHERE id=?",
+                          (json.dumps(actors, ensure_ascii=False), now, item_id))
+            cconn.execute("UPDATE actors SET updated_at=? WHERE id=?", (now, creator_id))
+            refresh_local_fts(cconn, item_id)
+            count = cconn.execute("SELECT COUNT(*) FROM item_actors WHERE actor_id=?", (creator_id,)).fetchone()[0]
+        return {"ok": True, "creator_id": creator_id, "item_id": item_id, "remaining_count": count}
+
+    def assign_items(self, cconn: sqlite3.Connection, item_ids: list[int], creator_id: int, name: str) -> int:
+        """Explicit admin edit in the caller's transaction. Leave existing profile fields intact."""
+        now = utc_now_iso()
+        name = name.strip()
+        if creator_id:
+            row = cconn.execute("SELECT id, canonical_name FROM actors WHERE id=?", (creator_id,)).fetchone()
+            if not row:
+                raise FileNotFoundError("找不到这位创作者，请重新选择。")
+        else:
+            if not name:
+                raise ValueError("请选择创作者或填写新名称。")
+            row = cconn.execute("SELECT id, canonical_name FROM actors WHERE canonical_name=? COLLATE NOCASE",
+                                (name,)).fetchone()
+        if row:
+            creator_id, name = row
+        else:
+            creator_id = cconn.execute(
+                "INSERT INTO actors(canonical_name, creator_kind, profile_source, updated_at) "
+                "VALUES(?, 'cn_selfie', 'manual', ?)", (name, now),
+            ).lastrowid
+        affected = sum(self._bind_creator_to_item(cconn, iid, creator_id, name, now, manual=True) for iid in item_ids)
+        if affected:
+            cconn.execute("UPDATE actors SET updated_at=? WHERE id=?", (now, creator_id))
+        return affected
+
+    def _bind_creator_to_item(self, cconn: sqlite3.Connection, item_id: int, actor_id: int,
+                              creator_name: str, now: str, *, manual: bool = False) -> bool:
+        from server.domains.local_metadata import refresh_local_fts
+
+        row = cconn.execute("SELECT actors_json, locked_fields_json FROM catalog_items WHERE id=?", (item_id,)).fetchone()
         if not row:
             return False
         actors = json.loads(row["actors_json"] or "[]")
-        if {"actors", "actors_json"} & set(json.loads(row["locked_fields_json"] or "[]")) and creator_name not in actors:
-            return False
-        changed = False
-        if creator_name not in actors:
+        changed = creator_name not in actors
+        if changed:
+            if not manual and {"actors", "actors_json"} & set(json.loads(row["locked_fields_json"] or "[]")):
+                return False
+            actors = [a for a in actors if a.casefold() != creator_name.casefold()]
             actors.append(creator_name)
             cconn.execute(
                 "UPDATE catalog_items SET actors_json = ?, updated_at = ? WHERE id = ?",
                 (json.dumps(actors, ensure_ascii=False), now, item_id),
             )
-            cconn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (item_id,))
-            cconn.execute(
-                "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
-                (
-                    item_id,
-                    row["canonical_key"],
-                    row["number"],
-                    row["title"],
-                    row["plot"],
-                    " ".join(actors),
-                    " ".join(json.loads(row["tags_json"] or "[]")),
-                    row["studio"],
-                    row["series"],
-                ),
-            )
-            changed = True
+        if changed or manual:
+            refresh_local_fts(cconn, item_id)
         cur = cconn.execute(
             "INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?, ?)",
             (item_id, actor_id),
@@ -962,6 +1015,17 @@ class CreatorHubService:
             cconn.execute("DELETE FROM actors WHERE id = ?", (creator_id,))
         return {"ok": True, "dismissed_id": creator_id, "blocked_name": cname}
 
+    def dismiss_suggestion(self, token: str) -> dict[str, Any]:
+        key = token.strip().lstrip("@").strip().casefold()
+        if not key:
+            raise ValueError("请选择要忽略的候选名")
+        with self.db.catalog_db() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO creator_blocklist(token_norm, reason, created_at) VALUES(?,?,?)",
+                (key, "dismiss_suggestion", utc_now_iso()),
+            )
+        return {"ok": True, "token": key}
+
     def suggest_unclaimed_creators(
         self,
         *,
@@ -985,6 +1049,12 @@ class CreatorHubService:
                     known_names.add(al.lower())
             for br in cconn.execute("SELECT token_norm FROM creator_blocklist").fetchall():
                 known_names.add(str(br["token_norm"] or "").strip().lower())
+            roots = {
+                Path(value.replace("\\", "/")).name.casefold()
+                for lib in cconn.execute("SELECT name, root_path FROM libraries")
+                for value in lib if value
+            }
+            known_names = {t.lstrip("@").casefold() for t in known_names | roots}
             claimed_item_ids = {
                 int(r["item_id"]) for r in cconn.execute("SELECT DISTINCT item_id FROM item_actors").fetchall()
             }
@@ -1004,20 +1074,33 @@ class CreatorHubService:
         token_display: dict[str, Counter[str]] = defaultdict(Counter)
         title_by_id: dict[int, str] = {}
 
+        western_ids = {r["id"] for r in unclaimed_rows if r["content_type"] == "western"}
         for r in unclaimed_rows:
             iid = int(r["id"])
             title_by_id[iid] = str(r["title"] or r["number"] or r["canonical_key"])
             texts = [str(r["title"] or "")]
+            folders = []
             for fp in paths_by_item.get(iid, []):
-                p = Path(fp)
+                p = Path(fp.replace("\\", "/"))
                 texts.append(p.stem)
-                if p.parent and p.parent.name:
-                    texts.append(p.parent.name)
-            cleaned_joined = _NOISE_WORD_RE.sub(" ", _NOISE_BRACKET_RE.sub(" ", " ".join(texts)))
+                if p.parent.name and p.parent.name.casefold() not in roots:
+                    folders.append(p.parent.name)
+            cleaned = [_NOISE_WORD_RE.sub(" ", _NOISE_BRACKET_RE.sub(" ", strip_ad_domains(t)))
+                       for t in [*texts, *folders]]
+            joined = " ".join(cleaned)
+            if r["content_type"] == "western":
+                # Preserve whole names. A scene title is never a bag of candidate names.
+                tokens = [m[0] for m in _HANDLE_RE.finditer(joined)]
+                tokens.extend(re.findall(r"[\[【]([^\[\]【】]{2,60})[\]】]", joined))
+                tokens.extend(t for t in cleaned[len(texts):] if not re.search(r"[@\[【]", t))
+            else:
+                tokens = _TOKEN_EXTRACT_RE.findall(joined)
             seen_tok_here: set[str] = set()
-            for m in _TOKEN_EXTRACT_RE.finditer(cleaned_joined):
-                raw_tok = m.group(0).strip().strip("_-")
-                norm_tok = raw_tok.lstrip("@").lower()
+            for token in tokens:
+                raw_tok = token.strip(" ._-")
+                norm_tok = raw_tok.lstrip("@").casefold()
+                if not any(c.isalpha() for c in norm_tok) or len(norm_tok) > 80:
+                    continue
                 if len(norm_tok) < 2 or norm_tok in _CLUSTER_STOPWORDS or norm_tok in known_names:
                     continue
                 if all(ord(c) < 128 for c in norm_tok) and len(norm_tok) < 3:
@@ -1050,6 +1133,6 @@ class CreatorHubService:
                 "count": len(sorted_ids),
                 "item_ids": sorted_ids,
                 "sample_titles": [title_by_id[i] for i in sorted_ids[:4]],
-                "creator_kind": "cn_selfie",
+                "creator_kind": "western_star" if iids <= western_ids else "cn_selfie",
             })
         return suggestions

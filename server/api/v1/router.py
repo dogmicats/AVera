@@ -8,7 +8,7 @@ import json
 import secrets
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
@@ -22,6 +22,7 @@ from server.context import AppContext
 from server.db.canonical import normalize_number
 from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
+from server.media.classifier import get_valid_content_types
 from server.media.cloud_guard import is_library_cloud_mount, looks_like_cloud_mount
 from server.media.image_proxy import _url_matches_origin_base
 from server.media.streaming import direct_play_response, web_remux_response
@@ -277,6 +278,16 @@ class InspectSubfoldersPayload(BaseModel):
 class LibraryNotifyPayload(BaseModel):
     subpath: str = ""
     sync: bool = False
+
+
+class CatalogBatchPayload(BaseModel):
+    item_ids: list[int] = Field(min_length=1, max_length=200)
+    action: Literal["assign_creator", "set_content_type", "add_to_collection", "pin_to_group"]
+    creator_id: int = Field(default=0, ge=0)
+    creator_name: str = Field(default="", max_length=80)
+    content_type: str = ""
+    collection_id: int = 0
+    group_key: str = ""
 
 
 class CheckBatchPayload(BaseModel):
@@ -1404,6 +1415,72 @@ def build_v1_router() -> APIRouter:
             })
 
         return {"items": items, "total": int(qres["total"]), "limit": limit, "offset": offset, "q_norm": qres["q_norm"]}
+
+    @router.post("/catalog/items/batch")
+    def batch_catalog_items(
+        payload: CatalogBatchPayload,
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        ids = list(dict.fromkeys(payload.item_ids))
+        action, uid, now = payload.action, principal.user_id, utc_now_iso()
+        with ctx.db.catalog_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            placeholders = ",".join("?" for _ in ids)
+            rows = conn.execute(
+                f"SELECT id, canonical_key, content_type, locked_fields_json FROM catalog_items WHERE id IN ({placeholders})",
+                ids,
+            ).fetchall()
+            if len(rows) != len(ids):
+                raise HTTPException(404, "部分影片已不存在，请刷新后重新选择。")
+            keys = [r["canonical_key"] for r in rows]
+            if action == "assign_creator":
+                try:
+                    affected = ctx.creators.assign_items(conn, ids, payload.creator_id, payload.creator_name)
+                except FileNotFoundError as exc:
+                    raise HTTPException(404, str(exc)) from exc
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+            elif action == "set_content_type":
+                ct = payload.content_type.strip()
+                if ct not in get_valid_content_types():
+                    raise HTTPException(400, "请选择有效的影片大类。")
+                affected = 0
+                for row in rows:
+                    locks = json.loads(row["locked_fields_json"] or "[]")
+                    if "content_type" not in locks:
+                        locks.append("content_type")
+                    elif row["content_type"] == ct:
+                        continue
+                    conn.execute("UPDATE catalog_items SET content_type=?, locked_fields_json=?, updated_at=? WHERE id=?",
+                                 (ct, json.dumps(locks), now, row["id"]))
+                    affected += 1
+            elif action == "add_to_collection":
+                with ctx.db.user_db() as user:
+                    user.execute("BEGIN IMMEDIATE")
+                    cid = payload.collection_id
+                    if not user.execute("SELECT 1 FROM collections WHERE user_id=? AND id=?", (uid, cid)).fetchone():
+                        raise HTTPException(404, "找不到该片单，请重新选择。")
+                    affected = user.executemany(
+                        "INSERT OR IGNORE INTO collection_items(user_id,collection_id,canonical_key,start_ms,created_at) "
+                        "VALUES(?,?,?,0,?)", [(uid, cid, key, now) for key in keys],
+                    ).rowcount
+            else:
+                group = conn.execute(
+                    "SELECT id, include_keys_json, exclude_keys_json FROM smart_groups WHERE group_key=?",
+                    (payload.group_key,),
+                ).fetchone()
+                if not group:
+                    raise HTTPException(404, "找不到该分组，请重新选择。")
+                include = set(json.loads(group["include_keys_json"]))
+                exclude = set(json.loads(group["exclude_keys_json"]))
+                affected = len(set(keys) - (include - exclude))
+                conn.execute("UPDATE smart_groups SET include_keys_json=?, exclude_keys_json=? WHERE id=?",
+                             (json.dumps(sorted(include.union(keys))), json.dumps(sorted(exclude.difference(keys))), group["id"]))
+                ctx.smart_groups.recompute_group(group["id"], user_id=uid, connection=conn)
+        if action in ("assign_creator", "set_content_type"):
+            ctx.query_builder.invalidate_catalog()
+        return {"ok": True, "action": action, "affected": affected}
 
     @router.get("/catalog/items/{canonical_key}")
     def get_catalog_item(

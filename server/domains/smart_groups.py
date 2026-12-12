@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+from contextlib import nullcontext
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
@@ -367,10 +369,11 @@ class SmartGroupService:
     # Materialization Engine (<10ms group queries)
     # ------------------------------------------------------------------
 
-    def recompute_group(self, group_id: int, *, user_id: int = 1) -> int:
+    def recompute_group(self, group_id: int, *, user_id: int = 1,
+                        connection: sqlite3.Connection | None = None) -> int:
         uctx = self._load_user_ctx(user_id=user_id)
         now = utc_now_iso()
-        with self.db.catalog_db() as cconn:
+        with (nullcontext(connection) if connection is not None else self.db.catalog_db()) as cconn:
             grow = cconn.execute("SELECT * FROM smart_groups WHERE id = ?", (group_id,)).fetchone()
             if not grow:
                 return 0

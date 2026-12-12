@@ -1831,6 +1831,49 @@
         }
       }
     },
+    "/api/v1/catalog/items/batch": {
+      "post": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Batch Catalog Items",
+        "operationId": "batch_catalog_items_api_v1_catalog_items_batch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CatalogBatchPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Batch Catalog Items Api V1 Catalog Items Batch Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/catalog/items/{canonical_key}": {
       "get": {
         "tags": [
@@ -3796,7 +3839,7 @@
             "required": false,
             "schema": {
               "type": "string",
-              "default": "count",
+              "default": "count_desc",
               "title": "Sort"
             }
           },
@@ -3933,6 +3976,102 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Suggest Creators Api V1 Creators Suggestions Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/creators/dismiss-suggestion": {
+      "post": {
+        "tags": [
+          "v1-creators-dedup"
+        ],
+        "summary": "Dismiss Suggestion",
+        "operationId": "dismiss_suggestion_api_v1_creators_dismiss_suggestion_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DismissSuggestionPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Dismiss Suggestion Api V1 Creators Dismiss Suggestion Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/creators/{creator_id}/works/{item_id}": {
+      "delete": {
+        "tags": [
+          "v1-creators-dedup"
+        ],
+        "summary": "Unlink Work",
+        "operationId": "unlink_work_api_v1_creators__creator_id__works__item_id__delete",
+        "parameters": [
+          {
+            "name": "creator_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Creator Id"
+            }
+          },
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Unlink Work Api V1 Creators  Creator Id  Works  Item Id  Delete"
                 }
               }
             }
@@ -25579,6 +25718,62 @@
         ],
         "title": "CastLinkPayload"
       },
+      "CatalogBatchPayload": {
+        "properties": {
+          "item_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Item Ids"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "assign_creator",
+              "set_content_type",
+              "add_to_collection",
+              "pin_to_group"
+            ],
+            "title": "Action"
+          },
+          "creator_id": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Creator Id",
+            "default": 0
+          },
+          "creator_name": {
+            "type": "string",
+            "maxLength": 80,
+            "title": "Creator Name",
+            "default": ""
+          },
+          "content_type": {
+            "type": "string",
+            "title": "Content Type",
+            "default": ""
+          },
+          "collection_id": {
+            "type": "integer",
+            "title": "Collection Id",
+            "default": 0
+          },
+          "group_key": {
+            "type": "string",
+            "title": "Group Key",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "item_ids",
+          "action"
+        ],
+        "title": "CatalogBatchPayload"
+      },
       "CheckBatchPayload": {
         "properties": {
           "numbers": {
@@ -26086,6 +26281,21 @@
         },
         "type": "object",
         "title": "DisableUserPayload"
+      },
+      "DismissSuggestionPayload": {
+        "properties": {
+          "token": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Token"
+          }
+        },
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "title": "DismissSuggestionPayload"
       },
       "EmbyPreviewViewsPayload": {
         "properties": {

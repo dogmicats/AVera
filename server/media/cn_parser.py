@@ -10,6 +10,19 @@ from typing import Any
 from server.media.metadata_common import ascii_tag_matches, extract_date, path_context
 
 
+_DOMAIN = r"[a-z0-9][a-z0-9.-]*\.(?:com|net|cc|org|tv|xyz|vip|me|top|site|icu|club)(?![a-z0-9])"
+_AD_DOMAIN = re.compile(rf"[\[【(（]\s*{_DOMAIN}\s*[\]】)）]|{_DOMAIN}", re.I)
+_AD_SERIAL = re.compile(rf"{_DOMAIN}[\s_-]*(?:[(（]\s*(\d+)\s*[)）]|(\d+))", re.I)
+
+
+def strip_ad_domains(text: str) -> str:
+    cleaned, count = _AD_DOMAIN.subn(" ", text)
+    if count:
+        cleaned = re.sub(r"(?:号上传)?HD增强版", " ", cleaned, flags=re.I)
+        cleaned = cleaned.strip(" -_")
+    return cleaned
+
+
 @lru_cache(maxsize=1)
 def studio_prefixes() -> dict[str, str]:
     seed = Path(__file__).resolve().parents[1] / "domains" / "cn_studios_seed.json"
@@ -42,6 +55,9 @@ def _creator(text: str) -> tuple[str, list[str], str]:
 
 def parse_cn_metadata(file_path: str | Path, library_root: str | Path = "") -> dict[str, Any]:
     stem, parents = path_context(file_path, library_root)
+    serial = _AD_SERIAL.fullmatch(stem.strip())
+    stem = strip_ad_domains(stem)
+    parents = [strip_ad_domains(parent) for parent in parents]
     texts = [stem, *parents]
     hay = " / ".join(texts)
     result: dict[str, Any] = dict(title="", studio="", actors=[], creator_name="", creator_aliases=[], platform="", release_date="", tags=[], cn_code="", upgraded_content_type="")
@@ -67,8 +83,8 @@ def parse_cn_metadata(file_path: str | Path, library_root: str | Path = "") -> d
             result["tags"].append(tag)
     if result["platform"] == "onlyfans" and "OnlyFans" not in result["tags"]:
         result["tags"].append("OnlyFans")
-    text = re.sub(r"[\[【][^\]】]*\.(?:com|cc|net|org|tv)[^\]】]*[\]】]", "", stem, flags=re.I)
-    fallback_parent = bool(re.fullmatch(r"(?:(?:[A-Za-z0-9.-]+\.(?:com|cc|net)[-_])?\d+|[\x00-\x20]*[vV]?ideo\d+|video\d+)", text.strip(), re.I))
+    text = stem
+    fallback_parent = bool(serial or re.fullmatch(r"(?:\d+|v?ideo\d+)", text.strip(), re.I))
     if fallback_parent:
         text = parents[0] if parents else ""
     result["release_date"], text = extract_date(text)
@@ -94,4 +110,7 @@ def parse_cn_metadata(file_path: str | Path, library_root: str | Path = "") -> d
     text = re.sub(r"\.{2,}", "...", text)
     text = text.replace("~", " ")
     result["title"] = re.sub(r"\s+", " ", text).strip(" -_~【】[]")
+    if serial:
+        base = result["title"] or name or result["cn_code"] or result["studio"]
+        result["title"] = f"{base} #{serial[1] or serial[2]}".strip()
     return result

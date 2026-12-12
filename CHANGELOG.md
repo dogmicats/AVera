@@ -3,9 +3,19 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 11:45
+## [0.3.5-m3.5.1] - 2026-12-12 12:08
 
-> 影响前序版本：① Emby / Jellyfin 远端播片由携带 `api_key` 的 302 跳转升级为服务端流式代理（`Range` 透传、凭据仅走服务端 `X-Emby-Token` 请求头且校验同源），客户端不再拿到明文上游密钥；② 全局重复候选查询（`GET /api/v1/dedup/candidates`）收紧为管理员权限，避免受限普通账号窥探全库绝对路径；③ 欧美/自拍纯文本模糊检索命中不再触发自动合并，仅允许指纹命中或经厂牌/演员/日期/时长独立交叉印证的唯一命中自动合并；④ 欧美（`western`）与国产自拍（`cn_selfie`）大类彻底停止误走 JAV 番号正则，短英文标签改为严格词边界匹配。
+> 影响前序版本：① 片库页副标题与保存分组说明精准统一为「已保存的分组会像媒体库一样显示在首页」；② 创作者冷启动建议彻底停止把欧美自由英文标题逐词切分，并屏蔽英语停用词与广告站域名前缀，支持一键永久忽略；③ Emby / Jellyfin 远端播片改本机流代理不泄露 `api_key`，全局重复候选收紧为管理员权限，纯文本模糊检索不再自动合并影片。
+
+### Upgraded (片库交互与创作者管理台全面打磨 + 国产脏域名清洗)
+- **后端清洗、冷启动降噪与批量管理接口 (`server/media/cn_parser.py`, `server/domains/{creators,query_builder,smart_groups}.py`, `server/api/v1/{creators_router,router}.py`, `tests/test_catalog_creator_ux_overhaul.py`)**:
+  - `cn_parser.py` 扩展清洗国产搬运裸域名前缀（如 `guochan2048.com-`）、圆括号域名（如 `（x1080x.com）`），并将创作者目录下的 `fulibl.net (103)` 等纯域名序号文件解析为 `LoveLolita #103`；
+  - `creators.py` 扩充英文与成人通用词停用表、禁止对欧美自由场景标题分词聚类、过滤 `creator_blocklist` 与库根目录名；新增 `POST /api/v1/creators/dismiss-suggestion` 一键拉黑误建议、`DELETE /api/v1/creators/{id}/works/{item_id}` 单部作品移出档案、以及 `GET /api/v1/creators` 排序与 `western_performer/western_star` 兼容筛选；
+  - `router.py` 新增 `POST /api/v1/catalog/items/batch`（管理员权限），支持多选影片一键归入创作者、批量改大类并锁定、批量加入片单或分组；同步 OpenAPI 至 513 条路径。
+- **片库页与创作者工作台完整交互重做 (`apps/web/{index.html,app.js,styles.css}`)**:
+  - 精准化分组入口说明（副标题与保存弹窗同步说明分组将显示在首页），同名目录芯片自动拼接路径父段区分并支持悬停看全路径；
+  - 「按影片」补齐 8 项排序、真实页码与每页条数分页、可折叠筛选栏（折叠时展示激活条件数）、非 JAV 卡片标题去重（不再上下重复显示长文件名）与管理员「批量整理模式」；
+  - 「按创作者」切换时自动隐藏影片专属控件并换上创作者类型胶囊、排序、分页与紧凑可忽略待归集条；创作者详情弹窗加宽至 860px、彻底清除 `local_parser` / `(cn_selfie)` 等内部工程词、编辑/合并默认折叠按需展开、主体直接展示带缩略图/时长/一键移出按钮的作品网格，头像区直达「📷 重裁头像」。
 
 ### Hardened & Optimized (`gpt-6.3-astra` 第一性原理深度巡检 12 项实锤优化全清零)
 - **多用户分库权限与上游凭据安全 (`server/api/v1/{router,m3_router,m35_router,creators_router}.py`, `server/compat/m35_compat.py`, `server/domains/discovery.py`)**:

@@ -29,6 +29,10 @@ class CreatorUpsertPayload(BaseModel):
     retroactive_claim: bool = True
 
 
+class DismissSuggestionPayload(BaseModel):
+    token: str = Field(min_length=1, max_length=80)
+
+
 class ClaimSuggestionPayload(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     item_ids: list[int] = Field(default_factory=list)
@@ -137,7 +141,7 @@ def build_creators_router() -> APIRouter:
         creator_kind: str = Query(default="creators", description="creators | all | cn_selfie | cn_studio | twitter_creator | jav_actor | ..."),
         content_type: str = Query(default=""),
         q: str = Query(default=""),
-        sort: str = Query(default="count"),
+        sort: str = Query(default="count_desc"),
         limit: int = Query(default=60, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
         _user: AuthPrincipal = Depends(require_user),
@@ -188,6 +192,30 @@ def build_creators_router() -> APIRouter:
     ) -> dict[str, Any]:
         items = ctx.creators.suggest_unclaimed_creators(min_count=min_count, limit=limit)
         return {"ok": True, "items": items, "total": len(items)}
+
+    @router.post("/creators/dismiss-suggestion")
+    def dismiss_suggestion(
+        payload: DismissSuggestionPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.creators.dismiss_suggestion(payload.token)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/creators/{creator_id}/works/{item_id}")
+    def unlink_work(
+        creator_id: int, item_id: int,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            result = ctx.creators.unlink_item(creator_id, item_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        ctx.query_builder.invalidate_catalog()
+        return result
 
     @router.post("/creators/claim-suggestion")
     def claim_creator_suggestion(

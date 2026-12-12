@@ -331,7 +331,7 @@
         <div class="section-head">
           <div>
             <h2>片库</h2>
-            <p class="dim">点选标签筛选，随时一键存为分组。</p>
+            <p class="dim">筛选影片并存为分组；已保存的分组会像媒体库一样显示在首页。</p>
           </div>
           <div class="row-actions tight">
             <button id="btn-grp-recommend" class="glass-btn" data-admin-only="1">✨ 推荐分组</button>
@@ -396,6 +396,14 @@
             <button type="button" class="seg-btn" data-bmode="creators">👤 按创作者</button>
           </div>
           <input id="cat-search" type="search" placeholder="搜番号、网黄、系列名、演员或标签…" />
+          <button id="btn-cat-search" class="glass-btn">搜索</button>
+          <button id="btn-cat-filter-toggle" class="glass-btn" aria-controls="cat-visual-filters" aria-expanded="true">收起筛选</button>
+          <select id="cat-sort" class="glass-select" aria-label="影片排序">
+            <option value="recent">最近更新</option><option value="release">发行日期</option>
+            <option value="score">评分最高</option><option value="myrating">我的评分</option>
+            <option value="runtime">片长</option><option value="versions">多版本</option>
+            <option value="title">标题 A-Z</option><option value="random">随机漫游</option>
+          </select>
           <button type="button" id="btn-cat-series-collapse" class="glass-btn" title="把同一套国产 AI 漫剧或里番多集收拢成 1 张系列卡" style="flex:none;">📚 系列折叠</button>
           <select id="cat-view-mode" class="glass-select" style="width: 124px; flex: none;" aria-label="卡片比例">
             <option value="auto">📐 自动比例</option>
@@ -403,24 +411,26 @@
             <option value="landscape_16x9">横屏 16:9</option>
             <option value="shorts_9x16">竖屏 9:16</option>
           </select>
-          <button id="btn-cat-search" class="glass-btn">搜索</button>
+          <button id="btn-cat-batch-toggle" class="glass-btn" data-admin-only="1" aria-pressed="false">☑️ 批量整理</button>
         </div>
 
         <!-- Creator Hub View (Zero-Form Default: Auto-Populated Wall + Discreet Override/Manual Drawer) -->
         <div id="creator-hub-wrap" class="hidden">
-          <div class="row-actions tight" style="margin: 0 0 12px; justify-content: space-between; align-items: center;">
-            <div class="dim" style="font-size: 12px;">无需手建：系统自动从外部开放库、词典包与本地目录归集创作者并截取人脸头像；点开任意卡片可随时微调锁定、合并或屏蔽。</div>
-            <div class="row-actions tight" style="margin: 0;" data-admin-only="1">
-              <button id="btn-cr-auto-bootstrap" type="button" class="btn-primary avera-cta-primary">✨ 自动整理与补全档案</button>
-              <span id="cr-msg" class="status-msg"></span>
-            </div>
+          <div class="creator-toolbar">
+            <div id="creator-kinds" class="chip-list" aria-label="创作者类型"></div>
+            <select id="creator-sort" class="glass-select" aria-label="创作者排序">
+              <option value="count_desc">作品数最多</option><option value="recent">最近更新</option>
+              <option value="name_asc">名称 A-Z</option>
+            </select>
+            <button id="btn-cr-auto-bootstrap" type="button" class="glass-btn" data-admin-only="1">✨ 自动整理与补全档案</button>
           </div>
-          <div id="creator-suggestions-wrap" class="step-box hidden" style="margin-bottom: 12px;">
-            <div class="label-strong" style="margin-bottom: 8px;">✨ 新发现的待归集创作者（一键建卡，以后自动认）</div>
-            <div id="creator-suggestions-list" class="cluster-grid" style="margin-bottom: 0;"></div>
-          </div>
+          <div id="cr-msg" class="status-msg" role="status"></div>
+          <details id="creator-suggestions-wrap" class="adv-box hidden" data-admin-only="1" open>
+            <summary>待归集 <span id="creator-suggestions-count" class="safe-pill"></span></summary>
+            <div id="creator-suggestions-list"></div>
+          </details>
           <details id="cr-manual-details" class="adv-box" style="margin: 0 0 12px;" data-admin-only="1">
-            <summary>⋯ 手动补充单个创作者或别名（一般无需使用）</summary>
+            <summary>手动添加创作者或别名</summary>
             <div class="row-actions tight" style="margin-top: 10px;">
               <input id="cr-new-name" type="text" placeholder="创作者名（如 XYHH）" style="width: 160px; padding: 7px 10px;" />
               <input id="cr-new-aliases" type="text" placeholder="别名（逗号分隔，如 小樱花花,@xyhh）" style="width: 240px; padding: 7px 10px;" />
@@ -436,9 +446,10 @@
             </div>
           </details>
           <div id="creator-grid" class="creator-card-grid"></div>
+          <nav id="creator-pagination" class="catalog-pagination" aria-label="创作者分页"></nav>
         </div>
 
-        <details class="adv-box" style="margin: 0 0 12px;">
+        <details id="cat-more-tools" class="adv-box" style="margin: 0 0 12px;">
           <summary>更多工具（现场刮削 · 片单 · 标题自定义）</summary>
           <div class="live-scrape-bar" style="margin-top: 10px;">
             <input id="live-scrape-input" type="text" placeholder="输入真番号立即刮削（如 SSIS-406 / GIGP-73）" />
@@ -467,7 +478,28 @@
         </details>
 
         <div id="cat-filter-strip" class="chip-list hidden"></div>
+        <div id="cat-batch-bar" class="hidden" data-admin-only="1">
+          <div class="batch-line">
+            <strong id="cat-batch-count" aria-live="polite"></strong>
+            <button id="cat-select-page" class="glass-btn">全选本页</button>
+            <button id="cat-clear-selection" class="glass-btn">清空选择</button>
+            <span id="cat-batch-msg" class="status-msg" role="status"></span>
+            <button id="cat-batch-done" class="glass-btn">完成退出</button>
+          </div>
+          <div class="batch-line">
+            <div><input id="batch-creator" list="batch-creators" placeholder="搜创作者或输入新名称" maxlength="80" />
+              <datalist id="batch-creators"></datalist>
+              <button class="glass-btn" data-action="assign_creator">归入创作者</button></div>
+            <div><select id="batch-type" aria-label="选择大类"></select>
+              <button class="glass-btn" data-action="set_content_type">改大类</button></div>
+            <div><select id="batch-group" aria-label="选择分组"></select>
+              <button class="glass-btn" data-action="pin_to_group">加入分组</button></div>
+            <div><select id="batch-collection" aria-label="选择片单"></select>
+              <button class="glass-btn" data-action="add_to_collection">加入片单</button></div>
+          </div>
+        </div>
         <div id="cat-grid" class="catalog-grid" data-view-mode="poster_2x3"></div>
+        <nav id="cat-pagination" class="catalog-pagination" aria-label="影片分页"></nav>
       </section>
 
       <!-- Tab 2B: Storage Mounts (Local / Cloud / Emby) -->
@@ -1348,42 +1380,42 @@
 
   <!-- Creator Detail & Inline Override-Lock Modal -->
   <div id="creator-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-sheet avera-edge-light" style="max-width: 680px;">
+    <div class="modal-sheet avera-edge-light" style="max-width: 860px;">
       <div class="modal-head">
-        <div style="display:flex;align-items:center;gap:10px;">
-          <img id="cr-det-avatar" alt="" style="width:44px;height:44px;border-radius:50%;object-fit:cover;background:rgba(255,255,255,0.08);" />
-          <div>
-            <strong id="cr-det-name" style="font-size:17px;"></strong>
-            <div id="cr-det-meta" class="dim" style="font-size:12px;"></div>
-          </div>
+        <div id="cr-det-avatar" class="creator-avatar"></div>
+        <div class="creator-identity">
+          <strong id="cr-det-name"></strong>
+          <div id="cr-det-meta" class="dim"></div>
+          <div id="cr-det-aliases" class="chip-list"></div>
         </div>
-        <button id="btn-cr-det-close" type="button" class="glass-btn">关闭 ✕</button>
+        <button id="btn-cr-crop" class="glass-btn" data-admin-only="1">📷 重裁头像</button>
+        <button id="btn-cr-det-close" class="glass-btn">关闭 ✕</button>
       </div>
-      <div style="padding: 14px 18px 18px; display:flex; flex-direction:column; gap:12px;">
-        <div class="row-actions tight" style="margin:0;">
-          <button id="btn-cr-det-filter" type="button" class="btn-primary avera-cta-primary">🎬 只看 TA 的作品</button>
-          <button id="btn-cr-det-follow" type="button" class="glass-btn">📡 追更此人（加入雷达）</button>
-          <button id="btn-cr-det-enrich" type="button" class="glass-btn" data-admin-only="1">🌐 联网刷新档案</button>
-          <button id="btn-cr-det-dismiss" type="button" class="glass-btn danger-ghost" data-admin-only="1">🚫 这不是创作者</button>
+      <div class="creator-body">
+        <div id="cr-det-msg" class="inline-notice hidden" role="status"></div>
+        <div class="creator-toolbar" id="cr-det-actions">
+          <button id="btn-cr-det-filter" class="btn-primary avera-cta-primary">🎬 只看 TA 的作品</button>
+          <button id="btn-cr-det-follow" class="glass-btn">📡 追更</button>
+          <button id="btn-cr-edit" class="glass-btn" data-admin-only="1" aria-expanded="false" aria-controls="cr-edit-drawer">✏️ 编辑与合并</button>
+          <button id="btn-cr-det-enrich" class="glass-btn" data-admin-only="1">🌐 联网刷新</button>
+          <button id="btn-cr-det-dismiss" class="glass-btn danger-ghost" data-admin-only="1">🚫 不是创作者</button>
         </div>
-
-        <div class="step-box" data-admin-only="1">
-          <div class="label-strong" style="margin-bottom:8px;">✏️ 不满意？就地微调并永久锁定（后续自动整理绝不覆盖）</div>
+        <div id="cr-edit-drawer" class="step-box hidden" data-admin-only="1">
           <div class="form-grid two-col">
-            <label>标准艺名 <input id="cr-edit-name" type="text" /></label>
-            <label>社交账号 Handle <input id="cr-edit-handle" type="text" placeholder="@xyhh" /></label>
-            <label class="span-2">全部别名（逗号分隔，命中即自动归拢） <input id="cr-edit-aliases" type="text" /></label>
-            <label class="span-2">简介备注 <input id="cr-edit-bio" type="text" /></label>
+            <label>名称 <input id="cr-edit-name" maxlength="80" /></label>
+            <label>社交账号 <input id="cr-edit-handle" placeholder="@账号" /></label>
+            <label class="span-2">别名（逗号分隔） <input id="cr-edit-aliases" /></label>
+            <label class="span-2">简介 <input id="cr-edit-bio" /></label>
           </div>
-          <div class="row-actions tight" style="margin-top:8px;">
-            <button id="btn-cr-edit-save" type="button" class="btn-primary avera-cta-primary">保存并锁定修改</button>
-            <select id="cr-merge-select" class="glass-select" style="max-width:200px;"></select>
-            <button id="btn-cr-merge-run" type="button" class="glass-btn">🔗 合并进当前档案</button>
+          <button id="btn-cr-edit-save" class="btn-primary avera-cta-primary">保存并锁定修改</button>
+          <div class="creator-toolbar">
+            <input id="cr-merge-search" type="search" placeholder="搜索要合并的创作者…" />
+            <select id="cr-merge-select" aria-label="选择要合并的档案"></select>
+            <button id="btn-cr-merge-run" class="glass-btn">合并进当前档案</button>
           </div>
-          <div id="cr-det-msg" class="inline-notice hidden" style="margin-top:8px;"></div>
         </div>
-
-        <div id="cr-det-works" class="triage-list" style="max-height:240px;overflow:auto;"></div>
+        <strong id="cr-works-heading">作品</strong>
+        <div id="cr-det-works"></div>
       </div>
     </div>
   </div>
@@ -1539,7 +1571,7 @@
         </div>
         <label class="inline-check" style="margin-top: 10px; font-size: 13px;">
           <input id="sgrp-pinned" type="checkbox" checked />
-          <span>📌 置顶到片库顶部快捷栏</span>
+          <span>📌 固定到首页与片库顶栏</span>
         </label>
         <div class="row-actions" style="margin-top: 14px;">
           <button id="btn-sgrp-confirm" type="button" class="btn-primary avera-cta-primary">确认保存分组</button>
