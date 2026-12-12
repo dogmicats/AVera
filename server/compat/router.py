@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from collections import Counter
 from typing import Any
 
@@ -212,11 +213,20 @@ def build_compat_router() -> APIRouter:
     ) -> dict[str, Any]:
         qp = dict(request.query_params)
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
+        cache_key = (principal.user_id, None if allowed_libs is None else tuple(sorted(allowed_libs)))
+        refresh = any(v.strip().lower() in {"1", "true", "yes"} for v in (qp.pop("fresh", ""), qp.pop("refresh", "")))
+        # Keep a single snapshot per permission scope. Hero filters must also match.
+        cache = ctx._home_snapshot_cache
+        entry = cache.get(cache_key)
+        if not refresh and entry and entry[0] > time.monotonic() and entry[1] == qp:
+            return entry[2]
         with ctx.db.catalog_db() as cconn:
             libs = _list_libraries_with_counts(cconn, allowed_libs)
             if allowed_libs is None:
+                total_items = cconn.execute("SELECT COUNT(*) FROM catalog_items").fetchone()[0]
                 latest = cconn.execute("SELECT * FROM catalog_items ORDER BY updated_at DESC, id DESC LIMIT 12").fetchall()
             elif len(allowed_libs) == 0:
+                total_items = 0
                 latest = []
             else:
                 lkeys = sorted(allowed_libs)
@@ -227,19 +237,38 @@ def build_compat_router() -> APIRouter:
                     f"WHERE cs.library_key IN ({ph}) ORDER BY ci.updated_at DESC, ci.id DESC LIMIT 12",
                     tuple(lkeys),
                 ).fetchall()
-            latest_marks = _marks_map_for_ids(cconn, [int(r["id"]) for r in latest])
+                total_items = cconn.execute(
+                    f"SELECT COUNT(DISTINCT item_id) FROM catalog_sources WHERE library_key IN ({ph})", tuple(lkeys),
+                ).fetchone()[0]
+            # Rank narrow rows once, then hydrate only the visible shelves and fallback covers.
+            shelves: dict[str, list] = {}
+            extras: dict[str, list] = {}
+            keys = tuple(lib["key"] for lib in libs)
+            if keys:
+                marks = ",".join("?" * len(keys))
+                for row in cconn.execute(
+                    f"WITH links AS (SELECT DISTINCT library_key, item_id FROM catalog_sources WHERE library_key IN ({marks})), "
+                    "ranked AS (SELECT l.library_key AS shelf_key, ci.id AS iid, "
+                    "ROW_NUMBER() OVER (PARTITION BY l.library_key ORDER BY ci.updated_at DESC, ci.id DESC) AS pos, "
+                    "ROW_NUMBER() OVER (PARTITION BY l.library_key ORDER BY "
+                    "(ci.fanart_path != '' OR ci.poster_path != '') DESC, ci.id DESC) AS cover_pos "
+                    "FROM links l JOIN catalog_items ci ON ci.id=l.item_id) "
+                    "SELECT ranked.*, ci.* FROM ranked JOIN catalog_items ci ON ci.id=ranked.iid "
+                    "WHERE pos <= 12 OR cover_pos <= 12 ORDER BY shelf_key, pos", keys,
+                ):
+                    if row["pos"] <= 12:
+                        shelves.setdefault(row["shelf_key"], []).append(row)
+                    elif row["fanart_path"] or row["poster_path"]:
+                        extras.setdefault(row["shelf_key"], []).append(row)
+            card_ids = {int(r["id"]) for r in latest}
+            card_ids.update(int(r["id"]) for rows in shelves.values() for r in rows)
+            latest_marks = _marks_map_for_ids(cconn, list(card_ids))
             # P1-11: Per-library latest shelf rows + distinct real covers per library (NEVER identical fallback!)
             lib_rows: list[dict[str, Any]] = []
             used_lib_cover_ids: set[int] = set()
             for lib in libs:
-                l_items = cconn.execute(
-                    "SELECT DISTINCT ci.* FROM catalog_items ci "
-                    "JOIN catalog_sources cs ON cs.item_id = ci.id "
-                    "WHERE cs.library_key = ? ORDER BY ci.updated_at DESC, ci.id DESC LIMIT 12",
-                    (lib["key"],),
-                ).fetchall()
-                l_marks = _marks_map_for_ids(cconn, [int(r["id"]) for r in l_items])
-                l_cards = [_item_card(r, ctx, marks=l_marks.get(int(r["id"]), [])) for r in l_items]
+                l_items = shelves.get(lib["key"], [])
+                l_cards = [_item_card(r, ctx, marks=latest_marks.get(int(r["id"]), [])) for r in l_items]
                 lib_rows.append({
                     "id": str(lib["id"]),
                     "kind": "library",
@@ -257,13 +286,7 @@ def build_compat_router() -> APIRouter:
                     if (r["fanart_path"] or r["poster_path"])
                 ]
                 if not cover_candidates:
-                    extra_rows = cconn.execute(
-                        "SELECT DISTINCT ci.id, ci.fanart_path, ci.poster_path "
-                        "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id = ci.id "
-                        "WHERE cs.library_key = ? AND (ci.fanart_path != '' OR ci.poster_path != '') "
-                        "ORDER BY ci.id DESC LIMIT 12",
-                        (lib["key"],),
-                    ).fetchall()
+                    extra_rows = sorted(extras.get(lib["key"], []), key=lambda r: r["id"], reverse=True)
                     cover_candidates = [
                         (int(r["id"]), str(r["fanart_path"] or ""), str(r["poster_path"] or ""))
                         for r in extra_rows
@@ -308,18 +331,24 @@ def build_compat_router() -> APIRouter:
                 cat_labels[ck_extra] = str(all_ct_meta.get(ck_extra, {}).get("label") or ck_extra)
             content_categories: list[dict[str, Any]] = []
             used_cat_cover_ids: set[int] = set()
+            samples = list({ck for values in cat_cks_map.values() for ck in values[-60:]})
+            covers = {}
+            for start in range(0, len(samples), 800):
+                batch = samples[start:start + 800]
+                ph = ",".join("?" * len(batch))
+                for row in cconn.execute(
+                    f"SELECT id, canonical_key, updated_at, fanart_path, poster_path FROM catalog_items "
+                    f"WHERE canonical_key IN ({ph}) AND (fanart_path != '' OR poster_path != '')", batch,
+                ):
+                    covers[row["canonical_key"]] = row
             for ct_key, ct_lbl in cat_labels.items():
                 cks_list = cat_cks_map.get(ct_key) or []
                 if not cks_list:
                     continue
-                sample_cks = cks_list[-60:]
-                ph = ",".join("?" * len(sample_cks))
-                c_rows = cconn.execute(
-                    f"SELECT id, fanart_path, poster_path FROM catalog_items "
-                    f"WHERE canonical_key IN ({ph}) AND (fanart_path != '' OR poster_path != '') "
-                    f"ORDER BY updated_at DESC, id DESC LIMIT 12",
-                    tuple(sample_cks),
-                ).fetchall()
+                c_rows = sorted(
+                    (covers[ck] for ck in cks_list[-60:] if ck in covers),
+                    key=lambda r: (r["updated_at"] or "", r["id"]), reverse=True,
+                )[:12]
                 c_sorted = sorted(
                     c_rows,
                     key=lambda r: (1 if int(r["id"]) in used_cat_cover_ids else 0, 0 if r["fanart_path"] else 1),
@@ -419,7 +448,9 @@ def build_compat_router() -> APIRouter:
                         "banner_ok": bool(rec.get("banner_ok", False)),
                     })
 
-        return {
+        snapshot = {
+            "total_items": total_items,
+            "is_empty_setup": len(libs) == 0 and total_items == 0,
             "hero": hero_pool or cards[:5],
             "continue": cw_items,
             "continue_watching": cw_items,
@@ -432,6 +463,11 @@ def build_compat_router() -> APIRouter:
             "home_date": banners_res["day"],
             "generated_at": utc_now_iso(),
         }
+        now = time.monotonic()
+        if len(cache) >= 128:
+            cache.pop(next(iter(cache), None), None)
+        cache[cache_key] = (now + 30, qp, snapshot)
+        return snapshot
 
     @router.get("/browse")
     def compat_browse(

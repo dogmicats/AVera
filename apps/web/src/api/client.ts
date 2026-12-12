@@ -10,7 +10,6 @@ import type {
   ChaptersPayload,
   ClientConfig,
   CollectionItem,
-  ContrastPair,
   FacetItem,
   HighlightsPayload,
   HomeData,
@@ -42,7 +41,6 @@ import {
   DEMO_ACTORS,
   DEMO_AI_CONFIG,
   DEMO_COLLECTIONS,
-  DEMO_CONTRAST_PAIRS,
   DEMO_FACETS,
   DEMO_HOME,
   DEMO_ITEMS,
@@ -109,6 +107,8 @@ export async function fetchHome(fresh = false): Promise<HomeData> {
     rows,
     libraries,
     content_categories: contentCategories,
+    latest: Array.isArray(raw.latest) ? raw.latest : [],
+    is_empty_setup: raw.is_empty_setup === true,
     generated_at: String(raw.generated_at || ''),
     home_date: typeof raw.home_date === 'string' ? raw.home_date : undefined,
   };
@@ -563,6 +563,13 @@ export async function searchOnlineSubtitles(itemId: number, q = ''): Promise<Sub
   return res.items;
 }
 
+type SubtitleRank = { score?: number; score_kind?: string };
+
+export function compareSubtitleScores(a: SubtitleRank, b: SubtitleRank) {
+  return Number(b.score_kind === 'full') - Number(a.score_kind === 'full')
+    || (b.score ?? 0) - (a.score ?? 0);
+}
+
 export async function scoreOnlineSubtitles(
   itemId: number,
   items: SubtitleSearchResult[],
@@ -594,7 +601,7 @@ export async function scoreOnlineSubtitles(
     >;
   }>('/api/user/subtitles/score', {
     method: 'POST',
-    body: JSON.stringify({ item_id: itemId, items: items.slice(0, 8) }),
+    body: JSON.stringify({ item_id: itemId, items: items.slice(0, 14) }),
     timeoutMs: 40000,
   });
   return res.scores || {};
@@ -676,9 +683,9 @@ export async function fetchActorDetail(id: number): Promise<ActorDetail> {
   return { ...data, favorite: data.favorite ?? data.isFavorite };
 }
 
-export async function toggleActorFavorite(id: number): Promise<{ favorite?: boolean }> {
+export async function toggleActorFavorite(id: number, favorite = true): Promise<{ favorite?: boolean }> {
   if (demo()) return { favorite: true };
-  return transport.request(`/api/user/actors/${id}/favorite`, { method: 'POST', body: '{}' });
+  return transport.request(`/api/user/actors/${id}/favorite`, { method: 'POST', body: JSON.stringify({ favorite }) });
 }
 
 export async function fetchActorMedia(id: number): Promise<MediaItem[]> {
@@ -696,12 +703,39 @@ export async function fetchActorWardrobe(id: number): Promise<WardrobeTag[]> {
   return res.items ?? res.wardrobe ?? [];
 }
 
-export async function fetchActorContrastBox(id: number, refresh = false): Promise<ContrastPair[]> {
-  if (demo()) return DEMO_CONTRAST_PAIRS;
-  const res = await transport.request<{ pairs?: ContrastPair[] }>(
-    `/api/user/actors/${id}/contrast-box?count=12${refresh ? '&refresh=1' : ''}`,
+export interface GalleryPhoto {
+  url: string;
+  raw_url?: string;
+  source?: string;
+}
+
+export async function fetchActorGallery(id: number): Promise<GalleryPhoto[]> {
+  if (demo()) return [];
+  const res = await transport.request<{ photos?: GalleryPhoto[]; items?: (string | GalleryPhoto)[] }>(
+    `/api/user/actors/${id}/gallery`,
   );
-  return Array.isArray(res.pairs) ? res.pairs : [];
+  if (res.photos?.length) return res.photos;
+  return (res.items ?? []).map(item => typeof item === 'string' ? { url: item, source: 'user' } : item);
+}
+
+export async function updateActorGallery(id: number, change: { add: string } | { upload: File } | { remove: string }) {
+  const path = `/api/user/actors/${id}/gallery`;
+  if ('remove' in change) {
+    return transport.request(`${path}?url=${encodeURIComponent(change.remove)}`, { method: 'DELETE' });
+  }
+  if ('add' in change) {
+    return transport.request(path, { method: 'POST', body: JSON.stringify({ url: change.add }) });
+  }
+  const file = change.upload;
+  const data = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1]);
+    reader.onerror = () => reject(new Error('无法读取图片，请重新选择'));
+    reader.readAsDataURL(file);
+  });
+  return transport.request(path + '/upload', {
+    method: 'POST', body: JSON.stringify({ data, ext: file.name.split('.').pop()?.toLowerCase() }),
+  });
 }
 
 export async function fetchActorSns(id: number): Promise<ActorDetail['sns']> {
@@ -1109,16 +1143,11 @@ export async function fetchRadar(tab = 'all', actorId = 0): Promise<RadarRespons
   return transport.request<RadarResponse>(`/api/user/radar?${sp.toString()}`);
 }
 
-export async function triggerRadarSync(): Promise<void> {
-  if (demo()) return;
-  await transport.request('/api/user/radar/sync', { method: 'POST', body: '{}' });
-}
-
-export async function toggleRadarFollow(actorId: number, follow: boolean): Promise<void> {
+export async function toggleRadarFollow(actorId: number, follow: boolean, name?: string): Promise<void> {
   if (demo()) return;
   await transport.request('/api/user/radar/follow', {
     method: 'POST',
-    body: JSON.stringify({ actor_id: actorId, action: follow ? 'add' : 'remove' }),
+    body: JSON.stringify({ actor_id: actorId, name, action: follow ? 'add' : 'remove' }),
   });
 }
 

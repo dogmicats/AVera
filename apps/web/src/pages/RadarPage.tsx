@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
   ClipboardCopy,
@@ -20,9 +20,16 @@ import {
   Zap,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
-import { fetchRadar, setRadarItemState, toggleRadarFollow, triggerRadarSync } from '@/api/client';
+import { fetchRadar, setRadarItemState, toggleRadarFollow } from '@/api/client';
 import {
   batchDecidePoolItems,
+  createRadarSubscription,
+  deleteRadarSubscription,
+  fetchRadarSubscriptions,
+  importPoolBatch,
+  triggerRadarSyncV1,
+  type RadarSubscription,
+  type RadarKind,
   createOrUpdatePoolChannel,
   decidePoolItem,
   fetchPoolChannels,
@@ -46,12 +53,22 @@ import {
 
 type MainMode = 'pool_wall' | 'pool_swipe' | 'tombstones' | 'radar';
 
+const kindLabels: Record<RadarKind, string> = {
+  actor: '演员', studio: '厂牌', series: '系列', director: '导演', keyword: '关键词',
+};
+const inputClass = 'rounded-xl border border-[var(--stroke)] bg-[var(--card)] px-3 py-2 text-white';
+
+function radarError(err: unknown) {
+  if (err instanceof Error && /[\u4e00-\u9fff]/.test(err.message)) return err.message;
+  return '请检查服务连接与账号权限后重试';
+}
+
 const FALLBACK_CHANNELS: PoolChannelConfig[] = [
   { channel: 'actor_radar', name: '演员发售雷达', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
   { channel: 'userscript', name: '油猴伴侣导入', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
   { channel: 'rss', name: 'RSS 订阅流', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
   { channel: 'javdb_watchlist', name: 'JavDB 想看片单', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
-  { channel: 'manual', name: '手动加入', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
+  { channel: 'manual_mcp', name: '手动加入', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
 ];
 
 const STATE_LABELS: Record<string, string> = {
@@ -76,6 +93,7 @@ export const RadarPage: React.FC = () => {
   const navigate = useNavigate();
   const { pushToast, authUser, capabilities } = useApp();
   const isAdmin = !authUser || authUser.role === 'admin';
+  const [drawer, setDrawer] = useState<'subscribe' | 'import' | null>(null);
   const [mode, setMode] = useState<MainMode>('pool_wall');
   const [channel, setChannel] = useState('');
   const [stateFilter, setStateFilter] = useState('');
@@ -201,7 +219,7 @@ export const RadarPage: React.FC = () => {
 
   // 键盘 Y / N / S 极速滑卡审片
   useEffect(() => {
-    if (mode !== 'pool_swipe' || !currentSwipe) return;
+    if (mode !== 'pool_swipe' || !currentSwipe || drawer) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       const k = e.key.toLowerCase();
@@ -218,7 +236,7 @@ export const RadarPage: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [mode, currentSwipe]);
+  }, [mode, currentSwipe, drawer]);
 
   const handleSniff = async (ck: string) => {
     try {
@@ -242,7 +260,105 @@ export const RadarPage: React.FC = () => {
     pushToast(`已批量复制 ${links.length} 条磁力/ED2K 链接`, 'accent');
   };
 
+  const qc = useQueryClient();
+  const [kind, setKind] = useState<RadarKind>('actor');
+  const [target, setTarget] = useState('');
+  const [policy, setPolicy] = useState<RadarSubscription['mode']>('new_only');
+  const [post, setPost] = useState('');
+  const [saving, setSaving] = useState(false);
+  const { data: subscriptions = [], isError: subscriptionError, refetch: reloadSubscriptions } = useQuery({
+    queryKey: ['radar', 'subscriptions'],
+    queryFn: fetchRadarSubscriptions,
+    enabled: mode === 'radar' && !transport.isDemoMode(),
+  });
+
+  const refreshPool = () => Promise.all(['v1-pool-items', 'v1-pool-channels'].map(key =>
+    qc.invalidateQueries({ queryKey: [key] })));
+  const refreshRadar = () => Promise.all(['radar', 'actor'].map(key =>
+    qc.invalidateQueries({ queryKey: [key] })));
+
+  const handleSync = async () => {
+    setSyncing(true);
+    try {
+      const res = await triggerRadarSyncV1();
+      pushToast(`已巡检 ${res.actors_checked} 位订阅目标，发现 ${res.discovered} 条新作，入池 ${res.enqueued_to_pool} 条`, 'accent');
+      await Promise.all([refreshRadar(), refreshPool()]);
+    } catch (err) {
+      pushToast(`雷达同步失败，${radarError(err)}`, 'danger');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const saveEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (saving) return;
+    setSaving(true);
+    try {
+      if (drawer === 'subscribe') {
+        if (!target.trim()) return;
+        await createRadarSubscription({ kind, target_value: target.trim(), mode: policy });
+        setTarget('');
+        setActorId(0);
+        setRadarTab('all');
+        setMode('radar');
+        pushToast('订阅已保存，可以立即同步雷达', 'accent');
+        await refreshRadar();
+      } else {
+        if (!post.trim()) return;
+        // 复用订阅池的多番号拆分、去重与库存过滤规则。
+        const res = await importPoolBatch([{ body: post.trim() }], 'manual_mcp');
+        if (res.skipped_channel_disabled) throw new Error('手动入池已停用，请在订阅池设置中开启');
+        if (!res.ok) throw new Error('入池失败，请稍后重试');
+        const added = res.inserted_new + res.upgrade_available;
+        const skipped = res.skipped_owned + res.skipped_tombstone + res.skipped_filtered;
+        if (!added && !skipped) throw new Error('没有识别到番号，请使用 ABC-123 格式');
+        pushToast(`入池 ${added} 条，跳过已入库或已过滤的 ${skipped} 条`, added ? 'accent' : 'info');
+        setPost('');
+        setChannel('manual_mcp');
+        setStateFilter('');
+        setSelectedIds([]);
+        setMode('pool_wall');
+        await refreshPool();
+      }
+      setDrawer(null);
+    } catch (err) {
+      pushToast(radarError(err), 'danger');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const cancelFollow = async (name: string, subscription?: RadarSubscription, id = 0) => {
+    setSaving(true);
+    try {
+      if (subscription?.id) await deleteRadarSubscription(subscription.id);
+      else await toggleRadarFollow(id, false, name);
+      if (id === actorId) setActorId(0);
+      await refreshRadar();
+      pushToast(`已取消追更「${name}」`, 'info');
+    } catch (err) {
+      pushToast(`取消追更失败，${radarError(err)}`, 'danger');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const follows = radarData?.follows ?? [];
+  const actors = new Map(follows.map(f => {
+    const name = f.actor_name || f.name || '';
+    return [name.toLowerCase(), { name, follow: f, subscription: undefined as RadarSubscription | undefined }] as const;
+  }));
+  const otherSubscriptions = subscriptions.filter(s => s.kind !== 'actor');
+  for (const subscription of subscriptions) {
+    if (subscription.kind !== 'actor') continue;
+    const name = subscription.target_value;
+    const key = name.toLowerCase();
+    const follow = actors.get(key)?.follow ?? {
+      actor_id: 0, actor_name: name, total_count: 0, owned_count: 0, missing_count: 0,
+    };
+    actors.set(key, { name, follow, subscription });
+  }
   const radarItems = radarTab === 'noise' ? radarData?.noise_items ?? [] : radarData?.items ?? [];
 
   return (
@@ -250,7 +366,13 @@ export const RadarPage: React.FC = () => {
       <AmbientBackdrop />
 
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <h1 className="text-2xl font-bold text-white tracking-tight">订阅池与雷达</h1>
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-2xl font-bold text-white tracking-tight">订阅池与雷达</h1>
+          <PrimaryCta size="sm" aria-expanded={!!drawer} disabled={saving}
+            onClick={() => transport.isDemoMode() ? pushToast('连接服务器后即可添加订阅和入池', 'info') : setDrawer(drawer ? null : 'subscribe')}>
+            <Plus className="w-4 h-4" /> 添加订阅 / 手动入池
+          </PrimaryCta>
+        </div>
 
         <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light">
           <GlassCapsule size="sm" active={mode === 'pool_wall'} onClick={() => setMode('pool_wall')}>
@@ -267,6 +389,35 @@ export const RadarPage: React.FC = () => {
           </GlassCapsule>
         </div>
       </div>
+
+      {drawer && (
+        <form onSubmit={saveEntry} className="glass-card space-y-4 p-5">
+          <div className="flex flex-wrap gap-2">
+            <GlassCapsule active={drawer === 'subscribe'} disabled={saving} onClick={() => setDrawer('subscribe')}>添加追更订阅</GlassCapsule>
+            <GlassCapsule active={drawer === 'import'} disabled={saving} onClick={() => setDrawer('import')}>手动添加想看番号/帖子</GlassCapsule>
+          </div>
+          <fieldset disabled={saving} className="flex flex-wrap items-center gap-3 text-sm">
+            {drawer === 'subscribe' ? <>
+              <select aria-label="订阅维度" className={inputClass} value={kind} onChange={e => setKind(e.target.value as RadarKind)}>
+                {Object.entries(kindLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+              <input required aria-label="订阅名称" value={target} onChange={e => setTarget(e.target.value)}
+                className={`flex-1 min-w-40 ${inputClass}`} placeholder={`输入${kindLabels[kind]}${kind === 'keyword' ? '' : '名称'}`} />
+              <select aria-label="追更范围" className={inputClass} value={policy}
+                onChange={e => setPolicy(e.target.value as RadarSubscription['mode'])}>
+                <option value="new_only">仅追新作</option>
+                <option value="full_backfill">补齐历史</option>
+              </select>
+            </> : (
+              <textarea rows={3} required aria-label="想看番号或帖子" className={`w-full ${inputClass}`}
+                value={post} onChange={e => setPost(e.target.value)} placeholder="粘贴多个番号或整段帖子，自动拆分去重。例如 ABC-123、DEF-456" />
+            )}
+            <PrimaryCta type="submit" disabled={saving || !(drawer === 'subscribe' ? target : post).trim()}>
+              {saving ? '提交中…' : drawer === 'subscribe' ? '保存订阅' : '添加到订阅池'}
+            </PrimaryCta>
+          </fieldset>
+        </form>
+      )}
 
       {/* Mode 1: 分来源订阅池卡片墙 */}
       {mode === 'pool_wall' ? (
@@ -811,65 +962,66 @@ export const RadarPage: React.FC = () => {
             </div>
             <PrimaryCta
               size="sm"
-              disabled={syncing || radarData?.syncing}
-              onClick={async () => {
-                setSyncing(true);
-                try {
-                  await triggerRadarSync();
-                  pushToast('已触发演员发售雷达后台同步', 'accent');
-                  await refetchRadar();
-                } finally {
-                  setSyncing(false);
-                }
-              }}
+              disabled={syncing || radarData?.syncing || transport.isDemoMode()}
+              onClick={handleSync}
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} /> 立即同步雷达
             </PrimaryCta>
           </div>
 
-          {follows.length > 0 ? (
+          <section className="space-y-3">
+            <h2 className="text-lg font-semibold">我的追更订阅列表</h2>
+            {subscriptionError ? (
+              <GlassCapsule onClick={() => void reloadSubscriptions()}>订阅读取失败，点击重试</GlassCapsule>
+            ) : !actors.size && !otherSubscriptions.length && (
+              <p className="text-sm text-[var(--text-dim)]">还没有订阅。点击上方「添加订阅 / 手动入池」开始追更。</p>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-              {follows.map((f) => {
-                const pct = f.total_count > 0 ? Math.round((f.owned_count / f.total_count) * 100) : 0;
-                const active = actorId === f.actor_id;
+              {Array.from(actors.values()).map(({ name, follow: f, subscription }) => {
+                const total = f.total_count || 0;
+                const owned = f.owned_count || 0;
+                const pct = total > 0 ? Math.min(100, Math.round(owned / total * 100)) : 0;
+                const active = f.actor_id > 0 && actorId === f.actor_id;
                 return (
-                  <div
-                    key={f.actor_id}
-                    onClick={() => setActorId(active ? 0 : f.actor_id)}
-                    className={`group glass-card p-4 cursor-pointer space-y-2 relative ${
-                      active ? '!border-[rgba(var(--ink-rgb),0.6)] !bg-[rgba(var(--accent-rgb),0.14)]' : ''
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={async (e) => {
-                        e.stopPropagation();
-                        await toggleRadarFollow(f.actor_id, false);
-                        pushToast(`已取消追更：${f.actor_name}`, 'info');
-                        await refetchRadar();
-                      }}
-                      className="opacity-0 group-hover:opacity-100 absolute top-2.5 right-2.5 p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                    <div className="flex items-center justify-between text-sm font-bold text-white">
-                      <span>{f.actor_name}</span>
-                      <span className="text-xs text-[var(--ink)] tabular-nums">{pct}%</span>
+                  <div key={name} className={`glass-card p-4 space-y-3 ${active ? 'ring-1 ring-[var(--accent)]' : ''}`}>
+                    <div className="flex items-center gap-2">
+                      <button type="button" disabled={!f.actor_id} aria-pressed={active}
+                        onClick={() => setActorId(active ? 0 : f.actor_id)}
+                        className="flex flex-1 min-w-0 items-center gap-2 text-left enabled:cursor-pointer">
+                        <span className="shrink-0 relative w-10 h-10 rounded-full overflow-hidden bg-[var(--soft)] grid place-items-center">
+                          {name.slice(0, 1)}
+                          {f.avatar && <img src={transport.resolveMediaUrl(f.avatar)} alt="" loading="lazy"
+                            className="absolute inset-0 object-cover object-top w-full h-full" onError={e => { e.currentTarget.hidden = true; }} />}
+                        </span>
+                        <span className="truncate font-semibold text-sm">{name}
+                          {subscription && <span className="block text-[11px] font-normal text-[var(--text-dim)]">{subscription.mode === 'new_only' ? '仅追新作' : '补齐历史'}</span>}
+                        </span>
+                      </button>
+                      <GlassCapsule size="sm" disabled={saving || transport.isDemoMode()} onClick={() => void cancelFollow(name, subscription, f.actor_id)}>取消追更</GlassCapsule>
                     </div>
                     <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
                       <div className="h-full bg-[var(--accent)]" style={{ width: `${pct}%` }} />
                     </div>
                     <div className="text-[11px] text-[var(--text-dim)] tabular-nums">
-                      已入库 {f.owned_count} / 总计 {f.total_count} · 缺 {f.missing_count} 部
+                      {total ? `已入库 ${owned} / ${total} · 缺 ${f.missing_count ?? total - owned} 部 · ${pct}%` : '暂无发行记录，可同步雷达'}
                     </div>
                   </div>
                 );
               })}
             </div>
-          ) : null}
+            <div className="flex flex-wrap gap-2">
+              {otherSubscriptions.map(s => (
+                <GlassCapsule key={s.id} disabled={saving} onClick={() => void cancelFollow(s.target_value, s)}
+                  aria-label={`取消追更${kindLabels[s.kind]}${s.target_value}`}>
+                  {kindLabels[s.kind]} · {s.target_value} · {s.mode === 'new_only' ? '仅追新作' : '补齐历史'}
+                  <X className="w-3.5 h-3.5" />
+                </GlassCapsule>
+              ))}
+            </div>
+          </section>
 
           {radarItems.length === 0 ? (
-            <EmptyGlassState icon={<RadarIcon className="w-6 h-6" />} title="当前雷达分组暂无条目" desc="在演员详情页开启「追更雷达」即可自动追踪发售日历" />
+            <EmptyGlassState icon={<RadarIcon className="w-6 h-6" />} title="当前雷达分组暂无条目" desc="添加追更订阅后，点击「立即同步雷达」查看新作" />
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
               {radarItems.map((it) => (

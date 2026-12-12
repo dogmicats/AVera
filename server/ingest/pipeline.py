@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
+import stat
 import threading
 import time
 from pathlib import Path
@@ -27,7 +29,8 @@ from server.ingest.pool import SubscriptionPoolService
 from server.media.cloud_guard import is_library_cloud_mount
 from server.providers.fs_probe import PathState, probe_path
 from server.plugins.manager import PluginManager
-from server.providers.local_dir import LocalDirProvider
+from server.providers.base import canonical_source_path
+from server.providers.local_dir import VIDEO_EXTS, LocalDirProvider, is_ignored_subdir, is_sidecar_video_file
 from server.scraper.engine import ScraperEngine
 from server.scraper.organizer import FileOrganizerService
 from server.scraper.quality import QualityVersionManager
@@ -43,6 +46,8 @@ DEFAULT_PIPELINE_CONFIG: dict[str, Any] = {
     "subtitle_min_score": 75,
     "auto_scan_enabled": True,
     "auto_scan_interval_sec": 600,   # 本地物理库默认 10 分钟按目录 mtime 差量扫描
+    "cloud_watch_enabled": True,
+    "cloud_watch_interval_sec": 1800,
     "night_start_hour": 1,
     "night_end_hour": 7,
 }
@@ -95,6 +100,9 @@ class AutoIngestPipeline:
         self._worker_thread: threading.Thread | None = None
         self._active_ck: str = ""
         self._last_auto_scan_ts: dict[str, float] = {}
+        self._last_cloud_watch_ts: dict[str, float] = {}
+        self._cloud_watch_lock = threading.Lock()
+        self._monitor_health: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------------
     # Configuration (`app_settings` key = 'ingest_pipeline_config')
@@ -130,6 +138,10 @@ class AutoIngestPipeline:
         if "auto_scan_interval_sec" in patch and patch["auto_scan_interval_sec"] is not None:
             iv = int(patch["auto_scan_interval_sec"])
             cur["auto_scan_interval_sec"] = 0 if iv <= 0 else max(60, min(86400, iv))
+        if patch.get("cloud_watch_enabled") is not None:
+            cur["cloud_watch_enabled"] = bool(patch["cloud_watch_enabled"])
+        if patch.get("cloud_watch_interval_sec") is not None:
+            cur["cloud_watch_interval_sec"] = max(60, min(86400, int(patch["cloud_watch_interval_sec"])))
         if "night_start_hour" in patch and patch["night_start_hour"] is not None:
             cur["night_start_hour"] = max(0, min(23, int(patch["night_start_hour"])))
         if "night_end_hour" in patch and patch["night_end_hour"] is not None:
@@ -328,6 +340,7 @@ class AutoIngestPipeline:
         lib_monitors: list[dict[str, Any]] = []
         lib_name_map: dict[str, str] = {}
         ck_id_map: dict[str, int] = {}
+        cfg = self.get_config()
         try:
             with self.db.catalog_db() as cconn:
                 for lr in cconn.execute(
@@ -337,13 +350,31 @@ class AutoIngestPipeline:
                     lname = str(lr["name"] or lkey)
                     lib_name_map[lkey] = lname
                     lcfg = json.loads(lr["config_json"] or "{}")
+                    provider = str(lr["provider"] or "local")
                     is_cloud = is_library_cloud_mount(self.db, lkey)
+                    local_iv = int(lcfg.get("auto_scan_interval_sec", cfg["auto_scan_interval_sec"]))
+                    cloud_iv = int(cfg["cloud_watch_interval_sec"])
+                    mode = "remote_api" if provider != "local" else ("cloud_low_qps" if is_cloud else "local_realtime")
+                    enabled = (cfg["cloud_watch_enabled"] if is_cloud else cfg["auto_scan_enabled"] and local_iv > 0)
+                    health = self._monitor_health.get(lkey, {})
+                    state = health.get("status")
+                    status = state if state in ("offline", "error") else "healthy"
+                    if provider != "local" or not enabled:
+                        status = "paused"
                     lib_monitors.append({
                         "library_key": lkey,
                         "name": lname,
-                        "provider": str(lr["provider"] or "local"),
+                        "provider": provider,
+                        "root_path": str(lr["root_path"] or ""),
                         "is_cloud_mount": is_cloud,
-                        "auto_scan_interval_sec": 0 if is_cloud else int(lcfg.get("auto_scan_interval_sec", 600)),
+                        "auto_scan_interval_sec": local_iv if mode == "local_realtime" else 0,
+                        "cloud_watch_interval_sec": cloud_iv if mode == "cloud_low_qps" else 0,
+                        "monitor_mode": mode,
+                        "monitor_status": status,
+                        "last_check_at": health.get("last_check_at", ""),
+                        "last_change_at": health.get("last_change_at", ""),
+                        "last_error": health.get("last_error", ""),
+                        "fix_hint": health.get("fix_hint", ""),
                         "last_scan_at": str(lr["last_scan_at"] or ""),
                     })
                 cks = [str(r["canonical_key"]) for r in recent if r.get("canonical_key")]
@@ -364,7 +395,7 @@ class AutoIngestPipeline:
             "ok": True,
             "worker_alive": bool(self._worker_thread and self._worker_thread.is_alive()),
             "active_canonical_key": self._active_ck,
-            "config": self.get_config(),
+            "config": cfg,
             "queue": {
                 "pending": counts.get("pending", 0),
                 "running": counts.get("running", 0),
@@ -991,13 +1022,102 @@ class AutoIngestPipeline:
                     (library_key, dp, int(mt), now),
                 )
 
+    def _monitor_update(self, key: str, mode: str, status: str, *, changed: bool = False,
+                        error: str = "", hint: str = "") -> None:
+        now = utc_now_iso()
+        self._monitor_health[key] = {
+            "mode": mode, "status": status, "last_check_at": now,
+            "last_change_at": now if changed else self._monitor_health.get(key, {}).get("last_change_at", ""),
+            "error": error, "last_error": error, "fix_hint": hint,
+        }
+
+    def run_incremental_cloud_watch(self, *, force: bool = False, start_async: bool = True) -> dict[str, Any]:
+        """Sample one directory level. Only targeted notifications may enter changed folders."""
+        cfg = self.get_config()
+        if not force and not cfg["cloud_watch_enabled"]:
+            return {"ok": True, "skipped": True, "reason": "cloud_watch_disabled", "enqueued": 0}
+        if not self._cloud_watch_lock.acquire(blocking=False):
+            return {"ok": True, "skipped": True, "reason": "cloud_watch_running", "enqueued": 0}
+        try:
+            with self.db.catalog_db() as conn:
+                libs = conn.execute(
+                    "SELECT library_key, root_path FROM libraries WHERE provider='local' ORDER BY id"
+                ).fetchall()
+            details = []
+            enqueued = 0
+            mode = "cloud_low_qps"
+            for lib in libs:
+                key = lib["library_key"]
+                if not is_library_cloud_mount(self.db, key):
+                    continue
+                now = time.monotonic()
+                last = self._last_cloud_watch_ts.get(key)
+                if not force and last is not None and now - last < cfg["cloud_watch_interval_sec"]:
+                    continue
+                self._last_cloud_watch_ts[key] = now
+                root = lib["root_path"]
+                try:
+                    if not root:
+                        raise FileNotFoundError("未设置网盘挂载目录")
+                    # probe_path discards stat_result. Re-probe only failed stats for the
+                    # FUSE diagnosis, so a healthy mount receives exactly one root stat.
+                    try:
+                        root_stat = os.stat(root)
+                    except OSError as exc:
+                        raise OSError(probe_path(root).detail or str(exc)) from exc
+                    if not stat.S_ISDIR(root_stat.st_mode):
+                        raise NotADirectoryError("挂载路径不是目录")
+                    root_key = canonical_source_path(root)
+                    previous = self._load_dir_mtimes(key)
+                    snapshot = {root_key: root_stat.st_mtime_ns}
+                    targets = []
+                    root_changed = root_key in previous and root_stat.st_mtime_ns > previous[root_key]
+                    with os.scandir(root) as entries:
+                        for entry in entries:
+                            name = entry.name
+                            if name != name.strip() or chr(92) in name or entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                if is_ignored_subdir(name):
+                                    continue
+                                path_key = canonical_source_path(entry.path)
+                                mt = entry.stat(follow_symlinks=False).st_mtime_ns
+                                snapshot[path_key] = mt
+                                if previous and mt > previous.get(path_key, 0):
+                                    targets.append(name)
+                            elif root_changed and Path(name).suffix.lower() in VIDEO_EXTS and entry.is_file(follow_symlinks=False):
+                                if not is_sidecar_video_file(Path(entry.path)):
+                                    targets.append(name)
+                    if targets:
+                        self._monitor_update(key, mode, "scanning", changed=True)
+                        for subpath in targets:
+                            result = self.notify_library(key, subpath=subpath, start_async=start_async)
+                            if not result.get("ok", True):
+                                raise OSError(result.get("note") or "网盘定向扫描失败")
+                            enqueued += int(result.get("enqueued") or 0)
+                    self._save_dir_mtimes(key, {p: mt for p, mt in snapshot.items() if previous.get(p) != mt})
+                    self._monitor_update(key, mode, "watching", changed=root_changed or bool(targets))
+                except OSError as exc:
+                    self._monitor_update(key, mode, "offline", error=f"网盘挂载目录暂不可用：{exc}",
+                                         hint="网盘挂载目录当前离线或 FUSE 断连，请确认 CloudDrive2 / OpenList 挂载正常后点击「重试连接」")
+                except Exception as exc:
+                    self._monitor_update(key, mode, "error", error=f"网盘检查失败：{exc}",
+                                         hint="请检查目录配置和访问权限后点击「重试连接」")
+                details.append({"library_key": key, **self._monitor_health[key]})
+            return {"ok": True, "libraries_checked": len(details), "enqueued": enqueued, "details": details}
+        finally:
+            self._cloud_watch_lock.release()
+
     def run_incremental_local_scans(self, *, force: bool = False, start_async: bool = True) -> dict[str, Any]:
         """Lightweight mtime-diff incremental scan STRICTLY for local physical libraries (is_cloud_mount=0)."""
+        # The watchdog calls this entry point without force. Explicit local scans stay local.
+        if not force:
+            self.run_incremental_cloud_watch(start_async=start_async)
         cfg = self.get_config()
         if not force and not cfg.get("auto_scan_enabled", True):
             return {"ok": True, "skipped": True, "reason": "auto_scan_disabled", "libraries_scanned": 0, "enqueued": 0}
 
-        default_iv = int(cfg.get("auto_scan_interval_sec") or 600)
+        default_iv = int(cfg["auto_scan_interval_sec"])
         now_ts = time.time()
         with self.db.catalog_db() as cconn:
             libs = [
@@ -1012,7 +1132,7 @@ class AutoIngestPipeline:
         total_enqueued = 0
         for lib in libs:
             lkey = str(lib["library_key"])
-            # Anti-ban hard rule: NEVER poll cloud-mount libraries in the background!
+            # Recursive incremental polling is reserved for physical libraries.
             if is_library_cloud_mount(self.db, lkey):
                 skipped_cloud += 1
                 continue
@@ -1027,19 +1147,30 @@ class AutoIngestPipeline:
 
             self._last_auto_scan_ts[lkey] = now_ts
             # Incremental background discovery only scans currently mounted/present local dirs (never mutates offline state on cold boot/unmounted USB)
-            if probe_path(lib["root_path"]).state != PathState.PRESENT_DIR:
+            mode = "local_realtime"
+            try:
+                probe = probe_path(lib["root_path"])
+                if probe.state != PathState.PRESENT_DIR:
+                    raise OSError(probe.detail or "目录不可用")
+                prev_mtimes = self._load_dir_mtimes(lkey)
+                self._monitor_update(lkey, mode, "scanning")
+                sres = self.local_provider.scan_library(
+                    lkey, lib["root_path"], provider_name="local", prev_dir_mtimes=prev_mtimes or None,
+                )
+                if not sres.get("ok") or not sres.get("root_online", True):
+                    raise OSError(sres.get("note") or "目录不可用")
+                if sres.get("dir_mtimes"):
+                    self._save_dir_mtimes(lkey, sres["dir_mtimes"])
+                enq = self.enqueue_from_scan(sres, start_async=start_async)
+                self._monitor_update(lkey, mode, "watching", changed=bool(sres.get("scanned")))
+            except OSError as exc:
+                self._monitor_update(lkey, mode, "offline", error=f"本地目录暂不可用：{exc}",
+                                     hint="请检查磁盘连接和目录读取权限后重试扫描")
                 continue
-            prev_mtimes = self._load_dir_mtimes(lkey)
-            # First run has empty prev_mtimes -> pass None so full initial scan runs cleanly
-            sres = self.local_provider.scan_library(
-                lkey,
-                lib["root_path"],
-                provider_name="local",
-                prev_dir_mtimes=prev_mtimes if prev_mtimes else None,
-            )
-            if sres.get("ok") and sres.get("dir_mtimes"):
-                self._save_dir_mtimes(lkey, sres["dir_mtimes"])
-            enq = self.enqueue_from_scan(sres, start_async=start_async)
+            except Exception as exc:
+                self._monitor_update(lkey, mode, "error", error=f"本地扫描失败：{exc}",
+                                     hint="请检查媒体库路径和权限后重试扫描")
+                continue
             total_enqueued += int(enq["enqueued"])
             scanned_libs.append({
                 "library_key": lkey,
@@ -1089,7 +1220,8 @@ class AutoIngestPipeline:
         )
         enq = self.enqueue_from_scan(sres, start_async=start_async)
         return {
-            "ok": True,
+            "ok": bool(sres.get("ok") and sres.get("root_online", True)),
+            "note": sres.get("note", ""),
             "library_key": library_key,
             "subpath": subpath,
             "scanned": int(sres.get("scanned") or 0),

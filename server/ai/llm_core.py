@@ -23,7 +23,7 @@ from server.db.connection import DatabaseManager, utc_now_iso
 
 THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 MAX_INPUT_TOKENS_HARD = 25_000
-MAX_OUTPUT_TOKENS_HARD = 2048
+MAX_OUTPUT_TOKENS_HARD = 4096
 
 
 class LLMFuseTrippedError(RuntimeError):
@@ -428,8 +428,11 @@ class LLMCore:
             host in base_low
             for host in ("generativelanguage.googleapis.com", "api.openai.com", "openrouter.ai", "api.anthropic.com")
         )
-        if profile["disable_thinking"] and not skip_thinking and signature not in self._no_thinking_endpoints:
-            body["thinking"] = {"type": "disabled"}
+        if profile["disable_thinking"] and signature not in self._no_thinking_endpoints:
+            if "generativelanguage.googleapis.com" in base_low:
+                body["reasoning_effort"] = "none"
+            elif not skip_thinking:
+                body["thinking"] = {"type": "disabled"}
         url = f"{base}/chat/completions"
         headers = {"Content-Type": "application/json"}
         if profile["api_key"].strip():
@@ -442,9 +445,12 @@ class LLMCore:
             kwargs["proxy"] = proxy
         with httpx.Client(**kwargs) as client:
             resp = client.post(url, headers=headers, json=body)
-            if resp.status_code == 400 and "thinking" in body:
+            if resp.status_code == 400 and (
+                "thinking" in body or ("reasoning_effort" in body and "reasoning" in resp.text.lower())
+            ):
                 self._no_thinking_endpoints.add(signature)
-                body.pop("thinking")
+                body.pop("thinking", None)
+                body.pop("reasoning_effort", None)
                 resp = client.post(url, headers=headers, json=body)
             return resp
 
@@ -630,7 +636,7 @@ class LLMCore:
                     f"今日批量回填影片数已达上限（{usage['items_count']}/{self.cfg.daily_backfill_item_limit}），自动挂起。"
                 )
 
-        # Fuse #2: cap max_tokens <= 2048 & disable reasoning thinking (with P1-3 auto-strip fallback on HTTP 400)
+        # Fuse #2: cap max_tokens <= 4096 & disable reasoning thinking (with P1-3 auto-strip fallback on HTTP 400)
         capped_max = min(max(64, int(max_tokens)), MAX_OUTPUT_TOKENS_HARD)
         body: dict[str, Any] = {
             "model": profile["model"],
@@ -662,10 +668,17 @@ class LLMCore:
 
             try:
                 data = resp.json()
-                raw_text = str(data["choices"][0]["message"]["content"] or "")
+                choice = data["choices"][0]
+                finish = str(choice.get("finish_reason") or "").lower()
+                blocked = finish in {"content_filter", "safety", "prohibited_content", "recitation", "blocklist"}
+                raw_text = "" if blocked else str(choice["message"]["content"] or "")
             except Exception as exc:
                 self._handle_transient_error(task_type, est_in, f"Malformed JSON: {exc}", user_id=user_id, profile=profile)
                 raise LLMFuseTrippedError(f"LLM 响应格式异常：{exc}") from exc
+
+            if blocked:
+                self._log_usage(task_type, est_in, 0, "error", finish, user_id=user_id, profile=profile)
+                raise RuntimeError("当前模型因内容安全策略拦截了剧情改写，建议在「高级模型路由」中将「视觉小说」切换至 DeepSeek 等不拦截的模型")
 
             clean_text = THINK_TAG_RE.sub("", raw_text).strip()
             u = data.get("usage") or {}

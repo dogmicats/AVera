@@ -246,6 +246,8 @@ class AppContext:
         setattr(self.caretaker, "path_mapper", self.path_mapper)
         setattr(self.search_curate, "scraper", self.scraper)
         setattr(self.search_curate, "proxy_router", self.proxy_router)
+        setattr(self.search_curate, "mirrors", self.mirrors)
+        self._home_snapshot_cache: dict[tuple, tuple] = {}
         setattr(self.search_curate, "creator_enrichment", self.creator_enrichment)
         setattr(self.ingest_pipeline, "creator_enrichment", self.creator_enrichment)
         setattr(self.shorts, "sign_media_fn", self.sign_media_urls)
@@ -309,7 +311,7 @@ class AppContext:
         out: dict[str, Any] = {
             "thumb_sm": self.signer.signed_image_url(f"/api/v1/media/thumb/{item_id}?tier=thumb_sm&v={v}"),
             "thumb_md": self.signer.signed_image_url(f"/api/v1/media/thumb/{item_id}?tier=thumb_md&v={v}"),
-            "thumb_orig": self.signer.signed_image_url(f"/api/v1/media/thumb/{item_id}?tier=orig&v={v}"),
+            "thumb_orig": self.signer.signed_image_url(f"/api/v1/media/thumb/{item_id}?tier=fanart&v={v}"),
         }
         if source_id is not None:
             out["play_direct"] = self.signer.signed_stream_url(f"/api/v1/media/play/{source_id}?mode=direct")

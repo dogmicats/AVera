@@ -981,13 +981,16 @@ class SearchAndCurateService:
 
     def get_radar_feed(self, *, user_id: int = 1) -> dict[str, Any]:
         with self.db.catalog_db() as cconn:
-            owned_cks = {r["canonical_key"] for r in cconn.execute("SELECT canonical_key FROM catalog_items").fetchall()}
+            owned = {r["canonical_key"]: (int(r["id"]), r["number"]) for r in
+                     cconn.execute("SELECT id, canonical_key, number FROM catalog_items")}
         with self.db.user_db() as uconn:
             follows = [
                 r["actor_key"]
                 for r in uconn.execute("SELECT actor_key FROM radar_follows WHERE user_id = ? ORDER BY created_at DESC", (user_id,)).fetchall()
             ]
-            tombstones = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger").fetchall()}
+            tombstones = {r["canonical_key"] for r in uconn.execute(
+                "SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,)
+            )}
             raw_items = [
                 dict(r)
                 for r in uconn.execute("SELECT * FROM radar_items ORDER BY updated_at DESC").fetchall()
@@ -1008,7 +1011,9 @@ class SearchAndCurateService:
             it["external_id"] = str(meta.get("external_id") or "")
             it["is_compilation"] = bool(meta.get("is_compilation", it["state"] == "folded_compilation"))
             it["noise_reason"] = str(meta.get("noise_reason") or "")
-            it["owned"] = ck in owned_cks
+            it["owned"] = ck in owned
+            it["metadata_id"], number = owned.get(ck, (0, ""))
+            it["number"] = number or meta.get("number") or ck
             if it["is_compilation"] and it["state"] != "promoted_regular":
                 folded_compilations.append(it)
             else:
@@ -1161,23 +1166,33 @@ class SearchAndCurateService:
                 return west_res
 
         scraper = getattr(self, "scraper", None)
-        if scraper is None:
-            return []
         import re as _re
         from urllib.parse import quote_plus
         import httpx as _httpx
 
-        proxy_router = getattr(scraper, "proxy_router", None)
+        proxy_router = getattr(self, "proxy_router", None) or getattr(scraper, "proxy_router", None)
         breaker = getattr(scraper, "breaker", None)
-        num_re = _re.compile(r"\b([A-Z]{2,6}-\d{2,5})\b")
+        num_re = _re.compile(r"\b([A-Z]{2,6}-\d{2,5})\b", _re.I)
         out: list[dict[str, Any]] = []
         seen: set[str] = set()
         encoded = quote_plus(actor_name.strip())
-        probe_sources = (
-            ("javdb", f"https://javdb.com/search?q={encoded}&f=all"),
-            ("javbus", f"https://www.javbus.com/search/{encoded}&type=1"),
-        )
+        mirrors = getattr(self, "mirrors", None)
+        config = mirrors.get_pools() if mirrors is not None else {}
+        probe_sources = []
+        for sid, default, path in (
+            ("javdb", "https://javdb.com", f"/search?q={encoded}&f=all"),
+            ("javbus", "https://www.javbus.com", f"/search/{encoded}&type=1"),
+        ):
+            active = config.get("active", {}).get(sid)
+            bases = config.get("pools", {}).get(sid) or [default]
+            for base in dict.fromkeys([active, *bases]):
+                if base:
+                    probe_sources.append((sid, base.rstrip("/") + path))
+        probe_sources.append(("r18", f"https://r18.dev/videos/vod/movies/list/combined={encoded}"))
+        successful = set()
         for sid, url in probe_sources:
+            if sid in successful or (sid == "r18" and out):
+                continue
             if breaker is not None and not breaker.allow(sid):
                 continue
             kw: dict[str, Any] = {"timeout": 8.0, "follow_redirects": True}
@@ -1193,6 +1208,7 @@ class SearchAndCurateService:
                     continue
                 for m in num_re.finditer(resp.text):
                     code = m.group(1).upper()
+                    successful.add(sid)
                     if code in seen:
                         continue
                     seen.add(code)

@@ -27,9 +27,11 @@ export function formatDisplayTitle(
     'number' | 'title' | 'original_title' | 'actors' | 'release' | 'release_date' | 'studio' | 'series'
   >,
   fields: CardTitleField[] = DEFAULT_CARD_TITLE_FIELDS,
+  numberShownSeparately = false,
 ): string {
   const effective = Array.isArray(fields) && fields.length > 0 ? fields : DEFAULT_CARD_TITLE_FIELDS;
   const parts: string[] = [];
+  const number = item.number?.trim() || '';
 
   for (const field of effective) {
     let val = '';
@@ -66,6 +68,11 @@ export function formatDisplayTitle(
       case 'series':
         val = (item.series || '').trim();
         break;
+    }
+    if ((field === 'title' || field === 'original_title') && number && (numberShownSeparately || effective.includes('number'))
+      && val.slice(0, number.length).toLowerCase() === number.toLowerCase()
+      && !/^\d/.test(val.slice(number.length))) {
+      val = val.slice(number.length).replace(/^[\s·:：/|-]+/, '');
     }
     if (val && !parts.includes(val)) {
       parts.push(val);

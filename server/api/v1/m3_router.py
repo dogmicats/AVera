@@ -173,6 +173,8 @@ class IngestPipelineConfigPayload(BaseModel):
     night_end_hour: int | None = None
     auto_scan_enabled: bool | None = None
     auto_scan_interval_sec: int | None = None
+    cloud_watch_enabled: bool | None = None
+    cloud_watch_interval_sec: int | None = None
     subtitle_min_score: int | None = None
 
 
@@ -238,6 +240,14 @@ def build_m3_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1-m3-ai-caretaker-eco"])
 
     mount_ai_routes(router)
+
+    # Mounted ahead of the older M3.5 health handler. Keep its defaults and auth.
+    @router.get("/subtitles/health")
+    def subtitles_health(
+        limit: int = 100, offset: int = 0, q: str = "", status: str = "", content_type: str = "",
+        _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.subtitles.health_scan(limit=limit, offset=offset, q=q, status=status, content_type=content_type)
 
     # --- 1. Dynamic Ambient Glass (OKLCH Palette) ---
 
@@ -675,6 +685,12 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.search_curate.get_radar_feed(user_id=principal.user_id)
+
+    @router.post("/radar/sync")
+    def sync_actor_radar(
+        principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.search_curate.poll_followed_actors(pool_service=ctx.pool, user_id=principal.user_id)
 
     @router.post("/radar/follows")
     def follow_actor_radar(

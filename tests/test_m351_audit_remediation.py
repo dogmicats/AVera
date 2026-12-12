@@ -237,7 +237,9 @@ def test_p0_8_9_and_p1_all_remediations(tmp_path: Path) -> None:
     hdr = _login(client)
     iid, _ = _seed_media_item(ctx, tmp_path, ck="SSIS-501", hardsub=True)
 
-    # P0-8: Caretaker cover_polish produces real local v3 cropped poster file
+    # P0-8: Caretaker cover_polish produces real local v3 cropped poster file from landscape artwork
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute("UPDATE catalog_items SET poster_path = fanart_path WHERE canonical_key = 'SSIS-501'")
     cp_res = ctx.caretaker.run_job("cover_polish")
     assert cp_res["ok"] is True and cp_res["stats"]["polished"] >= 1
     with ctx.db.catalog_db() as cconn:

@@ -329,6 +329,11 @@ export interface AveraLibrary {
   item_count?: number;
   source_count?: number;
   last_scan_at?: string;
+  monitor_status?: string;
+  last_error?: string;
+  fix_hint?: string;
+  last_check_at?: string;
+  auto_scan_interval_sec?: number;
 }
 
 export interface MountEntryV1 {
@@ -684,9 +689,9 @@ export async function rollbackScraperRules(): Promise<Record<string, unknown>> {
 }
 
 export async function notifyLibrarySubpath(libraryKey: string, subpath = ''): Promise<Record<string, unknown>> {
-  const qs = subpath.trim() ? `?subpath=${encodeURIComponent(subpath.trim())}` : '';
-  return transport.request(`/api/v1/libraries/${encodeURIComponent(libraryKey)}/notify${qs}`, {
+  return transport.request(`/api/v1/libraries/${encodeURIComponent(libraryKey)}/notify`, {
     method: 'POST',
+    body: JSON.stringify({ subpath: subpath.trim() }),
     timeoutMs: 120000,
   });
 }
@@ -1120,11 +1125,52 @@ export async function decidePoolItem(
   });
 }
 
+export type RadarKind = 'actor' | 'studio' | 'series' | 'director' | 'keyword';
+
+export interface RadarSubscription {
+  id: number;
+  kind: RadarKind;
+  target_value: string;
+  mode: 'new_only' | 'full_backfill';
+  legacy_follow?: boolean;
+}
+
+export async function fetchRadarSubscriptions(): Promise<RadarSubscription[]> {
+  const res = await transport.request<{ items: RadarSubscription[] }>('/api/v1/radar/subscriptions');
+  return res.items || [];
+}
+
+export async function createRadarSubscription(payload: Pick<RadarSubscription, 'kind' | 'target_value' | 'mode'>) {
+  const res = await transport.request<{ ok: boolean; subscription: RadarSubscription }>('/api/v1/radar/subscriptions', {
+    method: 'POST', body: JSON.stringify(payload), timeoutMs: 60000,
+  });
+  if (res.ok === false) throw new Error('未能保存订阅，请检查名称后重试');
+  return res.subscription;
+}
+
+export async function deleteRadarSubscription(id: number) {
+  const res = await transport.request<{ ok: boolean; deleted: boolean }>(`/api/v1/radar/subscriptions/${id}`, { method: 'DELETE' });
+  if (res.ok === false || res.deleted === false) throw new Error('订阅已变更，请刷新列表后重试');
+}
+
+export async function triggerRadarSyncV1() {
+  const res = await transport.request<{
+    ok: boolean; error?: string; actors_checked: number; discovered: number; enqueued_to_pool: number;
+  }>('/api/v1/radar/sync', { method: 'POST', timeoutMs: 120000 });
+  if (res.ok === false || ![res.actors_checked, res.discovered, res.enqueued_to_pool].every(Number.isFinite)) {
+    throw new Error(res.error || '没有收到完整巡检结果，请稍后刷新雷达');
+  }
+  return res;
+}
+
 export async function importPoolBatch(
+  items: Array<{ number?: string; body?: string; title?: string; links?: string[]; state?: string }>,
   sourceChannel: string,
-  items: Array<{ number: string; title?: string; links?: string[]; state?: string }>,
-): Promise<Record<string, unknown>> {
-  return transport.request('/api/v1/pool/import-batch', {
+) {
+  return transport.request<{
+    ok: boolean; inserted_new: number; upgrade_available: number; skipped_channel_disabled?: boolean;
+    skipped_owned: number; skipped_tombstone: number; skipped_filtered: number;
+  }>('/api/v1/pool/import-batch', {
     method: 'POST',
     body: JSON.stringify({ source_channel: sourceChannel, items }),
   });

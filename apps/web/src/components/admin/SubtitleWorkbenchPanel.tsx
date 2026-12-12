@@ -13,12 +13,14 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
+import { compareSubtitleScores } from '@/api/client';
 import { transport } from '@/adapters/transport';
 import { useApp } from '@/state/appStore';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 
 interface HealthFilmItem {
   metadata_id: number;
+  content_type?: string;
   canonical_key: string;
   number: string;
   title: string;
@@ -30,6 +32,7 @@ interface HealthFilmItem {
 interface HealthResp {
   total?: number;
   with_sub?: number;
+  native_cn?: number;
   missing?: number;
   matched_total?: number;
   items?: HealthFilmItem[];
@@ -90,6 +93,8 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
 
   const [tab, setTab] = useState<'none' | 'missing' | 'tasks' | 'owned' | 'sources'>('none');
   const [searchQ, setSearchQ] = useState('');
+  const [contentType, setContentType] = useState('');
+  const filter = tab === 'missing' ? contentType : '';
   const [ownedQ, setOwnedQ] = useState('');
   const [selectedCks, setSelectedCks] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -109,12 +114,19 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
   const [captchaImg, setCaptchaImg] = useState('');
   const [captchaCode, setCaptchaCode] = useState('');
 
-  const { data: health, refetch: refetchHealth } = useQuery({
-    queryKey: ['v1-sub-health', tab === 'missing' ? searchQ : ''],
-    queryFn: () => {
-      const sp = new URLSearchParams({ limit: '60', offset: '0', status: 'none' });
+  const { data: health, isError: healthFailed, isLoading: checking, refetch: refetchHealth } = useQuery({
+    queryKey: ['v1-sub-health', filter, tab === 'missing' ? searchQ : ''],
+    queryFn: async () => {
+      const sp = new URLSearchParams({ status: 'none', limit: '60', offset: '0' });
+      if (filter) sp.set('content_type', filter);
       if (tab === 'missing' && searchQ.trim()) sp.set('q', searchQ.trim());
-      return transport.request<HealthResp>(`/api/v1/subtitles/health?${sp.toString()}`);
+      const result = await transport.request<HealthResp>(`/api/v1/subtitles/health?${sp}`);
+      // 旧版 v1 忽略分类参数时，使用支持同一参数的兼容路由，避免跨分类批量补字。
+      if (filter && result.items?.some(({ content_type: type }) =>
+        type !== undefined && (type === 'fc2' || !type ? 'jav' : type) !== filter)) {
+        return transport.request<HealthResp>(`/api/user/subtitles/health?${sp}`);
+      }
+      return result;
     },
   });
 
@@ -157,7 +169,7 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
     enabled: tab === 'sources',
   });
 
-  const totalFilms = Number(health?.total ?? health?.meta?.total ?? 0);
+  const nativeCn = Number(health?.native_cn ?? 0);
   const withSub = Number(health?.with_sub ?? health?.meta?.counts?.ok ?? 0);
   const missingSub = Number(health?.missing ?? health?.meta?.counts?.none ?? 0);
   const missingItems = health?.items || [];
@@ -208,7 +220,7 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
             scores?: Record<string, { score: number; score_kind?: string; reasons?: string[] }>;
           }>('/api/v1/subtitles/score', {
             method: 'POST',
-            body: JSON.stringify({ canonical_key: ck, items: list.slice(0, 8) }),
+            body: JSON.stringify({ canonical_key: ck, items: list.slice(0, 14) }),
             timeoutMs: 40000,
           });
           const scores = scRes.scores || {};
@@ -217,9 +229,9 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
             const merged = prev.items
               .map((it) => {
                 const hit = scores[it.ref];
-                return hit ? { ...it, score: hit.score, score_kind: hit.score_kind || 'full', reasons: hit.reasons || it.reasons } : it;
+                return hit ? { ...it, score: hit.score, score_kind: hit.score_kind || 'meta', reasons: hit.reasons || it.reasons } : it;
               })
-              .sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
+              .sort(compareSubtitleScores);
             return { ...prev, scoring: false, items: merged };
           });
         } catch {
@@ -239,10 +251,7 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-white">
             <Subtitles className="w-4 h-4 text-[var(--ink)]" />
             <span>全库字幕管理工作台</span>
-            <span className="px-2 py-0.5 rounded-full text-[11px] bg-white/[0.06] text-[var(--text-dim)] font-normal tabular-nums">
-              已覆盖 {withSub.toLocaleString()} / {totalFilms.toLocaleString()} 部 · 缺失 {missingSub.toLocaleString()} 部
-              {activeTasks > 0 ? ` · 寻字中 ${activeTasks}` : ''}
-            </span>
+            {activeTasks > 0 && <span className="text-xs text-[var(--ink)]">寻字中 {activeTasks}</span>}
           </div>
           <div className="text-[11px] text-[var(--text-faint)]">
             在线下载的中文字幕全部独立托管，绝不改动原盘文件；支持批量寻字、单部挑字与已存字幕管理。
@@ -291,15 +300,29 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
         </div>
       </div>
 
+      <div className="flex flex-wrap items-center gap-3 text-xs tabular-nums">
+        {health ? <>
+          <span className="rounded-xl bg-white/5 px-3 py-2">已有字幕 <b className="ml-1 text-emerald-300">{withSub.toLocaleString()}</b></span>
+          <span className="rounded-xl bg-white/5 px-3 py-2">真正缺字幕 <b className="ml-1 text-amber-200">{missingSub.toLocaleString()}</b></span>
+          {nativeCn > 0 && <span className="rounded-full bg-white/5 px-3 py-1 text-[var(--text-dim)]">已自动排除 {nativeCn} 部原生中文（国产/网黄/漫剧）免补字</span>}
+        </> : healthFailed ? '无法读取字幕状态，请刷新重试' : '正在读取字幕状态…'}
+      </div>
+
       {/* Tab 1: 缺字幕影片列表（搜索 + 勾选批量寻字 + 单部在线挑字） */}
       {tab === 'missing' ? (
         <div className="pt-3 border-t border-[var(--stroke)] space-y-3 text-xs">
+          <div className="flex flex-wrap gap-2">
+            {[['', '全部需补字'], ['jav', '日本影片 (JAV/FC2)'], ['anime', '里番动漫'], ['western', '欧美影片']].map(([value, label]) => (
+              <GlassCapsule key={value} size="sm" active={filter === value}
+                onClick={() => { setContentType(value); setSelectedCks([]); }}>{label}</GlassCapsule>
+            ))}
+          </div>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="relative flex-1 min-w-[200px] max-w-md">
               <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 value={searchQ}
-                onChange={(e) => setSearchQ(e.target.value)}
+                onChange={(e) => { setSearchQ(e.target.value); setSelectedCks([]); }}
                 placeholder="按番号或片名搜索缺字幕影片…"
                 className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
               />
@@ -387,7 +410,7 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
               );
             })}
             {missingItems.length === 0 ? (
-              <div className="py-6 text-center text-[var(--text-dim)]">没有符合条件的缺字幕影片</div>
+              <div className="py-6 text-center text-[var(--text-dim)]">{checking ? '正在检查…' : healthFailed ? '请刷新后重试' : '没有符合条件的缺字幕影片'}</div>
             ) : null}
           </div>
         </div>
@@ -642,7 +665,7 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                 </div>
               ) : null}
               {searchModal.scoring ? (
-                <div className="text-[11px] text-[var(--ink)]">正在并发核验前 8 条字幕正文时间轴与中文占比，稍候自动刷新精准综合分…</div>
+                <div className="text-[11px] text-[var(--ink)]">正在核验前 {Math.min(searchModal.items.length, 14)} 条字幕正文，核验后将自动排序…</div>
               ) : null}
               {searchModal.loading ? (
                 <div className="py-8 text-center text-[var(--text-dim)]">正在全网检索匹配字幕…</div>
@@ -660,7 +683,9 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                         <span>来源：{c.provider}</span>
                         <span>· 语言：{c.lang_tag || c.lang || '中文'}</span>
                         <span className="text-[var(--ink)] font-semibold tabular-nums">
-                          · {c.score_kind === 'full' ? '正文综合分' : '预估分'} {c.score} 分
+                          {c.score} 分 <span className={`rounded-full px-1.5 py-0.5 font-normal text-[10px] ${c.score_kind === 'full' ? 'bg-emerald-400/10 text-emerald-300' : 'bg-white/5 text-[var(--text-dim)]'}`}>
+                              {c.score_kind === 'full' ? '正文已验' : '仅标题初筛'}
+                            </span>
                         </span>
                       </div>
                       {Array.isArray(c.reasons) && c.reasons.length > 0 ? (

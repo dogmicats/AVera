@@ -741,10 +741,11 @@ def build_m35_router() -> APIRouter:
         offset: int = 0,
         q: str = "",
         status: str = "",
+        content_type: str = "",
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.subtitles.health_scan(limit=limit, offset=offset, q=q, status=status)
+        return ctx.subtitles.health_scan(limit=limit, offset=offset, q=q, status=status, content_type=content_type)
 
     @router.get("/subtitles/queue")
     def v1_sub_queue(state: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

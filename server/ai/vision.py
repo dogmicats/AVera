@@ -547,7 +547,7 @@ class VisionIntelligenceService:
             canon = arow["canonical_name"] if arow else actor_name
             aliases = json.loads(arow["aliases_json"] or "[]") if arow else []
             films = cconn.execute(
-                "SELECT id, canonical_key, number, title, actors_json, tags_json, release_date, poster_path, extrafanart_json "
+                "SELECT id, canonical_key, number, title, actors_json, tags_json, release_date, poster_path, fanart_path, extrafanart_json "
                 "FROM catalog_items WHERE actors_json LIKE ? ORDER BY release_date DESC",
                 (f'%"{canon}"%',),
             ).fetchall()
@@ -571,9 +571,11 @@ class VisionIntelligenceService:
             for w_name, kws in WARDROBE_GROUPS:
                 if any(norm_query(k) in hay for k in kws):
                     wardrobe_buckets[w_name].append({
+                        "id": int(f["id"]),
+                        "number": str(f["number"] or f["canonical_key"]),
                         "canonical_key": f["canonical_key"],
                         "title": f["title"],
-                        "still_url": self._pub_url(stills[0]) if stills else "",
+                        "still_url": self._pub_url((stills[0] if stills else "") or f["fanart_path"] or f["poster_path"] or ""),
                     })
             film_cards.append({
                 "id": int(f["id"]),
@@ -586,11 +588,13 @@ class VisionIntelligenceService:
             })
 
         # DESIGN_AI_EXPERIENCE.md §5.2: hide wardrobe groups with fewer than 2 items
-        wardrobe = [
-            {"label": name, "count": len(items), "items": items[:8]}
-            for name, items in wardrobe_buckets.items()
-            if len(items) >= 2
-        ]
+        wardrobe = []
+        for name, items in wardrobe_buckets.items():
+            if len(items) < 2:
+                continue
+            previews = list(dict.fromkeys(i["still_url"] for i in items if i["still_url"]))[:4]
+            wardrobe.append({"label": name, "count": len(items), "items": items[:8],
+                             "cover": previews[0] if previews else "", "preview_urls": previews})
         top_costars = [
             {"name": k, "shared_films": v}
             for k, v in sorted(costars.items(), key=lambda x: -x[1])[:8]

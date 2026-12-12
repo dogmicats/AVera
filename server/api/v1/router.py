@@ -2124,7 +2124,10 @@ def build_v1_router() -> APIRouter:
         item_ct = str(row["content_type"] or "").strip().lower()
         raw_poster = str(row["poster_path"] or "").strip()
         raw_fanart = str(row["fanart_path"] or "").strip()
-        candidates = [(raw_poster, False), (raw_fanart, True)]
+        if tier in ("orig", "fanart"):
+            candidates = [(raw_fanart, False), (raw_poster, True)]
+        else:
+            candidates = [(raw_poster, False), (raw_fanart, True)]
         candidates = [(c, is_fb) for c, is_fb in candidates if c]
         if not candidates:
             raise HTTPException(status_code=404, detail="No poster image available")

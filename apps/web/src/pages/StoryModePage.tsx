@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   ChevronDown,
@@ -108,7 +108,7 @@ export const StoryModePage: React.FC = () => {
     }
     return 'ultimate';
   });
-  const [regenSeed, setRegenSeed] = useState(0);
+  const queryClient = useQueryClient();
   const [plotOnly, setPlotOnly] = useState(false);
   const [curIdx, setCurIdx] = useState(0);
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
@@ -127,11 +127,21 @@ export const StoryModePage: React.FC = () => {
     enabled: metaId > 0,
   });
 
-  const { data: story, isLoading, isFetching } = useQuery({
-    queryKey: ['story', metaId, style, regenSeed],
-    queryFn: () => fetchStoryScript(metaId, style, regenSeed > 0),
+  const storyKey = ['story', metaId, style];
+  const { data: story, isLoading, isFetching: loadingStory } = useQuery({
+    queryKey: storyKey,
+    queryFn: () => fetchStoryScript(metaId, style),
     enabled: metaId > 0,
   });
+  const regenerate = useMutation({
+    mutationFn: ({ id, style }: { id: number; style: string }) => fetchStoryScript(id, style, true),
+    onSuccess: (data, args) => queryClient.setQueryData(['story', args.id, args.style], data),
+    onError: () => pushToast('重新生成失败，请检查模型配置后重试', 'danger'),
+  });
+  const isFetching = loadingStory || regenerate.isPending;
+  const cacheBadge = story?.cached === true && story.novelized !== false ? (
+    <span className="rounded-full px-2 py-0.5 text-[10px] bg-emerald-400/10 text-emerald-200">已永久缓存 · 零额度秒开</span>
+  ) : null;
 
   const pages = useMemo(
     () => (story?.pages ?? []).filter((p) => !plotOnly || p.kind === 'plot'),
@@ -196,7 +206,7 @@ export const StoryModePage: React.FC = () => {
       return;
     }
     setConfirmRegen(false);
-    setRegenSeed((n) => n + 1);
+    regenerate.mutate({ id: metaId, style });
     pushToast('正在按当前文风重新编排…', 'accent');
   };
 
@@ -370,6 +380,22 @@ export const StoryModePage: React.FC = () => {
         </div>
       </header>
 
+      {story && (story.novelized === false || story.warning) && (
+        <div className="relative z-10 max-w-3xl mx-auto px-5 pt-5">
+          <aside role="alert" className="rounded-2xl border border-amber-400/30 bg-amber-400/10 text-amber-200 p-4 space-y-3 text-sm">
+            <p>{story.warning || '本次未能生成视觉小说，当前显示原始章节。可切换模型后重新生成。'}</p>
+            <div className="flex flex-wrap gap-2">
+              <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=ai')}>切换视觉小说模型</GlassCapsule>
+              <GlassCapsule size="sm" active={confirmRegen} disabled={isFetching} onClick={handleRegenClick}>
+                {regenerate.isPending ? '生成中…' : confirmRegen ? '再点确认重写' : '重新生成'}
+              </GlassCapsule>
+            </div>
+          </aside>
+        </div>
+      )}
+      {!isBookMode && cacheBadge && (
+        <div className="relative z-10 max-w-3xl mx-auto px-5 pt-4 text-xs text-white/65">约 {totalWords} 字 {cacheBadge}</div>
+      )}
       {/* 正文内容 */}
       {isLoading ? (
         <div className="relative z-10 max-w-3xl mx-auto px-5 pt-10 space-y-6">
@@ -394,7 +420,7 @@ export const StoryModePage: React.FC = () => {
                 />
                 <div className="absolute bottom-3.5 left-4 flex items-center gap-2">
                   <span className="px-2 py-0.5 rounded-lg text-[10px] font-bold tracking-wider text-[var(--ink)] bg-[#101018]/70 border border-[rgba(var(--ink-rgb),0.45)]">
-                    完整插画小说
+                    {story?.novelized === false ? '原始章节' : '完整插画小说'}
                   </span>
                   {detail?.number ? <span className="text-[11px] text-white/80 tabular-nums">{detail.number}</span> : null}
                 </div>
@@ -404,7 +430,7 @@ export const StoryModePage: React.FC = () => {
             <h1 className="text-2xl md:text-3xl font-bold text-[#F7F3EB] leading-snug">{displayTitle}</h1>
 
             <div className="flex items-center justify-between gap-2 text-xs text-[#A8A298] tabular-nums">
-              <span>共 {pages.length} 章 · 约 {totalWords} 字</span>
+              <span className="flex flex-wrap items-center gap-2">共 {pages.length} 章 · 约 {totalWords} 字 {cacheBadge}</span>
               <GlassCapsule size="sm" onClick={() => setTocOpen(true)}>
                 <List className="w-3.5 h-3.5 text-[var(--ink)]" /> 章节目录
               </GlassCapsule>

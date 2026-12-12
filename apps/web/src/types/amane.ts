@@ -263,6 +263,8 @@ export interface HomeRow {
 }
 
 export interface HomeData {
+  latest?: MediaItem[];
+  is_empty_setup?: boolean;
   hero: MediaItem[];
   continue: MediaItem[];
   recommend: MediaItem[];
@@ -417,7 +419,10 @@ export interface StoryPage {
   frames?: string[];
 }
 
-export interface StoryScriptResp {
+export type StoryScriptResp = StoryResponse;
+
+export interface StoryResponse {
+  warning?: string;
   ok: boolean;
   metadata_id: number;
   style: string;
@@ -449,6 +454,13 @@ export interface ActorItem {
 }
 
 export interface ActorDetail extends ActorItem {
+  avatars?: string[];
+  tagline?: string;
+  overview?: string;
+  birthplace?: string;
+  bust?: string | number;
+  waist?: string | number;
+  hip?: string | number;
   bio?: string;
   measurements?: string;
   debut?: string;
@@ -470,6 +482,9 @@ export interface ContrastPair {
 }
 
 export interface WardrobeTag {
+  cover?: string;
+  preview_urls?: string[];
+  items?: Array<{ id: number; still_url?: string; number?: string; title?: string; poster?: string }>;
   name: string;
   count: number;
   category?: string;
@@ -556,6 +571,7 @@ export interface ShortsItem {
 }
 
 export interface RadarFollow {
+  name?: string;
   actor_id: number;
   actor_name: string;
   avatar?: string;

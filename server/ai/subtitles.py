@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ import httpx
 
 from server.ai.llm_core import LLMCore, LLMFuseTrippedError
 from server.ai.subtitle_providers import (
+    META_ONLY_REASON,
     MAX_SUB_BYTES,
     JavzimuSubtitleProvider,
     SubtitleProviderRegistry,
@@ -39,6 +41,9 @@ from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.query_builder import visible_categories
 from server.media.classifier import catalog_content_type, content_type_filter
 from server.media.cloud_guard import get_cloud_mount_scope
+
+NATIVE_CN_TYPES = {"cn_selfie", "cn_studio", "cn", "clip", "comic_3d"}
+STORY_FALLBACK_WARNING = "AI 小说改写未能生成有效文本，当前仅展示章节概要。若使用 Gemini 等严格内容过滤模型，建议为「视觉小说」单独路由至 DeepSeek。"
 
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
@@ -511,6 +516,8 @@ class SubtitlePlotService:
         self.subtitles_dir.mkdir(parents=True, exist_ok=True)
         self.proxy_router = proxy_router
         self.providers = SubtitleProviderRegistry(proxy_router=proxy_router, transport=transport)
+        self._plot_tags_summary_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._plot_tags_lock = threading.Lock()
         self._seed_plot_tags()
 
     def _seed_plot_tags(self) -> None:
@@ -1035,6 +1042,8 @@ class SubtitlePlotService:
                     "ON CONFLICT(canonical_key, subtitle_sha256, prompt_ver) DO UPDATE SET status='no_plot', updated_at=excluded.updated_at",
                     (canonical_key, sha or "empty", PLOT_PROMPT_VER, "", "[]", now),
                 )
+            with self._plot_tags_lock:
+                self._plot_tags_summary_cache = None
             return {
                 "ok": True,
                 "canonical_key": canonical_key,
@@ -1205,6 +1214,8 @@ class SubtitlePlotService:
             list(parsed_data.get("ai_tags") or []) + list(parsed_data.get("candidate_tags") or []),
             canonical_key=canonical_key,
         )
+        with self._plot_tags_lock:
+            self._plot_tags_summary_cache = None
 
         return {
             "ok": True,
@@ -1544,7 +1555,10 @@ class SubtitlePlotService:
                             pass
 
         novelized = False
-        if len(by_idx) >= max(1, len(pages) // 2):
+        if pages and all(
+            _clean_novel_prose(str(by_idx.get(int(p["idx"]), {}).get("narration") or ""))
+            for p in pages
+        ):
             for p in pages:
                 pidx = int(p["idx"])
                 hit = by_idx.get(pidx)
@@ -1600,7 +1614,34 @@ class SubtitlePlotService:
                     (canonical_key, store_style),
                 ).fetchone()
             if row:
-                cached_pages = json.loads(row["pages_json"] or "[]")
+                try:
+                    cached_pages = json.loads(row["pages_json"] or "[]")
+                except ValueError:
+                    cached_pages = []
+                llm_ready = self.llm.is_configured("story")
+                poisoned = (
+                    not isinstance(cached_pages, list)
+                    or not cached_pages
+                    or not all(isinstance(p, dict) for p in cached_pages)
+                    or (cached_pages[0].get("_novelized") is False and (llm_ready or not cached_pages[0].get("_offline_fallback")))
+                )
+                if not poisoned and llm_ready and len(cached_pages) >= 2 and "_novelized" not in cached_pages[0]:
+                    texts = [str(p.get("narration") or "").strip() for p in cached_pages]
+                    if sum(map(len, texts)) <= 45 * len(texts):
+                        chapters = (self.get_chapters(canonical_key) or {}).get("chapters") or []
+                        details = {str(ch.get("idx") or i): str(ch.get("detail") or "").strip()
+                                   for i, ch in enumerate(chapters, 1)}
+                        poisoned = all(
+                            text == details.get(str(p.get("chapter_idx") or p.get("idx") or i))
+                            for i, (p, text) in enumerate(zip(cached_pages, texts), 1)
+                        )
+                if poisoned:
+                    with self.db.user_db() as uconn:
+                        uconn.execute(
+                            "DELETE FROM story_scripts WHERE canonical_key=? AND style=? AND pages_json IS ?",
+                            (canonical_key, store_style, row["pages_json"]),
+                        )
+            if row and not poisoned:
                 avail = self._list_cached_story_styles(canonical_key)
                 st_title = ""
                 epigraph = ""
@@ -1609,6 +1650,7 @@ class SubtitlePlotService:
                     epigraph = str(cached_pages[0].get("_epigraph") or cached_pages[0].get("epigraph") or "")
                 if not st_title:
                     st_title = _fallback_story_title(meta_info, "", cached_pages)
+                cached_is_novel = cached_pages[0].get("_novelized") is not False if cached_pages else True
                 return {
                     "ok": True,
                     "canonical_key": canonical_key,
@@ -1617,7 +1659,7 @@ class SubtitlePlotService:
                     "epigraph": epigraph,
                     "word_count": _story_word_count(cached_pages),
                     "cached": True,
-                    "novelized": True,
+                    "novelized": cached_is_novel,
                     "available_styles": avail,
                     "pages": cached_pages,
                     "updated_at": row["updated_at"],
@@ -1638,6 +1680,7 @@ class SubtitlePlotService:
         epigraph = ""
         pages: list[dict[str, Any]] = []
         novelized = False
+        llm_error = ""
 
         if self.llm.is_configured("story"):
             try:
@@ -1753,7 +1796,10 @@ class SubtitlePlotService:
                                     by_idx[int(item["idx"])] = item
                                 except (TypeError, ValueError):
                                     pass
-                    if len(by_idx) >= max(1, len(pages) // 2):
+                    if pages and all(
+                        _clean_novel_prose(str(by_idx.get(int(p["idx"]), {}).get("narration") or ""))
+                        for p in pages
+                    ):
                         for p in pages:
                             pidx = int(p["idx"])
                             hit = by_idx.get(pidx)
@@ -1794,10 +1840,13 @@ class SubtitlePlotService:
                     "fuse_tripped": True,
                     "detail": str(exc),
                 }
-            except Exception:
+            except Exception as exc:
+                llm_error = str(exc).strip() or STORY_FALLBACK_WARNING
                 pages = []
+                novelized = False
 
         if not pages:
+            novelized = False
             for idx, ch in enumerate(chapters, 1):
                 s_ms = int(ch.get("start_ms") or 0)
                 e_ms = int(ch.get("end_ms") or (s_ms + 180000))
@@ -1827,12 +1876,25 @@ class SubtitlePlotService:
                 pages[0]["_prompt_ver"] = ULTIMATE_STORY_PROMPT_VER
 
         now = utc_now_iso()
-        with self.db.user_db() as uconn:
-            uconn.execute(
-                "INSERT INTO story_scripts(canonical_key, style, pages_json, updated_at) VALUES(?,?,?,?) "
-                "ON CONFLICT(canonical_key, style) DO UPDATE SET pages_json=excluded.pages_json, updated_at=excluded.updated_at",
-                (canonical_key, store_style, json.dumps(pages, ensure_ascii=False), now),
-            )
+        llm_was_configured = self.llm.is_configured("story")
+        if novelized is True:
+            pages[0]["_novelized"] = True
+            with self.db.user_db() as uconn:
+                uconn.execute(
+                    "INSERT INTO story_scripts(canonical_key, style, pages_json, updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(canonical_key, style) DO UPDATE SET pages_json=excluded.pages_json, updated_at=excluded.updated_at",
+                    (canonical_key, store_style, json.dumps(pages, ensure_ascii=False), now),
+                )
+        elif not llm_was_configured and pages:
+            # Offline mode (no LLM configured): cache deterministic fallback and auto-evict once LLM is configured
+            pages[0]["_novelized"] = False
+            pages[0]["_offline_fallback"] = True
+            with self.db.user_db() as uconn:
+                uconn.execute(
+                    "INSERT INTO story_scripts(canonical_key, style, pages_json, updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(canonical_key, style) DO UPDATE SET pages_json=excluded.pages_json, updated_at=excluded.updated_at",
+                    (canonical_key, store_style, json.dumps(pages, ensure_ascii=False), now),
+                )
         avail = self._list_cached_story_styles(canonical_key)
         return {
             "ok": True,
@@ -1843,6 +1905,7 @@ class SubtitlePlotService:
             "word_count": _story_word_count(pages),
             "cached": False,
             "novelized": novelized,
+            **({} if novelized else {"warning": llm_error or STORY_FALLBACK_WARNING}),
             "available_styles": avail,
             "pages": pages,
             "updated_at": now,
@@ -1857,7 +1920,7 @@ class SubtitlePlotService:
     def _item_meta(self, canonical_key: str) -> dict[str, Any]:
         with self.db.catalog_db() as cconn:
             row = cconn.execute(
-                "SELECT id, canonical_key, number, title, runtime_sec FROM catalog_items WHERE canonical_key = ?",
+                "SELECT id, canonical_key, number, title, runtime_sec, content_type FROM catalog_items WHERE canonical_key = ?",
                 (canonical_key,),
             ).fetchone()
         return dict(row) if row else {"id": 0, "canonical_key": canonical_key, "number": canonical_key, "title": "", "runtime_sec": 0}
@@ -1939,12 +2002,30 @@ class SubtitlePlotService:
         query: str = "",
         canonical_key: str = "",
         provider_ids: list[str] | None = None,
+        sources: list[str] | None = None,
     ) -> dict[str, Any]:
         meta = self._item_meta(canonical_key) if canonical_key else {"number": query, "title": ""}
         q = (query or "").strip() or str(meta.get("number") or "")
-        provs = [p for p in self.providers.all() if not provider_ids or p.provider_id in provider_ids]
+        ct = catalog_content_type(meta.get("content_type"))
+        if ct in NATIVE_CN_TYPES:
+            return {"q": q, "items": [], "total": 0, "errors": [], "providers": [],
+                    "note": "国产/自拍/漫剧作品通常为原生中文，无需从外语字幕源补字"}
+        provider_ids = sources if sources is not None else provider_ids
+        hint = ""
+        if ct in ("anime", "western") and not provider_ids:
+            provider_ids = ["xunlei", "subtitlecat"]
+            title = query.strip() or str(meta.get("title") or q)
+            clean = re.sub(
+                r"\[[^\]]*\]|【[^】]*】|\([^)]*(?:\d{3,4}p|[xh].?26[45]|hevc|av1|blu-?ray|web-?dl|4k)[^)]*\)",
+                " ", title, flags=re.I,
+            )
+            q = " ".join(clean.split()) or q
+            hint = ("里番" if ct == "anime" else "欧美") + "字幕已自动过滤 JAV 专属源，优先检索迅雷/SubtitleCat；也可直接拖拽字幕组外挂 .ass/.srt 上传"
+        provs = [p for p in self.providers.all() if (
+            p.provider_id in provider_ids if provider_ids else p.enabled_by_default
+        )]
         if not q:
-            return {"q": "", "items": [], "total": 0, "errors": [], "providers": [p.provider_id for p in provs]}
+            return {"q": "", "items": [], "total": 0, "errors": [], "providers": [p.provider_id for p in provs], "hint": hint}
         items: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
         for prov in provs:
@@ -1966,13 +2047,14 @@ class SubtitlePlotService:
             "total": len(items),
             "errors": errors,
             "providers": [p.provider_id for p in provs],
+            **({"hint": hint} if hint else {}),
         }
 
     def score_candidates(self, candidates: list[dict[str, Any]], *, canonical_key: str = "") -> dict[str, Any]:
-        """Full content scoring (1:1 legacy parity: 0.4 * meta + 0.6 * content, parallel top-8)."""
+        """Full content scoring (1:1 legacy parity: 0.4 * meta + 0.6 * content, parallel top-14)."""
         meta = self._item_meta(canonical_key) if canonical_key else {"number": "", "title": "", "runtime_sec": 0}
         film_sec = float(meta.get("runtime_sec") or 0)
-        cands = [c for c in (candidates or [])[:8] if isinstance(c, dict) and c.get("ref")]
+        cands = [c for c in (candidates or [])[:14] if isinstance(c, dict) and c.get("ref")]
 
         def _eval_one(cand: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
             ref_tok = str(cand.get("ref") or "")
@@ -2025,7 +2107,25 @@ class SubtitlePlotService:
                 for rk, rv in pool.map(_eval_one, cands):
                     if rv is not None:
                         scores[rk] = rv
-        return {"ok": True, "scores": scores}
+        items = []
+        for cand in candidates or []:
+            if not isinstance(cand, dict):
+                continue
+            ref = str(cand.get("ref") or "")
+            result = scores.get(ref)
+            if result is None:
+                pre_score = cand.get("score", cand.get("meta", cand.get("match_confidence", 0)))
+                score = min(82, int(pre_score or 0))
+                reasons = list(cand.get("reasons") or [])
+                if META_ONLY_REASON not in reasons:
+                    reasons.append(META_ONLY_REASON)
+                result = {"score": score, "meta": score, "score_kind": "meta", "reasons": reasons}
+                if ref:
+                    scores[ref] = result
+            items.append({**cand, **result})
+        items.sort(key=lambda x: (0 if x.get("score_kind") == "full" else 1,
+                                  -int(x.get("score") or 0), -float(x.get("match_confidence") or 0)))
+        return {"ok": True, "scores": {x["ref"]: scores[x["ref"]] for x in items if x.get("ref")}, "items": items}
 
     def _try_write_local_sidecar(
         self,
@@ -2324,6 +2424,7 @@ class SubtitlePlotService:
                         (lim,),
                     ).fetchall()
         items = []
+        seen_disp: dict[tuple[str, str], int] = {}
         for r in rows:
             fn = str(r["filename"])
             p = self.subtitles_dir / fn
@@ -2338,7 +2439,7 @@ class SubtitlePlotService:
                 sample = " / ".join(c.text for c in cues[:2])[:120]
             sid = Path(fn).stem if re.match(r"^[0-9a-f]{24}$", Path(fn).stem) else ""
             disp_name = self._resolve_display_name(str(r["canonical_key"]), sid, fn) if sid else fn
-            items.append({
+            entry = {
                 "canonical_key": str(r["canonical_key"]),
                 "filename": fn,
                 "display_name": disp_name,
@@ -2352,10 +2453,19 @@ class SubtitlePlotService:
                 "encoding": enc,
                 "subtitle_id": sid,
                 "subtitle_ids": [sid] if sid else [],
-            })
+            }
+            dkey = (entry["canonical_key"], disp_name.lower())
+            if dkey in seen_disp:
+                prev_idx = seen_disp[dkey]
+                prev = items[prev_idx]
+                if (entry["exists"], entry["cues"]) > (prev["exists"], prev["cues"]):
+                    items[prev_idx] = entry
+                continue
+            seen_disp[dkey] = len(items)
+            items.append(entry)
         return {
             "canonical_key": ck_clean,
-            "total": total_owned,
+            "total": len(items) if ck_clean else total_owned,
             "items": items,
             "dirs": 1,
             "hint": "所有在线保存的字幕均托管于独立目录，绝不改动原盘。",
@@ -2392,14 +2502,15 @@ class SubtitlePlotService:
                 rows = uconn.execute("SELECT * FROM subtitle_version ORDER BY id DESC LIMIT 200").fetchall()
         return {"items": [dict(r) for r in rows]}
 
-    def health_scan(self, *, limit: int = 500, offset: int = 0, q: str = "", status: str = "") -> dict[str, Any]:
+    def health_scan(self, *, limit: int = 500, offset: int = 0, q: str = "", status: str = "",
+                    content_type: str = "") -> dict[str, Any]:
         lim = max(1, min(2000, int(limit or 500)))
         off = max(0, int(offset or 0))
         q_low = str(q or "").strip().lower()
         st_filter = str(status or "").strip().lower()
         with self.db.catalog_db() as cconn:
             all_rows = cconn.execute(
-                "SELECT id, canonical_key, number, title FROM catalog_items ORDER BY id DESC"
+                "SELECT id, canonical_key, number, title, content_type FROM catalog_items ORDER BY id DESC"
             ).fetchall()
             sub_by_item: dict[int, bool] = {}
             for s in cconn.execute("SELECT item_id, has_external_sub, version_tags_json FROM catalog_sources"):
@@ -2408,19 +2519,29 @@ class SubtitlePlotService:
                     sub_by_item[iid] = True
         with self.db.user_db() as uconn:
             owned_cks = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM subtitle_owned")}
+            item_sub_cks = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM subtitle_item")}
+            analyzed_ch_cks = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM media_chapters WHERE status='ok'")}
             q_states = {str(r["canonical_key"]): str(r["state"]) for r in uconn.execute("SELECT canonical_key, state FROM subtitle_queue")}
 
         total = len(all_rows)
-        counts = {"ok": 0, "none": 0, "foreign": 0}
+        ct_filter = content_type.strip().lower()
+        by_ct = {k: {"total": 0, "with_sub": 0, "missing": 0} for k in ("jav", "anime", "western", "native_cn")}
+        counts = {"ok": 0, "none": 0, "foreign": 0, "native_cn": 0}
         matched: list[dict[str, Any]] = []
         now = utc_now_iso()
         for r in all_rows:
             ck = str(r["canonical_key"])
             iid = int(r["id"])
-            has_cn = ck in owned_cks or sub_by_item.get(iid, False)
-            st = "ok" if has_cn else "none"
-            counts[st] = counts.get(st, 0) + 1
-            if st_filter and st != st_filter:
+            ct = catalog_content_type(r["content_type"])
+            group = "native_cn" if ct in NATIVE_CN_TYPES else ("jav" if ct in ("jav", "fc2", "") else ct)
+            has_cn = ck in owned_cks or ck in item_sub_cks or sub_by_item.get(iid, False) or ck in analyzed_ch_cks
+            st = "ok" if has_cn else ("native_cn" if ct in NATIVE_CN_TYPES else "none")
+            counts[st] += 1
+            if group in by_ct:
+                by_ct[group]["total"] += 1
+                by_ct[group]["with_sub"] += int(has_cn)
+                by_ct[group]["missing"] += int(st == "none")
+            if ct_filter not in ("", "all", group) or (st_filter and st != st_filter):
                 continue
             num_s = str(r["number"] or ck)
             title_s = str(r["title"] or "")
@@ -2433,7 +2554,8 @@ class SubtitlePlotService:
                 "title": title_s,
                 "status": st,
                 "langs": ["chs"] if has_cn else [],
-                "detail": "已有中文字幕" if has_cn else "缺少外挂/缓存中文字幕",
+                "content_type": ct,
+                "detail": {"ok": "已有中文字幕", "native_cn": "原生中文/无须外挂字幕", "none": "缺少外挂/缓存中文字幕"}[st],
                 "checked_at": now,
                 "queue_state": q_states.get(ck, ""),
             })
@@ -2442,6 +2564,8 @@ class SubtitlePlotService:
             "total": total,
             "with_sub": counts["ok"],
             "missing": counts["none"],
+            "native_cn": counts["native_cn"],
+            "by_content_type": by_ct,
             "matched_total": len(matched),
             "items": page_items,
             "meta": {
@@ -2460,7 +2584,7 @@ class SubtitlePlotService:
                 "scan_rescanned": 0,
             },
             "started": False,
-            "states": ["ok", "none", "foreign"],
+            "states": ["ok", "none", "foreign", "native_cn"],
             "hint": "可勾选缺字幕影片加入队列，由在线字幕源批量搜索补全。",
         }
 
@@ -2579,10 +2703,11 @@ class SubtitlePlotService:
                     break
                 try:
                     # Staged priority: Chinese providers first, auto-fallback to avsubtitles (JP) only if no CN hit!
-                    primary_ids = [p.provider_id for p in self.providers.all() if p.provider_id != "avsubtitles"]
-                    sr = self.search_online(canonical_key=ck, provider_ids=primary_ids)
+                    foreign_title = catalog_content_type(self._item_meta(ck).get("content_type")) in ("anime", "western")
+                    primary_ids = [p.provider_id for p in self.providers.all() if p.provider_id not in ("avsubtitles", "subtitlecat")]
+                    sr = self.search_online(canonical_key=ck, provider_ids=None if foreign_title else primary_ids)
                     best = next((c for c in sr["items"] if int(c["score"]) >= min_score), None)
-                    if not best and self.providers.get("avsubtitles") is not None:
+                    if not best and not foreign_title and self.providers.get("avsubtitles") is not None:
                         sr_jp = self.search_online(canonical_key=ck, provider_ids=["avsubtitles"])
                         best = next((c for c in sr_jp["items"] if int(c["score"]) >= min_score), None)
                     if best:
@@ -2813,40 +2938,36 @@ class SubtitlePlotService:
     # ==================================================================
 
     def list_plot_tags_summary(self, *, limit: int = 80) -> dict[str, Any]:
-        """Aggregate controlled plot tags across all analyzed chapters (P0-9)."""
-        counts: dict[str, int] = {}
-        films_by_tag: dict[str, set[str]] = {}
-        with self.db.user_db() as uconn:
-            rows = uconn.execute(
-                "SELECT canonical_key, chapters_json FROM media_chapters WHERE status = 'ok'"
-            ).fetchall()
-            mpt_rows = uconn.execute("SELECT canonical_key, tag_name FROM media_plot_tags").fetchall()
-            tag_meta = {
-                str(r["name"]): {"status": str(r["status"]), "count": int(r["hit_count"] or 0)}
-                for r in uconn.execute("SELECT name, status, hit_count FROM plot_tags").fetchall()
-            }
-        for r in rows:
-            ck = str(r["canonical_key"])
-            for ch in json.loads(r["chapters_json"] or "[]"):
-                for t in (ch.get("tags") or []):
-                    ts = str(t).strip()
-                    if ts:
-                        counts[ts] = counts.get(ts, 0) + 1
-                        films_by_tag.setdefault(ts, set()).add(ck)
-        for mr in mpt_rows:
-            ts = str(mr["tag_name"] or "").strip()
-            if ts:
-                counts[ts] = max(counts.get(ts, 0), 1)
-                films_by_tag.setdefault(ts, set()).add(str(mr["canonical_key"]))
-        items = [
-            {
-                "tag": t,
-                "status": (tag_meta.get(t) or {}).get("status", "seed"),
-                "scene_count": cnt,
-                "film_count": len(films_by_tag.get(t, set())),
-            }
-            for t, cnt in sorted(counts.items(), key=lambda x: (-x[1], x[0]))[: max(1, min(200, int(limit or 80)))]
-        ]
+        with self._plot_tags_lock:
+            cached = self._plot_tags_summary_cache
+            if not cached or time.monotonic() >= cached[0]:
+                with self.db.user_db() as uconn:
+                    rows = uconn.execute(
+                        "SELECT m.tag_name, m.film_cnt, m.scene_cnt, p.status, p.hit_count FROM "
+                        "(SELECT tag_name, COUNT(DISTINCT canonical_key) AS film_cnt, COUNT(*) AS scene_cnt "
+                        "FROM media_plot_tags GROUP BY tag_name) m LEFT JOIN plot_tags p ON p.name=m.tag_name"
+                    ).fetchall()
+                    summary = [
+                        {"tag": r["tag_name"], "status": r["status"] or "seed", "film_count": r["film_cnt"],
+                         "scene_count": max(r["hit_count"] or 0, r["scene_cnt"])}
+                        for r in rows if str(r["tag_name"] or "").strip()
+                    ]
+                    if not rows:
+                        statuses = dict(uconn.execute("SELECT name, status FROM plot_tags"))
+                        counts: dict[str, int] = {}
+                        films: dict[str, set[str]] = {}
+                        for ck, blob in uconn.execute("SELECT canonical_key, chapters_json FROM media_chapters WHERE status='ok'"):
+                            for chapter in json.loads(blob or "[]"):
+                                for tag in chapter.get("tags") or []:
+                                    tag = str(tag).strip()
+                                    if tag:
+                                        counts[tag] = counts.get(tag, 0) + 1
+                                        films.setdefault(tag, set()).add(ck)
+                        summary = [{"tag": t, "status": statuses.get(t, "seed"), "scene_count": n,
+                                    "film_count": len(films[t])} for t, n in counts.items()]
+                summary.sort(key=lambda x: (-x["scene_count"], x["tag"]))
+                cached = self._plot_tags_summary_cache = (time.monotonic() + 60, summary)
+            items = [dict(item) for item in cached[1][:max(1, min(200, int(limit or 80)))]]
         return {"ok": True, "items": items, "total": len(items)}
 
     def list_plot_tag_scenes(

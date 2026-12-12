@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { transport } from '@/adapters/transport';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -77,14 +78,12 @@ interface RecentPipelineJob {
   stage_results?: Record<string, Record<string, unknown>>;
 }
 
-interface LibraryMonitorEntry {
-  library_key: string;
-  name: string;
-  provider: string;
-  is_cloud_mount: boolean;
-  auto_scan_interval_sec: number;
-  last_scan_at: string;
-}
+type LibraryMonitorEntry = Pick<AveraLibrary,
+  'library_key' | 'name' | 'provider' | 'is_cloud_mount' | 'auto_scan_interval_sec' | 'last_scan_at'
+  | 'monitor_status' | 'last_error' | 'fix_hint' | 'last_check_at'> & {
+  cloud_watch_interval_sec?: number;
+  monitor_mode?: string;
+};
 
 const SOURCE_STATE_LABEL: Record<string, { text: string; dot: string; textCls: string }> = {
   healthy: { text: '正常', dot: 'bg-emerald-400', textCls: 'text-emerald-300' },
@@ -170,7 +169,7 @@ export const ScraperCenterPanel: React.FC<{
   const { data: pipeCfg, refetch: refetchPipeCfg } = useQuery({
     queryKey: ['v1-ingest-pipeline-cfg'],
     queryFn: fetchIngestPipelineConfig,
-    enabled: activeTab === 'automation',
+    enabled: activeTab === 'automation' || activeTab === 'timeline',
   });
   const { data: affixes = [], refetch: refetchAffix } = useQuery({
     queryKey: ['v1-affixes'],
@@ -211,12 +210,12 @@ export const ScraperCenterPanel: React.FC<{
   const [proxyTestMsg, setProxyTestMsg] = useState('');
   const [webhookLibKey, setWebhookLibKey] = useState('');
   const [notifySubpath, setNotifySubpath] = useState('');
-  const [notifyBusy, setNotifyBusy] = useState(false);
+  const [checkingKey, setCheckingKey] = useState('');
   const [fieldDrafts, setFieldDrafts] = useState<Record<string, string>>({});
   const [newAffix, setNewAffix] = useState('');
 
   useEffect(() => {
-    if (!webhookLibKey && libs.length > 0) {
+    if (libs.length && !libs.some(l => l.library_key === webhookLibKey)) {
       const cloudFirst = libs.find((l) => l.is_cloud_mount) || libs[0];
       setWebhookLibKey(cloudFirst.library_key);
     }
@@ -326,10 +325,28 @@ export const ScraperCenterPanel: React.FC<{
     }
   };
 
-  const webhookOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://你的NAS地址:8780';
   const webhookUrl = webhookLibKey
-    ? `${webhookOrigin}/api/v1/libraries/${encodeURIComponent(webhookLibKey)}/notify${notifySubpath.trim() ? `?subpath=${encodeURIComponent(notifySubpath.trim())}` : ''}`
+    ? new URL(transport.buildApiUrl(`/api/v1/libraries/${encodeURIComponent(webhookLibKey)}/notify`), window.location.href).href
     : '';
+  const monitors = new Map<string, LibraryMonitorEntry>(libs.map(lib => [lib.library_key, lib]));
+  for (const entry of libMonitors) {
+    monitors.set(entry.library_key, { ...monitors.get(entry.library_key), ...entry });
+  }
+
+  const checkLibrary = async (key: string, subpath = '') => {
+    setCheckingKey(key);
+    try {
+      const result = await notifyLibrarySubpath(key, subpath);
+      if (result.ok === false) throw new Error(String(result.error || result.note || '请检查目录是否在线'));
+      pushToast(`已检查 ${result.scanned ?? 0} 个文件，${result.enqueued ?? 0} 部进入处理队列`, 'accent');
+    } catch (err) {
+      pushToast(err instanceof Error && /[\u4e00-\u9fff]/.test(err.message)
+        ? err.message : '检查失败，请确认目录已挂载且服务有读取权限', 'danger');
+    } finally {
+      await refetchPipe();
+      setCheckingKey('');
+    }
+  };
 
   return (
     <section className="glass-card p-5 space-y-4">
@@ -346,20 +363,6 @@ export const ScraperCenterPanel: React.FC<{
               {failedN > 0 ? ` · 失败 ${failedN}` : ''}
             </span>
           </div>
-          {/* 各盘监控状态极简胶囊 */}
-          {libMonitors.length > 0 ? (
-            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--text-faint)]">
-              <span className="inline-flex items-center gap-1 text-emerald-300/90">
-                <HardDrive className="w-3 h-3" />
-                本地盘每 {Math.max(1, Math.round((pipeCfg?.auto_scan_interval_sec ?? 600) / 60))} 分钟自动差量巡检（{libMonitors.filter((m) => !m.is_cloud_mount).length} 个）
-              </span>
-              <span>·</span>
-              <span className="inline-flex items-center gap-1 text-sky-300/90">
-                <Cloud className="w-3 h-3" />
-                网盘已防风控隔离，仅事件通知或手动触发（{libMonitors.filter((m) => m.is_cloud_mount).length} 个）
-              </span>
-            </div>
-          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -449,6 +452,88 @@ export const ScraperCenterPanel: React.FC<{
           ) : null}
         </div>
       ) : null}
+
+      {(activeTab === 'timeline' || activeTab === 'automation') && (
+        <section className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] text-xs">
+          <h3 className="font-semibold text-sm">自动监控与目录健康</h3>
+          {!monitors.size && (
+            <GlassCapsule size="sm" className="mt-3" onClick={() => navigate('/admin?tab=libraries')}>前往添加片源</GlassCapsule>
+          )}
+          <div className="divide-y divide-[var(--stroke)]">
+            {Array.from(monitors.values()).map(lib => {
+              const cloud = Boolean(lib.is_cloud_mount || lib.monitor_mode === 'cloud_low_qps' || lib.provider === 'strm');
+              const Icon = cloud ? Cloud : HardDrive;
+              const status = lib.monitor_status;
+              const problem = status === 'offline' || status === 'error';
+              const paused = status === 'paused' || status === 'disabled' || (!cloud && pipeCfg?.auto_scan_enabled === false);
+              const healthy = ['ok', 'healthy', 'normal', 'monitoring', 'online', 'active'].includes(status || '');
+              const [label, color] = status === 'offline' ? ['目录离线', 'bg-amber-400/10 text-amber-300']
+                : status === 'error' ? ['监控异常', 'bg-rose-400/10 text-rose-300']
+                : paused ? ['已暂停', 'bg-white/5 text-[var(--text-dim)]']
+                : healthy ? ['正常监控中', 'bg-emerald-400/10 text-emerald-300']
+                : ['待确认', 'bg-white/5 text-[var(--text-dim)]'];
+              const interval = cloud ? lib.cloud_watch_interval_sec ?? 1800
+                : lib.auto_scan_interval_sec ?? pipeCfg?.auto_scan_interval_sec ?? 600;
+              const minutes = Math.max(1, Math.round(interval / 60));
+              const busy = checkingKey === lib.library_key;
+              return (
+                <div key={lib.library_key} className="py-3 space-y-2">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <Icon className="w-4 h-4 text-[var(--ink)]" />
+                    <strong className="break-all">{lib.name}</strong>
+                    <span className="rounded-full px-2 py-1 bg-white/5 text-[var(--text-dim)]">
+                      {lib.monitor_mode === 'remote_api' ? '远程媒体库' : interval <= 0 ? '仅手动或通知触发' : cloud
+                        ? `网盘低风控守护 · 每${minutes}分仅检顶层变动` : `本地实时增量 · 每${minutes}分`}
+                    </span>
+                    <span className={`rounded-full px-2 py-1 ${color}`}>{label}</span>
+                    <span className="text-[var(--text-faint)] tabular-nums">上次巡检 {fmtShortTime(lib.last_check_at || lib.last_scan_at || '')}</span>
+                    <GlassCapsule size="sm" className="ml-auto" disabled={!!checkingKey}
+                      onClick={() => void checkLibrary(lib.library_key)}>{busy ? '检查中…' : '立即检查新片'}</GlassCapsule>
+                  </div>
+                  {problem && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/5 px-3 py-2">
+                      <div className="space-y-1 break-all">
+                        <p>{lib.last_error && !/\?{3}/.test(lib.last_error) ? lib.last_error : '暂时无法读取目录'}</p>
+                        <p className="text-[var(--text-dim)]">{lib.fix_hint && !/\?{3}/.test(lib.fix_hint) ? lib.fix_hint : '请检查挂载与目录读取权限后重试'}</p>
+                      </div>
+                      <GlassCapsule size="sm" disabled={!!checkingKey} onClick={() => void checkLibrary(lib.library_key, '')}>
+                        <RefreshCw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} /> 立即重试检测
+                      </GlassCapsule>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {libs.length > 0 && (
+            <details className="border-t border-[var(--stroke)] pt-3 text-[var(--text-dim)] space-y-3">
+              <summary className="cursor-pointer">高级联动：下载器 / CloudDrive2 秒级推送通知（可选）</summary>
+              <div className="flex flex-wrap gap-2">
+                <select aria-label="通知媒体库" value={webhookLibKey} onChange={e => { setWebhookLibKey(e.target.value); setNotifySubpath(''); }}
+                  className="rounded-xl bg-[var(--card)] border border-[var(--stroke)] px-3 py-2">
+                  {libs.map(l => <option key={l.library_key} value={l.library_key}>{l.name}</option>)}
+                </select>
+                <input value={notifySubpath} onChange={e => setNotifySubpath(e.target.value)}
+                  placeholder="相对子目录，如 DONE" className="flex-1 min-w-40 px-3 py-2 rounded-xl bg-white/5 border border-[var(--stroke)]" />
+                <GlassCapsule size="sm" disabled={!webhookLibKey || !!checkingKey || !notifySubpath.trim()}
+                  onClick={() => void checkLibrary(webhookLibKey, notifySubpath)}>只扫这个子目录</GlassCapsule>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <code className="break-all">POST {webhookUrl}</code>
+                <GlassCapsule size="sm" disabled={!webhookUrl} onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(webhookUrl);
+                    pushToast('已复制通知地址', 'accent');
+                  } catch {
+                    pushToast('浏览器无法复制，请选中通知地址手动复制', 'info');
+                  }
+                }}><ClipboardCopy className="w-3.5 h-3.5" />复制通知地址</GlassCapsule>
+              </div>
+              <p>使用已授权的下载器发送 JSON 请求，指定子目录可填写 <code>{JSON.stringify({ subpath: notifySubpath.trim() || 'DONE' })}</code></p>
+            </details>
+          )}
+        </section>
+      )}
 
       {/* ==================== 面板 1：透明入库流水线（彻底解决“到底扫到没/刮到没”黑盒） ==================== */}
       {activeTab === 'timeline' ? (
@@ -925,7 +1010,7 @@ export const ScraperCenterPanel: React.FC<{
 
               <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-white/[0.03] border border-[var(--stroke)]">
                 <div className="text-[11px] text-[var(--text-dim)]">
-                  本地盘后台自动增量巡检（按目录修改时间差量比对，几乎零磁盘开销；网盘自动跳过防风控）
+                  本地盘按目录修改时间自动检查新增影片
                 </div>
                 <GlassCapsule
                   size="sm"
@@ -941,72 +1026,6 @@ export const ScraperCenterPanel: React.FC<{
                 </GlassCapsule>
               </div>
 
-              {/* 网盘三层监控：定向子目录实时通知 Webhook + 一键指定子目录快扫 */}
-              <div className="p-4 rounded-2xl bg-sky-500/[0.06] border border-sky-400/25 space-y-3">
-                <div className="flex items-center gap-2 font-semibold text-white">
-                  <Webhook className="w-4 h-4 text-sky-300" /> 网盘零风控实时入库（定向子目录通知 / 秒级快扫）
-                </div>
-                <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">
-                  网盘绝不轮询全盘以防 115 / 阿里 / CD2 风控。你可让 CloudDrive2、OpenList、MoviePilot 或下载器在转存完新片后调用下方地址，<strong>只精准扫那 1 个新子目录</strong>；也可直接填子目录点「只扫这个子目录」秒级入库。
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                  <select
-                    value={webhookLibKey}
-                    onChange={(e) => setWebhookLibKey(e.target.value)}
-                    className="px-3 py-1.5 rounded-xl bg-black/40 border border-[var(--stroke)] text-white"
-                  >
-                    {libs.map((l) => (
-                      <option key={l.library_key} value={l.library_key} className="bg-[#16131c]">
-                        {l.is_cloud_mount ? '☁️ ' : '💾 '}{l.name} ({l.root_path})
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    value={notifySubpath}
-                    onChange={(e) => setNotifySubpath(e.target.value)}
-                    placeholder="可选：指定相对子目录（如 DONE 或 2026-12）"
-                    className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-                  />
-                  <div className="flex items-center gap-2">
-                    <PrimaryCta
-                      size="sm"
-                      disabled={!webhookLibKey || notifyBusy}
-                      onClick={async () => {
-                        setNotifyBusy(true);
-                        try {
-                          const r = await notifyLibrarySubpath(webhookLibKey, notifySubpath);
-                          pushToast(
-                            `定向快扫完成：扫描 ${String(r.scanned ?? 0)} 个文件，新入库 ${String(r.enqueued ?? 0)} 部`,
-                            'accent',
-                          );
-                          await refetchPipe();
-                        } catch (e) {
-                          pushToast(e instanceof Error ? e.message : '定向快扫失败', 'danger');
-                        } finally {
-                          setNotifyBusy(false);
-                        }
-                      }}
-                    >
-                      <Zap className="w-3.5 h-3.5" /> {notifyBusy ? '扫描中…' : '只扫这个子目录'}
-                    </PrimaryCta>
-                    <GlassCapsule
-                      size="sm"
-                      onClick={() => {
-                        if (!webhookUrl) return;
-                        void navigator.clipboard.writeText(`curl -X POST -H "Authorization: Bearer <你的令牌>" "${webhookUrl}"`);
-                        pushToast('已复制 Webhook 通知命令（含认证头占位）', 'accent');
-                      }}
-                    >
-                      <ClipboardCopy className="w-3.5 h-3.5" /> 复制通知命令
-                    </GlassCapsule>
-                  </div>
-                </div>
-                {webhookUrl ? (
-                  <div className="px-3 py-1.5 rounded-lg bg-black/40 font-mono text-[10px] text-sky-200/90 truncate">
-                    POST {webhookUrl}
-                  </div>
-                ) : null}
-              </div>
             </div>
           ) : null}
 

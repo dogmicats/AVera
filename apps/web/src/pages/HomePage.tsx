@@ -30,7 +30,7 @@ import { useApp } from '@/state/appStore';
 
 export const HomePage: React.FC = () => {
   const navigate = useNavigate();
-  const { cardTitleFields, cloudPrefs, authUser } = useApp();
+  const { cloudPrefs, authUser, pushToast } = useApp();
   const [heroIdx, setHeroIdx] = useState(0);
   const [deckTab, setDeckTab] = useState<'recommend' | 'plot'>('recommend');
   const [reasonsOpen, setReasonsOpen] = useState(false);
@@ -76,6 +76,13 @@ export const HomePage: React.FC = () => {
   const heroes = home?.hero?.length ? home.hero : home?.banners ?? [];
   const activeHero = heroes[heroIdx % Math.max(1, heroes.length)];
 
+  const artwork = transport.resolveMediaUrl(activeHero?.fanart || activeHero?.poster);
+  const heroMeta = [activeHero?.studio, (activeHero?.release_date || activeHero?.release)?.slice(0, 4)].filter(Boolean);
+  const emptySetup = home && (home.is_empty_setup || (
+    !home.libraries?.length && !home.content_categories?.length && !heroes.length && !home.latest?.length
+    && !home.continue?.length && !home.recommend?.length && !home.rows?.some(row => row.items.length)
+  ));
+
   useEffect(() => {
     if (heroes.length <= 1) return;
     const id = window.setInterval(() => {
@@ -85,9 +92,13 @@ export const HomePage: React.FC = () => {
   }, [heroes.length]);
 
   const handleRefreshHero = async () => {
-    await fetchHome(true);
-    await refetch();
-    setHeroIdx(0);
+    try {
+      await fetchHome(true);
+      await refetch();
+      setHeroIdx(0);
+    } catch {
+      pushToast('暂时无法更换推荐，请稍后再试', 'danger');
+    }
   };
 
   if (isLoading && !home) {
@@ -105,21 +116,19 @@ export const HomePage: React.FC = () => {
 
   const sections: Record<string, React.ReactNode> = {
     hero: activeHero ? (
-      <section className="relative rounded-3xl overflow-hidden border border-[var(--stroke)] min-h-[400px] md:min-h-[480px] lg:min-h-[520px] flex items-end shadow-[0_24px_64px_rgba(0,0,0,0.55)]">
+      <section className="min-h-[340px] md:min-h-[380px] lg:min-h-[420px] rounded-3xl overflow-hidden border border-[var(--stroke)] relative bg-[#0B0B0F] flex items-center">
+        <img src={artwork} alt="" className="absolute inset-0 w-full h-full object-cover opacity-35 blur-2xl scale-110" />
+        <div className="absolute inset-0 opacity-30 pointer-events-none" style={{
+          background: `radial-gradient(ellipse at 32% 85%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 64%)`,
+        }} />
         <img
           key={activeHero.id}
-          src={transport.resolveMediaUrl(activeHero.fanart || activeHero.poster)}
-          alt={activeHero.title}
-          className="absolute inset-0 w-full h-full object-cover object-[50%_18%] transition-opacity duration-500"
+          src={artwork}
+          alt=""
+          className="absolute top-0 right-0 w-full md:w-[58%] md:top-1/2 md:-translate-y-1/2 aspect-video object-cover object-[50%_20%] [--fade:linear-gradient(to_bottom,black_58%,transparent_100%)] md:[--fade:linear-gradient(to_right,transparent_0%,black_24%,black_100%)]"
+          style={{ maskImage: 'var(--fade)', WebkitMaskImage: 'var(--fade)' }}
         />
-        <div className="absolute inset-0 bg-gradient-to-r from-[#0B0B0F]/95 via-[#0B0B0F]/62 to-transparent" />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/25 to-transparent" />
-        <div
-          className="absolute inset-0 opacity-30 mix-blend-screen pointer-events-none"
-          style={{
-            background: `radial-gradient(circle at 20% 80%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 55%)`,
-          }}
-        />
+        <div className="absolute inset-0 bg-gradient-to-t from-black/70 to-transparent md:bg-gradient-to-r md:from-black/65 md:via-black/25 md:to-transparent" />
         <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
           <GlassCapsule
             size="sm"
@@ -131,26 +140,26 @@ export const HomePage: React.FC = () => {
             随手翻到 · 换一批
           </GlassCapsule>
         </div>
-        <div className="relative z-10 p-6 md:p-10 max-w-2xl space-y-3.5">
+        <div className="relative max-w-xl md:w-[55%] p-5 pt-[42%] md:p-7 lg:p-9 space-y-3.5">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] tabular-nums">
+            {activeHero.number && <span className="px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] tabular-nums">
               {activeHero.number}
-            </span>
+            </span>}
             <MarkBadges
               marks={activeHero.marks}
               hasChapters={Boolean(activeHero.has_chapters)}
               isOffline={activeHero.is_online === false}
               size="sm"
             />
-            {activeHero.studio ? (
-              <span className="text-xs text-[var(--text-dim)]">{activeHero.studio}</span>
+            {heroMeta.length ? (
+              <span className="text-xs text-white/75">{heroMeta.join(' · ')}</span>
             ) : null}
           </div>
-          <h1 className="text-2xl md:text-4xl font-bold tracking-tight text-white leading-tight line-clamp-2 pill-shadow-text">
-            {activeHero.title}
+          <h1 className="text-2xl lg:text-3xl xl:text-4xl font-bold tracking-tight text-white leading-tight line-clamp-2 pill-shadow-text">
+            {formatDisplayTitle(activeHero, ['title'], true)}
           </h1>
           {activeHero.plot ? (
-            <p className="text-xs md:text-sm text-[var(--text-dim)] line-clamp-2 leading-relaxed max-w-xl">
+            <p className="text-xs md:text-sm text-white/75 line-clamp-2 leading-relaxed max-w-xl">
               {activeHero.plot}
             </p>
           ) : null}
@@ -210,9 +219,9 @@ export const HomePage: React.FC = () => {
                 key={item.id}
                 className="group glass-card overflow-hidden"
               >
-                <div
+                <button type="button" aria-label={`续播 ${item.title || item.number}`}
                   onClick={() => navigate(`/play/${item.id}?t=${Math.floor(item.position || 0)}`)}
-                  className="relative aspect-video bg-black/50 overflow-hidden cursor-pointer"
+                  className="block w-full relative aspect-video bg-black/50 overflow-hidden cursor-pointer"
                 >
                   <img
                     src={transport.resolveMediaUrl(item.fanart || item.poster)}
@@ -225,13 +234,12 @@ export const HomePage: React.FC = () => {
                       <Play className="w-5 h-5 fill-current" />
                     </span>
                   </div>
-                  <div className="absolute bottom-2.5 inset-x-3 flex items-center justify-between text-xs">
-                    <span className="font-bold text-white pill-shadow-text tabular-nums">{item.number}</span>
+                  <div className="absolute bottom-2.5 left-3 flex items-center text-xs">
                     <span className="px-2 py-0.5 rounded-full bg-black/65 text-[var(--ink)] text-[11px] font-medium tabular-nums">
                       续播 {formatTime(item.position || 0)}
                     </span>
                   </div>
-                  <div className="absolute inset-x-0 bottom-0 h-1 bg-white/15">
+                  <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/15">
                     <div
                       className="h-full"
                       style={{
@@ -240,23 +248,20 @@ export const HomePage: React.FC = () => {
                       }}
                     />
                   </div>
-                </div>
-                <div className="p-3 flex items-center justify-between gap-2">
+                </button>
+                <div className="px-3 py-2.5 space-y-1.5">
                   <button
                     type="button"
                     onClick={() => navigate(`/item/${item.id}`)}
                     title="进入影片详情页"
-                    className="text-[13px] font-medium text-white hover:text-[var(--ink)] line-clamp-1 text-left flex-1 cursor-pointer transition-colors"
+                    className="text-[13px] font-medium text-white hover:text-[var(--ink)] block w-full truncate text-left cursor-pointer transition-colors"
                   >
-                    {formatDisplayTitle(item, cardTitleFields)}
+                    {formatDisplayTitle(item, ['title'], true)}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => navigate(`/item/${item.id}`)}
-                    className="px-2.5 py-1 rounded-full text-[11px] bg-white/[0.08] hover:bg-white/[0.18] text-[var(--text-dim)] hover:text-white border border-[var(--stroke)] shrink-0 inline-flex items-center gap-1 cursor-pointer transition-colors"
-                  >
-                    <Info className="w-3 h-3" /> 详情
-                  </button>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="truncate text-xs text-[var(--text-dim)] tabular-nums">{item.number}</span>
+                    <GlassCapsule size="sm" onClick={() => navigate(`/item/${item.id}`)}>详情</GlassCapsule>
+                  </div>
                 </div>
               </div>
             );
@@ -608,13 +613,6 @@ export const HomePage: React.FC = () => {
     );
   }
 
-  const hasAnyHomeContent =
-    Boolean(activeHero) ||
-    (home?.continue?.length ?? 0) > 0 ||
-    (home?.libraries?.length ?? 0) > 0 ||
-    (home?.recommend?.length ?? 0) > 0 ||
-    (home?.rows?.length ?? 0) > 0;
-
   return (
     <div className="relative space-y-10 pb-8">
       {/* Dynamic Ambient Glass 随当前 Hero 主色 450ms 平滑着色 */}
@@ -623,26 +621,33 @@ export const HomePage: React.FC = () => {
         secondary={activeHero?.palette?.secondary}
       />
 
-      {!isLoading && !hasAnyHomeContent ? (
-        <EmptyGlassState
-          title="片库还没有内容"
-          desc={
-            authUser?.role === 'admin'
-              ? '前往管理工作台接入本地/网盘片库，或一键从旧版 Amane 无痛搬家，首页将自动生成推荐与横幅'
-              : '请联系管理员为当前账号分配可见片库，或等待片库扫描完成'
-          }
-          action={
-            authUser?.role === 'admin' ? (
-              <PrimaryCta size="sm" onClick={() => navigate('/admin?tab=library')}>
-                前往接入片库
-              </PrimaryCta>
-            ) : (
-              <GlassCapsule size="sm" onClick={() => void refetch()}>
-                刷新首页
-              </GlassCapsule>
-            )
-          }
-        />
+      {emptySetup ? (
+        <section className="glass-card p-6 md:p-10 space-y-7">
+          <h1 className="text-xl md:text-3xl font-bold tracking-tight">欢迎来到 AVera · 三步开启私人影音库</h1>
+          <ol className="grid md:grid-cols-3 gap-6">
+            {([
+              [FolderOpen, '接入影片文件夹或无痛搬家', '在管理 → 片源与媒体库添加本地或网盘文件夹，也可从旧版 Amane、Emby 或 Jvedio 只读导入。'],
+              [Wand2, '连接 AI（可选）', '在管理 → AI 与模型配置 DeepSeek、Gemini 等模型，解锁剧情拆解与视觉小说。'],
+              [Sparkles, '开启体验', '影片入库后，自动生成片库大类、每日推荐与专属动态氛围光。'],
+            ] as const).map(([Icon, title, desc], index) => (
+              <li key={index} className="space-y-2">
+                <div className="flex items-center gap-2 text-[var(--ink)]"><Icon className="w-5 h-5" /> 0{index + 1}</div>
+                <h2 className="font-semibold">{title}</h2>
+                <p className="text-sm leading-relaxed text-[var(--text-dim)]">{desc}</p>
+              </li>
+            ))}
+          </ol>
+          {authUser && authUser.role !== 'admin' ? (
+            <div className="flex items-center gap-3 text-sm">请联系管理员接入或分配可见片库。
+              <GlassCapsule size="sm" onClick={() => void refetch()}>刷新首页</GlassCapsule>
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-3">
+              <PrimaryCta onClick={() => navigate('/admin?tab=libraries')}>前往添加片源 / 旧库搬家</PrimaryCta>
+              <GlassCapsule onClick={() => navigate('/admin?tab=ai')}>配置 AI 模型（可选）</GlassCapsule>
+            </div>
+          )}
+        </section>
       ) : (
         /* 按用户在「外观与标题模板」中编排的顺序渲染首页模块 */
         orderedModules.map((key) => (

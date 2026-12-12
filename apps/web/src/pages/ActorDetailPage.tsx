@@ -1,22 +1,23 @@
 import React, { useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
-  Calendar,
   ExternalLink,
   Heart,
   Image as ImageIcon,
   Radar,
   RefreshCw,
   Shirt,
-  Sparkles,
+  Trash2,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { fetchActorStillsV1 } from '@/api/averaV1';
 import {
   fetchActorCoActors,
-  fetchActorContrastBox,
+  fetchActorGallery,
+  updateActorGallery,
+  type GalleryPhoto,
   fetchActorDetail,
   fetchActorMedia,
   fetchActorSns,
@@ -34,15 +35,113 @@ import {
 } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
 
+function ActorOverview({ text }: { text: string }) {
+  const ref = React.useRef<HTMLParagraphElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [long, setLong] = useState(false);
+  React.useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || expanded) return;
+    const measure = () => setLong(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text, expanded]);
+  return (
+    <div className="text-sm leading-relaxed text-[var(--text-dim)]">
+      <p ref={ref} className={`whitespace-pre-line break-words ${expanded ? '' : 'line-clamp-3'}`}>{text}</p>
+      {long && <button aria-expanded={expanded} className="mt-1 cursor-pointer text-[var(--ink)]"
+        onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : '展开完整简介'}</button>}
+    </div>
+  );
+}
+
+function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars?: string[] }) {
+  const { openLightbox, pushToast } = useApp();
+  const qc = useQueryClient();
+  const input = React.useRef<HTMLInputElement>(null);
+  const [link, setLink] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [broken, setBroken] = useState<Set<string>>(new Set());
+  const { data = [], isError, refetch } = useQuery({
+    queryKey: ['actor-gallery', id],
+    queryFn: () => fetchActorGallery(id),
+  });
+  const edit = useMutation({
+    mutationFn: (change: Parameters<typeof updateActorGallery>[1]) => updateActorGallery(id, change),
+    onSuccess: async (_, change) => {
+      if ('add' in change) { setAdding(false); setLink(''); }
+      setBroken(new Set());
+      await Promise.all(['actor-gallery', 'actor'].map(key => qc.invalidateQueries({ queryKey: [key, id] })));
+      pushToast('写真画廊已更新', 'accent');
+    },
+    onError: (err) => pushToast(err.message || '写真更新失败，请检查图片和操作权限', 'danger'),
+  });
+  const visible = data.filter(p => p.url && !broken.has(p.url));
+  const photos: GalleryPhoto[] = visible.length ? visible : (avatars || [])
+    .filter(url => url && !broken.has(url)).map(url => ({ url }));
+  const busy = edit.isPending || transport.isDemoMode();
+  return (
+    <section className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-bold text-lg">生活化写真画廊</h2>
+        <div className="flex flex-wrap gap-2">
+          <input ref={input} hidden type="file" accept="image/jpeg,image/png,image/webp"
+            onChange={e => {
+              const upload = e.target.files?.[0];
+              e.target.value = '';
+              if (upload) edit.mutate({ upload });
+            }} />
+          <GlassCapsule size="sm" disabled={busy} onClick={() => input.current?.click()}>
+            <ImageIcon className="w-3.5 h-3.5" /> 上传本地写真
+          </GlassCapsule>
+          <GlassCapsule size="sm" active={adding} disabled={busy} onClick={() => setAdding(!adding)}>添加图片链接</GlassCapsule>
+        </div>
+      </div>
+      {isError && <GlassCapsule size="sm" onClick={() => void refetch()}>写真加载失败，点击重试</GlassCapsule>}
+      {adding && (
+        <form className="flex gap-2" onSubmit={e => {
+          e.preventDefault();
+          if (!busy && link.trim()) edit.mutate({ add: link.trim() });
+        }}>
+          <input autoFocus required type="url" pattern="https?://.+" value={link} onChange={e => setLink(e.target.value)}
+            aria-label="图片链接" placeholder="https://…" className="min-w-0 flex-1 px-3 py-2 text-sm rounded-xl border border-[var(--stroke)] bg-white/5" />
+          <GlassCapsule type="submit" disabled={busy || !link.trim()}>添加</GlassCapsule>
+        </form>
+      )}
+      {photos.length > 0 && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3">
+          {photos.map((p, i) => (
+            <div key={p.raw_url || p.url} className="group relative aspect-[3/4] rounded-2xl overflow-hidden">
+              <button className="w-full h-full cursor-zoom-in"
+                onClick={() => openLightbox(photos.map(({ url }) => ({ url, title: name })), i)}>
+                <img loading="lazy" src={transport.resolveMediaUrl(p.url)} alt={`${name} 写真 ${i + 1}`}
+                  className="w-full h-full object-cover object-top transition-transform group-hover:scale-105"
+                  onError={() => setBroken(prev => new Set(prev).add(p.url))} />
+              </button>
+              {['gallery', 'user', 'upload', 'manual', 'link'].includes(p.source || '') && (
+                <button aria-label="删除写真" disabled={busy}
+                  onClick={() => { if (window.confirm('从写真画廊移除这张图片？')) edit.mutate({ remove: p.raw_url || p.url }); }}
+                  className="absolute top-2 right-2 rounded-full bg-black/70 p-2 cursor-pointer md:opacity-0 group-hover:opacity-100 focus:opacity-100">
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export const ActorDetailPage: React.FC = () => {
   const { id } = useParams();
   const actorId = Number(id || 0);
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast } = useApp();
-
-  const [flippedIds, setFlippedIds] = useState<Record<string, boolean>>({});
-  const [refreshSeed, setRefreshSeed] = useState(0);
+  const { pushToast, openLightbox } = useApp();
+  const [outfit, setOutfit] = useState('');
   const [stillsSeed, setStillsSeed] = useState(0);
 
   const { data: actor, isLoading } = useQuery({
@@ -60,12 +159,6 @@ export const ActorDetailPage: React.FC = () => {
   const { data: wardrobe = [] } = useQuery({
     queryKey: ['actor-wardrobe', actorId],
     queryFn: () => fetchActorWardrobe(actorId),
-    enabled: actorId > 0,
-  });
-
-  const { data: contrastPairs = [], isFetching: contrastLoading } = useQuery({
-    queryKey: ['actor-contrast', actorId, refreshSeed],
-    queryFn: () => fetchActorContrastBox(actorId, refreshSeed > 0),
     enabled: actorId > 0,
   });
 
@@ -107,14 +200,15 @@ export const ActorDetailPage: React.FC = () => {
     }));
   }, [media, actor?.birthday]);
 
-  const toggleFlip = (pairId: string) =>
-    setFlippedIds((prev) => ({ ...prev, [pairId]: !prev[pairId] }));
-
   if (isLoading && !actor) {
     return <SkeletonBlock className="h-64 rounded-3xl" />;
   }
 
-  const avatar = transport.resolveMediaUrl(actor?.image || actor?.avatar);
+  if (!actor) return <GlassCapsule onClick={() => void qc.invalidateQueries({ queryKey: ['actor', actorId] })}>演员档案暂不可用，点击重试</GlassCapsule>;
+  const avatar = transport.resolveMediaUrl(actor.avatar || actor.avatars?.[0] || actor.image);
+  const measurements = actor.measurements || [actor.bust && `B${actor.bust}`, actor.waist && `W${actor.waist}`, actor.hip && `H${actor.hip}`].filter(Boolean).join('-');
+  const selected = wardrobe.find(w => w.name === outfit);
+  const overview = actor.overview || actor.bio;
 
   return (
     <div className="space-y-9">
@@ -131,9 +225,9 @@ export const ActorDetailPage: React.FC = () => {
           <ArrowLeft className="w-4 h-4" />
         </GlassIconButton>
 
-        <div className="w-28 h-28 md:w-36 md:h-36 rounded-3xl overflow-hidden border border-[var(--stroke-hi)] shrink-0 mt-8 md:mt-0 md:ml-10 shadow-2xl bg-black/40">
+        <div className="w-28 aspect-[3/4] md:w-44 rounded-3xl overflow-hidden border border-[var(--stroke-hi)] shrink-0 mt-8 md:mt-0 md:ml-10 shadow-2xl bg-black/40">
           {avatar ? (
-            <img src={avatar} alt={actor?.name} className="w-full h-full object-cover object-top" />
+            <img key={avatar} src={avatar} alt={actor.name} onError={e => { e.currentTarget.hidden = true; }} className="w-full h-full object-cover object-top" />
           ) : null}
         </div>
 
@@ -148,10 +242,14 @@ export const ActorDetailPage: React.FC = () => {
           <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--text-dim)]">
             <span>库内 {actor?.count ?? media.length} 部</span>
             {actor?.birthday ? <span>生日 {actor.birthday}</span> : null}
+            {actor.birthplace && <span>出生地 {actor.birthplace}</span>}
             {actor?.height ? <span>身高 {actor.height} cm</span> : null}
-            {actor?.measurements ? <span>{actor.measurements}</span> : null}
-            {actor?.cup ? <span className="text-[var(--ink)]">{actor.cup} Cup</span> : null}
+            {measurements ? <span>三围 {measurements}</span> : null}
+            {actor?.cup ? <span className="text-[var(--ink)]">罩杯 {actor.cup}</span> : null}
           </div>
+
+          {actor.tagline && <p className="font-medium text-[var(--ink)]">{actor.tagline}</p>}
+          {overview && <ActorOverview key={actorId} text={overview} />}
 
           {/* 动作按钮 + 官方 SNS */}
           <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -159,7 +257,12 @@ export const ActorDetailPage: React.FC = () => {
               size="sm"
               active={Boolean(actor?.favorite)}
               onClick={async () => {
-                await toggleActorFavorite(actorId);
+                try {
+                  await toggleActorFavorite(actorId, !actor.favorite);
+                } catch {
+                  pushToast('收藏更新失败，请稍后重试', 'danger');
+                  return;
+                }
                 pushToast('演员收藏状态已更新', 'accent');
                 void qc.invalidateQueries({ queryKey: ['actor', actorId] });
               }}
@@ -188,7 +291,7 @@ export const ActorDetailPage: React.FC = () => {
               <Radar className="w-3.5 h-3.5 text-[var(--ink)]" />
               {actor?.radar_followed ? '已雷达追更' : '雷达追更'}
             </GlassCapsule>
-            {(sns || []).map((s) => (
+            {(sns.length ? sns : actor.sns || []).filter(s => /^https?:\/\//i.test(s.url)).map((s) => (
               <a
                 key={`${s.platform}-${s.url}`}
                 href={s.url}
@@ -204,113 +307,53 @@ export const ActorDetailPage: React.FC = () => {
         </div>
       </div>
 
-      {/* 1. 表·写真 / 里·剧照 3D 反差翻转墙 */}
-      {contrastPairs.length > 0 ? (
-        <section>
-          <SectionHeader
-            title="光影反差墙 · 表·写真 / 里·剧照"
-            badge="3D 翻转盲盒"
-            subtitle="点击任意卡片 3D 翻转查看片中强反差剧照，再点角标直达影片详情"
-            action={
-              <GlassCapsule
-                size="sm"
-                edgeLight
-                onClick={() => {
-                  setFlippedIds({});
-                  setRefreshSeed((n) => n + 1);
-                }}
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${contrastLoading ? 'animate-spin' : ''}`} /> 换一批反差卡
-              </GlassCapsule>
-            }
-          />
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
-            {contrastPairs.slice(0, 8).map((pair) => {
-              const flipped = Boolean(flippedIds[pair.id]);
-              return (
-                <div
-                  key={pair.id}
-                  onClick={() => toggleFlip(pair.id)}
-                  className="flip-perspective aspect-[3/4] cursor-pointer select-none"
-                >
-                  <div className={`flip-inner ${flipped ? 'is-flipped' : ''}`}>
-                    {/* 正面：表·写真 */}
-                    <div className="flip-face rounded-2xl overflow-hidden border border-[var(--stroke)] bg-[var(--card)]">
-                      <img
-                        src={transport.resolveMediaUrl(pair.front)}
-                        alt={pair.number}
-                        className="w-full h-full object-cover object-top"
-                      />
-                      <div className="absolute inset-x-0 bottom-0 p-3 bg-gradient-to-t from-black/85 to-transparent flex items-center justify-between">
-                        <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-white/15 backdrop-blur-md text-white">
-                          表 · 写真
-                        </span>
-                        <span className="text-[11px] text-white/75">点击翻转</span>
-                      </div>
-                    </div>
+      <ActorGallery key={actorId} id={actorId} name={actor.name} avatars={actor.avatars} />
 
-                    {/* 背面：里·剧照 */}
-                    <div className="flip-face flip-back rounded-2xl overflow-hidden border border-[rgba(var(--ink-rgb),0.55)] bg-[var(--card)]">
-                      <img
-                        src={transport.resolveMediaUrl(pair.back)}
-                        alt={pair.title}
-                        className="w-full h-full object-cover object-[50%_18%]"
-                      />
-                      <div className="absolute inset-x-0 bottom-0 p-3 bg-gradient-to-t from-black/92 via-black/55 to-transparent space-y-1.5">
-                        <div className="flex items-center justify-between">
-                          <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[var(--soft)] text-[var(--ink)]">
-                            里 · 剧照
-                          </span>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              navigate(`/item/${pair.metadata_id}`);
-                            }}
-                            className="px-2 py-0.5 rounded-full text-[11px] cta-gem cursor-pointer"
-                          >
-                            {pair.number} →
-                          </button>
-                        </div>
-                        <div className="text-xs text-white line-clamp-1">{pair.title}</div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
+      {wardrobe.length > 0 && (
+        <section>
+          <SectionHeader title="人设衣橱" />
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
+            {wardrobe.map(w => {
+              const cover = w.cover || w.preview_urls?.[0] || w.items?.[0]?.still_url || w.sample_url
+                || w.items?.find(it => it.still_url)?.still_url;
+              return (
+                <button key={w.name} aria-expanded={selected === w} onClick={() => setOutfit(selected === w ? '' : w.name)}
+                  className={`aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] relative group cursor-pointer bg-[var(--soft)] ${selected === w ? 'ring-2 ring-[var(--accent)]' : ''}`}>
+                  <Shirt className="absolute top-1/3 left-1/2 -translate-x-1/2 text-[var(--ink)]" />
+                  {cover && <img loading="lazy" alt="" src={transport.resolveMediaUrl(cover)}
+                    onError={e => { e.currentTarget.hidden = true; }}
+                    className="relative object-cover w-full h-full transition-transform group-hover:scale-105" />}
+                  <span className="absolute inset-x-0 bottom-0 flex gap-2 items-end justify-between bg-gradient-to-t from-black/90 to-transparent p-3 pt-10 text-white text-sm">
+                    <strong className="truncate">{w.name}</strong><span className="shrink-0 text-xs">{w.count} 部</span>
+                  </span>
+                </button>
               );
             })}
           </div>
+          {selected && (
+            <div className="glass-card mt-4 p-4 space-y-3">
+              <div className="flex gap-3 overflow-x-auto">
+                {selected.items?.filter(it => it.id > 0).map(it => {
+                  const film = media.find(m => m.id === it.id);
+                  const url = it.still_url || it.poster || film?.fanart || film?.poster;
+                  return (
+                    <button key={it.id} onClick={() => navigate(`/item/${it.id}`)}
+                      className="w-44 shrink-0 text-left text-xs space-y-2 cursor-pointer hover:text-[var(--ink)]">
+                      {url && <img loading="lazy" alt="" src={transport.resolveMediaUrl(url)}
+                        className="w-full aspect-video rounded-xl object-cover" onError={e => { e.currentTarget.hidden = true; }} />}
+                      <span className="block truncate">{it.number || it.title || film?.title || '查看影片'}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <GlassCapsule size="sm" onClick={() => navigate(
+                `/library?facetKind=actor&facetName=${encodeURIComponent(actor.name)}&tag=${encodeURIComponent(selected.name)}`,
+                { state: { returnTo: `/actors/${actorId}`, returnLabel: `返回 ${actor.name}` } },
+              )}>在片库中查看全部「{selected.name}」作品</GlassCapsule>
+            </div>
+          )}
         </section>
-      ) : null}
-
-      {/* 2. 人设衣橱 */}
-      {wardrobe.length > 0 ? (
-        <section>
-          <SectionHeader
-            title="人设衣橱"
-            subtitle="从作品标签与视觉特征提炼的高频造型与角色风格"
-          />
-          <div className="flex flex-wrap gap-2.5">
-            {wardrobe.map((w) => (
-              <GlassCapsule
-                key={w.name}
-                onClick={() =>
-                  navigate(
-                    `/library?facetKind=actor&facetName=${encodeURIComponent(actor?.name || '')}&tag=${encodeURIComponent(w.name)}`,
-                    {
-                      state: { returnTo: `/actors/${actorId}`, returnLabel: `返回 ${actor?.name || '演员详情'}` },
-                    },
-                  )
-                }
-              >
-                <Shirt className="w-3.5 h-3.5 text-[var(--ink)]" />
-                <span>{w.name}</span>
-                <span className="text-[11px] text-[var(--text-dim)] tabular-nums">{w.count}</span>
-              </GlassCapsule>
-            ))}
-          </div>
-        </section>
-      ) : null}
+      )}
 
       {/* 2.5 生涯出品年份与年龄曲线 */}
       {careerBars.length >= 2 ? (
@@ -376,6 +419,8 @@ export const ActorDetailPage: React.FC = () => {
                   onClick={() => {
                     if (mid > 0) {
                       navigate(`/item/${mid}`);
+                    } else {
+                      openLightbox([{ url, title: actor.name }]);
                     }
                   }}
                   title={mid > 0 ? '点击前往对应影片详情' : undefined}
@@ -416,9 +461,14 @@ export const ActorDetailPage: React.FC = () => {
                 onClick={() => navigate(`/actors/${ca.id}`)}
                 className="glass-card px-3.5 py-2 flex items-center gap-2.5 cursor-pointer"
               >
-                <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
-                <span className="text-xs font-medium text-white">{ca.name}</span>
-                {ca.count ? <span className="text-[11px] text-[var(--text-faint)]">{ca.count} 次</span> : null}
+                <span className="relative w-9 h-9 rounded-full overflow-hidden bg-[var(--soft)] grid place-items-center text-sm">
+                  {ca.name.slice(0, 1)}
+                  {(ca.avatar || ca.image) && <img src={transport.resolveMediaUrl(ca.avatar || ca.image)} alt="" loading="lazy"
+                    className="absolute inset-0 w-full h-full object-cover object-top" onError={e => { e.currentTarget.hidden = true; }} />}
+                </span>
+                <span className="text-left text-xs font-medium text-white">{ca.name}
+                  {ca.count != null && <span className="block text-[11px] text-[var(--text-dim)]">合作 {ca.count} 次</span>}
+                </span>
               </button>
             ))}
           </div>

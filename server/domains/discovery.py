@@ -1002,15 +1002,10 @@ class DiscoveryDomainService:
                 ).fetchone()
             )
             if not radar_followed:
-                try:
-                    radar_followed = bool(
-                        uconn.execute(
-                            "SELECT 1 FROM radar_subscriptions WHERE user_id = ? AND kind = 'actor' AND target_name = ? AND enabled = 1",
-                            (user_id, nm),
-                        ).fetchone()
-                    )
-                except Exception:
-                    radar_followed = False
+                radar_followed = bool(uconn.execute(
+                    "SELECT 1 FROM radar_subscriptions WHERE user_id = ? AND kind = 'actor' AND lower(target_value) = lower(?)",
+                    (user_id, nm),
+                ).fetchone())
         bust_v = int(bio.get("bust") or 0)
         waist_v = int(bio.get("waist") or 0)
         hip_v = int(bio.get("hip") or 0)
@@ -1064,7 +1059,22 @@ class DiscoveryDomainService:
                 "SELECT url FROM actor_gallery WHERE user_id = ? AND actor_key IN (?, ?) ORDER BY id DESC",
                 (user_id, nm, str(actor_id)),
             ).fetchall()
-        return {"actor_id": actor_id, "items": [self._pub_url(str(r["url"])) for r in rows]}
+            migrated = uconn.execute(
+                "SELECT file_path FROM actor_photos WHERE actor_key IN (?, ?) ORDER BY id DESC",
+                (nm, str(actor_id)),
+            ).fetchall()
+        photos = []
+        seen = set()
+        for source, entries in (("gallery", rows), ("photo", migrated)):
+            for row in entries:
+                raw = str(row[0] or "").strip()
+                if not raw or raw in seen:
+                    continue
+                signed = self._pub_url(raw)
+                if signed:
+                    seen.add(raw)
+                    photos.append({"url": signed, "raw_url": raw, "source": source})
+        return {"actor_id": actor_id, "items": [p["url"] for p in photos], "photos": photos}
 
     def add_actor_gallery_url(self, actor_id: int, url: str, *, user_id: int = 1) -> dict[str, Any]:
         u = url.strip()

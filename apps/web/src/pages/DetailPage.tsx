@@ -62,6 +62,7 @@ import {
   postItemComment,
   saveMetaOverride,
   saveOnlineSubtitle,
+  compareSubtitleScores,
   scoreOnlineSubtitles,
   searchOnlineSubtitlesWithMeta,
   setMyRating,
@@ -1386,13 +1387,13 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
                       score: hit.score,
                       meta: hit.meta,
                       content: hit.content,
-                      score_kind: hit.score_kind || 'full',
+                      score_kind: hit.score_kind || 'meta',
                       reasons: hit.reasons || it.reasons,
                       detail: hit.detail,
                     }
                   : it;
               })
-              .sort((a, b) => Number(b.score || 0) - Number(a.score || 0)),
+              .sort(compareSubtitleScores),
           );
         } catch {
           // 保留元数据预估分
@@ -1492,7 +1493,7 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
               </div>
             ) : null}
             {scoring ? (
-              <div className="text-[11px] text-[var(--ink)]">正在核验前 8 条字幕正文时间轴与中文占比，自动刷新精准综合分…</div>
+              <div className="text-[11px] text-[var(--ink)]">正在核验前 {Math.min(results.length, 14)} 条字幕正文，核验后将自动排序…</div>
             ) : null}
             {results.length > 0 ? (
               <div className="space-y-1.5 max-h-64 overflow-y-auto">
@@ -1508,7 +1509,9 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
                         {r.lang ? <span>· {r.lang}</span> : null}
                         {typeof r.score === 'number' ? (
                           <span className="text-[var(--ink)] font-semibold tabular-nums">
-                            · {r.score_kind === 'full' ? '正文综合分' : '预估分'} {r.score} 分
+                            {r.score} 分 <span className={`rounded-full px-1.5 py-0.5 font-normal text-[10px] ${r.score_kind === 'full' ? 'bg-emerald-400/10 text-emerald-300' : 'bg-white/5 text-[var(--text-dim)]'}`}>
+                              {r.score_kind === 'full' ? '正文已验' : '仅标题初筛'}
+                            </span>
                           </span>
                         ) : null}
                       </div>

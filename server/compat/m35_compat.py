@@ -9,6 +9,7 @@ Security invariants enforced:
 
 from __future__ import annotations
 
+import datetime as dt
 import json as _json
 import mimetypes
 import re
@@ -512,6 +513,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             "epigraph": epigraph,
             "word_count": int(res.get("word_count") or 0),
             "novelized": bool(res.get("novelized", True)),
+            **({"warning": res["warning"]} if res.get("warning") else {}),
             "available_styles": list(res.get("available_styles") or []),
             "cached": bool(res.get("cached", False)),
             "pages": norm_pages,
@@ -759,6 +761,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "name": str(w.get("label") or w.get("name") or ""),
                 "label": str(w.get("label") or w.get("name") or ""),
                 "count": int(w.get("count") or 0),
+                "cover": w.get("cover") or "",
+                "preview_urls": w.get("preview_urls") or [],
                 "items": w.get("items") or [],
             }
             for w in (uni.get("wardrobe") or [])
@@ -1273,9 +1277,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return ctx.subtitles.list_providers()
 
     @router.get("/subtitles/search")
-    def compat_sub_search(q: str = "", item_id: int = 0, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_sub_search(q: str = "", item_id: int = 0, sources: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         ck = resolve_ck_by_id(ctx, item_id)[1] if item_id > 0 else ""
-        return ctx.subtitles.search_online(query=q, canonical_key=ck)
+        return ctx.subtitles.search_online(query=q, canonical_key=ck, sources=[s.strip() for s in sources.split(",") if s.strip()] or None)
 
     @router.post("/subtitles/score")
     async def compat_sub_score(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1366,8 +1370,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.get("/subtitles/health")
-    def compat_sub_health(limit: int = 500, offset: int = 0, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.subtitles.health_scan(limit=limit, offset=offset)
+    def compat_sub_health(
+        limit: int = 500, offset: int = 0, q: str = "", status: str = "", content_type: str = "",
+        _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.subtitles.health_scan(limit=limit, offset=offset, q=q, status=status, content_type=content_type)
 
     @router.get("/subtitles/queue")
     def compat_sub_q(state: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1957,33 +1964,82 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         res = ctx.search_curate.get_radar_feed(user_id=principal.user_id)
-        followed_names = list(res.get("followed_actors") or [])
-        follows_objs: list[dict[str, Any]] = []
-        if followed_names:
-            with ctx.db.catalog_db() as cconn:
-                for nm in followed_names:
-                    ar = cconn.execute("SELECT id, avatar_path FROM actors WHERE canonical_name = ?", (nm,)).fetchone()
-                    follows_objs.append({
-                        "actor_id": int(ar["id"]) if ar else 0,
-                        "name": nm,
-                        "avatar": ctx.discovery._pub_url(str(ar["avatar_path"] or "")) if ar else "",
-                    })
-        items = list(res.get("items") or [])
-        if actor_id > 0:
-            anm = ctx.discovery._resolve_actor_name_by_id(actor_id)
-            if anm:
-                items = [x for x in items if str(x.get("actor_key") or "") == anm]
-        noise_items = [x for x in items if bool(x.get("is_noise"))]
+        followed_names = res["follows"]
+        regular = res["regular_items"]
+        folded = res["folded_compilations"]
+        names = {str(n).lower() for n in followed_names}
+        names.update(str(it["actor_key"]).lower() for it in regular + folded)
+        actors = {}
+        owned_by_actor: dict[str, set[int]] = {}
+        missing_by_actor: dict[str, set[str]] = {}
+        with ctx.db.catalog_db() as cconn:
+            if names:
+                ph = ",".join("?" * len(names))
+                for ar in cconn.execute(
+                    f"SELECT id, canonical_name, avatar_path FROM actors WHERE lower(canonical_name) IN ({ph})", tuple(names),
+                ):
+                    actors[ar["canonical_name"].lower()] = ar
+            if actors:
+                ph = ",".join("?" * len(actors))
+                for nm, iid in cconn.execute(
+                    "SELECT a.canonical_name, ia.item_id FROM actors a JOIN item_actors ia ON ia.actor_id=a.id "
+                    f"WHERE a.id IN ({ph})", tuple(a["id"] for a in actors.values()),
+                ):
+                    owned_by_actor.setdefault(nm.lower(), set()).add(iid)
+
+        today = dt.date.today()
+        recent = (today - dt.timedelta(days=30)).isoformat()
+        for it in regular + folded:
+            nm = it["actor_key"]
+            key = nm.lower()
+            ar = actors.get(key)
+            it["actor_id"] = int(ar["id"]) if ar else 0
+            it["actor_name"] = ar["canonical_name"] if ar else nm
+            it["cover"] = it["cover_url"]
+            it["is_noise"] = it["is_compilation"] and it["state"] != "promoted_regular"
+            release = it["release_date"][:10]
+            if it["owned"]:
+                it["bucket"] = "owned"
+            elif release > today.isoformat():
+                it["bucket"] = "upcoming"
+            elif release >= recent or (not release and it["state"] == "new"):
+                it["bucket"] = "new"
+            else:
+                it["bucket"] = "missing"
+            if not it["is_noise"]:
+                if it["owned"]:
+                    owned_by_actor.setdefault(key, set()).add(it["metadata_id"])
+                else:
+                    missing_by_actor.setdefault(key, set()).add(it["canonical_key"])
+
+        follows_objs = []
+        for nm in followed_names:
+            key = nm.lower()
+            ar = actors.get(key)
+            owned = len(owned_by_actor.get(key, ()))
+            missing = len(missing_by_actor.get(key, ()))
+            follows_objs.append({
+                "actor_id": int(ar["id"]) if ar else 0, "name": nm, "actor_name": nm,
+                "avatar": ctx.discovery._pub_url(str(ar["avatar_path"] or "")) if ar else "",
+                "owned_count": owned, "missing_count": missing, "total_count": owned + missing,
+            })
+        items = [it for it in regular if not actor_id or it["actor_id"] == actor_id]
+        noise_items = [it for it in folded if not actor_id or it["actor_id"] == actor_id]
+        tabs = {k: [it for it in items if it["bucket"] == k] for k in ("upcoming", "new", "owned")}
+        tabs.update(all=items, missing=[it for it in items if not it["owned"]], noise=noise_items)
+        items = tabs.get(tab.strip().lower(), items)
         return {
             **res,
             "items": items,
             "follows": follows_objs,
+            "tab_counts": {k: len(v) for k, v in tabs.items()},
+            "noise_count": len(noise_items),
             "noise_items": noise_items,
         }
 
     @router.post("/radar/sync")
     def compat_radar_sync(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.search_curate.poll_radar_subscriptions(user_id=principal.user_id)
+        return ctx.search_curate.poll_followed_actors(pool_service=ctx.pool, user_id=principal.user_id)
 
     @router.post("/radar/state")
     async def compat_radar_state_alias(
@@ -2014,26 +2070,17 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         action = str((body or {}).get("action") or "").strip().lower()
         want_follow = action != "remove" if action else bool((body or {}).get("follow", True))
         if want_follow:
-            ctx.search_curate.follow_actor(actor_key, user_id=principal.user_id)
-            try:
-                ctx.search_curate.upsert_radar_subscription(
-                    kind="actor",
-                    target_name=actor_key,
-                    enabled=True,
-                    user_id=principal.user_id,
-                )
-            except Exception:
-                pass
+            ctx.search_curate.upsert_radar_subscription(
+                kind="actor", target_value=actor_key, fetch_avwiki=False, user_id=principal.user_id,
+            )
             return {"ok": True, "followed": True, "actor": actor_key}
-        ctx.search_curate.unfollow_actor(actor_key, user_id=principal.user_id)
-        try:
-            with ctx.db.user_db() as uconn:
-                uconn.execute(
-                    "DELETE FROM radar_subscriptions WHERE user_id = ? AND kind = 'actor' AND target_name = ?",
-                    (principal.user_id, actor_key),
-                )
-        except Exception:
-            pass
+        with ctx.db.user_db() as uconn:
+            uconn.execute("DELETE FROM radar_follows WHERE user_id = ? AND lower(actor_key) = lower(?)",
+                          (principal.user_id, actor_key))
+            uconn.execute(
+                "DELETE FROM radar_subscriptions WHERE user_id = ? AND kind = 'actor' AND lower(target_value) = lower(?)",
+                (principal.user_id, actor_key),
+            )
         return {"ok": True, "followed": False, "actor": actor_key}
 
     @router.post("/radar/item-state")

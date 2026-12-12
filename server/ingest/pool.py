@@ -538,6 +538,11 @@ class SubscriptionPoolService:
             items.append(d)
         return {"ok": True, "items": items, "total": len(items), "counts_by_state": counts, "counts": counts}
 
+    @staticmethod
+    def _normalize_decision(decision: str) -> str:
+        key = (decision or "").strip().lower()
+        return {"wanted": "want", "ignored": "tombstone", "skipped": "defer"}.get(key, key)
+
     def decide(
         self,
         item_id: int,
@@ -547,6 +552,7 @@ class SubscriptionPoolService:
         user_id: int = 1,
     ) -> dict[str, Any]:
         """Swipe Triage decision: Y ('want') | N ('tombstone') | S ('defer')."""
+        decision = self._normalize_decision(decision)
         if decision not in ("want", "tombstone", "defer"):
             raise ValueError("decision 仅支持 want / tombstone / defer")
         now = utc_now_iso()
@@ -591,6 +597,7 @@ class SubscriptionPoolService:
         action_runner: Any | None = None,
     ) -> dict[str, Any]:
         """Batch multi-select triage decision with per-item downstream action push receipts (DESIGN_CARETAKER_ECOSYSTEM.md §2.2)."""
+        decision = self._normalize_decision(decision)
         if decision not in ("want", "tombstone", "defer"):
             raise ValueError("decision 仅支持 want / tombstone / defer")
         uniq_ids: list[int] = []

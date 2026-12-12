@@ -5,7 +5,7 @@ Pre-installed & enabled by default:
   - `javzimu`: Javzimu API (`javzimu.com`) with shared cookie-jar captcha challenge/verify flow
   - `avsubtitles`: avsubtitles.com Japanese original-timeline subtitle source (`lang_tag="jpn"`, scored via `_jp_ratio`)
 
-Inherits exact metadata confidence (0..100) + 10-segment timeline content scoring (0..100),
+Inherits exact metadata confidence (0..82) + 10-segment timeline content scoring (0..100),
 HMAC-signed candidate refs, and WebVTT conversion from legacy `extensions/public/subtitles/server_ext.py`.
 """
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import difflib
+import html
 import hashlib
 import hmac
 import json
@@ -21,13 +22,14 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 
 from server.config import ProxyRouter
 from server.db.connection import utc_now_iso
 
+META_ONLY_REASON = "未下载校验正文（仅标题初筛，上限 82 分）"
 MAX_SUB_BYTES = 2 * 1024 * 1024
 SEARCH_TIMEOUT = 8.0
 FETCH_TIMEOUT = 12.0
@@ -106,7 +108,7 @@ def decode_candidate_ref(provider: str, token: str, *, require_sig: bool = False
 
 
 def match_confidence(number: str, title: str, cand: dict[str, Any]) -> tuple[int, list[str]]:
-    """Inherited legacy metadata confidence score (0..100) with explicit human-readable reasons."""
+    """Inherited legacy metadata confidence score (0..82) with explicit human-readable reasons."""
     score = 0
     reasons: list[str] = []
     num = _norm_alnum(number)
@@ -136,7 +138,7 @@ def match_confidence(number: str, title: str, cand: dict[str, Any]) -> tuple[int
         if ratio >= 0.5:
             score += 10
             reasons.append(f"文件名相似 {int(ratio * 100)}%")
-    return min(100, score), reasons
+    return min(82, score), reasons
 
 
 def _cn_ratio(s: str) -> float:
@@ -377,7 +379,8 @@ class SubtitleCandidate:
         d["score"] = meta_sc
         d["meta"] = meta_sc
         d["score_kind"] = "meta"
-        d["reasons"] = reasons
+        d["match_confidence"] = meta_sc
+        d["reasons"] = reasons + [META_ONLY_REASON]
         return d
 
 
@@ -739,6 +742,62 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
             return resp.content
 
 
+class SubtitleCatProvider(SubtitleProvider):
+    """Resolve a signed result page to a Chinese SRT only during content verification."""
+
+    provider_id = "subtitlecat"
+    display_name = "SubtitleCat"
+    enabled_by_default = False  # Opt in via title-based routes, preserve the legacy default provider list.
+    note = "按片名搜索里番及欧美作品，下载时检查是否提供中文字幕"
+    base = "https://www.subtitlecat.com/"
+    links = re.compile(r"""href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>""", re.I | re.S)
+
+    @classmethod
+    def _link(cls, page: str, href: str) -> str:
+        url = urljoin(page, html.unescape(href))
+        parts = urlsplit(url)
+        if parts.scheme == "https" and parts.netloc in ("www.subtitlecat.com", "subtitlecat.com") and parts.path.startswith("/subs/"):
+            return url
+        return ""
+
+    def search(self, query: str) -> list[SubtitleCandidate]:
+        url = self.base + "index.php?search=" + quote(query)
+        with self._client(url) as client:
+            resp = client.get(url, follow_redirects=False)
+            resp.raise_for_status()
+        results = {}
+        for href, label in self.links.findall(resp.text):
+            link = self._link(url, href)
+            if link and urlsplit(link).path.lower().endswith(".html"):
+                name = html.unescape(re.sub("<[^>]*>", "", label)).strip()
+                results[link] = SubtitleCandidate(self.provider_id, name or query, "未知", "srt", ref_payload={"page": link})
+                if len(results) >= 24:
+                    break
+        return list(results.values())
+
+    def download(self, ref_payload: dict[str, Any]) -> bytes:
+        page = self._link(self.base, str(ref_payload.get("page") or ""))
+        if not page:
+            raise ValueError("无效的 SubtitleCat 字幕页")
+        with self._client(page, timeout=FETCH_TIMEOUT) as client:
+            resp = client.get(page, follow_redirects=False)
+            resp.raise_for_status()
+            for href, _ in self.links.findall(resp.text):
+                url = self._link(page, href)
+                if not url or not re.search(r"[-.]zh(?:[-_](?:cn|tw|hans|hant))?\.srt$", urlsplit(url).path, re.I):
+                    continue
+                with client.stream("GET", url, follow_redirects=False) as sub:
+                    sub.raise_for_status()
+                    data = bytearray()
+                    for piece in sub.iter_bytes():
+                        data.extend(piece)
+                        if len(data) > MAX_SUB_BYTES:
+                            raise ValueError("字幕文件超过 2 MiB 上限")
+                    return bytes(data)
+        raise ValueError("该版本暂无中文字幕，可尝试其他版本或上传外挂字幕")
+
+
+
 class SubtitleProviderRegistry:
     """Registry for built-in (`xunlei` + `javzimu` + `avsubtitles`) and plugin-contributed subtitle providers."""
 
@@ -751,6 +810,7 @@ class SubtitleProviderRegistry:
         self.register(XunleiSubtitleProvider(proxy_router=proxy_router, transport=transport))
         self.register(JavzimuSubtitleProvider(proxy_router=proxy_router, transport=transport))
         self.register(AvsubtitlesSubtitleProvider(proxy_router=proxy_router, transport=transport))
+        self.register(SubtitleCatProvider(proxy_router=proxy_router, transport=transport))
 
     def register(self, provider: SubtitleProvider) -> None:
         self._providers[provider.provider_id] = provider
@@ -771,5 +831,5 @@ class SubtitleProviderRegistry:
                 "note": p.note,
                 "enabled": True,
             }
-            for p in self._providers.values()
+            for p in self._providers.values() if p.enabled_by_default
         ]

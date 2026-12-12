@@ -1050,6 +1050,138 @@ def test_actor_alias_search_content_type_wardrobe_contrast_radar_and_subtitle_sc
     assert len(pr["items"]) == len(pr["providers"])
 
 
+def test_fanart_serving_story_cache_subtitle_health_cloud_watch_wardrobe_and_radar(client, tmp_path):
+    from io import BytesIO
+    from PIL import Image
+    from server.ai.subtitle_providers import match_confidence
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+
+    # 1. Distinct portrait poster (200x300) vs landscape fanart (640x360)
+    poster_p = tmp_path / "same_poster.jpg"
+    fanart_p = tmp_path / "same_fanart.jpg"
+    Image.new("RGB", (200, 300), color=(40, 120, 220)).save(poster_p, format="JPEG")
+    Image.new("RGB", (640, 360), color=(220, 80, 140)).save(fanart_p, format="JPEG")
+
+    cloud_dir = tmp_path / "cloud_mock"
+    cloud_dir.mkdir()
+    sub_dir = cloud_dir / "2026-12"
+    sub_dir.mkdir()
+
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, read_only, config_json, created_at, updated_at) "
+            "VALUES('cloud_1', '网盘模拟', 'local', ?, 1, '{\"is_cloud_mount\":true}', '2026-12-12', '2026-12-12')",
+            (str(cloud_dir),),
+        )
+        aid = int(cconn.execute(
+            "INSERT INTO actors(canonical_name, aliases_json, gender, birthday, avatar_path, bio_json, updated_at) "
+            "VALUES('白峰ミウ', '[\"白峰美羽\"]', 'female', '1997-02-16', ?, "
+            "'{\"birthplace\":\"福冈县\",\"overview\":\"日本知名演员简介测试\",\"tagline\":\"高挑气质代表\"}', '2026-12-12')",
+            (str(poster_p),),
+        ).lastrowid)
+        i_jav = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, poster_path, fanart_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('SAME-888', 'SAME-888', 'OL黑丝测试1', 'jav', '[\"白峰ミウ\"]', '[\"OL\",\"黑丝\"]', ?, ?, ?, '2026-12-12', '2026-12-12')",
+            (str(poster_p), str(fanart_p), json.dumps([str(fanart_p)])),
+        ).lastrowid)
+        i_jav2 = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, poster_path, fanart_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('SAME-889', 'SAME-889', 'OL黑丝测试2', 'jav', '[\"白峰ミウ\"]', '[\"OL\",\"丝袜\"]', ?, ?, '[]', '2026-12-12', '2026-12-12')",
+            (str(poster_p), str(fanart_p)),
+        ).lastrowid)
+        i_cn = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('CN-SELFIE-1', 'CN-SELFIE-1', '国产自拍原生中文', 'cn_selfie', '2026-12-12', '2026-12-12')"
+        ).lastrowid)
+        cconn.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?), (?, ?)", (i_jav, aid, i_jav2, aid))
+
+    # Allow tmp_path images via path_mapper/assets check (copy to assets/posters or verify via media/thumb)
+    # Copy images inside settings.assets_dir so _is_allowed_local_image permits them
+    a_poster = ctx.settings.assets_dir / "posters" / "same_poster.jpg"
+    a_fanart = ctx.settings.assets_dir / "stills" / "same_fanart.jpg"
+    a_poster.parent.mkdir(parents=True, exist_ok=True)
+    a_fanart.parent.mkdir(parents=True, exist_ok=True)
+    a_poster.write_bytes(poster_p.read_bytes())
+    a_fanart.write_bytes(fanart_p.read_bytes())
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "UPDATE catalog_items SET poster_path = ?, fanart_path = ?, extrafanart_json = ? WHERE id IN (?, ?)",
+            (str(a_poster), str(a_fanart), json.dumps([str(a_fanart)]), i_jav, i_jav2),
+        )
+
+    # 1. Verify /media/thumb tier=fanart & tier=orig serve landscape 640x360 fanart, while thumb_md serves portrait poster!
+    urls = ctx.sign_media_urls(i_jav)
+    assert "tier=fanart" in urls["thumb_orig"]
+    r_fan = client.get(urls["thumb_orig"])
+    assert r_fan.status_code == 200
+    with Image.open(BytesIO(r_fan.content)) as im_fan:
+        assert im_fan.width > im_fan.height
+    r_pos = client.get(urls["thumb_md"])
+    assert r_pos.status_code == 200
+    with Image.open(BytesIO(r_pos.content)) as im_pos:
+        assert im_pos.height > im_pos.width
+
+    # 2. Subtitle health counts analyzed chapters as ok, excludes cn_selfie as native_cn, and supports content_type filter!
+    with ctx.db.user_db() as uconn:
+        uconn.execute(
+            "INSERT INTO media_chapters(canonical_key, subtitle_sha256, prompt_ver, summary, chapters_json, status, updated_at) "
+            "VALUES('SAME-888', 'sha1', 'v1', '测试摘要', ?, 'ok', '2026-12-12')",
+            (json.dumps([{"idx": 1, "start_ms": 1000, "end_ms": 60000, "kind": "plot", "title": "开篇", "detail": "原始一句概要"}]),),
+        )
+    h_all = client.get("/api/v1/subtitles/health", params={"status": "none"}, headers=admin).json()
+    assert h_all["native_cn"] >= 1
+    assert not any(it["canonical_key"] == "CN-SELFIE-1" for it in h_all["items"])
+    assert not any(it["canonical_key"] == "SAME-888" for it in h_all["items"])
+    assert any(it["canonical_key"] == "SAME-889" for it in h_all["items"])
+    h_jav = client.get("/api/v1/subtitles/health", params={"status": "none", "content_type": "jav"}, headers=admin).json()
+    assert any(it["canonical_key"] == "SAME-889" for it in h_jav["items"])
+
+    # 3. Subtitle Stage-1 match_confidence capped <= 82 (never 100 before content verification!)
+    sc_meta, _reasons = match_confidence("SAME-889", "OL黑丝测试2", {"name": "SAME-889 OL黑丝测试2.chs.srt", "lang_tag": "chs"})
+    assert sc_meta <= 82
+
+    # 4. Story LLM failure (e.g. Gemini content filter -> novelized=False) is NEVER persisted into story_scripts!
+    orig_is_cfg = ctx.llm.is_configured
+    orig_chat = ctx.llm.chat_complete
+    ctx.llm.is_configured = lambda _t="": True
+    ctx.llm.chat_complete = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("当前模型因内容安全策略拦截了剧情改写"))
+    try:
+        st = ctx.subtitles.get_or_generate_story("SAME-888", style="ultimate")
+    finally:
+        ctx.llm.is_configured = orig_is_cfg
+        ctx.llm.chat_complete = orig_chat
+    assert st["ok"] is True and st["novelized"] is False and st["cached"] is False
+    assert "安全策略" in str(st.get("warning") or "")
+    with ctx.db.user_db() as uconn:
+        assert uconn.execute("SELECT COUNT(*) FROM story_scripts WHERE canonical_key = 'SAME-888'").fetchone()[0] == 0
+
+    # 5. Actor wardrobe returns cover & preview_urls; Radar follow & sync work without 500!
+    wd = client.get(f"/api/user/actors/{aid}/wardrobe", headers=admin).json()
+    assert wd["ok"] is True and len(wd["items"]) >= 1
+    assert wd["items"][0].get("cover")
+
+    rf = client.post("/api/user/radar/follow", headers=admin, json={"actor_id": aid, "action": "add"}).json()
+    assert rf["ok"] is True and rf["followed"] is True
+    rd = client.get("/api/user/radar", headers=admin).json()
+    assert any(f.get("actor_name") == "白峰ミウ" for f in rd["follows"])
+
+    # Pool decide accepts both canonical and alias decisions ('wanted'/'ignored'/'skipped')
+    assert ctx.pool._normalize_decision("wanted") == "want"
+    assert ctx.pool._normalize_decision("ignored") == "tombstone"
+    assert ctx.pool._normalize_decision("skipped") == "defer"
+
+    # 6. Cloud low-QPS auto-watch baseline runs without full recursive scan and reports monitor health!
+    cw = ctx.ingest_pipeline.run_incremental_cloud_watch(force=True, start_async=False)
+    assert cw["ok"] is True and cw["libraries_checked"] >= 1
+    pst = client.get("/api/v1/ingest/pipeline/status", headers=admin).json()
+    mon = next(m for m in pst["library_monitors"] if m["library_key"] == "cloud_1")
+    assert mon["monitor_mode"] == "cloud_low_qps"
+    assert mon["monitor_status"] in ("healthy", "watching")
+
+
+
 
 
 

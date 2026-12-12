@@ -3,7 +3,32 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 23:45
+## [0.3.5-m3.5.1] - 2026-12-13 00:47
+
+> 影响前序版本：① 桌面/Web 端演员详情页移除「光影反差墙」（改回直觉流：演员档案含完整简介 → 生活化写真画廊 → 带预览图的人设衣橱 → 生涯曲线 → 剧照墙 → 参演作品 → 带头像共演）；② 首页横版槽位（英雄横幅、继续观看、大类/文件夹卡）正式切换为真实 16:9 横版 `fanart` 出图并升级为分栏影院英雄横幅，修复「继续观看」重复番号与竖图强裁，空库首次访问显示三步开箱引导；③ 首页 `/api/user/home` 与剧情标签改走索引与 30s/60s 快照缓存，加载耗时从数秒降至毫秒级；④ 刮削监控页移除裸露 `POST /notify` 命令卡，改为本地+网盘默认无感自动监控健康状态卡（网盘采用 30 分钟仅检顶层 `mtime` 零风控守护，下载器 Webhook 收纳进折叠高级区）；⑤ 字幕体检纳入已拆解章节与旧字幕记录、自动排除国产/网黄/漫剧等原生中文免补字大类并支持按大类分流字幕源，封堵“仅标题匹配给 100 分”漏洞（初筛封顶 82 分，正文已验严格置顶）；⑥ 视觉小说放宽最大输出上限至 4096、透出 Gemini 安全拦截告警、严禁将 LLM 失败兜底写入 `story_scripts` 缓存，同时确保正常小说永久缓存零额度复用；⑦ 彻底修复雷达同步 `AttributeError`、列名错配与订阅池判定别名，并在订阅页补齐添加 5D 追更与手动入池入口。
+
+### Upgraded & Fixed (16:9 横版出图与影院首屏 + 首页毫秒提速 + 桌面演员详情重构 + Gemini 视觉小说与永久缓存 + 字幕分流与评分封顶 + 网盘无感低风控守护 + 订阅雷达全通)
+- **16:9 横版出图修复、影院英雄横幅、继续观看精修与空库引导 (`server/api/v1/router.py`, `server/context.py`, `apps/web/src/components/media/MarkBadges.tsx`, `apps/web/src/pages/HomePage.tsx`)**:
+  - 修复 `GET /api/v1/media/thumb/{item_id}` 在 `tier in ("orig", "fanart")` 时优先返回 `fanart_path` 且不做竖版裁剪；`sign_media_urls` 为 `thumb_orig` 切换至 `?tier=fanart&v=1`，自动击穿旧版竖图浏览器缓存；
+  - `HomePage.tsx` 英雄横幅重构为「氛围虚化底 + 左侧文字区 + 右侧羽化 16:9 影院画幅」，消除巨幅拉伸大脸；`formatDisplayTitle` 自动去重与片名开头重复的番号；新增新用户空库「三步开箱」临时引导卡片（有库/有片自动隐藏）。
+- **首页毫秒级加载提速 (`server/ai/subtitles.py`, `server/compat/router.py`, `server/context.py`)**:
+  - `list_plot_tags_summary()` 改走 `media_plot_tags` + `plot_tags` 索引 SQL 与 60s 内存缓存，不再每次打开首页全表反序列化 9,701 条 `media_chapters` JSON；
+  - `/api/user/home` 合并重复分库查询并增加 30s 按用户/权限隔离快照缓存（`fresh=1` 自动绕过）。
+- **Gemini 视觉小说质量与永久缓存保证 (`server/ai/llm_core.py`, `server/ai/subtitles.py`, `apps/web/src/pages/StoryModePage.tsx`)**:
+  - `MAX_OUTPUT_TOKENS_HARD` 提升至 `4096`；对 Gemini OpenAI 兼容接口支持 `reasoning_effort: "none"`（遇 400 自动剥离重试），并显式捕获 `content_filter` / `safety` 安全策略拦截返回人话切换建议；
+  - `get_or_generate_story()` 严禁将已配置 LLM 失败后的章节摘要兜底落库缓存，自动清理历史上已污染的旧兜底缓存，同时确保 `novelized=True` 的完整小说永久落库复用；`StoryModePage.tsx` 新增降级告警条（含一键切模型跳转）与「已永久缓存 · 零额度秒开」标识。
+- **字幕体检准确度、大类分流与评分漏网修复 (`server/ai/subtitles.py`, `server/ai/subtitle_providers.py`, `server/api/v1/m35_router.py`, `apps/web/src/components/admin/SubtitleWorkbenchPanel.tsx`, `apps/web/src/pages/DetailPage.tsx`)**:
+  - `health_scan()` 完整识别 `subtitle_owned` / `subtitle_item` / `catalog_sources.has_external_sub` / `media_chapters(status='ok')`，自动将国产自拍/网黄/国产厂牌/AI 漫剧/小视频归为 `native_cn` 免补字，支持 `content_type` 筛选（JAV / 里番 / 欧美）；
+  - 新增 `SubtitleCatProvider`（严格域名白名单），里番/欧美搜字幕自动跳过 JAV 专属源并改走 `xunlei` + `subtitlecat`；
+  - Stage-1 标题初筛 `match_confidence` 严格封顶 `82` 分，Stage-2 正文并发验证扩容至前 `14` 条，排序保证 `score_kind == "full"`（正文已验）严格高于未验初筛项；`list_owned()` 按规范展示名去重缓存与本地旁挂双记录。
+- **本地与网盘默认无感监控 + 清晰异常自愈 (`server/ingest/pipeline.py`, `apps/web/src/components/admin/ScraperCenterPanel.tsx`, `apps/web/src/api/averaV1.ts`)**:
+  - 新增 `run_incremental_cloud_watch()`（默认每 30 分钟仅对网盘根与一级子目录做非递归 `stat` 变动守护，首次建基线不扫全盘、仅定向触发变动子目录，遇 FUSE/离线记录清晰人话诊断与修复指引）；
+  - `ScraperCenterPanel.tsx` 替换裸 Webhook 卡片为「自动监控与目录健康」面板（含一键重试检测），原下载器 Webhook 收纳至折叠「高级联动」抽屉。
+- **桌面端演员详情页重构 & 订阅雷达全链路修通 (`server/domains/discovery.py`, `server/ai/vision.py`, `server/compat/m35_compat.py`, `server/ai/search_and_curate.py`, `server/ingest/pool.py`, `apps/web/src/pages/ActorDetailPage.tsx`, `apps/web/src/pages/RadarPage.tsx`)**:
+  - `ActorDetailPage.tsx` 移除光影反差墙，按「档案头卡（含出生地/标语/可展开简介）→ 生活化写真画廊（支持灯箱/上传/链接/删图/防破图）→ 带预览图的人设衣橱（点开看造型作品画廊）→ 生涯曲线 → 剧照墙 → 参演作品 → 带头像共演」重构；
+  - 修复 `compat_radar_sync` 调用不存在方法 500 崩溃、`radar_subscriptions` 列名错配（`target_name` → `target_value`）、`follows` 字段缺失与 `pool.decide` 别名兼容；接入镜像池 + `r18.dev` 兜底；`RadarPage.tsx` 补齐 5D 追更订阅新增/删除与手动多番号入池。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-12 23:45)
 
 > 影响前序版本：① 首页默认模块顺序调整为「英雄横幅 → 继续观看 → 每日推荐 → 片库与分组 → 各库最新」，并在现代大类/分组卡片与经典文件夹卡片上统一恢复底部海报倒影、修复「大类与分组 / 经典文件夹」切换按钮缺失与分库横轨标题空白；② 首页英雄横幅、海报、继续观看与演员头像全面切换为上半身优先取景（消除裁切砍头），继续观看卡片新增独立「详情」入口；③ 演员页默认视图改为「女演员 + 日本影片」大类隔离（可顶部一键切换欧美/国产/全部大类与男/女/全部性别），并修复身高/三围数字排序 500 崩溃；④ 完整直迁原版剧情拆解长提示词与 6 种官方文风视觉小说引擎（含双阶段「完整小说」架构圣经与长文精写）、两阶段字幕正文打分（含评分依据与连续空段缺漏封顶）、标准可读字幕命名（本地可写目录同步落盘）、多字幕确定性优选规则及演员别名模糊搜索与联想；⑤ 补通演员详情页「人设衣橱」「3D 反差翻转墙」「SNS」「雷达追更」以及剧情桥段、视觉频道、相似剧照、雷达同步等兼容路由。
 
