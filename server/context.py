@@ -242,6 +242,7 @@ class AppContext:
         setattr(self.caretaker, "creator_enrichment", self.creator_enrichment)
         setattr(self.caretaker, "proxy_router", self.proxy_router)
         setattr(self.caretaker, "assets_dir", settings.assets_dir)
+        setattr(self.caretaker, "path_mapper", self.path_mapper)
         setattr(self.search_curate, "scraper", self.scraper)
         setattr(self.search_curate, "proxy_router", self.proxy_router)
         setattr(self.search_curate, "creator_enrichment", self.creator_enrichment)

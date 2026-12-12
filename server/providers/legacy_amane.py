@@ -885,6 +885,9 @@ class LegacyAmaneProvider:
                             cconn.execute(f"UPDATE catalog_items SET {set_s} WHERE id = ?", (*upd_i.values(), int(ir["id"])))
                             healed_refs += 1
 
+        from server.media.poster_localizer import rebind_local_companion_posters
+
+        local_rebind = rebind_local_companion_posters(self.db, path_mapper=self.path_mapper)
         return {
             "ok": True,
             "repaired_posters": repaired_posters,
@@ -893,5 +896,7 @@ class LegacyAmaneProvider:
             "repaired_actors": repaired_actors,
             "restored_files": restored_files,
             "healed_refs": healed_refs,
+            "rebound_local_posters": int(local_rebind.get("rebound_local_posters", 0) or 0),
+            "rebound_local_fanarts": int(local_rebind.get("rebound_local_fanarts", 0) or 0),
             "referenced_resource_rels": sorted(referenced_rels),
         }

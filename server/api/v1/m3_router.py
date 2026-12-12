@@ -94,6 +94,14 @@ class ActorMergePayload(BaseModel):
     target_name: str = Field(min_length=1)
 
 
+class LocalizePostersPayload(BaseModel):
+    rebind_limit: int = Field(default=0, ge=0, le=100000)
+    remote_limit: int = Field(default=0, ge=0, le=10000)
+    max_workers: int = Field(default=6, ge=1, le=8)
+    smart_crop_landscape: bool = True
+    include_all_remote_fanart: bool = False
+
+
 class PoolImportPayload(BaseModel):
     source_channel: str = "manual_mcp"
     blocked_keywords: list[str] = Field(default_factory=list)
@@ -864,6 +872,30 @@ def build_m3_router() -> APIRouter:
             return ctx.caretaker.merge_actor_duplicates(payload.source_name, payload.target_name)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/caretaker/localize-posters")
+    def caretaker_localize_posters(
+        payload: LocalizePostersPayload | None = None,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Rebind local companion posters (zero copy) and persist remaining remote poster URLs to local WebP."""
+        from server.media.poster_localizer import localize_all_posters
+
+        eff = payload or LocalizePostersPayload()
+        res = localize_all_posters(
+            ctx.db,
+            ctx.settings.assets_dir,
+            path_mapper=ctx.path_mapper,
+            proxy_router=ctx.proxy_router,
+            rebind_limit=eff.rebind_limit,
+            remote_limit=eff.remote_limit,
+            max_workers=eff.max_workers,
+            smart_crop_landscape=eff.smart_crop_landscape,
+            include_all_remote_fanart=eff.include_all_remote_fanart,
+        )
+        ctx.search_stats_tier.invalidate_storage_cache()
+        return res
 
     # --- 7. Multi-Source Subscription Pool, Tombstone Ledger & Magnet/ED2K Sniffer ---
 

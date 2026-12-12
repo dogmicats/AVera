@@ -45,8 +45,10 @@ from server.scraper.affix_learner import AffixLearner
 
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".ts", ".m2ts", ".flv", ".webm", ".m4v", ".strm"}
 SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sub"}
-POSTER_CANDIDATES = ("poster.jpg", "poster.png", "poster.webp", "folder.jpg")
-FANART_CANDIDATES = ("fanart.jpg", "fanart.png", "fanart.webp", "backdrop.jpg")
+ART_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+POSTER_CANDIDATES = ("poster.jpg", "poster.jpeg", "poster.png", "poster.webp", "folder.jpg", "folder.jpeg", "folder.png", "folder.webp", "cover.jpg", "cover.jpeg", "cover.png", "cover.webp")
+FANART_CANDIDATES = ("fanart.jpg", "fanart.jpeg", "fanart.png", "fanart.webp", "backdrop.jpg", "backdrop.jpeg", "backdrop.png", "backdrop.webp")
+_DISC_SUFFIX_RE = re.compile(r"(?:[-_\s.]?(?:cd|disc|disk|part)\s*\d+|[-_\s.](?:[a-d]))$", re.I)
 
 # Standard Emby/Jellyfin/Kodi/NAS sidecar & system directories that NEVER contain main feature films
 IGNORED_SUBDIR_NAMES = {
@@ -207,6 +209,7 @@ class _DirSnapshot:
     files_lower: dict[str, Path] = field(default_factory=dict)
     subtitle_stems: list[str] = field(default_factory=list)
     extrafanart: list[str] = field(default_factory=list)
+    main_video_stems: list[str] = field(default_factory=list)
 
 
 def _scan_dir_once(parent: Path, cache: dict[Path, _DirSnapshot]) -> _DirSnapshot:
@@ -223,8 +226,11 @@ def _scan_dir_once(parent: Path, cache: dict[Path, _DirSnapshot]) -> _DirSnapsho
                     if entry.is_file(follow_symlinks=False):
                         p = Path(entry.path)
                         snap.files_lower[name_low] = p
-                        if p.suffix.lower() in SUBTITLE_EXTS:
+                        suf = p.suffix.lower()
+                        if suf in SUBTITLE_EXTS:
                             snap.subtitle_stems.append(p.stem.lower())
+                        elif suf in VIDEO_EXTS and not is_sidecar_video_file(p):
+                            snap.main_video_stems.append(p.stem.lower())
                     elif name_low == "extrafanart" and entry.is_dir(follow_symlinks=False):
                         has_extrafanart = True
                 except OSError:
@@ -265,44 +271,141 @@ def _find_companion_nfo(video_path: Path, snap: _DirSnapshot | None = None) -> P
     return None
 
 
-def _find_companion_art(video_path: Path, snap: _DirSnapshot | None = None) -> tuple[str, str, list[str]]:
-    stem_low = video_path.stem.lower()
-    if snap is not None:
-        poster = ""
-        fanart = ""
-        for cand in (f"{stem_low}-poster.jpg", f"{stem_low}-poster.png", f"{stem_low}-poster.webp", *POSTER_CANDIDATES):
-            hit = snap.files_lower.get(cand)
-            if hit is not None:
-                poster = str(hit)
-                break
-        for cand in (f"{stem_low}-fanart.jpg", f"{stem_low}-fanart.png", f"{stem_low}-fanart.webp", *FANART_CANDIDATES):
-            hit = snap.files_lower.get(cand)
-            if hit is not None:
-                fanart = str(hit)
-                break
-        return poster, fanart, list(snap.extrafanart)
+def _is_single_work_dir(main_video_stems: list[str]) -> bool:
+    """Return True when all non-sidecar video files in a directory belong to one work (e.g. single file or CD1/CD2)."""
+    if len(main_video_stems) <= 1:
+        return True
+    bases = {_DISC_SUFFIX_RE.sub("", s).strip() for s in main_video_stems if s}
+    return len(bases) <= 1
 
-    parent = video_path.parent
-    stem = video_path.stem
+
+def _canonical_prefixes(canonical_key: str) -> tuple[str, ...]:
+    ck = (canonical_key or "").strip().lower()
+    if not ck or ck.startswith(("file-", "legacy-", "nonstd-")):
+        return ()
+    out = [ck]
+    m = re.match(r"^([a-z0-9]+)-0+(\d+)$", ck)
+    if m:
+        out.append(f"{m.group(1)}-{m.group(2)}")
+        out.append(f"{m.group(1)}{m.group(2)}")
+    elif "-" in ck:
+        out.append(ck.replace("-", ""))
+    return tuple(dict.fromkeys(out))
+
+
+def _match_wildcard_art(
+    files_lower: dict[str, Path],
+    *,
+    role: str,
+    stem_low: str,
+    base_stem_low: str,
+    single_work: bool,
+    ck_prefixes: tuple[str, ...] = (),
+) -> str:
+    """Safely match `*-poster.*` / `*-fanart.*` / `*-thumb.*` without cross-binding in multi-work folders."""
+    suffixes = tuple(f"-{role}{ext}" for ext in ART_IMAGE_EXTS) + tuple(f"_{role}{ext}" for ext in ART_IMAGE_EXTS)
+    cands = [
+        (name, path)
+        for name, path in sorted(files_lower.items())
+        if any(name.endswith(sfx) for sfx in suffixes)
+    ]
+    if not cands:
+        return ""
+    # 1) Stem / stripped-disc-stem prefix match (safe even in multi-movie folders)
+    prefixes = [p for p in (stem_low, base_stem_low) if p and len(p) >= 3]
+    for pref in prefixes:
+        for name, path in cands:
+            if name.startswith(pref + "-") or name.startswith(pref + "_"):
+                return str(path)
+    # 2) Canonical key prefix match (safe even in multi-movie folders, requires token boundary)
+    for ckp in ck_prefixes:
+        if len(ckp) < 3:
+            continue
+        for name, path in cands:
+            if name.startswith(ckp) and (len(name) == len(ckp) or not name[len(ckp)].isalnum()):
+                return str(path)
+    # 3) Single-work directory fallback: safe to claim the folder's own *-poster / *-fanart
+    if single_work:
+        return str(cands[0][1])
+    return ""
+
+
+def _find_companion_art(
+    video_path: Path,
+    snap: _DirSnapshot | None = None,
+    *,
+    canonical_key: str = "",
+) -> tuple[str, str, list[str]]:
+    stem_low = video_path.stem.lower()
+    base_stem_low = _DISC_SUFFIX_RE.sub("", stem_low).strip()
+    if snap is None:
+        snap = _scan_dir_once(video_path.parent, {})
+    single_work = _is_single_work_dir(snap.main_video_stems)
+    ck_prefixes = _canonical_prefixes(canonical_key)
+
     poster = ""
     fanart = ""
-    for cand in (f"{stem}-poster.jpg", f"{stem}-poster.png", f"{stem}-poster.webp", *POSTER_CANDIDATES):
-        p = parent / cand
-        if p.is_file():
-            poster = str(p)
+    exact_poster_cands = [f"{stem_low}-poster{ext}" for ext in ART_IMAGE_EXTS]
+    if base_stem_low and base_stem_low != stem_low:
+        exact_poster_cands.extend(f"{base_stem_low}-poster{ext}" for ext in ART_IMAGE_EXTS)
+    exact_poster_cands.extend(POSTER_CANDIDATES)
+    for cand in exact_poster_cands:
+        hit = snap.files_lower.get(cand)
+        if hit is not None:
+            poster = str(hit)
             break
-    for cand in (f"{stem}-fanart.jpg", f"{stem}-fanart.png", f"{stem}-fanart.webp", *FANART_CANDIDATES):
-        p = parent / cand
-        if p.is_file():
-            fanart = str(p)
+    if not poster:
+        poster = _match_wildcard_art(
+            snap.files_lower,
+            role="poster",
+            stem_low=stem_low,
+            base_stem_low=base_stem_low,
+            single_work=single_work,
+            ck_prefixes=ck_prefixes,
+        )
+
+    exact_fanart_cands = [f"{stem_low}-fanart{ext}" for ext in ART_IMAGE_EXTS]
+    if base_stem_low and base_stem_low != stem_low:
+        exact_fanart_cands.extend(f"{base_stem_low}-fanart{ext}" for ext in ART_IMAGE_EXTS)
+    exact_fanart_cands.extend(FANART_CANDIDATES)
+    for cand in exact_fanart_cands:
+        hit = snap.files_lower.get(cand)
+        if hit is not None:
+            fanart = str(hit)
             break
-    stills: list[str] = []
-    extrafanart_dir = parent / "extrafanart"
-    if extrafanart_dir.is_dir():
-        for img in sorted(extrafanart_dir.iterdir()):
-            if img.is_file() and img.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
-                stills.append(str(img))
-    return poster, fanart, stills
+    if not fanart:
+        fanart = _match_wildcard_art(
+            snap.files_lower,
+            role="fanart",
+            stem_low=stem_low,
+            base_stem_low=base_stem_low,
+            single_work=single_work,
+            ck_prefixes=ck_prefixes,
+        )
+    if not fanart:
+        fanart = _match_wildcard_art(
+            snap.files_lower,
+            role="thumb",
+            stem_low=stem_low,
+            base_stem_low=base_stem_low,
+            single_work=single_work,
+            ck_prefixes=ck_prefixes,
+        )
+    return poster, fanart, list(snap.extrafanart)
+
+
+def find_companion_art_for_file(
+    video_path: Path,
+    *,
+    canonical_key: str = "",
+    dir_cache: dict[Path, _DirSnapshot] | None = None,
+) -> tuple[str, str, list[str]]:
+    """Public helper for rebinding local companion poster/fanart/stills for an existing video file."""
+    parent = video_path.parent
+    if not parent.is_dir():
+        return "", "", []
+    snap = _scan_dir_once(parent, dir_cache if dir_cache is not None else {})
+    return _find_companion_art(video_path, snap, canonical_key=canonical_key)
 
 
 def _has_companion_subtitle(video_path: Path, snap: _DirSnapshot | None = None) -> bool:
@@ -622,7 +725,7 @@ class LocalDirProvider:
                 for key in ("title", "studio", "actors", "release_date", "tags", "series"):
                     if structured.get(key) and not nfo.get(key):
                         nfo[key] = structured[key]
-            poster, fanart, stills = _find_companion_art(file_path, parent_snap)
+            poster, fanart, stills = _find_companion_art(file_path, parent_snap, canonical_key=identity.canonical_key)
             has_sub = _has_companion_subtitle(file_path, parent_snap)
             vtags = list(identity.version_tags)
             if has_sub and "中字" not in vtags:
