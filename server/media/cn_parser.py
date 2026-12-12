@@ -86,7 +86,10 @@ def parse_cn_metadata(file_path: str | Path, library_root: str | Path = "") -> d
     text = stem
     fallback_parent = bool(serial or re.fullmatch(r"(?:\d+|v?ideo\d+)", text.strip(), re.I))
     if fallback_parent:
-        text = parents[0] if parents else ""
+        text = next(
+            (p for p in parents if not re.fullmatch(r"[\d _-]+|(?:vol|part|cd|disc)\.?\s*\d+", p.strip(), re.I)),
+            parents[0] if parents else "",
+        )
     result["release_date"], text = extract_date(text)
     text = code_re.sub(" ", text)
     if result["studio"]:
@@ -111,6 +114,8 @@ def parse_cn_metadata(file_path: str | Path, library_root: str | Path = "") -> d
     text = text.replace("~", " ")
     result["title"] = re.sub(r"\s+", " ", text).strip(" -_~【】[]")
     if serial:
-        base = result["title"] or name or result["cn_code"] or result["studio"]
+        base = result["title"]
+        if not base or re.fullmatch(r"\d+", base):
+            base = name or result["cn_code"] or result["studio"] or base
         result["title"] = f"{base} #{serial[1] or serial[2]}".strip()
     return result

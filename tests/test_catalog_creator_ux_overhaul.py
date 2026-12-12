@@ -28,6 +28,10 @@ def test_cn_cleanup(stem, expected):
     assert parse_cn_metadata(f"LoveLolita/{stem}.mp4")["title"] == expected
 
 
+def test_cn_cleanup_skips_numeric_subfolder():
+    assert parse_cn_metadata("国产/【LoveLolita】/2/fulibl.net (103).mp4", "国产")["title"] == "LoveLolita #103"
+
+
 @pytest.fixture
 def catalog(tmp_path):
     app = create_app(AveraSettings(
