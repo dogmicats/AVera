@@ -4132,6 +4132,207 @@
         }
       }
     },
+    "/api/v1/creators/unassigned": {
+      "get": {
+        "tags": [
+          "v1-creators-dedup"
+        ],
+        "summary": "List Unassigned Creators Items",
+        "operationId": "list_unassigned_creators_items_api_v1_creators_unassigned_get",
+        "parameters": [
+          {
+            "name": "content_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "cn_selfie",
+              "title": "Content Type"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 80,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Unassigned Creators Items Api V1 Creators Unassigned Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/creators/studios": {
+      "get": {
+        "tags": [
+          "v1-creators-dedup"
+        ],
+        "summary": "List Category Studios",
+        "operationId": "list_category_studios_api_v1_creators_studios_get",
+        "parameters": [
+          {
+            "name": "content_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "western",
+              "title": "Content Type"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 300,
+              "minimum": 1,
+              "default": 120,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Category Studios Api V1 Creators Studios Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/creators/{creator_id}/claim-item": {
+      "post": {
+        "tags": [
+          "v1-creators-dedup"
+        ],
+        "summary": "Claim Item To Creator Api",
+        "operationId": "claim_item_to_creator_api_api_v1_creators__creator_id__claim_item_post",
+        "parameters": [
+          {
+            "name": "creator_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Creator Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Claim Item To Creator Api Api V1 Creators  Creator Id  Claim Item Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/creators/{creator_id}": {
       "get": {
         "tags": [
@@ -6326,6 +6527,73 @@
         }
       }
     },
+    "/api/v1/quality/recycle-bin/{recycle_id}": {
+      "delete": {
+        "tags": [
+          "v1-m2-scraper"
+        ],
+        "summary": "Quality Recycle Purge One",
+        "operationId": "quality_recycle_purge_one_api_v1_quality_recycle_bin__recycle_id__delete",
+        "parameters": [
+          {
+            "name": "recycle_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Recycle Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Quality Recycle Purge One Api V1 Quality Recycle Bin  Recycle Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/quality/recycle-bin/purge": {
+      "post": {
+        "tags": [
+          "v1-m2-scraper"
+        ],
+        "summary": "Quality Recycle Purge All",
+        "operationId": "quality_recycle_purge_all_api_v1_quality_recycle_bin_purge_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Quality Recycle Purge All Api V1 Quality Recycle Bin Purge Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/ai/llm/config": {
       "get": {
         "tags": [
@@ -6416,6 +6684,49 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Test Profile Api V1 Ai Llm Test Profile Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ai/llm/models": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "List Profile Models",
+        "operationId": "list_profile_models_api_v1_ai_llm_models_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileTestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response List Profile Models Api V1 Ai Llm Models Post"
                 }
               }
             }
@@ -17947,6 +18258,49 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Test Profile Api User Ai Test Profile Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/ai/models": {
+      "post": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "List Profile Models",
+        "operationId": "list_profile_models_api_user_ai_models_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileTestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response List Profile Models Api User Ai Models Post"
                 }
               }
             }

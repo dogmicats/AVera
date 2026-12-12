@@ -37,6 +37,7 @@ import {
   fetchTriageInbox,
   fetchV1Libraries,
   fetchV1LlmConfig,
+  fetchV1LlmModels,
   fetchV1LlmUsage,
   fixTriageItem,
   markTriageNonStandard,
@@ -460,6 +461,8 @@ const AiAndSubtitlesTab: React.FC = () => {
   const [profName, setProfName] = useState('');
   const [supportsVision, setSupportsVision] = useState(false);
   const [editingProfileId, setEditingProfileId] = useState('');
+  const [liveModels, setLiveModels] = useState<string[]>([]);
+  const [fetchingModels, setFetchingModels] = useState(false);
   const [testState, setTestState] = useState<{ ok: boolean | null; msg: string }>({ ok: null, msg: '' });
   const [aliasFrom, setAliasFrom] = useState('');
   const [aliasTo, setAliasTo] = useState('');
@@ -528,6 +531,7 @@ const AiAndSubtitlesTab: React.FC = () => {
 
   const handleSelectPreset = (nextId: string) => {
     setPresetId(nextId);
+    setLiveModels([]);
     setTestState({ ok: null, msg: '' });
     if (!nextId) return;
     const chosen = presets.find((p) => p.id === nextId);
@@ -700,61 +704,104 @@ const AiAndSubtitlesTab: React.FC = () => {
           {/* 自动填入的默认项（模型与接口地址，可按需微调） */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-white/[0.06]">
             <div>
-              <div className="flex items-center justify-between text-[var(--text-dim)] mb-1.5">
+              <div className="flex items-center justify-between text-[var(--text-dim)] mb-1.5 gap-2">
                 <label htmlFor="llm-model-field">
-                  模型名{activePreset && activePreset.id !== 'custom' ? '（已自动预选）' : ''}
+                  模型名{liveModels.length > 0 ? `（已拉取 ${liveModels.length} 个实时模型）` : activePreset && activePreset.id !== 'custom' ? '（已预选）' : ''}
                 </label>
-                {activePreset && activePreset.models.length > 0 ? (
+                <div className="flex items-center gap-2.5">
                   <button
                     type="button"
-                    onClick={() => {
-                      if (customModelMode) {
-                        setCustomModelMode(false);
-                        if (!activePreset.models.includes(model)) {
-                          setModel(activePreset.defaultModel || activePreset.models[0] || '');
+                    disabled={fetchingModels || !baseUrl.trim()}
+                    onClick={async () => {
+                      setFetchingModels(true);
+                      try {
+                        const r = await fetchV1LlmModels({
+                          profile_id: editingProfileId || undefined,
+                          draft: {
+                            base_url: baseUrl.trim(),
+                            ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+                          },
+                        });
+                        if (r.ok && r.models.length > 0) {
+                          setLiveModels(r.models);
+                          setCustomModelMode(false);
+                          if (!r.models.includes(model)) {
+                            setModel(r.models[0]);
+                          }
+                          pushToast(`已从接口拉取 ${r.models.length} 个最新可用模型`, 'accent');
+                        } else {
+                          pushToast(r.error || '未能拉取模型列表，请检查接口地址与 API Key', 'danger');
                         }
-                      } else {
-                        setCustomModelMode(true);
+                      } catch {
+                        pushToast('拉取模型列表失败，请检查网络或代理', 'danger');
+                      } finally {
+                        setFetchingModels(false);
                       }
                     }}
-                    className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                    className="text-[11px] text-emerald-300 hover:underline cursor-pointer disabled:opacity-50"
                   >
-                    {customModelMode ? '切回推荐列表' : '手动输入模型名'}
+                    {fetchingModels ? '拉取中…' : '拉取最新模型'}
                   </button>
-                ) : null}
+                  {(liveModels.length > 0 || (activePreset && activePreset.models.length > 0)) ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const poolModels = liveModels.length > 0 ? liveModels : activePreset?.models || [];
+                        if (customModelMode) {
+                          setCustomModelMode(false);
+                          if (poolModels.length > 0 && !poolModels.includes(model)) {
+                            setModel(poolModels[0]);
+                          }
+                        } else {
+                          setCustomModelMode(true);
+                        }
+                      }}
+                      className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                    >
+                      {customModelMode ? '切回下拉列表' : '手动输入'}
+                    </button>
+                  ) : null}
+                </div>
               </div>
-              {useModelSelect && activePreset ? (
-                <select
-                  id="llm-model-field"
-                  value={activePreset.models.includes(model) ? model : activePreset.defaultModel}
-                  onChange={(e) => {
-                    if (e.target.value === '__custom__') {
-                      setCustomModelMode(true);
-                      return;
-                    }
-                    setModel(e.target.value);
-                  }}
-                  className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--accent)] cursor-pointer"
-                >
-                  {activePreset.models.map((m) => (
-                    <option key={m} value={m} className="bg-[#161215] text-white">
-                      {m}
-                      {m === activePreset.defaultModel ? '（推荐默认）' : ''}
-                    </option>
-                  ))}
-                  <option value="__custom__" className="bg-[#161215] text-white/75">
-                    自定义其他模型名…
-                  </option>
-                </select>
-              ) : (
-                <input
-                  id="llm-model-field"
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder="例如 deepseek-chat / gpt-4o-mini / qwen-plus"
-                  className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--accent)]"
-                />
-              )}
+              {(() => {
+                const dropdownModels = liveModels.length > 0 ? liveModels : activePreset?.models || [];
+                const showSelect = dropdownModels.length > 0 && !customModelMode;
+                if (showSelect) {
+                  return (
+                    <select
+                      id="llm-model-field"
+                      value={dropdownModels.includes(model) ? model : dropdownModels[0]}
+                      onChange={(e) => {
+                        if (e.target.value === '__custom__') {
+                          setCustomModelMode(true);
+                          return;
+                        }
+                        setModel(e.target.value);
+                      }}
+                      className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--accent)] cursor-pointer"
+                    >
+                      {dropdownModels.map((m) => (
+                        <option key={m} value={m} className="bg-[#161215] text-white">
+                          {m}
+                          {liveModels.length === 0 && m === activePreset?.defaultModel ? '（推荐）' : ''}
+                        </option>
+                      ))}
+                      <option value="__custom__" className="bg-[#161215] text-white/75">
+                        自定义其他模型名…
+                      </option>
+                    </select>
+                  );
+                }
+                return (
+                  <input
+                    id="llm-model-field"
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                    placeholder="例如 gemini-flash-latest / deepseek-chat / gpt-4o-mini"
+                    className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white focus:outline-none focus:border-[var(--accent)]"
+                  />
+                );
+              })()}
             </div>
 
             <div>
@@ -971,9 +1018,30 @@ const AiAndSubtitlesTab: React.FC = () => {
                         model: cleanModel,
                         ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
                       });
+                  let fetched = Array.isArray((r as { available_models?: unknown }).available_models)
+                    ? ((r as { available_models?: string[] }).available_models ?? [])
+                    : [];
+                  if (r.ok && fetched.length === 0) {
+                    try {
+                      const ml = await fetchV1LlmModels({
+                        profile_id: editingProfileId || undefined,
+                        draft: { base_url: cleanUrl, ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}) },
+                      });
+                      if (ml.ok && ml.models.length > 0) fetched = ml.models;
+                    } catch {
+                      // non-fatal
+                    }
+                  }
+                  if (fetched.length > 0) {
+                    setLiveModels(fetched);
+                    if (!r.ok && !fetched.includes(cleanModel)) {
+                      setCustomModelMode(false);
+                      setModel(fetched[0]);
+                    }
+                  }
                   setTestState(
                     r.ok
-                      ? { ok: true, msg: `连通成功 (${Math.round(Number(r.latency_ms ?? 0))}ms)` }
+                      ? { ok: true, msg: `连通成功 (${Math.round(Number(r.latency_ms ?? 0))}ms)${fetched.length ? ` · 已同步 ${fetched.length} 个最新模型` : ''}` }
                       : { ok: false, msg: `连接失败：${String(r.error || '请检查 API Key 或网络')}` },
                   );
                 } catch (e) {

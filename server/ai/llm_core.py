@@ -469,12 +469,13 @@ class LLMCore:
             msg = msg.replace(secret, "***")
         return msg[:180]
 
-    def _probe_available_models(self, profile: dict[str, Any]) -> list[str]:
+    def _probe_available_models(self, profile: dict[str, Any], *, limit: int = 40) -> tuple[list[str], str]:
         base = profile["base_url"].rstrip("/")
         url = f"{base}/models"
-        headers = {"Authorization": f"Bearer {profile['api_key'].strip()}"} if profile["api_key"].strip() else {}
+        secret = profile["api_key"].strip()
+        headers = {"Authorization": f"Bearer {secret}"} if secret else {}
         _, proxy = self.proxy_router.resolve(url, channel="ai_proxy")
-        kwargs: dict[str, Any] = {"timeout": 5.0, "trust_env": False}
+        kwargs: dict[str, Any] = {"timeout": 8.0, "trust_env": False}
         if self._transport is not None:
             kwargs["transport"] = self._transport
         elif proxy:
@@ -483,18 +484,55 @@ class LLMCore:
             with httpx.Client(**kwargs) as client:
                 r = client.get(url, headers=headers)
             if not r.is_success:
-                return []
+                detail = self._extract_error_detail(r, secret)
+                return [], f"HTTP {r.status_code}" + (f"：{detail}" if detail else "")
             body = r.json()
             rows = body.get("data") if isinstance(body, dict) else (body if isinstance(body, list) else [])
-            ids: list[str] = []
+            raw_ids: list[str] = []
+            seen: set[str] = set()
+            skip_kw = ("embedding", "embed-", "imagen", "veo-", "tts", "audio", "whisper", "moderation", "aqa", "bison", "gecko", "lyria", "robotics")
             for row in rows or []:
-                if isinstance(row, dict) and row.get("id"):
-                    mid = str(row["id"]).removeprefix("models/")
-                    if any(k in mid.lower() for k in ("gemini", "gpt", "deepseek", "qwen", "claude", "llama")):
-                        ids.append(mid)
-            return ids[:6]
+                if not isinstance(row, dict) or not row.get("id"):
+                    continue
+                mid = str(row["id"]).strip().removeprefix("models/")
+                low = mid.lower()
+                if not mid or mid in seen or any(sk in low for sk in skip_kw):
+                    continue
+                seen.add(mid)
+                raw_ids.append(mid)
+
+            def _rank(m: str) -> tuple[int, float, str]:
+                low = m.lower()
+                is_latest = 0 if low.endswith("-latest") else 1
+                ver_m = re.search(r"(?:gemini|gpt|deepseek|claude|qwen)[^\d]*(\d+(?:\.\d+)?)", low)
+                ver = float(ver_m.group(1)) if ver_m else 0.0
+                # Higher version first, then -latest aliases, then non-preview/exp before preview
+                preview_pen = 1 if any(k in low for k in ("preview", "exp", "001")) else 0
+                return (preview_pen if is_latest else 0, -ver, m)
+
+            raw_ids.sort(key=_rank)
+            return raw_ids[:limit], ""
         except Exception:
-            return []
+            return [], "无法连接模型列表接口，请检查网络或代理。"
+
+    def list_models(self, profile_id: str = "", draft: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Fetch live chat-capable model IDs from `{base_url}/models` for the given profile or draft."""
+        draft = draft or {}
+        pid = profile_id or draft.get("id")
+        saved = next((p for p in self.cfg.profiles if p.get("id") == pid), None)
+        if not pid and not draft:
+            saved = resolve_profile_for_task(self.cfg, "")
+        elif not pid and draft and not str(draft.get("api_key") or "").strip():
+            base_draft = str(draft.get("base_url") or "").strip().rstrip("/")
+            if base_draft and base_draft == self.cfg.base_url.strip().rstrip("/"):
+                saved = resolve_profile_for_task(self.cfg, "")
+        if saved and "base_url" in draft and str(draft["base_url"]).strip().rstrip("/") != saved["base_url"].rstrip("/"):
+            saved = {**saved, "api_key": ""}
+        profile = _profile(draft, saved)
+        if not profile["base_url"].strip():
+            return {"ok": False, "models": [], "error": "请先选择服务商或填写接口地址。"}
+        models, err = self._probe_available_models(profile, limit=50)
+        return {"ok": bool(models) and not err, "models": models, "error": err}
 
     def test_profile(self, profile_id: str = "", draft: dict[str, Any] | None = None) -> dict[str, Any]:
         """Test the requested endpoint only. A draft must never change saved routes or the breaker."""
@@ -507,7 +545,7 @@ class LLMCore:
             # A test draft targeting another endpoint must supply its own credentials.
             saved = {**saved, "api_key": ""}
         profile = _profile(draft, saved)
-        result = {"ok": False, "model": profile["model"], "latency_ms": 0, "error": ""}
+        result: dict[str, Any] = {"ok": False, "model": profile["model"], "latency_ms": 0, "error": "", "available_models": []}
         if not _valid_profile(profile):
             return {**result, "error": "请检查模型配置、接口地址和密钥。"}
         body = {"model": profile["model"], "temperature": profile["temperature"], "max_tokens": 8,
@@ -519,10 +557,11 @@ class LLMCore:
             if not response.is_success:
                 detail = self._extract_error_detail(response, profile["api_key"].strip())
                 hint = ""
-                if response.status_code == 404:
-                    avail = self._probe_available_models(profile)
+                if response.status_code in (400, 404):
+                    avail, _ = self._probe_available_models(profile, limit=40)
+                    result["available_models"] = avail
                     if avail:
-                        hint = f"（当前可用模型示例：{', '.join(avail[:4])}）"
+                        hint = f"（已自动拉取可用模型，如：{', '.join(avail[:4])}，请直接在上方下拉框选择）"
                 if detail:
                     result["error"] = f"模型测试失败（HTTP {response.status_code}：{detail}）{hint}"
                 else:

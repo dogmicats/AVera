@@ -249,15 +249,15 @@ export const HomePage: React.FC = () => {
 
     libraries: (home?.libraries && home.libraries.length > 0) || smartGroups.length > 0 ? (
       <section className="space-y-6">
-        {/* AVera 独创：不受硬盘目录束缚的智能分组（有分组直接置顶；尚无分组时给出高亮引导卡） */}
+        {/* 首页分组（克制极简，严禁长文案） */}
         {smartGroups.length > 0 ? (
           <div>
             <SectionHeader
-              title="智能分组"
-              badge="不受目录限制 · 自动更新"
+              title="分组"
+              badge={`${smartGroups.length} 个`}
               action={
                 <GlassCapsule size="sm" onClick={() => navigate('/library')}>
-                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 筛选新建分组 <ChevronRight className="w-3.5 h-3.5" />
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 新建分组 <ChevronRight className="w-3.5 h-3.5" />
                 </GlassCapsule>
               }
             />
@@ -281,11 +281,6 @@ export const HomePage: React.FC = () => {
                         <div className="w-full h-full bg-[var(--card)]" />
                       )}
                       <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
-                      <div className="absolute top-2.5 left-3">
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--accent)] text-[var(--on-accent)]">
-                          智能分组
-                        </span>
-                      </div>
                       <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
                         <div className="min-w-0">
                           <div className="text-sm font-bold text-white pill-shadow-text truncate">
@@ -303,19 +298,12 @@ export const HomePage: React.FC = () => {
             </div>
           </div>
         ) : !guideDismissed ? (
-          <div className="relative rounded-3xl p-5 md:p-6 border border-[rgba(var(--ink-rgb),0.45)] bg-gradient-to-r from-[var(--soft)] via-white/[0.04] to-transparent backdrop-blur-xl flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1.5 max-w-2xl">
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-[var(--accent)] text-[var(--on-accent)]">
-                <Layers className="w-3 h-3" /> AVera 独创 · 摆脱硬盘目录束缚
-              </div>
-              <div className="text-base md:text-lg font-bold text-white">
-                试试「智能分组」——不再被 Emby 式文件夹绑死
-              </div>
-              <p className="text-xs text-[var(--text-dim)] leading-relaxed">
-                下方默认保留你熟悉的物理媒体库；同时你可以按大类、网黄、标签或评分自由组合生成动态分组挂在首页，新片自动归类、换硬盘改路径永不失效。
-              </p>
+          <div className="rounded-2xl px-4 py-3 border border-[rgba(var(--ink-rgb),0.4)] bg-[var(--soft)]/40 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-white">
+              <Layers className="w-4 h-4 text-[var(--ink)] shrink-0" />
+              <span>可把常用筛选存为「分组」直接挂在首页，随新片自动更新</span>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-2">
               {isAdmin ? (
                 <PrimaryCta
                   size="sm"
@@ -325,23 +313,23 @@ export const HomePage: React.FC = () => {
                     try {
                       const res = await applyRecommendedGroupsV1();
                       await qc.invalidateQueries({ queryKey: ['smart-groups'] });
-                      pushToast(`已为你一键生成 ${res.created_count || 0} 个首页智能分组`, 'accent');
+                      pushToast(`已生成 ${res.created_count || 0} 个首页分组`, 'accent');
                     } catch {
-                      pushToast('生成推荐分组失败，请稍后重试', 'danger');
+                      pushToast('生成失败，请稍后重试', 'danger');
                     } finally {
                       setApplyingGroups(false);
                     }
                   }}
                 >
-                  <Sparkles className="w-3.5 h-3.5" /> {applyingGroups ? '生成中…' : '一键生成推荐分组'}
+                  <Sparkles className="w-3.5 h-3.5" /> {applyingGroups ? '生成中…' : '一键生成分组'}
                 </PrimaryCta>
               ) : null}
-              <GlassCapsule size="sm" edgeLight onClick={() => navigate('/library')}>
-                去片库自由筛选创建 <ChevronRight className="w-3.5 h-3.5" />
+              <GlassCapsule size="sm" onClick={() => navigate('/library')}>
+                去片库自建
               </GlassCapsule>
               <button
                 type="button"
-                aria-label="暂时收起引导"
+                aria-label="收起提示"
                 onClick={() => {
                   setGuideDismissed(true);
                   try {
@@ -350,9 +338,9 @@ export const HomePage: React.FC = () => {
                     // ignore storage error
                   }
                 }}
-                className="p-1.5 rounded-full text-[var(--text-dim)] hover:text-white cursor-pointer"
+                className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
           </div>

@@ -246,6 +246,55 @@ def build_creators_router() -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.get("/creators/unassigned")
+    def list_unassigned_creators_items(
+        content_type: str = Query(default="cn_selfie"),
+        q: str = Query(default=""),
+        limit: int = Query(default=80, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.creators.list_unassigned_items(
+            content_type=content_type,
+            q=q,
+            limit=limit,
+            offset=offset,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+            sign_fn=lambda iid: ctx.sign_media_urls(iid),
+        )
+
+    @router.get("/creators/studios")
+    def list_category_studios(
+        content_type: str = Query(default="western"),
+        q: str = Query(default=""),
+        limit: int = Query(default=120, ge=1, le=300),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.creators.list_studios(
+            content_type=content_type,
+            q=q,
+            limit=limit,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+            sign_fn=lambda iid: ctx.sign_media_urls(iid),
+        )
+
+    @router.post("/creators/{creator_id}/claim-item")
+    def claim_item_to_creator_api(
+        creator_id: int,
+        payload: dict[str, Any],
+        _admin: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        item_id = int(payload.get("item_id") or 0)
+        if item_id <= 0:
+            raise HTTPException(status_code=400, detail="缺少有效 item_id")
+        try:
+            return ctx.creators.claim_item_to_creator(creator_id, item_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @router.get("/creators/{creator_id}")
     def get_creator_detail(
         creator_id: int,

@@ -1050,6 +1050,137 @@ class CreatorHubService:
             )
         return {"ok": True, "keep_id": keep_id, "keep_name": keep_name, "merged": merged_count, "aliases": list(dict.fromkeys(all_aliases))}
 
+    def list_unassigned_items(
+        self,
+        *,
+        content_type: str = "cn_selfie",
+        q: str = "",
+        limit: int = 80,
+        offset: int = 0,
+        allowed_library_keys: set[str] | None = None,
+        sign_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """List standalone / unrecognized videos with NO creator linked yet, scoped by RBAC."""
+        lim = max(1, min(200, int(limit or 80)))
+        off = max(0, int(offset or 0))
+        ct_low = (content_type or "cn_selfie").strip().lower()
+        needle = (q or "").strip().lower()
+        scope, params = _library_scope(allowed_library_keys)
+        with self.db.catalog_db() as cconn:
+            if allowed_library_keys is not None:
+                allowed_ids = {
+                    int(r[0])
+                    for r in cconn.execute(f"SELECT DISTINCT item_id FROM catalog_sources WHERE {scope}", params).fetchall()
+                }
+            else:
+                allowed_ids = None
+            rows = cconn.execute(
+                "SELECT ci.id, ci.canonical_key, ci.number, ci.title, ci.release_date, ci.studio, "
+                "ci.poster_path, ci.fanart_path, ci.runtime_sec, ci.updated_at "
+                "FROM catalog_items ci "
+                "WHERE LOWER(COALESCE(ci.content_type,'')) = ? "
+                "AND NOT EXISTS (SELECT 1 FROM item_actors ia WHERE ia.item_id = ci.id) "
+                "ORDER BY ci.updated_at DESC, ci.id DESC",
+                (ct_low,),
+            ).fetchall()
+        filtered = []
+        for r in rows:
+            iid = int(r["id"])
+            if allowed_ids is not None and iid not in allowed_ids:
+                continue
+            if needle and needle not in str(r["title"] or "").lower() and needle not in str(r["number"] or "").lower():
+                continue
+            filtered.append(dict(r))
+        total = len(filtered)
+        page = filtered[off : off + lim]
+        out = []
+        for it in page:
+            iid = int(it["id"])
+            urls = sign_fn(iid) if callable(sign_fn) and (it.get("poster_path") or it.get("fanart_path")) else {}
+            out.append({
+                "id": iid,
+                "canonical_key": it["canonical_key"],
+                "number": it["number"] or it["canonical_key"],
+                "title": it["title"] or it["number"] or it["canonical_key"],
+                "release": it["release_date"] or "",
+                "studio": it["studio"] or "",
+                "runtime_sec": int(it["runtime_sec"] or 0),
+                "poster": urls.get("thumb_md", "") if urls else "",
+                "fanart": urls.get("thumb_md", "") if urls else "",
+            })
+        return {"ok": True, "items": out, "total": total, "limit": lim, "offset": off}
+
+    def claim_item_to_creator(self, creator_id: int, item_id: int) -> dict[str, Any]:
+        """Link a standalone item to an existing creator and sync actors_json."""
+        now = utc_now_iso()
+        with self.db.catalog_db() as cconn:
+            cr = cconn.execute("SELECT id, canonical_name FROM actors WHERE id = ?", (int(creator_id),)).fetchone()
+            if not cr:
+                raise FileNotFoundError(f"创作者不存在：#{creator_id}")
+            it = cconn.execute("SELECT id, actors_json FROM catalog_items WHERE id = ?", (int(item_id),)).fetchone()
+            if not it:
+                raise FileNotFoundError(f"影片不存在：#{item_id}")
+            cname = str(cr["canonical_name"])
+            cconn.execute("INSERT OR IGNORE INTO item_actors(item_id, actor_id) VALUES(?,?)", (int(item_id), int(creator_id)))
+            arr = json.loads(it["actors_json"] or "[]")
+            if cname not in arr:
+                arr.append(cname)
+                cconn.execute(
+                    "UPDATE catalog_items SET actors_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(arr, ensure_ascii=False), now, int(item_id)),
+                )
+        return {"ok": True, "creator_id": int(creator_id), "item_id": int(item_id), "creator_name": cname}
+
+    def list_studios(
+        self,
+        *,
+        content_type: str = "western",
+        q: str = "",
+        limit: int = 120,
+        allowed_library_keys: set[str] | None = None,
+        sign_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """List distinct studios (e.g. Deeper, Blacked, Vixen) cleanly separated from performers."""
+        ct_low = (content_type or "western").strip().lower()
+        needle = (q or "").strip().lower()
+        scope, params = _library_scope(allowed_library_keys)
+        with self.db.catalog_db() as cconn:
+            if allowed_library_keys is not None:
+                allowed_ids = {
+                    int(r[0])
+                    for r in cconn.execute(f"SELECT DISTINCT item_id FROM catalog_sources WHERE {scope}", params).fetchall()
+                }
+            else:
+                allowed_ids = None
+            rows = cconn.execute(
+                "SELECT id, studio, poster_path, fanart_path FROM catalog_items "
+                "WHERE LOWER(COALESCE(content_type,'')) = ? AND TRIM(COALESCE(studio,'')) != '' "
+                "ORDER BY release_date DESC, id DESC",
+                (ct_low,),
+            ).fetchall()
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            iid = int(r["id"])
+            if allowed_ids is not None and iid not in allowed_ids:
+                continue
+            st = str(r["studio"] or "").strip()
+            if not st or (needle and needle not in st.lower()):
+                continue
+            grouped.setdefault(st, []).append(dict(r))
+        ordered = sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0].lower()))
+        items = []
+        for st, lst in ordered[: max(1, min(300, int(limit or 120)))]:
+            posters = []
+            for row in lst:
+                if len(posters) >= 3:
+                    break
+                if callable(sign_fn) and (row.get("fanart_path") or row.get("poster_path")):
+                    u = sign_fn(int(row["id"])).get("thumb_md", "")
+                    if u:
+                        posters.append(u)
+            items.append({"studio": st, "item_count": len(lst), "preview_posters": posters})
+        return {"ok": True, "items": items, "total": len(ordered)}
+
     def dismiss_creator_and_block(self, creator_id: int) -> dict[str, Any]:
         """Delete a bogus auto-extracted creator card and permanently block its name in `creator_blocklist`."""
         now = utc_now_iso()

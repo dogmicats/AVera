@@ -38,6 +38,7 @@ import {
   fixTriageItem,
   markTriageNonStandard,
   previewOrganizer,
+  purgeRecycleBinV1,
   recycleRedundantSource,
   resetScraperSource,
   restoreRecycledFile,
@@ -262,7 +263,7 @@ export const LibraryAndCleanupTab: React.FC = () => {
         <SectionHeader
           title="智能洗版清理"
           badge={groups.length > 0 ? `${groups.length} 组 · 可腾出 ${(redundant?.reclaimable_gb ?? 0).toFixed(2)} GB` : '片库清爽'}
-          subtitle="仅将低配重复副本移入同卷 .avera_recycle 回收站，绝不硬删，随时可一键原地还原"
+          subtitle="移入回收站不会立刻删文件，而是暂存在同硬盘内随时可还原；确认无误后在下方清空回收站才会真正释放空间。"
           action={
             <GlassCapsule size="sm" onClick={() => { void refetchRed(); void refetchBin(); }}>
               <RefreshCw className="w-3.5 h-3.5" /> 重新扫描
@@ -357,28 +358,80 @@ export const LibraryAndCleanupTab: React.FC = () => {
           </div>
         )}
 
-        {/* 安全回收站（有条目时直接可见） */}
-        {binItems.length > 0 ? (
-          <div className="pt-4 border-t border-[var(--stroke)] space-y-2">
-            <div className="text-xs font-semibold text-white">同卷安全回收站（{binItems.length} 个文件可随时还原）</div>
-            {binItems.map((r) => (
-              <div key={String(r.id)} className="px-3.5 py-2 rounded-xl bg-white/[0.04] flex items-center justify-between gap-3 text-xs">
-                <span className="font-mono text-white/85 truncate">{String(r.original_path || r.recycle_path || '')}</span>
-                <GlassCapsule
-                  size="sm"
-                  onClick={async () => {
-                    await restoreRecycledFile(Number(r.id));
-                    pushToast('已原地还原文件', 'accent');
-                    await refetchBin();
-                    await refetchRed();
-                  }}
-                >
-                  <RotateCcw className="w-3 h-3" /> 原地还原
-                </GlassCapsule>
-              </div>
-            ))}
+        {/* 回收站管理（暂存中 -> 可还原，或彻底清空真释放空间） */}
+        <div className="pt-4 border-t border-[var(--stroke)] space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-white font-semibold">
+              回收站（{binItems.length} 个暂存文件
+              {binItems.length > 0
+                ? ` · 占 ${formatBytes(binItems.reduce((s, r) => s + Number(r.file_size || 0), 0))}`
+                : ' · 暂无文件'}）
+            </div>
+            {binItems.length > 0 ? (
+              <GlassCapsule
+                size="sm"
+                className="text-rose-300"
+                onClick={async () => {
+                  if (!window.confirm(`确认彻底删除回收站中的全部 ${binItems.length} 个文件以释放硬盘空间？此操作不可恢复。`)) return;
+                  const r = await purgeRecycleBinV1();
+                  pushToast(
+                    r.read_only_blocked
+                      ? '部分文件所在磁盘为只读挂载，请在宿主机手动清理'
+                      : `已清空 ${r.purged} 个文件，释放 ${r.freed_gb} GB`,
+                    r.read_only_blocked ? 'danger' : 'accent',
+                  );
+                  await refetchBin();
+                }}
+              >
+                <Trash2 className="w-3 h-3" /> 清空回收站释放空间
+              </GlassCapsule>
+            ) : null}
           </div>
-        ) : null}
+          {binItems.length === 0 ? (
+            <div className="text-[11px] text-[var(--text-dim)]">
+              移入回收站的旧版影片会显示在这里，你可以随时一键还原，或在确认无误后彻底删除释放空间。
+            </div>
+          ) : (
+            binItems.map((r) => (
+              <div key={String(r.id)} className="px-3.5 py-2 rounded-xl bg-white/[0.04] flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="font-mono text-white/85 truncate">{String(r.original_path || r.recycle_path || '')}</div>
+                  {Number(r.file_size || 0) > 0 ? (
+                    <div className="text-[11px] text-[var(--text-faint)] tabular-nums">{formatBytes(Number(r.file_size))}</div>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <GlassCapsule
+                    size="sm"
+                    onClick={async () => {
+                      await restoreRecycledFile(Number(r.id));
+                      pushToast('已原地还原文件', 'accent');
+                      await refetchBin();
+                      await refetchRed();
+                    }}
+                  >
+                    <RotateCcw className="w-3 h-3" /> 还原
+                  </GlassCapsule>
+                  <GlassCapsule
+                    size="sm"
+                    className="text-rose-300"
+                    onClick={async () => {
+                      if (!window.confirm('确认彻底删除该文件以释放空间？此操作不可恢复。')) return;
+                      const res = await purgeRecycleBinV1(Number(r.id));
+                      pushToast(
+                        res.read_only_blocked ? '该目录为只读挂载，暂无法彻底删除' : '已彻底删除并释放空间',
+                        res.read_only_blocked ? 'danger' : 'accent',
+                      );
+                      await refetchBin();
+                    }}
+                  >
+                    <Trash2 className="w-3 h-3" /> 彻底删除
+                  </GlassCapsule>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
       </section>
 
       {/* 3. 本地文件整理（默认保守折叠，先预览再执行，随时撤销） */}

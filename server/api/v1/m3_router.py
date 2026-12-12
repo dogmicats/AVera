@@ -198,6 +198,13 @@ def mount_ai_routes(router: APIRouter, *, compat: bool = False) -> None:
     ) -> dict[str, Any]:
         return ctx.llm.test_profile(payload.profile_id, payload.draft)
 
+    @router.post(prefix + "/models")
+    def list_profile_models(
+        payload: ProfileTestRequest,
+        _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.llm.list_models(payload.profile_id, payload.draft)
+
     @router.get("/ai/analyzed")
     def analyzed(
         limit: int = Query(default=30, ge=1, le=100),

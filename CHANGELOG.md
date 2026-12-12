@@ -3,9 +3,19 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 20:52
+## [0.3.5-m3.5.1] - 2026-12-12 21:14
 
-> 影响前序版本：① 媒体库选中任意内容大类（如 `JAV` / `国产自拍·网黄` / `欧美` / `里番`）时，「目录」行现在严格只展示真正包含该大类影片的目录，并自动清除不匹配的旧目录选择；② 进入「国产自拍/网黄」频道时，主视图默认改为「按网黄人物头像墙」（移除跳去 JAV 女优页的错误入口），点人下钻看 TA 的全部视频并内置视觉查重抽屉；进入「里番 / 3D·AI漫剧」时默认开启「按系列折叠连载卡」；③ 首页在保留 Emby 式物理媒体库默认兼容的同时，置顶呈现「智能分组」卡片墙或高亮引导卡（支持一键生成推荐分组）；④ `LLMCore.test_profile()` 对 Gemini / OpenAI / OpenRouter 不再附带 DeepSeek 专属 `thinking` 参数，并在 HTTP 错误（含 404）时脱敏透出上游真实原因与 `/models` 可用模型示例。
+> 影响前序版本：① 洗版扫描（`GET /api/v1/quality/redundant`）现在严格按分集/场景标识（`scene_1..5`、`part_1..N`、`ep1..N`、`CD1..2`、`第N集`）隔离不同片段，并过滤无实盘文件的幽灵 `0 B` 源，彻底消除误将多集正片或唯一实盘 FC2 视频判为可删旧版的风险；② 洗版页内新增透明回收站管理（人话解释「暂存未删 / 清空才释放空间」，新增单条彻底删除与「清空回收站释放空间」）；③ 媒体库与创作者墙持久化记住排序、升降序与布局偏好；④ 「国产自拍/网黄」人物墙新增「未归属散片/孤片」独立卡片与一键归入已有网黄；⑤ 「欧美」频道彻底拆分为「全部影片 / 按演员 / 按厂牌」三独立视角；⑥ LLM 模型配置更新最新 Gemini 默认列表，新增 `POST /api/v1/ai/llm/models` 实时拉取最新模型列表并在「测试连通」后自动回填下拉框；同步按 `4204baf` 精简首页分组引导文案。
+
+### Fixed & Upgraded (洗版安全防误删 + 回收站人话清空 + 排序持久化 + 未归属散片 + 欧美演员/厂牌拆分 + LLM 实时拉取最新模型)
+- **洗版引擎安全加固与回收站清空 (`server/scraper/quality.py`, `server/api/v1/m2_router.py`, `apps/web/src/components/admin/ScraperQualityOrganizerPanels.tsx`)**:
+  - `scan_redundant_versions()` 按 `_extract_part_or_scene_key()` 分桶，杜绝 `scene_1..5` / `part_1..N` / `ep1..N` 互相洗版；过滤不在 `libraries` 或非真实路径的幽灵 `0 B` 源，并自动为实盘 `file_size=0` 文件补回真实大小；
+  - 新增 `DELETE /api/v1/quality/recycle-bin/{id}` 与 `POST /api/v1/quality/recycle-bin/purge`，前端洗版页清晰展示暂存件数与占用空间，支持还原与彻底清空。
+- **LLM 实时拉取最新模型列表 (`server/ai/llm_core.py`, `server/api/v1/m3_router.py`, `apps/web/src/design/llmPresets.ts`, `apps/web/src/pages/AdminConsolePage.tsx`)**:
+  - 新增 `POST /api/v1/ai/llm/models` 调用 `{base_url}/models` 实时拉取对话模型（自动过滤 `embedding`/`tts`/`imagen` 并按高版本与 `-latest` 置顶排序）；Gemini 预设切至 `gemini-flash-latest` / `gemini-pro-latest` / `gemini-3.5-*`，前端支持一键「拉取最新模型」并在「测试连通」后自动刷新下拉列表。
+- **排序记忆 + 国产散片入口 + 欧美演员/厂牌拆分 + `4204baf` 极简文案 (`server/domains/creators.py`, `server/api/v1/creators_router.py`, `apps/web/src/{pages/LibraryPage.tsx,pages/HomePage.tsx,components/media/CreatorWallView.tsx,api/averaV1.ts}`)**:
+  - `LibraryPage` 与 `CreatorWallView` 持久化 `sort` / `order` / `layout` 至 `localStorage`；
+  - 新增 `GET /api/v1/creators/unassigned`、`POST /api/v1/creators/{id}/claim-item` 与 `GET /api/v1/creators/studios`，落地网黄墙「未归属散片」独立入口及欧美「全部影片 | 按演员 | 按厂牌」三分离视角；精简首页分组提示至克制一行；同步导出 `packages/api-schema/openapi-v1.json`（528 路径）。
 
 ### Upgraded & Fixed (大类原生主视图 + 严格按大类过滤目录 + 首页智能分组高亮引导 + Gemini 404 精准诊断)
 - **按大类严格过滤目录 & 系列折叠回传 (`server/compat/router.py`, `apps/web/src/types/amane.ts`, `apps/web/src/api/client.ts`)**:

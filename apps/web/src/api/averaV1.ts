@@ -52,6 +52,49 @@ function postV1<T = { ok: boolean }>(path: string, payload: object) {
   return transport.request<T>(`/api/v1/${path}`, { method: 'POST', body: JSON.stringify(payload) });
 }
 
+export interface StudioCardV1 {
+  studio: string;
+  item_count: number;
+  preview_posters: string[];
+}
+
+export function fetchUnassignedItemsV1(contentType = 'cn_selfie', q = '', limit = 80) {
+  const sp = new URLSearchParams({ content_type: contentType, limit: String(limit) });
+  if (q.trim()) sp.set('q', q.trim());
+  return transport.request<Page<MediaItem>>(`/api/v1/creators/unassigned?${sp}`);
+}
+
+export function claimItemToCreatorV1(creatorId: number, itemId: number) {
+  return postV1(`creators/${creatorId}/claim-item`, { item_id: itemId });
+}
+
+export function fetchCategoryStudiosV1(contentType = 'western', q = '', limit = 120) {
+  const sp = new URLSearchParams({ content_type: contentType, limit: String(limit) });
+  if (q.trim()) sp.set('q', q.trim());
+  return transport.request<Page<StudioCardV1>>(`/api/v1/creators/studios?${sp}`);
+}
+
+export function fetchV1LlmModels(payload: { profile_id?: string; draft?: Record<string, unknown> }) {
+  return transport.request<{ ok: boolean; models: string[]; error?: string }>('/api/v1/ai/llm/models', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 12000,
+  });
+}
+
+export function purgeRecycleBinV1(recycleId?: number) {
+  if (recycleId !== undefined) {
+    return transport.request<{ ok: boolean; purged: number; freed_gb: number; read_only_blocked?: boolean }>(
+      `/api/v1/quality/recycle-bin/${recycleId}`,
+      { method: 'DELETE' },
+    );
+  }
+  return postV1<{ ok: boolean; purged: number; freed_gb: number; read_only_blocked?: boolean }>(
+    'quality/recycle-bin/purge',
+    {},
+  );
+}
+
 export function fetchCreatorsV1(params: {
   creator_kind?: string; q?: string; sort?: string; limit?: number; offset?: number;
 }) {
@@ -1014,7 +1057,12 @@ export async function testV1LlmConfig(payload: { base_url?: string; api_key?: st
 }
 
 export async function testV1LlmProfile(payload: { profile_id?: string; draft?: Record<string, unknown> }) {
-  return transport.request<{ ok: boolean; latency_ms: number; error?: string }>('/api/v1/ai/llm/test-profile', {
+  return transport.request<{
+    ok: boolean;
+    latency_ms: number;
+    error?: string;
+    available_models?: string[];
+  }>('/api/v1/ai/llm/test-profile', {
     method: 'POST', body: JSON.stringify(payload), timeoutMs: 20000,
   });
 }

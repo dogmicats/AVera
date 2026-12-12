@@ -14,15 +14,59 @@ import datetime as dt
 import errno
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any
 
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.providers.base import compute_marks
 from server.providers.fs_probe import PathState, probe_path
 
 RECYCLE_DIR_NAME = ".avera_recycle"
+_PART_SCENE_RE = re.compile(
+    r"(?:(?<![a-z0-9])(?:cd|disc|disk|part|pt|scene|sc|ep|episode|vol|ch|chapter|act)[\s._\-]*0*(\d{1,3})(?![0-9]))"
+    r"|(?:(?<![a-z0-9])s0*(\d{1,2})e0*(\d{1,3})(?![0-9]))"
+    r"|(?:第\s*0*(\d{1,3})\s*[集话話部章篇回卷])"
+    r"|(上[集部篇]|下[集部篇]|中[集部篇]|前篇|后篇|後篇)",
+    re.I,
+)
+
+
+def _extract_part_or_scene_key(file_path: str, disc_part: str = "") -> str:
+    """Return a canonical part/scene/episode token (e.g. 'scene:3', 'cd:1') so distinct episodes NEVER wash each other."""
+    dp = (disc_part or "").strip().lower()
+    if dp:
+        return f"disc:{dp}"
+    stem = Path(str(file_path or "").replace("\\", "/")).stem
+    m = _PART_SCENE_RE.search(stem)
+    if not m:
+        return ""
+    if m.group(1):
+        prefix = re.match(r"^[a-z]+", m.group(0), re.I)
+        kind = (prefix.group(0).lower() if prefix else "part")
+        if kind in ("sc", "scene"):
+            kind = "scene"
+        elif kind in ("ep", "episode"):
+            kind = "ep"
+        elif kind in ("cd", "disc", "disk", "pt", "part"):
+            kind = "part"
+        return f"{kind}:{int(m.group(1))}"
+    if m.group(2) and m.group(3):
+        return f"ep:s{int(m.group(2))}e{int(m.group(3))}"
+    if m.group(4):
+        return f"ep:{int(m.group(4))}"
+    if m.group(5):
+        return f"part:{m.group(5)}"
+    return ""
+
+
+def _looks_like_real_local_path(raw: str) -> bool:
+    p = (raw or "").strip()
+    if not p:
+        return False
+    return p.startswith("/") or p.startswith("\\\\") or bool(re.match(r"^[A-Za-z]:[\\/]", p))
 _READ_ONLY_ERRNOS = {
     getattr(errno, name)
     for name in ("EROFS", "EACCES", "EPERM")
@@ -107,11 +151,16 @@ class QualityVersionManager:
         return orig_path.parent / RECYCLE_DIR_NAME
 
     def scan_redundant_versions(self) -> dict[str, Any]:
-        """Find multi-version items (excluding multi-disc CD1/CD2 pairs!) and compute reclaimable space."""
+        """Find genuinely redundant multi-version items (strictly excluding multi-disc/scene/episode parts & phantom 0B sources)."""
         groups: list[dict[str, Any]] = []
         total_reclaimable = 0
+        cloud_keys, cloud_roots = get_cloud_mount_scope(self.db)
 
         with self.db.catalog_db() as conn:
+            valid_libs = {
+                str(r["library_key"]): str(r["provider"] or "local")
+                for r in conn.execute("SELECT library_key, provider FROM libraries").fetchall()
+            }
             multi_items = conn.execute(
                 "SELECT ci.id, ci.canonical_key, ci.title, ci.content_type, COUNT(cs.id) AS src_n "
                 "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id = ci.id "
@@ -127,41 +176,85 @@ class QualityVersionManager:
                         (item["id"],),
                     ).fetchall()
                 ]
-                # Separate multi-disc pairs (CD1 + CD2 of the same release are NOT duplicates!)
-                distinct_discs = {s["disc_part"] for s in srcs if s["disc_part"]}
-                if len(distinct_discs) == len(srcs) and len(distinct_discs) > 1:
+                verified_srcs: list[dict[str, Any]] = []
+                for s in srcs:
+                    lk = str(s["library_key"] or "")
+                    fp = str(s["file_path"] or "")
+                    prov = str(s["provider"] or valid_libs.get(lk, "local"))
+                    if valid_libs and lk not in valid_libs:
+                        continue
+                    fsize = int(s["file_size"] or 0)
+                    is_cloud = (lk in cloud_keys) or is_path_on_cloud_mount(fp, cloud_roots)
+                    if prov == "local" and not bool(s["is_strm"]):
+                        if not _looks_like_real_local_path(fp):
+                            continue
+                        if fsize <= 0 and not is_cloud:
+                            p = Path(fp)
+                            try:
+                                if p.is_file():
+                                    fsize = int(p.stat().st_size)
+                                    if fsize > 0:
+                                        conn.execute("UPDATE catalog_sources SET file_size = ? WHERE id = ?", (fsize, int(s["id"])))
+                            except OSError:
+                                pass
+                        if fsize <= 0 and not is_cloud:
+                            continue
+                    s["file_size"] = fsize
+                    s["_part_key"] = _extract_part_or_scene_key(fp, str(s.get("disc_part") or ""))
+                    verified_srcs.append(s)
+
+                if len(verified_srcs) < 2:
                     continue
 
-                ranked = []
-                for s in srcs:
-                    vtags = json.loads(s["version_tags_json"] or "[]")
-                    qscore, qlabel = quality_score_of(vtags, int(s["file_size"] or 0), bool(s["has_external_sub"]))
-                    ranked.append({
-                        "source_id": int(s["id"]),
-                        "library_key": s["library_key"],
-                        "file_path": s["file_path"],
-                        "file_size": int(s["file_size"] or 0),
-                        "disc_part": s["disc_part"],
-                        "marks": compute_marks(vtags, has_external_sub=bool(s["has_external_sub"])),
-                        "quality_score": qscore,
-                        "quality_label": qlabel,
-                        "is_strm": bool(s["is_strm"]),
-                    })
-                ranked.sort(key=lambda x: (-x["quality_score"], -x["file_size"]))
-                best = ranked[0]
-                redundant = [
-                    r for r in ranked[1:]
-                    if r["quality_score"] < best["quality_score"] or (r["disc_part"] == best["disc_part"])
-                ]
-                if not redundant:
+                # Group by part/scene/episode key so Scene 1..5 or CD1..CD2 NEVER wash each other!
+                by_part: dict[str, list[dict[str, Any]]] = {}
+                for s in verified_srcs:
+                    by_part.setdefault(s["_part_key"], []).append(s)
+
+                # If item has multiple distinct parts/scenes and no single part has >= 2 copies, skip completely.
+                best_overall: dict[str, Any] | None = None
+                redundant_all: list[dict[str, Any]] = []
+                for _pk, bucket in by_part.items():
+                    if len(bucket) < 2:
+                        continue
+                    ranked = []
+                    for s in bucket:
+                        vtags = json.loads(s["version_tags_json"] or "[]")
+                        qscore, qlabel = quality_score_of(vtags, int(s["file_size"] or 0), bool(s["has_external_sub"]))
+                        ranked.append({
+                            "source_id": int(s["id"]),
+                            "library_key": s["library_key"],
+                            "file_path": s["file_path"],
+                            "file_size": int(s["file_size"] or 0),
+                            "disc_part": s["disc_part"],
+                            "marks": compute_marks(vtags, has_external_sub=bool(s["has_external_sub"])),
+                            "quality_score": qscore,
+                            "quality_label": qlabel,
+                            "is_strm": bool(s["is_strm"]),
+                        })
+                    ranked.sort(key=lambda x: (-x["quality_score"], -x["file_size"]))
+                    best = ranked[0]
+                    # Safety guard: never wash real files against a 0-byte unknown source.
+                    if best["file_size"] <= 0 and not best["is_strm"]:
+                        continue
+                    bucket_red = [
+                        r for r in ranked[1:]
+                        if (r["quality_score"] < best["quality_score"] or r["file_size"] <= best["file_size"])
+                    ]
+                    if bucket_red:
+                        if best_overall is None or best["quality_score"] > best_overall["quality_score"]:
+                            best_overall = best
+                        redundant_all.extend(bucket_red)
+
+                if not redundant_all or best_overall is None:
                     continue
-                reclaim_bytes = sum(r["file_size"] for r in redundant)
+                reclaim_bytes = sum(r["file_size"] for r in redundant_all)
                 total_reclaimable += reclaim_bytes
                 groups.append({
                     "canonical_key": item["canonical_key"],
                     "title": item["title"],
-                    "keep_best": best,
-                    "redundant": redundant,
+                    "keep_best": best_overall,
+                    "redundant": redundant_all,
                     "reclaimable_bytes": reclaim_bytes,
                 })
 
@@ -353,3 +446,42 @@ class QualityVersionManager:
                 (now, rec["original_path"]),
             )
         return {"ok": True, "recycle_id": recycle_id, "restored_to": rec["original_path"]}
+
+    def purge_recycle_bin(self, recycle_id: int | None = None) -> dict[str, Any]:
+        """Permanently delete file(s) already moved into `.avera_recycle` to genuinely free disk space."""
+        freed_bytes = 0
+        purged = 0
+        read_only_errors = 0
+        with self.db.catalog_db() as conn:
+            if recycle_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM recycle_bin_records WHERE id = ? AND restored_at = ''",
+                    (int(recycle_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM recycle_bin_records WHERE restored_at = '' ORDER BY id ASC"
+                ).fetchall()
+            for rec in rows:
+                rec_p = Path(str(rec["recycled_path"] or ""))
+                if rec_p.is_file():
+                    try:
+                        sz = int(rec_p.stat().st_size)
+                        rec_p.unlink()
+                        freed_bytes += sz
+                    except OSError as exc:
+                        if _is_read_only_oserror(exc):
+                            read_only_errors += 1
+                            continue
+                        raise
+                else:
+                    freed_bytes += int(rec["file_size"] or 0)
+                conn.execute("DELETE FROM recycle_bin_records WHERE id = ?", (int(rec["id"]),))
+                purged += 1
+        return {
+            "ok": read_only_errors == 0,
+            "purged": purged,
+            "freed_bytes": freed_bytes,
+            "freed_gb": round(freed_bytes / float(1024 ** 3), 2),
+            "read_only_blocked": read_only_errors > 0,
+        }

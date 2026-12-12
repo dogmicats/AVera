@@ -1,19 +1,23 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Camera, Check, Copy, Layers, Sparkles, UserRound, X } from 'lucide-react';
+import { ArrowLeft, Building2, Camera, Check, Copy, Layers, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import {
   claimCreatorSuggestionV1,
+  claimItemToCreatorV1,
   cropCreatorAvatarV1,
   dismissCreatorSuggestionV1,
+  fetchCategoryStudiosV1,
   fetchCreatorDetailV1,
   fetchCreatorSuggestionsV1,
   fetchCreatorsV1,
   fetchDedupCandidatesV1,
+  fetchUnassignedItemsV1,
   resolveDedupCandidateV1,
   unlinkCreatorWorkV1,
   type CreatorV1,
+  type StudioCardV1,
 } from '@/api/averaV1';
 import {
   EmptyGlassState,
@@ -38,11 +42,34 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   const qc = useQueryClient();
   const { pushToast } = useApp();
 
-  const [sort, setSort] = useState<'count_desc' | 'name_asc' | 'recent'>('count_desc');
+  const [sort, setSort] = useState<'count_desc' | 'name_asc' | 'recent'>(() => {
+    try {
+      const saved = localStorage.getItem(`avera_creator_sort_${creatorKind}`);
+      if (saved === 'count_desc' || saved === 'name_asc' || saved === 'recent') return saved;
+    } catch {
+      // ignore storage error
+    }
+    return 'count_desc';
+  });
+  const updateSort = (next: 'count_desc' | 'name_asc' | 'recent') => {
+    setSort(next);
+    try {
+      localStorage.setItem(`avera_creator_sort_${creatorKind}`, next);
+    } catch {
+      // ignore storage error
+    }
+  };
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [viewingUnassigned, setViewingUnassigned] = useState(false);
   const [showDedup, setShowDedup] = useState(false);
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [busyKey, setBusyKey] = useState('');
+
+  const { data: unassignedResp, isLoading: unassignedLoading } = useQuery({
+    queryKey: ['v1-unassigned-items', creatorKind, searchQuery.trim()],
+    queryFn: () => fetchUnassignedItemsV1('cn_selfie', searchQuery.trim(), 120),
+    enabled: creatorKind === 'cn_selfie',
+  });
 
   const { data: listResp, isLoading } = useQuery({
     queryKey: ['v1-creators-wall', creatorKind, searchQuery.trim(), sort],
@@ -76,6 +103,8 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
 
   const creators = listResp?.items ?? [];
   const totalCreators = listResp?.total ?? creators.length;
+  const unassignedItems = unassignedResp?.items ?? [];
+  const unassignedTotal = unassignedResp?.total ?? unassignedItems.length;
   const suggestions = suggestionsResp?.items ?? [];
   const dedupItems = dedupResp?.items ?? [];
   const dedupTotal = dedupResp?.total ?? dedupItems.length;
@@ -85,7 +114,99 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     void qc.invalidateQueries({ queryKey: ['v1-creator-detail'] });
     void qc.invalidateQueries({ queryKey: ['v1-creator-suggestions'] });
     void qc.invalidateQueries({ queryKey: ['v1-dedup-candidates'] });
+    void qc.invalidateQueries({ queryKey: ['v1-unassigned-items'] });
   };
+
+  // Sub-view C: Standalone / unassigned clips drawer
+  if (viewingUnassigned && creatorKind === 'cn_selfie') {
+    return (
+      <div className="space-y-4">
+        <div className="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <GlassCapsule size="sm" onClick={() => setViewingUnassigned(false)}>
+              <ArrowLeft className="w-3.5 h-3.5" /> 返回网黄列表
+            </GlassCapsule>
+            <h2 className="text-base font-bold text-white">未归属散片 / 孤片</h2>
+            <span className="px-2 py-0.5 rounded-full text-[11px] bg-[var(--soft)] text-[var(--ink)] tabular-nums">
+              {unassignedTotal} 部
+            </span>
+          </div>
+          <span className="text-xs text-[var(--text-dim)]">可直接点击播放，也可按需一键归入已有网黄</span>
+        </div>
+
+        {unassignedLoading ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {Array.from({ length: 8 }).map((_, i) => (
+              <SkeletonBlock key={i} className="aspect-video rounded-2xl" />
+            ))}
+          </div>
+        ) : unassignedItems.length === 0 ? (
+          <EmptyGlassState title="已全部归集完毕" desc="当前没有未归属的散片。" />
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {unassignedItems.map((w) => {
+              const thumb = w.fanart || w.poster || '';
+              return (
+                <div key={w.id} className="glass-card overflow-hidden flex flex-col">
+                  <div
+                    onClick={() => navigate(`/item/${w.id}`)}
+                    className="relative aspect-video bg-black/50 overflow-hidden cursor-pointer group"
+                  >
+                    {thumb ? (
+                      <img
+                        src={transport.resolveMediaUrl(thumb)}
+                        alt={w.title || w.number}
+                        loading="lazy"
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-xs text-[var(--text-faint)]">
+                        暂无封面
+                      </div>
+                    )}
+                  </div>
+                  <div className="p-3 space-y-2 flex-1 flex flex-col justify-between">
+                    <div
+                      onClick={() => navigate(`/item/${w.id}`)}
+                      className="text-xs font-semibold text-white line-clamp-2 cursor-pointer hover:text-[var(--ink)]"
+                    >
+                      {w.title || w.number}
+                    </div>
+                    {isAdmin && creators.length > 0 ? (
+                      <select
+                        defaultValue=""
+                        disabled={busyKey === `assign-${w.id}`}
+                        onChange={async (e) => {
+                          const cid = Number(e.target.value);
+                          if (!cid) return;
+                          setBusyKey(`assign-${w.id}`);
+                          try {
+                            const res = await claimItemToCreatorV1(cid, w.id);
+                            pushToast(`已归入「${String((res as { creator_name?: string }).creator_name || '')}」`, 'accent');
+                            invalidateAll();
+                          } finally {
+                            setBusyKey('');
+                          }
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-[11px] text-white cursor-pointer"
+                      >
+                        <option value="" className="bg-[#161215]">归入已有网黄…</option>
+                        {creators.map((c) => (
+                          <option key={c.id} value={c.id} className="bg-[#161215]">
+                            {c.name} ({c.item_count}部)
+                          </option>
+                        ))}
+                      </select>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   // Sub-view B: Drilled-down creator works
   if (selectedId !== null) {
@@ -234,7 +355,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[var(--text-dim)] tabular-nums">
-            共 {totalCreators} 位{creatorKind === 'western_performer' ? '欧美演员/厂牌' : '网黄 / 创作者'}
+            共 {totalCreators} 位{creatorKind === 'western_performer' ? '欧美演员' : '网黄 / 创作者'}
           </span>
           <div className="flex items-center gap-1">
             {(
@@ -244,7 +365,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                 ['name_asc', '按名称'],
               ] as const
             ).map(([k, lbl]) => (
-              <GlassCapsule key={k} size="sm" active={sort === k} onClick={() => setSort(k)}>
+              <GlassCapsule key={k} size="sm" active={sort === k} onClick={() => updateSort(k)}>
                 {lbl}
               </GlassCapsule>
             ))}
@@ -503,8 +624,89 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               </div>
             );
           })}
+          {creatorKind === 'cn_selfie' && unassignedTotal > 0 ? (
+            <div
+              onClick={() => setViewingUnassigned(true)}
+              className="group glass-card p-3.5 flex flex-col items-center justify-center text-center gap-2.5 cursor-pointer border-dashed border-[rgba(var(--ink-rgb),0.45)] hover:border-[var(--accent)] transition-all"
+            >
+              <div className="w-24 h-24 rounded-full border-2 border-dashed border-[var(--stroke-hi)] group-hover:border-[var(--accent)] bg-white/[0.04] flex items-center justify-center transition-colors">
+                <PackageOpen className="w-9 h-9 text-[var(--ink)]" />
+              </div>
+              <div className="space-y-1">
+                <div className="text-sm font-semibold text-white">未归属散片</div>
+                <span className="inline-block px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] tabular-nums">
+                  {unassignedTotal} 部孤片
+                </span>
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
+    </div>
+  );
+};
+
+/* =========================================================================
+ * 纯净厂牌墙（欧美厂牌与欧美演员彻底分离）
+ * ========================================================================= */
+export const StudioWallView: React.FC<{
+  contentType: string;
+  searchQuery: string;
+  onSelectStudio: (studio: string) => void;
+}> = ({ contentType, searchQuery, onSelectStudio }) => {
+  const { data, isLoading } = useQuery({
+    queryKey: ['v1-category-studios', contentType, searchQuery.trim()],
+    queryFn: () => fetchCategoryStudiosV1(contentType, searchQuery.trim(), 160),
+  });
+  const studios = data?.items ?? [];
+
+  if (isLoading) {
+    return (
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+        {Array.from({ length: 8 }).map((_, i) => (
+          <SkeletonBlock key={i} className="aspect-[16/9] rounded-2xl" />
+        ))}
+      </div>
+    );
+  }
+  if (studios.length === 0) {
+    return <EmptyGlassState title="暂无已识别厂牌" desc="可切回「全部影片」浏览，或等待元数据补齐厂牌信息。" />;
+  }
+  return (
+    <div className="space-y-3">
+      <div className="text-xs text-[var(--text-dim)] tabular-nums">共 {data?.total ?? studios.length} 个厂牌</div>
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+        {studios.map((st: StudioCardV1) => {
+          const cover = st.preview_posters?.[0] || '';
+          return (
+            <div
+              key={st.studio}
+              onClick={() => onSelectStudio(st.studio)}
+              className="group relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[var(--accent)] cursor-pointer transition-all"
+            >
+              {cover ? (
+                <img
+                  src={transport.resolveMediaUrl(cover)}
+                  alt={st.studio}
+                  loading="lazy"
+                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                />
+              ) : (
+                <div className="w-full h-full bg-[var(--card)] flex items-center justify-center">
+                  <Building2 className="w-8 h-8 text-[var(--text-faint)]" />
+                </div>
+              )}
+              <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+              <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-white truncate pill-shadow-text">{st.studio}</div>
+                  <div className="text-[11px] text-white/80 tabular-nums">{st.item_count} 部作品</div>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 };

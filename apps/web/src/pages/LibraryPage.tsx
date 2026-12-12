@@ -37,7 +37,7 @@ import {
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
-import { CreatorWallView } from '@/components/media/CreatorWallView';
+import { CreatorWallView, StudioWallView } from '@/components/media/CreatorWallView';
 import { ContentChannels, channelLabel } from '@/components/media/ContentChannels';
 import type { LayoutMode, LibraryInfo, MediaItem } from '@/types/amane';
 
@@ -125,10 +125,12 @@ export const LibraryPage: React.FC = () => {
   };
   const seriesChannel = contentType === 'anime' || contentType === 'comic_3d';
   const [cnViewMode, setCnViewMode] = useState<'creators' | 'videos'>('creators');
-  const [westernViewMode, setWesternViewMode] = useState<'videos' | 'creators'>('videos');
+  const [westernViewMode, setWesternViewMode] = useState<'videos' | 'actors' | 'studios'>('videos');
   const [seriesCollapse, setSeriesCollapse] = useState(seriesChannel);
   const creatorKind = contentType === 'cn_selfie' && cnViewMode === 'creators' ? 'cn_selfie'
-    : contentType === 'western' && westernViewMode === 'creators' ? 'western_performer' : null;
+    : contentType === 'western' && westernViewMode === 'actors' ? 'western_performer' : null;
+  const studioWallActive = contentType === 'western' && westernViewMode === 'studios';
+  const customWallActive = Boolean(creatorKind || studioWallActive);
   const resetChannelView = (key: string) => {
     setCnViewMode('creators');
     setWesternViewMode('videos');
@@ -156,8 +158,43 @@ export const LibraryPage: React.FC = () => {
   const [collectionId, setCollectionId] = useState<number>(() => Number(searchParams.get('collection') || 0));
   const [facetKind, setFacetKind] = useState(() => searchParams.get('facetKind') || '');
   const [facetName, setFacetName] = useState(() => searchParams.get('facetName') || '');
-  const [sort, setSort] = useState('recent');
-  const [order, setOrder] = useState<'asc' | 'desc'>('desc');
+  const [sort, setSortState] = useState(() => {
+    try {
+      const s = localStorage.getItem('avera_lib_sort');
+      if (s && SORT_OPTIONS.some((o) => o.key === s)) return s;
+    } catch {
+      // ignore
+    }
+    return 'recent';
+  });
+  const [order, setOrderState] = useState<'asc' | 'desc'>(() => {
+    try {
+      const o = localStorage.getItem('avera_lib_order');
+      if (o === 'asc' || o === 'desc') return o;
+    } catch {
+      // ignore
+    }
+    return 'desc';
+  });
+  const setSort = (next: string) => {
+    setSortState(next);
+    try {
+      localStorage.setItem('avera_lib_sort', next);
+    } catch {
+      // ignore
+    }
+  };
+  const setOrder = (next: 'asc' | 'desc' | ((prev: 'asc' | 'desc') => 'asc' | 'desc')) => {
+    setOrderState((prev) => {
+      const val = typeof next === 'function' ? next(prev) : next;
+      try {
+        localStorage.setItem('avera_lib_order', val);
+      } catch {
+        // ignore
+      }
+      return val;
+    });
+  };
   const [selectedMarks, setMarks] = useState<string[]>([]);
   const [minRating, setMinRating] = useState(0);
   const [watchState, setWatchState] = useState<'' | 'unwatched' | 'watched' | 'fav' | 'rated'>('');
@@ -187,7 +224,23 @@ export const LibraryPage: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const savePopoverRef = useRef<HTMLDivElement | null>(null);
   const [colorMood, setColorMood] = useState('');
-  const [manualLayout, setLayout] = useState<LayoutMode>();
+  const [manualLayout, setManualLayoutState] = useState<LayoutMode | undefined>(() => {
+    try {
+      const saved = localStorage.getItem('avera_lib_layout');
+      if (saved === 'masonry' || saved === 'justified' || saved === 'grid' || saved === 'list') return saved;
+    } catch {
+      // ignore
+    }
+    return undefined;
+  });
+  const setLayout = (next: LayoutMode) => {
+    setManualLayoutState(next);
+    try {
+      localStorage.setItem('avera_lib_layout', next);
+    } catch {
+      // ignore
+    }
+  };
   const layout = manualLayout ?? (LANDSCAPE_CHANNELS.has(contentType) ? 'justified' : 'grid');
   const marks = selectedMarks.filter((mark) => markOptions.includes(mark));
 
@@ -351,7 +404,7 @@ export const LibraryPage: React.FC = () => {
     hasNextPage,
     isFetchingNextPage,
   } = useInfiniteQuery({
-    enabled: !creatorKind && (!activeGroupKey || !!activeGroup),
+    enabled: !customWallActive && (!activeGroupKey || !!activeGroup),
     queryKey: [
       'browse',
       {
@@ -665,20 +718,20 @@ export const LibraryPage: React.FC = () => {
                     ? `清单 #${collectionId}`
                     : '媒体库'}
             </h1>
-            {!creatorKind ? (
+            {!customWallActive ? (
               <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--soft)] text-[var(--ink)] tabular-nums">
                 {total} {seriesCollapse ? '个系列' : '部'}
               </span>
             ) : null}
             {activeGroupKey ? (
               <GlassCapsule size="sm" onClick={exitGroup}>
-                退出智能分组 <X className="w-3 h-3" />
+                退出分组 <X className="w-3 h-3" />
               </GlassCapsule>
             ) : null}
           </div>
         </div>
 
-        {!creatorKind ? (
+        {!customWallActive ? (
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1 p-1 rounded-2xl glass-bar edge-light-subtle edge-light">
             <GlassIconButton
@@ -739,8 +792,11 @@ export const LibraryPage: React.FC = () => {
               <GlassCapsule size="sm" active={westernViewMode === 'videos'} onClick={() => setWesternViewMode('videos')}>
                 全部影片
               </GlassCapsule>
-              <GlassCapsule size="sm" active={westernViewMode === 'creators'} onClick={() => setWesternViewMode('creators')}>
-                <Users className="w-3.5 h-3.5" /> 按演员/厂牌
+              <GlassCapsule size="sm" active={westernViewMode === 'actors'} onClick={() => setWesternViewMode('actors')}>
+                <Users className="w-3.5 h-3.5" /> 按演员
+              </GlassCapsule>
+              <GlassCapsule size="sm" active={westernViewMode === 'studios'} onClick={() => setWesternViewMode('studios')}>
+                按厂牌
               </GlassCapsule>
             </div>
           ) : seriesChannel ? (
@@ -761,7 +817,9 @@ export const LibraryPage: React.FC = () => {
           <div className="relative flex-1 basis-full sm:basis-52 sm:mr-auto">
             <Search className="w-4 h-4 text-[var(--text-dim)] absolute left-3 top-1/2 -translate-y-1/2" />
             <input value={q} onChange={(e) => setQ(e.target.value)}
-              placeholder={creatorKind ? '搜索网黄、创作者名或别名…' : '搜番号 / 标题 / 演员…'}
+              placeholder={
+                studioWallActive ? '搜索厂牌名…' : creatorKind ? '搜索网黄、演员名或别名…' : '搜番号 / 标题 / 演员…'
+              }
               aria-label="搜索媒体库"
               className="w-full pl-9 pr-8 py-2 rounded-xl bg-[var(--bg-root)] border border-[var(--stroke)] text-sm placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)]" />
             {q && (
@@ -771,7 +829,7 @@ export const LibraryPage: React.FC = () => {
               </button>
             )}
           </div>
-          {!creatorKind ? (
+          {!customWallActive ? (
           <>
           <div className="flex items-center gap-1">
             <label className="inline-flex items-center rounded-xl bg-[var(--bg-raised)] border border-[var(--stroke-hi)] pl-3 pr-2 text-xs text-[var(--text-dim)]">
@@ -868,7 +926,7 @@ export const LibraryPage: React.FC = () => {
           ) : null}
         </div>
 
-        {!creatorKind && showFilters && (
+        {!customWallActive && showFilters && (
           <div className="space-y-2 pt-3 border-t border-[var(--stroke)]">
             {libraries.length > 0 && (
               <div className="flex items-start gap-2">
@@ -906,7 +964,7 @@ export const LibraryPage: React.FC = () => {
         )}
 
         {/* 多维更多筛选抽屉（观看状态 / 发行年份 / 评分与前缀 / 阵容与年龄 / 归属与标签叠加） */}
-        {!creatorKind && showAdvanced ? (
+        {!customWallActive && showAdvanced ? (
           <div className="pt-3.5 border-t border-[var(--stroke)] space-y-3 text-xs">
             {/* 第 1 行：观看状态 + 资源条件 + 多词匹配 */}
             <div className="flex flex-wrap items-center gap-2.5">
@@ -1160,7 +1218,7 @@ export const LibraryPage: React.FC = () => {
           </div>
         ) : null}
 
-        {!creatorKind && filters.length > 0 && (
+        {!customWallActive && filters.length > 0 && (
           <div className="flex items-start gap-3 pt-2 border-t border-[var(--stroke)]">
             <div className="flex flex-wrap gap-1.5 min-w-0">
               {filters.map(({ label, remove }, i) => (
@@ -1178,8 +1236,17 @@ export const LibraryPage: React.FC = () => {
         )}
       </div>
 
-      {/* 主内容区：网黄/演员原生人物墙 OR 虚拟化海报/系列折叠墙 */}
-      {creatorKind ? (
+      {/* 主内容区：网黄/演员人物墙 OR 欧美厂牌墙 OR 虚拟化海报/系列折叠墙 */}
+      {studioWallActive ? (
+        <StudioWallView
+          contentType="western"
+          searchQuery={q}
+          onSelectStudio={(st) => {
+            setStudio(st);
+            setWesternViewMode('videos');
+          }}
+        />
+      ) : creatorKind ? (
         <CreatorWallView creatorKind={creatorKind} searchQuery={q} isAdmin={isAdmin} />
       ) : (
       <>

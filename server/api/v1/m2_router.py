@@ -573,4 +573,19 @@ def build_m2_router() -> APIRouter:
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @router.delete("/quality/recycle-bin/{recycle_id}")
+    def quality_recycle_purge_one(
+        recycle_id: int,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.quality.purge_recycle_bin(recycle_id)
+
+    @router.post("/quality/recycle-bin/purge")
+    def quality_recycle_purge_all(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.quality.purge_recycle_bin(None)
+
     return router

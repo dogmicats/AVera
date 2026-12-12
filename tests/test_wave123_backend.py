@@ -359,3 +359,66 @@ def test_analyzed_hides_orphan_legacy_and_normalizes_amateur(client):
     assert "amateur" not in res["type_counts"]
     cfg_resp = client.get("/api/user/config", headers=admin).json()
     assert "amateur" not in {c["key"] for c in cfg_resp["content_types"]}
+
+
+def test_wash_skips_scenes_and_phantom_zero_byte_sources(client, tmp_path):
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    f1 = tmp_path / "wkd_parody_scene_1_1080p.mp4"
+    f2 = tmp_path / "wkd_parody_scene_2_1080p.mp4"
+    f3 = tmp_path / "FC2-PPV-1928548.mp4"
+    f1.write_bytes(b"a" * 2048)
+    f2.write_bytes(b"b" * 4096)
+    f3.write_bytes(b"c" * 8192)
+    with ctx.db.catalog_db() as db:
+        db.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, created_at, updated_at) "
+            "VALUES('local-test', '本地测试', 'local', ?, '2026-01-01', '2026-01-01')", (str(tmp_path),),
+        )
+        # Item 1: multi-scene episode files MUST NOT wash each other!
+        cur1 = db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('FP-PARODY', 'FP-PARODY', 'Parody Scenes', 'western', '2026-01-01', '2026-01-01')"
+        )
+        i1 = int(cur1.lastrowid)
+        for fp in (f1, f2):
+            db.execute(
+                "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, is_strm, version_tags_json, created_at, updated_at) "
+                "VALUES(?, 'local-test', 'local', ?, ?, 1, 0, '[\"1080P\"]', '2026-01-01', '2026-01-01')",
+                (i1, str(fp), fp.stat().st_size),
+            )
+        # Item 2: phantom 'private' 0B source vs real 8KB local file (db_size=0) MUST NOT wash the real file!
+        cur2 = db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('NONSTD-FC2-PPV-1928548', 'FC2-PPV-1928548', 'FC2 Test', 'fc2', '2026-01-01', '2026-01-01')"
+        )
+        i2 = int(cur2.lastrowid)
+        db.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, is_strm, version_tags_json, created_at, updated_at) "
+            "VALUES(?, 'private', 'local', 'FC2-PPV-1928548', 0, 1, 0, '[]', '2026-01-01', '2026-01-01')", (i2,),
+        )
+        db.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, is_strm, version_tags_json, created_at, updated_at) "
+            "VALUES(?, 'local-test', 'local', ?, 0, 1, 0, '[]', '2026-01-01', '2026-01-01')", (i2, str(f3)),
+        )
+    res = client.get("/api/v1/quality/redundant", headers=admin).json()
+    assert res["groups"] == []
+    # Also verify live /models endpoint filters out embedding/tts and sorts newest chat models first
+    ctx.llm._transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, json={"data": [
+            {"id": "models/text-embedding-004"},
+            {"id": "models/gemini-2.5-flash-preview-tts"},
+            {"id": "models/gemini-2.5-flash"},
+            {"id": "models/gemini-3.5-flash-lite"},
+            {"id": "models/gemini-4-pro"},
+            {"id": "models/gemini-flash-latest"},
+        ]})
+    )
+    mres = client.post("/api/v1/ai/llm/models", headers=admin, json={
+        "draft": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "api_key": "k-test"}
+    }).json()
+    assert mres["ok"] is True
+    assert "text-embedding-004" not in mres["models"]
+    assert "gemini-2.5-flash-preview-tts" not in mres["models"]
+    assert mres["models"][0] == "gemini-4-pro"
+    assert "gemini-flash-latest" in mres["models"]
