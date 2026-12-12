@@ -1497,7 +1497,10 @@ def build_v1_router() -> APIRouter:
             srcs = [
                 dict(s)
                 for s in cconn.execute(
-                    "SELECT * FROM catalog_sources WHERE item_id = ? ORDER BY is_online DESC, id ASC",
+                    "SELECT cs.*, COALESCE(l.name, '') AS library_name, COALESCE(l.root_path, '') AS library_root, "
+                    "COALESCE(l.config_json, '{}') AS library_config_json "
+                    "FROM catalog_sources cs LEFT JOIN libraries l ON l.library_key = cs.library_key "
+                    "WHERE cs.item_id = ? ORDER BY cs.is_online DESC, cs.id ASC",
                     (r["id"],),
                 ).fetchall()
                 if allowed_libs is None or str(s["library_key"] or "") in allowed_libs
@@ -1522,6 +1525,8 @@ def build_v1_router() -> APIRouter:
             ]
 
         for s in srcs:
+            lcfg = json.loads(s.pop("library_config_json", "{}") or "{}")
+            s["is_cloud_mount"] = bool(lcfg.get("is_cloud_mount") or looks_like_cloud_mount(str(s.get("library_root") or s.get("file_path") or "")))
             s["version_tags"] = json.loads(s.pop("version_tags_json", "[]") or "[]")
             s["media_info"] = json.loads(s.pop("media_info_json", "{}") or "{}")
             s["desktop_smb_path"] = ctx.path_mapper.to_desktop_smb(s["file_path"])

@@ -13,6 +13,23 @@ from server.media.metadata_common import ascii_tag_matches, extract_date, path_c
 _DOMAIN = r"[a-z0-9][a-z0-9.-]*\.(?:com|net|cc|org|tv|xyz|vip|me|top|site|icu|club)(?![a-z0-9])"
 _AD_DOMAIN = re.compile(rf"[\[【(（]\s*{_DOMAIN}\s*[\]】)）]|{_DOMAIN}", re.I)
 _AD_SERIAL = re.compile(rf"{_DOMAIN}[\s_-]*(?:[(（]\s*(\d+)\s*[)）]|(\d+))", re.I)
+_PROMO_BRACKET_RE = re.compile(
+    r"[【\[][^】\]]*(?:推荐|推薦|稀缺|资源|資源|画质|畫質|增强|增強|修复|修復|超清|高清|中文字幕|无水印|無水印|原版|收藏|泄密|降噪|帧率|幀率|至尊|极品探花\s*AI|AI高清|\b\d{8}\b)[^】\]]*[】\]]",
+    re.I,
+)
+_BAD_CREATOR_TOKENS: frozenset[str] = frozenset({
+    "com", "net", "org", "cc", "tv", "xyz", "vip", "top", "club", "site", "cn", "io", "me", "co", "info", "app", "gg",
+    "hd", "uhd", "4k", "2k", "ai", "mp4", "mkv", "mov", "avi", "raw", "full", "new", "hot", "sex", "xxx", "porn",
+    "onlyfans", "fansly", "twitter", "telegram", "video", "videos", "collection", "part", "vol", "ep", "ova",
+})
+_T2S_MAP = str.maketrans(
+    "網推薦資源夥愛強導多個絕對妳劉玥國際極騷貨留學級視頻傳畫質滿體經典臉門絲襪壓裝攝錄選編檔專區內軟華語說話課藝術樂號碼頭髮腳褲處婦妹姐媽師醫院館店廳場園街省市縣鎮鄉村樓層室",
+    "网推荐资源伙爱强导多个绝对你刘玥国际极骚货留学级视频传画质满体经典脸门丝袜压装摄录选编档专区内软华语说话课艺术乐号码头发脚裤处妇妹姐妈师医院馆店厅场园街省市县镇乡村楼层室",
+)
+
+
+def to_simplified_zh(text: str) -> str:
+    return str(text or "").translate(_T2S_MAP)
 
 
 def strip_ad_domains(text: str) -> str:
@@ -30,25 +47,43 @@ def studio_prefixes() -> dict[str, str]:
 
 
 def _creator(text: str) -> tuple[str, list[str], str]:
-    if re.search(r"HongKongDoll|玩偶姐姐", text, re.I):
+    simp = to_simplified_zh(text)
+    if re.search(r"HongKongDoll|玩偶姐姐", simp, re.I):
         return "HongKongDoll", ["玩偶姐姐"], "onlyfans"
-    if re.search(r"nana[_ -]?taipei|娜娜", text, re.I):
+    if re.search(r"nana[_ -]?taipei|娜娜", simp, re.I):
         return "nana_taipei", ["娜娜"], "onlyfans"
+    if re.search(r"YuzuKitty|柚子猫", simp, re.I):
+        return "YuzuKitty", ["柚子猫"], "onlyfans"
+    if re.search(r"刘\s*玥", simp):
+        return "刘玥", ["劉玥", "Liu Yue"], "onlyfans"
+    if re.search(r"七天(?:极品)?探花", simp):
+        return "七天探花", ["七天极品探花"], ""
+    if re.search(r"小七小天探花", simp):
+        return "小七小天探花", [], ""
+    if re.search(r"(?:极品探花|探花郎)李寻欢", simp):
+        return "探花郎李寻欢", ["李寻欢"], ""
+    if re.search(r"小飞探花", simp):
+        return "小飞探花", [], ""
     platform = "onlyfans" if re.search(r"onlyfans|(?<![A-Za-z])OF(?![A-Za-z])", text, re.I) else ("fansly" if "fansly" in text.lower() else "")
     m = re.search(r"(?:onlyfans|fansly)[ _-]+([A-Za-z][A-Za-z0-9_.]*?)(?:[- ](?:Collection|合集)|$)", text, re.I)
-    if m:
+    if m and m[1].strip(".").lower() not in _BAD_CREATOR_TOKENS:
         return m[1], [], platform
-    m = re.search(r"[【\[]([A-Za-z][A-Za-z0-9_]{2,30})[】\]]([\u4e00-\u9fff]{2,8})?", text)
+    m = re.search(r"『\s*([^』]{2,18}?)\s*』", simp)
     if m:
+        cand = re.sub(r"\s+", "", m[1]) if re.search(r"[\u4e00-\u9fff]", m[1]) else m[1].strip()
+        if 2 <= len(cand) <= 16 and cand.lower() not in _BAD_CREATOR_TOKENS:
+            return cand, [], platform
+    m = re.search(r"[【\[]([A-Za-z][A-Za-z0-9_]{2,30})[】\]]([\u4e00-\u9fff]{2,8})?", text)
+    if m and m[1].lower() not in _BAD_CREATOR_TOKENS:
         return m[1], [m[2]] if m[2] else [], platform
     m = re.search(r"Mr[.]rich", text, re.I)
     if m:
         return "Mr.rich", [], platform
-    m = re.search(r"(探花郎[\u4e00-\u9fff]{2,5})(?=\d|[-_ ])", text)
+    m = re.search(r"(探花郎[\u4e00-\u9fff]{2,5})(?=\d|[-_ ]|$)", simp)
     if m:
         return m[1], [], platform
     m = re.search(r"(?<![A-Za-z0-9.])@([A-Za-z][A-Za-z0-9_]{2,31})", text)
-    if m:
+    if m and m[1].lower() not in _BAD_CREATOR_TOKENS:
         return m[1], [], "twitter"
     return "", [], platform
 
@@ -91,6 +126,11 @@ def parse_cn_metadata(file_path: str | Path, library_root: str | Path = "") -> d
             parents[0] if parents else "",
         )
     result["release_date"], text = extract_date(text)
+    if not result["release_date"]:
+        m_yd = re.search(r"(?<!\d)(2[0-6])\s*[.-]\s*(0?[1-9]|1[0-2])\s*[.-]\s*(0?[1-9]|[12]\d|3[01])(?:号(?:上传)?)?(?!\d)", text)
+        if m_yd:
+            result["release_date"] = f"20{m_yd[1]}-{int(m_yd[2]):02d}-{int(m_yd[3]):02d}"
+            text = text[:m_yd.start()] + " " + text[m_yd.end():]
     text = code_re.sub(" ", text)
     if result["studio"]:
         text = text.replace(result["studio"], " ")
@@ -104,15 +144,30 @@ def parse_cn_metadata(file_path: str | Path, library_root: str | Path = "") -> d
             after = after.lstrip("】]")
             for alias in result["creator_aliases"]:
                 after = re.sub(r"^" + re.escape(alias), "", after)
-            if not before.strip("【[ -_") or re.search(r"网红|极品|美少女|娜娜", before):
+            if (not before.strip("【[ -_") or re.search(r"网红|极品|美少女|娜娜", before)) and after.strip(" -_~【】[]"):
                 text = after
+    text = re.sub(
+        r"[【\[]([^】\]]{2,40})[】\]]",
+        lambda m: " " if _PROMO_BRACKET_RE.fullmatch(f"【{re.sub(r'\s+', '', m.group(1))}】") else m.group(0),
+        text,
+    )
+    if name:
+        # Also remove repeated leading creator/alias prefix if substantive scene text follows
+        for cand_n in (name, *result["creator_aliases"]):
+            m_pre = re.match(r"^\s*[【\[]?" + re.escape(cand_n) + r"[】\]]?\s*[-_·:：]?\s*(.+)$", text, re.I)
+            if m_pre and len(m_pre.group(1).strip(" -_~")) >= 4:
+                text = m_pre.group(1)
+                break
     text = re.sub(r"^\s*\d{1,2}[-.]\d{1,2}", "", text)
     text = re.sub(r"^\s*\d+(?:[.-]\d+)?[-_ ]+", "", text)
     text = re.sub(r"(?<![A-Za-z])(?:\d{3,4}p|[248]k|hevc|x26[45]|hls)(?![A-Za-z])", " ", text, flags=re.I)
     text = re.sub(r"([\u4e00-\u9fff]\d+)(?=[\u4e00-\u9fff])", r"\1 ", text)
     text = re.sub(r"\.{2,}", "...", text)
     text = text.replace("~", " ")
-    result["title"] = re.sub(r"\s+", " ", text).strip(" -_~【】[]")
+    text = re.sub(r"\s+", " ", text).strip(" -_~")
+    if text.startswith(("【", "[")) and text.endswith(("】", "]")) and text.count("【") + text.count("[") == 1:
+        text = text[1:-1].strip()
+    result["title"] = text
     if serial:
         base = result["title"]
         if not base or re.fullmatch(r"\d+", base):

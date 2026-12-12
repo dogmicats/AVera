@@ -663,6 +663,10 @@ class AutoCreatorBootstrapService:
         self.proxy_router = proxy_router
         self.llm_core = llm_core
         self._transport = transport
+        import threading as _threading
+        self._sweep_lock = _threading.Lock()
+        self._sweep_running = False
+        self._sweep_cooldowns: dict[int, float] = {}
 
     def _build_clients(self) -> dict[str, Any]:
         cfg = self.providers_cfg.get_raw_config()
@@ -1720,3 +1724,90 @@ class AutoCreatorBootstrapService:
         any_ok = any(r["ok"] for r in results)
         all_configured_ok = all(r["ok"] for r in results if r.get("configured")) if any(r.get("configured") for r in results) else False
         return {"ok": any_ok if p_norm == "all" else (results[0]["ok"] if results else False), "all_configured_ok": all_configured_ok, "results": results}
+
+    def clear_sweep_cooldowns(self) -> None:
+        with self._sweep_lock:
+            self._sweep_cooldowns.clear()
+
+    def run_pending_non_jav_sweep(self, *, limit: int = 12, cooldown_sec: float = 86400.0) -> dict[str, Any]:
+        """Bounded autonomous enrichment sweep for un-enriched Western / Anime / 3D items."""
+        import time as _time
+
+        cfg = self.providers_cfg.get_raw_config()
+        if not cfg.get("auto_bootstrap_creators", True):
+            return {"ok": True, "attempted": 0, "matched": 0, "skipped_reason": "disabled"}
+
+        clients = self._build_clients()
+        target_cts: list[str] = []
+        if clients["stash_clients"] or clients["tpdb"] is not None:
+            target_cts.append("western")
+        if clients["bangumi"] is not None:
+            target_cts.append("anime")
+        if clients["dlsite"] is not None:
+            target_cts.append("comic_3d")
+        if not target_cts:
+            return {"ok": True, "attempted": 0, "matched": 0, "skipped_reason": "no_online_providers"}
+
+        now_ts = _time.monotonic()
+        ph = ",".join("?" * len(target_cts))
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                f"SELECT id FROM catalog_items "
+                f"WHERE LOWER(COALESCE(content_type,'')) IN ({ph}) "
+                f"AND COALESCE(external_ids_json, '{{}}') IN ('', '{{}}') "
+                f"ORDER BY id DESC LIMIT ?",
+                (*target_cts, max(1, int(limit)) * 4),
+            ).fetchall()
+
+        picked: list[int] = []
+        with self._sweep_lock:
+            for r in rows:
+                iid = int(r[0])
+                last_try = self._sweep_cooldowns.get(iid, 0.0)
+                if last_try and (now_ts - last_try) < cooldown_sec:
+                    continue
+                picked.append(iid)
+                if len(picked) >= max(1, int(limit)):
+                    break
+
+        attempted = 0
+        matched = 0
+        online_errors = 0
+        for iid in picked:
+            attempted += 1
+            res = self.enrich_item_non_jav(iid)
+            with self._sweep_lock:
+                # Shorter 10-minute cooldown when network/proxy was temporarily down vs 24h on miss/ambiguous
+                if res.get("online_unavailable"):
+                    online_errors += 1
+                    self._sweep_cooldowns[iid] = now_ts - max(0.0, cooldown_sec - 600.0)
+                else:
+                    self._sweep_cooldowns[iid] = now_ts
+            if res.get("matched"):
+                matched += 1
+            if online_errors >= 3:
+                break
+        return {"ok": True, "attempted": attempted, "matched": matched, "online_errors": online_errors}
+
+    def start_background_enrich_sweep(self, *, limit: int = 30) -> bool:
+        """Single-flight background wake-up when providers become configured or pass connectivity test."""
+        import threading as _threading
+
+        with self._sweep_lock:
+            if self._sweep_running:
+                return False
+            self._sweep_running = True
+            self._sweep_cooldowns.clear()
+
+        def _worker() -> None:
+            try:
+                self.run_pending_non_jav_sweep(limit=limit)
+            except Exception:
+                pass
+            finally:
+                with self._sweep_lock:
+                    self._sweep_running = False
+
+        t = _threading.Thread(target=_worker, name="avera-nonjav-enrich-sweep", daemon=True)
+        t.start()
+        return True

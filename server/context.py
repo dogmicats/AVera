@@ -239,6 +239,7 @@ class AppContext:
             setattr(svc, "smart_groups", self.smart_groups)
         # Wire scraper + signer + creator_enrichment into caretaker, search_curate & ingest_pipeline
         setattr(self.caretaker, "scraper", self.scraper)
+        setattr(self.caretaker, "creator_enrichment", self.creator_enrichment)
         setattr(self.caretaker, "proxy_router", self.proxy_router)
         setattr(self.caretaker, "assets_dir", settings.assets_dir)
         setattr(self.search_curate, "scraper", self.scraper)

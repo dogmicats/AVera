@@ -460,6 +460,16 @@ class CaretakerService:
                             details.append({"canonical_key": pr["canonical_key"], "action": "scraped_enrich"})
                     except Exception:
                         pass
+            # Autonomous non-JAV online enrichment sweep (Western StashDB/TPDB, Anime Bangumi, 3D DLsite)
+            ce = getattr(self, "creator_enrichment", None)
+            non_jav_n = 0
+            if ce is not None and hasattr(ce, "run_pending_non_jav_sweep"):
+                try:
+                    nj_res = ce.run_pending_non_jav_sweep(limit=12)
+                    non_jav_n = int(nj_res.get("matched") or 0)
+                    enriched_n += non_jav_n
+                except Exception:
+                    pass
             # Real LLM metadata backfill when configured & allowed
             cands = self.translator.scan_candidates(limit=10)
             if cands and self.translator.llm.cfg.base_url.strip() and not self.translator.llm.cfg.paused:

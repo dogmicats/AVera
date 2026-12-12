@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.media.cn_parser import strip_ad_domains
+from server.media.cn_parser import strip_ad_domains, to_simplified_zh
 from server.media.metadata_common import ascii_tag_matches
 
 VALID_CREATOR_KINDS = ("jav_actor", "western_star", "western_performer", "comic_creator", "cn_selfie", "cn_studio", "twitter_creator", "onlyfans", "3d_artist", "fc2_seller")
@@ -1060,28 +1060,43 @@ class CreatorHubService:
         min_count: int = 2,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        """Cold-start clustering: discover recurring creator names/handles across unclaimed UGC files."""
+        """High-precision structural creator discovery with T->S normalization & identical-item-set collapse."""
         ct_set = {c.lower() for c in content_types}
+        promo_substrings = (
+            "推荐", "稀缺", "资源", "原版", "高清", "超清", "全套", "系列", "合集", "引爆", "眼球",
+            "强行", "推倒", "多个", "美女", "精彩", "绝对", "至尊", "必撸", "视觉", "盛宴", "泄密",
+            "流出", "福利", "免费", "下载", "画质", "增强", "修复", "降噪", "帧率", "收藏", "经典",
+            "返场", "门票", "万众期待", "完整版", "无水印", "未删减", "医院", "宿舍", "学生", "少妇",
+            "处女", "酒店", "经理", "剧情", "国语", "对白", "内射", "口交", "啪啪", "自慰", "黑丝",
+            "白丝", "肉丝", "制服", "女仆", "眼镜", "学妹", "学姐", "人妻", "反差", "女神", "极品",
+            "嫩妹", "约操", "强推", "第一视角", "社区", "网盘", "微信群", "电报", "内部",
+        )
+        generic_folders = {
+            "剧情", "探花", "合集", "自拍", "国产", "欧美", "里番", "小视频", "未分类", "杂项",
+            "其他", "视频", "收藏", "归档", "v", "video", "videos", "clips", "new", "old", "tmp",
+        }
+        tld_ban = {
+            "com", "net", "org", "cc", "tv", "xyz", "vip", "top", "club", "site", "cn", "io",
+            "me", "co", "info", "app", "gg", "hd", "uhd", "4k", "2k", "ai", "mp4", "mkv", "mov",
+        }
+
         with self.db.catalog_db() as cconn:
             known_names: set[str] = set()
             for r in cconn.execute("SELECT canonical_name, aliases_json, social_handle FROM actors").fetchall():
-                cn = str(r["canonical_name"] or "").strip().lower()
-                if cn:
-                    known_names.add(cn)
-                sh_r = str(r["social_handle"] or "").strip().lower()
-                if sh_r:
-                    known_names.add(sh_r)
-                    known_names.add(sh_r.lstrip("@"))
-                for al in _parse_aliases_json(r["aliases_json"]):
-                    known_names.add(al.lower())
+                for val in (r["canonical_name"], r["social_handle"], *_parse_aliases_json(r["aliases_json"])):
+                    s_val = to_simplified_zh(str(val or "").strip().lstrip("@")).casefold()
+                    if s_val:
+                        known_names.add(s_val)
             for br in cconn.execute("SELECT token_norm FROM creator_blocklist").fetchall():
-                known_names.add(str(br["token_norm"] or "").strip().lower())
+                b_val = to_simplified_zh(str(br["token_norm"] or "").strip().lstrip("@")).casefold()
+                if b_val:
+                    known_names.add(b_val)
             roots = {
-                Path(value.replace("\\", "/")).name.casefold()
+                to_simplified_zh(Path(value.replace("\\", "/")).name).casefold()
                 for lib in cconn.execute("SELECT name, root_path FROM libraries")
                 for value in lib if value
             }
-            known_names = {t.lstrip("@").casefold() for t in known_names | roots}
+            known_names |= roots
             claimed_item_ids = {
                 int(r["item_id"]) for r in cconn.execute("SELECT DISTINCT item_id FROM item_actors").fetchall()
             }
@@ -1097,56 +1112,128 @@ class CreatorHubService:
                 if int(r["id"]) not in claimed_item_ids and str(r["content_type"] or "jav").lower() in ct_set
             ]
 
+        def _is_valid_candidate(raw_tok: str) -> tuple[str, str] | None:
+            cleaned_tok = raw_tok.strip(" ._-~|()（）【】[]『』")
+            if not cleaned_tok:
+                return None
+            is_handle = cleaned_tok.startswith("@")
+            body = cleaned_tok.lstrip("@").strip()
+            simp = to_simplified_zh(body)
+            norm = simp.casefold()
+            if not norm or not any(ch.isalpha() for ch in norm):
+                return None
+            if norm in _CLUSTER_STOPWORDS or norm in tld_ban or norm in generic_folders or norm in known_names:
+                return None
+            if _PURE_DATE_OR_CODE_RE.match(norm):
+                return None
+            if all(ord(c) < 128 for c in norm):
+                if len(norm) < 3 or len(norm) > 28:
+                    return None
+                if " " in norm and len(norm.split()) > 3:
+                    return None
+            else:
+                cjk_chars = [c for c in simp if "\u4e00" <= c <= "\u9fff"]
+                if len(simp) < 2 or len(simp) > 16:
+                    return None
+                if len(cjk_chars) == len(simp) and len(cjk_chars) > 6:
+                    return None
+                if any(sub in simp for sub in promo_substrings):
+                    return None
+                if simp in ("探花", "网黄", "网红", "博主", "主播", "大佬", "大神", "小姐姐", "小哥哥"):
+                    return None
+            disp = f"@{body}" if is_handle else simp
+            return norm, disp
+
         token_items: dict[str, set[int]] = defaultdict(set)
+        token_score: dict[str, int] = defaultdict(int)
         token_display: dict[str, Counter[str]] = defaultdict(Counter)
         title_by_id: dict[int, str] = {}
+        western_ids = {int(r["id"]) for r in unclaimed_rows if str(r["content_type"] or "").lower() == "western"}
 
-        western_ids = {r["id"] for r in unclaimed_rows if r["content_type"] == "western"}
+        def _record(iid: int, raw_tok: str, score: int, seen_here: set[str]) -> None:
+            parsed = _is_valid_candidate(raw_tok)
+            if not parsed:
+                return
+            norm_tok, disp = parsed
+            if norm_tok in seen_here:
+                if score > token_score[norm_tok]:
+                    token_score[norm_tok] = score
+                return
+            seen_here.add(norm_tok)
+            token_items[norm_tok].add(iid)
+            token_score[norm_tok] = max(token_score[norm_tok], score)
+            token_display[norm_tok][disp] += 1
+
         for r in unclaimed_rows:
             iid = int(r["id"])
-            title_by_id[iid] = str(r["title"] or r["number"] or r["canonical_key"])
-            texts = [str(r["title"] or "")]
-            folders = []
+            ct_here = str(r["content_type"] or "").lower()
+            title_raw = str(r["title"] or r["number"] or r["canonical_key"])
+            title_by_id[iid] = title_raw
+            stems: list[str] = [title_raw]
+            folders: list[str] = []
             for fp in paths_by_item.get(iid, []):
                 p = Path(fp.replace("\\", "/"))
-                texts.append(p.stem)
-                if p.parent.name and p.parent.name.casefold() not in roots:
+                stems.append(p.stem)
+                if p.parent.name and to_simplified_zh(p.parent.name).casefold() not in roots:
                     folders.append(p.parent.name)
-            cleaned = [_NOISE_WORD_RE.sub(" ", _NOISE_BRACKET_RE.sub(" ", strip_ad_domains(t)))
-                       for t in [*texts, *folders]]
-            joined = " ".join(cleaned)
-            if r["content_type"] == "western":
-                # Preserve whole names. A scene title is never a bag of candidate names.
-                tokens = [m[0] for m in _HANDLE_RE.finditer(joined)]
-                tokens.extend(re.findall(r"[\[【]([^\[\]【】]{2,60})[\]】]", joined))
-                tokens.extend(t for t in cleaned[len(texts):] if not re.search(r"[@\[【]", t))
-            else:
-                tokens = _TOKEN_EXTRACT_RE.findall(joined)
-            seen_tok_here: set[str] = set()
-            for token in tokens:
-                raw_tok = token.strip(" ._-")
-                norm_tok = raw_tok.lstrip("@").casefold()
-                if not any(c.isalpha() for c in norm_tok) or len(norm_tok) > 80:
-                    continue
-                if len(norm_tok) < 2 or norm_tok in _CLUSTER_STOPWORDS or norm_tok in known_names:
-                    continue
-                if all(ord(c) < 128 for c in norm_tok) and len(norm_tok) < 3:
-                    continue
-                if _PURE_DATE_OR_CODE_RE.match(norm_tok):
-                    continue
-                if norm_tok in seen_tok_here:
-                    continue
-                seen_tok_here.add(norm_tok)
-                token_items[norm_tok].add(iid)
-                token_display[norm_tok][raw_tok] += 1
 
-        ranked = sorted(
-            [(tok, iids) for tok, iids in token_items.items() if len(iids) >= max(2, int(min_count))],
-            key=lambda kv: (-len(kv[1]), kv[0]),
+            seen_here: set[str] = set()
+            clean_stems = [_NOISE_WORD_RE.sub(" ", _NOISE_BRACKET_RE.sub(" ", strip_ad_domains(t))).strip() for t in stems]
+            clean_folders = [_NOISE_WORD_RE.sub(" ", _NOISE_BRACKET_RE.sub(" ", strip_ad_domains(f))).strip() for f in folders]
+            all_clean = [*clean_stems, *clean_folders]
+
+            # Slot A (95): Explicit @handle anywhere in stem/folder
+            for txt in all_clean:
+                for m in _HANDLE_RE.finditer(txt):
+                    _record(iid, m.group(0), 95, seen_here)
+
+            # Slot B (90): Double corner brackets 『...』
+            for txt in all_clean:
+                for m in re.finditer(r"『\s*([^』]{2,18}?)\s*』", txt):
+                    cand = re.sub(r"\s+", "", m.group(1)) if re.search(r"[\u4e00-\u9fff]", m.group(1)) else m.group(1).strip()
+                    _record(iid, cand, 90, seen_here)
+
+            # Slot C (85): Clean short dedicated subfolder name (NEVER a long multi-clause promo sentence!)
+            for folder_raw, folder_cln in zip(folders, clean_folders):
+                f_compact = re.sub(r"\s+", " ", folder_cln).strip()
+                if not f_compact or re.fullmatch(r"[\d _-]+", f_compact):
+                    continue
+                if len(f_compact) <= 18 and not re.search(r"[，。！？!?～~]", folder_raw):
+                    _record(iid, f_compact, 85, seen_here)
+
+            # Slot D (80): Short bracketed tags 【...】 / [...]
+            for txt in [*stems, *folders]:
+                t_no_dom = strip_ad_domains(txt)
+                for m in re.finditer(r"[【\[]([^\[\]【】]{2,14})[】\]]", t_no_dom):
+                    _record(iid, m.group(1), 80, seen_here)
+
+            # Slot E (75-82): Cross-file stem leading identifier / explicit 探花 names (NEVER folder repetition!)
+            if ct_here != "western":
+                for st in clean_stems:
+                    m_lead = re.match(r"^\s*([A-Za-z][A-Za-z0-9_]{2,20}|[\u4e00-\u9fff]{2,5})(?=\s|[-_.]|\d|$)", st)
+                    if m_lead:
+                        _record(iid, m_lead.group(1), 75, seen_here)
+                    for m_th in re.finditer(r"([\u4e00-\u9fff]{1,4}探花|91[\u4e00-\u9fff]{1,3}先生|91呆哥)", to_simplified_zh(st)):
+                        _record(iid, m_th.group(1), 82, seen_here)
+
+        # Stage 3: Rank by (count, structural score) & collapse identical / >=80%-overlapping item sets!
+        raw_ranked = sorted(
+            [(tok, iids, token_score[tok]) for tok, iids in token_items.items() if len(iids) >= max(2, int(min_count))],
+            key=lambda kv: (-len(kv[1]), -kv[2], len(kv[0]), kv[0]),
         )
 
+        selected_weak_sets: list[set[int]] = []
         suggestions: list[dict[str, Any]] = []
-        for tok, iids in ranked[:limit]:
+        for tok, iids, sc in raw_ranked:
+            # Collapse overlapping lower-confidence stem-derived clusters so 1 folder/prefix never spawns duplicate junk cards
+            if sc < 80:
+                is_dup_cluster = any(
+                    len(iids | prev_set) > 0 and (len(iids & prev_set) / len(iids | prev_set)) >= 0.80
+                    for prev_set in selected_weak_sets
+                )
+                if is_dup_cluster:
+                    continue
+                selected_weak_sets.append(iids)
             best_disp = token_display[tok].most_common(1)[0][0]
             disp_variants = [v for v, _ in token_display[tok].most_common(4) if v != best_disp]
             handle = best_disp if best_disp.startswith("@") else ""
@@ -1158,8 +1245,11 @@ class CreatorHubService:
                 "social_handle": handle,
                 "aliases": [v.lstrip("@") for v in disp_variants if v.lstrip("@").lower() != clean_name.lower()],
                 "count": len(sorted_ids),
+                "confidence_score": sc,
                 "item_ids": sorted_ids,
                 "sample_titles": [title_by_id[i] for i in sorted_ids[:4]],
                 "creator_kind": "western_star" if iids <= western_ids else "cn_selfie",
             })
+            if len(suggestions) >= limit:
+                break
         return suggestions

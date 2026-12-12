@@ -195,3 +195,68 @@ def test_creators_exclude_jav_and_merge_twitter_with_selfie(catalog):
 
     parsed = parse_western_metadata("欧美/Backroom Casting Couch - Veronica - Scene.mp4", "欧美")
     assert "Backroom Casting Couch" not in parsed["actors"]
+
+
+def test_spam_folder_produces_zero_junk_suggestions_and_cn_extractors(catalog):
+    client, db = catalog
+    spam_dir = "/media/国产/剧情/小夥愛強推系列6部全套 強行推倒多個美女 精彩絕對引爆妳的眼球～原版高清/【全網推薦】【稀缺資源】小夥愛強推系列6部全套 強行推倒多個美女 精彩絕對引爆妳的眼球～原版高清"
+    with db.catalog_db() as conn:
+        for idx, name in enumerate(("强推医院宿舍短发妹.mov", "强推大二学生.mp4", "强推少妇.mp4", "强推漂亮大一嫩妹.mov", "强推还假装处女.mp4"), start=10):
+            iid = conn.execute(
+                "INSERT INTO catalog_items(canonical_key,number,title,content_type,created_at,updated_at) VALUES(?,?,?,'cn_selfie','','')",
+                (f"FP-SPAM-{idx}", f"FP-SPAM-{idx}", name.rsplit(".", 1)[0]),
+            ).lastrowid
+            conn.execute(
+                "INSERT INTO catalog_sources(item_id,provider,library_key,file_path,external_id,is_online,created_at,updated_at) "
+                "VALUES(?,'local','cn',?,?,1,'','')",
+                (iid, f"{spam_dir}/{name}", f"{spam_dir}/{name}"),
+            )
+    sugs = client.get(CREATORS + "/suggestions").json()["items"]
+    names = {s["name"] for s in sugs}
+    for junk in ("全網推薦", "全网推荐", "原版高清", "稀缺資源", "眼球", "部全套", "小夥愛強推系列", "強行推倒多個美女"):
+        assert junk not in names
+
+    # Real Chinese creators & clean date extraction + no dangling 】 + no 'Com'
+    p1 = parse_cn_metadata("国产/剧情/國 際 名 媛 極 品 騷 貨 留 學 生 『 劉 玥 』/【 至 尊 級 推 薦 】 國 際 名 媛 『 劉 玥 』.mp4", "国产")
+    assert p1["creator_name"] == "刘玥"
+    assert "】" not in p1["title"]
+    p2 = parse_cn_metadata("国产/探花/七天极品探花眼镜妹合集/【20201202】七天极品探花加钟无套两场.mp4", "国产")
+    assert p2["creator_name"] == "七天探花"
+    assert "】" not in p2["title"]
+    p3 = parse_cn_metadata("国产/guochan2048.com-韦小宝 21. 12.15号上传HD增强版（x1080x.com）学妹拉着我的衣服.mp4", "国产")
+    assert p3["release_date"] == "2021-12-15"
+    assert "guochan2048" not in p3["title"] and "x1080x" not in p3["title"]
+    p4 = parse_cn_metadata("国产/[Com]foo.mp4", "国产")
+    assert p4["creator_name"] == ""
+
+
+def test_detail_source_includes_library_name_and_stage1_runs_non_jav_first(catalog):
+    client, db = catalog
+    # Verify GET /catalog/items/{ck} includes library_name & is_cloud_mount for troubleshooting
+    det = client.get(BASE + "/catalog/items/FP-1").json()
+    assert det["sources"][0]["library_name"] == "欧美"
+    assert det["sources"][0]["file_path"] == "/media/DumpRoot/Jane Smith/Arbitrary1.mp4"
+    assert "is_cloud_mount" in det["sources"][0]
+
+    # Verify Stage 1 routes non-JAV (is_non_standard=1) to creator_enrichment BEFORE JAV triage
+    ctx = client.app.state.ctx
+    called = []
+    orig = ctx.creator_enrichment.enrich_item_non_jav
+    ctx.creator_enrichment.enrich_item_non_jav = lambda iid: (called.append(iid) or {"ok": True, "matched": True, "provider": "tpdb"})
+    try:
+        with db.catalog_db() as conn:
+            wid = conn.execute(
+                "INSERT INTO catalog_items(canonical_key,number,title,content_type,is_non_standard,created_at,updated_at) "
+                "VALUES('FP-WEST-1','FP-WEST-1','Scene One','western',1,'','')"
+            ).lastrowid
+        ctx.ingest_pipeline.enqueue_from_scan(
+            {"new_entries": [{"canonical_key": "FP-WEST-1", "library_key": "west", "is_non_standard": True}]},
+            start_async=False,
+        )
+        out = ctx.ingest_pipeline.process_job("FP-WEST-1")
+        assert wid in called
+        assert out.get("ok") is True
+        with db.catalog_db() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM scrape_triage_inbox").fetchone()[0] == 0
+    finally:
+        ctx.creator_enrichment.enrich_item_non_jav = orig

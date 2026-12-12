@@ -1800,19 +1800,35 @@
     const body = document.createElement("div");
     body.className = "item-body";
 
+    const rawTitle = String(it.title || "").trim();
     const displayTitle = it.is_series_card && it.series_title
       ? `《${it.series_title}》`
-      : formatDisplayTitle(it, titleTemplate);
-    const showCode = _shouldShowCardCode(it, displayTitle);
+      : (ctKey === "western" || ctKey === "cn_selfie" || ctKey === "cn_studio" || ctKey === "cn")
+        ? (rawTitle || it.number || it.canonical_key)
+        : formatDisplayTitle(it, titleTemplate);
     const offlineTag = it.source_count > 0 && !it.is_online ? "离线" : "";
     const hasScore = it.score && Number(it.score) > 0;
+    const dateShort = it.release_date ? String(it.release_date).slice(0, 10) : "";
+    const primaryActor = (it.actors || [])[0] ? String(it.actors[0]).trim() : "";
 
-    if (showCode || hasScore || offlineTag) {
+    let headerBadge = "";
+    if (ctKey === "western") {
+      headerBadge = [it.studio || "", dateShort].filter(Boolean).join(" · ");
+    } else if (ctKey === "cn_selfie") {
+      headerBadge = [primaryActor, dateShort].filter(Boolean).join(" · ");
+    } else if (ctKey === "cn_studio" || ctKey === "cn") {
+      const hasCnCode = _shouldShowCardCode(it, displayTitle);
+      headerBadge = [hasCnCode ? it.number : "", it.studio || ""].filter(Boolean).join(" · ");
+    } else if (_shouldShowCardCode(it, displayTitle)) {
+      headerBadge = String(it.number || "");
+    }
+
+    if (headerBadge || hasScore || offlineTag) {
       const head = document.createElement("div");
       head.className = "item-head";
       const code = document.createElement("div");
       code.className = "code";
-      code.textContent = [showCode ? it.number : "", offlineTag].filter(Boolean).join(" · ");
+      code.textContent = [headerBadge, offlineTag].filter(Boolean).join(" · ");
       head.appendChild(code);
       if (hasScore) {
         const sc = document.createElement("span");
@@ -1823,10 +1839,16 @@
       body.appendChild(head);
     }
 
+    let cleanCardTitle = displayTitle || it.number || it.canonical_key;
+    if (ctKey === "cn_selfie" && primaryActor && cleanCardTitle.toLowerCase().startsWith(primaryActor.toLowerCase())) {
+      const stripped = cleanCardTitle.slice(primaryActor.length).replace(/^[\s\-_·:：]+/, "");
+      if (stripped.length >= 4 && !/^#\d+$/.test(stripped)) cleanCardTitle = stripped;
+    }
+
     const title = document.createElement("div");
     title.className = "title";
-    title.title = displayTitle;
-    title.textContent = displayTitle || it.number || it.canonical_key;
+    title.title = cleanCardTitle;
+    title.textContent = cleanCardTitle;
     body.appendChild(title);
 
     if ((it.marks || []).length) {
@@ -1835,17 +1857,32 @@
 
     const meta = document.createElement("div");
     meta.className = "meta";
-    const actorText = (it.actors || []).slice(0, 3).join(", ");
-    const studioText = !actorText && it.studio ? String(it.studio) : "";
-    const dateText = it.release_date ? String(it.release_date).slice(0, 10) : "";
     const locked = (it.locked_fields || []).length ? "已锁" : "";
-    const metaParts = [
-      actorText || studioText || "未归集",
-      dateText,
-      `${it.source_count || 0} 片源`,
-      locked,
-    ].filter(Boolean);
-    meta.textContent = metaParts.join(" · ");
+    let metaParts = [];
+    if (ctKey === "western") {
+      metaParts = [
+        (it.actors || []).slice(0, 3).join(", ") || "未标演员",
+        `${it.source_count || 0} 片源`,
+        locked,
+      ];
+    } else if (ctKey === "cn_selfie") {
+      const tagHint = (it.tags || []).slice(0, 2).join(" · ");
+      metaParts = [
+        tagHint || (primaryActor ? "" : "未归集"),
+        `${it.source_count || 0} 片源`,
+        locked,
+      ];
+    } else {
+      const actorText = (it.actors || []).slice(0, 3).join(", ");
+      const studioText = !actorText && it.studio ? String(it.studio) : "";
+      metaParts = [
+        actorText || studioText || "未归集",
+        dateShort,
+        `${it.source_count || 0} 片源`,
+        locked,
+      ];
+    }
+    meta.textContent = metaParts.filter(Boolean).join(" · ");
     body.appendChild(meta);
 
     card.appendChild(body);
@@ -1888,10 +1925,26 @@
       $("det-lock-pill").textContent = locked.length ? `🔒 已锁定：${locked.join(", ")}` : "";
 
       const posterEl = $("det-poster");
+      let posterFallback = document.getElementById("det-poster-fallback");
+      if (posterFallback) posterFallback.remove();
+      const showPosterFallback = (reasonText) => {
+        posterEl.classList.add("hidden");
+        posterEl.removeAttribute("src");
+        let fb = document.getElementById("det-poster-fallback");
+        if (!fb) {
+          fb = document.createElement("div");
+          fb.id = "det-poster-fallback";
+          fb.className = "detail-poster-fallback";
+          posterEl.insertAdjacentElement("afterend", fb);
+        }
+        fb.textContent = reasonText || "封面图暂不可用（可点下方重刮补齐）";
+      };
+      posterEl.onerror = () => showPosterFallback("封面图加载失败（外链不可达或本地图缺失）");
       if (it.urls && it.urls.thumb_md) {
+        posterEl.classList.remove("hidden");
         posterEl.src = `.${it.urls.thumb_md}&_t=${Date.now()}`;
       } else {
-        posterEl.removeAttribute("src");
+        showPosterFallback("暂无封面图");
       }
 
       const mWrap = $("det-marks");
@@ -1903,10 +1956,32 @@
         mWrap.appendChild(b);
       }
 
-      const hitSrcs = it.scrape_sources || [];
-      $("det-sources-hit").textContent = hitSrcs.length
-        ? `命中数据源：${hitSrcs.join(" + ")}`
-        : "本地文件 / NFO 来源";
+      const scrapeSourceNames = {
+        legacy_amane: "旧版迁移",
+        local_structured: "本地解析",
+        local: "本地目录",
+        nfo: "本地 NFO",
+        tpdb: "ThePornDB",
+        stashdb: "StashDB",
+        fansdb: "FansDB",
+        bangumi: "Bangumi",
+        dlsite: "DLsite",
+        javdb: "JavDB",
+        javbus: "JavBus",
+        javlibrary: "JavLibrary",
+        dmm: "DMM",
+        fanza: "FANZA",
+        giga: "GIGA 官网",
+        fc2: "FC2",
+        emby: "Emby",
+        jellyfin: "Jellyfin",
+      };
+      const hitSrcs = (it.scrape_sources || []).map((x) => scrapeSourceNames[String(x).toLowerCase()] || x);
+      const extIds = Object.keys(it.external_ids || {}).map((x) => scrapeSourceNames[String(x).toLowerCase()] || x);
+      const allSrcs = Array.from(new Set([...extIds, ...hitSrcs]));
+      $("det-sources-hit").textContent = allSrcs.length
+        ? `资料来源：${allSrcs.join(" + ")}`
+        : "资料来源：本地文件 / NFO";
 
       $("det-title").textContent = it.title || it.number;
       $("det-orig-title").textContent =
@@ -1952,35 +2027,101 @@
 
       $("det-plot").textContent = it.plot || "暂无简介（如源站提供日文简介，可在「洗版与补译」一键补译）。";
 
+      const fmtSize = (bytes) => {
+        const b = Number(bytes || 0);
+        if (!b || b <= 0) return "";
+        if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+        if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+        return `${Math.round(b / 1024)} KB`;
+      };
+
       const fList = $("det-files");
       fList.textContent = "";
       for (const s of it.sources || []) {
         const li = document.createElement("li");
-        const disc = s.disc_part ? ` [${s.disc_part}]` : "";
-        const vtags = (s.version_tags || []).length ? ` · ${s.version_tags.join("/")}` : "";
-        const fname = (s.file_path || "").split(/[\\/]/).pop() || s.file_path || "(仅元数据档案)";
-        li.textContent = `${s.library_key || s.provider}${disc}：${fname}${vtags}`;
+        li.className = "source-diag-item";
+
+        const head = document.createElement("div");
+        head.className = "source-diag-head";
+
+        const meta = document.createElement("div");
+        meta.className = "source-diag-meta";
+        const icon = s.is_cloud_mount ? "☁️" : (s.provider === "emby" || s.provider === "jellyfin" ? "🎬" : "💾");
+        const libLabel = s.library_name || s.library_key || s.provider || "未知库";
+        const libStrong = document.createElement("strong");
+        libStrong.textContent = `${icon} ${libLabel}`;
+        meta.appendChild(libStrong);
+
+        const onlinePill = document.createElement("span");
+        onlinePill.className = "safe-pill";
+        onlinePill.textContent = s.is_online ? "● 在线" : "○ 离线";
+        meta.appendChild(onlinePill);
+
+        const sz = fmtSize(s.file_size);
+        if (sz) {
+          const szSp = document.createElement("span");
+          szSp.className = "dim";
+          szSp.textContent = sz;
+          meta.appendChild(szSp);
+        }
+        if (s.disc_part) {
+          const dp = document.createElement("span");
+          dp.className = "safe-pill";
+          dp.textContent = `分片 ${s.disc_part}`;
+          meta.appendChild(dp);
+        }
+        if ((s.version_tags || []).length) {
+          const vt = document.createElement("span");
+          vt.className = "dim";
+          vt.textContent = s.version_tags.join(" / ");
+          meta.appendChild(vt);
+        }
+        head.appendChild(meta);
+
+        const fullPath = s.file_path || s.stream_ref || "";
+        if (fullPath) {
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "glass-btn";
+          copyBtn.style.cssText = "padding:3px 8px;font-size:11px;";
+          copyBtn.textContent = "📋 复制路径";
+          copyBtn.addEventListener("click", async () => {
+            try {
+              await navigator.clipboard.writeText(fullPath);
+              copyBtn.textContent = "✓ 已复制";
+              setTimeout(() => { copyBtn.textContent = "📋 复制路径"; }, 1400);
+            } catch {
+              copyBtn.textContent = "请选中下方路径复制";
+            }
+          });
+          head.appendChild(copyBtn);
+        }
+        li.appendChild(head);
+
+        const pathEl = document.createElement("div");
+        pathEl.className = "source-diag-path";
+        pathEl.textContent = fullPath || "（仅元数据档案，未绑定本地路径）";
+        li.appendChild(pathEl);
+
         fList.appendChild(li);
       }
       if (!(it.sources || []).length) {
         const li = document.createElement("li");
+        li.className = "source-diag-item";
         li.textContent = "外网直接刮削档案（暂未关联本地视频文件）";
         fList.appendChild(li);
       }
 
-      if (it.completeness) {
-        const t1 = Object.entries(it.completeness.tier1 || {})
-          .map(([k, v]) => `${k}:${v}`)
-          .slice(0, 5)
-          .join(" / ");
-        const t2 = Object.entries(it.completeness.tier2 || {})
-          .filter(([, v]) => v !== "not_applicable")
-          .map(([k, v]) => `${k}:${v}`)
-          .join(" / ");
-        $("det-completeness").textContent = `完整度账本：Tier0=${it.completeness.tier0} ｜ Tier1(${t1})${t2 ? ` ｜ Tier2(${t2})` : ""}`;
-      } else {
-        $("det-completeness").textContent = "";
+      const diagParts = [];
+      const ctLbl = CONTENT_TYPE_LABELS[String(it.content_type || "jav").toLowerCase()] || it.content_type || "JAV";
+      diagParts.push(`识别分类：${ctLbl}`);
+      if (!it.has_poster) diagParts.push("缺本地封面");
+      if (!it.plot) diagParts.push("缺剧情简介");
+      if (!(it.actors || []).length) diagParts.push("缺演员标注");
+      if (it.completeness && it.completeness.tier0 && it.completeness.tier0 !== "complete") {
+        diagParts.push("基础资料待补全");
       }
+      $("det-completeness").textContent = `档案体检：${diagParts.join(" · ")}`;
 
       $("det-edit-title").value = it.title || "";
       $("det-edit-cover").value = "";

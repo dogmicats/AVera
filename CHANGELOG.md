@@ -3,9 +3,20 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 17:42
+## [0.3.5-m3.5.1] - 2026-12-12 18:48
 
-> 影响前序版本：① 「片库 → 按创作者」默认与全链路彻底排除 `jav_actor` 并统一「网黄 / 自拍」分类；② 本地非网盘网黄/自拍/欧美新片入库后自动在 Stage 2 计算视觉指纹（`video_fingerprints`），创作者页与详情弹窗直达视觉查重入口；③ `ProxyRouter` 在未配置应用内 `scraper_proxy` 时自动兜底读取容器 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`（仍强制绕过局域网），并升级 TLS EOF 诊断提示（涵盖旁路由/透明代理域名漏规则）；④ 媒体库扫描若命中单次上限（`truncated=true`），界面明确警示而非静默提示完成。
+> 影响前序版本：① 修复非 JAV 新片（欧美/里番/3D/自拍）在流水线 Stage 1 因 `is_non_standard=1` 被截胡进 JAV 收件箱而未自动触发在线刮削的根因缺陷，并接入自治管家 `metadata_enrich` 定时补齐与配置/测通后自动唤醒；② 「待归集创作者」彻底废除中文全句分词聚类，改为结构位打分 + 繁简归一 + 同集合坍缩，杜绝单广告文件夹爆出多张垃圾卡；③ 影片详情「文件来源与排查信息」补齐中文媒体库名、完整路径、一键复制、大小、在线状态与裂图兜底；④ 片库卡片统一欧美（`厂牌 · 日期`）、国产厂牌（`编号 · 厂牌`）、网黄/自拍（`创作者 · 日期`）三段式规范展示，参考 JAV 视觉秩序且零改原盘文件。
+
+### Fixed & Upgraded (非 JAV 自动刮削闭环 + 高精度待归集引擎 + 影片详情排查面板 + 欧美/国产统一规范展示)
+- **非 JAV 自动在线刮削全链路打通 (`server/ingest/pipeline.py`, `server/context.py`, `server/caretaker/service.py`, `server/domains/creator_enrichment.py`, `server/api/v1/creators_router.py`)**:
+  - `pipeline.py` Stage 1 将 `is_non_jav_direct` 判定前置至 `is_ns` 之前，确保欧美/里番/3D/国产自拍新片入库即自动走 `enrich_item_non_jav` 而不再落入 JAV 脏文件名分诊；
+  - `caretaker` 注入 `creator_enrichment`，在 `metadata_enrich` 中新增带 24h 冷却的 `run_pending_non_jav_sweep()` 后台定时补齐；`PUT /metadata/providers` 保存密钥或 `POST /metadata/providers/test` 测通后自动单飞唤醒后台补刮。
+- **高精度创作者发现与中文清洗 (`server/domains/creators.py`, `server/media/cn_parser.py`)**:
+  - `suggest_unclaimed_creators()` 升级为繁简归一 + 营销/TLD 硬拒 + 五类高置信结构位提取（`@handle` / `『...』` / 干净短目录 / 短括号 / 跨文件前缀）+ ≥80% 重叠集合坍缩（单广告目录产 0 张垃圾卡）；
+  - `cn_parser.py` 禁用 `com`/`net` 等 TLD 误认创作者，修复残缺 `】` 括号，识别 `『 劉 玥 』`/`七天探花`/`小七小天探花`/`小飞探花`/`YuzuKitty`，并自动抽取 `21. 12.15` 类短日期至 `release_date` 剥离干净标题。
+- **详情排查信息与欧美/国产三段式卡片统一展示 (`server/api/v1/router.py`, `apps/web/{index.html,app.js,styles.css}`, `tests/test_catalog_creator_ux_overhaul.py`)**:
+  - `GET /api/v1/catalog/items/{ck}` 片源关联返回 `library_name` 与 `is_cloud_mount`，详情弹窗重构为带中文库名、在线状态、文件大小、完整路径与「📋 复制路径」的排查卡片，彻底消除 `lib-6` / `Tier0=complete | Tier1()` / `legacy_amane` 工程黑话并补裂图兜底；
+  - `renderFilmCard()` 统一欧美（`厂牌 · 日期`）、国产厂牌（`编号 · 厂牌`）、国产自拍（`创作者 · 日期`）三段式规范展示，标题去重不杂乱。
 
 ### Fixed & Upgraded (视觉去重自动化与创作者直达 + 代理诊断与环境代理兜底 + 扫描截断显式告警)
 - **视觉指纹自动入库与创作者页直达去重 (`server/media/vhash.py`, `server/ingest/pipeline.py`, `server/context.py`, `apps/web/{index.html,app.js}`)**:

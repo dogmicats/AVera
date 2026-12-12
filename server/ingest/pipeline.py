@@ -514,9 +514,24 @@ class AutoIngestPipeline:
         number = str(item["number"]) if item else ck
         t0_status = str(comp["tier0_status"]) if comp else ""
         content_type = str(item["content_type"] or "").strip().lower() if item else ""
-        is_non_jav_direct = bool(content_type) and content_type not in ("jav", "fc2")
+        is_non_jav_direct = bool(content_type) and content_type not in ("jav", "fc2", "clip")
 
-        if is_ns:
+        if is_non_jav_direct:
+            # Lane C: Clear non-JAV content (anime/cn/cn_selfie/western/comic_3d/clip/custom) —
+            # MUST run BEFORE `is_ns` because non-JAV items have `is_non_standard=1`!
+            out["non_jav_direct"] = True
+            out["content_type"] = content_type
+            ce = getattr(self, "creator_enrichment", None)
+            if ce is not None and item is not None and content_type != "clip":
+                try:
+                    eres = ce.enrich_item_non_jav(int(item["id"]))
+                    if eres.get("matched") or eres.get("provider"):
+                        out["non_jav_enriched"] = eres.get("provider") or True
+                        if eres.get("matched"):
+                            self._bump_daily(auto_scraped=1)
+                except Exception:
+                    pass
+        elif is_ns:
             # Dirty/ambiguous JAV filename directly routed into Scrape Triage Inbox
             self.scraper._record_triage(
                 file_path=fp or f"nonstd://{ck}",
@@ -534,18 +549,6 @@ class AutoIngestPipeline:
             )
             out["triage_routed"] = True
             self._bump_daily(triage_routed=1)
-        elif is_non_jav_direct:
-            # Lane C: Clear non-JAV content (anime/cn/cn_selfie/western/comic_3d/clip/custom) — skip JAV scraper!
-            out["non_jav_direct"] = True
-            out["content_type"] = content_type
-            ce = getattr(self, "creator_enrichment", None)
-            if ce is not None and item is not None and content_type != "clip":
-                try:
-                    eres = ce.enrich_item_non_jav(int(item["id"]))
-                    if eres.get("matched") or eres.get("provider"):
-                        out["non_jav_enriched"] = eres.get("provider") or True
-                except Exception:
-                    pass
         elif not has_nfo and t0_status != "complete":
             # Bare video without NFO -> instant Tier 0 scrape
             try:

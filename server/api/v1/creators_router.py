@@ -386,6 +386,9 @@ def build_creators_router() -> APIRouter:
     ) -> dict[str, Any]:
         patch = {k: v for k, v in payload.model_dump().items() if v is not None}
         cfg = ctx.metadata_providers_cfg.update_config(patch)
+        ctx.creator_enrichment.clear_sweep_cooldowns()
+        if any(patch.get(k) for k in ("stashdb_api_key", "fansdb_api_key", "tpdb_api_key", "custom_stashbox_api_key")):
+            ctx.creator_enrichment.start_background_enrich_sweep(limit=40)
         return {"ok": True, "config": cfg}
 
     @router.post("/metadata/providers/test")
@@ -397,7 +400,10 @@ def build_creators_router() -> APIRouter:
         """Test live connectivity & API key validity for one or all open metadata providers."""
         body = payload or MetadataProvidersTestPayload()
         ov = {k: v for k, v in body.model_dump().items() if k != "provider" and v is not None}
-        return ctx.creator_enrichment.test_provider(provider=body.provider, overrides=ov)
+        res = ctx.creator_enrichment.test_provider(provider=body.provider, overrides=ov)
+        if any(r.get("ok") and r.get("provider") in ("stashdb", "fansdb", "tpdb", "custom_stashbox") for r in (res.get("results") or [])):
+            ctx.creator_enrichment.start_background_enrich_sweep(limit=40)
+        return res
 
     @router.post("/metadata/gfriends/refresh")
     def refresh_builtin_gfriends_api(
