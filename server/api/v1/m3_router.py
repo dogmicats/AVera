@@ -59,6 +59,11 @@ class MomentItemPayload(BaseModel):
     quote_text: str = ""
 
 
+class RadarSyncPayload(BaseModel):
+    actor_id: int = Field(0, ge=0)
+    mode: str = Field("incremental", pattern="^(incremental|full)$")
+
+
 class RadarFollowPayload(BaseModel):
     actor_key: str = Field(min_length=1)
 
@@ -175,6 +180,9 @@ class IngestPipelineConfigPayload(BaseModel):
     auto_scan_interval_sec: int | None = None
     cloud_watch_enabled: bool | None = None
     cloud_watch_interval_sec: int | None = None
+    cloud_watch_max_depth: int | None = Field(None, ge=1, le=16)
+    cloud_watch_budget_per_tick: int | None = Field(None, ge=1, le=500)
+    cloud_watch_step_delay_sec: float | None = Field(None, ge=0, le=4)
     subtitle_min_score: int | None = None
 
 
@@ -688,9 +696,11 @@ def build_m3_router() -> APIRouter:
 
     @router.post("/radar/sync")
     def sync_actor_radar(
+        payload: RadarSyncPayload | None = None,
         principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.search_curate.poll_followed_actors(pool_service=ctx.pool, user_id=principal.user_id)
+        body = payload or RadarSyncPayload()
+        return ctx.search_curate.start_radar_sync_bg(body.actor_id, body.mode, ctx.pool, principal.user_id, manual=True)
 
     @router.post("/radar/follows")
     def follow_actor_radar(
@@ -1250,11 +1260,18 @@ def build_m3_router() -> APIRouter:
 
     @router.get("/ingest/pipeline/status")
     def ingest_pipeline_status(
+        adaptive: bool = False,
         limit: int = Query(default=20, ge=1, le=100),
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.ingest_pipeline.get_status(recent_limit=limit)
+        result = ctx.ingest_pipeline.get_pipeline_status(recent_limit=limit)
+        for monitor in result["library_monitors"]:
+            if monitor["monitor_mode"] == "cloud_adaptive_ring":
+                monitor["watch_mode"] = "cloud_adaptive_ring"
+                if not adaptive:  # Older clients use a closed monitor_mode enum.
+                    monitor["monitor_mode"] = "cloud_low_qps"
+        return result
 
     # --- 11. SSE Real-Time Remote Canvas, `ai_stage` Snapshots & 30s MCP Onboarding (§6.1-§6.2) ---
 

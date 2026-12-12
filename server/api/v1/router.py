@@ -1320,6 +1320,17 @@ def build_v1_router() -> APIRouter:
             }
         raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
+    @router.put("/libraries/{library_key}/watch-hot-dirs")
+    def pin_cloud_dirs(library_key: str, payload: dict[str, list[str]] | list[str],
+                       _auth: AuthPrincipal = Depends(require_admin_or_curate), ctx: AppContext = Depends(get_ctx)):
+        dirs = payload if isinstance(payload, list) else payload.get("dirs", payload.get("pinned_hot_dirs"))
+        if dirs is None:
+            raise HTTPException(422, "请提供子目录列表，清空常驻目录请传空列表")
+        try:
+            return ctx.ingest_pipeline.pin_hot_dirs(library_key, dirs)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @router.post("/libraries/{library_key}/notify")
     def notify_library_ingest(
         library_key: str,

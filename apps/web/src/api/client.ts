@@ -35,6 +35,7 @@ import type {
   TasteResponse,
   TierData,
   VisualChannel,
+  WardrobeStill,
   WardrobeTag,
 } from '@/types/amane';
 import {
@@ -697,10 +698,37 @@ export async function fetchActorMedia(id: number): Promise<MediaItem[]> {
   return Array.isArray(res.items) ? res.items : [];
 }
 
-export async function fetchActorWardrobe(id: number): Promise<WardrobeTag[]> {
-  if (demo()) return DEMO_WARDROBE;
-  const res = await transport.request<{ items?: WardrobeTag[]; wardrobe?: WardrobeTag[] }>(`/api/user/actors/${id}/wardrobe`);
-  return res.items ?? res.wardrobe ?? [];
+function normalizeOutfit(outfit: WardrobeTag) {
+  // 旧版只给作品列表，保留它的作品总数（items 可能只含前几部）。
+  let stills: WardrobeStill[] = outfit.stills ?? (outfit.items || []).map(item => ({
+    still_key: String(item.id), metadata_id: item.id, url: item.still_url || item.poster || '',
+    number: item.number || '', title: item.title || '',
+  }));
+  const cover = outfit.cover || stills[0]?.portrait_url || stills[0]?.url || outfit.preview_urls?.[0] || outfit.sample_url;
+  const filmCount = new Set(stills.map(s => s.metadata_id).filter(id => id > 0)).size;
+  if (!stills.length && cover) {
+    stills = (outfit.preview_urls?.length ? outfit.preview_urls : [cover]).map(url => ({
+      still_key: url, metadata_id: 0, url, number: '', title: outfit.name,
+    }));
+  }
+  return { ...outfit, cover, stills, film_count: outfit.film_count ??
+    (!outfit.stills && filmCount ? Math.max(filmCount, outfit.count) : filmCount) };
+}
+
+export async function fetchActorWardrobe(id: number) {
+  if (demo()) return DEMO_WARDROBE.map(normalizeOutfit);
+  const res = await transport.request<{ outfits?: WardrobeTag[]; items?: WardrobeTag[]; wardrobe?: WardrobeTag[] }>(
+    `/api/user/actors/${id}/wardrobe`,
+  );
+  return (res.outfits || res.items || res.wardrobe || []).map(normalizeOutfit);
+}
+
+export async function autoFetchActorGallery(id: number) {
+  const res = await transport.request<{ ok: boolean; added: number; note?: string }>(
+    `/api/user/actors/${id}/gallery/fetch`, { method: 'POST', body: JSON.stringify({ limit: 8 }), timeoutMs: 120000 },
+  );
+  if (res.ok === false) throw new Error(res.note || '暂时无法补图，请检查写真来源');
+  return res;
 }
 
 export interface GalleryPhoto {
@@ -715,7 +743,7 @@ export async function fetchActorGallery(id: number): Promise<GalleryPhoto[]> {
     `/api/user/actors/${id}/gallery`,
   );
   if (res.photos?.length) return res.photos;
-  return (res.items ?? []).map(item => typeof item === 'string' ? { url: item, source: 'user' } : item);
+  return (res.items ?? []).map(item => typeof item === 'string' ? { url: item } : item);
 }
 
 export async function updateActorGallery(id: number, change: { add: string } | { upload: File } | { remove: string }) {
@@ -740,8 +768,26 @@ export async function updateActorGallery(id: number, change: { add: string } | {
 
 export async function fetchActorSns(id: number): Promise<ActorDetail['sns']> {
   if (demo()) return getDemoActorDetail(id).sns;
-  const res = await transport.request<{ items?: ActorDetail['sns']; sns?: ActorDetail['sns'] }>(`/api/user/actors/${id}/sns`);
-  return res.items ?? res.sns ?? [];
+  const res = await transport.request<{ links?: ActorDetail['sns']; items?: ActorDetail['sns']; sns?: ActorDetail['sns'] }>(
+    `/api/user/actors/${id}/sns`,
+  );
+  return res.links || res.items || res.sns || [];
+}
+
+export async function bindActorSns(id: number, input: string) {
+  const profile = /^https:\/\/(?:www\.)?(x\.com|twitter\.com|instagram\.com)\/@?([\w.]+)\/?(?:[?#].*)?$/i.exec(input.trim());
+  const handle = profile?.[2] || '';
+  const instagram = profile?.[1].toLowerCase() === 'instagram.com';
+  if (!profile || !(instagram ? /^[\w.]{1,30}$/ : /^\w{1,15}$/).test(handle)
+      || /^(search|explore|home|intent|i|accounts|reels|p|\.+)$/i.test(handle)) {
+    throw new Error('请粘贴 X 或 Instagram 的 HTTPS 个人主页链接');
+  }
+  const platform = instagram ? 'instagram' : 'x';
+  const url = `https://${profile[1].toLowerCase()}/${handle}`;
+  const res = await transport.request<{ ok: boolean; error?: string }>(`/api/user/actors/${id}/sns`, {
+    method: 'POST', body: JSON.stringify({ platform, url, handle: `@${handle}` }),
+  });
+  if (!res.ok) throw new Error(res.error || '未收到绑定确认，请检查权限和服务版本');
 }
 
 export async function fetchActorCoActors(id: number): Promise<ActorItem[]> {
@@ -1125,22 +1171,49 @@ export async function addSearchAlias(alias: string, target: string, kind = 'tag'
 }
 
 export async function fetchRadar(tab = 'all', actorId = 0): Promise<RadarResponse> {
-  if (demo()) {
-    const items =
-      tab === 'all'
-        ? DEMO_RADAR.items
-        : DEMO_RADAR.items.filter((i) => (tab === 'missing' ? !i.owned : i.bucket === tab));
-    return {
-      ...DEMO_RADAR,
-      items: actorId ? items.filter((i) => i.actor_id === actorId) : items,
-      noise_items: [
-        { number: 'BEST-901', title: '年度精选 12 小时合集', actor_id: 1, actor_name: '星野葵', noise_reason: '合集/精选', state: 'new' },
-      ],
-    };
-  }
   const sp = new URLSearchParams({ tab });
   if (actorId > 0) sp.set('actor_id', String(actorId));
-  return transport.request<RadarResponse>(`/api/user/radar?${sp.toString()}`);
+  const res: RadarResponse & {
+    regular_items?: RadarResponse['items'];
+    folded_compilations?: RadarResponse['items'];
+  } = demo() ? {
+    ...DEMO_RADAR,
+    noise_items: actorId && actorId !== 1 ? [] : [
+      { number: 'BEST-901', title: '年度精选 12 小时合集', actor_id: 1, actor_name: '星野葵', noise_reason: '合集/精选', state: 'new' },
+    ],
+  } : await transport.request(`/api/user/radar?${sp.toString()}`);
+
+  // noise_items 只含前 80 部，展开时沿用同一次响应中的完整合集和当前演员范围。
+  if (res.folded_compilations && (res.noise_count ?? 0) > (res.noise_items?.length ?? 0)) {
+    res.noise_items = res.folded_compilations.filter(it => !actorId || it.actor_id === actorId)
+      .sort((a, b) => (b.release_date || '').localeCompare(a.release_date || '') || b.number.localeCompare(a.number));
+  }
+  // 旧兼容层把已入库也计入 all，并同时下发未分桶全集。新版直接采用服务端的精确计数。
+  const counts = res.tab_counts;
+  if (!counts || !('owned' in counts) || 'missing_new' in counts) return res;
+  const missing = (res.regular_items ?? res.items)
+    .filter(it => !it.owned && (!actorId || it.actor_id === actorId))
+    .map(it => ({ ...it, bucket: it.bucket === 'new' ? 'missing_new' : it.bucket === 'missing' ? 'missing_old' : it.bucket }));
+  const groups: Record<string, RadarResponse['items']> = {
+    all: missing, upcoming: missing.filter(it => it.bucket === 'upcoming'),
+    missing_new: missing.filter(it => it.bucket === 'missing_new'),
+    missing_old: missing.filter(it => it.bucket === 'missing_old'),
+    wanted: missing.filter(it => it.state === 'wanted'),
+  };
+  return {
+    ...res, legacyBuckets: true, items: groups[tab] ?? missing, noise_count: res.noise_items?.length ?? res.noise_count,
+    tab_counts: Object.fromEntries(Object.entries(groups).map(([key, items]) => [key, items.length])),
+  };
+}
+
+export async function triggerRadarSync(actorId: number, mode: 'full' | 'incremental') {
+  const res = await transport.request<{
+    ok: boolean; error?: string; actors_checked?: number; discovered?: number; enqueued_to_pool?: number;
+  }>('/api/user/radar/sync', {
+    method: 'POST', body: JSON.stringify({ actor_id: actorId, mode }), timeoutMs: 120000,
+  });
+  if (res.ok === false) throw new Error(res.error || '同步启动失败，请检查雷达配置');
+  return res;
 }
 
 export async function toggleRadarFollow(actorId: number, follow: boolean, name?: string): Promise<void> {
@@ -1151,12 +1224,13 @@ export async function toggleRadarFollow(actorId: number, follow: boolean, name?:
   });
 }
 
-export async function setRadarItemState(number: string, actorId: number, state: 'legit' | 'ignored' | 'new'): Promise<void> {
+export async function setRadarItemState(number: string, actorId: number, state: 'legit' | 'ignored' | 'new' | 'wanted' | 'promoted_regular'): Promise<void> {
   if (demo()) return;
-  await transport.request('/api/user/radar/state', {
+  const res = await transport.request<{ ok: boolean; updated?: number; error?: string }>('/api/user/radar/state', {
     method: 'POST',
     body: JSON.stringify({ number, actor_id: actorId, state }),
   });
+  if (res.ok === false || res.updated === 0) throw new Error(res.error || '条目未更新，请刷新雷达后重试');
 }
 
 export async function fetchShorts(limit = 24): Promise<ShortsItem[]> {

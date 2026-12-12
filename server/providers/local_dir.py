@@ -441,6 +441,7 @@ class LocalDirProvider:
         prev_dir_mtimes: dict[str, int] | None = None,
         is_cloud_mount: bool = False,
         default_content_type: str = "",
+        watch_files: list[str] | None = None,
     ) -> dict[str, Any]:
         root = Path(root_path)
         effective_limit = limit if limit is not None else self.sandbox_limit
@@ -449,7 +450,9 @@ class LocalDirProvider:
         # FUSE / SMB mount-safe probe (DESIGN_ENGINEERING_GOVERNANCE.md §5.1):
         # Transient ENOTCONN/EIO MUST abort safely without altering existing online state!
         root_probe = probe_path(root)
-        if root_probe.state == PathState.MOUNT_UNAVAILABLE:
+        if root_probe.state == PathState.MOUNT_UNAVAILABLE or (
+            watch_files is not None and root_probe.state != PathState.PRESENT_DIR
+        ):
             return {
                 "ok": False,
                 "library_key": library_key,
@@ -516,7 +519,22 @@ class LocalDirProvider:
         skipped_unchanged_dirs = 0
         skipped_sidecar_files = 0
         video_files: list[Path] = []
-        if is_targeted and scan_root.is_file():
+        # A paced watch has already enumerated this exact directory. Reuse that snapshot
+        # for both video discovery and sidecars, even for a changed library root.
+        watch_snapshot = _DirSnapshot()
+        if watch_files is not None:
+            is_targeted = True
+            for name in sorted(watch_files):
+                if Path(name).name != name or name in ("", ".", ".."):
+                    raise ValueError("无效的目录快照")
+                fp = scan_root / name
+                watch_snapshot.files_lower[name.lower()] = fp
+                if fp.suffix.lower() in SUBTITLE_EXTS:
+                    watch_snapshot.subtitle_stems.append(fp.stem.lower())
+                elif fp.suffix.lower() in VIDEO_EXTS and not is_sidecar_video_file(fp):
+                    video_files.append(fp)
+                    watch_snapshot.main_video_stems.append(fp.stem.lower())
+        elif is_targeted and scan_root.is_file():
             if scan_root.suffix.lower() in VIDEO_EXTS and not is_sidecar_video_file(scan_root):
                 video_files = [scan_root]
         elif scan_root.is_dir():
@@ -561,7 +579,7 @@ class LocalDirProvider:
         new_entries: list[dict[str, Any]] = []
         seen_new_cks: set[str] = set()
         # Per-parent-directory os.scandir cache eliminates O(N^2) cloud-mount directory enumeration
-        dir_cache: dict[Path, _DirSnapshot] = {}
+        dir_cache: dict[Path, _DirSnapshot] = {scan_root: watch_snapshot} if watch_files is not None else {}
 
         with self.db.catalog_db() as conn:
             # Resolve library-level default_content_type if caller did not explicitly pass one

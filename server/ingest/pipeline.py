@@ -29,8 +29,7 @@ from server.ingest.pool import SubscriptionPoolService
 from server.media.cloud_guard import is_library_cloud_mount
 from server.providers.fs_probe import PathState, probe_path
 from server.plugins.manager import PluginManager
-from server.providers.base import canonical_source_path
-from server.providers.local_dir import VIDEO_EXTS, LocalDirProvider, is_ignored_subdir, is_sidecar_video_file
+from server.providers.local_dir import LocalDirProvider, is_ignored_subdir
 from server.scraper.engine import ScraperEngine
 from server.scraper.organizer import FileOrganizerService
 from server.scraper.quality import QualityVersionManager
@@ -47,7 +46,10 @@ DEFAULT_PIPELINE_CONFIG: dict[str, Any] = {
     "auto_scan_enabled": True,
     "auto_scan_interval_sec": 600,   # 本地物理库默认 10 分钟按目录 mtime 差量扫描
     "cloud_watch_enabled": True,
-    "cloud_watch_interval_sec": 1800,
+    "cloud_watch_interval_sec": 900,
+    "cloud_watch_max_depth": 4,
+    "cloud_watch_budget_per_tick": 35,
+    "cloud_watch_step_delay_sec": 1.2,
     "night_start_hour": 1,
     "night_end_hour": 7,
 }
@@ -102,6 +104,7 @@ class AutoIngestPipeline:
         self._last_auto_scan_ts: dict[str, float] = {}
         self._last_cloud_watch_ts: dict[str, float] = {}
         self._cloud_watch_lock = threading.Lock()
+        self._watch_snapshot = threading.local()
         self._monitor_health: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------------
@@ -142,6 +145,11 @@ class AutoIngestPipeline:
             cur["cloud_watch_enabled"] = bool(patch["cloud_watch_enabled"])
         if patch.get("cloud_watch_interval_sec") is not None:
             cur["cloud_watch_interval_sec"] = max(60, min(86400, int(patch["cloud_watch_interval_sec"])))
+        for key, low, high in (("cloud_watch_max_depth", 1, 16), ("cloud_watch_budget_per_tick", 1, 500)):
+            if patch.get(key) is not None:
+                cur[key] = max(low, min(high, int(patch[key])))
+        if patch.get("cloud_watch_step_delay_sec") is not None:
+            cur["cloud_watch_step_delay_sec"] = min(4.0, max(0.0, float(patch["cloud_watch_step_delay_sec"])))
         if "night_start_hour" in patch and patch["night_start_hour"] is not None:
             cur["night_start_hour"] = max(0, min(23, int(patch["night_start_hour"])))
         if "night_end_hour" in patch and patch["night_end_hour"] is not None:
@@ -294,6 +302,9 @@ class AutoIngestPipeline:
                 self.start_worker()
         return {"ok": True, "enqueued": len(enqueued_cks), "canonical_keys": enqueued_cks}
 
+    def get_pipeline_status(self, *, recent_limit: int = 20):
+        return self.get_status(recent_limit=recent_limit)
+
     def get_status(self, *, recent_limit: int = 20) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             counts = {
@@ -354,12 +365,12 @@ class AutoIngestPipeline:
                     is_cloud = is_library_cloud_mount(self.db, lkey)
                     local_iv = int(lcfg.get("auto_scan_interval_sec", cfg["auto_scan_interval_sec"]))
                     cloud_iv = int(cfg["cloud_watch_interval_sec"])
-                    mode = "remote_api" if provider != "local" else ("cloud_low_qps" if is_cloud else "local_realtime")
+                    mode = "remote_api" if provider not in ("local", "strm") else ("cloud_adaptive_ring" if is_cloud else "local_realtime")
                     enabled = (cfg["cloud_watch_enabled"] if is_cloud else cfg["auto_scan_enabled"] and local_iv > 0)
                     health = self._monitor_health.get(lkey, {})
                     state = health.get("status")
-                    status = state if state in ("offline", "error") else "healthy"
-                    if provider != "local" or not enabled:
+                    status = state if state in ("offline", "error", "degraded", "watching") else "healthy"
+                    if mode == "remote_api" or not enabled:
                         status = "paused"
                     lib_monitors.append({
                         "library_key": lkey,
@@ -368,7 +379,8 @@ class AutoIngestPipeline:
                         "root_path": str(lr["root_path"] or ""),
                         "is_cloud_mount": is_cloud,
                         "auto_scan_interval_sec": local_iv if mode == "local_realtime" else 0,
-                        "cloud_watch_interval_sec": cloud_iv if mode == "cloud_low_qps" else 0,
+                        "cloud_watch_interval_sec": cloud_iv if mode == "cloud_adaptive_ring" else 0,
+                        **(self._cloud_metrics(lkey) if is_cloud else {}),
                         "monitor_mode": mode,
                         "monitor_status": status,
                         "last_check_at": health.get("last_check_at", ""),
@@ -1031,8 +1043,149 @@ class AutoIngestPipeline:
             "error": error, "last_error": error, "fix_hint": hint,
         }
 
+    def _cloud_metrics(self, key):
+        with self.db.user_db() as conn:
+            total, hot, recent = conn.execute(
+                "SELECT count(*), sum(depth=0 OR is_hot OR pinned_hot), sum(last_checked_ts>=?) "
+                "FROM cloud_dir_index WHERE library_key=?", (time.time() - 86400, key)).fetchone()
+            pins = [r[0] for r in conn.execute("SELECT rel_path FROM cloud_dir_index WHERE library_key=? "
+                                              "AND pinned_hot=1 ORDER BY rel_path", (key,))]
+        return dict(indexed_dirs=total, hot_dirs=hot or 0, pinned_hot_dirs=pins,
+                    coverage_pct=round(100 * recent / total, 1) if total else 0.0,
+                    throttled=bool(self._monitor_health.get(key, {}).get("throttled")))
+
+    @staticmethod
+    def _watch_name(name):
+        return (name and not name.startswith(".") and name == name.strip() and "\\" not in name
+                and ":" not in name and name.lower() not in ("@eadir", "#recycle") and not is_ignored_subdir(name))
+
+    def pin_hot_dirs(self, key, dirs):
+        with self.db.catalog_db() as conn:
+            lib = conn.execute("SELECT root_path FROM libraries WHERE library_key=? AND provider IN ('local','strm')",
+                               (key,)).fetchone()
+        if not lib or not lib[0] or not is_library_cloud_mount(self.db, key):
+            raise ValueError("请选择已挂载的网盘库")
+        if len(dirs) > 5:
+            raise ValueError("最多常驻 5 个子目录")
+        root = Path(lib[0]).resolve()
+        limit = self.get_config()["cloud_watch_max_depth"]
+        paths = set()
+        for raw in dirs:
+            parts = raw.strip().replace("\\", "/").split("/")
+            if len(parts) > limit or not all(self._watch_name(n) for n in parts):
+                raise ValueError("请填写监控深度内的相对子目录")
+            path = root.joinpath(*parts)
+            if root not in path.resolve().parents or probe_path(path).state != PathState.PRESENT_DIR:
+                raise ValueError("目录不可用，请检查挂载及相对路径")
+            paths.add("/".join(parts))
+        with self.db.user_db() as conn:
+            conn.execute("UPDATE cloud_dir_index SET pinned_hot=0 WHERE library_key=?", (key,))
+            for rel in paths:
+                conn.execute("INSERT INTO cloud_dir_index(library_key,rel_path,depth,pinned_hot) VALUES(?,?,?,1) "
+                             "ON CONFLICT(library_key,rel_path) DO UPDATE SET pinned_hot=1",
+                             (key, rel, rel.count("/") + 1))
+        return {"ok": True, "library_key": key, **self._cloud_metrics(key)}
+
+    def _watch_cloud_tree(self, key, root, cfg, force, start_async):
+        now = time.time()
+        depth_limit = cfg["cloud_watch_max_depth"]
+        budget = cfg["cloud_watch_budget_per_tick"]
+        delay = 0.0 if force else cfg["cloud_watch_step_delay_sec"]
+        hot_quota = max(1, int(budget * 0.6))
+        with self.db.user_db() as conn:
+            conn.execute("INSERT OR IGNORE INTO cloud_dir_index(library_key,rel_path) VALUES(?,'')", (key,))
+            conn.execute("UPDATE cloud_dir_index SET is_hot=0 WHERE library_key=? AND depth>0 AND pinned_hot=0 "
+                         "AND is_hot=1 AND last_changed_ts<?", (key, now - 30 * 86400))
+            # A frontier folder at exactly max_depth must also be inspected for new files.
+            sql = "SELECT * FROM cloud_dir_index WHERE library_key=? AND depth<=? "
+            hot = conn.execute(sql + "AND (depth=0 OR pinned_hot OR is_hot) AND last_checked_ts<=? "
+                               "ORDER BY last_checked_ts, depth, rel_path LIMIT ?",
+                               (key, depth_limit, now if force else now - cfg["cloud_watch_interval_sec"], hot_quota)).fetchall()
+            cold = conn.execute(sql + "AND depth>0 AND NOT pinned_hot AND NOT is_hot "
+                                "ORDER BY last_checked_ts, rel_path LIMIT ?",
+                                (key, depth_limit, budget - len(hot))).fetchall()
+        queue = list(hot) + list(cold)
+        checked = errors = added = 0
+        throttled = changed = False
+        problem = ""
+        while checked < min(budget, len(queue)):
+            row = queue[checked]
+            rel, depth = row["rel_path"], row["depth"]
+            path = root / rel
+            if checked and delay:
+                time.sleep(delay)
+            checked += 1
+            try:
+                t0 = time.monotonic()
+                if rel and root not in path.resolve().parents:
+                    raise OSError("目录已映射到库外")
+                info = os.stat(path, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode):
+                    raise NotADirectoryError(rel)
+                files, children = [], []
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if name.startswith(".") or entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if depth < depth_limit and self._watch_name(name):
+                                children.append(f"{rel}/{name}" if rel else name)
+                        elif entry.is_file(follow_symlinks=False):
+                            files.append(name)
+                if time.monotonic() - t0 > 2.5:
+                    delay = min(4.0, delay * 2)
+                    budget = checked + (budget - checked) // 2
+                    throttled = True
+
+                # Unvisited baseline children stay cold across ticks. A newly-created subtree
+                # carries last_changed_ts until its first successful, targeted notification.
+                baseline = not row["mtime_ns"] and not row["last_changed_ts"]
+                fresh = []
+                with self.db.user_db() as conn:
+                    for child in children:
+                        inserted = conn.execute(
+                            "INSERT OR IGNORE INTO cloud_dir_index(library_key,rel_path,depth,is_hot,last_changed_ts) "
+                            "VALUES(?,?,?,?,?)", (key, child, depth + 1, int(not baseline), 0 if baseline else now))
+                        if inserted.rowcount:
+                            fresh.append(child)
+                            if len(queue) < budget:
+                                queue.append(dict(rel_path=child, depth=depth + 1, mtime_ns=0,
+                                                  last_changed_ts=0 if baseline else now))
+                    dirty = not baseline and (info.st_mtime_ns > row["mtime_ns"] or bool(fresh))
+                    if dirty:
+                        conn.execute("UPDATE cloud_dir_index SET is_hot=1,last_changed_ts=? "
+                                     "WHERE library_key=? AND rel_path IN (?,?)", (now, key, rel, rel.rpartition("/")[0]))
+                if dirty:
+                    self._watch_snapshot.files = files
+                    try:
+                        result = self.notify_library(key, subpath=rel, start_async=start_async)
+                    finally:
+                        del self._watch_snapshot.files
+                    if not result.get("ok", True):
+                        raise OSError("定向扫描未完成")
+                    added += int(result.get("enqueued", 0))
+                    changed = True
+                with self.db.user_db() as conn:
+                    conn.execute("UPDATE cloud_dir_index SET mtime_ns=?,last_checked_ts=? "
+                                 "WHERE library_key=? AND rel_path=?", (info.st_mtime_ns, now, key, rel))
+                errors = 0
+            except OSError as exc:
+                errors += 1
+                problem = f"网盘目录暂不可读（{exc.errno or '挂载异常'}），原库存已保留"
+                # Advance the cursor on failures too. Keep the old mtime for retry.
+                with self.db.user_db() as conn:
+                    conn.execute("UPDATE cloud_dir_index SET last_checked_ts=? WHERE library_key=? AND rel_path=?",
+                                 (now, key, rel))
+                if errors >= 2:
+                    break
+        self._monitor_update(key, "cloud_adaptive_ring", "degraded" if problem else "watching",
+                             changed=changed, error=problem, hint="请检查挂载和目录权限后重试连接" if problem else "")
+        self._monitor_health[key].update(throttled=throttled, checked_dirs=checked)
+        return added
+
     def run_incremental_cloud_watch(self, *, force: bool = False, start_async: bool = True) -> dict[str, Any]:
-        """Sample one directory level. Only targeted notifications may enter changed folders."""
+        """Rotate persistent cold cursors behind the due hot frontier, one mount at a time."""
         cfg = self.get_config()
         if not force and not cfg["cloud_watch_enabled"]:
             return {"ok": True, "skipped": True, "reason": "cloud_watch_disabled", "enqueued": 0}
@@ -1041,11 +1194,11 @@ class AutoIngestPipeline:
         try:
             with self.db.catalog_db() as conn:
                 libs = conn.execute(
-                    "SELECT library_key, root_path FROM libraries WHERE provider='local' ORDER BY id"
+                    "SELECT library_key, root_path FROM libraries WHERE provider IN ('local','strm') ORDER BY id"
                 ).fetchall()
             details = []
             enqueued = 0
-            mode = "cloud_low_qps"
+            mode = "cloud_adaptive_ring"
             for lib in libs:
                 key = lib["library_key"]
                 if not is_library_cloud_mount(self.db, key):
@@ -1057,49 +1210,14 @@ class AutoIngestPipeline:
                 self._last_cloud_watch_ts[key] = now
                 root = lib["root_path"]
                 try:
-                    if not root:
-                        raise FileNotFoundError("未设置网盘挂载目录")
-                    # probe_path discards stat_result. Re-probe only failed stats for the
-                    # FUSE diagnosis, so a healthy mount receives exactly one root stat.
-                    try:
-                        root_stat = os.stat(root)
-                    except OSError as exc:
-                        raise OSError(probe_path(root).detail or str(exc)) from exc
-                    if not stat.S_ISDIR(root_stat.st_mode):
-                        raise NotADirectoryError("挂载路径不是目录")
-                    root_key = canonical_source_path(root)
-                    previous = self._load_dir_mtimes(key)
-                    snapshot = {root_key: root_stat.st_mtime_ns}
-                    targets = []
-                    root_changed = root_key in previous and root_stat.st_mtime_ns > previous[root_key]
-                    with os.scandir(root) as entries:
-                        for entry in entries:
-                            name = entry.name
-                            if name != name.strip() or chr(92) in name or entry.is_symlink():
-                                continue
-                            if entry.is_dir(follow_symlinks=False):
-                                if is_ignored_subdir(name):
-                                    continue
-                                path_key = canonical_source_path(entry.path)
-                                mt = entry.stat(follow_symlinks=False).st_mtime_ns
-                                snapshot[path_key] = mt
-                                if previous and mt > previous.get(path_key, 0):
-                                    targets.append(name)
-                            elif root_changed and Path(name).suffix.lower() in VIDEO_EXTS and entry.is_file(follow_symlinks=False):
-                                if not is_sidecar_video_file(Path(entry.path)):
-                                    targets.append(name)
-                    if targets:
-                        self._monitor_update(key, mode, "scanning", changed=True)
-                        for subpath in targets:
-                            result = self.notify_library(key, subpath=subpath, start_async=start_async)
-                            if not result.get("ok", True):
-                                raise OSError(result.get("note") or "网盘定向扫描失败")
-                            enqueued += int(result.get("enqueued") or 0)
-                    self._save_dir_mtimes(key, {p: mt for p, mt in snapshot.items() if previous.get(p) != mt})
-                    self._monitor_update(key, mode, "watching", changed=root_changed or bool(targets))
-                except OSError as exc:
-                    self._monitor_update(key, mode, "offline", error=f"网盘挂载目录暂不可用：{exc}",
-                                         hint="网盘挂载目录当前离线或 FUSE 断连，请确认 CloudDrive2 / OpenList 挂载正常后点击「重试连接」")
+                    if not root or probe_path(root).state != PathState.PRESENT_DIR:
+                        self._monitor_update(key, mode, "offline", error="网盘挂载不可用，原库存已保留",
+                                             hint="请恢复挂载并检查访问权限后重试连接")
+                    else:
+                        enqueued += self._watch_cloud_tree(key, Path(root).resolve(), cfg, force, start_async)
+                except OSError:
+                    self._monitor_update(key, mode, "offline", error="网盘挂载断开，原库存已保留",
+                                         hint="请恢复挂载后重试连接")
                 except Exception as exc:
                     self._monitor_update(key, mode, "error", error=f"网盘检查失败：{exc}",
                                          hint="请检查目录配置和访问权限后点击「重试连接」")
@@ -1216,7 +1334,8 @@ class AutoIngestPipeline:
             lib["root_path"],
             provider_name=provider,
             subpath=subpath,
-            is_cloud_mount=is_cloud,
+            is_cloud_mount=is_cloud or hasattr(self._watch_snapshot, "files"),
+            **({"watch_files": self._watch_snapshot.files} if hasattr(self._watch_snapshot, "files") else {}),
         )
         enq = self.enqueue_from_scan(sres, start_async=start_async)
         return {

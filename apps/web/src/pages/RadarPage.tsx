@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
   ClipboardCopy,
@@ -20,14 +20,15 @@ import {
   Zap,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
-import { fetchRadar, setRadarItemState, toggleRadarFollow } from '@/api/client';
+import { GalleryDialog } from '@/components/overlays/GalleryDialog';
+import type { RadarFollow, RadarItem, RadarResponse } from '@/types/amane';
+import { fetchRadar, setRadarItemState, toggleRadarFollow, triggerRadarSync } from '@/api/client';
 import {
   batchDecidePoolItems,
   createRadarSubscription,
   deleteRadarSubscription,
   fetchRadarSubscriptions,
   importPoolBatch,
-  triggerRadarSyncV1,
   type RadarSubscription,
   type RadarKind,
   createOrUpdatePoolChannel,
@@ -81,20 +82,124 @@ const STATE_LABELS: Record<string, string> = {
 };
 
 const RADAR_TABS = [
-  { key: 'all', label: '全部追踪' },
+  { key: 'all', label: '全部缺片' },
   { key: 'upcoming', label: '即将发售' },
-  { key: 'new', label: '近期新作' },
-  { key: 'missing', label: '缺片清单' },
-  { key: 'owned', label: '已入库' },
-  { key: 'noise', label: '降噪折叠' },
+  { key: 'missing_new', label: '近期新作' },
+  { key: 'missing_old', label: '历史缺片' },
+  { key: 'wanted', label: '想看' },
 ];
+
+function StatusBanner({ data, selected, syncing }: {
+  data?: RadarResponse;
+  selected?: RadarFollow;
+  syncing: boolean;
+}) {
+  const navigate = useNavigate();
+  const state = data?.sync_state;
+  if (syncing) return (
+    <div role="status" className="flex items-center gap-2 rounded-2xl bg-[var(--soft)] border border-[var(--stroke-hi)] px-4 py-3 text-sm text-[var(--ink)]">
+      <RefreshCw className="size-4 animate-spin shrink-0" />
+      {state?.last_message || '正在扫描追更履历并与片库比对…'}
+    </div>
+  );
+  if (!data) return null;
+  const failed = selected?.last_status === 'error' ? selected : data.follows?.find(f => f.last_status === 'error');
+  const provider = data.providers?.find(p => p.in_cooldown || p.fail_count > 0);
+  if (state?.last_status === 'error' || state?.last_error || failed || provider) {
+    return (
+      <div role="alert" className="space-y-2 rounded-2xl border border-rose-400/30 bg-rose-500/10 px-4 py-3 text-rose-200">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-sm break-words">{failed && `${failed.actor_name} · `}
+            {failed?.last_error || state?.last_error || provider?.last_error || state?.last_message || '数据源暂不可用，请稍后重试'}</span>
+          <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=scraper')}>去配代理 ›</GlassCapsule>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {data.providers?.map(p => <span key={p.provider} title={p.last_error}
+            className={`rounded-full px-2 py-1 text-xs bg-black/25 ${p.in_cooldown ? 'text-amber-200' : p.fail_count ? 'text-rose-200' : 'text-emerald-200'}`}>
+            {p.provider}: {p.in_cooldown ? `冷却(${p.cooldown_mins}m)` : p.fail_count > 0 ? '异常' : '正常'}
+          </span>)}
+        </div>
+      </div>
+    );
+  }
+  const f = selected || (data.follows?.length === 1 ? data.follows[0] : undefined);
+  return <p className="text-xs text-[var(--text-dim)] tabular-nums">
+    <span className="text-[var(--ink)]">✦ </span>
+    {f ? `${f.actor_name} · 正片已收 ${f.owned_count}/${f.total_count} 部 · 缺 ${Math.max(0, f.total_count - f.owned_count)} 部`
+      : state?.last_message || `共追踪 ${data.follows?.length ?? 0} 位演员 · ${data.tab_counts?.all ?? data.items.length} 部缺片`}
+  </p>;
+}
+
+function RadarCover({ item, full = false }: { item: RadarItem; full?: boolean }) {
+  return (
+    <span className={`relative grid place-items-center overflow-hidden bg-black/35 ${full ? 'rounded-2xl' : 'aspect-[1.48]'}`}>
+      <span className="col-start-1 row-start-1 font-bold tracking-wider text-[var(--text-faint)] py-12">{item.number}</span>
+      {item.cover && <img key={item.cover} src={transport.resolveMediaUrl(item.cover)} alt={item.number}
+        loading={full ? 'eager' : 'lazy'} onError={e => { e.currentTarget.hidden = true; }}
+        className={full ? 'col-start-1 row-start-1 w-full max-h-[46dvh] object-contain' :
+          'absolute inset-0 size-full object-cover transition-transform duration-500 group-hover:scale-[1.035]'} />}
+    </span>
+  );
+}
+
+type RadarAction = 'wanted' | 'new' | 'ignored' | 'legit';
+function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
+  items: RadarItem[];
+  noise?: boolean;
+  busy: boolean;
+  preview: (item: RadarItem) => void;
+  change: (item: RadarItem, action: RadarAction) => void;
+  copy: (value: string) => void;
+}) {
+  return (
+    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+      {items.map(it => {
+        const wanted = it.state === 'wanted';
+        const [badge, color] = noise ? [it.noise_reason || '合集 / VR', 'bg-amber-300/90 text-black shadow-amber-500/20']
+          : it.bucket === 'upcoming' ? ['即将发售', 'bg-violet-500/90 shadow-violet-500/40']
+          : it.bucket === 'missing_new' ? ['新作未收', 'bg-rose-500/90 shadow-rose-500/40']
+          : [it.owned ? '已入库' : '待补档', 'bg-black/60 shadow-black/30'];
+        return (
+          <article key={`${it.actor_id}-${it.number}`} className={`glass-card overflow-hidden ${wanted ? 'ring-1 ring-[var(--ink)]' : ''}`}>
+            <button aria-haspopup="dialog" className="group w-full text-left cursor-pointer" onClick={() => preview(it)}>
+              <span className="block relative">
+                <RadarCover item={it} />
+                <span className={`absolute top-3 left-3 max-w-[75%] truncate rounded-full px-2.5 py-1 text-xs font-semibold shadow-lg backdrop-blur-md ${color}`}>{badge}</span>
+                {wanted && <span className="absolute top-3 right-3 text-rose-400 rounded-full bg-black/60 px-2">♥</span>}
+                <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent pt-10 p-3 flex items-end justify-between gap-2 tabular-nums">
+                  <strong className="truncate tracking-wide">{it.number}</strong>
+                  <span className="text-xs text-white/85 shrink-0">{it.release_date}</span>
+                </span>
+              </span>
+              <span className="block px-3 pt-3">
+                <span className="line-clamp-2 break-words min-h-10 text-sm font-semibold leading-5 group-hover:text-[var(--ink)]">{it.title || it.number}</span>
+                <span className="mt-2 flex gap-2 h-4 text-xs text-[var(--text-dim)]">
+                  <span className="truncate">{[it.actor_name, it.runtime && it.runtime > 0 ? `${it.runtime} 分钟` : ''].filter(Boolean).join(' · ')}</span>
+                  {!!it.stills?.length && <span className="shrink-0 ml-auto">{it.stills.length} 图</span>}
+                </span>
+              </span>
+            </button>
+            <div className="flex gap-1.5 p-3">
+              <GlassCapsule size="sm" className="flex-1" active={wanted} disabled={busy}
+                onClick={() => change(it, noise ? 'legit' : wanted ? 'new' : 'wanted')}>
+                {noise ? '标为正片' : wanted ? '♥ 想看' : '♡ 想看'}
+              </GlassCapsule>
+              <GlassCapsule size="sm" onClick={() => copy(it.number)}>复制</GlassCapsule>
+              <GlassCapsule size="sm" disabled={busy} aria-label={`忽略 ${it.number}`} title="忽略" onClick={() => change(it, 'ignored')}>✕</GlassCapsule>
+            </div>
+          </article>
+        );
+      })}
+    </div>
+  );
+}
 
 export const RadarPage: React.FC = () => {
   const navigate = useNavigate();
-  const { pushToast, authUser, capabilities } = useApp();
+  const { pushToast, authUser, capabilities, openLightbox } = useApp();
   const isAdmin = !authUser || authUser.role === 'admin';
   const [drawer, setDrawer] = useState<'subscribe' | 'import' | null>(null);
-  const [mode, setMode] = useState<MainMode>('pool_wall');
+  const [mode, setMode] = useState<MainMode>('radar');
   const [channel, setChannel] = useState('');
   const [stateFilter, setStateFilter] = useState('');
   const [swipeIdx, setSwipeIdx] = useState(0);
@@ -123,7 +228,10 @@ export const RadarPage: React.FC = () => {
   // Actor radar state
   const [radarTab, setRadarTab] = useState('all');
   const [actorId, setActorId] = useState(0);
-  const [syncing, setSyncing] = useState(false);
+  const [startingSync, setStartingSync] = useState(false);
+  const [showNoise, setShowNoise] = useState(false);
+  const [preview, setPreview] = useState<RadarItem | null>(null);
+  const [sniffing, setSniffing] = useState('');
 
   const { data: poolRes, refetch: refetchPool, isLoading: poolLoading } = useQuery({
     queryKey: ['v1-pool-items', channel, stateFilter],
@@ -188,11 +296,15 @@ export const RadarPage: React.FC = () => {
     enabled: !transport.isDemoMode() && mode === 'tombstones',
   });
 
-  const { data: radarData, refetch: refetchRadar } = useQuery({
-    queryKey: ['radar', radarTab === 'noise' ? 'all' : radarTab, actorId],
-    queryFn: () => fetchRadar(radarTab === 'noise' ? 'all' : radarTab, actorId),
+  const { data: radarData, refetch: refetchRadar, isError: radarFailed, isLoading: loadingRadar } = useQuery({
+    queryKey: ['radar', 'feed', radarTab, actorId],
+    queryFn: () => fetchRadar(radarTab, actorId),
     enabled: mode === 'radar',
+    staleTime: 0,
+    refetchInterval: ({ state: { data } }) => startingSync || data?.syncing || data?.sync_state?.running ? 1800 : false,
   });
+  const running = Boolean(radarData?.syncing || radarData?.sync_state?.running);
+  const syncing = startingSync || running;
 
   const poolItems: PoolItem[] = poolRes?.items ?? [];
   const swipeCandidates = poolItems.filter((it) => it.state === 'pending' || it.state === 'new' || it.state === 'wanted' || !it.state);
@@ -239,6 +351,7 @@ export const RadarPage: React.FC = () => {
   }, [mode, currentSwipe, drawer]);
 
   const handleSniff = async (ck: string) => {
+    setSniffing(ck);
     try {
       const res = await sniffLinksForItem(ck, true);
       const links = (res.links || res.items || []).slice(0, 3);
@@ -250,14 +363,23 @@ export const RadarPage: React.FC = () => {
       }
     } catch (e) {
       pushToast(e instanceof Error ? e.message : '磁力嗅探失败', 'danger');
+    } finally {
+      setSniffing('');
+    }
+  };
+
+  const copy = async (value: string, message = `已复制 ${value}`) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      pushToast(message, 'accent');
+    } catch {
+      window.prompt('浏览器未允许自动复制，请手动复制', value);
     }
   };
 
   const copyAllLinks = (links: Array<{ uri: string }>) => {
-    const text = links.map((l) => l.uri).filter(Boolean).join('\n');
-    if (!text) return;
-    void navigator.clipboard?.writeText(text);
-    pushToast(`已批量复制 ${links.length} 条磁力/ED2K 链接`, 'accent');
+    const text = links.map(l => l.uri).filter(Boolean).join('\n');
+    if (text) void copy(text, `已批量复制 ${links.length} 条磁力/ED2K 链接`);
   };
 
   const qc = useQueryClient();
@@ -277,18 +399,45 @@ export const RadarPage: React.FC = () => {
   const refreshRadar = () => Promise.all(['radar', 'actor'].map(key =>
     qc.invalidateQueries({ queryKey: [key] })));
 
-  const handleSync = async () => {
-    setSyncing(true);
+  // 异步扫描完成后再刷新订阅池，避免提前切到卡片墙时命中旧缓存。
+  const wasRunning = React.useRef(false);
+  useEffect(() => {
+    if (!radarData) return;
+    if (wasRunning.current && !running) void refreshPool();
+    wasRunning.current = running;
+  }, [running, radarData]);
+
+  const handleSync = async (scan: 'incremental' | 'full') => {
+    if (syncing) return;
+    setStartingSync(true);
     try {
-      const res = await triggerRadarSyncV1();
-      pushToast(`已巡检 ${res.actors_checked} 位订阅目标，发现 ${res.discovered} 条新作，入池 ${res.enqueued_to_pool} 条`, 'accent');
+      const res = await triggerRadarSync(actorId, scan);
+      if (res.actors_checked != null && res.discovered != null && res.enqueued_to_pool != null) {
+        pushToast(`已巡检 ${res.actors_checked} 位订阅目标，发现 ${res.discovered} 条新作，入池 ${res.enqueued_to_pool} 条`, 'accent');
+      } else {
+        pushToast('已提交雷达同步任务', 'info');
+      }
       await Promise.all([refreshRadar(), refreshPool()]);
     } catch (err) {
       pushToast(`雷达同步失败，${radarError(err)}`, 'danger');
     } finally {
-      setSyncing(false);
+      setStartingSync(false);
     }
   };
+
+  const updateItem = useMutation({
+    mutationFn: ({ item, action }: { item: RadarItem; action: RadarAction }) => {
+      const legacy = radarData?.legacyBuckets;
+      return setRadarItemState(legacy && item.canonical_key ? item.canonical_key : item.number, item.actor_id,
+        legacy && action === 'legit' ? 'promoted_regular' : action);
+    },
+    onSuccess: async (_, { item, action }) => {
+      setPreview(current => current?.number === item.number ? { ...current, state: action } : current);
+      pushToast({ wanted: '已加入想看', new: '已取消想看', ignored: '已忽略', legit: '已还原为正片' }[action], 'accent');
+      await Promise.all([qc.invalidateQueries({ queryKey: ['radar', 'feed'] }), refreshPool()]);
+    },
+    onError: err => pushToast(`状态未更新，请确认服务支持此操作。${radarError(err)}`, 'danger'),
+  });
 
   const saveEntry = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -359,7 +508,24 @@ export const RadarPage: React.FC = () => {
     };
     actors.set(key, { name, follow, subscription });
   }
-  const radarItems = radarTab === 'noise' ? radarData?.noise_items ?? [] : radarData?.items ?? [];
+  const radarItems = radarData?.items ?? [];
+  const noiseItems = radarData?.noise_items ?? [];
+  const noiseCount = radarData?.noise_count ?? noiseItems.length;
+  const selected = actorId ? follows.find(f => f.actor_id === actorId) : undefined;
+  const gridProps = {
+    busy: updateItem.isPending || transport.isDemoMode(),
+    change: (item: RadarItem, action: RadarAction) => updateItem.mutate({ item, action }),
+    preview: setPreview, copy,
+  };
+  const links = preview && sniffedMap[preview.number];
+  const results = React.useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (links) results.current?.scrollIntoView({ block: 'nearest' });
+  }, [links]);
+  const openDrawer = (next: 'subscribe' | 'import') => {
+    if (transport.isDemoMode()) pushToast('连接服务器后即可添加订阅和入池', 'info');
+    else setDrawer(drawer === next ? null : next);
+  };
 
   return (
     <div className="space-y-6">
@@ -368,15 +534,13 @@ export const RadarPage: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-2xl font-bold text-white tracking-tight">订阅池与雷达</h1>
-          <PrimaryCta size="sm" aria-expanded={!!drawer} disabled={saving}
-            onClick={() => transport.isDemoMode() ? pushToast('连接服务器后即可添加订阅和入池', 'info') : setDrawer(drawer ? null : 'subscribe')}>
-            <Plus className="w-4 h-4" /> 添加订阅 / 手动入池
-          </PrimaryCta>
         </div>
-
-        <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light">
+        <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-2xl lg:rounded-full glass-bar edge-light-subtle edge-light">
+          <GlassCapsule size="sm" active={mode === 'radar'} onClick={() => setMode('radar')}>
+            <RadarIcon className="w-3.5 h-3.5" /> 演员发售雷达
+          </GlassCapsule>
           <GlassCapsule size="sm" active={mode === 'pool_wall'} onClick={() => setMode('pool_wall')}>
-            <Layers className="w-3.5 h-3.5" /> 订阅池卡片墙 ({poolRes?.total ?? poolItems.length})
+            <Layers className="w-3.5 h-3.5" /> 订阅池卡片墙{poolRes && ` (${poolRes.total ?? poolItems.length})`}
           </GlassCapsule>
           <GlassCapsule size="sm" active={mode === 'pool_swipe'} onClick={() => setMode('pool_swipe')}>
             <Flame className="w-3.5 h-3.5" /> 极速滑卡 (Y/N/S)
@@ -384,18 +548,28 @@ export const RadarPage: React.FC = () => {
           <GlassCapsule size="sm" active={mode === 'tombstones'} onClick={() => setMode('tombstones')}>
             <ShieldAlert className="w-3.5 h-3.5" /> 墓碑台账
           </GlassCapsule>
-          <GlassCapsule size="sm" active={mode === 'radar'} onClick={() => setMode('radar')}>
-            <RadarIcon className="w-3.5 h-3.5" /> 演员发售雷达
+        </div>
+      </div>
+
+      <div className="flex flex-wrap justify-between gap-2">
+        <div className="flex flex-wrap gap-2">
+          <GlassCapsule active={drawer === 'subscribe'} aria-expanded={drawer === 'subscribe'} disabled={saving} onClick={() => openDrawer('subscribe')}>
+            <Plus className="size-4" /> 添加追更订阅
+          </GlassCapsule>
+          <GlassCapsule active={drawer === 'import'} aria-expanded={drawer === 'import'} disabled={saving} onClick={() => openDrawer('import')}>
+            <Plus className="size-4" /> 手动入池
           </GlassCapsule>
         </div>
+        {mode === 'radar' && <div className="flex gap-2">
+          <GlassCapsule disabled={syncing || transport.isDemoMode()} onClick={() => void handleSync('full')}>全量深扫</GlassCapsule>
+          <PrimaryCta disabled={syncing || transport.isDemoMode()} onClick={() => void handleSync('incremental')}>
+            <RefreshCw className={`size-4 ${syncing ? 'animate-spin' : ''}`} /> 增量更新
+          </PrimaryCta>
+        </div>}
       </div>
 
       {drawer && (
         <form onSubmit={saveEntry} className="glass-card space-y-4 p-5">
-          <div className="flex flex-wrap gap-2">
-            <GlassCapsule active={drawer === 'subscribe'} disabled={saving} onClick={() => setDrawer('subscribe')}>添加追更订阅</GlassCapsule>
-            <GlassCapsule active={drawer === 'import'} disabled={saving} onClick={() => setDrawer('import')}>手动添加想看番号/帖子</GlassCapsule>
-          </div>
           <fieldset disabled={saving} className="flex flex-wrap items-center gap-3 text-sm">
             {drawer === 'subscribe' ? <>
               <select aria-label="订阅维度" className={inputClass} value={kind} onChange={e => setKind(e.target.value as RadarKind)}>
@@ -842,10 +1016,7 @@ export const RadarPage: React.FC = () => {
                               <span className="truncate text-white/85">{lk.label || lk.kind || 'magnet'} {lk.size_text || ''}</span>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  void navigator.clipboard?.writeText(lk.uri);
-                                  pushToast('已复制该条磁力/ED2K 链接', 'accent');
-                                }}
+                                onClick={() => void copy(lk.uri, '已复制该条磁力/ED2K 链接')}
                                 className="text-[var(--ink)] hover:underline shrink-0 cursor-pointer inline-flex items-center gap-0.5"
                               >
                                 <ClipboardCopy className="w-3 h-3" /> 复制
@@ -865,8 +1036,8 @@ export const RadarPage: React.FC = () => {
                           忽略
                         </GlassCapsule>
                       </div>
-                      <GlassCapsule size="sm" onClick={() => void handleSniff(it.canonical_key)}>
-                        <Magnet className="w-3.5 h-3.5" /> 嗅探磁力
+                      <GlassCapsule size="sm" disabled={!!sniffing} onClick={() => void handleSniff(it.canonical_key)}>
+                        <Magnet className="w-3.5 h-3.5" /> {sniffing === it.canonical_key ? '嗅探中…' : '嗅探磁力'}
                       </GlassCapsule>
                     </div>
                   </div>
@@ -949,118 +1120,124 @@ export const RadarPage: React.FC = () => {
         </div>
       ) : null}
 
-      {/* Mode 4: 原版演员发售雷达 */}
-      {mode === 'radar' ? (
-        <div className="space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap gap-1.5">
-              {RADAR_TABS.map((t) => (
-                <GlassCapsule key={t.key} size="sm" active={radarTab === t.key} onClick={() => setRadarTab(t.key)}>
-                  {t.label}
-                </GlassCapsule>
-              ))}
-            </div>
-            <PrimaryCta
-              size="sm"
-              disabled={syncing || radarData?.syncing || transport.isDemoMode()}
-              onClick={handleSync}
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} /> 立即同步雷达
-            </PrimaryCta>
-          </div>
-
-          <section className="space-y-3">
-            <h2 className="text-lg font-semibold">我的追更订阅列表</h2>
-            {subscriptionError ? (
-              <GlassCapsule onClick={() => void reloadSubscriptions()}>订阅读取失败，点击重试</GlassCapsule>
-            ) : !actors.size && !otherSubscriptions.length && (
-              <p className="text-sm text-[var(--text-dim)]">还没有订阅。点击上方「添加订阅 / 手动入池」开始追更。</p>
-            )}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-              {Array.from(actors.values()).map(({ name, follow: f, subscription }) => {
-                const total = f.total_count || 0;
-                const owned = f.owned_count || 0;
-                const pct = total > 0 ? Math.min(100, Math.round(owned / total * 100)) : 0;
-                const active = f.actor_id > 0 && actorId === f.actor_id;
-                return (
-                  <div key={name} className={`glass-card p-4 space-y-3 ${active ? 'ring-1 ring-[var(--accent)]' : ''}`}>
-                    <div className="flex items-center gap-2">
-                      <button type="button" disabled={!f.actor_id} aria-pressed={active}
-                        onClick={() => setActorId(active ? 0 : f.actor_id)}
-                        className="flex flex-1 min-w-0 items-center gap-2 text-left enabled:cursor-pointer">
-                        <span className="shrink-0 relative w-10 h-10 rounded-full overflow-hidden bg-[var(--soft)] grid place-items-center">
-                          {name.slice(0, 1)}
-                          {f.avatar && <img src={transport.resolveMediaUrl(f.avatar)} alt="" loading="lazy"
-                            className="absolute inset-0 object-cover object-top w-full h-full" onError={e => { e.currentTarget.hidden = true; }} />}
-                        </span>
-                        <span className="truncate font-semibold text-sm">{name}
-                          {subscription && <span className="block text-[11px] font-normal text-[var(--text-dim)]">{subscription.mode === 'new_only' ? '仅追新作' : '补齐历史'}</span>}
-                        </span>
-                      </button>
-                      <GlassCapsule size="sm" disabled={saving || transport.isDemoMode()} onClick={() => void cancelFollow(name, subscription, f.actor_id)}>取消追更</GlassCapsule>
-                    </div>
-                    <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
-                      <div className="h-full bg-[var(--accent)]" style={{ width: `${pct}%` }} />
-                    </div>
-                    <div className="text-[11px] text-[var(--text-dim)] tabular-nums">
-                      {total ? `已入库 ${owned} / ${total} · 缺 ${f.missing_count ?? total - owned} 部 · ${pct}%` : '暂无发行记录，可同步雷达'}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {otherSubscriptions.map(s => (
-                <GlassCapsule key={s.id} disabled={saving} onClick={() => void cancelFollow(s.target_value, s)}
-                  aria-label={`取消追更${kindLabels[s.kind]}${s.target_value}`}>
-                  {kindLabels[s.kind]} · {s.target_value} · {s.mode === 'new_only' ? '仅追新作' : '补齐历史'}
-                  <X className="w-3.5 h-3.5" />
-                </GlassCapsule>
-              ))}
-            </div>
-          </section>
-
-          {radarItems.length === 0 ? (
-            <EmptyGlassState icon={<RadarIcon className="w-6 h-6" />} title="当前雷达分组暂无条目" desc="添加追更订阅后，点击「立即同步雷达」查看新作" />
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-              {radarItems.map((it) => (
-                <div key={`${it.actor_id}-${it.number}`} className="glass-card p-4 flex flex-col justify-between gap-2.5">
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-bold text-[var(--ink)]">{it.number}</span>
-                      <span className="text-[var(--text-faint)]">{it.release_date || ''}</span>
-                    </div>
-                    <div className="text-sm font-semibold text-white line-clamp-2">{it.title}</div>
-                    {it.noise_reason ? (
-                      <div className="text-[11px] text-amber-300">降噪折叠：{it.noise_reason}</div>
-                    ) : null}
-                  </div>
-                  <div className="flex items-center justify-between pt-2 border-t border-[var(--stroke)]">
-                    {it.metadata_id ? (
-                      <GlassCapsule size="sm" onClick={() => navigate(`/item/${it.metadata_id}`)}>
-                        查看库内详情
-                      </GlassCapsule>
-                    ) : (
-                      <GlassCapsule
-                        size="sm"
-                        onClick={async () => {
-                          await setRadarItemState(it.number, it.actor_id, radarTab === 'noise' ? 'legit' : 'ignored');
-                          pushToast(radarTab === 'noise' ? '已纠偏为正片' : '已忽略该条', 'accent');
-                          await refetchRadar();
-                        }}
-                      >
-                        {radarTab === 'noise' ? '纠偏为正片' : '忽略'}
-                      </GlassCapsule>
-                    )}
-                    <span className="text-[11px] text-[var(--text-faint)]">{it.actor_name}</span>
-                  </div>
+      {mode === 'radar' && (
+        <section className="space-y-4">
+          {subscriptionError && <GlassCapsule onClick={() => void reloadSubscriptions()}>订阅读取失败，点击重试</GlassCapsule>}
+          <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
+            <GlassCapsule active={!actorId} className="shrink-0" onClick={() => setActorId(0)}>
+              全部追更 ({actors.size} 位演员)
+            </GlassCapsule>
+            {Array.from(actors.values()).map(({ name, follow: f, subscription }) => {
+              const progressPct = f.total_count > 0 ? Math.min(100, Math.round(f.owned_count * 100 / f.total_count)) : 0;
+              const active = actorId > 0 && actorId === f.actor_id;
+              return (
+                <div key={name} className={`group relative shrink-0 rounded-2xl border ${active ? 'border-[var(--accent)] bg-[var(--soft)]' : 'border-[var(--stroke)] bg-white/5 hover:border-[var(--stroke-hi)]'}`}>
+                  <button className="flex items-center gap-2 p-2 pr-7 enabled:cursor-pointer" disabled={!f.actor_id}
+                    title={subscription?.mode === 'full_backfill' ? '补齐历史' : '仅追新作'} aria-pressed={active}
+                    onClick={() => setActorId(f.actor_id)}>
+                    <span className="relative grid place-items-center rounded-full size-10 bg-black/25 text-sm">
+                      {name.slice(0, 1)}
+                      {f.avatar && <img src={transport.resolveMediaUrl(f.avatar)} loading="lazy" alt=""
+                        className="absolute inset-0 size-full rounded-full object-cover object-top" onError={e => { e.currentTarget.hidden = true; }} />}
+                      {f.last_status === 'error' && <span title={f.last_error}
+                        className="absolute -top-0.5 -right-0.5 size-4 rounded-full text-xs bg-red-500 text-white font-bold">!</span>}
+                    </span>
+                    <span className="space-y-1.5 min-w-32">
+                      <span className="flex justify-between gap-2 items-center">
+                        <strong className="text-sm truncate max-w-36">{name}</strong>
+                        <span className="text-xs tabular-nums text-[var(--ink)]">{f.owned_count}/{f.total_count}</span>
+                      </span>
+                      <span className="block rounded-full h-1 overflow-hidden bg-white/10">
+                        <span className="block h-full rounded-full bg-[var(--accent)] transition-[width]" style={{ width: `${progressPct}%` }} />
+                      </span>
+                    </span>
+                  </button>
+                  <button aria-label={`取消追更 ${name}`} title="取消追更" disabled={saving || transport.isDemoMode()}
+                    className="absolute top-1 right-1 grid place-items-center size-5 bg-black/40 rounded-full cursor-pointer hover:bg-rose-500/50 md:opacity-0 group-hover:opacity-100 focus:opacity-100"
+                    onClick={() => void cancelFollow(name, subscription, f.actor_id)}><X className="size-3" /></button>
                 </div>
-              ))}
+              );
+            })}
+          </div>
+          {!!otherSubscriptions.length && <div className="flex flex-wrap gap-2">
+            {otherSubscriptions.map(sub => (
+              <span key={sub.id} className="flex items-center gap-2 rounded-full bg-white/5 pl-3 pr-1 py-1 text-xs text-[var(--text-dim)]">
+                {kindLabels[sub.kind]} · {sub.target_value} · {sub.mode === 'new_only' ? '仅追新作' : '补齐历史'}
+                <button disabled={saving || transport.isDemoMode()} aria-label={`取消追更 ${sub.target_value}`}
+                  className="rounded-full hover:bg-rose-400/25 p-1 cursor-pointer" onClick={() => void cancelFollow(sub.target_value, sub)}>
+                  <X className="size-3" />
+                </button>
+              </span>
+            ))}
+          </div>}
+
+          <StatusBanner data={radarData} selected={selected} syncing={syncing} />
+          <div className="flex flex-wrap gap-2">
+            {RADAR_TABS.map(t => (
+              <GlassCapsule key={t.key} active={radarTab === t.key} onClick={() => setRadarTab(t.key)}>
+                {t.label} <span className="tabular-nums opacity-75">{radarData?.tab_counts?.[t.key] ?? '—'}</span>
+              </GlassCapsule>
+            ))}
+          </div>
+          {radarFailed && <GlassCapsule onClick={() => void refetchRadar()}>雷达加载失败，请检查连接后重试</GlassCapsule>}
+          {loadingRadar ? <RefreshCw className="mx-auto size-5 animate-spin" aria-label="正在加载雷达" />
+            : radarItems.length ? <CinemaGrid items={radarItems} {...gridProps} />
+            : !radarFailed && <EmptyGlassState icon={<RadarIcon className="size-6" />}
+              title={syncing ? '正在扫描履历并与片库比对…' : actors.size || otherSubscriptions.length ? '当前筛选下暂无作品' : '还没有追更订阅'}
+              desc={syncing ? '扫描结果将自动刷新' : '添加追更订阅后，点击「增量更新」查看新作'} />}
+
+          {noiseCount > 0 && (
+            <div className="space-y-4 border-t border-[var(--stroke)] pt-4">
+              <button aria-expanded={showNoise} className="w-full py-2 text-sm text-[var(--text-dim)] hover:text-white cursor-pointer"
+                onClick={() => setShowNoise(!showNoise)}>已自动过滤 {noiseCount} 部合集 / VR（{showNoise ? '收起' : '展开核查'}）</button>
+              {showNoise && <CinemaGrid items={noiseItems} noise {...gridProps} />}
             </div>
           )}
-        </div>
-      ) : null}
+
+          {preview && (
+            <GalleryDialog title={preview.number} onClose={() => setPreview(null)}
+              tools={<span className="text-xs text-[var(--text-dim)] tabular-nums">
+                {[preview.release_date, preview.runtime ? `${preview.runtime} 分钟` : ''].filter(Boolean).join(' · ')}
+              </span>}>
+              <div className="space-y-4">
+                <RadarCover item={preview} full />
+                <h3 className="font-semibold leading-relaxed break-words">{preview.title || preview.number}</h3>
+                {!!preview.stills?.length && <div className="flex gap-2 overflow-x-auto pb-1">
+                  {preview.stills.map((url, index) => (
+                    <button key={`${index}-${url}`} className="shrink-0 cursor-zoom-in"
+                      onClick={() => openLightbox((preview.stills || []).map(url => ({ url, title: preview.number })), index)}>
+                      <img alt={`${preview.number} 剧照 ${index + 1}`} src={transport.resolveMediaUrl(url)}
+                        className="h-24 rounded-xl object-cover" loading="lazy" onError={e => { e.currentTarget.parentElement!.hidden = true; }} />
+                    </button>
+                  ))}
+                </div>}
+                <div className="flex flex-wrap gap-2">
+                  <PrimaryCta size="lg" disabled={gridProps.busy} onClick={() => gridProps.change(preview, preview.state === 'wanted' ? 'new' : 'wanted')}>
+                    {preview.state === 'wanted' ? '♥ 已标想看' : '♡ 加入想看'}
+                  </PrimaryCta>
+                  <GlassCapsule size="lg" onClick={() => void copy(preview.number)}>复制番号</GlassCapsule>
+                  <GlassCapsule size="lg" disabled={!!sniffing || transport.isDemoMode()} onClick={() => void handleSniff(preview.number)}>
+                    <Magnet className="size-4" /> {sniffing === preview.number ? '嗅探中…' : '嗅探磁力'}
+                  </GlassCapsule>
+                  {preview.owned && !!preview.metadata_id && <GlassCapsule size="lg" onClick={() => navigate(`/item/${preview.metadata_id}`)}>查看库内详情</GlassCapsule>}
+                </div>
+                {links && <div ref={results} className="space-y-2 text-xs" aria-live="polite">
+                  {links.length > 0 ? <button className="text-[var(--ink)] cursor-pointer" onClick={() => copyAllLinks(links)}>
+                    优选资源 Top {links.length} · 复制全部
+                  </button> : '暂无可用磁力或 ED2K 链接'}
+                  {links.map((link, i) => (
+                    <div key={i} className="flex gap-2 items-center rounded-xl bg-white/5 p-2">
+                      <span className="truncate flex-1" title={link.uri}>{i + 1}. {link.label || link.uri}</span>
+                      <span>{link.size_text}</span>
+                      <GlassCapsule size="sm" onClick={() => void copy(link.uri, '已复制资源链接')}>复制</GlassCapsule>
+                    </div>
+                  ))}
+                </div>}
+              </div>
+            </GalleryDialog>
+          )}
+        </section>
+      )}
     </div>
   );
 };

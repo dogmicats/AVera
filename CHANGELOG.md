@@ -3,7 +3,24 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 00:47
+## [0.3.5-m3.5.1] - 2026-12-13 01:33
+
+> 影响前序版本：① 演员详情页「生活化写真」「官方 SNS」「人设衣橱」全面按旧版 `amane-harmony` 1:1 源码直迁：新增 `gfriends` 32,000+ 演员自动匹配与一键本地落盘补图（四重去重 + 服务端代理防破图）、全员自动生成公式百科/X/Instagram 查询入口与官号绑定，以及 12 套精准词典 + 着装期视觉双门控 + 2:3 竖版人物精裁的「人设衣橱」与「剧照 | 对应作品」双视图相册弹层；② 订阅页默认首屏切回「演员发售雷达」并 1:1 复刻旧版 AVBase（`__NEXT_DATA__`）→ JavDB → JavBus → r18.dev 四源全履历引擎、多因子合集/VR 噪音漏斗、异步同步诊断横幅与高清画报缺片墙/预览弹层；③ 网盘监控彻底废除仅检顶层目录方案，升级为支持 4 层嵌套的「热点前沿（15 分）+ 单线程限速冷树游标环 + 自适应延迟退避 + 可选重点目录置顶」分层全深守护引擎。
+
+### Restored & Upgraded (1:1 直迁旧版生活写真/SNS/2:3人像衣橱/四源画报雷达 + 网盘分层全深防风控轮巡)
+- **生活化写真自动拉取 + `gfriends` 32,000+ 索引 + 官方 SNS 自动查询 (`server/domains/discovery.py`, `server/ai/vision.py`, `server/compat/m35_compat.py`, `apps/web/src/pages/ActorDetailPage.tsx`)**:
+  - 实现 `GET/POST /api/user/actors/{aid}/sns`（读取官号 + 持久化绑定 + 全员自动生成 `minnano-av` / X / Instagram 查询入口）；
+  - 实现 `gfriends-index.json` 内存/磁盘 24h 双层缓存（主名 + 别名 O(1) 命中）、非阻塞 HEAD 验活与 URL/ETag/Content-Length/64-bit dHash 四重去重、`GET /api/user/vision/portrait`（含 `portrait_cache` LRU 清理与 SSRF 校验）、以及真实下载本地落盘的 `POST /api/user/actors/{aid}/gallery/fetch`。
+- **1:1 旧版视觉人像 2:3 竖裁「人设衣橱」与双视图弹层 (`server/ai/vision.py`, `server/compat/m35_compat.py`, `apps/web/src/pages/ActorDetailPage.tsx`, `apps/web/src/components/overlays/GalleryDialog.tsx`)**:
+  - 直迁 12 套 `WARDROBE_PROFILES`、`_detect_person_and_garment`（2:3 滑窗人物框选 + 躯干肤色/衣着视觉双门控，仅取封面与前 3 张着装期剧照，剔除合集与群演，并将「精修写真」「日常 · SNS」排入前排）；
+  - 前端改为 2:3 竖版人像造型卡片 + 沉浸相册弹层（「剧照」2:3 竖版精裁网格 / 「对应作品」去重作品列表）。
+- **1:1 旧版多源演员发售雷达与画报级缺片墙 (`server/ai/search_and_curate.py`, `server/compat/m35_compat.py`, `server/api/v1/m3_router.py`, `apps/web/src/pages/RadarPage.tsx`)**:
+  - 直迁 AVBase（多页全履历 `__NEXT_DATA__`）→ JavDB（直连缓存 ID）→ JavBus → r18.dev 补全四级故障转移、节点指数退避熔断、多因子合集/VR 噪音漏斗、异步同步进度 `_SYNC_STATE` 与 `GET /api/user/radar/actor/{aid}`；
+  - 前端默认进入画报级发售雷达（关注演员收集进度带、实时同步/故障诊断条、5 档精确分桶胶囊、高清封面缺片网格、带全部剧照与磁力嗅探的画报预览弹层、底部合集/VR 折叠核查与一键标正片）。
+- **网盘分层自适应全深防风控轮巡 (`server/db/schema.py`, `server/ingest/pipeline.py`, `server/api/v1/router.py`, `apps/web/src/components/admin/ScraperCenterPanel.tsx`)**:
+  - 新增 `cloud_dir_index` 持久化目录树索引（支持深入 4 层嵌套），按「热点前沿（15 分钟优先巡检）+ 冷树游标环（单线程限速 1.2s/次、每轮预算 35 目录）」滚动覆盖全盘，单次耗时 `> 2.5s` 自动降速退避，变动分支自动提权为热点并定向触发入库；新增 `PUT /api/v1/libraries/{key}/watch-hot-dirs` 支持可选置顶常放新片子目录。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 00:47)
 
 > 影响前序版本：① 桌面/Web 端演员详情页移除「光影反差墙」（改回直觉流：演员档案含完整简介 → 生活化写真画廊 → 带预览图的人设衣橱 → 生涯曲线 → 剧照墙 → 参演作品 → 带头像共演）；② 首页横版槽位（英雄横幅、继续观看、大类/文件夹卡）正式切换为真实 16:9 横版 `fanart` 出图并升级为分栏影院英雄横幅，修复「继续观看」重复番号与竖图强裁，空库首次访问显示三步开箱引导；③ 首页 `/api/user/home` 与剧情标签改走索引与 30s/60s 快照缓存，加载耗时从数秒降至毫秒级；④ 刮削监控页移除裸露 `POST /notify` 命令卡，改为本地+网盘默认无感自动监控健康状态卡（网盘采用 30 分钟仅检顶层 `mtime` 零风控守护，下载器 Webhook 收纳进折叠高级区）；⑤ 字幕体检纳入已拆解章节与旧字幕记录、自动排除国产/网黄/漫剧等原生中文免补字大类并支持按大类分流字幕源，封堵“仅标题匹配给 100 分”漏洞（初筛封顶 82 分，正文已验严格置顶）；⑥ 视觉小说放宽最大输出上限至 4096、透出 Gemini 安全拦截告警、严禁将 LLM 失败兜底写入 `story_scripts` 缓存，同时确保正常小说永久缓存零额度复用；⑦ 彻底修复雷达同步 `AttributeError`、列名错配与订阅池判定别名，并在订阅页补齐添加 5D 追更与手动入池入口。
 

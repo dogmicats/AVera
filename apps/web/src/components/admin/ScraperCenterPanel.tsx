@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { transport } from '@/adapters/transport';
 import { useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
   ClipboardCopy,
@@ -41,6 +41,7 @@ import {
   speedTestScraperMirrors,
   testProxyChannel,
   updateIngestPipelineConfig,
+  updateLibraryHotDirs,
   updateScraperFieldPriority,
   updateScraperMirrors,
   updateScraperSourceConfig,
@@ -80,10 +81,57 @@ interface RecentPipelineJob {
 
 type LibraryMonitorEntry = Pick<AveraLibrary,
   'library_key' | 'name' | 'provider' | 'is_cloud_mount' | 'auto_scan_interval_sec' | 'last_scan_at'
-  | 'monitor_status' | 'last_error' | 'fix_hint' | 'last_check_at'> & {
-  cloud_watch_interval_sec?: number;
-  monitor_mode?: string;
-};
+  | 'monitor_status' | 'last_error' | 'fix_hint' | 'last_check_at' | 'cloud_watch_interval_sec'
+  | 'monitor_mode' | 'indexed_dirs' | 'hot_dirs' | 'pinned_hot_dirs' | 'coverage_pct' | 'throttled'>;
+
+function CloudWatch({ lib }: { lib: LibraryMonitorEntry }) {
+  const { pushToast } = useApp();
+  const qc = useQueryClient();
+  const [draft, setDraft] = useState<string | null>(null);
+  const pins = lib.pinned_hot_dirs ?? [];
+  const save = useMutation({
+    mutationFn: () => {
+      const dirs = [...new Set((draft ?? '').split(/[,，]/).map(s => s.trim().replaceAll('\\', '/')).filter(Boolean))];
+      if (dirs.length > 5) throw new Error('最多可设置 5 个重点目录，请减少后重试');
+      if (dirs.some(dir => /^(?:\/|[a-z]:)/i.test(dir) || dir.split('/').some(part => part === '..' || part === '.'))) {
+        throw new Error('请填写媒体库内的相对子目录，例如 2026/12, 新片');
+      }
+      return updateLibraryHotDirs(lib.library_key, dirs);
+    },
+    onSuccess: async () => {
+      await Promise.all(['v1-ingest-pipeline-status', 'v1-libs'].map(key => qc.invalidateQueries({ queryKey: [key] })));
+      setDraft(null);
+      pushToast('重点目录已更新', 'accent');
+    },
+  });
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2 text-[var(--text-dim)]">
+        {lib.indexed_dirs != null || lib.hot_dirs != null || lib.coverage_pct != null
+          ? <span className="tabular-nums">已纳管 {lib.indexed_dirs ?? '—'} 个深层子目录 · 热点 {lib.hot_dirs ?? '—'} 个 · 24h 覆盖 {lib.coverage_pct ?? '—'}%</span>
+          : <span>暂未收到深层目录巡检数据</span>}
+        {lib.throttled && <span className="rounded-full px-2 py-1 bg-amber-400/10 text-amber-300">已自动降速防风控</span>}
+        <GlassCapsule size="sm" active={draft !== null} aria-expanded={draft !== null} disabled={save.isPending}
+          onClick={() => {
+            save.reset();
+            setDraft(draft === null ? pins.join(', ') : null);
+          }}>重点目录{pins.length > 0 ? ` · ${pins.length}` : ''}</GlassCapsule>
+      </div>
+      {draft !== null && <form onSubmit={e => { e.preventDefault(); if (!save.isPending) save.mutate(); }}>
+        <div className="flex items-center gap-2">
+          <input autoFocus className="flex-1 min-w-0 rounded-xl px-3 py-2 bg-white/5 border border-[var(--stroke)]"
+            aria-label={`${lib.name} 重点目录`} placeholder="2026/12, 新片" value={draft} disabled={save.isPending}
+            onChange={e => { setDraft(e.target.value); save.reset(); }} />
+          <PrimaryCta type="submit" size="sm" disabled={save.isPending}>{save.isPending ? '保存中…' : '保存'}</PrimaryCta>
+        </div>
+        <p className="mt-1.5 text-[var(--text-faint)]">最多 5 个相对路径，用逗号分隔。留空取消全部重点目录，其他目录仍会轮巡。</p>
+        {save.isError && <p role="alert" className="mt-1 text-rose-300">
+          {/[\u4e00-\u9fff]/.test(save.error.message) ? save.error.message : '重点目录未保存，请检查管理员权限和服务版本后重试'}
+        </p>}
+      </form>}
+    </div>
+  );
+}
 
 const SOURCE_STATE_LABEL: Record<string, { text: string; dot: string; textCls: string }> = {
   healthy: { text: '正常', dot: 'bg-emerald-400', textCls: 'text-emerald-300' },
@@ -461,13 +509,14 @@ export const ScraperCenterPanel: React.FC<{
           )}
           <div className="divide-y divide-[var(--stroke)]">
             {Array.from(monitors.values()).map(lib => {
-              const cloud = Boolean(lib.is_cloud_mount || lib.monitor_mode === 'cloud_low_qps' || lib.provider === 'strm');
+              const cloud = lib.monitor_mode !== 'remote_api' && Boolean(lib.is_cloud_mount || lib.monitor_mode?.startsWith('cloud_'));
               const Icon = cloud ? Cloud : HardDrive;
               const status = lib.monitor_status;
-              const problem = status === 'offline' || status === 'error';
+              const problem = status === 'offline' || status === 'error' || status === 'degraded';
               const paused = status === 'paused' || status === 'disabled' || (!cloud && pipeCfg?.auto_scan_enabled === false);
-              const healthy = ['ok', 'healthy', 'normal', 'monitoring', 'online', 'active'].includes(status || '');
+              const healthy = ['ok', 'healthy', 'normal', 'monitoring', 'watching', 'online', 'active'].includes(status || '');
               const [label, color] = status === 'offline' ? ['目录离线', 'bg-amber-400/10 text-amber-300']
+                : status === 'degraded' ? ['部分目录异常', 'bg-amber-400/10 text-amber-300']
                 : status === 'error' ? ['监控异常', 'bg-rose-400/10 text-rose-300']
                 : paused ? ['已暂停', 'bg-white/5 text-[var(--text-dim)]']
                 : healthy ? ['正常监控中', 'bg-emerald-400/10 text-emerald-300']
@@ -482,14 +531,18 @@ export const ScraperCenterPanel: React.FC<{
                     <Icon className="w-4 h-4 text-[var(--ink)]" />
                     <strong className="break-all">{lib.name}</strong>
                     <span className="rounded-full px-2 py-1 bg-white/5 text-[var(--text-dim)]">
-                      {lib.monitor_mode === 'remote_api' ? '远程媒体库' : interval <= 0 ? '仅手动或通知触发' : cloud
-                        ? `网盘低风控守护 · 每${minutes}分仅检顶层变动` : `本地实时增量 · 每${minutes}分`}
+                      {lib.monitor_mode === 'remote_api' ? '远程媒体库'
+                        : cloud && lib.monitor_mode === 'cloud_low_qps' && lib.indexed_dirs == null
+                          ? `网盘低频巡检 · 每${minutes}分`
+                          : cloud ? '智能防风控全深轮巡（热点 15 分 · 限速滚动全树）'
+                          : interval <= 0 ? '仅手动或通知触发' : `本地实时增量 · 每${minutes}分`}
                     </span>
                     <span className={`rounded-full px-2 py-1 ${color}`}>{label}</span>
                     <span className="text-[var(--text-faint)] tabular-nums">上次巡检 {fmtShortTime(lib.last_check_at || lib.last_scan_at || '')}</span>
                     <GlassCapsule size="sm" className="ml-auto" disabled={!!checkingKey}
                       onClick={() => void checkLibrary(lib.library_key)}>{busy ? '检查中…' : '立即检查新片'}</GlassCapsule>
                   </div>
+                  {cloud && <CloudWatch lib={lib} />}
                   {problem && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/5 px-3 py-2">
                       <div className="space-y-1 break-all">
@@ -507,7 +560,7 @@ export const ScraperCenterPanel: React.FC<{
           </div>
           {libs.length > 0 && (
             <details className="border-t border-[var(--stroke)] pt-3 text-[var(--text-dim)] space-y-3">
-              <summary className="cursor-pointer">高级联动：下载器 / CloudDrive2 秒级推送通知（可选）</summary>
+              <summary className="cursor-pointer">高级联动（可选）</summary>
               <div className="flex flex-wrap gap-2">
                 <select aria-label="通知媒体库" value={webhookLibKey} onChange={e => { setWebhookLibKey(e.target.value); setNotifySubpath(''); }}
                   className="rounded-xl bg-[var(--card)] border border-[var(--stroke)] px-3 py-2">

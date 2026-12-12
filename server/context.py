@@ -188,6 +188,11 @@ class AppContext:
             self.search_curate,
             self.vision,
         )
+        self.vision.assets_dir = settings.assets_dir
+        self.vision.local_resolver = self.resolve_local_media_path
+        from server.media.image_proxy import is_allowed_local_image
+        self.vision.local_image_allowed = lambda path: is_allowed_local_image(path, self)
+        self.vision.actor_photos = self.discovery.local_actor_photos
         self.media_exp = MediaExperienceDomainService(
             self.db,
             settings.assets_dir,

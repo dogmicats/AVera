@@ -14,6 +14,18 @@ import json
 import random
 import re
 import zlib
+import os
+import io
+import time
+import threading
+import urllib.parse
+from functools import lru_cache
+from itertools import islice
+
+import httpx
+from PIL import Image
+from server.ai.vision import public_fetch, wiki_image
+from server.media.image_proxy import ALLOWED_IMAGE_EXTS
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
@@ -89,6 +101,103 @@ def decode_base64_image(data: str, ext_hint: str = "") -> tuple[bytes, str]:
     return blob, ext
 
 
+GF_INDEX_URL = "https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Filetree.json"
+GF_CDN = "https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Content"
+GF_TTL = 24 * 3600
+
+
+def _parse_gf_raw(raw: str) -> tuple[dict, dict]:
+    data = json.loads(raw)
+    by_name: dict = {}
+    by_compact: dict = {}
+    for company, files in (data.get("Content") or {}).items():
+        if not isinstance(files, dict):
+            continue
+        for key, real in files.items():
+            if not isinstance(real, str):
+                continue
+            stem = os.path.splitext(str(key))[0]
+            name = stem
+            tail = stem.rsplit("-", 1)
+            if len(tail) == 2 and tail[1].isdigit():
+                name = tail[0]
+            url = f"{GF_CDN}/{urllib.parse.quote(company)}/{urllib.parse.quote(real.split('?')[0])}"
+            by_name.setdefault(name, []).append(url)
+            ck = name.replace(" ", "")
+            if ck != name:
+                by_compact.setdefault(ck, []).append(url)
+            else:
+                by_compact.setdefault(ck, []).append(url)
+    return by_name, by_compact
+
+
+def _calc_dhash_bytes(blob: bytes) -> int | None:
+    try:
+        import io
+        from PIL import Image  # type: ignore
+        with Image.open(io.BytesIO(blob)) as im:
+            g = im.convert("L").resize((9, 8))
+            px = list(g.tobytes())
+        h = 0
+        bit = 0
+        for row in range(8):
+            off = row * 9
+            for col in range(8):
+                if px[off + col] > px[off + col + 1]:
+                    h |= (1 << bit)
+                bit += 1
+        return h
+    except Exception:
+        return None
+
+
+def _dhash_hamming(a: int, b: int) -> int:
+    if a is None or b is None:
+        return 64
+    return (a ^ b).bit_count()
+
+
+@lru_cache(maxsize=4000)
+def _file_dhash(path, mtime_ns):
+    with path.open("rb") as fh:
+        return _calc_dhash_bytes(fh.read(12 << 20))
+
+
+def _photo_hash(path):
+    try:
+        return _file_dhash(path, path.stat().st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _sns_link(platform, url, handle="", label="", verified=1):
+    platform = platform.strip().lower()
+    platform = "x" if platform == "twitter" else platform
+    labels = {"x": "X / Twitter", "minnano": "公式百科", "instagram": "Instagram",
+              "wiki": "Wiki", "homepage": "官网"}
+    if not platform:
+        raise ValueError("请填写平台名称")
+    if platform in ("x", "instagram") and verified:
+        if url.startswith(("https://", "http://")):
+            parts = urllib.parse.urlsplit(url)
+            allowed = ("twitter.com", "x.com") if platform == "x" else ("instagram.com",)
+            if (parts.hostname or "").removeprefix("www.").removeprefix("mobile.") not in allowed:
+                raise ValueError("账号链接与平台不匹配")
+            value = parts.path.strip("/")
+        else:
+            value = url or handle
+        value = value.lstrip("@")
+        if not re.fullmatch(r"[A-Za-z0-9_.]{1,60}", value):
+            raise ValueError("请填写有效的官方账号")
+        handle = handle or "@" + value
+        url = f"https://x.com/{value}" if platform == "x" else f"https://www.instagram.com/{value}/"
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+        raise ValueError("请填写有效的公开链接")
+    label = label or labels.get(platform, platform)
+    return dict(platform=platform, url=url, handle=handle or label, label=label, verified=verified)
+
+
 class DiscoveryDomainService:
     """Unified M3.5a service for facets, virtual facets, actors, relations, collections, watch-later, ratings & banners."""
 
@@ -107,6 +216,11 @@ class DiscoveryDomainService:
         self.qb = query_builder
         self.search_curate = search_curate
         self.vision = vision
+        self._gf = {"at": 0, "by_name": {}, "by_compact": {}, "retry": 0}
+        self._gf_lock = threading.Lock()
+        self._gf_probe_cache = {}
+        self._gf_probe_inflight = set()
+        self._save_lock = threading.Lock()
         self.image_url_fn: Callable[[str], str] | None = None
 
     def _pub_url(self, raw: str) -> str:
@@ -119,10 +233,11 @@ class DiscoveryDomainService:
         digest = hashlib.sha1(blob).hexdigest()
         fname = f"{digest}.{ext}"
         dst = self.photos_dir / fname
-        if not dst.is_file():
-            tmp = dst.with_suffix(".tmp")
-            tmp.write_bytes(blob)
-            tmp.replace(dst)
+        with self._save_lock:
+            if not dst.is_file():
+                tmp = dst.with_suffix(".tmp")
+                tmp.write_bytes(blob)
+                tmp.replace(dst)
         return fname, dst
 
     # ------------------------------------------------------------------
@@ -975,15 +1090,8 @@ class DiscoveryDomainService:
         nm = str(row["canonical_name"])
         bio = json.loads(row["bio_json"] or "{}")
         aliases = json.loads(row["aliases_json"] or "[]")
-        gallery = self.list_actor_gallery(actor_id, user_id=user_id)["items"]
-        avatars = []
-        if row["avatar_path"]:
-            pub_av = self._pub_url(str(row["avatar_path"]))
-            if pub_av:
-                avatars.append(pub_av)
-        for u in gallery:
-            if u not in avatars:
-                avatars.append(u)
+        gallery = self.list_actor_gallery(actor_id, user_id=user_id)
+        avatars = gallery["items"]
         with self.db.user_db() as uconn:
             is_fav = bool(
                 uconn.execute(
@@ -1028,6 +1136,7 @@ class DiscoveryDomainService:
             "aliases": aliases,
             "avatar": avatars[0] if avatars else "",
             "avatars": avatars,
+            "photos": gallery["photos"],
             "updated_at": str(row["updated_at"] or ""),
             "favorite": is_fav,
             "isFavorite": is_fav,
@@ -1052,29 +1161,327 @@ class DiscoveryDomainService:
             total = int(uconn.execute("SELECT COUNT(*) FROM actor_favorites WHERE user_id = ?", (user_id,)).fetchone()[0])
         return {"ok": True, "id": actor_id, "favorite": favorite, "total": total}
 
-    def list_actor_gallery(self, actor_id: int, *, user_id: int = 1) -> dict[str, Any]:
-        nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
-        with self.db.user_db() as uconn:
-            rows = uconn.execute(
-                "SELECT url FROM actor_gallery WHERE user_id = ? AND actor_key IN (?, ?) ORDER BY id DESC",
-                (user_id, nm, str(actor_id)),
-            ).fetchall()
-            migrated = uconn.execute(
-                "SELECT file_path FROM actor_photos WHERE actor_key IN (?, ?) ORDER BY id DESC",
-                (nm, str(actor_id)),
-            ).fetchall()
-        photos = []
-        seen = set()
-        for source, entries in (("gallery", rows), ("photo", migrated)):
-            for row in entries:
-                raw = str(row[0] or "").strip()
-                if not raw or raw in seen:
+    def _actor_row(self, aid):
+        with self.db.catalog_db() as conn:
+            row = conn.execute("SELECT * FROM actors WHERE id=?", (aid,)).fetchone()
+        if not row:
+            raise FileNotFoundError("演员不存在")
+        return row
+
+    def actor_sns(self, aid):
+        actor = self._actor_row(aid)
+        name = actor["canonical_name"]
+        by_platform = {}
+
+        def add(platform, url, handle="", label="", verified=1):
+            try:
+                link = _sns_link(str(platform), str(url).strip(), handle, label, verified)
+                by_platform.setdefault(link["platform"], link)
+            except ValueError:
+                return
+
+        with self.db.user_db() as conn:
+            for row in conn.execute("SELECT platform,url,handle FROM actor_sns_links "
+                                    "WHERE actor_id=? AND verified=1 ORDER BY platform", (aid,)):
+                add(*row)
+        for field in ("bio_json", "external_ids_json"):
+            try:
+                data = json.loads(actor[field] or "{}")
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            for item in data.get("sns") or []:
+                if isinstance(item, dict) and item.get("url"):
+                    add(item.get("platform", "web"), item["url"], item.get("handle"), item.get("label"))
+            for key in ("twitter", "x", "instagram", "wiki", "homepage"):
+                if data.get(key):
+                    add(key, data[key])
+        q = urllib.parse.quote(name, safe="")
+        defaults = [
+            ("minnano", f"https://www.minnano-av.com/search_result.php?search_scope=actress&search_word={q}", "公式百科"),
+            ("x", f"https://x.com/search?q={q}&f=user", "X / Twitter"),
+            ("instagram", f"https://www.instagram.com/explore/search/keyword/?q={q}", "Instagram"),
+        ]
+        for plat, url, label in defaults:
+            add(plat, url, label, label, 0)
+        rows = list(by_platform.values())
+        return dict(ok=True, actor_id=aid, actor_name=name, links=rows, items=rows, sns=rows)
+
+    def save_actor_sns(self, aid, platform, url, handle):
+        self._actor_row(aid)
+        link = _sns_link(platform.strip()[:24], url.strip()[:300], handle.strip()[:60])
+        with self.db.user_db() as conn:
+            conn.execute(
+                "INSERT INTO actor_sns_links(actor_id, platform, url, handle, verified, updated_at) VALUES(?,?,?,?,1,?) "
+                "ON CONFLICT(actor_id,platform) DO UPDATE SET url=excluded.url, handle=excluded.handle, "
+                "verified=1, updated_at=excluded.updated_at",
+                (aid, link["platform"], link["url"], link["handle"], utc_now_iso()))
+        return {**self.actor_sns(aid), **link}
+
+    def _gf_index(self, blocking=False):
+        path = self.assets_dir / "gfriends-index.json"
+        gf = self._gf
+        if time.time() - gf["at"] < GF_TTL:
+            return gf["by_name"]
+        if not gf["by_name"]:
+            try:
+                stamp = path.stat().st_mtime
+                by_name, compact = _parse_gf_raw(path.read_text(encoding="utf-8"))
+                if by_name:
+                    gf.update(by_name=by_name, by_compact=compact, at=stamp)
+                    if time.time() - stamp < GF_TTL:
+                        return by_name
+            except (OSError, ValueError, AttributeError):
+                pass
+        if not blocking and time.time() < gf["retry"]:
+            return gf["by_name"]
+        if not self._gf_lock.acquire(blocking=blocking):
+            return gf["by_name"]
+
+        def refresh():
+            try:
+                if time.time() - gf["at"] < GF_TTL:
+                    return
+                status, _, blob = public_fetch(self.vision.proxy_router, GF_INDEX_URL, timeout=45, limit=32 << 20)
+                if status != 200:
+                    raise ValueError("索引不可用")
+                names, compact = _parse_gf_raw(blob.decode("utf-8"))
+                if not names:
+                    raise ValueError("空索引")
+                gf.update(by_name=names, by_compact=compact, at=time.time())
+                tmp = path.with_suffix(".tmp")
+                tmp.write_bytes(blob)
+                tmp.replace(path)
+            except (ValueError, OSError, AttributeError, httpx.HTTPError):
+                gf["retry"] = time.time() + 120
+            finally:
+                self._gf_lock.release()
+
+        if blocking:
+            refresh()
+        else:
+            threading.Thread(target=refresh, daemon=True, name="gf-idx-bg").start()
+        return gf["by_name"]
+
+    def _gf_urls_for_actor(self, name: str, aliases: list[str], limit: int = 24, blocking=False) -> list[str]:
+        """从本地已缓存的 gfriends-index.json（32,000+ 演员）O(1) 命中主名+别名写真 URL。"""
+        index = self._gf_index(blocking=blocking)
+        if not index:
+            return []
+        compact = self._gf.get("by_compact") or {}
+        out: list[str] = []
+        seen: set[str] = set()
+        names = [name.strip()] + [a.strip() for a in aliases if a and a.strip() != name.strip()]
+        for nm in names:
+            if not nm:
+                continue
+            hits = list(index.get(nm, []))
+            if not hits:
+                key = nm.replace(" ", "")
+                hits = list(compact.get(key, []))
+            for u in hits:
+                if u not in seen:
+                    seen.add(u)
+                    out.append(u)
+                    if len(out) >= limit:
+                        return out
+        return out
+
+
+    def _probe_gf_urls_worker(self, urls: list[str]) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        now = time.time()
+
+        def _probe(u: str) -> tuple[str, bool, str, int]:
+            try:
+                status, headers, _ = public_fetch(self.vision.proxy_router, u, method="HEAD", timeout=2.5)
+                return u, 200 <= status < 300, headers.get("etag", "").strip('"'), int(headers.get("content-length") or 0)
+            except Exception:
+                return u, False, "", 0
+
+        try:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                for u, ok, etag, clen in ex.map(_probe, urls[:24]):
+                    if len(self._gf_probe_cache) > 8000:
+                        self._gf_probe_cache.clear()
+                    self._gf_probe_cache[u] = (now, ok, etag, clen)
+        except Exception:
+            pass
+        finally:
+            for u in urls:
+                self._gf_probe_inflight.discard(u)
+
+
+    def _filter_live_gf_urls(self, urls: list[str], max_keep: int = 16, blocking: bool = False) -> list[str]:
+        """gfriends 外链验活 + 按 ETag / Content-Length 跨厂牌去重：
+        默认 non-blocking（演员详情页 0ms 返回不卡 2.5~5s，未缓存链接交给后台并发 HEAD 验活与指纹采集）。
+        """
+        if not urls:
+            return []
+        import threading
+        now = time.time()
+        need_probe: list[str] = []
+        for u in urls:
+            hit = self._gf_probe_cache.get(u)
+            if (not hit or (now - hit[0]) > 21600.0) and u not in self._gf_probe_inflight:
+                need_probe.append(u)
+
+        if need_probe:
+            if blocking:
+                for u in need_probe[:24]:
+                    self._gf_probe_inflight.add(u)
+                self._probe_gf_urls_worker(need_probe[:24])
+            else:
+                batch = need_probe[:24]
+                for u in batch:
+                    self._gf_probe_inflight.add(u)
+                threading.Thread(target=self._probe_gf_urls_worker, args=(batch,), daemon=True, name="gf-probe-bg").start()
+
+        live: list[str] = []
+        seen_etags: set[str] = set()
+        seen_lens: set[int] = set()
+        for u in urls:
+            hit = self._gf_probe_cache.get(u)
+            if hit is not None:
+                _, ok, etag, clen = hit
+                if not ok:
                     continue
-                signed = self._pub_url(raw)
-                if signed:
-                    seen.add(raw)
-                    photos.append({"url": signed, "raw_url": raw, "source": source})
-        return {"actor_id": actor_id, "items": [p["url"] for p in photos], "photos": photos}
+                if etag and etag in seen_etags:
+                    continue
+                if clen > 2048 and clen in seen_lens:
+                    continue
+                if etag:
+                    seen_etags.add(etag)
+                if clen > 2048:
+                    seen_lens.add(clen)
+            live.append(u)
+            if len(live) >= max_keep:
+                break
+        return live
+
+
+    def _scan_local_actor_photos(self, actor_id, name):
+        if not name or name in (".", "..") or Path(name).name != name or "/" in name or "\\" in name:
+            return
+        rows = []
+        for root in (Path(os.environ.get("ACTOR_PHOTOS_DIR") or "/photos"), self.photos_dir):
+            base = root / name
+            for kind, folder in (("gravure", base / "gravure"), ("sns", base / "sns"), ("gravure", base)):
+                try:
+                    if root.resolve() not in folder.resolve().parents:
+                        continue
+                    with os.scandir(folder) as entries:
+                        for entry in islice(entries, 80):
+                            if Path(entry.name).suffix.lower() in ALLOWED_IMAGE_EXTS and entry.is_file(follow_symlinks=False):
+                                rows.append((name, kind, entry.path, utc_now_iso()))
+                except OSError:
+                    continue
+        if rows:
+            with self.db.user_db() as conn:
+                conn.executemany("INSERT OR IGNORE INTO actor_photos(actor_key,kind,file_path,created_at) "
+                                 "VALUES(?,?,?,?)", rows)
+
+    def local_actor_photos(self, aid, name, user_id):
+        self._scan_local_actor_photos(aid, name)
+        with self.db.user_db() as conn:
+            entries = conn.execute("SELECT url,'gallery','gravure' FROM actor_gallery "
+                                   "WHERE user_id=? AND actor_key IN (?,?) ORDER BY id DESC",
+                                   (user_id, name, str(aid))).fetchall()
+            entries += conn.execute("SELECT file_path,'photo',kind FROM actor_photos "
+                                    "WHERE actor_key IN (?,?) ORDER BY id DESC", (name, str(aid))).fetchall()
+        seen = set()
+        for raw, source, kind in entries:
+            try:
+                path = None
+                if not raw.startswith(("http://", "https://")):
+                    path = self.vision.local_image_path(raw)
+                    if not path.is_file():
+                        continue
+                if (path or raw) not in seen:
+                    seen.add(path or raw)
+                    yield raw, source, "sns" if kind == "sns" else "gravure", path
+            except (ValueError, OSError):
+                continue
+
+    @staticmethod
+    def _actor_images(actor):
+        urls = [actor["avatar_path"]]
+        for field in ("bio_json", "external_ids_json"):
+            data = json.loads(actor[field] or "{}")
+            if isinstance(data, dict):
+                for key in ("image_urls", "wikimedia", "wikipedia", "avatar_url"):
+                    value = data.get(key)
+                    urls.extend(value if isinstance(value, list) else [value])
+        return [u for u in urls if isinstance(u, str) and u.strip()]
+
+    def list_actor_gallery(self, actor_id: int, *, user_id: int = 1) -> dict[str, Any]:
+        actor = self._actor_row(actor_id)
+        name = actor["canonical_name"]
+        photos, hashes, seen = [], [], set()
+
+        def add(raw, source, path=None):
+            match = re.search(r"/Content/(.+?)(?:\?.*)?$", raw)
+            key = "gf:" + urllib.parse.unquote(match[1]).lower() if match else raw
+            if key in seen:
+                return
+            remote = raw.startswith(("http://", "https://"))
+            if remote:
+                path = self.vision.portrait_cache_path(raw)
+            elif not path:
+                try:
+                    path = self.vision.local_image_path(raw)
+                    if not path.is_file():
+                        return
+                except (OSError, ValueError):
+                    return
+            dh = _photo_hash(path)
+            if dh is not None:
+                if any(_dhash_hamming(dh, h) <= 8 for h in hashes):
+                    return
+                hashes.append(dh)
+            seen.add(key)
+            url = self._pub_url(raw) if raw.startswith("/api/user/photo/") else self.vision.portrait_url(raw, mode="raw")
+            photos.append({"url": url, "raw_url": raw, "source": source})
+
+        for raw, source, _, path in self.local_actor_photos(actor_id, name, user_id):
+            add(raw, source, path)
+        for raw in self._actor_images(actor):
+            add(raw, "wikimedia" if wiki_image(raw) else "avatar")
+        hits = self._gf_urls_for_actor(name, json.loads(actor["aliases_json"] or "[]"))
+        for raw in self._filter_live_gf_urls(hits, max_keep=24):
+            add(raw, "gfriends")
+        return {"ok": True, "actor_id": actor_id, "items": [p["url"] for p in photos], "photos": photos}
+
+    def gallery_fetch(self, actor_id, limit=8, *, user_id=1):
+        actor = self._actor_row(actor_id)
+        name = actor["canonical_name"]
+        urls = self._gf_urls_for_actor(name, json.loads(actor["aliases_json"] or "[]"), blocking=True)
+        candidates = list(dict.fromkeys(urls + [u for u in self._actor_images(actor) if wiki_image(u)]))
+        hashes = [_photo_hash(path) for _, _, _, path in self.local_actor_photos(actor_id, name, user_id) if path]
+        added = failures = 0
+        for url in candidates[:max(1, min(limit, 24))]:
+            try:
+                blob = self.vision.image_bytes(url, timeout=30)
+                with Image.open(io.BytesIO(blob)) as img:
+                    ext = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif"}[img.format]
+                dh = _calc_dhash_bytes(blob)
+                if dh is None or any(_dhash_hamming(dh, h) <= 8 for h in hashes):
+                    continue
+                fname, _ = self.save_photo_bytes(blob, ext)
+                with self.db.user_db() as conn:
+                    added += conn.execute("INSERT OR IGNORE INTO actor_gallery(user_id,actor_key,url,created_at) "
+                                          "VALUES(?,?,?,?)", (user_id, name, f"/api/user/photo/{fname}", utc_now_iso())).rowcount
+                hashes.append(dh)
+            except (OSError, ValueError, KeyError, SyntaxError, Image.DecompressionBombError, httpx.HTTPError):
+                failures += 1
+        note = f"新增 {added} 张写真，已跳过重复图片。" if candidates else f"未找到「{name}」的写真。"
+        if not candidates and not self._gf["by_name"]:
+            note = "写真索引暂不可用，已保留本地图片。请检查代理后重试。"
+        if failures:
+            note += f"有 {failures} 张图片暂不可用，请检查代理后重试。"
+        return {**self.list_actor_gallery(actor_id, user_id=user_id), "added": added,
+                "total": len(candidates), "source": "gfriends", "note": note}
 
     def add_actor_gallery_url(self, actor_id: int, url: str, *, user_id: int = 1) -> dict[str, Any]:
         u = url.strip()

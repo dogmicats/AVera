@@ -12,6 +12,9 @@ from __future__ import annotations
 import datetime as dt
 import json as _json
 import mimetypes
+
+import httpx
+from PIL import Image
 import re
 from pathlib import Path
 from typing import Any
@@ -20,7 +23,7 @@ from urllib.parse import parse_qsl, unquote, urlencode
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 
-from server.api.v1.m3_router import mount_ai_routes
+from server.api.v1.m3_router import RadarSyncPayload, mount_ai_routes
 from server.api.v1.router import get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
 from server.config import VERSION
@@ -750,24 +753,22 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     def compat_actor_co(aid: int, limit: int = 24, offset: int = 0, search: str = "", gender: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         return ctx.discovery.get_actor_co_actors(aid, limit=limit, offset=offset, search=search, gender=gender)
 
+    @router.get("/vision/portrait")
+    def portrait(src: str, box: str = "", mode: str = "crop",
+                 principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)):
+        try:
+            data = ctx.vision.render_portrait(src.strip(), box.strip(), mode)
+        except PermissionError as exc:
+            raise HTTPException(403, "请使用公开图片或媒体库内的图片") from exc
+        except (OSError, httpx.HTTPError) as exc:
+            raise HTTPException(404, "原图暂不可读，请检查挂载和代理") from exc
+        except (ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise HTTPException(400, "图片格式、尺寸或裁切范围无效") from exc
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
+
     @router.get("/actors/{aid}/wardrobe")
-    def compat_actor_wardrobe(aid: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        nm = ctx.discovery._resolve_actor_name_by_id(aid)
-        if not nm:
-            return {"ok": True, "items": [], "wardrobe": []}
-        uni = ctx.vision.actor_universe(nm)
-        items = [
-            {
-                "name": str(w.get("label") or w.get("name") or ""),
-                "label": str(w.get("label") or w.get("name") or ""),
-                "count": int(w.get("count") or 0),
-                "cover": w.get("cover") or "",
-                "preview_urls": w.get("preview_urls") or [],
-                "items": w.get("items") or [],
-            }
-            for w in (uni.get("wardrobe") or [])
-        ]
-        return {"ok": True, "items": items, "wardrobe": items}
+    def compat_actor_wardrobe(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        return ctx.vision.build_actor_wardrobe(aid, user_id=principal.user_id)
 
     @router.get("/actors/{aid}/contrast-box")
     def compat_actor_contrast_box(
@@ -798,30 +799,18 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return {"ok": True, "pairs": pairs, "items": pairs, "total": len(pairs)}
 
     @router.get("/actors/{aid}/sns")
-    def compat_actor_sns(aid: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        with ctx.db.catalog_db() as cconn:
-            row = cconn.execute("SELECT canonical_name, bio_json FROM actors WHERE id = ?", (aid,)).fetchone()
-        if not row:
-            return {"ok": True, "items": [], "sns": []}
+    def compat_actor_sns(aid: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        return ctx.discovery.actor_sns(aid)
+
+    @router.post("/actors/{aid}/sns")
+    def bind_actor_sns(aid: int, payload: dict[str, str], principal: AuthPrincipal = Depends(require_user),
+                       ctx: AppContext = Depends(get_ctx)):
+        assert_can_edit_meta(principal)
         try:
-            bio = _json.loads(row["bio_json"] or "{}")
-        except Exception:
-            bio = {}
-        sns_items: list[dict[str, str]] = []
-        raw_sns = bio.get("sns")
-        if isinstance(raw_sns, list):
-            for entry in raw_sns:
-                if isinstance(entry, dict) and entry.get("url"):
-                    sns_items.append({
-                        "platform": str(entry.get("platform") or "web"),
-                        "label": str(entry.get("label") or entry.get("platform") or "主页"),
-                        "url": str(entry["url"]),
-                    })
-        for key, label in (("twitter", "X / Twitter"), ("x", "X / Twitter"), ("instagram", "Instagram"), ("wiki", "Wiki"), ("homepage", "官网")):
-            u = str(bio.get(key) or "").strip()
-            if u.startswith(("http://", "https://")) and not any(x["url"] == u for x in sns_items):
-                sns_items.append({"platform": key, "label": label, "url": u})
-        return {"ok": True, "items": sns_items, "sns": sns_items}
+            return ctx.discovery.save_actor_sns(aid, payload.get("platform", ""), payload.get("url", ""),
+                                                payload.get("handle", ""))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @router.get("/actors/{aid}/gallery")
     def compat_actor_gallery(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -844,9 +833,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/actors/{aid}/gallery/fetch")
-    def compat_actor_gallery_fetch(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        items = ctx.discovery.list_actor_gallery(aid, user_id=principal.user_id)["items"]
-        return {"ok": True, "added": 0, "total": len(items), "items": items, "source": "local", "note": "可通过上传或写真采集外挂容器补充更多演员写真。"}
+    def compat_actor_gallery_fetch(aid: int, payload: dict[str, int] | None = None, limit: int = 8,
+                                   principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        return ctx.discovery.gallery_fetch(aid, (payload or {}).get("limit", limit), user_id=principal.user_id)
 
     @router.delete("/actors/{aid}/gallery")
     def compat_actor_gallery_del(aid: int, url: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1965,6 +1954,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     ) -> dict[str, Any]:
         res = ctx.search_curate.get_radar_feed(user_id=principal.user_id)
         followed_names = res["follows"]
+        with ctx.db.user_db() as conn:
+            progress = {r["actor_key"]: dict(r) for r in conn.execute(
+                "SELECT * FROM radar_follows WHERE user_id=?", (principal.user_id,))}
+            health = [dict(r) for r in conn.execute("SELECT * FROM radar_provider_health ORDER BY provider")]
+
         regular = res["regular_items"]
         folded = res["folded_compilations"]
         names = {str(n).lower() for n in followed_names}
@@ -1988,24 +1982,26 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                     owned_by_actor.setdefault(nm.lower(), set()).add(iid)
 
         today = dt.date.today()
-        recent = (today - dt.timedelta(days=30)).isoformat()
+        recent = (today - dt.timedelta(days=180)).isoformat()
         for it in regular + folded:
             nm = it["actor_key"]
             key = nm.lower()
             ar = actors.get(key)
             it["actor_id"] = int(ar["id"]) if ar else 0
             it["actor_name"] = ar["canonical_name"] if ar else nm
-            it["cover"] = it["cover_url"]
+            it["cover"] = ctx.public_image_url(it["cover_url"])
+            it["cover_url"] = it["cover"]
+            it["stills"] = [ctx.public_image_url(url) for url in it["stills"] if url]
             it["is_noise"] = it["is_compilation"] and it["state"] != "promoted_regular"
             release = it["release_date"][:10]
             if it["owned"]:
                 it["bucket"] = "owned"
             elif release > today.isoformat():
                 it["bucket"] = "upcoming"
-            elif release >= recent or (not release and it["state"] == "new"):
-                it["bucket"] = "new"
+            elif release >= recent:
+                it["bucket"] = "missing_new"
             else:
-                it["bucket"] = "missing"
+                it["bucket"] = "missing_old"
             if not it["is_noise"]:
                 if it["owned"]:
                     owned_by_actor.setdefault(key, set()).add(it["metadata_id"])
@@ -2020,39 +2016,56 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             missing = len(missing_by_actor.get(key, ()))
             follows_objs.append({
                 "actor_id": int(ar["id"]) if ar else 0, "name": nm, "actor_name": nm,
-                "avatar": ctx.discovery._pub_url(str(ar["avatar_path"] or "")) if ar else "",
+                "avatar": ctx.public_image_url(ar["avatar_path"]) if ar else "",
+                "added_at": progress[nm]["created_at"],
+                **{k: progress[nm][k] for k in ("last_status", "last_sync", "last_error", "last_fetched")},
                 "owned_count": owned, "missing_count": missing, "total_count": owned + missing,
             })
         items = [it for it in regular if not actor_id or it["actor_id"] == actor_id]
         noise_items = [it for it in folded if not actor_id or it["actor_id"] == actor_id]
-        tabs = {k: [it for it in items if it["bucket"] == k] for k in ("upcoming", "new", "owned")}
-        tabs.update(all=items, missing=[it for it in items if not it["owned"]], noise=noise_items)
-        items = tabs.get(tab.strip().lower(), items)
+        for group in (items, noise_items):
+            group.sort(key=lambda it: (it["release_date"], it["number"]), reverse=True)
+        tabs = {k: [it for it in items if it["bucket"] == k] for k in ("upcoming", "missing_new", "missing_old")}
+        tabs.update(all=[it for it in items if not it["owned"]], wanted=[it for it in items if it["state"] == "wanted"])
+        counts = {k: len(group) for k, group in tabs.items()}
+        tabs.update(new=tabs["missing_new"], missing=tabs["all"], noise=noise_items,
+                    owned=[it for it in items if it["owned"]])
+        now_ts = dt.datetime.now().timestamp()
+        prov_out = []
+        for h in health:
+            cd = float(h.get("cooldown_until") or 0)
+            prov_out.append({
+                "provider": str(h.get("provider") or ""),
+                "fail_count": int(h.get("fail_count") or 0),
+                "in_cooldown": cd > now_ts,
+                "cooldown_mins": max(0, int((cd - now_ts) / 60)) if cd > now_ts else 0,
+                "last_error": str(h.get("last_error") or ""),
+            })
+
+        sync = dict(ctx.search_curate._SYNC_STATE)
         return {
-            **res,
-            "items": items,
-            "follows": follows_objs,
-            "tab_counts": {k: len(v) for k, v in tabs.items()},
-            "noise_count": len(noise_items),
-            "noise_items": noise_items,
+            **res, "items": tabs.get(tab.strip().lower() or "all", tabs["all"]),
+            "follows": follows_objs, "tab_counts": counts,
+            "noise_count": len(noise_items), "noise_items": noise_items[:80],
+            "providers": prov_out, "sync_state": sync, "syncing": sync["running"],
         }
 
-    @router.post("/radar/sync")
-    def compat_radar_sync(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.search_curate.poll_followed_actors(pool_service=ctx.pool, user_id=principal.user_id)
+    @router.get("/radar/actor/{aid}")
+    def radar_actor(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
+        feed = compat_ai_radar("all", aid, principal, ctx)
+        row = next((f for f in feed["follows"] if f["actor_id"] == aid), None)
+        if row:
+            return {"ok": True, "following": True, **row}
+        items = [it for it in feed["regular_items"] if it["actor_id"] == aid]
+        owned = sum(it["owned"] for it in items)
+        return dict(ok=True, actor_id=aid, following=False, last_sync="", owned_count=owned,
+                    total_count=len(items), missing_count=len(items) - owned)
 
-    @router.post("/radar/state")
-    async def compat_radar_state_alias(
-        request: Request,
-        principal: AuthPrincipal = Depends(require_user),
-        ctx: AppContext = Depends(get_ctx),
-    ) -> dict[str, Any]:
-        body = await request.json()
-        num = str((body or {}).get("number") or "").strip()
-        st = str((body or {}).get("state") or "new").strip().lower()
-        if not num:
-            raise HTTPException(status_code=422, detail="number 必填")
-        return ctx.search_curate.set_radar_state(num, st, user_id=principal.user_id)
+    @router.post("/radar/sync")
+    def compat_radar_sync(payload: RadarSyncPayload | None = None, principal: AuthPrincipal = Depends(require_user),
+                          ctx: AppContext = Depends(get_ctx)):
+        body = payload or RadarSyncPayload()
+        return ctx.search_curate.start_radar_sync_bg(body.actor_id, body.mode, ctx.pool, principal.user_id, manual=True)
 
     @router.post("/radar/follow")
     async def compat_radar_follow(
@@ -2063,8 +2076,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         body = await request.json()
         aid = int((body or {}).get("actor_id") or 0)
         actor_key = str((body or {}).get("actor_key") or (body or {}).get("name") or "").strip()
-        if not actor_key and aid > 0:
+        if aid > 0:
             actor_key = ctx.discovery._resolve_actor_name_by_id(aid)
+        elif actor_key:
+            aid = ctx.discovery.lookup_actor(actor_key)["id"]
+            if aid:
+                actor_key = ctx.discovery._resolve_actor_name_by_id(aid)
         if not actor_key:
             raise HTTPException(status_code=422, detail="缺少 actor_id 或演员名称")
         action = str((body or {}).get("action") or "").strip().lower()
@@ -2073,7 +2090,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             ctx.search_curate.upsert_radar_subscription(
                 kind="actor", target_value=actor_key, fetch_avwiki=False, user_id=principal.user_id,
             )
-            return {"ok": True, "followed": True, "actor": actor_key}
+            ctx.search_curate.start_radar_sync_bg(actor_id=aid, mode="full", pool_service=ctx.pool,
+                                                  user_id=principal.user_id, actor_name=actor_key)
+            return dict(ok=True, followed=True, following=True, actor=actor_key, actor_id=aid, actor_name=actor_key)
         with ctx.db.user_db() as uconn:
             uconn.execute("DELETE FROM radar_follows WHERE user_id = ? AND lower(actor_key) = lower(?)",
                           (principal.user_id, actor_key))
@@ -2081,8 +2100,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "DELETE FROM radar_subscriptions WHERE user_id = ? AND kind = 'actor' AND lower(target_value) = lower(?)",
                 (principal.user_id, actor_key),
             )
-        return {"ok": True, "followed": False, "actor": actor_key}
+        return dict(ok=True, followed=False, following=False, actor=actor_key, actor_id=aid, actor_name=actor_key)
 
+    @router.post("/radar/state")
     @router.post("/radar/item-state")
     async def compat_radar_item_state(
         request: Request,
@@ -2094,4 +2114,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         st = str((body or {}).get("state") or "new").strip().lower()
         if not num:
             raise HTTPException(status_code=422, detail="number 必填")
-        return ctx.search_curate.set_radar_state(num, st, user_id=principal.user_id)
+        try:
+            return ctx.search_curate.set_radar_state(num, st, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc

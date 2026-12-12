@@ -334,6 +334,13 @@ export interface AveraLibrary {
   fix_hint?: string;
   last_check_at?: string;
   auto_scan_interval_sec?: number;
+  cloud_watch_interval_sec?: number;
+  monitor_mode?: string;
+  indexed_dirs?: number;
+  hot_dirs?: number;
+  pinned_hot_dirs?: string[];
+  coverage_pct?: number;
+  throttled?: boolean;
 }
 
 export interface MountEntryV1 {
@@ -357,6 +364,15 @@ export interface BrowseMountsRespV1 {
 export async function browseMountedDirsV1(path = ''): Promise<BrowseMountsRespV1> {
   const qs = path.trim() ? `?path=${encodeURIComponent(path.trim())}` : '';
   return transport.request<BrowseMountsRespV1>(`/api/v1/libraries/browse-mounts${qs}`);
+}
+
+export async function updateLibraryHotDirs(key: string, dirs: string[]) {
+  const res = await transport.request<{ ok: boolean; error?: string; pinned_hot_dirs?: string[] }>(
+    `/api/v1/libraries/${encodeURIComponent(key)}/watch-hot-dirs`,
+    { method: 'PUT', body: JSON.stringify({ pinned_hot_dirs: dirs }) },
+  );
+  if (!res.ok) throw new Error(res.error || '未收到重点目录保存确认');
+  return res;
 }
 
 export async function fetchV1Libraries(): Promise<AveraLibrary[]> {

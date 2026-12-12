@@ -466,7 +466,7 @@ export interface ActorDetail extends ActorItem {
   debut?: string;
   stills?: string[];
   radar_followed?: boolean;
-  sns?: Array<{ platform: string; label?: string; url: string; handle?: string }>;
+  sns?: Array<{ platform: string; label?: string; url: string; handle?: string; verified?: number }>;
 }
 
 export interface ContrastPair {
@@ -481,7 +481,19 @@ export interface ContrastPair {
   title: string;
 }
 
+export interface WardrobeStill {
+  still_key: string;
+  url: string;
+  portrait_url?: string;
+  metadata_id: number;
+  number: string;
+  title: string;
+  score?: number;
+}
+
 export interface WardrobeTag {
+  film_count?: number;
+  stills?: WardrobeStill[];
   cover?: string;
   preview_urls?: string[];
   items?: Array<{ id: number; still_url?: string; number?: string; title?: string; poster?: string }>;
@@ -577,12 +589,16 @@ export interface RadarFollow {
   avatar?: string;
   last_sync?: string;
   last_status?: string;
+  last_error?: string;
   owned_count: number;
   total_count: number;
   missing_count: number;
 }
 
 export interface RadarItem {
+  canonical_key?: string;
+  runtime?: number;
+  stills?: string[];
   id?: number;
   number: string;
   title: string;
@@ -601,9 +617,16 @@ export interface RadarItem {
 export interface RadarResponse {
   ok: boolean;
   syncing?: boolean;
+  sync_state?: {
+    running?: boolean;
+    last_status?: string;
+    last_error?: string;
+    last_message?: string;
+  };
   follows: RadarFollow[];
   tab_counts?: Record<string, number>;
   items: RadarItem[];
+  legacyBuckets?: boolean;
   noise_items?: RadarItem[];
   noise_count?: number;
   providers?: Array<{

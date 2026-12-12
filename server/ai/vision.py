@@ -16,6 +16,15 @@ import json
 import math
 import re
 import struct
+import io
+import os
+import time
+import threading
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, wait
+from PIL import Image, ImageOps
+from server.media.image_proxy import ALLOWED_IMAGE_EXTS, is_safe_public_url, referer_for_url
+
 from pathlib import Path
 from typing import Any
 
@@ -45,15 +54,422 @@ PRESET_VISUAL_CHANNELS: list[dict[str, Any]] = [
     {"id": "mature_elegance", "name": "熟韵与礼服", "keywords": ["人妻", "熟女", "痴女", "女上司", "礼服"], "mood": "rose"},
 ]
 
-WARDROBE_GROUPS: list[tuple[str, list[str]]] = [
-    ("职场 OL", ["职场", "OL", "女上司", "女秘书", "スーツ"]),
-    ("制服校园", ["制服", "学生", "大学生", "校园"]),
-    ("眼镜反差", ["眼镜", "眼鏡", "女教师"]),
-    ("丝袜高跟", ["黑丝", "丝袜", "パンスト", "美腿"]),
-    ("和服浴衣", ["和服", "浴衣", "着物", "温泉"]),
-    ("特摄战衣", ["战衣破坏", "漆皮长靴", "特摄", "面罩战损"]),
-    ("居家温柔", ["人妻", "居家", "新婚", "温柔"]),
+WARDROBE_PROFILES: list[dict] = [
+    {"key": "ol", "name": "职场 OL", "tags": ["OL", "女上司", "秘书", "秘書", "女社长", "女社長", "オフィス", "スーツ", "职业装", "スーツ・制服"], "title_kw": ["OL", "女上司", "秘书", "秘書", "女社長", "スーツ"], "visual": "cool_clean"},
+    {"key": "student", "name": "清纯制服", "tags": ["女子校生", "制服", "JK", "水手服", "校服", "学生服", "セーラー服", "ブレザー"], "title_kw": ["女子校生", "JK", "水手服", "セーラー服", "制服"], "visual": "bright"},
+    {"key": "glasses", "name": "眼镜知性", "tags": ["眼镜", "眼鏡", "メガネ", "めがね"], "title_kw": ["眼镜", "眼鏡", "メガネ", "めがね"], "visual": "clean"},
+    {"key": "kimono", "name": "和服浴衣", "tags": ["和服", "浴衣", "着物", "和装"], "title_kw": ["和服", "浴衣", "着物"], "visual": "warm"},
+    {"key": "stockings", "name": "黑丝高跟", "tags": ["黑丝", "丝袜", "パンスト", "ストッキング", "タイツ", "网袜", "ニーハイ"], "title_kw": ["黑丝", "パンスト", "ストッキング", "美脚"], "visual": "dark_mood"},
+    {"key": "nurse", "name": "白衣护士", "tags": ["护士", "ナース", "白衣", "女医", "女医生", "看護婦"], "title_kw": ["护士", "ナース", "女医", "看護"], "visual": "bright"},
+    {"key": "teacher", "name": "女教师", "tags": ["女教师", "女教師", "家庭教师", "家庭教師"], "title_kw": ["女教师", "女教師", "家庭教師", "家庭教师"], "visual": "clean"},
+    {"key": "wife", "name": "人妻居家", "tags": ["人妻", "若妻", "新婚", "主妇", "主婦", "家政妇", "家政婦"], "title_kw": ["人妻", "若妻", "新婚", "家政婦", "家政妇"], "visual": "warm"},
+    {"key": "sport", "name": "运动活力", "tags": ["体操服", "ブルマ", "競泳", "スクール水着", "死库水", "瑜伽", "ヨガ", "运动装", "スポーツウェア"], "title_kw": ["体操服", "ブルマ", "競泳", "スクール水着", "ヨガ"], "visual": "vivid"},
+    {"key": "detective", "name": "搜查特工", "tags": ["搜查官", "捜査官", "潜入捜査官", "女警", "特工", "女间谍", "キャットスーツ"], "title_kw": ["搜查官", "捜査官", "女警", "特工"], "visual": "dark_mood"},
+    {"key": "maid", "name": "女仆扮装", "tags": ["女仆", "メイド", "兔女郎", "バニーガール", "コスプレ", "旗袍", "チャイナドレス"], "title_kw": ["女仆", "メイド", "バニー", "コスプレ", "旗袍"], "visual": "vivid"},
+    {"key": "swim", "name": "泳装假日", "tags": ["泳装", "水着", "比基尼", "ビキニ"], "title_kw": ["泳装", "水着", "比基尼", "ビキニ"], "visual": "bright"},
 ]
+
+_NOW_PRINTING_MD5S = {"f591f3826a"}
+
+def _is_placeholder_bytes(img_bytes: bytes) -> bool:
+    """识别 DMM/FANZA 'NOW PRINTING'（90x122 / 2,732B / MD5 f591f3826a）与通用灰白文字占位图。"""
+    if not img_bytes or len(img_bytes) < 4200:
+        return True
+    if hashlib.md5(img_bytes).hexdigest()[:10] in _NOW_PRINTING_MD5S:
+        return True
+    try:
+        from PIL import Image
+        import numpy as np
+        im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        w, h = im.size
+        if w < 180 or h < 140:
+            return True
+        small = im.resize((64, 48), Image.Resampling.BILINEAR)
+        arr = np.asarray(small, dtype=np.float32) / 255.0
+        hsv = np.asarray(small.convert("HSV"), dtype=np.float32) / 255.0
+        luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        sat = float(np.mean(hsv[:, :, 1]))
+        white_r = float(np.mean((arr[:, :, 0] > 0.86) & (arr[:, :, 1] > 0.86) & (arr[:, :, 2] > 0.86)))
+        std_l = float(np.std(luma))
+        if sat < 0.025 and white_r > 0.65 and std_l < 0.14:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _extract_visual_features(img_bytes: bytes) -> tuple[list[float], float, float, list[str]]:
+    """从图片字节提取 64维 L2 归一化向量 + clean_score + mood_score + 视觉色彩词。"""
+    if _is_placeholder_bytes(img_bytes):
+        return [], 0.05, 0.05, ["placeholder"]
+    try:
+        from PIL import Image
+        import numpy as np
+    except Exception:
+        return [], 0.78, 0.55, []
+    try:
+        im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        w, h = im.size
+        if w < 80 or h < 80:
+            return [], 0.25, 0.2, []
+        small = im.resize((96, 64), Image.Resampling.BILINEAR)
+        arr = np.asarray(small, dtype=np.float32) / 255.0
+
+        # 1. 亮度、对比度、边缘清晰度（检测废图 / 纯白文字占位图 / 极暗黑屏）
+        luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        mean_l = float(np.mean(luma))
+        std_l = float(np.std(luma))
+        gx = np.abs(luma[:, 1:] - luma[:, :-1])
+        gy = np.abs(luma[1:, :] - luma[:-1, :])
+        sharp = float(np.mean(gx) + np.mean(gy))
+
+        # 2. HSV 色彩直方图 (24 bins hue + 8 sat + 8 val = 40d)
+        hsv = np.asarray(small.convert("HSV"), dtype=np.float32) / 255.0
+        h_hist, _ = np.histogram(hsv[:, :, 0], bins=24, range=(0.0, 1.0))
+        s_hist, _ = np.histogram(hsv[:, :, 1], bins=8, range=(0.0, 1.0))
+        v_hist, _ = np.histogram(hsv[:, :, 2], bins=8, range=(0.0, 1.0))
+
+        # 3. 3x3 空间网格平均 RGB/Luma (9x2 = 18d) + 全局统计 6d -> 总计 64d
+        grid_feats: list[float] = []
+        for r in range(3):
+            for c in range(3):
+                patch_l = luma[r * 21:(r + 1) * 21, c * 32:(c + 1) * 32]
+                patch_s = hsv[r * 21:(r + 1) * 21, c * 32:(c + 1) * 32, 1]
+                grid_feats.append(float(np.mean(patch_l)))
+                grid_feats.append(float(np.mean(patch_s)))
+
+        warm_ratio = float(np.mean(arr[:, :, 0] > arr[:, :, 2] + 0.08))
+        cool_ratio = float(np.mean(arr[:, :, 2] > arr[:, :, 0] + 0.08))
+        sat_mean = float(np.mean(hsv[:, :, 1]))
+        dark_ratio = float(np.mean(luma < 0.22))
+        bright_ratio = float(np.mean(luma > 0.78))
+
+        raw_vec = np.concatenate([
+            h_hist.astype(np.float32) / (h_hist.sum() + 1e-6),
+            s_hist.astype(np.float32) / (s_hist.sum() + 1e-6),
+            v_hist.astype(np.float32) / (v_hist.sum() + 1e-6),
+            np.asarray(grid_feats, dtype=np.float32),
+            np.asarray([mean_l, std_l, sharp, warm_ratio, cool_ratio, sat_mean], dtype=np.float32),
+        ])
+        norm = float(np.linalg.norm(raw_vec))
+        if norm > 1e-6:
+            raw_vec = raw_vec / norm
+
+        # clean_score: 剔除纯白/纯黑占位图、低对比度糊图
+        clean = 0.85
+        if std_l < 0.08 or sharp < 0.025:
+            clean = 0.25
+        elif bright_ratio > 0.85 or dark_ratio > 0.88:
+            clean = 0.35
+        else:
+            clean = min(1.0, 0.55 + std_l * 1.4 + min(0.25, sharp * 2.0))
+
+        mood = min(1.0, 0.35 + std_l * 1.6 + sat_mean * 0.45)
+
+        vtags: list[str] = []
+        if dark_ratio > 0.42:
+            vtags.append("dark")
+        if bright_ratio > 0.38:
+            vtags.append("bright")
+        if warm_ratio > 0.45:
+            vtags.append("warm")
+        if cool_ratio > 0.35:
+            vtags.append("cool")
+        if sat_mean > 0.42 and dark_ratio > 0.28:
+            vtags.append("neon")
+        if sat_mean > 0.38:
+            vtags.append("vivid")
+        return [float(x) for x in raw_vec.tolist()], round(clean, 3), round(mood, 3), vtags
+    except Exception:
+        return [], 0.75, 0.5, []
+
+
+def _still_key(mid: int, url: str) -> str:
+    h = hashlib.md5(f"{mid}:{url}".encode("utf-8", errors="ignore")).hexdigest()[:12]
+    return f"{mid}_{h}"
+
+
+def _parse_json_list_str(raw: str) -> list[str]:
+    if not raw:
+        return []
+    s = str(raw).strip()
+    if s.startswith("["):
+        try:
+            arr = json.loads(s)
+            return [str(x).strip() for x in arr if isinstance(x, str) and x.strip()]
+        except Exception:
+            pass
+    return [x.strip() for x in re.split(r"[,，、;/|]+", s) if x.strip()]
+
+
+def _detect_person_and_garment(img_bytes: bytes) -> tuple[str, float, dict]:
+    """单容器剧照/封面人物主体定位 + 2:3 竖版框选 + 人物衣着视觉特征提取（Pillow + NumPy）。
+    返回: (crop_box_str 'x0,y0,x1,y1', person_score 0..1, garment_feats dict)
+    """
+    try:
+        from PIL import Image
+        import numpy as np
+    except Exception:
+        return "0.18,0.0,0.82,1.0", 0.5, {}
+    try:
+        im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        W, H = im.size
+        if W < 80 or H < 80:
+            return "0.0,0.0,1.0,1.0", 0.1, {}
+        sw, sh = 128, max(64, min(128, int(round(128 * H / float(W)))))
+        small = im.resize((sw, sh), Image.Resampling.BILINEAR)
+        rgb255 = np.asarray(small, dtype=np.float32)
+        rgb = rgb255 / 255.0
+        R, G, B = rgb255[:, :, 0], rgb255[:, :, 1], rgb255[:, :, 2]
+        mx = np.maximum(np.maximum(R, G), B)
+        mn = np.minimum(np.minimum(R, G), B)
+        ycbcr = np.asarray(small.convert("YCbCr"), dtype=np.float32)
+        Y, cb, cr = ycbcr[:, :, 0], ycbcr[:, :, 1], ycbcr[:, :, 2]
+        luma = Y / 255.0
+
+        # 1. 校准版 Kovac RGB + 紧缩 YCbCr 真实肤色掩码（彻底排除米黄墙面/木地板/暖灯/白衬衫误判！）
+        skin = (
+            (R > 105) & (G > 50) & (B > 30) &
+            (R > G) & (G > B) &
+            ((R - G) >= 12) & ((R - G) <= 75) &
+            ((mx - mn) >= 18) & ((mx - mn) <= 125) &
+            (cb >= 86) & (cb <= 123) &
+            (cr >= 136) & (cr <= 168) &
+            (Y >= 60) & (Y <= 235)
+        ).astype(np.float32)
+        gx = np.abs(np.diff(luma, axis=1, prepend=luma[:, :1]))
+        gy = np.abs(np.diff(luma, axis=0, prepend=luma[:1, :]))
+        edge = np.clip((gx + gy) * 3.0, 0.0, 1.0)
+        ys = np.linspace(0.0, 1.0, sh, dtype=np.float32)[:, None]
+        head_prior = np.exp(-((ys - 0.30) ** 2) / 0.10)  # 脸/肩典型高度带
+        sal = skin * (1.6 + 1.4 * head_prior) + edge * 0.45 * (0.6 + 0.6 * head_prior)
+
+        # 2. 按目标 2:3 竖版框宽做水平滑动窗口，精确锁住人物主体中心（横版封面右半人物也能自动框正！）
+        target_ratio = 2.0 / 3.0
+        src_ratio = W / float(H)
+        if src_ratio > target_ratio * 1.04:
+            box_w_norm = min(1.0, target_ratio / src_ratio)
+            win_w = max(8, int(round(sw * box_w_norm)))
+            col_e = sal.mean(axis=0)
+            csum = np.concatenate([[0.0], np.cumsum(col_e)])
+            win_scores = csum[win_w:] - csum[:-win_w]
+            # 对略靠近中心/黄金分割位给微小平局偏好
+            centers = (np.arange(len(win_scores)) + win_w * 0.5) / float(sw)
+            # DMM 横版封面常见人物在右侧 0.65，普通剧照常见 0.35~0.65，均不惩罚
+            tie = 1.0 - 0.08 * np.abs(centers - 0.52)
+            best_x = int(np.argmax(win_scores * tie))
+            x0 = best_x / float(sw)
+            x1 = min(1.0, (best_x + win_w) / float(sw))
+            y0, y1 = 0.0, 1.0
+        elif src_ratio < target_ratio * 0.92:
+            # 极细长竖图：按 2:3 垂直滑窗偏上锁人头+上身
+            box_h_norm = min(1.0, src_ratio / target_ratio)
+            win_h = max(8, int(round(sh * box_h_norm)))
+            row_e = sal.mean(axis=1)
+            rsum = np.concatenate([[0.0], np.cumsum(row_e)])
+            win_scores = rsum[win_h:] - rsum[:-win_h]
+            best_y = int(np.argmax(win_scores))
+            x0, x1 = 0.0, 1.0
+            y0 = best_y / float(sh)
+            y1 = min(1.0, (best_y + win_h) / float(sh))
+        else:
+            x0, y0, x1, y1 = 0.0, 0.0, 1.0, 1.0
+
+        # 3. 提取框内人物区域的皮肤占比与衣着视觉特征（上身衣着区 + 下身区 + 场景氛围）
+        ix0, ix1 = max(0, int(x0 * sw)), min(sw, max(1, int(x1 * sw)))
+        iy0, iy1 = max(0, int(y0 * sh)), min(sh, max(1, int(y1 * sh)))
+        crop_rgb = rgb[iy0:iy1, ix0:ix1]
+        crop_skin = skin[iy0:iy1, ix0:ix1]
+        crop_luma = luma[iy0:iy1, ix0:ix1]
+        crop_edge = edge[iy0:iy1, ix0:ix1]
+
+        skin_ratio = float(np.mean(crop_skin))
+        upper_skin = float(np.mean(crop_skin[: max(1, crop_skin.shape[0] // 2), :]))
+        ch_s, cw_s = crop_skin.shape[0], crop_skin.shape[1]
+        # 躯干/身体区（排除顶部 30% 脸部自然肤色带）+ 2x3 局部最高肤色块：精准区分穿好衣服特写与裸露 NSFW
+        ty0, ty1 = int(ch_s * 0.30), max(int(ch_s * 0.92), 1)
+        tx0, tx1 = int(cw_s * 0.14), max(int(cw_s * 0.86), 1)
+        body_slice = crop_skin[ty0:ty1, tx0:tx1] if ty1 > ty0 and tx1 > tx0 else crop_skin
+        torso_skin = float(np.mean(body_slice)) if body_slice.size > 0 else skin_ratio
+        max_block_skin = torso_skin
+        bh = max(1, body_slice.shape[0] // 2)
+        bw = max(1, body_slice.shape[1] // 3)
+        for bi in range(2):
+            for bj in range(3):
+                blk = body_slice[bi * bh: min(body_slice.shape[0], (bi + 1) * bh), bj * bw: min(body_slice.shape[1], (bj + 1) * bw)]
+                if blk.size > 0:
+                    bv = float(np.mean(blk))
+                    if bv > max_block_skin:
+                        max_block_skin = bv
+        edge_mean = float(np.mean(crop_edge))
+        # 人物清晰度/存在感评分：有合理肤色占比且画面有足够细节
+        if skin_ratio < 0.025 or edge_mean < 0.04:
+            person_score = 0.18
+        elif skin_ratio > 0.82:
+            person_score = 0.42
+        else:
+            person_score = min(1.0, 0.48 + min(0.32, upper_skin * 1.4) + min(0.22, edge_mean * 1.2))
+
+        # 4. 非皮肤衣着像素特征（上身 25%~72% 高度、下身 65%~98% 高度）
+        ch = crop_rgb.shape[0]
+        torso = crop_rgb[int(ch * 0.24): max(int(ch * 0.72), 1), :]
+        torso_sk = crop_skin[int(ch * 0.24): max(int(ch * 0.72), 1), :] < 0.5
+        lower = crop_rgb[int(ch * 0.62):, :]
+        lower_sk = crop_skin[int(ch * 0.62):, :] < 0.5
+
+        hsv_all = np.asarray(small.convert("HSV"), dtype=np.float32) / 255.0
+        crop_hsv = hsv_all[iy0:iy1, ix0:ix1]
+        t_hsv = crop_hsv[int(ch * 0.24): max(int(ch * 0.72), 1), :]
+
+        def _ratio(mask_arr, cond_arr) -> float:
+            denom = float(np.sum(mask_arr))
+            if denom < 5:
+                return 0.0
+            return float(np.sum(mask_arr & cond_arr)) / denom
+
+        t_luma = 0.299 * torso[:, :, 0] + 0.587 * torso[:, :, 1] + 0.114 * torso[:, :, 2]
+        l_luma = 0.299 * lower[:, :, 0] + 0.587 * lower[:, :, 1] + 0.114 * lower[:, :, 2]
+
+        torso_white = _ratio(torso_sk, (t_luma > 0.74) & (t_hsv[:, :, 1] < 0.18))
+        torso_dark = _ratio(torso_sk, t_luma < 0.26)
+        torso_navy = _ratio(torso_sk, (t_hsv[:, :, 0] > 0.52) & (t_hsv[:, :, 0] < 0.74) & (t_hsv[:, :, 1] > 0.22) & (t_luma < 0.58))
+        torso_red_warm = _ratio(torso_sk, ((t_hsv[:, :, 0] < 0.11) | (t_hsv[:, :, 0] > 0.88)) & (t_hsv[:, :, 1] > 0.34))
+        lower_dark = _ratio(lower_sk, l_luma < 0.24)
+        global_bright = float(np.mean(crop_luma > 0.72))
+        global_dark = float(np.mean(crop_luma < 0.24))
+        warm_bg = float(np.mean(crop_rgb[:, :, 0] > crop_rgb[:, :, 2] + 0.08))
+        cool_bg = float(np.mean(crop_rgb[:, :, 2] > crop_rgb[:, :, 0] + 0.06))
+        sat_mean = float(np.mean(crop_hsv[:, :, 1]))
+
+        feats = {
+            "skin": round(skin_ratio, 3),
+            "torso_skin": round(torso_skin, 3),
+            "max_block_skin": round(max_block_skin, 3),
+            "t_white": round(torso_white, 3),
+            "t_dark": round(torso_dark, 3),
+            "t_navy": round(torso_navy, 3),
+            "t_warm": round(torso_red_warm, 3),
+            "l_dark": round(lower_dark, 3),
+            "bright": round(global_bright, 3),
+            "dark": round(global_dark, 3),
+            "warm": round(warm_bg, 3),
+            "cool": round(cool_bg, 3),
+            "sat": round(sat_mean, 3),
+        }
+        box_s = f"{x0:.3f},{y0:.3f},{x1:.3f},{y1:.3f}"
+        return box_s, round(person_score, 3), feats
+    except Exception:
+        return "0.18,0.0,0.82,1.0", 0.5, {}
+
+
+def _still_outfit_matches(feats: dict, vtags: list[str], film_cues: dict[str, float]) -> list[tuple[str, float]]:
+    """严格双门控剧照/封面造型判断（彻底剔除脱衣后期剧照与纯色误猜）：
+      1. 衣着完整度门控：非泳装造型要求画面肤色占比 <= 0.36（排除已换装/大面积裸露的后期剧照）；
+      2. 必须有影片级官方造型线索，并叠加单张剧照自身的人物框内衣着与光影视觉校验；
+      3. 仅保留高置信度命中的单张剧照/封面。
+    """
+    if not film_cues:
+        return []
+    if not feats:
+        return [(k, v * 0.6) for k, v in film_cues.items() if v >= 2.5][:1]
+
+    tw = feats.get("t_white", 0.0)
+    td = feats.get("t_dark", 0.0)
+    tn = feats.get("t_navy", 0.0)
+    tr = feats.get("t_warm", 0.0)
+    ld = feats.get("l_dark", 0.0)
+    br = feats.get("bright", 0.0)
+    dk = feats.get("dark", 0.0)
+    wm = feats.get("warm", 0.0)
+    cl = feats.get("cool", 0.0)
+    sk = feats.get("skin", 0.0)
+    st = feats.get("sat", 0.0)
+
+    vis: dict[str, float] = {
+        "职场 OL": (0.85 if (td > 0.24 and tw > 0.12) else 0.0) + (0.45 if cl > 0.22 else 0.0) + (0.35 if td > 0.32 else 0.0),
+        "清纯制服": (0.95 if (tw > 0.22 and (tn > 0.08 or td > 0.16)) else 0.0) + (0.45 if br > 0.26 else 0.0),
+        "眼镜知性": (0.75 if (sk >= 0.06 and sk <= 0.32 and (tw > 0.16 or td > 0.18)) else 0.0),
+        "和服浴衣": (1.05 if (tr > 0.22 and wm > 0.38 and st > 0.28) else 0.0) + (0.35 if wm > 0.50 else 0.0),
+        "黑丝高跟": (1.10 if (ld > 0.32 and sk >= 0.06) else 0.0) + (0.45 if dk > 0.28 else 0.0),
+        "白衣护士": (1.15 if (tw > 0.36 and br > 0.30) else 0.0),
+        "女教师": (0.80 if (td > 0.20 and tw > 0.16) else 0.0) + (0.30 if br > 0.20 else 0.0),
+        "人妻居家": (0.95 if (wm > 0.42 and br > 0.16 and dk < 0.35) else 0.0),
+        "运动活力": (0.85 if ((tn > 0.18 or tw > 0.20) and st > 0.26) else 0.0),
+        "搜查特工": (1.00 if (td > 0.42 and dk > 0.34) else 0.0),
+        "女仆扮装": (0.90 if ((tr > 0.20 or (td > 0.26 and tw > 0.22)) and st > 0.30) else 0.0),
+        "泳装假日": (1.15 if (sk > 0.26 and br > 0.26) else 0.0),
+    }
+
+    matched: list[tuple[str, float]] = []
+    for prof in WARDROBE_PROFILES:
+        pname = prof["name"]
+        c_sc = film_cues.get(pname, 0.0)
+        if c_sc < 1.5:
+            continue
+        # 衣着完整度门控：除泳装外，肤色占比过高（>0.36）说明已不在着装状态，直接剔除！
+        if pname != "泳装假日" and sk > 0.36:
+            continue
+        v_sc = vis.get(pname, 0.0)
+        if c_sc >= 2.5 and v_sc >= 0.35:
+            matched.append((pname, round(c_sc * 0.8 + v_sc * 1.15, 3)))
+        elif c_sc >= 4.0 and sk <= 0.30:
+            matched.append((pname, round(c_sc * 0.65 + v_sc * 0.6, 3)))
+    matched.sort(key=lambda x: -x[1])
+    return matched[:1]
+
+
+def _film_outfit_cues(title: str, tags_str: str) -> dict[str, float]:
+    """轻量影片线索字典（仅作剧照视觉判断的交叉校准，不再单独决定归类）。"""
+    tag_lows = [t.lower() for t in _parse_json_list_str(tags_str)]
+    title_low = (title or "").lower()
+    out: dict[str, float] = {}
+    for prof in WARDROBE_PROFILES:
+        sc = 0.0
+        for kw in prof["tags"]:
+            kl = kw.lower()
+            for tl in tag_lows:
+                if tl == kl or (len(kl) >= 2 and kl in tl and len(tl) <= len(kl) + 4):
+                    sc += 2.5
+                    break
+        for kw in prof["title_kw"]:
+            if kw.lower() in title_low:
+                sc += 1.5
+                break
+        if sc > 0:
+            out[prof["name"]] = sc
+    return out
+
+
+_RE_COMPILATION = re.compile(r"BEST|総集編|ベスト|4時間|8時間|12時間|COMPLETE|BOX|オムニバス|全\d+タイトル|合集|总集篇|VR", re.I)
+
+
+def public_fetch(router, url, *, method="GET", timeout=8.0, limit=12 << 20, headers=None, transport=None):
+    """Check every hop before routing. Bound decoded response bytes, including chunked bodies."""
+    for _ in range(5):
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.username is not None or "\\" in url or not is_safe_public_url(url, fail_closed_on_dns=True)[0]:
+            raise PermissionError("只允许公开站点的图片和资料")
+        proxy = router.resolve(url, channel="scraper_proxy")[1] if router else None
+        with httpx.Client(proxy=proxy if transport is None else None, transport=transport,
+                          trust_env=False, timeout=timeout, follow_redirects=False) as client:
+            with client.stream(method, url, headers=headers) as resp:
+                if resp.has_redirect_location:
+                    url = urllib.parse.urljoin(url, resp.headers["location"])
+                    continue
+                buf = bytearray()
+                if method != "HEAD" and resp.is_success:
+                    for chunk in resp.iter_bytes():
+                        if len(buf) + len(chunk) > limit:
+                            raise ValueError("远端资源过大")
+                        buf.extend(chunk)
+                return resp.status_code, resp.headers, bytes(buf)
+    raise ValueError("重定向过多")
+
+
+def wiki_image(url):
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return any(host == domain or host.endswith("." + domain) for domain in ("wikimedia.org", "wikipedia.org"))
+
 
 _MOOD_ONLY_WORDS: dict[str, str] = {
     "暖光": "warm",
@@ -114,6 +530,11 @@ class VisionIntelligenceService:
         self._default_ml_api_key = default_ml_api_key.strip()
         self._transport = transport
         self.image_url_fn: Any = None
+        self._portrait_lock = threading.Lock()
+        self._wardrobe_lock = threading.Lock()
+        self._wardrobe_inflight = set()
+        self._wardrobe_workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="wardrobe")
+        self.actor_photos = None
         self._seed_visual_channels()
 
     def _pub_url(self, raw: str) -> str:
@@ -393,7 +814,7 @@ class VisionIntelligenceService:
                 uconn.execute(
                     "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) "
                     "VALUES(?, ?, ?, ?) "
-                    "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET attrs_json=excluded.attrs_json, updated_at=excluded.updated_at",
+                    "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET attrs_json=json_patch(still_attrs.attrs_json,excluded.attrs_json), updated_at=excluded.updated_at",
                     (canonical_key, url, json.dumps(attrs, ensure_ascii=False), now),
                 )
                 indexed += 1
@@ -537,6 +958,287 @@ class VisionIntelligenceService:
             "total": len(scored),
         }
 
+    def portrait_url(self, src: str, box: str = "", mode: str = "crop") -> str:
+        query = {"src": src, "mode": mode, "v": 1}
+        if box:
+            query["box"] = box
+        return self._pub_url("/api/user/vision/portrait?" + urllib.parse.urlencode(query))
+
+    def portrait_cache_path(self, src, box="", mode="raw"):
+        key = hashlib.md5(f"{mode}|{src}|{box}".encode()).hexdigest()
+        return self.assets_dir / "portrait_cache" / f"{key}.jpg"
+
+    def local_image_path(self, src):
+        if src.startswith("/api/user/photo/"):
+            name = src.split("?", 1)[0].removeprefix("/api/user/photo/")
+            if not name or Path(name).name != name:
+                raise PermissionError("无效的写真路径")
+            path = self.assets_dir / "photos" / name
+        else:
+            if src.startswith(("//", "\\\\")):
+                raise PermissionError("禁止访问未映射的网络路径")
+            path = self.local_resolver(src)
+        path = path.resolve()
+        photos = Path(os.environ.get("ACTOR_PHOTOS_DIR") or "/photos").resolve()
+        if path.suffix.lower() not in ALLOWED_IMAGE_EXTS or not (
+            photos in path.parents or self.local_image_allowed(path)
+        ):
+            raise PermissionError("图片不在可访问的媒体目录内")
+        return path
+
+    def image_bytes(self, src, timeout=8.0):
+        if src.startswith(("http://", "https://")):
+            headers = {"User-Agent": "Mozilla/5.0 AVera/1.0", "Referer": referer_for_url(src)}
+            if wiki_image(src):
+                headers["User-Agent"] = "AVeraMediaLibrary/1.0 (https://github.com/dogmicats/AVera; personal-library)"
+                if "/Special:FilePath/" in src and "width=" not in src:
+                    src += ("&" if "?" in src else "?") + "width=900"
+            status, _, data = public_fetch(self.proxy_router, src, timeout=timeout, headers=headers,
+                                           transport=self._transport)
+            if status != 200:
+                raise FileNotFoundError("远端图片暂不可用")
+        else:
+            with self.local_image_path(src).open("rb") as stream:
+                data = stream.read((12 << 20) + 1)
+        if len(data) > 12 << 20:
+            raise ValueError("图片过大")
+        with Image.open(io.BytesIO(data)) as img:
+            if img.width * img.height > 32_000_000:
+                raise ValueError("图片尺寸过大")
+            img.verify()
+        return data
+
+    def render_portrait(self, src, box_q="", mode="crop"):
+        if mode not in ("crop", "raw") or not src:
+            raise ValueError("请指定图片和有效的裁切方式")
+        cpath = self.portrait_cache_path(src, box_q, mode)
+        if not src.startswith(("https://", "http://")):
+            self.local_image_path(src)
+        with self._portrait_lock:
+            if cpath.is_file():
+                os.utime(cpath, None)
+                return cpath.read_bytes()
+        raw_bytes = self.image_bytes(src)
+        im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        W, H = im.size
+        if mode == "raw":
+            im.thumbnail((720, 1080), Image.Resampling.LANCZOS)
+            cropped = im
+        else:
+            if not box_q:
+                box_q, _, _ = _detect_person_and_garment(raw_bytes)
+            parts = [float(p) for p in box_q.split(",")]
+            if len(parts) != 4 or not all(0 <= p <= 1 for p in parts):
+                raise ValueError("裁切范围应在 0 到 1 之间")
+            x0, y0, x1, y1 = parts
+            if x0 >= x1 or y0 >= y1:
+                raise ValueError("裁切范围无效")
+            px0 = max(0, min(W - 2, int(round(x0 * W))))
+            py0 = max(0, min(H - 2, int(round(y0 * H))))
+            px1 = max(px0 + 2, min(W, int(round(x1 * W))))
+            py1 = max(py0 + 2, min(H, int(round(y1 * H))))
+            cropped = im.crop((px0, py0, px1, py1))
+            cropped = ImageOps.fit(cropped, (420, 630), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        cropped.save(buf, format="JPEG", quality=86, optimize=True)
+        out_bytes = buf.getvalue()
+        with self._portrait_lock:
+            try:
+                cpath.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cpath.with_suffix(".tmp")
+                tmp.write_bytes(out_bytes)
+                tmp.replace(cpath)
+                files = sorted(cpath.parent.glob("*.jpg"), key=lambda f: f.stat().st_mtime_ns)
+                for old in files[:-1500]:
+                    old.unlink(missing_ok=True)
+            except OSError:
+                pass  # Cache failure must not hide an otherwise valid portrait.
+        return out_bytes
+
+    def _analyze_actor_stills_batch(self, films, max_new=24, time_budget=12.0):
+        deadline = time.monotonic() + time_budget
+        attrs = {}
+        if not films:
+            return attrs
+        cues_by_key = {f["canonical_key"]: f["cues"] for f in films}
+        with self.db.user_db() as conn:
+            for ck, ref, raw in conn.execute(
+                f"SELECT canonical_key, still_ref, attrs_json FROM still_attrs WHERE canonical_key IN ({','.join('?' * len(films))})",
+                tuple(cues_by_key),
+            ):
+                att = json.loads(raw)
+                if att.get("crop_box") and att.get("cues", cues_by_key[ck]) == cues_by_key[ck]:
+                    attrs[ck, ref] = att
+
+        def analyze(f, raw):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            img = self.image_bytes(raw, timeout=min(3.5, remaining))
+            _, clean, mood, tags = _extract_visual_features(img)
+            box, person, feats = _detect_person_and_garment(img)
+            if not feats:
+                return None
+            names = [name for name, _ in _still_outfit_matches(feats, tags, f["cues"])]
+            return {"still_key": _still_key(f["id"], raw), "crop_box": box,
+                    "outfit_tags_json": json.dumps(names, ensure_ascii=False), "cues": f["cues"],
+                    "clean_score": clean, "mood_score": mood, "person_score": person,
+                    "skin_ratio": feats["skin"], "visual_tags": tags}
+
+        pending = {}
+        for f in films:
+            for raw, _ in f["candidates"]:
+                key = f["canonical_key"], raw
+                if key not in attrs and len(pending) < max_new:
+                    pending[self._wardrobe_workers.submit(analyze, f, raw)] = key
+        if not pending:
+            return attrs
+        done, late = wait(pending, timeout=max(0, deadline - time.monotonic()))
+        for future in late:
+            future.cancel()
+        rows = []
+        for future in done:
+            try:
+                att = future.result()
+            except (OSError, ValueError, httpx.HTTPError, Image.DecompressionBombError, SyntaxError):
+                continue
+            if att:
+                key = pending[future]
+                attrs[key] = att
+                rows.append((*key, json.dumps(att, ensure_ascii=False), utc_now_iso()))
+        if rows:
+            with self.db.user_db() as conn:
+                conn.executemany(
+                    "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(canonical_key,still_ref) DO UPDATE SET "
+                    "attrs_json=json_patch(still_attrs.attrs_json,excluded.attrs_json), updated_at=excluded.updated_at", rows)
+        return attrs
+
+    def _kick_actor_wardrobe_bg(self, aid, films):
+        with self._wardrobe_lock:
+            if aid in self._wardrobe_inflight:
+                return
+            self._wardrobe_inflight.add(aid)
+
+        def warm():
+            try:
+                self._analyze_actor_stills_batch(films, 80, 40.0)
+            finally:
+                with self._wardrobe_lock:
+                    self._wardrobe_inflight.discard(aid)
+
+        threading.Thread(target=warm, daemon=True, name=f"wd-{aid}").start()
+
+    def build_actor_wardrobe(self, actor_id: int, *, user_id: int = 1):
+        with self.db.catalog_db() as conn:
+            ar = conn.execute("SELECT canonical_name FROM actors WHERE id=?", (actor_id,)).fetchone()
+            name = ar[0] if ar else ""
+            films = [dict(row) for row in conn.execute(
+                "SELECT i.*, (SELECT count(*) FROM item_actors a WHERE a.item_id=i.id) AS cast_count "
+                "FROM catalog_items i WHERE i.id IN (SELECT item_id FROM item_actors WHERE actor_id=?) "
+                "OR EXISTS(SELECT 1 FROM json_each(i.actors_json) WHERE value=?) ORDER BY i.id DESC LIMIT 180",
+                (actor_id, name))] if name else []
+        eligible = []
+        for f in films:
+            if (_RE_COMPILATION.search(f["title"] + " " + f["tags_json"])
+                    or max(f["cast_count"], len(json.loads(f["actors_json"]))) >= 4):
+                continue
+            cues = _film_outfit_cues(f["title"], f["tags_json"])
+            if not cues:
+                continue
+            covers = (f["poster_path"], f["fanart_path"])
+            urls = [*covers, *json.loads(f["extrafanart_json"] or "[]")[:3]]
+            f["candidates"] = [(url, url in covers) for url in dict.fromkeys(u for u in urls if isinstance(u, str) and u)]
+            f["cues"] = cues
+            eligible.append(f)
+        attrs = self._analyze_actor_stills_batch(eligible, max_new=4, time_budget=0.45)
+        if any((f["canonical_key"], url) not in attrs for f in eligible for url, _ in f["candidates"]):
+            self._kick_actor_wardrobe_bg(actor_id, eligible)
+        buckets = {}
+        for f in eligible:
+            mid, cues = f["id"], f["cues"]
+            for raw_u, is_cov in f["candidates"]:
+                pub = self._pub_url(raw_u)
+                att = attrs.get((f["canonical_key"], raw_u))
+                if att and is_cov and att.get("clean_score") == 0.05 and att.get("skin_ratio", 0) <= 0.36:
+                    att = None  # Official low-detail placeholder, no reliable subject classification.
+                if att:
+                    if att.get("dup_of") or float(att.get("clean_score") or 1.0) < 0.48:
+                        continue
+                    if float(att.get("person_score") or 0.5) < 0.40:
+                        continue
+                    try:
+                        outfits_hit = json.loads(att.get("outfit_tags_json") or "[]")
+                    except Exception:
+                        outfits_hit = []
+                    # 兜底过滤：只保留有影片线索支撑且着装状态正常的图
+                    outfits_hit = [n for n in outfits_hit if cues.get(n, 0.0) >= 1.5
+                                   and (n == "泳装假日" or att.get("skin_ratio", 0) <= 0.36)]
+                    box_s = str(att.get("crop_box") or "")
+                    pscore = float(att.get("person_score") or 0.65)
+                    clean = float(att.get("clean_score") or 0.75)
+                    mood = float(att.get("mood_score") or 0.55)
+                else:
+                    # 尚未轮到后台分析时，仅允许「正式封面」走强线索占位，绝不盲塞未验剧照
+                    if not is_cov:
+                        continue
+                    outfits_hit = [k for k, v in sorted(cues.items(), key=lambda kv: -kv[1]) if v >= 3.0][:1]
+                    box_s = ""
+                    pscore = 0.65
+                    clean = 0.75
+                    mood = 0.55
+                if not outfits_hit:
+                    continue
+                # 封面和剧照统一经 /api/user/vision/portrait 做 2:3 竖版人物主体框选
+                p_url = self.portrait_url(raw_u, box_s)
+                score = pscore * 1.4 + clean * 0.6 + mood * 0.4 + (0.25 if is_cov else 0.0)
+                entry = {
+                    "still_key": (att or {}).get("still_key") or _still_key(mid, raw_u),
+                    "url": pub, "still_url": pub, "id": mid, "canonical_key": f["canonical_key"],
+                    "portrait_url": p_url,
+                    "metadata_id": mid,
+                    "number": str(f.get("number") or ""),
+                    "title": str(f.get("title") or ""),
+                    "score": round(score, 3),
+                    "is_poster": is_cov,
+                }
+                for pname in outfits_hit:
+                    buckets.setdefault(pname, []).append(entry)
+
+        outfits = []
+        for pname, slist in buckets.items():
+            if not slist:
+                continue
+            slist.sort(key=lambda x: -x["score"])
+            uniq_mids = list(dict.fromkeys([x["metadata_id"] for x in slist]))
+            outfits.append({
+                "name": pname,
+                "count": len(slist),
+                "film_count": len(uniq_mids),
+                "cover": slist[0]["portrait_url"],
+                "stills": slist[:30],
+            })
+        outfits.sort(key=lambda x: (-x["count"], -x["film_count"]))
+        shelves = []
+        photos = self.actor_photos(actor_id, name, user_id) if name and self.actor_photos else []
+        for kind, label in (("gravure", "精修写真"), ("sns", "日常 · SNS")):
+            stills = []
+            for raw, source, category, path in photos:
+                if path and category == kind:
+                    url = self.portrait_url(raw, mode="raw")
+                    stills.append({"still_key": _still_key(0, raw), "url": url, "still_url": url,
+                                   "portrait_url": self.portrait_url(raw), "metadata_id": 0,
+                                   "number": label, "title": f"{name} · {label}", "score": 0.7})
+            if len(stills) >= 2:
+                shelves.append({"name": label, "film_count": 0, "count": len(stills),
+                                "cover": stills[0]["portrait_url"], "stills": stills[:24]})
+        outfits = (shelves + outfits)[:14]
+        for item in outfits:
+            item.update(label=item["name"], items=item["stills"],
+                        preview_urls=[s["portrait_url"] for s in item["stills"][:4]])
+        return {"ok": True, "actor_id": actor_id, "actor_name": name,
+                "outfits": outfits, "items": outfits, "wardrobe": outfits}
+
     def actor_universe(self, actor_name: str) -> dict[str, Any]:
         """Living Actor Universe: career span, co-stars graph, and Wardrobe Showcase (hides <2-item groups)."""
         with self.db.catalog_db() as cconn:
@@ -554,8 +1256,6 @@ class VisionIntelligenceService:
 
         costars: dict[str, int] = {}
         years: list[int] = []
-        wardrobe_buckets: dict[str, list[dict[str, Any]]] = {name: [] for name, _ in WARDROBE_GROUPS}
-
         film_cards = []
         for f in films:
             actors = json.loads(f["actors_json"] or "[]")
@@ -567,16 +1267,6 @@ class VisionIntelligenceService:
             for a in actors:
                 if a != canon:
                     costars[a] = costars.get(a, 0) + 1
-            hay = norm_query(f"{f['title']} {' '.join(tags)}")
-            for w_name, kws in WARDROBE_GROUPS:
-                if any(norm_query(k) in hay for k in kws):
-                    wardrobe_buckets[w_name].append({
-                        "id": int(f["id"]),
-                        "number": str(f["number"] or f["canonical_key"]),
-                        "canonical_key": f["canonical_key"],
-                        "title": f["title"],
-                        "still_url": self._pub_url((stills[0] if stills else "") or f["fanart_path"] or f["poster_path"] or ""),
-                    })
             film_cards.append({
                 "id": int(f["id"]),
                 "canonical_key": f["canonical_key"],
@@ -587,14 +1277,8 @@ class VisionIntelligenceService:
                 "still_count": len(stills),
             })
 
-        # DESIGN_AI_EXPERIENCE.md §5.2: hide wardrobe groups with fewer than 2 items
-        wardrobe = []
-        for name, items in wardrobe_buckets.items():
-            if len(items) < 2:
-                continue
-            previews = list(dict.fromkeys(i["still_url"] for i in items if i["still_url"]))[:4]
-            wardrobe.append({"label": name, "count": len(items), "items": items[:8],
-                             "cover": previews[0] if previews else "", "preview_urls": previews})
+        wardrobe = self.build_actor_wardrobe(int(arow["id"]))["outfits"] if arow else []
+        wardrobe = [item for item in wardrobe if item["count"] >= 2]
         top_costars = [
             {"name": k, "shared_films": v}
             for k, v in sorted(costars.items(), key=lambda x: -x[1])[:8]

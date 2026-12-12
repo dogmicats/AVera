@@ -3,6 +3,8 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
+  BadgeCheck,
+  Search,
   ExternalLink,
   Heart,
   Image as ImageIcon,
@@ -14,6 +16,8 @@ import {
 import { transport } from '@/adapters/transport';
 import { fetchActorStillsV1 } from '@/api/averaV1';
 import {
+  autoFetchActorGallery,
+  bindActorSns,
   fetchActorCoActors,
   fetchActorGallery,
   updateActorGallery,
@@ -34,6 +38,118 @@ import {
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
+
+import type { ActorDetail, MediaItem } from '@/types/amane';
+import { GalleryDialog } from '@/components/overlays/GalleryDialog';
+
+function ActorSocials({ id, links }: { id: number; links: NonNullable<ActorDetail['sns']> }) {
+  const { pushToast, authUser } = useApp();
+  const canBind = authUser?.role === 'admin' || authUser?.can_edit_meta === true;
+  const qc = useQueryClient();
+  const [editing, setEditing] = useState(false);
+  const [url, setUrl] = useState('');
+  const bind = useMutation({
+    mutationFn: () => bindActorSns(id, url),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ['actor-sns', id] });
+      setEditing(false);
+      setUrl('');
+      pushToast('官号已绑定', 'accent');
+    },
+    onError: err => pushToast(/[\u4e00-\u9fff]/.test(err.message) ? err.message : '官号未保存，请检查账号权限及服务版本', 'danger'),
+  });
+  return <>
+    {links.filter(s => /^https?:\/\//i.test(s.url)).map(s => {
+      const platform = s.platform?.toLowerCase();
+      const label = ['twitter', 'x', 'x / twitter'].includes(platform) ? 'X / Twitter'
+        : platform === 'instagram' ? 'Instagram' : ['minnano', 'wiki', 'wikipedia'].includes(platform) ? '公式百科'
+        : s.label || s.platform || '主页';
+      const handle = s.handle?.replace(/^@/, '') || s.url.split(/[?#]/)[0].split('/')[3];
+      return (
+        <a key={s.url} href={s.url} target="_blank" rel="noopener noreferrer"
+          className="glass-capsule inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs max-w-full">
+          {s.verified === 0 && <Search className="size-3" />}
+          <span>{label}</span>
+          {s.verified === 1 ? <span className="inline-flex items-center gap-1 text-[var(--ink)] font-semibold">
+            {handle && ['twitter', 'x', 'instagram', 'x / twitter'].includes(platform) && `@${handle}`}<BadgeCheck className="size-3.5" aria-label="已核验" />
+          </span> : s.verified !== 0 && <ExternalLink className="size-3 opacity-75" />}
+        </a>
+      );
+    })}
+    {canBind && <GlassCapsule size="sm" aria-expanded={editing} active={editing} disabled={bind.isPending || transport.isDemoMode()}
+      onClick={() => setEditing(!editing)}>{editing ? '取消绑定' : '+ 绑定官号'}</GlassCapsule>}
+    {canBind && editing && <form className="flex w-full gap-2" onSubmit={e => {
+      e.preventDefault();
+      if (!bind.isPending) bind.mutate();
+    }}>
+      <input autoFocus required type="url" aria-label="官号主页链接" placeholder="粘贴已核实的 X 或 Instagram 主页链接"
+        className="min-w-0 flex-1 px-3 py-2 text-sm rounded-xl border border-[var(--stroke)] bg-white/5"
+        disabled={bind.isPending} value={url} onChange={e => setUrl(e.target.value)} />
+      <GlassCapsule type="submit" size="sm" disabled={bind.isPending || !url.trim()}>{bind.isPending ? '保存中…' : '确认绑定'}</GlassCapsule>
+    </form>}
+  </>;
+}
+
+function OutfitAlbum({ outfit, actor, media, onClose }: {
+  outfit: Awaited<ReturnType<typeof fetchActorWardrobe>>[number];
+  actor: ActorDetail;
+  media: MediaItem[];
+  onClose: () => void;
+}) {
+  const navigate = useNavigate();
+  const { openLightbox } = useApp();
+  const [filmsOnly, setFilmsOnly] = useState(false);
+  const films = new Map<number, MediaItem>();
+  for (const st of outfit.stills) {
+    if (st.metadata_id <= 0 || films.has(st.metadata_id)) continue;
+    const film = media.find(m => m.id === st.metadata_id);
+    films.set(st.metadata_id, {
+      ...film, id: st.metadata_id, number: st.number || film?.number || '', title: st.title || film?.title || '',
+      // st.score 是剧照构图评分，不能用作作品评分。
+      poster: film?.poster || film?.urls?.poster || st.portrait_url || st.url,
+    });
+  }
+  const list = [...films.values()];
+  const title = `${actor.name} · ${outfit.name}`;
+  const grid = 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3';
+  return (
+    <GalleryDialog title={title} onClose={onClose} tools={
+      <div className="flex gap-1 rounded-full bg-black/30 p-1">
+        <GlassCapsule size="sm" active={!filmsOnly} onClick={() => setFilmsOnly(false)}>剧照</GlassCapsule>
+        {outfit.film_count > 0 && <GlassCapsule size="sm" active={filmsOnly} onClick={() => setFilmsOnly(true)}>对应作品</GlassCapsule>}
+      </div>
+    }>
+      {filmsOnly ? <>
+        <GlassCapsule className="mb-4" onClick={() => navigate(
+          `/library?facetKind=actor&facetName=${encodeURIComponent(actor.name)}&tag=${encodeURIComponent(outfit.name)}`,
+          { state: { returnTo: `/actors/${actor.id}`, returnLabel: `返回 ${actor.name}` } },
+        )}>在片库筛选该造型作品</GlassCapsule>
+        <div className={grid}>{list.map(item => <PosterCard key={item.id} item={item} list={list} />)}</div>
+      </> : <div className={grid}>
+        {outfit.stills.map((st, i) => {
+          const image = st.portrait_url || st.url;
+          return (
+            <button key={st.still_key || i} className="group text-left cursor-pointer" onClick={() => {
+              if (st.metadata_id > 0) navigate(`/item/${st.metadata_id}`);
+              else openLightbox(outfit.stills.map(s => ({ url: s.url || s.portrait_url || '', title: s.number || title })), i);
+            }}>
+              <span className="block aspect-[2/3] overflow-hidden rounded-xl bg-[var(--soft)]">
+                {image && <img loading="lazy" src={transport.resolveMediaUrl(image)} alt={st.title || title}
+                  className="size-full object-cover object-top transition-transform group-hover:scale-105"
+                  onError={e => {
+                    if (st.url && e.currentTarget.getAttribute('src') !== transport.resolveMediaUrl(st.url)) {
+                      e.currentTarget.src = transport.resolveMediaUrl(st.url);
+                    } else e.currentTarget.hidden = true;
+                  }} />}
+              </span>
+              <span className="block mt-1 text-xs text-[var(--ink)] truncate">{st.number || st.title}</span>
+            </button>
+          );
+        })}
+      </div>}
+    </GalleryDialog>
+  );
+}
 
 function ActorOverview({ text }: { text: string }) {
   const ref = React.useRef<HTMLParagraphElement>(null);
@@ -68,12 +184,23 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
     queryKey: ['actor-gallery', id],
     queryFn: () => fetchActorGallery(id),
   });
+  const refresh = () => {
+    setBroken(new Set());
+    return Promise.all(['actor-gallery', 'actor', 'actor-wardrobe'].map(key => qc.invalidateQueries({ queryKey: [key, id] })));
+  };
+  const autoFetch = useMutation({
+    mutationFn: () => autoFetchActorGallery(id),
+    onSuccess: async ({ added, note }) => {
+      await refresh();
+      pushToast(added > 0 ? `已下载补齐 ${added} 张高清写真到本地` : note || '暂无新写真', added > 0 ? 'accent' : 'info');
+    },
+    onError: () => pushToast('补图失败，请检查服务连接和写真来源后重试', 'danger'),
+  });
   const edit = useMutation({
     mutationFn: (change: Parameters<typeof updateActorGallery>[1]) => updateActorGallery(id, change),
     onSuccess: async (_, change) => {
       if ('add' in change) { setAdding(false); setLink(''); }
-      setBroken(new Set());
-      await Promise.all(['actor-gallery', 'actor'].map(key => qc.invalidateQueries({ queryKey: [key, id] })));
+      await refresh();
       pushToast('写真画廊已更新', 'accent');
     },
     onError: (err) => pushToast(err.message || '写真更新失败，请检查图片和操作权限', 'danger'),
@@ -81,7 +208,7 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
   const visible = data.filter(p => p.url && !broken.has(p.url));
   const photos: GalleryPhoto[] = visible.length ? visible : (avatars || [])
     .filter(url => url && !broken.has(url)).map(url => ({ url }));
-  const busy = edit.isPending || transport.isDemoMode();
+  const busy = edit.isPending || autoFetch.isPending || transport.isDemoMode();
   return (
     <section className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -93,10 +220,14 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
               e.target.value = '';
               if (upload) edit.mutate({ upload });
             }} />
+          <GlassCapsule size="sm" disabled={busy} onClick={() => autoFetch.mutate()}>
+            <RefreshCw className={`size-3.5 ${autoFetch.isPending ? 'animate-spin' : ''}`} />
+            {autoFetch.isPending ? '正在找图…' : '自动补图（gfriends）'}
+          </GlassCapsule>
           <GlassCapsule size="sm" disabled={busy} onClick={() => input.current?.click()}>
             <ImageIcon className="w-3.5 h-3.5" /> 上传本地写真
           </GlassCapsule>
-          <GlassCapsule size="sm" active={adding} disabled={busy} onClick={() => setAdding(!adding)}>添加图片链接</GlassCapsule>
+          <GlassCapsule size="sm" active={adding} disabled={busy} onClick={() => setAdding(!adding)}>添加链接</GlassCapsule>
         </div>
       </div>
       {isError && <GlassCapsule size="sm" onClick={() => void refetch()}>写真加载失败，点击重试</GlassCapsule>}
@@ -120,7 +251,7 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
                   className="w-full h-full object-cover object-top transition-transform group-hover:scale-105"
                   onError={() => setBroken(prev => new Set(prev).add(p.url))} />
               </button>
-              {['gallery', 'user', 'upload', 'manual', 'link'].includes(p.source || '') && (
+              {p.source === 'gallery' && (
                 <button aria-label="删除写真" disabled={busy}
                   onClick={() => { if (window.confirm('从写真画廊移除这张图片？')) edit.mutate({ remove: p.raw_url || p.url }); }}
                   className="absolute top-2 right-2 rounded-full bg-black/70 p-2 cursor-pointer md:opacity-0 group-hover:opacity-100 focus:opacity-100">
@@ -142,6 +273,7 @@ export const ActorDetailPage: React.FC = () => {
   const qc = useQueryClient();
   const { pushToast, openLightbox } = useApp();
   const [outfit, setOutfit] = useState('');
+  React.useEffect(() => setOutfit(''), [actorId]);
   const [stillsSeed, setStillsSeed] = useState(0);
 
   const { data: actor, isLoading } = useQuery({
@@ -156,13 +288,13 @@ export const ActorDetailPage: React.FC = () => {
     enabled: actorId > 0,
   });
 
-  const { data: wardrobe = [] } = useQuery({
+  const { data: wardrobe = [], isError: wardrobeError, refetch: reloadWardrobe } = useQuery({
     queryKey: ['actor-wardrobe', actorId],
     queryFn: () => fetchActorWardrobe(actorId),
     enabled: actorId > 0,
   });
 
-  const { data: sns = [] } = useQuery({
+  const { data: sns = [], isError: snsError, refetch: reloadSns } = useQuery({
     queryKey: ['actor-sns', actorId],
     queryFn: () => fetchActorSns(actorId),
     enabled: actorId > 0,
@@ -231,7 +363,7 @@ export const ActorDetailPage: React.FC = () => {
           ) : null}
         </div>
 
-        <div className="flex-1 min-w-0 space-y-2.5">
+        <div className="w-full flex-1 min-w-0 space-y-2.5">
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-2xl md:text-3xl font-bold text-white">{actor?.name}</h1>
             {actor?.aliases && actor.aliases.length > 0 ? (
@@ -291,67 +423,36 @@ export const ActorDetailPage: React.FC = () => {
               <Radar className="w-3.5 h-3.5 text-[var(--ink)]" />
               {actor?.radar_followed ? '已雷达追更' : '雷达追更'}
             </GlassCapsule>
-            {(sns.length ? sns : actor.sns || []).filter(s => /^https?:\/\//i.test(s.url)).map((s) => (
-              <a
-                key={`${s.platform}-${s.url}`}
-                href={s.url}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs glass-capsule"
-              >
-                <span>{s.label || s.platform}</span>
-                <ExternalLink className="w-3 h-3 opacity-75" />
-              </a>
-            ))}
+            <ActorSocials key={actorId} id={actorId} links={sns.length ? sns : actor.sns || []} />
+            {snsError && <GlassCapsule size="sm" onClick={() => void reloadSns()}>官号加载失败，重试</GlassCapsule>}
           </div>
         </div>
       </div>
 
       <ActorGallery key={actorId} id={actorId} name={actor.name} avatars={actor.avatars} />
 
+      {wardrobeError && <GlassCapsule onClick={() => void reloadWardrobe()}>人设衣橱加载失败，点击重试</GlassCapsule>}
       {wardrobe.length > 0 && (
         <section>
-          <SectionHeader title="人设衣橱" />
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
-            {wardrobe.map(w => {
-              const cover = w.cover || w.preview_urls?.[0] || w.items?.[0]?.still_url || w.sample_url
-                || w.items?.find(it => it.still_url)?.still_url;
-              return (
-                <button key={w.name} aria-expanded={selected === w} onClick={() => setOutfit(selected === w ? '' : w.name)}
-                  className={`aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] relative group cursor-pointer bg-[var(--soft)] ${selected === w ? 'ring-2 ring-[var(--accent)]' : ''}`}>
-                  <Shirt className="absolute top-1/3 left-1/2 -translate-x-1/2 text-[var(--ink)]" />
-                  {cover && <img loading="lazy" alt="" src={transport.resolveMediaUrl(cover)}
-                    onError={e => { e.currentTarget.hidden = true; }}
-                    className="relative object-cover w-full h-full transition-transform group-hover:scale-105" />}
-                  <span className="absolute inset-x-0 bottom-0 flex gap-2 items-end justify-between bg-gradient-to-t from-black/90 to-transparent p-3 pt-10 text-white text-sm">
-                    <strong className="truncate">{w.name}</strong><span className="shrink-0 text-xs">{w.count} 部</span>
+          <SectionHeader title="人设衣橱" badge={`${wardrobe.length} 种造型`} />
+          <div className="flex gap-3 overflow-x-auto pb-3">
+            {wardrobe.map(o => (
+              <button key={o.name} aria-haspopup="dialog" onClick={() => setOutfit(o.name)}
+                className="w-[132px] sm:w-[144px] aspect-[2/3] rounded-2xl overflow-hidden border border-white/15 relative group cursor-pointer shrink-0 shadow-lg bg-[var(--soft)] text-left">
+                <Shirt className="absolute top-1/3 left-1/2 -translate-x-1/2 text-[var(--ink)]" />
+                {o.cover && <img loading="lazy" alt="" src={transport.resolveMediaUrl(o.cover)}
+                  onError={e => { e.currentTarget.hidden = true; }}
+                  className="relative object-cover object-top size-full transition-transform duration-300 group-hover:scale-105" />}
+                <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#0B0B0F]/92 via-[#0B0B0F]/35 to-transparent px-3 pb-3 pt-12">
+                  <strong className="block truncate text-white text-sm">{o.name}</strong>
+                  <span className="block mt-0.5 text-xs font-semibold text-[var(--ink)]">
+                    {o.film_count > 0 ? `${o.film_count} 部作品` : `${o.count} 张写真`}
                   </span>
-                </button>
-              );
-            })}
+                </span>
+              </button>
+            ))}
           </div>
-          {selected && (
-            <div className="glass-card mt-4 p-4 space-y-3">
-              <div className="flex gap-3 overflow-x-auto">
-                {selected.items?.filter(it => it.id > 0).map(it => {
-                  const film = media.find(m => m.id === it.id);
-                  const url = it.still_url || it.poster || film?.fanart || film?.poster;
-                  return (
-                    <button key={it.id} onClick={() => navigate(`/item/${it.id}`)}
-                      className="w-44 shrink-0 text-left text-xs space-y-2 cursor-pointer hover:text-[var(--ink)]">
-                      {url && <img loading="lazy" alt="" src={transport.resolveMediaUrl(url)}
-                        className="w-full aspect-video rounded-xl object-cover" onError={e => { e.currentTarget.hidden = true; }} />}
-                      <span className="block truncate">{it.number || it.title || film?.title || '查看影片'}</span>
-                    </button>
-                  );
-                })}
-              </div>
-              <GlassCapsule size="sm" onClick={() => navigate(
-                `/library?facetKind=actor&facetName=${encodeURIComponent(actor.name)}&tag=${encodeURIComponent(selected.name)}`,
-                { state: { returnTo: `/actors/${actorId}`, returnLabel: `返回 ${actor.name}` } },
-              )}>在片库中查看全部「{selected.name}」作品</GlassCapsule>
-            </div>
-          )}
+          {selected && <OutfitAlbum key={actorId} actor={actor} outfit={selected} media={media} onClose={() => setOutfit('')} />}
         </section>
       )}
 

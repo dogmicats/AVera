@@ -6,6 +6,12 @@ import datetime as dt
 import hashlib
 import json
 import random
+import threading
+import time
+import urllib.parse
+
+import httpx
+from server.ai.vision import public_fetch
 import re
 from collections import Counter
 from typing import Any
@@ -47,6 +53,76 @@ _KNOWN_FORMER_NAMES: list[tuple[str, ...]] = [
 ]
 
 
+_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
+
+def _norm_number(num: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9\-]", "", str(num or "").upper()).strip("-")
+    m = re.match(r"^([A-Z]{2,8})[-]?(\d{2,5})$", s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    return s
+
+
+def _parse_js_date(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})", s)
+    if m:
+        return m.group(1)
+    # e.g. "Fri Dec 25 2026 09:00:00 GMT+0900 (Japan Standard Time)"
+    try:
+        parts = s.split()
+        if len(parts) >= 4:
+            parsed_date = dt.datetime.strptime(" ".join(parts[:4]), "%a %b %d %Y")
+            return parsed_date.strftime("%Y-%m-%d")
+    except Exception:
+        pass
+    return ""
+
+
+# ---- 多源抓取器：AVBase / JavDB / JavBus / r18.dev --------------------------
+
+_JAVDB_RESERVED = {"censored", "uncensored", "western", "fc2", "ranking", "list", "search", "actors", "makers", "series"}
+
+
+def _radar_defaults():
+    return {
+        "avbase_base": "https://www.avbase.net",
+        "javdb_mirrors": ["https://javdb.com"],
+        "javbus_mirrors": ["https://www.javbus.com"],
+        "r18dev_base": "https://r18.dev",
+        "noise_prefixes": ["OFJE", "MIZD", "IDBD", "PBD", "ATFB", "JUSD", "SIVR", "DSVR", "SAVR"],
+        "noise_tags": ["ベスト・総集編", "4時間以上作品", "オムニバス", "VR専用", "総集編", "ベスト"],
+        "noise_title_regex": r"(BEST|総集編|ベスト|4時間|8時間|12時間|COMPLETE|BOX|\bVR\b|【VR】)",
+    }
+
+
+def detect_noise(number: str, title: str, runtime: int = 0,
+                 tags: list[str] | None = None, cast_count: int = 1) -> str:
+    mf = _radar_defaults()
+    norm = _norm_number(number)
+    prefix = norm.split("-")[0] if "-" in norm else norm
+    for p in mf.get("noise_prefixes") or []:
+        pu = str(p).upper()
+        if prefix == pu or norm.startswith(pu):
+            return f"合集/VR厂牌前缀({pu})"
+    t_set = {str(x).strip() for x in (tags or []) if x}
+    for nt in mf.get("noise_tags") or []:
+        if nt in t_set:
+            return f"原站标签({nt})"
+    rx = str(mf.get("noise_title_regex") or "")
+    if rx and title:
+        m = re.search(rx, title, re.IGNORECASE)
+        if m:
+            return f"标题合集词({m.group(0)})"
+    if runtime and runtime > 180:
+        return f"超长片长({runtime}分钟)"
+    if cast_count >= 4 and "単体作品" not in t_set:
+        return f"多人拼盘({cast_count}人)"
+    return ""
+
+
 class SearchAndCurateService:
     def __init__(
         self,
@@ -61,6 +137,22 @@ class SearchAndCurateService:
         self.rules = rules
         self.image_url_fn: Any = None
         self.creator_enrichment: Any = None
+        self.proxy_router = vision.proxy_router
+        self._sync_lock = threading.Lock()
+        self._sync_queue = []
+        self._sync_user = 0
+        self._SYNC_STATE: dict = {
+            "running": False,
+            "current_actor": "",
+            "done": 0,
+            "total": 0,
+            "fetched_total": 0,
+            "failed_actors": 0,
+            "last_finished_at": "",
+            "last_status": "idle",      # idle | running | ok | error
+            "last_message": "",
+            "last_error": "",
+        }
 
     def _pub_url(self, raw: str) -> str:
         s = (raw or "").strip()
@@ -889,6 +981,364 @@ class SearchAndCurateService:
     # 4. Multi-Source Actor Radar with Multi-Factor Compilation Denoising
     # ------------------------------------------------------------------
 
+    def _manifest(self):
+        config = self.mirrors.get_pools() if getattr(self, "mirrors", None) else {}
+        mf = _radar_defaults()
+        for sid in ("javdb", "javbus"):
+            bases = config.get("pools", {}).get(sid) or mf[sid + "_mirrors"]
+            active = config.get("active", {}).get(sid)
+            mf[sid + "_mirrors"] = list(dict.fromkeys(b for b in (active, *bases) if b))
+        return mf
+
+    def _http_fetch(self, url, headers=None, timeout=12):
+        hdrs = {"User-Agent": _UA, "Accept-Language": "ja,zh-CN;q=0.9,en;q=0.8", **(headers or {})}
+        try:
+            status, _, data = public_fetch(self.proxy_router, url, timeout=timeout, headers=hdrs)
+            return status, data.decode("utf-8", errors="replace")
+        except (OSError, ValueError, httpx.HTTPError):
+            return 0, ""
+
+    def _actor_source_hints(self, aid, name):
+        with self.db.catalog_db() as conn:
+            actor = conn.execute("SELECT external_ids_json FROM actors WHERE id=?", (aid,)).fetchone()
+        ids = json.loads(actor[0] or "{}") if actor else {}
+        if not isinstance(ids, dict):
+            ids = {}
+        with self.db.user_db() as conn:
+            for key, val in conn.execute(
+                "SELECT coalesce(provider,source),coalesce(ext_id,source_id) FROM actor_source_ids "
+                "WHERE actor_id=? OR actor_key IN (?,?) ORDER BY actor_id IS NOT NULL", (aid, str(aid), name)):
+                ids[key] = val
+        hints = {}
+        for key in ("javdb", "javbus"):
+            val = str(ids.get(key) or ids.get(key + "_id") or "").strip().strip("/").split("/")[-1]
+            if re.fullmatch("[A-Za-z0-9]+", val) and val.lower() not in _JAVDB_RESERVED:
+                hints[key + "_id"] = val
+        url = str(ids.get("avbase_url") or ids.get("avbase") or "")
+        if url.startswith("https://www.avbase.net/talents/"):
+            hints["avbase_url"] = url
+        return hints
+
+    def _save_provider_id(self, aid, provider, ext_id):
+        if aid:
+            with self.db.user_db() as conn:
+                conn.execute("INSERT INTO actor_source_ids(actor_id,provider,ext_id,updated_at) VALUES(?,?,?,?) "
+                             "ON CONFLICT(actor_id,provider) DO UPDATE SET ext_id=excluded.ext_id,updated_at=excluded.updated_at",
+                             (aid, provider, ext_id, utc_now_iso()))
+
+    def _provider_ok(self, provider: str) -> bool:
+        try:
+            with self.db.user_db() as conn:
+                r = conn.execute("SELECT cooldown_until FROM radar_provider_health WHERE provider=?", (provider,)).fetchone()
+                if r and float(r["cooldown_until"] or 0) > time.time():
+                    return False
+        except Exception:
+            pass
+        return True
+
+
+    def _provider_mark(self, provider: str, ok: bool, err: str = "") -> None:
+        now = time.time()
+        iso = utc_now_iso()
+        try:
+            with self.db.user_db() as conn:
+                r = conn.execute("SELECT fail_count FROM radar_provider_health WHERE provider=?", (provider,)).fetchone()
+                fails = int(r["fail_count"] or 0) if r else 0
+                if ok:
+                    conn.execute(
+                        "INSERT INTO radar_provider_health(provider, fail_count, cooldown_until, last_error, updated_at) "
+                        "VALUES(?, 0, 0, '', ?) "
+                        "ON CONFLICT(provider) DO UPDATE SET fail_count=0, cooldown_until=0, last_error='', updated_at=excluded.updated_at",
+                        (provider, iso),
+                    )
+                else:
+                    fails += 1
+                    cooldown = 0.0
+                    if fails >= 2:
+                        # 15m -> 1h -> 4h
+                        step = min(fails - 2, 2)
+                        cooldown = now + (900, 3600, 14400)[step]
+                    conn.execute(
+                        "INSERT INTO radar_provider_health(provider, fail_count, cooldown_until, last_error, updated_at) "
+                        "VALUES(?, ?, ?, ?, ?) "
+                        "ON CONFLICT(provider) DO UPDATE SET fail_count=excluded.fail_count, cooldown_until=excluded.cooldown_until, "
+                        "last_error=excluded.last_error, updated_at=excluded.updated_at",
+                        (provider, fails, cooldown, err[:160], iso),
+                    )
+                conn.commit()
+        except Exception:
+            pass
+
+
+    def _fetch_avbase_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 10) -> tuple[list[dict], str]:
+        """首选源：avbase.net 演员页 __NEXT_DATA__ 结构化 JSON（支持增量 1 页与全量多页）。"""
+        if not self._provider_ok("avbase"):
+            return [], "AVBase 处于失败冷却期"
+        mf = self._manifest()
+        base = str(mf.get("avbase_base") or "https://www.avbase.net").rstrip("/")
+        urls = []
+        if hints.get("avbase_url"):
+            urls.append(hints["avbase_url"].split("?")[0].rstrip("/"))
+        by_name = f"{base}/talents/{urllib.parse.quote(actor_name)}"
+        if by_name not in urls:
+            urls.append(by_name)
+
+        last_err = ""
+        max_pages = max(1, min(int(max_pages), 10))
+        for base_u in urls:
+            items: list[dict] = []
+            seen: set[str] = set()
+            total_reported = 0
+            for page in range(1, max_pages + 1):
+                u = base_u if page == 1 else f"{base_u}?page={page}"
+                if page > 1:
+                    est_pages = min(max_pages, max(page, (total_reported + 29) // 30)) if total_reported > 0 else max_pages
+                    self._SYNC_STATE["last_message"] = f"正在深度扫描「{actor_name}」完整履历（第 {page}/{est_pages} 页）…"
+                code, html = self._http_fetch(u, timeout=15)
+                if code != 200 or not html:
+                    if page == 1:
+                        last_err = f"AVBase 请求失败(HTTP {code or '超时'})"
+                    break
+                m_next = re.search(r'<script[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+                if not m_next:
+                    if page == 1:
+                        last_err = "AVBase 页面结构变化（无 __NEXT_DATA__）"
+                    break
+                try:
+                    nd = json.loads(m_next.group(1))
+                    pp = (nd.get("props") or {}).get("pageProps") or {}
+                    works = pp.get("works") or []
+                    if page == 1:
+                        total_reported = int(pp.get("total") or 0)
+                except Exception as exc:
+                    if page == 1:
+                        last_err = f"AVBase JSON 解析失败({str(exc)[:60]})"
+                    break
+                if not works:
+                    break
+                page_new = 0
+                for w in works:
+                    if not isinstance(w, dict):
+                        continue
+                    num = _norm_number(w.get("work_id") or "")
+                    if not num or num in seen:
+                        continue
+                    seen.add(num)
+                    page_new += 1
+                    prods = [p for p in (w.get("products") or []) if isinstance(p, dict)]
+                    p0 = {**w, **(prods[0] if prods else {})}
+                    rdate = _parse_js_date(w.get("min_date") or p0.get("date") or "")
+                    title = str(w.get("title") or p0.get("title") or "").strip()
+                    cover = str(p0.get("image_url") or p0.get("thumbnail_url") or "").strip()
+                    stills: list[str] = []
+                    for s in (p0.get("sample_image_urls") or [])[:8]:
+                        if isinstance(s, dict):
+                            su = str(s.get("l") or s.get("s") or "").strip()
+                            if su:
+                                stills.append(su)
+                        elif isinstance(s, str) and s:
+                            stills.append(s)
+                    runtime = 0
+                    iteminfo = p0.get("iteminfo") or p0
+                    if isinstance(iteminfo, dict) and iteminfo.get("volume"):
+                        m_vol = re.search(r"\d+", str(iteminfo.get("volume")))
+                        if m_vol:
+                            runtime = int(m_vol.group(0))
+                    tags = [str(g.get("name") or "") for g in (p0.get("genres") or []) if isinstance(g, dict) and g.get("name")]
+                    casts = p0.get("casts") or []
+                    cast_cnt = len(casts) if isinstance(casts, list) and len(casts) > 0 else 1
+                    items.append({
+                        "number": num, "title": title, "release_date": rdate,
+                        "cover": cover, "stills": stills, "runtime": runtime,
+                        "tags": tags, "cast_count": cast_cnt, "source": "avbase",
+                    })
+                # 本页全部重复或已达官网标注总数，提前结束分页
+                if page_new == 0 or (total_reported > 0 and len(seen) >= total_reported):
+                    break
+            if items:
+                self._provider_mark("avbase", True)
+                return items, ""
+            if not last_err:
+                last_err = "AVBase 未收录该演员作品"
+        err_msg = last_err or "AVBase 不可达"
+        self._provider_mark("avbase", False, err_msg)
+        return [], err_msg
+
+
+    def _fetch_javdb_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 4) -> tuple[list[dict], str]:
+        if not self._provider_ok("javdb"):
+            return [], "JavDB 处于失败冷却期"
+        mf = self._manifest()
+        mirrors = mf.get("javdb_mirrors") or ["https://javdb.com"]
+        ext_id = hints.get("javdb_id", "")
+        last_err = ""
+        if ext_id.lower() in _JAVDB_RESERVED:
+            ext_id = ""
+
+        for base in mirrors:
+            base = base.rstrip("/")
+            if not ext_id:
+                code, html = self._http_fetch(f"{base}/search?q={urllib.parse.quote(actor_name)}&f=actor")
+                if code != 200 or not html:
+                    last_err = f"JavDB 搜索失败(HTTP {code or '超时'})"
+                    continue
+                if "登入 | JavDB" in html or 'action="/users/sign_in"' in html:
+                    last_err = "JavDB 搜索触发登录限制（但已关联 ID 的演员可直连）"
+                    continue
+                # 仅从演员搜索结果卡片提取，跳过导航栏 /actors/censored 等保留路径
+                found_id = ""
+                for cand in re.findall(r'href="/actors/([A-Za-z0-9]+)"', html):
+                    if cand.lower() not in _JAVDB_RESERVED:
+                        found_id = cand
+                        break
+                if found_id:
+                    ext_id = found_id
+                    self._save_provider_id(actor_id, "javdb", ext_id)
+                else:
+                    last_err = "JavDB 未检索到该演员"
+            if not ext_id:
+                continue
+            # 注意：不能带 ?t=d 参数，JavDB 对带筛选参数的演员页会强制重定向到 /login；支持多页抓取
+            items: list[dict] = []
+            seen_jdb: set[str] = set()
+            for page in range(1, max(1, min(int(max_pages), 4)) + 1):
+                pu = f"{base}/actors/{ext_id}" if page == 1 else f"{base}/actors/{ext_id}?page={page}"
+                code, html = self._http_fetch(pu)
+                if code != 200 or not html:
+                    if page == 1:
+                        last_err = f"JavDB 演员页异常(HTTP {code or '超时'})"
+                    break
+                if "登入 | JavDB" in html or "movie-list" not in html:
+                    if page == 1:
+                        last_err = "JavDB 演员页触发登录限制或无作品列表"
+                    break
+                blocks = re.split(r'<div class="item">', html)[1:45]
+                if not blocks:
+                    break
+                page_new = 0
+                for blk in blocks:
+                    m_num = re.search(r'<strong>([^<]+)</strong>', blk)
+                    if not m_num:
+                        continue
+                    num = _norm_number(m_num.group(1))
+                    if not num or num in seen_jdb:
+                        continue
+                    seen_jdb.add(num)
+                    page_new += 1
+                    m_title = re.search(r'title="([^"]+)"', blk)
+                    title = (m_title.group(1) if m_title else "").strip()
+                    m_date = re.search(r'(\d{4}-\d{2}-\d{2})', blk)
+                    rdate = m_date.group(1) if m_date else ""
+                    m_img = re.search(r'<img[^>]+src="([^"]+)"', blk)
+                    cover = urllib.parse.urljoin(base, m_img.group(1)) if m_img else ""
+                    items.append({
+                        "number": num, "title": title, "release_date": rdate,
+                        "cover": cover, "runtime": 0, "tags": [], "cast_count": 1, "source": "javdb",
+                    })
+                if page_new == 0:
+                    break
+            if items:
+                self._provider_mark("javdb", True)
+                return items, ""
+        err_msg = last_err or "JavDB 节点均不可达"
+        self._provider_mark("javdb", False, err_msg)
+        return [], err_msg
+
+
+    def _fetch_javbus_actor(self, actor_id: int, actor_name: str, local_nums: set[str]) -> tuple[list[dict], str]:
+        if not self._provider_ok("javbus"):
+            return [], "JavBus 处于失败冷却期"
+        mf = self._manifest()
+        mirrors = mf.get("javbus_mirrors") or ["https://www.javbus.com"]
+        ext_id = self._actor_source_hints(actor_id, actor_name).get("javbus_id", "")
+        last_err = ""
+        for base in mirrors:
+            base = base.rstrip("/")
+            if not ext_id:
+                code, html = self._http_fetch(f"{base}/searchstar/{urllib.parse.quote(actor_name)}")
+                if code != 200 or not html:
+                    last_err = f"JavBus 搜索失败(HTTP {code or '超时'})"
+                    continue
+                if "driver-verify" in html or "Age Verification" in html:
+                    last_err = "JavBus 触发 18+ 年龄确认页"
+                    continue
+                m = re.search(r'href="[^"]*/star/([A-Za-z0-9]+)"', html)
+                if m:
+                    ext_id = m.group(1)
+                    self._save_provider_id(actor_id, "javbus", ext_id)
+                else:
+                    last_err = "JavBus 未匹配到该演员或触发验证"
+            if not ext_id:
+                continue
+            code, html = self._http_fetch(f"{base}/star/{ext_id}")
+            if code != 200 or "movie-box" not in html:
+                last_err = f"JavBus 演员页异常(HTTP {code or '超时'})"
+                continue
+            items: list[dict] = []
+            blocks = re.split(r'class="movie-box"', html)[1:45]
+            for blk in blocks:
+                dates = re.findall(r'<date>([^<]+)</date>', blk)
+                if not dates:
+                    continue
+                num = _norm_number(dates[0])
+                rdate = dates[1].strip() if len(dates) > 1 else ""
+                m_title = re.search(r'title="([^"]+)"', blk)
+                title = (m_title.group(1) if m_title else "").strip()
+                m_img = re.search(r'<img[^>]+src="([^"]+)"', blk)
+                cover = urllib.parse.urljoin(base, m_img.group(1)) if m_img else ""
+                if cover.startswith("/"):
+                    cover = base + cover
+                if num:
+                    items.append({
+                        "number": num, "title": title, "release_date": rdate,
+                        "cover": cover, "runtime": 0, "tags": [], "cast_count": 1, "source": "javbus",
+                    })
+            if items:
+                self._provider_mark("javbus", True)
+                return items, ""
+        err_msg = last_err or "JavBus 镜像均不可达"
+        self._provider_mark("javbus", False, err_msg)
+        return [], err_msg
+
+
+    def _enrich_r18dev(self, item: dict) -> None:
+        """用 r18.dev 补全精确 runtime、DMM 原生合集标签与 sample 剧照。"""
+        if not self._provider_ok("r18dev"):
+            return
+        base = str(self._manifest().get("r18dev_base") or "https://r18.dev").rstrip("/")
+        num = _norm_number(item.get("number") or "")
+        if not num:
+            return
+        code, body = self._http_fetch(f"{base}/videos/vod/movies/detail/-/dvd_id={urllib.parse.quote(num)}/json", timeout=8)
+        if code != 200 or not body.lstrip().startswith("{"):
+            if code != 404:
+                self._provider_mark("r18dev", False, f"详情请求失败（HTTP {code}）")
+            return
+        try:
+            data = json.loads(body)
+            if data.get("runtime_mins"):
+                item["runtime"] = int(data["runtime_mins"])
+            if data.get("release_date") and not item.get("release_date"):
+                item["release_date"] = str(data["release_date"])[:10]
+            if data.get("title_ja") and not item.get("title"):
+                item["title"] = str(data["title_ja"])
+            if data.get("jacket_full_url") and not item.get("cover"):
+                item["cover"] = str(data["jacket_full_url"])
+            cats = [str(c.get("name_ja") or c.get("name_en") or "") for c in (data.get("categories") or []) if isinstance(c, dict)]
+            if cats:
+                item["tags"] = cats
+            acts = data.get("actresses") or []
+            if isinstance(acts, list) and len(acts) > 0:
+                item["cast_count"] = len(acts)
+            gal = [str(g.get("image_full") or g.get("image_thumb") or "") for g in (data.get("gallery") or []) if isinstance(g, dict)]
+            gal = [u for u in gal if u][:8]
+            if gal:
+                item["stills"] = gal
+            self._provider_mark("r18dev", True)
+        except (ValueError, TypeError, AttributeError):
+            self._provider_mark("r18dev", False, "详情格式已变化")
+
+
     def classify_compilation_noise(
         self,
         canonical_key: str,
@@ -899,6 +1349,9 @@ class SearchAndCurateService:
         tags: list[str] | None = None,
     ) -> tuple[bool, str]:
         """Multi-factor compilation denoiser (DESIGN_AI_EXPERIENCE.md §7)."""
+        reason = detect_noise(canonical_key, title, runtime_sec // 60, tags, len(actors or []))
+        if reason:
+            return True, reason
         comp_prefixes = {p.upper() for p in (self.rules.active.get("compilation_prefixes") or [])}
         pref = canonical_key.upper().split("-", 1)[0]
         if pref in comp_prefixes:
@@ -910,7 +1363,7 @@ class SearchAndCurateService:
         tag_set = set(tags or [])
         if any(t in tag_set for t in ("ベスト・総集編", "合集", "总集篇", "精选集")):
             return True, "原生合集标签"
-        if actors and len(actors) >= 5 and "单体作品" not in tag_set:
+        if actors and len(actors) >= 5 and not tag_set.intersection({"单体作品", "単体作品"}):
             return True, f"多人拼盘 ({len(actors)} 位演员且无单体标)"
         return False, ""
 
@@ -946,13 +1399,16 @@ class SearchAndCurateService:
         cover_url: str = "",
         search_query: str = "",
         external_id: str = "",
+        stills: list[str] | None = None,
+        cast_count: int = 0,
     ) -> dict[str, Any]:
         is_comp, reason = self.classify_compilation_noise(
             canonical_key, title, runtime_sec=runtime_sec, actors=actors, tags=tags
         )
         now = utc_now_iso()
         meta = {
-            "title": title,
+            "title": title, "tags": tags or [], "cast_count": cast_count or len(actors or []),
+            "stills": stills or [],
             "release_date": release_date,
             "is_compilation": is_comp,
             "noise_reason": reason,
@@ -963,26 +1419,34 @@ class SearchAndCurateService:
             "external_id": external_id,
         }
         with self.db.user_db() as uconn:
-            uconn.execute(
-                "INSERT INTO radar_items(canonical_key, actor_key, source, meta_json, state, updated_at) "
-                "VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(canonical_key, actor_key) DO UPDATE SET "
-                "meta_json=excluded.meta_json, state=excluded.state, updated_at=excluded.updated_at",
-                (
-                    canonical_key,
-                    actor_key,
-                    source,
-                    json.dumps(meta, ensure_ascii=False),
-                    "folded_compilation" if is_comp else "new",
-                    now,
-                ),
-            )
-        return {"ok": True, "canonical_key": canonical_key, "is_compilation": is_comp, "noise_reason": reason}
+            return self._store_radar(uconn, actor_key, canonical_key, source, meta, now)
+
+    def _store_radar(self, conn, actor, ck, source, meta, now):
+        prev = conn.execute("SELECT state, meta_json FROM radar_items WHERE actor_key=? AND canonical_key=?",
+                            (actor, ck)).fetchone()
+        state = prev[0] if prev else "new"
+        old = json.loads(prev[1]) if prev else {}
+        merged = {**old, **{k: v for k, v in meta.items() if v}}
+        reason = detect_noise(ck, merged.get("title", ""), int(merged.get("runtime_sec", 0)) // 60,
+                              merged.get("tags"), int(merged.get("cast_count", 1))) or meta.get("noise_reason", "")
+        if state in ("legit", "promoted_regular") or old.get("legit"):
+            reason = ""
+            merged["legit"] = True
+        merged.update(is_compilation=bool(reason), noise_reason=reason)
+        if state in ("new", "folded_compilation"):
+            state = "folded_compilation" if reason else "new"
+        conn.execute(
+            "INSERT INTO radar_items(canonical_key,actor_key,source,meta_json,state,updated_at) VALUES(?,?,?,?,?,?) "
+            "ON CONFLICT(canonical_key,actor_key) DO UPDATE SET source=excluded.source,meta_json=excluded.meta_json,"
+            "state=excluded.state,updated_at=excluded.updated_at",
+            (ck, actor, source, json.dumps(merged, ensure_ascii=False), state, now))
+        return dict(ok=True, canonical_key=ck, is_compilation=bool(reason), noise_reason=reason, state=state)
 
     def get_radar_feed(self, *, user_id: int = 1) -> dict[str, Any]:
         with self.db.catalog_db() as cconn:
             owned = {r["canonical_key"]: (int(r["id"]), r["number"]) for r in
                      cconn.execute("SELECT id, canonical_key, number FROM catalog_items")}
+        owned.update({_norm_number(number): (iid, number) for iid, number in owned.values() if number})
         with self.db.user_db() as uconn:
             follows = [
                 r["actor_key"]
@@ -1011,6 +1475,12 @@ class SearchAndCurateService:
             it["external_id"] = str(meta.get("external_id") or "")
             it["is_compilation"] = bool(meta.get("is_compilation", it["state"] == "folded_compilation"))
             it["noise_reason"] = str(meta.get("noise_reason") or "")
+            it["runtime"] = int(meta.get("runtime_sec") or 0) // 60 or int(meta.get("runtime") or 0)
+            it["stills"] = meta.get("stills") or []
+            it["tags"] = meta.get("tags") or []
+            it["cast_count"] = int(meta.get("cast_count") or 1)
+            if it["state"] in ("legit", "promoted_regular") or meta.get("legit"):
+                it.update(is_compilation=False, noise_reason="")
             it["owned"] = ck in owned
             it["metadata_id"], number = owned.get(ck, (0, ""))
             it["number"] = number or meta.get("number") or ck
@@ -1037,24 +1507,25 @@ class SearchAndCurateService:
     ) -> dict[str, Any]:
         """Override radar item state (`promoted_regular`, `ignored`, `folded_compilation`, `new`) (P0-9)."""
         st = (state or "").strip().lower()
-        if st not in ("promoted_regular", "ignored", "folded_compilation", "new"):
-            raise ValueError("state 仅支持 promoted_regular / ignored / folded_compilation / new")
+        if st not in ("promoted_regular", "ignored", "folded_compilation", "new", "legit", "wanted"):
+            raise ValueError("不支持此雷达状态")
         ck = (canonical_key or "").strip().upper()
         if not ck:
             raise ValueError("canonical_key 必填")
         now = utc_now_iso()
         with self.db.user_db() as uconn:
+            sql = "UPDATE radar_items SET state=?, updated_at=?"
+            if st in ("legit", "promoted_regular"):
+                sql += ", meta_json=json_set(meta_json,'$.is_compilation',0,'$.noise_reason','','$.legit',1)"
+            elif st == "folded_compilation":
+                sql += ", meta_json=json_set(meta_json,'$.is_compilation',1,'$.noise_reason','手动折叠','$.legit',0)"
+            args = [st, now, ck]
+            sql += " WHERE canonical_key=?"
             if actor_key.strip():
-                cur = uconn.execute(
-                    "UPDATE radar_items SET state = ?, updated_at = ? WHERE canonical_key = ? AND actor_key = ?",
-                    (st, now, ck, actor_key.strip()),
-                )
-            else:
-                cur = uconn.execute(
-                    "UPDATE radar_items SET state = ?, updated_at = ? WHERE canonical_key = ?",
-                    (st, now, ck),
-                )
-        return {"ok": True, "canonical_key": ck, "state": st, "updated": cur.rowcount}
+                sql += " AND actor_key=?"
+                args.append(actor_key.strip())
+            cur = uconn.execute(sql, args)
+        return {"ok": True, "canonical_key": ck, "number": ck, "state": st, "updated": cur.rowcount}
 
     @staticmethod
     def _western_scene_dedup_sig(studio: str, release_date: str, title: str) -> str:
@@ -1138,12 +1609,7 @@ class SearchAndCurateService:
         out.sort(key=lambda x: x.get("release_date") or "", reverse=True)
         return out[:limit]
 
-    def _default_actor_fetcher(self, actor_name: str, *, limit: int = 12) -> list[dict[str, Any]]:
-        """Multi-source actor release fetcher: routes Western/OF creators to StashDB/FansDB/TPDB and JAV to JavDB/JavBus."""
-        ak = (actor_name or "").strip()
-        if not ak:
-            return []
-
+    def _actor_releases(self, aid, ak, local_nums, full, limit=300):
         # Route Western / OF / English-named performers to StashDB / FansDB / TPDB first!
         is_non_jav_actor = False
         with self.db.catalog_db() as cconn:
@@ -1161,69 +1627,138 @@ class SearchAndCurateService:
             is_non_jav_actor = True
 
         if is_non_jav_actor:
-            west_res = self._fetch_western_creator_releases(ak, limit=limit)
-            if west_res:
-                return west_res
-
-        scraper = getattr(self, "scraper", None)
-        import re as _re
-        from urllib.parse import quote_plus
-        import httpx as _httpx
-
-        proxy_router = getattr(self, "proxy_router", None) or getattr(scraper, "proxy_router", None)
-        breaker = getattr(scraper, "breaker", None)
-        num_re = _re.compile(r"\b([A-Z]{2,6}-\d{2,5})\b", _re.I)
-        out: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        encoded = quote_plus(actor_name.strip())
-        mirrors = getattr(self, "mirrors", None)
-        config = mirrors.get_pools() if mirrors is not None else {}
-        probe_sources = []
-        for sid, default, path in (
-            ("javdb", "https://javdb.com", f"/search?q={encoded}&f=all"),
-            ("javbus", "https://www.javbus.com", f"/search/{encoded}&type=1"),
-        ):
-            active = config.get("active", {}).get(sid)
-            bases = config.get("pools", {}).get(sid) or [default]
-            for base in dict.fromkeys([active, *bases]):
-                if base:
-                    probe_sources.append((sid, base.rstrip("/") + path))
-        probe_sources.append(("r18", f"https://r18.dev/videos/vod/movies/list/combined={encoded}"))
-        successful = set()
-        for sid, url in probe_sources:
-            if sid in successful or (sid == "r18" and out):
-                continue
-            if breaker is not None and not breaker.allow(sid):
-                continue
-            kw: dict[str, Any] = {"timeout": 8.0, "follow_redirects": True}
-            if proxy_router is not None:
-                _ch, px = proxy_router.resolve(url, channel="scraper_proxy")
-                kw["trust_env"] = False
-                if px:
-                    kw["proxy"] = px
             try:
-                with _httpx.Client(**kw) as hc:
-                    resp = hc.get(url, headers={"User-Agent": "Mozilla/5.0 AVera-Radar/1.0"})
-                if resp.status_code != 200:
-                    continue
-                for m in num_re.finditer(resp.text):
-                    code = m.group(1).upper()
-                    successful.add(sid)
-                    if code in seen:
-                        continue
-                    seen.add(code)
-                    out.append({
-                        "number": code,
-                        "title": f"{code} ({actor_name})",
-                        "release_date": "",
-                        "source": f"radar_{sid}",
-                        "actors": [actor_name],
-                    })
-                    if len(out) >= limit:
-                        return out
-            except Exception:
-                continue
-        return out
+                west_res = self._fetch_western_creator_releases(ak, limit=limit)
+            except (OSError, ValueError, RuntimeError, httpx.HTTPError):
+                west_res = []
+            if west_res:
+                return west_res, ""
+
+        hints = self._actor_source_hints(aid, ak)
+        items, err1 = self._fetch_avbase_actor(aid, ak, local_nums, hints, max_pages=10 if full else 1)
+        err2 = err3 = ""
+        if not items:
+            items, err2 = self._fetch_javdb_actor(aid, ak, local_nums, hints, max_pages=4 if full else 1)
+        if not items:
+            items, err3 = self._fetch_javbus_actor(aid, ak, local_nums)
+        if not items:
+            return [], " / ".join(x for x in (err1, err2, err3) if x) or "所有外部数据源均不可达"
+        missing = [it for it in items if it["number"] not in local_nums and not it.get("stills")]
+        for item in missing[:8]:
+            self._enrich_r18dev(item)
+        return items, ""
+
+    def _actor_id(self, name):
+        with self.db.catalog_db() as conn:
+            actor = conn.execute("SELECT id FROM actors WHERE canonical_name=? COLLATE NOCASE", (name,)).fetchone()
+        return actor[0] if actor else 0
+
+    def _owned_numbers(self):
+        with self.db.catalog_db() as conn:
+            return {_norm_number(value) for row in conn.execute("SELECT number,canonical_key FROM catalog_items")
+                    for value in row if value}
+
+    def _default_actor_fetcher(self, actor_name: str, *, limit: int = 12):
+        if not actor_name.strip():
+            return []
+        aid = self._actor_id(actor_name)
+        rows, _ = self._actor_releases(aid, actor_name, self._owned_numbers(), False, limit)
+        return rows[:limit]
+
+    def _sync_one(self, name, mode, pool, uid):
+        aid = self._actor_id(name)
+        with self.db.user_db() as conn:
+            count = conn.execute("SELECT count(*) FROM radar_items WHERE actor_key=?", (name,)).fetchone()[0]
+            conn.execute("UPDATE radar_follows SET last_status='syncing',last_error='' WHERE actor_key=? AND user_id=?",
+                         (name, uid))
+        saved, error = 0, ""
+        try:
+            owned = self._owned_numbers()
+            items, error = self._actor_releases(aid, name, owned, mode == "full" or count < 15)
+            batch = []
+            with self.db.user_db() as conn:
+                tombstones = {row[0] for row in conn.execute(
+                    "SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (uid,))}
+                for item in items:
+                    ck = item["number"]
+                    meta = {**item, "runtime_sec": item.get("runtime_sec") or 60 * int(item.get("runtime") or 0),
+                            "cover_url": item.get("cover") or item.get("cover_url", "")}
+                    if item.get("is_western"):
+                        _, meta["noise_reason"] = self.classify_compilation_noise(
+                            ck, item["title"], runtime_sec=meta["runtime_sec"], tags=item.get("tags"))
+                    result = self._store_radar(conn, name, ck, item["source"], meta, utc_now_iso())
+                    if not result["is_compilation"] and result["state"] != "ignored" and ck not in owned and ck not in tombstones:
+                        batch.append(dict(number=ck, title=item["title"], state="pending",
+                                          ingest_note=f"演员雷达追更：{name}"))
+                saved = len(items)
+                followed = conn.execute("SELECT 1 FROM radar_follows WHERE user_id=? AND actor_key=?", (uid, name)).fetchone()
+            if batch and pool is not None and followed:
+                pool.ingest_items(batch, source_channel="actor_radar", user_id=uid)
+        except Exception as exc:
+            error = f"同步未完成（{type(exc).__name__}），请检查数据源与代理后重试"
+        with self.db.user_db() as conn:
+            conn.execute("UPDATE radar_follows SET last_sync=?,last_status=?,last_error=?,last_fetched=? "
+                         "WHERE user_id=? AND actor_key=?",
+                         (utc_now_iso(), "error" if error else "ok", error[:200], saved, uid, name))
+        return saved, error
+
+    def start_radar_sync_bg(self, actor_id=0, mode="incremental", pool_service=None, user_id=1,
+                            *, manual=False, actor_name=""):
+        if manual:
+            with self.db.user_db() as conn:
+                conn.execute("UPDATE radar_provider_health SET cooldown_until=0, fail_count=0, last_error=''")
+        if actor_id:
+            with self.db.catalog_db() as conn:
+                row = conn.execute("SELECT canonical_name FROM actors WHERE id=?", (actor_id,)).fetchone()
+            if not row:
+                return dict(ok=False, syncing=False, error="演员不存在")
+            names = [row[0]]
+        elif actor_name:
+            names = [actor_name]
+        else:
+            with self.db.user_db() as conn:
+                names = [r[0] for r in conn.execute("SELECT actor_key FROM radar_follows WHERE user_id=? "
+                                                    "ORDER BY created_at DESC", (user_id,))]
+        with self._sync_lock:
+            state = self._SYNC_STATE
+            if not state["running"]:
+                self._sync_user = user_id
+                state.update(running=True, current_actor="", done=0, total=0, fetched_total=0,
+                             failed_actors=0, last_status="running", last_message="正在核对关注演员…", last_error="")
+                threading.Thread(target=self._sync_batch_bg, name="radar-sync", daemon=True).start()
+            for name in names:
+                job = (user_id, name, mode, pool_service)
+                if job not in self._sync_queue:
+                    self._sync_queue.append(job)
+                    state["total"] += 1
+            return dict(ok=True, syncing=True, actor_id=actor_id, mode=mode, sync_state=dict(state))
+
+    def _sync_batch_bg(self):
+        state = self._SYNC_STATE
+        while True:
+            with self._sync_lock:
+                if not self._sync_queue:
+                    total, failed = state["total"], state["failed_actors"]
+                    status = "idle" if not total else "error" if total == failed else "ok"
+                    message = f"已核对 {total} 位演员共 {state['fetched_total']} 条记录，{failed} 位失败" if total else "暂无关注演员"
+                    state.update(running=False, current_actor="", last_finished_at=utc_now_iso(),
+                                 last_status=status, last_message=message)
+                    return
+                uid, name, mode, pool = self._sync_queue.pop(0)
+                self._sync_user = uid
+                label = "全量深扫" if mode == "full" else "增量更新"
+                state.update(current_actor=name, last_message=f"正在{label}第 {state['done']+1}/{state['total']} 位（{name}）…")
+            try:
+                saved, error = self._sync_one(name, mode, pool, uid)
+            except Exception as exc:
+                saved, error = 0, f"同步中断（{type(exc).__name__}），请重试"
+            state["done"] += 1
+            state["fetched_total"] += saved
+            if error:
+                state["failed_actors"] += 1
+                state["last_error"] = error
+            if self._sync_queue:
+                time.sleep(1.2)
 
     def poll_followed_actors(
         self,
@@ -1323,18 +1858,19 @@ class SearchAndCurateService:
                     title=str(cand.get("title") or ck),
                     release_date=str(cand.get("release_date") or ""),
                     source=str(cand.get("source") or "caretaker_radar"),
-                    runtime_sec=int(cand.get("runtime_sec") or 0),
+                    runtime_sec=int(cand.get("runtime_sec") or 60 * int(cand.get("runtime") or 0)),
+                    stills=cand.get("stills") or [], cast_count=int(cand.get("cast_count") or 0),
                     actors=cand.get("actors") or [actor],
                     tags=cand.get("tags") or [],
                     studio=str(cand.get("studio") or ""),
-                    cover_url=str(cand.get("cover_url") or ""),
+                    cover_url=str(cand.get("cover_url") or cand.get("cover") or ""),
                     search_query=str(cand.get("search_query") or ""),
                     external_id=ext_id,
                 )
                 ingested += 1
                 if res["is_compilation"]:
                     folded += 1
-                elif pool_service is not None:
+                elif pool_service is not None and res["state"] != "ignored":
                     sq = str(cand.get("search_query") or "").strip()
                     note_txt = f"欧美/创作者追更：{actor}" + (f" · 搜词：{sq}" if sq else "")
                     pool_ch = "western_radar" if cand.get("is_western") else "actor_radar"

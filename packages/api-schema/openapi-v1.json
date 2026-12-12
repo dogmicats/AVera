@@ -1636,6 +1636,73 @@
         }
       }
     },
+    "/api/v1/libraries/{library_key}/watch-hot-dirs": {
+      "put": {
+        "tags": [
+          "v1"
+        ],
+        "summary": "Pin Cloud Dirs",
+        "operationId": "pin_cloud_dirs_api_v1_libraries__library_key__watch_hot_dirs_put",
+        "parameters": [
+          {
+            "name": "library_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Library Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/libraries/{library_key}/notify": {
       "post": {
         "tags": [
@@ -8767,6 +8834,23 @@
         ],
         "summary": "Sync Actor Radar",
         "operationId": "sync_actor_radar_api_v1_radar_sync_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RadarSyncPayload"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -8776,6 +8860,16 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Sync Actor Radar Api V1 Radar Sync Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -10457,6 +10551,16 @@
         "summary": "Ingest Pipeline Status",
         "operationId": "ingest_pipeline_status_api_v1_ingest_pipeline_status_get",
         "parameters": [
+          {
+            "name": "adaptive",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Adaptive"
+            }
+          },
           {
             "name": "limit",
             "in": "query",
@@ -21175,6 +21279,66 @@
         }
       }
     },
+    "/api/user/vision/portrait": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Portrait",
+        "operationId": "portrait_api_user_vision_portrait_get",
+        "parameters": [
+          {
+            "name": "src",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Src"
+            }
+          },
+          {
+            "name": "box",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Box"
+            }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "crop",
+              "title": "Mode"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/user/actors/{aid}/wardrobe": {
       "get": {
         "tags": [
@@ -21198,11 +21362,7 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Compat Actor Wardrobe Api User Actors  Aid  Wardrobe Get"
-                }
+                "schema": {}
               }
             }
           },
@@ -21306,11 +21466,59 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Compat Actor Sns Api User Actors  Aid  Sns Get"
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Bind Actor Sns",
+        "operationId": "bind_actor_sns_api_user_actors__aid__sns_post",
+        "parameters": [
+          {
+            "name": "aid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Aid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -21525,18 +21733,44 @@
               "type": "integer",
               "title": "Aid"
             }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 8,
+              "title": "Limit"
+            }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "integer"
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Compat Actor Gallery Fetch Api User Actors  Aid  Gallery Fetch Post"
-                }
+                "schema": {}
               }
             }
           },
@@ -27310,22 +27544,39 @@
         }
       }
     },
-    "/api/user/radar/sync": {
-      "post": {
+    "/api/user/radar/actor/{aid}": {
+      "get": {
         "tags": [
           "compat-legacy"
         ],
-        "summary": "Compat Radar Sync",
-        "operationId": "compat_radar_sync_api_user_radar_sync_post",
+        "summary": "Radar Actor",
+        "operationId": "radar_actor_api_user_radar_actor__aid__get",
+        "parameters": [
+          {
+            "name": "aid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Aid"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Compat Radar Sync Api User Radar Sync Post"
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -27333,22 +27584,45 @@
         }
       }
     },
-    "/api/user/radar/state": {
+    "/api/user/radar/sync": {
       "post": {
         "tags": [
           "compat-legacy"
         ],
-        "summary": "Compat Radar State Alias",
-        "operationId": "compat_radar_state_alias_api_user_radar_state_post",
+        "summary": "Compat Radar Sync",
+        "operationId": "compat_radar_sync_api_user_radar_sync_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RadarSyncPayload"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
                 "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Compat Radar State Alias Api User Radar State Post"
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -27395,6 +27669,29 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Compat Radar Item State Api User Radar Item State Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/radar/state": {
+      "post": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Radar Item State",
+        "operationId": "compat_radar_item_state_api_user_radar_state_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Compat Radar Item State Api User Radar State Post"
                 }
               }
             }
@@ -28669,6 +28966,45 @@
               }
             ],
             "title": "Cloud Watch Interval Sec"
+          },
+          "cloud_watch_max_depth": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 16.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cloud Watch Max Depth"
+          },
+          "cloud_watch_budget_per_tick": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 500.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cloud Watch Budget Per Tick"
+          },
+          "cloud_watch_step_delay_sec": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 4.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cloud Watch Step Delay Sec"
           },
           "subtitle_min_score": {
             "anyOf": [
@@ -30213,6 +30549,24 @@
           "actor_key"
         ],
         "title": "RadarFollowPayload"
+      },
+      "RadarSyncPayload": {
+        "properties": {
+          "actor_id": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Actor Id",
+            "default": 0
+          },
+          "mode": {
+            "type": "string",
+            "pattern": "^(incremental|full)$",
+            "title": "Mode",
+            "default": "incremental"
+          }
+        },
+        "type": "object",
+        "title": "RadarSyncPayload"
       },
       "RatingPayload": {
         "properties": {

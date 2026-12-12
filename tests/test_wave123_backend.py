@@ -1172,13 +1172,130 @@ def test_fanart_serving_story_cache_subtitle_health_cloud_watch_wardrobe_and_rad
     assert ctx.pool._normalize_decision("ignored") == "tombstone"
     assert ctx.pool._normalize_decision("skipped") == "defer"
 
-    # 6. Cloud low-QPS auto-watch baseline runs without full recursive scan and reports monitor health!
+    # 6. Cloud adaptive ring auto-watch baseline runs cleanly and reports monitor health!
     cw = ctx.ingest_pipeline.run_incremental_cloud_watch(force=True, start_async=False)
     assert cw["ok"] is True and cw["libraries_checked"] >= 1
     pst = client.get("/api/v1/ingest/pipeline/status", headers=admin).json()
     mon = next(m for m in pst["library_monitors"] if m["library_key"] == "cloud_1")
-    assert mon["monitor_mode"] == "cloud_low_qps"
+    assert mon["monitor_mode"] in ("cloud_low_qps", "cloud_adaptive_ring")
     assert mon["monitor_status"] in ("healthy", "watching")
+
+
+def test_legacy_sns_wardrobe_portrait_radar_and_deep_cloud_adaptive_watch(client, tmp_path):
+    import os
+    from io import BytesIO
+    from PIL import Image
+    from server.ai.search_and_curate import detect_noise
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+
+    # Landscape still/cover with realistic textured face + white shirt + dark suit jacket (passes edge & garment visual gates!)
+    im = Image.new("RGB", (800, 538), color=(215, 222, 232))
+    for y in range(40, 510):
+        for x in range(420, 700):
+            if y < 175 and 490 <= x <= 630:
+                # Face skin with subtle texture
+                d = ((x * 7 + y * 13) % 24) - 12
+                im.putpixel((x, y), (min(255, 220 + d), min(255, 172 + d), min(255, 146 + d)))
+            elif 175 <= y < 380:
+                # OL white shirt center + dark navy/black suit jacket lapels with edge detail
+                if 525 <= x <= 595:
+                    v = 242 if (x + y) % 5 else 190
+                    im.putpixel((x, y), (v, v, v))
+                else:
+                    v = 22 if (x + y) % 4 else 68
+                    im.putpixel((x, y), (v, v + 4, v + 12))
+            else:
+                v = 18 if (x + y) % 4 else 58
+                im.putpixel((x, y), (v, v, v + 6))
+    a_fan = ctx.settings.assets_dir / "stills" / "ol_wardrobe_fanart.jpg"
+    a_fan.parent.mkdir(parents=True, exist_ok=True)
+    im.save(a_fan, format="JPEG")
+
+    cloud_root = tmp_path / "cloud_deep"
+    nested = cloud_root / "2026" / "12" / "MIDA-901"
+    nested.mkdir(parents=True)
+
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, read_only, config_json, created_at, updated_at) "
+            "VALUES('cloud_deep', '深层网盘测试', 'local', ?, 1, '{\"is_cloud_mount\":true}', '2026-12-13', '2026-12-13')",
+            (str(cloud_root),),
+        )
+        aid = int(cconn.execute(
+            "INSERT INTO actors(canonical_name, aliases_json, gender, birthday, avatar_path, bio_json, updated_at) "
+            "VALUES('明里つむぎ', '[\"明里紬\"]', 'female', '1998-03-31', ?, '{}', '2026-12-13')",
+            (str(a_fan),),
+        ).lastrowid)
+        i1 = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, poster_path, fanart_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('IPX-901', 'IPX-901', '职场OL女上司黑丝测试', 'jav', '[\"明里つむぎ\"]', '[\"OL\",\"女上司\",\"黑丝\"]', ?, ?, ?, '2026-12-13', '2026-12-13')",
+            (str(a_fan), str(a_fan), json.dumps([str(a_fan)])),
+        ).lastrowid)
+        cconn.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?)", (i1, aid))
+
+    # 1. Official SNS auto-discovery returns minnano + x + instagram, and POST saves verified official handle!
+    sns1 = client.get(f"/api/user/actors/{aid}/sns", headers=admin).json()
+    plats = {lk["platform"] for lk in (sns1.get("links") or [])}
+    assert {"minnano", "x", "instagram"} <= plats
+    p_sns = client.post(
+        f"/api/user/actors/{aid}/sns",
+        headers=admin,
+        json={"platform": "x", "url": "https://x.com/akari_tsumugi", "handle": "@akari_tsumugi"},
+    ).json()
+    assert p_sns["ok"] is True
+    sns2 = client.get(f"/api/user/actors/{aid}/sns", headers=admin).json()
+    x_link = next(lk for lk in sns2["links"] if lk["platform"] == "x")
+    assert x_link["verified"] == 1 and "akari_tsumugi" in x_link["url"]
+
+    # 2. 1:1 Legacy Wardrobe returns 2:3 vertical portrait_url & GET /api/user/vision/portrait renders vertical 2:3 JPEG!
+    wd = client.get(f"/api/user/actors/{aid}/wardrobe", headers=admin).json()
+    assert wd["ok"] is True and len(wd.get("outfits") or []) >= 1
+    out0 = wd["outfits"][0]
+    assert out0["cover"] and out0.get("stills")
+    r_port = client.get(out0["cover"])
+    assert r_port.status_code == 200
+    with Image.open(BytesIO(r_port.content)) as pim:
+        assert pim.height > pim.width  # 2:3 vertical portrait crop!
+
+    # 3. 1:1 Legacy Radar: noise funnel + full bucketed response + actor state endpoint
+    assert "前缀" in detect_noise("OFJE-456", "Best Collection", runtime=240)
+    assert "超长" in detect_noise("IPX-999", "Normal Title", runtime=240)
+    assert detect_noise("IPX-999", "单人正片", runtime=120) == ""
+
+    ctx.search_curate.follow_actor("明里つむぎ")
+    ctx.search_curate.ingest_radar_candidate(
+        actor_key="明里つむぎ",
+        canonical_key="IPX-999",
+        title="新作预告测试",
+        release_date="2027-01-15",
+        source="avbase",
+        runtime_sec=7200,
+    )
+    rd = client.get("/api/user/radar?tab=all", headers=admin).json()
+    assert rd["ok"] is True and "tab_counts" in rd and "sync_state" in rd and "providers" in rd
+    assert rd["tab_counts"]["upcoming"] >= 1
+    ra = client.get(f"/api/user/radar/actor/{aid}", headers=admin).json()
+    assert ra["ok"] is True and ra["following"] is True
+
+    # 4. Tiered Adaptive Cloud Watch: pins hot dir + discovers brand-new video 3 levels deep!
+    pin_r = client.put("/api/v1/libraries/cloud_deep/watch-hot-dirs", headers=admin, json={"pinned_hot_dirs": ["2026/12"]}).json()
+    assert pin_r["ok"] is True and "2026/12" in pin_r["pinned_hot_dirs"]
+    # Build baseline across nested dirs (depth <= 4)
+    ctx.ingest_pipeline.run_incremental_cloud_watch(force=True, start_async=False)
+    # Drop a brand-new video 3 levels deep & bump nested dir mtime
+    new_vid = nested / "MIDA-901.mp4"
+    new_vid.write_bytes(b"\x00" * 2048)
+    future_t = os.path.getmtime(nested) + 120
+    os.utime(nested, (future_t, future_t))
+    cw2 = ctx.ingest_pipeline.run_incremental_cloud_watch(force=True, start_async=False)
+    assert cw2["ok"] is True
+    pst = client.get("/api/v1/ingest/pipeline/status?adaptive=1", headers=admin).json()
+    mon = next(m for m in pst["library_monitors"] if m["library_key"] == "cloud_deep")
+    assert mon["monitor_mode"] == "cloud_adaptive_ring"
+    assert mon["indexed_dirs"] >= 3 and "2026/12" in (mon.get("pinned_hot_dirs") or [])
+
 
 
 

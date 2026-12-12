@@ -1279,6 +1279,40 @@ CREATE INDEX IF NOT EXISTS idx_radar_subs_user ON radar_subscriptions(user_id, k
 CREATE INDEX IF NOT EXISTS idx_ai_stage_user_exp ON ai_stage_snapshots(user_id, expires_at);
 """
 
+USER_SCHEMA_V8 = """
+CREATE TABLE IF NOT EXISTS actor_sns_links (
+    actor_id INTEGER NOT NULL, platform TEXT NOT NULL, url TEXT NOT NULL,
+    handle TEXT NOT NULL DEFAULT '', verified INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL, PRIMARY KEY(actor_id, platform)
+);
+-- Keep name-based legacy imports intact while new providers use stable actor IDs.
+ALTER TABLE actor_source_ids RENAME TO actor_source_ids_v1;
+CREATE TABLE actor_source_ids (
+    actor_id INTEGER, provider TEXT, ext_id TEXT, updated_at TEXT NOT NULL,
+    actor_key TEXT, source TEXT, source_id TEXT,
+    PRIMARY KEY(actor_id, provider), UNIQUE(actor_key, source)
+);
+INSERT INTO actor_source_ids(actor_key, source, source_id, updated_at)
+SELECT actor_key, source, source_id, updated_at FROM actor_source_ids_v1;
+DROP TABLE actor_source_ids_v1;
+CREATE TABLE IF NOT EXISTS radar_provider_health (
+    provider TEXT PRIMARY KEY, fail_count INTEGER DEFAULT 0, cooldown_until REAL DEFAULT 0,
+    last_error TEXT DEFAULT '', updated_at TEXT DEFAULT ''
+);
+ALTER TABLE radar_follows ADD COLUMN last_sync TEXT NOT NULL DEFAULT '';
+ALTER TABLE radar_follows ADD COLUMN last_status TEXT NOT NULL DEFAULT 'never';
+ALTER TABLE radar_follows ADD COLUMN last_error TEXT NOT NULL DEFAULT '';
+ALTER TABLE radar_follows ADD COLUMN last_fetched INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS cloud_dir_index (
+    library_key TEXT NOT NULL, rel_path TEXT NOT NULL,
+    depth INTEGER NOT NULL DEFAULT 0, mtime_ns INTEGER NOT NULL DEFAULT 0,
+    last_checked_ts REAL NOT NULL DEFAULT 0, last_changed_ts REAL NOT NULL DEFAULT 0,
+    is_hot INTEGER NOT NULL DEFAULT 0, pinned_hot INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(library_key, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_cloud_rotation ON cloud_dir_index(library_key, last_checked_ts);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1287,4 +1321,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (5, "Subscription Pool per-channel dispatch_mode & auto_push_filters config", USER_SCHEMA_V5),
     (6, "Emby-grade multi-user profile, library scoping, capability switches & per-user LLM budget tracking", USER_SCHEMA_V6),
     (7, "5D Follow Radar subscriptions & 7-day AI Stage SSE remote canvas snapshots", USER_SCHEMA_V7),
+    (8, "Actor links, radar providers and paced cloud directory index", USER_SCHEMA_V8),
 ]
