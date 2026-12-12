@@ -79,3 +79,31 @@ def probe_path(path: str | Path) -> ProbeResult:
     if stat.S_ISDIR(st.st_mode):
         return ProbeResult(state=PathState.PRESENT_DIR)
     return ProbeResult(state=PathState.PRESENT_FILE)
+
+
+def is_mount_read_only(path: str | Path) -> bool:
+    """Fast zero-disk-I/O Linux `/proc/mounts` check to detect Docker `:ro` / kernel read-only mounts.
+
+    Never touches cloud FUSE files directly; safely returns False on Windows/macOS.
+    """
+    raw = str(path or "").strip().replace("\\", "/")
+    if not raw.startswith("/"):
+        return False
+    proc_mounts = Path("/proc/mounts")
+    if not proc_mounts.is_file():
+        return False
+    best_mp = ""
+    best_ro = False
+    try:
+        for line in proc_mounts.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            mp = parts[1].replace("\\040", " ")
+            if raw == mp or (mp == "/" and raw.startswith("/")) or raw.startswith(mp.rstrip("/") + "/"):
+                if len(mp) >= len(best_mp):
+                    best_mp = mp
+                    best_ro = "ro" in parts[3].split(",")
+    except OSError:
+        return False
+    return best_ro

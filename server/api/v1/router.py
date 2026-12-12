@@ -880,6 +880,12 @@ def build_v1_router() -> APIRouter:
             d["is_resource"] = is_resource
             d["show_as_media_library"] = show_as_media
             d["item_count"] = counts_by_lib.get(str(d.get("library_key") or ""), 0)
+            from server.providers.fs_probe import is_mount_read_only
+            d["mount_read_only"] = (
+                False
+                if is_virtual or provider not in ("local", "strm")
+                else is_mount_read_only(d.get("root_path") or "")
+            )
             d["is_cloud_mount"] = (
                 False
                 if is_virtual

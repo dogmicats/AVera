@@ -22,7 +22,7 @@ from typing import Any
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.providers.base import compute_marks
-from server.providers.fs_probe import PathState, probe_path
+from server.providers.fs_probe import PathState, is_mount_read_only, probe_path
 
 RECYCLE_DIR_NAME = ".avera_recycle"
 _PART_SCENE_RE = re.compile(
@@ -289,8 +289,15 @@ class QualityVersionManager:
                     s["file_size"] = fsize
                     s["_is_cloud"] = is_cloud
                     s["_read_only"] = bool(lm and lm["read_only"])
+                    s["_mount_ro"] = is_mount_read_only(fp) if prov in ("local", "strm") else False
                     s["_library_name"] = lm["name"] if lm else lk
-                    s["_can_recycle_direct"] = (prov == "local" and not bool(s["is_strm"]) and not is_cloud and not s["_read_only"])
+                    s["_can_recycle_direct"] = (
+                        prov == "local"
+                        and not bool(s["is_strm"])
+                        and not is_cloud
+                        and not s["_read_only"]
+                        and not s["_mount_ro"]
+                    )
                     s["_part_key"] = _extract_part_or_scene_key(fp, str(s.get("disc_part") or ""))
                     verified_srcs.append(s)
 
@@ -328,6 +335,7 @@ class QualityVersionManager:
                             "is_strm": bool(s["is_strm"]),
                             "is_cloud_mount": bool(s["_is_cloud"]),
                             "read_only": bool(s["_read_only"]),
+                            "mount_read_only": bool(s["_mount_ro"]),
                             "can_recycle_direct": bool(s["_can_recycle_direct"]),
                         })
                     ranked.sort(key=lambda x: (-x["quality_score"], -x["file_size"]))
@@ -363,7 +371,10 @@ class QualityVersionManager:
                     "same_library": all(r.get("library_key") == best_overall.get("library_key") for r in redundant_all),
                     "is_cross_storage_backup": is_cross_storage,
                     "can_recycle_direct": any(bool(r.get("can_recycle_direct")) for r in redundant_all),
-                    "has_readonly_or_cloud": any(bool(r.get("is_cloud_mount") or r.get("read_only")) for r in redundant_all),
+                    "has_readonly_or_cloud": any(
+                        bool(r.get("is_cloud_mount") or r.get("read_only") or r.get("mount_read_only"))
+                        for r in redundant_all
+                    ),
                     "library_names": red_libs,
                 })
 
@@ -520,8 +531,19 @@ class QualityVersionManager:
                 (src["library_key"],),
             ).fetchone()
             lib_root = str(lib_row["root_path"] or "") if lib_row else ""
-
             orig_path = Path(src["file_path"])
+            if lib_row and bool(lib_row["read_only"]):
+                return {
+                    "ok": False,
+                    "read_only_blocked": True,
+                    "error_code": "LIBRARY_READ_ONLY_GUARD",
+                    "canonical_key": src["canonical_key"],
+                    "original_path": str(orig_path),
+                    "reason_human": "该文件夹在 AVera 内开启了「只读保护」，未改动原文件。如需直接移入回收站，请先在片库配置里取消勾选该文件夹的「只读保护」。",
+                    "impact_scope": "原文件未被改动，也未从片库中移除。",
+                    "action_hint": "取消该文件夹「只读保护」后重试，或点击「导出待删清单」手动清理。",
+                    "export_url": "/api/v1/quality/redundant/export",
+                }
             pr = probe_path(orig_path)
             if pr.state == PathState.MOUNT_UNAVAILABLE:
                 return {
@@ -555,12 +577,13 @@ class QualityVersionManager:
                         return {
                             "ok": False,
                             "read_only_blocked": True,
+                            "mount_read_only": True,
                             "error_code": "MEDIA_VOLUME_READ_ONLY",
                             "canonical_key": src["canonical_key"],
                             "original_path": str(orig_path),
-                            "reason_human": "当前媒体库所在磁盘为只读挂载（保护原盘安全），AVera 无法直接移动旧版文件。",
+                            "reason_human": "Docker 容器当前以只读方式 (:ro) 挂载了该磁盘，系统内核拦截了文件移动。",
                             "impact_scope": "原文件未被改动，也未从片库中移除。",
-                            "action_hint": "请点击「导出待删清单」在 NAS 文件管理器或宿主机手动清理；或按需为该目录解除只读后再执行同卷原子回收。",
+                            "action_hint": "如需在 AVera 内直接洗版，请先在 Docker 挂载配置里把该目录的 :ro 改为读写并重启容器；或点「导出待删清单」在 NAS 文件管理器清理。",
                             "export_url": "/api/v1/quality/redundant/export",
                         }
                     if exc.errno == getattr(errno, "EXDEV", 18):

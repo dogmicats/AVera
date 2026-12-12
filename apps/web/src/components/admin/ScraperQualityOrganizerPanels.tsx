@@ -479,9 +479,13 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
                                   <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-500/20 text-amber-200">
                                     可清理旧版
                                   </span>
-                                  {cand.is_cloud_mount || cand.read_only ? (
+                                  {cand.is_cloud_mount || cand.mount_read_only || cand.read_only ? (
                                     <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-white/[0.08] text-[var(--text-dim)]">
-                                      {cand.is_cloud_mount ? '网盘' : '只读'}
+                                      {cand.is_cloud_mount
+                                        ? '网盘'
+                                        : cand.mount_read_only
+                                          ? '容器只读(:ro)'
+                                          : '只读保护'}
                                     </span>
                                   ) : null}
                                   <MarkBadges marks={cand.marks} size="xs" />
@@ -502,7 +506,10 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
                                 try {
                                   const res = await recycleRedundantSource(cand.source_id);
                                   if (res.read_only_blocked) {
-                                    pushToast('该文件在只读/网盘目录，请勾选后点击「导出待删清单」处理', 'info');
+                                    pushToast(
+                                      String(res.reason_human || '该文件所在目录为只读，请勾选后点击「导出待删清单」处理'),
+                                      'info',
+                                    );
                                   } else {
                                     pushToast('已安全移入同卷回收站，可随时一键还原', 'accent');
                                   }

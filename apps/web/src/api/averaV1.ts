@@ -314,6 +314,7 @@ export interface AveraLibrary {
   provider: 'local' | 'strm' | 'emby' | 'jellyfin' | 'legacy_amane' | string;
   root_path: string;
   read_only: number | boolean;
+  mount_read_only?: boolean;
   writeback_enabled: number | boolean;
   is_cloud_mount: number | boolean;
   config?: Record<string, unknown>;
@@ -695,6 +696,7 @@ export interface QualitySourceEntry {
   is_strm?: boolean;
   is_cloud_mount?: boolean;
   read_only?: boolean;
+  mount_read_only?: boolean;
   can_recycle_direct?: boolean;
 }
 

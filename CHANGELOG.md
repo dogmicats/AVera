@@ -3,9 +3,17 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 22:18
+## [0.3.5-m3.5.1] - 2026-12-12 22:26
 
-> 影响前序版本：① 片源配置大类卡片由 5 类细分为完整 8 大类（拆分「里番动漫」与「AI 漫剧 / 3D」、独立「国产厂牌（麻豆/糖心等）」与「FC2」）；② 首页修复全部媒体库封面回退到同一张推荐图的问题（改为各库/各大类独立选取不同真封面），并新增「大类与分组 / 经典文件夹」双视图一键切换；③ 影片详情页去除头图与右侧信息卡重复，补齐「同番号前缀作品」视觉关联入口并仅在库内 ≥ 2 部时展示关联卡；④ 洗版引擎新增跨盘双备份标识与插件过滤钩子（`register_wash_filter`），实战落地内置示例插件 `local_cloud_archive`（「本地+网盘备份归档管家」），自动豁免本地+网盘双备份及归档目录影片并在详情页「更多」提供一键归档动作；同步将 LLM 路由中的多模态槽位明确标注为「预留 · 当前走本机视觉模型」。
+> 影响前序版本：① 文件夹次级配置卡新增可编辑的「文件夹路径」输入框与「浏览选择路径」下拉，并探测显示 Docker 容器层真实只读挂载状态（`mount_read_only`）；② 洗版移入回收站精准区分「应用内只读保护」与「Docker 容器 `:ro` 只读挂载」并展示清晰人话提示与解法。
+
+### Fixed & Upgraded (文件夹路径可编辑 + 容器 `:ro` 挂载真实探测与人话提示)
+- **真实挂载只读探测 (`server/providers/fs_probe.py`, `server/api/v1/router.py`, `server/scraper/quality.py`)**:
+  - 新增零磁盘 I/O 的 `is_mount_read_only()`（Linux 下直接读 `/proc/mounts`），`GET /api/v1/libraries` 返回 `mount_read_only`；`QualityVersionManager.move_to_recycle_bin()` 精准区分应用内 `LIBRARY_READ_ONLY_GUARD` 与容器级 `MEDIA_VOLUME_READ_ONLY (:ro)`。
+- **文件夹次级卡片补齐修改路径与容器只读警示 (`apps/web/src/components/admin/CategorySourceConfigPanel.tsx`, `apps/web/src/components/admin/ScraperQualityOrganizerPanels.tsx`, `apps/web/src/api/averaV1.ts`)**:
+  - 次级配置卡新增「文件夹路径」编辑与内联挂载目录浏览选择；若检测到容器 `:ro` 挂载则直接醒目提示解除方式；洗版页透传后端精确 `reason_human` 并明确标注 `容器只读(:ro)` / `只读保护` / `网盘`。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-12 22:18)
 
 ### Upgraded & Fixed (8 大类拆分 + 首页独立封面与双视图 + 详情页去重与同番号前缀 + 本地/网盘备份归档插件)
 - **片源配置 8 大类细化 (`apps/web/src/components/admin/CategorySourceConfigPanel.tsx`)**:

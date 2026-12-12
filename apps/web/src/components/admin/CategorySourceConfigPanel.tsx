@@ -101,6 +101,7 @@ function folderBaseName(dirPath: string): string {
 
 interface FolderDraft {
   name: string;
+  root_path: string;
   is_cloud_mount: boolean;
   read_only: boolean;
   writeback_enabled: boolean;
@@ -130,6 +131,7 @@ export const CategorySourceConfigPanel: React.FC<{
   // Secondary folder config card state
   const [selectedLibKey, setSelectedLibKey] = useState<string | null>(null);
   const [draft, setDraft] = useState<FolderDraft | null>(null);
+  const [editPathPickerOpen, setEditPathPickerOpen] = useState(false);
   const [savingKey, setSavingKey] = useState('');
   const [scanningKey, setScanningKey] = useState('');
 
@@ -146,7 +148,7 @@ export const CategorySourceConfigPanel: React.FC<{
   const { data: mountsResp, isFetching: mountsLoading } = useQuery({
     queryKey: ['v1-browse-mounts', browsePath],
     queryFn: () => browseMountedDirsV1(browsePath),
-    enabled: pickerCatId !== null,
+    enabled: pickerCatId !== null || editPathPickerOpen,
   });
 
   const categories = useMemo<CategorySlot[]>(() => {
@@ -193,11 +195,14 @@ export const CategorySourceConfigPanel: React.FC<{
     if (selectedLibKey === lib.library_key) {
       setSelectedLibKey(null);
       setDraft(null);
+      setEditPathPickerOpen(false);
       return;
     }
     setSelectedLibKey(lib.library_key);
+    setEditPathPickerOpen(false);
     setDraft({
       name: lib.name || folderBaseName(lib.root_path),
+      root_path: lib.root_path || '',
       is_cloud_mount: Boolean(lib.is_cloud_mount),
       read_only: Boolean(lib.read_only),
       writeback_enabled: Boolean(lib.writeback_enabled) && !Boolean(lib.read_only),
@@ -248,6 +253,7 @@ export const CategorySourceConfigPanel: React.FC<{
     try {
       await updateV1Library(lib.library_key, {
         name: draft.name.trim() || lib.name,
+        root_path: draft.root_path.trim() || lib.root_path,
         is_cloud_mount: draft.is_cloud_mount,
         read_only: draft.read_only,
         writeback_enabled: draft.read_only ? false : draft.writeback_enabled,
@@ -256,6 +262,7 @@ export const CategorySourceConfigPanel: React.FC<{
           default_content_type: draft.default_content_type === 'mixed' ? '' : draft.default_content_type,
         },
       });
+      setEditPathPickerOpen(false);
       await refetchLibs();
       pushToast(`已保存「${draft.name.trim() || lib.name}」配置`, 'accent');
     } catch (e) {
@@ -515,6 +522,74 @@ export const CategorySourceConfigPanel: React.FC<{
                     </button>
                   </div>
 
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-[var(--text-dim)]">文件夹路径</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditPathPickerOpen((v) => !v);
+                          setBrowsePath('');
+                        }}
+                        className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                      >
+                        {editPathPickerOpen ? '收起目录选择' : '浏览选择路径'}
+                      </button>
+                    </div>
+                    <input
+                      value={draft.root_path}
+                      onChange={(e) => setDraft({ ...draft, root_path: e.target.value })}
+                      placeholder="/media/..."
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white font-mono text-[11px]"
+                    />
+                    {editPathPickerOpen ? (
+                      <div className="p-2.5 rounded-lg bg-black/50 border border-[var(--stroke)] space-y-1.5 max-h-44 overflow-y-auto">
+                        <div className="flex items-center justify-between text-[10px] text-[var(--text-faint)]">
+                          <span className="truncate">{browsePath || '已挂载目录'}</span>
+                          {browsePath ? (
+                            <button
+                              type="button"
+                              onClick={() => setBrowsePath(mountsResp?.parent_path || '')}
+                              className="text-[var(--ink)] hover:underline cursor-pointer shrink-0"
+                            >
+                              返回上级
+                            </button>
+                          ) : null}
+                        </div>
+                        {mountsLoading ? (
+                          <div className="text-[11px] text-[var(--text-faint)] py-1">读取目录中…</div>
+                        ) : (
+                          mountEntries.map((ent) => (
+                            <div
+                              key={ent.path}
+                              className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-white/[0.04] hover:bg-white/[0.08]"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDraft({ ...draft, root_path: ent.path });
+                                  setEditPathPickerOpen(false);
+                                }}
+                                className="flex items-center gap-1.5 min-w-0 flex-1 text-left text-[11px] text-white cursor-pointer"
+                              >
+                                <Folder className="w-3 h-3 text-[var(--ink)] shrink-0" />
+                                <span className="truncate font-mono">{ent.path}</span>
+                              </button>
+                              <button
+                                type="button"
+                                title="进入子目录"
+                                onClick={() => setBrowsePath(ent.path)}
+                                className="p-0.5 text-[var(--text-dim)] hover:text-white cursor-pointer"
+                              >
+                                <ChevronRight className="w-3 h-3" />
+                              </button>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <label className="space-y-1">
                       <span className="text-[11px] text-[var(--text-dim)]">显示名称</span>
@@ -596,6 +671,12 @@ export const CategorySourceConfigPanel: React.FC<{
                       允许整理重命名写回
                     </label>
                   </div>
+
+                  {activeLibInCat.mount_read_only ? (
+                    <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200 leading-relaxed">
+                      Docker 容器当前以<strong>只读 (:ro)</strong> 挂载了此目录——即使取消上方「只读保护」，容器内也无法移动或清理文件。如需直接在 AVera 内洗版/整理，请先将 Docker 挂载配置中的 <code className="px-1 rounded bg-black/40">:ro</code> 改为读写并重启容器。
+                    </div>
+                  ) : null}
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
                     <div className="flex items-center gap-1.5">
