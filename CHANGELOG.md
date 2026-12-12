@@ -3,9 +3,20 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 21:55
+## [0.3.5-m3.5.1] - 2026-12-12 22:02
 
-> 影响前序版本：① 「片源配置」（管理工作台 → 片库与清理）由多步建库表单反转为按大类平铺卡片（`日本影片（JAV / FC2）` / `网黄与自拍` / `欧美影片` / `里番 / 漫剧` / `其他 / 混合` + 插件大类），直接通过挂载目录浏览下拉一键添加文件夹，单文件夹本地/网盘、只读、整理写回、扫描间隔与移除收进点击胶囊后展开的次级配置卡片；② 全站清除长文案引导与工程括号词，统一使用「分组」，片库顶部按真实库存自动排好常用分组胶囊，筛选栏末尾「保存为分组」弹窗收敛为名称、`显示在首页`、`设为私密` 3 项 + 实时命中数；③ 洗版扫描新增尾号裸分集保护（`FC2PPV-3292343-1/-2/-3` 等不再互相洗版），新增 `POST /api/v1/quality/recycle-batch` 批量移入回收站、按条件筛选导出待删清单与洗版分页多选工具栏；④ 视觉指纹查重卡片补齐时长、文件大小、匹配依据、全 4 帧时间点与动态「推荐保留」高亮；⑤ 片库目录折叠按钮在仅剩 1 项时不冗余折叠，折叠时改为「还有 +N 个」消除总数误导；⑥ 全站子视图状态（网黄/未归属散片/查重/欧美演员与厂牌/发现视觉频道与剧情标签/我的收藏子页）同步入 URL 参数，解决从详情页返回多退一级的问题。
+> 影响前序版本：① 补齐管理工作台「AI 与字幕」顶栏「默认模型」快捷切换下拉（直接读取统一多模型方案池，一键切换已保存的 DeepSeek / Gemini 等默认模型）；② 修复切到「片库」等顶级路由时沿用上一页滚动高度导致落在页面中段的问题（保留浏览器后退滚动位置）；③ 修复影片详情页丢失「导演」及旧版 `amane.db` 复数 `directors` 列迁入遗漏（同步补全详情页头图与右侧归属卡的导演、系列、制作商与发行商点击跳转），并同步合入本地伴生海报重绑与远程封面永久本地化 WebP（`05736fa`）。
+
+### Fixed & Integrated (默认模型顶栏切换 + 切页置顶 + 详情页导演/系列补全 + 图片本地化合入)
+- **LLM 顶栏快捷切换默认模型 (`apps/web/src/pages/AdminConsolePage.tsx`)**:
+  - 顶栏状态卡直接接入 `cfg.profiles` 多模型方案池（兼容回退旧表 `profiles`），一键选择即更新 `default_profile_id` 切换默认模型。
+- **切页自动置顶且保留后退滚动 (`apps/web/src/components/layout/AppShell.tsx`)**:
+  - 在 `useLayoutEffect` 中监听路由 `pathname` 变化，凡非 `POP`（前进/切标签）导航即在虚拟列表测量前将窗口滚动归零，彻底消除切到片库从中间开始的现象。
+- **详情页导演/系列/发行商修复 + 旧库复数导演迁入 (`server/compat/router.py`, `server/providers/legacy_amane.py`, `apps/web/src/pages/DetailPage.tsx`, `apps/web/src/types/amane.ts`)**:
+  - `_item_card()` 补齐 `director` 与 `publisher` 字段输出；`LegacyAmaneProvider.import_catalog()` 补齐读取旧库 `metadata.directors`（JSON 数组）与 `metadata_directors`/`directors` 关联表；`DetailPage` 头图信息行与右侧「演职员与归属」卡完整呈现并支持一键跳转同系列/同导演/同制作商；
+  - 整合验证 `05736fa`（`server/media/poster_localizer.py`、`tests/test_poster_localizer.py`）并导出 `packages/api-schema/openapi-v1.json`（530 路径）；补齐回归单测 `tests/test_wave123_backend.py`。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-12 21:55)
 
 ### Upgraded & Fixed (按大类反转片源配置 + 极简分组体验 + 洗版尾号分集保护与批量操作 + 视觉查重证据 + 全站返回状态同步)
 - **按大类归口添加文件夹（4204baf）(`apps/web/src/components/admin/CategorySourceConfigPanel.tsx`, `server/api/v1/router.py`)**:

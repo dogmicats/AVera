@@ -9138,6 +9138,57 @@
         }
       }
     },
+    "/api/v1/caretaker/localize-posters": {
+      "post": {
+        "tags": [
+          "v1-m3-ai-caretaker-eco"
+        ],
+        "summary": "Caretaker Localize Posters",
+        "description": "Rebind local companion posters (zero copy) and persist remaining remote poster URLs to local WebP.",
+        "operationId": "caretaker_localize_posters_api_v1_caretaker_localize_posters_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/LocalizePostersPayload"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Caretaker Localize Posters Api V1 Caretaker Localize Posters Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/pool/channels": {
       "get": {
         "tags": [
@@ -27993,6 +28044,43 @@
         },
         "type": "object",
         "title": "LibraryUpdatePayload"
+      },
+      "LocalizePostersPayload": {
+        "properties": {
+          "rebind_limit": {
+            "type": "integer",
+            "maximum": 100000.0,
+            "minimum": 0.0,
+            "title": "Rebind Limit",
+            "default": 0
+          },
+          "remote_limit": {
+            "type": "integer",
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Remote Limit",
+            "default": 0
+          },
+          "max_workers": {
+            "type": "integer",
+            "maximum": 8.0,
+            "minimum": 1.0,
+            "title": "Max Workers",
+            "default": 6
+          },
+          "smart_crop_landscape": {
+            "type": "boolean",
+            "title": "Smart Crop Landscape",
+            "default": true
+          },
+          "include_all_remote_fanart": {
+            "type": "boolean",
+            "title": "Include All Remote Fanart",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "LocalizePostersPayload"
       },
       "LoginPayload": {
         "properties": {

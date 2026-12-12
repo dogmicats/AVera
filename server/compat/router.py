@@ -50,6 +50,8 @@ def _item_card(row: sqlite3.Row, ctx: AppContext, marks: list[str] | None = None
         "tags": json.loads(row["tags_json"] or "[]")[:12],
         "studio": row["studio"] or "",
         "series": row["series"] or "",
+        "director": row["director"] or "",
+        "publisher": row["publisher"] or "",
         "release": row["release_date"] or "",
         "runtime": int(row["runtime_sec"] or 0),
         "content_type": row["content_type"] or "",

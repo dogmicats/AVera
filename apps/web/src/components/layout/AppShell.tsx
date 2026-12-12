@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { NavLink, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
 import {
   Bookmark,
@@ -100,13 +100,22 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const brandLogoSrc = isDesktop ? './app-icon.png' : './logo.png';
   const sc = prefs.shortcuts || DEFAULT_SHORTCUTS;
 
-  useEffect(() => {
+  const lastPathnameRef = useRef(location.pathname);
+  useLayoutEffect(() => {
     const idx = typeof window !== 'undefined' && typeof window.history.state?.idx === 'number' ? window.history.state.idx : 0;
     setHistState((prev) => ({
       idx,
       maxIdx: navType === 'PUSH' ? idx : Math.max(prev.maxIdx, idx),
     }));
-  }, [location.key, navType]);
+    // Switching top-level routes (e.g. Home -> Library) must always start at top before virtualizers measure;
+    // preserve scroll on browser Back (POP).
+    if (navType !== 'POP' && lastPathnameRef.current !== location.pathname) {
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+    }
+    lastPathnameRef.current = location.pathname;
+  }, [location.key, location.pathname, navType]);
 
   const canGoBack = histState.idx > 0;
   const canGoForward = histState.idx < histState.maxIdx;

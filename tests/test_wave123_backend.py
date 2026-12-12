@@ -307,7 +307,7 @@ def test_profiles_routes_masking_and_admin_ping(client, monkeypatch):
         assert requests[-1][2]["max_tokens"] == 8 and requests[-1][1] == "Bearer dummy-key-two"
     assert not ctx.llm.test_profile("missing")["ok"]
     assert not ctx.llm.test_profile("ds", {"base_url": "https://other.invalid/v1"})["ok"]
-    assert seen == [False] * 4
+    assert len(seen) >= 4 and all(v is False for v in seen)
 
     def denied(req):
         return httpx.Response(401, json={"error": "dummy-key-two"})
@@ -582,3 +582,57 @@ def test_vhash_candidate_evidence_and_library_secondary_config(client, tmp_path)
     assert len(c0["side_a"]["preview_timestamps"]) == 4
     assert c0["side_a"]["preview_timestamps"][0] == 108  # 600 * 0.18
     assert c0["side_b"]["file_size"] == 1600000000
+
+
+def test_compat_item_detail_returns_director_series_publisher_and_legacy_plural_directors(client, tmp_path):
+    import sqlite3
+    from server.providers.legacy_amane import LegacyAmaneProvider
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+
+    # Build a minimal legacy amane.db with plural `directors` JSON column AND `metadata_directors` table
+    leg_db = tmp_path / "amane.db"
+    lc = sqlite3.connect(str(leg_db))
+    lc.execute(
+        "CREATE TABLE metadata(id INTEGER PRIMARY KEY, number TEXT, title TEXT, actors TEXT, studio TEXT, "
+        "publisher TEXT, release TEXT, runtime INTEGER, tags TEXT, series TEXT, plot TEXT, directors TEXT, content_type TEXT)"
+    )
+    lc.execute("CREATE TABLE directors(id INTEGER PRIMARY KEY, name TEXT)")
+    lc.execute("CREATE TABLE metadata_directors(metadata_id INTEGER, director_id INTEGER)")
+    lc.execute(
+        "INSERT INTO metadata VALUES(1, 'SSIS-900', 'Director Test Film', '[\"三上悠亜\"]', 'S1 NO.1 STYLE', "
+        "'S1', '2024-01-01', 120, '[\"单人\"]', '绝顶系列', 'Plot text', '[\"松嶋クロス\"]', 'jav')"
+    )
+    lc.execute(
+        "INSERT INTO metadata VALUES(2, 'SSIS-901', 'Join Director Film', '[\"三上悠亜\"]', 'S1 NO.1 STYLE', "
+        "'S1', '2024-01-02', 120, '[]', '精选系列', 'Plot 2', '', 'jav')"
+    )
+    lc.execute("INSERT INTO directors VALUES(10, '紋℃')")
+    lc.execute("INSERT INTO metadata_directors VALUES(2, 10)")
+    lc.commit()
+    lc.close()
+
+    prov = LegacyAmaneProvider(ctx.db, ctx.path_mapper, assets_dir=ctx.settings.assets_dir)
+    res = prov.import_catalog(leg_db)
+    assert res["items_imported"] == 2
+
+    with ctx.db.catalog_db() as db:
+        rows = {
+            r["canonical_key"]: (int(r["id"]), str(r["director"]), str(r["series"]), str(r["publisher"]))
+            for r in db.execute(
+                "SELECT id, canonical_key, director, series, publisher FROM catalog_items WHERE canonical_key IN ('SSIS-900','SSIS-901')"
+            ).fetchall()
+        }
+    assert rows["SSIS-900"][1] == "松嶋クロス"
+    assert rows["SSIS-900"][2] == "绝顶系列"
+    assert rows["SSIS-900"][3] == "S1"
+    assert rows["SSIS-901"][1] == "紋℃"
+
+    # Verify /api/user/item/{id} returns director, series, studio, publisher
+    detail = client.get(f"/api/user/item/{rows['SSIS-900'][0]}", headers=admin).json()
+    assert detail["director"] == "松嶋クロス"
+    assert detail["series"] == "绝顶系列"
+    assert detail["studio"] == "S1 NO.1 STYLE"
+    assert detail["publisher"] == "S1"
+

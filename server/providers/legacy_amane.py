@@ -411,6 +411,19 @@ class LegacyAmaneProvider:
                 for cm in lconn.execute("SELECT * FROM comments"):
                     comments_by_mid.setdefault(int(cm["metadata_id"]), []).append(cm)
 
+            directors_by_mid: dict[int, list[str]] = {}
+            if "metadata_directors" in tables and "directors" in tables:
+                try:
+                    for dr in lconn.execute(
+                        "SELECT md.metadata_id, d.name FROM metadata_directors md "
+                        "JOIN directors d ON d.id = md.director_id ORDER BY md.metadata_id, d.id"
+                    ):
+                        dn = str(dr["name"] or "").strip()
+                        if dn:
+                            directors_by_mid.setdefault(int(dr["metadata_id"]), []).append(dn)
+                except sqlite3.OperationalError:
+                    pass
+
             stem_to_rel, url_to_rel = _load_legacy_resource_maps(lconn, tables)
 
         legacy_lib_map: dict[int, dict[str, Any]] = {}
@@ -520,6 +533,16 @@ class LegacyAmaneProvider:
                 runtime = int(r["runtime"] or 0) if "runtime" in meta_cols else 0
                 runtime_sec = runtime * 60 if 0 < runtime < 600 else runtime
 
+                dir_val = ""
+                if "director" in meta_cols:
+                    dir_val = str(r["director"] or "").strip()
+                if not dir_val and "directors" in meta_cols:
+                    d_list = [x.strip() for x in _json_list(r["directors"]) if str(x or "").strip()]
+                    if d_list:
+                        dir_val = " / ".join(dict.fromkeys(d_list))
+                if not dir_val and mid in directors_by_mid:
+                    dir_val = " / ".join(dict.fromkeys(directors_by_mid[mid]))
+
                 item_id = upsert_catalog_item(
                     cconn,
                     canonical_key=ck,
@@ -531,7 +554,7 @@ class LegacyAmaneProvider:
                     studio=str(r["studio"] or "") if "studio" in meta_cols else "",
                     series=str(r["series"] or "") if "series" in meta_cols else "",
                     publisher=str(r["publisher"] or "") if "publisher" in meta_cols else "",
-                    director=str(r["director"] or "") if "director" in meta_cols else "",
+                    director=dir_val,
                     release_date=str(r["release"] or "") if "release" in meta_cols else "",
                     runtime_sec=runtime_sec,
                     content_type=str(r["content_type"] or "") if "content_type" in meta_cols else "",

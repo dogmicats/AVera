@@ -16,6 +16,7 @@ export interface MediaItem {
   actors?: string[];
   tags?: string[];
   studio?: string;
+  publisher?: string;
   series?: string;
   series_episode_count?: number;
   series_watched_count?: number;
@@ -193,6 +194,7 @@ export interface MetaOverrideFields {
   title?: string;
   plot?: string;
   studio?: string;
+  publisher?: string;
   series?: string;
   release?: string;
   tags?: string[];
@@ -849,6 +851,7 @@ export interface SavedView {
   prefix?: string;
   minScore?: number;
   studio?: string;
+  publisher?: string;
   series?: string;
   director?: string;
   tagNames?: string[];

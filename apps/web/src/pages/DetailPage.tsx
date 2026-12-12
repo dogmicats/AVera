@@ -356,7 +356,45 @@ export const DetailPage: React.FC = () => {
                   {detail.runtime > 600 ? Math.round(detail.runtime / 60) : detail.runtime} 分钟
                 </span>
               ) : null}
-              {detail.studio ? <span className="text-xs text-[var(--text-dim)]">· {detail.studio}</span> : null}
+              {detail.studio ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    navigate(`/library?facetKind=studio&facetName=${encodeURIComponent(detail.studio || '')}`, {
+                      state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                    })
+                  }
+                  className="text-xs text-[var(--text-dim)] hover:text-white cursor-pointer"
+                >
+                  · {detail.studio}
+                </button>
+              ) : null}
+              {detail.series ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    navigate(`/library?facetKind=series&facetName=${encodeURIComponent(detail.series || '')}`, {
+                      state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                    })
+                  }
+                  className="text-xs text-[var(--ink)] hover:underline cursor-pointer"
+                >
+                  · 系列：{detail.series}
+                </button>
+              ) : null}
+              {detail.director ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    navigate(`/library?facetKind=director&facetName=${encodeURIComponent(detail.director || '')}`, {
+                      state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                    })
+                  }
+                  className="text-xs text-[var(--text-dim)] hover:text-white cursor-pointer"
+                >
+                  · 导演：{detail.director}
+                </button>
+              ) : null}
               {detail.score ? (
                 <span className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--gold)] tabular-nums">
                   <Star className="w-3.5 h-3.5 fill-current" /> {detail.score.toFixed(1)}
@@ -645,6 +683,12 @@ export const DetailPage: React.FC = () => {
                     >
                       {detail.studio}
                     </button>
+                  </div>
+                ) : null}
+                {detail.publisher && detail.publisher !== detail.studio ? (
+                  <div className="flex justify-between py-2 border-t border-[var(--stroke)]">
+                    <span className="text-[var(--text-faint)]">发行商</span>
+                    <span className="text-white/90">{detail.publisher}</span>
                   </div>
                 ) : null}
                 {detail.director ? (

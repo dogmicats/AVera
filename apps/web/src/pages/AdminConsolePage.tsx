@@ -588,32 +588,87 @@ const AiAndSubtitlesTab: React.FC = () => {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {profiles.length > 0 ? (
-            <select
-              aria-label="快捷切换已保存的 AI 方案"
-              value={poolDefault ? '' : activeProfileName}
-              onChange={(e) => {
-                if (e.target.value) void handleActivateSavedProfile(e.target.value);
-              }}
-              className="h-8 px-3 rounded-full bg-white/[0.08] border border-[var(--stroke-hi)] text-xs text-white focus:outline-none focus:border-[var(--accent)] cursor-pointer max-w-[240px]"
-            >
-              {poolDefault || !activeProfileName ? (
-                <option value="" className="bg-[var(--card)] text-[var(--text-dim)]">
-                  切换已保存方案 ({profiles.length})…
-                </option>
-              ) : null}
-              {profiles.map((p, i) => {
-                const name = String(p.name || `方案-${i}`);
-                const masked = p.api_key_masked ? ` · ${String(p.api_key_masked)}` : p.has_api_key ? ' · 已存Key' : '';
-                return (
-                  <option key={name} value={name} className="bg-[#161215] text-white">
-                    {name}
-                    {masked}
-                  </option>
-                );
-              })}
-            </select>
-          ) : null}
+          {(() => {
+            const poolList = cfg?.profiles ?? [];
+            if (poolList.length > 0) {
+              const activePoolId =
+                cfg?.default_profile_id ||
+                poolList.find(
+                  (p) =>
+                    p.base_url.trim().replace(/\/+$/, '') === String(cfg?.base_url || '').trim().replace(/\/+$/, '') &&
+                    p.model.trim() === String(cfg?.model || '').trim(),
+                )?.id ||
+                '';
+              return (
+                <label className="inline-flex items-center gap-1.5 h-8 pl-3 pr-2 rounded-full bg-white/[0.08] border border-[var(--stroke-hi)] text-xs text-[var(--text-dim)]">
+                  <span className="shrink-0">默认模型</span>
+                  <select
+                    aria-label="切换默认 AI 模型"
+                    value={activePoolId}
+                    onChange={async (e) => {
+                      const nextId = e.target.value;
+                      if (!nextId) return;
+                      const chosen = poolList.find((p) => p.id === nextId);
+                      try {
+                        await saveV1LlmConfig({ default_profile_id: nextId });
+                        pushToast(
+                          `已切换默认模型为「${chosen ? chosen.name || chosen.model : nextId}」`,
+                          'accent',
+                        );
+                        await refetchCfg();
+                      } catch (err) {
+                        pushToast(err instanceof Error ? err.message : '切换默认模型失败', 'danger');
+                      }
+                    }}
+                    className="bg-transparent text-white font-medium focus:outline-none cursor-pointer max-w-[210px]"
+                  >
+                    {!activePoolId ? (
+                      <option value="" className="bg-[#161215] text-[var(--text-dim)]">
+                        选择默认模型…
+                      </option>
+                    ) : null}
+                    {poolList.map((p) => {
+                      const lbl = p.name && p.name.includes(p.model) ? p.name : `${p.name || p.model} · ${p.model}`;
+                      return (
+                        <option key={p.id} value={p.id} className="bg-[#161215] text-white">
+                          {lbl}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </label>
+              );
+            }
+            if (profiles.length > 0) {
+              return (
+                <select
+                  aria-label="快捷切换已保存的 AI 方案"
+                  value={activeProfileName}
+                  onChange={(e) => {
+                    if (e.target.value) void handleActivateSavedProfile(e.target.value);
+                  }}
+                  className="h-8 px-3 rounded-full bg-white/[0.08] border border-[var(--stroke-hi)] text-xs text-white focus:outline-none focus:border-[var(--accent)] cursor-pointer max-w-[240px]"
+                >
+                  {!activeProfileName ? (
+                    <option value="" className="bg-[var(--card)] text-[var(--text-dim)]">
+                      切换已保存方案 ({profiles.length})…
+                    </option>
+                  ) : null}
+                  {profiles.map((p, i) => {
+                    const name = String(p.name || `方案-${i}`);
+                    const masked = p.api_key_masked ? ` · ${String(p.api_key_masked)}` : p.has_api_key ? ' · 已存Key' : '';
+                    return (
+                      <option key={name} value={name} className="bg-[#161215] text-white">
+                        {name}
+                        {masked}
+                      </option>
+                    );
+                  })}
+                </select>
+              );
+            }
+            return null;
+          })()}
           <GlassCapsule
             size="sm"
             active={paused}
