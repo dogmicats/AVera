@@ -424,6 +424,19 @@ class LegacyAmaneProvider:
                 except sqlite3.OperationalError:
                     pass
 
+            user_tags_by_mid: dict[int, list[str]] = {}
+            if "metadata_user_tags" in tables and "user_tags" in tables:
+                try:
+                    for utr in lconn.execute(
+                        "SELECT mut.metadata_id, ut.name FROM metadata_user_tags mut "
+                        "JOIN user_tags ut ON ut.id = mut.user_tag_id ORDER BY mut.metadata_id, ut.id"
+                    ):
+                        utn = str(utr["name"] or "").strip()
+                        if utn:
+                            user_tags_by_mid.setdefault(int(utr["metadata_id"]), []).append(utn)
+                except sqlite3.OperationalError:
+                    pass
+
             stem_to_rel, url_to_rel = _load_legacy_resource_maps(lconn, tables)
 
         legacy_lib_map: dict[int, dict[str, Any]] = {}
@@ -543,6 +556,11 @@ class LegacyAmaneProvider:
                 if not dir_val and mid in directors_by_mid:
                     dir_val = " / ".join(dict.fromkeys(directors_by_mid[mid]))
 
+                merged_tags = list(_json_list(r["tags"]) if "tags" in meta_cols else [])
+                for utn in user_tags_by_mid.get(mid, []):
+                    if utn not in merged_tags:
+                        merged_tags.append(utn)
+
                 item_id = upsert_catalog_item(
                     cconn,
                     canonical_key=ck,
@@ -550,7 +568,7 @@ class LegacyAmaneProvider:
                     title=str(r["title"] or "") if "title" in meta_cols else "",
                     plot=str(r["plot"] or "") if "plot" in meta_cols else "",
                     actors=_json_list(r["actors"]) if "actors" in meta_cols else [],
-                    tags=_json_list(r["tags"]) if "tags" in meta_cols else [],
+                    tags=merged_tags,
                     studio=str(r["studio"] or "") if "studio" in meta_cols else "",
                     series=str(r["series"] or "") if "series" in meta_cols else "",
                     publisher=str(r["publisher"] or "") if "publisher" in meta_cols else "",

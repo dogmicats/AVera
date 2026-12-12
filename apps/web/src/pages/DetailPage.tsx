@@ -204,11 +204,16 @@ export const DetailPage: React.FC = () => {
   const handleAnalyze = async () => {
     setAnalyzing(true);
     try {
-      await triggerChapterAnalyze(detail.id, false);
-      pushToast('已提交 AI 剧情章节拆解任务', 'accent');
+      const res = await triggerChapterAnalyze(detail.id, Boolean(chapters?.chapters?.length));
+      if (res?.status === 'no_plot') {
+        pushToast(res.error || '未找到足够的中文字幕台词，暂无法生成剧情章节', 'info');
+      } else {
+        pushToast('AI 剧情章节拆解已完成', 'accent');
+      }
       await refetchChapters();
-    } catch {
-      pushToast('触发拆解失败，请检查管理台 AI 接口配置', 'danger');
+      void qc.invalidateQueries({ queryKey: ['item', metaId] });
+    } catch (e) {
+      pushToast(e instanceof Error && e.message ? e.message : '触发拆解失败，请检查管理台 AI 接口配置', 'danger');
     } finally {
       setAnalyzing(false);
     }
@@ -598,21 +603,54 @@ export const DetailPage: React.FC = () => {
               <SectionHeader title="演职员与归属" />
               <div className="space-y-3 text-xs">
                 <div>
-                  <div className="text-[var(--text-faint)] mb-1.5">主演</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(detail.actors || []).map((name) => (
-                      <GlassCapsule
-                        key={name}
-                        size="sm"
-                        onClick={() =>
-                          navigate(`/library?facetKind=actor&facetName=${encodeURIComponent(name)}`, {
-                            state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
-                          })
-                        }
-                      >
-                        {name}
-                      </GlassCapsule>
-                    ))}
+                  <div className="text-[var(--text-faint)] mb-2">主演</div>
+                  <div className="flex flex-wrap gap-2">
+                    {((detail.actor_details && detail.actor_details.length > 0)
+                      ? detail.actor_details
+                      : (detail.actors || []).map((name) => ({ id: 0, name, avatar: '', age: null as number | null }))
+                    ).map((actor) => {
+                      const avatarUrl = actor.avatar ? transport.resolveMediaUrl(actor.avatar) : '';
+                      const targetUrl =
+                        actor.id && actor.id > 0
+                          ? `/actors/${actor.id}`
+                          : `/library?facetKind=actor&facetName=${encodeURIComponent(actor.name)}`;
+                      return (
+                        <button
+                          key={`${actor.id}-${actor.name}`}
+                          type="button"
+                          onClick={() =>
+                            navigate(targetUrl, {
+                              state: { returnTo: `/item/${detail.id}`, returnLabel: `返回 ${detail.number}` },
+                            })
+                          }
+                          className="group inline-flex items-center gap-2 pl-1.5 pr-3 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.14] border border-[var(--stroke)] hover:border-[var(--ink)] transition-colors cursor-pointer"
+                        >
+                          {avatarUrl ? (
+                            <img
+                              src={avatarUrl}
+                              alt={actor.name}
+                              loading="lazy"
+                              className="w-7 h-7 rounded-full object-cover object-top bg-black/40 border border-white/15 shrink-0"
+                            />
+                          ) : (
+                            <span className="w-7 h-7 rounded-full bg-white/[0.1] border border-white/15 flex items-center justify-center text-[11px] font-semibold text-white/75 shrink-0">
+                              {actor.name.slice(0, 1)}
+                            </span>
+                          )}
+                          <span className="text-xs font-medium text-white group-hover:text-[var(--ink)]">
+                            {actor.name}
+                          </span>
+                          {typeof actor.age === 'number' && actor.age > 0 ? (
+                            <span
+                              title="本片发行时的出演年龄"
+                              className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold tabular-nums bg-[rgba(var(--accent-rgb),0.18)] text-[var(--ink)]"
+                            >
+                              {actor.age}岁
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
                 {typeof itemFacets?.prefix === 'string' && itemFacets.prefix ? (
@@ -782,7 +820,10 @@ export const DetailPage: React.FC = () => {
 
           {siblings.length > 0 ? (
             <section>
-              <SectionHeader title="同番号前缀 / 同厂牌关联" badge={`${siblings.length} 部`} />
+              <SectionHeader
+                title={detail.series ? `同系列作品 · ${detail.series}` : '同系列作品'}
+                badge={`${siblings.length} 部`}
+              />
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-4">
                 {siblings.slice(0, 6).map((s, idx) => (
                   <PosterCard key={String(s.id || s.canonical_key || idx)} item={s as unknown as typeof detail} />

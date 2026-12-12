@@ -531,6 +531,25 @@ def build_compat_router() -> APIRouter:
         data["my_comment_count"] = len(mine_comments)
         data["my_rating"] = ctx.discovery.get_rating(ck, user_id=principal.user_id)["score"]
         data["collection_ids"] = ctx.discovery.get_item_collections(ck, user_id=principal.user_id)["ids"]
+        cast_rows = ctx.discovery.get_item_cast(ck).get("items") or []
+        cast_by_name = {str(c.get("name") or ""): c for c in cast_rows if c.get("name")}
+        ordered_cast: list[dict[str, Any]] = []
+        seen_cast_names: set[str] = set()
+        for nm in data.get("actors") or []:
+            nms = str(nm or "").strip()
+            if not nms or nms in seen_cast_names:
+                continue
+            seen_cast_names.add(nms)
+            if nms in cast_by_name:
+                ordered_cast.append(cast_by_name[nms])
+            else:
+                ordered_cast.append({"id": 0, "name": nms, "gender": "female", "age": None, "avatar": ""})
+        for c in cast_rows:
+            nms = str(c.get("name") or "").strip()
+            if nms and nms not in seen_cast_names:
+                seen_cast_names.add(nms)
+                ordered_cast.append(c)
+        data["actor_details"] = ordered_cast
         with ctx.db.user_db() as uconn:
             data["watch_later"] = bool(
                 uconn.execute("SELECT 1 FROM watch_later WHERE user_id = ? AND canonical_key = ?", (principal.user_id, ck)).fetchone()
@@ -542,6 +561,25 @@ def build_compat_router() -> APIRouter:
                     (principal.user_id, ck),
                 )
             ]
+            ch_row = uconn.execute(
+                "SELECT status, chapters_json, summary FROM media_chapters WHERE canonical_key = ? ORDER BY updated_at DESC LIMIT 1",
+                (ck,),
+            ).fetchone()
+            if ch_row and str(ch_row["status"] or "") == "ok":
+                try:
+                    ch_list = json.loads(ch_row["chapters_json"] or "[]")
+                except Exception:
+                    ch_list = []
+                data["has_chapters"] = len(ch_list) > 0
+                data["chapter_count"] = len(ch_list)
+                if ch_row["summary"]:
+                    data["plot_summary"] = str(ch_row["summary"])
+            else:
+                data["has_chapters"] = False
+                data["chapter_count"] = 0
+            data["has_story"] = bool(
+                uconn.execute("SELECT 1 FROM story_scripts WHERE canonical_key = ? LIMIT 1", (ck,)).fetchone()
+            )
         ov = ctx.query_builder.load_overrides_map([ck], user_id=principal.user_id).get(ck)
         ctx.query_builder.apply_overrides_to_card(data, ov)
         return data

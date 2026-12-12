@@ -148,7 +148,7 @@ export const AdminConsolePage: React.FC = () => {
         </div>
         <div className="flex items-center gap-2">
           <GlassCapsule size="sm" onClick={() => setMigrationDrawerOpen(true)}>
-            <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--ink)]" /> 旧版 Amane 搬家
+            <ArrowRightLeft className="w-3.5 h-3.5 text-[var(--ink)]" /> 数据搬家
           </GlassCapsule>
           <GlassCapsule size="sm" onClick={openConnectModal}>
             <Server className="w-3.5 h-3.5" /> 连接设置
@@ -191,7 +191,7 @@ export const AdminConsolePage: React.FC = () => {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <div className="text-base font-bold text-white">旧版 Amane 无痛搬家向导</div>
+              <div className="text-base font-bold text-white">无痛数据搬家向导</div>
               <GlassCapsule size="sm" onClick={() => setMigrationDrawerOpen(false)}>关闭</GlassCapsule>
             </div>
             <MigrationWizardPanel />
@@ -298,49 +298,18 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onOpenMigration: () => vo
       ) : null}
 
       {inboxItems.length > 0 ? (
-        <div className="glass-card p-6 space-y-3 border-amber-400/30">
-          <SectionHeader
-            title="待确认番号的文件"
-            badge={`${inboxItems.length} 条`}
-            subtitle="修正一次后系统自动记住规则，同类文件名以后不再打扰"
-          />
-          {inboxItems.slice(0, 5).map((it) => (
-            <div key={it.id} className="p-3.5 rounded-2xl bg-black/30 border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="min-w-0 flex-1">
-                <div className="font-mono text-white truncate">{it.file_path}</div>
-                {it.fix_hint ? <div className="text-[11px] text-[var(--text-dim)] mt-0.5">{it.fix_hint}</div> : null}
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <input
-                  value={fixDrafts[it.id] ?? it.guessed_number ?? ''}
-                  onChange={(e) => setFixDrafts((p) => ({ ...p, [it.id]: e.target.value }))}
-                  placeholder="正确番号"
-                  className="px-3 py-1.5 rounded-xl bg-white/[0.07] border border-[var(--stroke)] text-white w-36"
-                />
-                <PrimaryCta
-                  size="sm"
-                  onClick={async () => {
-                    const num = (fixDrafts[it.id] ?? it.guessed_number ?? '').trim();
-                    if (!num) return;
-                    await fixTriageItem(it.id, num, true);
-                    pushToast(`已纠正为 ${num} 并重刮`, 'accent');
-                    await refetchInbox();
-                  }}
-                >
-                  <Inbox className="w-3 h-3" /> 纠偏
-                </PrimaryCta>
-                <GlassCapsule
-                  size="sm"
-                  onClick={async () => {
-                    await markTriageNonStandard(it.id, it.file_path.split(/[\\/]/).pop() || '非标影片');
-                    await refetchInbox();
-                  }}
-                >
-                  非标
-                </GlassCapsule>
-              </div>
+        <div className="glass-card p-5 border-amber-400/30 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="text-sm font-bold text-amber-200">
+              有 {inboxItems.length} 个文件待确认番号或归类
             </div>
-          ))}
+            <div className="text-xs text-[var(--text-dim)]">
+              支持按文件夹扎堆忽略、一键清理误扫花絮或批量重刮，修正一次后自动记住规则。
+            </div>
+          </div>
+          <PrimaryCta size="sm" onClick={onGoLibrary}>
+            前往批量处理 <ArrowRight className="w-3.5 h-3.5" />
+          </PrimaryCta>
         </div>
       ) : null}
 

@@ -473,24 +473,98 @@ export async function testProxyChannel(channel: string, targetUrl: string): Prom
   });
 }
 
-// --- 3. Legacy Amane 3-Step Migration Wizard ---
+// --- 3. Multi-Platform Migration Wizard (Amane / Emby / Jvedio) + Media Slimmer ---
+export interface MigrationStage {
+  key: string;
+  label: string;
+  status: 'pending' | 'running' | 'done' | 'skipped' | 'cancelled' | 'error' | string;
+  detail?: string;
+}
+
+export interface MigrationProgressState {
+  running: boolean;
+  mode?: string;
+  phase?: string;
+  phase_label?: string;
+  percent?: number;
+  current?: number;
+  total?: number;
+  status?: string;
+  cancel_requested?: boolean;
+  can_resume?: boolean;
+  completed_stages?: string[];
+  stages?: MigrationStage[];
+  result?: MigrationResult | null;
+  error?: string;
+  updated_at?: string;
+}
+
+export interface MigrationAutoDetect {
+  ready: boolean;
+  legacy_dir: string;
+  legacy_user_dir: string;
+  legacy_resources_dir: string;
+  has_amane_db?: boolean;
+  has_user_db?: boolean;
+  has_resources?: boolean;
+  variant?: string;
+}
+
 export interface MigrationResult {
   ok: boolean;
+  accepted?: boolean;
+  already_running?: boolean;
   dry_run?: boolean;
   summary?: Record<string, number>;
   tables?: Record<string, number>;
+  reconciliation?: Record<string, { legacy?: number; migrated?: number; ghosts?: number }>;
   catalog_items?: number;
   sources?: number;
   warnings?: string[];
+  progress?: MigrationProgressState;
   [k: string]: unknown;
 }
 
-export async function runMigrationDryRun(payload: {
+export interface MigrationPayloadInput {
   legacy_dir: string;
   legacy_user_dir?: string;
+  legacy_resources_dir?: string;
   translations_db_path?: string;
   link_mode?: string;
-}): Promise<MigrationResult> {
+  include_resources?: boolean;
+  resources_mode?: string;
+  async_mode?: boolean;
+}
+
+export async function fetchMigrationAutoDetect(): Promise<MigrationAutoDetect> {
+  return transport.request('/api/v1/migration/auto-detect');
+}
+
+export async function fetchMigrationProgress(): Promise<MigrationProgressState> {
+  const res = await transport.request<{ ok?: boolean; progress?: MigrationProgressState }>('/api/v1/migration/progress');
+  return res.progress || { running: false };
+}
+
+export async function cancelMigrationJob(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/migration/cancel', { method: 'POST' });
+}
+
+export async function resumeMigrationJob(payload?: Partial<MigrationPayloadInput>): Promise<MigrationResult> {
+  return transport.request('/api/v1/migration/resume', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export async function repairMigrationPosters(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/migration/repair-posters', {
+    method: 'POST',
+    body: JSON.stringify({}),
+    timeoutMs: 120000,
+  });
+}
+
+export async function runMigrationDryRun(payload: MigrationPayloadInput): Promise<MigrationResult> {
   return transport.request('/api/v1/migration/dry-run', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -498,12 +572,7 @@ export async function runMigrationDryRun(payload: {
   });
 }
 
-export async function runMigrationExecute(payload: {
-  legacy_dir: string;
-  legacy_user_dir?: string;
-  translations_db_path?: string;
-  link_mode?: string;
-}): Promise<MigrationResult> {
+export async function runMigrationExecute(payload: MigrationPayloadInput): Promise<MigrationResult> {
   return transport.request('/api/v1/migration/run', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -511,16 +580,109 @@ export async function runMigrationExecute(payload: {
   });
 }
 
-export async function runMigrationIncremental(payload: {
-  legacy_dir: string;
-  legacy_user_dir?: string;
-  translations_db_path?: string;
-  link_mode?: string;
-}): Promise<MigrationResult> {
+export async function runMigrationIncremental(payload: MigrationPayloadInput): Promise<MigrationResult> {
   return transport.request('/api/v1/migration/incremental', {
     method: 'POST',
     body: JSON.stringify(payload),
     timeoutMs: 120000,
+  });
+}
+
+export async function uploadJvedioDb(file: File, dryRun = true): Promise<Record<string, unknown>> {
+  const fd = new FormData();
+  fd.append('file', file);
+  return transport.request(`/api/v1/migration/jvedio/upload?dry_run=${dryRun ? 'true' : 'false'}`, {
+    method: 'POST',
+    body: fd,
+    timeoutMs: 120000,
+  });
+}
+
+export interface MediaSlimProgress {
+  running: boolean;
+  status?: string;
+  phase?: string;
+  phase_label?: string;
+  percent?: number;
+  scanned?: number;
+  total?: number;
+  converted?: number;
+  removed_orphans?: number;
+  saved_bytes?: number;
+  saved_gb?: number;
+  error?: string;
+}
+
+export async function startMediaSlim(): Promise<{ ok?: boolean; progress?: MediaSlimProgress }> {
+  return transport.request('/api/v1/storage/slim/start', { method: 'POST' });
+}
+
+export async function fetchMediaSlimProgress(): Promise<MediaSlimProgress> {
+  const res = await transport.request<{ ok?: boolean; progress?: MediaSlimProgress }>('/api/v1/storage/slim/progress');
+  return res.progress || { running: false };
+}
+
+export async function cancelMediaSlim(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/storage/slim/cancel', { method: 'POST' });
+}
+
+export async function fetchStorageReport(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/storage');
+}
+
+export async function fetchScraperMirrors(): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/scraper/mirrors');
+}
+
+export async function speedTestScraperMirrors(source = 'all', autoSwitch = true): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/scraper/mirrors/speed-test', {
+    method: 'POST',
+    body: JSON.stringify({ source, auto_switch: autoSwitch }),
+    timeoutMs: 60000,
+  });
+}
+
+export interface TriageClusterItem {
+  cluster_type: 'prefix' | 'folder' | string;
+  cluster_key: string;
+  count: number;
+  triage_ids: number[];
+  samples?: string[];
+  suggested_action?: string;
+  suggested_content_type?: string;
+}
+
+export async function fetchTriageClusters(): Promise<{ clusters: TriageClusterItem[]; total_open?: number }> {
+  const res = await transport.request<{ clusters?: TriageClusterItem[]; items?: TriageClusterItem[]; total_open?: number }>('/api/v1/triage/clusters');
+  return {
+    clusters: Array.isArray(res.clusters) ? res.clusters : Array.isArray(res.items) ? res.items : [],
+    total_open: res.total_open,
+  };
+}
+
+export async function batchTriageAction(
+  ids: number[],
+  action: 'ignore' | 'non_standard' | 'retry' | 'purge_sidecars',
+): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/triage/batch', {
+    method: 'POST',
+    body: JSON.stringify({ ids, action }),
+    timeoutMs: 60000,
+  });
+}
+
+export async function resolveTriageCluster(payload: {
+  cluster_type: 'prefix' | 'folder';
+  cluster_key: string;
+  action: 'reclassify' | 'learn_prefix_and_rescrape' | 'ignore';
+  content_type?: string;
+  set_dir_default?: boolean;
+  triage_ids?: number[];
+}): Promise<Record<string, unknown>> {
+  return transport.request('/api/v1/triage/cluster-resolve', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 60000,
   });
 }
 

@@ -3,7 +3,26 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 22:26
+## [0.3.5-m3.5.1] - 2026-12-12 22:40
+
+> 影响前序版本：① 影片详情页「主演」升级为带圆形头像与拍摄年龄（`XX岁`）的可点名片，点进直接跳转演员详情页；下方「同系列作品」标题与「同番号前缀作品 / 同片商作品」彻底解耦；② 修复点击导演后筛选失效返回全库的 Bug；③ 补齐 `/api/user/chapters/{id}` 与 `/api/user/chapters/analyze` 兼容路由，已迁移的 10,166 部 AI 剧情章节立即可见；④ 旧版数据迁移补齐漏搬的 `translations.db`（`translations` 表）、`user_tags` / `metadata_user_tags`、维度与演员 `is_favorite` 及 `img_dims` / `name_pinyin`；⑤ 管理工作台正式移植旧网页打磨好的多平台无痛搬家向导（Amane 断点进度条 + Emby 精准挑库 + Jvedio 上传 + 图库瘦身）与「自动入库与刮削状态」工作卡（放回「片库与清理」主视线内，含集群批量待确认、试刮与镜像测速）。
+
+### Fixed & Upgraded (详情页导演/主演头像年龄/章节修复 + 全量旧库漏项补搬 + 新网页搬家与刮削就位)
+- **导演/发行商维度筛选修复 (`server/domains/query_builder.py`)**:
+  - `query_browse()` 补齐 `facet_kind == "director"`（兼容多导演 `/` `,` `、` 拆分匹配）与 `"publisher"` 过滤及 `override_keys_for()` 支持，彻底消除从详情页点进导演返回全库 14,947 部的问题。
+- **详情页演员头像 + 拍摄年龄 + 剧情章节兼容路由修复 (`server/compat/router.py`, `server/compat/m35_compat.py`, `apps/web/src/pages/DetailPage.tsx`, `apps/web/src/types/amane.ts`)**:
+  - `GET /api/user/item/{id}` 附带 `actor_details`（复用 `get_item_cast()` 自动计算发行日出演年龄与签名头像）及 `has_chapters`/`chapter_count`/`has_story`；
+  - `server/compat/m35_compat.py` 补齐缺失的 `GET /api/user/chapters/{item_id}` 与 `POST /api/user/chapters/analyze`（此前全员 404 导致已迁移章节显示为空且手动拆解失败），并返回明确人话状态/报错；
+  - `DetailPage` 渲染主演头像+年龄标签、拆分「同系列作品」标题（不再与同番号前缀/同厂牌混称）、透传真实拆解错误提示。
+- **旧版 Amane 迁移全表审计与 4 项漏搬修补 (`server/db/migrate_v3.py`, `server/providers/legacy_amane.py`)**:
+  - `translations.db` 兼容读取 `translations` 表（原仅查 `backfill` 表导致漏掉 17,674 条中文翻译缓存）；
+  - `LegacyAmaneProvider` 同步合并旧库 `user_tags` / `metadata_user_tags`（924 条用户自定义标签）；
+  - `migrate_v3.py` 同步迁入旧库 `directors/studios/series/tags/publishers/actors.is_favorite` 收藏与 `user.db` 的 `img_dims`/`name_pinyin` 性能缓存。
+- **旧网页打磨好的搬家与刮削正式就位新版工作台 (`apps/web/src/components/admin/MigrationAndCaretakerPanels.tsx`, `apps/web/src/components/admin/ScraperQualityOrganizerPanels.tsx`, `apps/web/src/pages/AdminConsolePage.tsx`, `apps/web/src/api/averaV1.ts`)**:
+  - 搬家抽屉升级为多平台只读搬家向导（Amane 后台刷新不断线进度条/暂停/断点续传/边搬边瘦身 + Emby/Jellyfin 精准挑库 + Jvedio `.sqlite` 上传 + 图库无损瘦身进度卡）；
+  - 「片库与清理」主视线内新增「自动入库与刮削状态」工作卡（实时任务队列进度 + 集群批量待确认/一键清花絮 + 单号试刮 + 镜像池测速切源 + 图库瘦身），补齐回归单测 `tests/test_wave123_backend.py` 与 `packages/api-schema/openapi-v1.json`（532 路径）。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-12 22:26)
 
 > 影响前序版本：① 文件夹次级配置卡新增可编辑的「文件夹路径」输入框与「浏览选择路径」下拉，并探测显示 Docker 容器层真实只读挂载状态（`mount_read_only`）；② 洗版移入回收站精准区分「应用内只读保护」与「Docker 容器 `:ro` 只读挂载」并展示清晰人话提示与解法。
 

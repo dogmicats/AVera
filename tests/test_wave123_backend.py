@@ -732,3 +732,111 @@ def test_home_distinct_covers_and_local_cloud_archive_plugin(client, tmp_path):
     assert [g["canonical_key"] for g in client.get("/api/v1/quality/redundant", headers=admin).json()["groups"]] == ["ABP-100"]
 
 
+def test_director_facet_actor_age_chapters_compat_and_full_legacy_migration(client, tmp_path):
+    import sqlite3
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+
+    # Build a synthetic legacy Amane directory with user_tags, is_favorite, translations.db (translations table), user.db (img_dims + name_pinyin)
+    leg_dir = tmp_path / "amane-data"
+    leg_user_dir = tmp_path / "amane-user-data"
+    leg_dir.mkdir()
+    leg_user_dir.mkdir()
+
+    ac = sqlite3.connect(str(leg_dir / "amane.db"))
+    ac.execute(
+        "CREATE TABLE metadata(id INTEGER PRIMARY KEY, number TEXT, title TEXT, actors TEXT, studio TEXT, "
+        "publisher TEXT, release TEXT, runtime INTEGER, tags TEXT, series TEXT, plot TEXT, directors TEXT, content_type TEXT)"
+    )
+    ac.execute("CREATE TABLE actors(id INTEGER PRIMARY KEY, name TEXT, gender TEXT, birthday TEXT, image_urls TEXT, is_favorite INTEGER DEFAULT 0)")
+    ac.execute("CREATE TABLE metadata_actors(metadata_id INTEGER, actor_id INTEGER)")
+    ac.execute("CREATE TABLE directors(id INTEGER PRIMARY KEY, name TEXT, is_favorite INTEGER DEFAULT 0)")
+    ac.execute("CREATE TABLE metadata_directors(metadata_id INTEGER, director_id INTEGER)")
+    ac.execute("CREATE TABLE studios(id INTEGER PRIMARY KEY, name TEXT, is_favorite INTEGER DEFAULT 0)")
+    ac.execute("CREATE TABLE user_tags(id INTEGER PRIMARY KEY, name TEXT)")
+    ac.execute("CREATE TABLE metadata_user_tags(metadata_id INTEGER, user_tag_id INTEGER)")
+    ac.execute(
+        "INSERT INTO metadata VALUES(101, 'MIDA-649', 'MIDA Test', '[\"石川澪\"]', 'MOODYZ', 'MOODYZ', "
+        "'2026-06-03', 120, '[\"单体作品\"]', '精选系列', 'Plot', '[\"嵐山みちる\"]', 'jav')"
+    )
+    ac.execute(
+        "INSERT INTO metadata VALUES(102, 'SSIS-888', 'Other Film', '[\"三上悠亜\"]', 'S1', 'S1', "
+        "'2025-01-01', 120, '[\"单体作品\"]', '', 'Plot2', '[\"紋℃\"]', 'jav')"
+    )
+    ac.execute("INSERT INTO actors VALUES(1, '石川澪', 'female', '2002-03-20', '[\"https://img.example/mio.jpg\"]', 1)")
+    ac.execute("INSERT INTO metadata_actors VALUES(101, 1)")
+    ac.execute("INSERT INTO directors VALUES(1, '嵐山みちる', 1)")
+    ac.execute("INSERT INTO metadata_directors VALUES(101, 1)")
+    ac.execute("INSERT INTO studios VALUES(1, 'MOODYZ', 1)")
+    ac.execute("INSERT INTO user_tags VALUES(1, '网友推荐')")
+    ac.execute("INSERT INTO metadata_user_tags VALUES(101, 1)")
+    ac.commit()
+    ac.close()
+
+    tc = sqlite3.connect(str(leg_dir / "translations.db"))
+    tc.execute("CREATE TABLE translations(text_hash TEXT, target TEXT, field TEXT, prompt_hash TEXT, translation TEXT)")
+    tc.execute("INSERT INTO translations VALUES('h1', 'zh_cn', 'title', 'p1', '中文标题1')")
+    tc.execute("INSERT INTO translations VALUES('h2', 'zh_cn', 'plot', 'p1', '中文简介2')")
+    tc.commit()
+    tc.close()
+
+    uc = sqlite3.connect(str(leg_user_dir / "user.db"))
+    uc.execute("CREATE TABLE img_dims(url TEXT PRIMARY KEY, w INTEGER, h INTEGER, updated_at TEXT)")
+    uc.execute("INSERT INTO img_dims VALUES('https://img.example/1.jpg', 800, 538, '2026-01-01')")
+    uc.execute("CREATE TABLE name_pinyin(kind TEXT, name TEXT, initials TEXT, pinyin TEXT)")
+    uc.execute("INSERT INTO name_pinyin VALUES('actor', '石川澪', 'scl', 'shichuanling')")
+    uc.execute(
+        "CREATE TABLE media_chapters(metadata_id INTEGER PRIMARY KEY, subtitle_sha256 TEXT, prompt_ver TEXT, "
+        "summary TEXT, chapters_json TEXT, status TEXT, updated_at TEXT)"
+    )
+    uc.execute(
+        "INSERT INTO media_chapters VALUES(101, 'sha1', 'v1', '剧情摘要测试', "
+        "'[{\"idx\":1,\"start_ms\":1000,\"end_ms\":60000,\"kind\":\"plot\",\"title\":\"开篇\",\"detail\":\"细节\"}]', 'ok', '2026-12-08')"
+    )
+    uc.commit()
+    uc.close()
+
+    mig_res = ctx.migration.migrate(leg_dir, legacy_user_dir=leg_user_dir, include_resources=False, user_id=1)
+    assert mig_res["ok"] is True
+
+    # 1. Verify translations.db (translations table), user_tags, facet/actor favorites, img_dims & name_pinyin all migrated!
+    with ctx.db.catalog_db() as cconn:
+        assert cconn.execute("SELECT COUNT(*) FROM translation_cache").fetchone()[0] == 2
+        m_row = cconn.execute("SELECT id, tags_json FROM catalog_items WHERE canonical_key = 'MIDA-649'").fetchone()
+        assert m_row is not None
+        m_id = int(m_row["id"])
+        assert "网友推荐" in json.loads(m_row["tags_json"] or "[]")
+    with ctx.db.user_db() as uconn:
+        assert uconn.execute("SELECT COUNT(*) FROM img_dims").fetchone()[0] == 1
+        assert uconn.execute("SELECT COUNT(*) FROM name_pinyin").fetchone()[0] == 1
+        assert uconn.execute("SELECT COUNT(*) FROM actor_favorites WHERE actor_key='石川澪'").fetchone()[0] == 1
+        dfav = uconn.execute("SELECT value_json FROM app_settings WHERE key='facet_favorites:1:director'").fetchone()
+        assert dfav and "嵐山みちる" in json.loads(dfav["value_json"])
+
+    # 2. Director facet filter returns ONLY MIDA-649 (NOT all films!)
+    b_dir = client.get("/api/user/browse", params={"facet_kind": "director", "facet_name": "嵐山みちる"}, headers=admin).json()
+    assert b_dir["total"] == 1
+    assert [it["number"] for it in b_dir["items"]] == ["MIDA-649"]
+
+    b_pub = client.get("/api/user/browse", params={"facet_kind": "publisher", "facet_name": "MOODYZ"}, headers=admin).json()
+    assert b_pub["total"] == 1
+
+    # 3. Item detail returns actor_details (avatar + shooting age 24岁 on 2026-06-03 for 2002-03-20 birthday) + has_chapters
+    det = client.get(f"/api/user/item/{m_id}", headers=admin).json()
+    assert det["has_chapters"] is True and det["chapter_count"] == 1
+    assert len(det["actor_details"]) == 1
+    assert det["actor_details"][0]["name"] == "石川澪"
+    assert det["actor_details"][0]["age"] == 24
+    assert det["actor_details"][0]["avatar"]
+
+    # 4. Compat GET /api/user/chapters/{id} returns migrated chapters & POST /api/user/chapters/analyze works without 404!
+    ch = client.get(f"/api/user/chapters/{m_id}", headers=admin).json()
+    assert ch["ok"] is True and ch["status"] == "ok" and len(ch["chapters"]) == 1
+    assert ch["summary"] == "剧情摘要测试"
+
+    an = client.post("/api/user/chapters/analyze", headers=admin, json={"metadata_id": m_id, "force": False}).json()
+    assert an["ok"] is True and an["status"] in ("ok", "no_plot")
+
+
+

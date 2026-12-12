@@ -756,7 +756,7 @@ class UnifiedQueryBuilder:
         facet_name = str(params.get("facet_name") or "").strip()
         facet_override_cks = (
             self.override_keys_for(facet_kind, facet_name, user_id=user_id)
-            if facet_kind in ("series", "tag", "studio", "actor") and facet_name
+            if facet_kind in ("series", "tag", "studio", "actor", "director", "publisher") and facet_name
             else set()
         )
 
@@ -969,6 +969,13 @@ class UnifiedQueryBuilder:
                             continue
                         if facet_kind == "studio" and str(r["studio"] or "") != facet_name:
                             continue
+                        if facet_kind == "publisher" and str(r["publisher"] or "") != facet_name:
+                            continue
+                        if facet_kind == "director":
+                            dir_raw = str(r["director"] or "").strip()
+                            dir_parts = [p.strip() for p in re.split(r"[/,、]", dir_raw) if p.strip()]
+                            if dir_raw != facet_name and facet_name not in dir_parts:
+                                continue
                         if facet_kind == "actor" and not any(facet_name in str(a) for a in actors):
                             continue
                         if facet_kind == "tag" and facet_name not in tags:
@@ -978,8 +985,11 @@ class UnifiedQueryBuilder:
                     continue
                 if studio_name and str(r["studio"] or "") != studio_name:
                     continue
-                if director_name and str(r["director"] or "") != director_name:
-                    continue
+                if director_name:
+                    dir_raw = str(r["director"] or "").strip()
+                    dir_parts = [p.strip() for p in re.split(r"[/,、]", dir_raw) if p.strip()]
+                    if dir_raw != director_name and director_name not in dir_parts:
+                        continue
                 if publisher_name and str(r["publisher"] or "") != publisher_name:
                     continue
                 if actor_filter and not any(actor_filter.lower() in str(a).lower() for a in actors):

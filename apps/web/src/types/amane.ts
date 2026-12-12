@@ -201,11 +201,20 @@ export interface MetaOverrideFields {
   actors?: string[];
 }
 
+export interface ActorDetail {
+  id: number;
+  name: string;
+  gender?: string;
+  age?: number | null;
+  avatar?: string;
+}
+
 export interface ItemDetail extends MediaItem {
   favorite: boolean;
   position: number;
   duration: number;
   finished: boolean;
+  actor_details?: ActorDetail[];
   files: MediaFile[];
   sources?: MediaSourceItem[];
   marks: string[];

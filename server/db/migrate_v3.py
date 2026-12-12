@@ -1188,8 +1188,12 @@ class LegacyMigrationEngine:
             with open_legacy_ro(paths["translations_db"]) as conn:
                 tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "backfill" in tbls:
-                    translations_count = int(
+                    translations_count += int(
                         conn.execute("SELECT COUNT(*) FROM backfill WHERE status = 'ok'").fetchone()[0]
+                    )
+                if "translations" in tbls:
+                    translations_count += int(
+                        conn.execute("SELECT COUNT(*) FROM translations WHERE TRIM(COALESCE(translation,'')) != ''").fetchone()[0]
                     )
         self._set_stage("user_db", "done", f"个人记录 {sum(table_counts.values()):,} 条 · 翻译 {translations_count:,} 条")
 
@@ -1416,9 +1420,11 @@ class LegacyMigrationEngine:
             self._set_progress(phase="translations", phase_label="正在导入中文翻译缓存…", percent=45, force_persist=True)
             with open_legacy_ro(paths["translations_db"]) as tconn, self.db.catalog_db() as cconn:
                 tbls = {r[0] for r in tconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                mig = 0
+                src_total = 0
                 if "backfill" in tbls:
                     rows = tconn.execute("SELECT * FROM backfill WHERE status = 'ok'").fetchall()
-                    mig = 0
+                    src_total += len(rows)
                     for idx_tr, r in enumerate(rows, 1):
                         if idx_tr % 500 == 0:
                             self._check_cancelled()
@@ -1434,7 +1440,31 @@ class LegacyMigrationEngine:
                             (src_hash, str(r["field"] or "title"), dst_txt, now),
                         )
                         mig += 1
-                    rec("translations_backfill", len(rows), mig)
+                if "translations" in tbls:
+                    tcols = {r[1] for r in tconn.execute("PRAGMA table_info(translations)")}
+                    rows = tconn.execute("SELECT * FROM translations").fetchall()
+                    src_total += len(rows)
+                    for idx_tr, r in enumerate(rows, 1):
+                        if idx_tr % 1000 == 0:
+                            self._check_cancelled()
+                        dst_txt = str(r["translation"] or "").strip() if "translation" in tcols else ""
+                        if not dst_txt:
+                            continue
+                        raw_hash = str(r["text_hash"] or "").strip() if "text_hash" in tcols else ""
+                        if not raw_hash:
+                            continue
+                        raw_target = str(r["target"] or "zh-CN").strip() if "target" in tcols else "zh-CN"
+                        norm_target = "zh-CN" if raw_target.lower().replace("_", "-") in ("zh-cn", "zh") else raw_target
+                        field_type = str(r["field"] or "title").strip() if "field" in tcols else "title"
+                        pver = (str(r["prompt_hash"] or "legacy_v1").strip()[:24] if "prompt_hash" in tcols else "legacy_v1") or "legacy_v1"
+                        cconn.execute(
+                            "INSERT OR IGNORE INTO translation_cache(src_hash, target_lang, field_type, prompt_ver, translated_text, provider, created_at) "
+                            "VALUES(?, ?, ?, ?, ?, 'legacy_translations', ?)",
+                            (raw_hash, norm_target, field_type, pver, dst_txt, now),
+                        )
+                        mig += 1
+                if src_total > 0:
+                    rec("translations_backfill", src_total, mig)
                     self._set_stage("translations", "done", f"已落库 {mig:,} 条翻译缓存")
                 else:
                     self._set_stage("translations", "skipped", "无翻译缓存记录")
@@ -1935,6 +1965,81 @@ class LegacyMigrationEngine:
                                 (ext_name, ext_table, rkey, json.dumps(d, ensure_ascii=False), now),
                             )
                         rec(ext_table, len(rows), len(rows))
+
+                # 8. Performance caches: img_dims & name_pinyin
+                if "img_dims" in tbls:
+                    icols = {r[1] for r in lconn.execute("PRAGMA table_info(img_dims)")}
+                    if {"url", "w", "h"}.issubset(icols):
+                        irows = lconn.execute("SELECT url, w, h, updated_at FROM img_dims" if "updated_at" in icols else "SELECT url, w, h, '' AS updated_at FROM img_dims").fetchall()
+                        uconn.executemany(
+                            "INSERT OR IGNORE INTO img_dims(url, w, h, updated_at) VALUES(?,?,?,?)",
+                            [(str(r["url"]), int(r["w"] or 0), int(r["h"] or 0), str(r["updated_at"] or now)) for r in irows if r["url"]],
+                        )
+                        rec("img_dims", len(irows), len(irows))
+
+                if "name_pinyin" in tbls:
+                    pcols = {r[1] for r in lconn.execute("PRAGMA table_info(name_pinyin)")}
+                    if {"kind", "name"}.issubset(pcols):
+                        prows = lconn.execute("SELECT kind, name, initials, pinyin FROM name_pinyin").fetchall()
+                        uconn.executemany(
+                            "INSERT OR IGNORE INTO name_pinyin(kind, name, initials, pinyin) VALUES(?,?,?,?)",
+                            [(str(r["kind"]), str(r["name"]), str(r["initials"] or ""), str(r["pinyin"] or "")) for r in prows if r["name"]],
+                        )
+                        rec("name_pinyin", len(prows), len(prows))
+
+            # 9. Sync facet/actor is_favorite flags from legacy amane.db into user.db
+            if paths.get("amane_db") and paths["amane_db"].is_file():
+                try:
+                    with open_legacy_ro(paths["amane_db"]) as aconn, self.db.user_db() as uconn:
+                        atbls = {r[0] for r in aconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                        ff_migrated = 0
+                        for tbl_name, fkind in (
+                            ("directors", "director"),
+                            ("studios", "studio"),
+                            ("series", "series"),
+                            ("tags", "tag"),
+                            ("publishers", "publisher"),
+                        ):
+                            if tbl_name not in atbls:
+                                continue
+                            acols = {r[1] for r in aconn.execute(f'PRAGMA table_info("{tbl_name}")')}
+                            if "is_favorite" not in acols or "name" not in acols:
+                                continue
+                            fnames = [
+                                str(r["name"]).strip()
+                                for r in aconn.execute(f'SELECT name FROM "{tbl_name}" WHERE is_favorite != 0 AND is_favorite IS NOT NULL')
+                                if str(r["name"] or "").strip()
+                            ]
+                            if not fnames:
+                                continue
+                            akey = f"facet_favorites:{user_id}:{fkind}"
+                            cur_row = uconn.execute("SELECT value_json FROM app_settings WHERE key = ?", (akey,)).fetchone()
+                            cur_set = set(json.loads(cur_row["value_json"] or "[]")) if cur_row else set()
+                            cur_set.update(fnames)
+                            uconn.execute(
+                                "INSERT OR REPLACE INTO app_settings(key, value_json, is_secret, updated_at) VALUES(?,?,0,?)",
+                                (akey, json.dumps(sorted(cur_set), ensure_ascii=False), now),
+                            )
+                            ff_migrated += len(fnames)
+                        if ff_migrated > 0:
+                            rec("amane_facet_favorites", ff_migrated, ff_migrated)
+                        if "actors" in atbls:
+                            acols = {r[1] for r in aconn.execute("PRAGMA table_info(actors)")}
+                            if "is_favorite" in acols and "name" in acols:
+                                afavs = [
+                                    str(r["name"]).strip()
+                                    for r in aconn.execute("SELECT name FROM actors WHERE is_favorite != 0 AND is_favorite IS NOT NULL")
+                                    if str(r["name"] or "").strip()
+                                ]
+                                for anm in afavs:
+                                    uconn.execute(
+                                        "INSERT OR IGNORE INTO actor_favorites(user_id, actor_key, created_at) VALUES(?,?,?)",
+                                        (user_id, anm, now),
+                                    )
+                                if afavs:
+                                    rec("amane_actor_favorites", len(afavs), len(afavs))
+                except Exception:
+                    pass
             user_mig_total = sum(v.get("migrated", 0) for k, v in reconciliation.items() if k != "translations_backfill")
             self._set_stage("user_db", "done", f"已搬运 {user_mig_total:,} 条个人与 AI 记录")
         else:

@@ -27,7 +27,7 @@ from server.db.connection import utc_now_iso
 from server.domains.query_builder import BadFilterError
 from server.media.cloud_guard import is_library_cloud_mount
 from server.media.streaming import direct_play_response
-from server.rbac import assert_can_cast, assert_can_edit_meta, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
+from server.rbac import assert_can_cast, assert_can_edit_meta, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
 
 
 def _sign_fn(ctx: AppContext):
@@ -270,6 +270,85 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     def compat_item_cast(item_id: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
         return ctx.discovery.get_item_cast(ck)
+
+    @router.get("/chapters/{item_id}")
+    def compat_get_chapters(
+        item_id: int,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+        res = ctx.subtitles.get_chapters(ck)
+        llm_cfg = ctx.llm.is_configured("plot_split")
+        if not res:
+            return {
+                "ok": True,
+                "metadata_id": cid,
+                "canonical_key": ck,
+                "status": "none",
+                "summary": "",
+                "tags": [],
+                "ai_tags": [],
+                "chapters": [],
+                "llm_configured": llm_cfg,
+                "error": "",
+            }
+        raw_tags = [str(t) for t in (res.get("ai_tags") or []) if str(t).strip()]
+        status = str(res.get("status") or "ok")
+        err_msg = "有效中文字幕不足，暂无法生成剧情章节" if status == "no_plot" else ""
+        return {
+            "ok": True,
+            "metadata_id": cid,
+            "canonical_key": ck,
+            "status": status,
+            "summary": str(res.get("summary") or ""),
+            "tags": [{"id": idx, "name": t} for idx, t in enumerate(raw_tags, 1)],
+            "ai_tags": raw_tags,
+            "chapters": list(res.get("chapters") or []),
+            "llm_configured": llm_cfg,
+            "updated_at": str(res.get("updated_at") or ""),
+            "error": err_msg,
+        }
+
+    @router.post("/chapters/analyze")
+    async def compat_analyze_chapters(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        assert_can_use_ai(ctx, principal)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        raw_ck = str((body or {}).get("canonical_key") or "").strip()
+        raw_id = int((body or {}).get("metadata_id") or (body or {}).get("id") or 0)
+        force = bool((body or {}).get("force", False))
+        if raw_ck:
+            ck = raw_ck
+            cid = raw_id
+        elif raw_id > 0:
+            cid, ck = resolve_ck_by_id(ctx, raw_id)
+        else:
+            raise HTTPException(status_code=400, detail="请提供影片编号或 metadata_id")
+        assert_item_allowed(ctx, principal, item_id=cid or None, canonical_key=ck)
+        res = ctx.subtitles.analyze_chapters(ck, force=force, user_id=principal.user_id)
+        if not res.get("ok", True):
+            raise HTTPException(status_code=422, detail=str(res.get("detail") or res.get("note") or "AI 章节拆解失败"))
+        raw_tags = [str(t) for t in (res.get("ai_tags") or []) if str(t).strip()]
+        return {
+            "ok": True,
+            "metadata_id": cid,
+            "canonical_key": ck,
+            "status": str(res.get("status") or "ok"),
+            "summary": str(res.get("summary") or ""),
+            "tags": [{"id": idx, "name": t} for idx, t in enumerate(raw_tags, 1)],
+            "ai_tags": raw_tags,
+            "chapters": list(res.get("chapters") or []),
+            "error": str(res.get("note") or "") if str(res.get("status") or "") == "no_plot" else "",
+            "llm_configured": ctx.llm.is_configured("plot_split"),
+        }
 
     @router.post("/meta_override/clear")
     async def compat_meta_clear(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
