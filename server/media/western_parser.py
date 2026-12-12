@@ -36,7 +36,8 @@ def _performers(text: str) -> list[str]:
     names = []
     for value in re.split(r"\s*(?:&|\band\b|,)\s*", text, flags=re.I):
         value = clean_technical(value)
-        if not _NAME_RE.fullmatch(value) or _STUDIO_RE.search(value):
+        compact = re.sub(r"\s+", "", value)
+        if not _NAME_RE.fullmatch(value) or _STUDIO_RE.search(value) or _STUDIO_RE.search(compact):
             return []
         if any(w.lower() in _NOT_NAMES for w in value.split()):
             return []

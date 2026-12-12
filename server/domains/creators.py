@@ -461,18 +461,29 @@ class CreatorHubService:
 
             actor_rows = [dict(r) for r in cconn.execute("SELECT * FROM actors").fetchall()]
 
+        kind_buckets = {
+            "cn_selfie": "cn_selfie",
+            "twitter_creator": "cn_selfie",
+            "western_star": "western_star",
+            "western_performer": "western_star",
+            "cn_studio": "cn_studio",
+            "comic_creator": "comic_creator",
+            "3d_artist": "comic_creator",
+            "fc2_seller": "fc2_seller",
+        }
+        kind_counts: dict[str, int] = {
+            "creators": 0,
+            "cn_selfie": 0,
+            "western_star": 0,
+            "cn_studio": 0,
+            "comic_creator": 0,
+            "fc2_seller": 0,
+        }
+
         out: list[dict[str, Any]] = []
         for a in actor_rows:
             aid = int(a["id"])
             ckind = str(a.get("creator_kind") or "jav_actor")
-            if kind_filter and kind_filter != "all":
-                if kind_filter == "creators":
-                    if ckind == "jav_actor":
-                        continue
-                elif ckind != kind_filter and {ckind, kind_filter} not in (
-                    {"western_performer", "western_star"}, {"comic_creator", "3d_artist"},
-                ):
-                    continue
             items = actor_items.get(aid, [])
             if ct_filter and not items:
                 continue
@@ -482,6 +493,22 @@ class CreatorHubService:
             if q_low:
                 hay = f"{cname} {sh} {' '.join(als)}".lower()
                 if q_low not in hay:
+                    continue
+
+            if ckind != "jav_actor":
+                kind_counts["creators"] += 1
+                bkt = kind_buckets.get(ckind)
+                if bkt:
+                    kind_counts[bkt] += 1
+
+            if kind_filter and kind_filter != "all":
+                if kind_filter == "creators":
+                    if ckind == "jav_actor":
+                        continue
+                elif kind_filter in kind_buckets:
+                    if kind_buckets.get(ckind) != kind_buckets[kind_filter]:
+                        continue
+                elif ckind != kind_filter:
                     continue
 
             previews: list[str] = []
@@ -534,7 +561,7 @@ class CreatorHubService:
 
         total = len(out)
         page = out[offset : offset + limit]
-        return {"ok": True, "items": page, "total": total, "offset": offset, "limit": limit}
+        return {"ok": True, "items": page, "total": total, "offset": offset, "limit": limit, "kind_counts": kind_counts}
 
     def get_creator_detail(
         self,

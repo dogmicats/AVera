@@ -434,11 +434,10 @@
             <div class="row-actions tight" style="margin-top: 10px;">
               <input id="cr-new-name" type="text" placeholder="创作者名（如 XYHH）" style="width: 160px; padding: 7px 10px;" />
               <input id="cr-new-aliases" type="text" placeholder="别名（逗号分隔，如 小樱花花,@xyhh）" style="width: 240px; padding: 7px 10px;" />
-              <select id="cr-new-kind" class="glass-select" style="width: 145px; padding: 7px 10px;">
-                <option value="cn_selfie">🔥 国产自拍/网黄</option>
-                <option value="twitter_creator">🐦 推特创作者</option>
-                <option value="western_performer">🌍 欧美演员/OF</option>
-                <option value="cn_studio">🎬 国产厂牌演员</option>
+              <select id="cr-new-kind" class="glass-select" style="width: 155px; padding: 7px 10px;">
+                <option value="cn_selfie">🔥 网黄 / 自拍博主</option>
+                <option value="western_star">🌍 欧美演员</option>
+                <option value="cn_studio">🎬 国产厂牌</option>
                 <option value="comic_creator">🧊 AI漫剧/3D工作室</option>
                 <option value="fc2_seller">📹 FC2 卖家</option>
               </select>
@@ -1403,8 +1402,17 @@
         <div id="cr-edit-drawer" class="step-box hidden" data-admin-only="1">
           <div class="form-grid two-col">
             <label>名称 <input id="cr-edit-name" maxlength="80" /></label>
+            <label>分类
+              <select id="cr-edit-kind" class="glass-select">
+                <option value="cn_selfie">🔥 网黄 / 自拍</option>
+                <option value="western_star">🌍 欧美演员</option>
+                <option value="cn_studio">🎬 国产厂牌</option>
+                <option value="comic_creator">🧊 AI漫剧 / 3D</option>
+                <option value="fc2_seller">📹 FC2 卖家</option>
+              </select>
+            </label>
             <label>社交账号 <input id="cr-edit-handle" placeholder="@账号" /></label>
-            <label class="span-2">别名（逗号分隔） <input id="cr-edit-aliases" /></label>
+            <label>别名（逗号分隔） <input id="cr-edit-aliases" /></label>
             <label class="span-2">简介 <input id="cr-edit-bio" /></label>
           </div>
           <button id="btn-cr-edit-save" class="btn-primary avera-cta-primary">保存并锁定修改</button>

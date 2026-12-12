@@ -2742,7 +2742,7 @@
     if (bar) bar.classList.toggle("hidden", !catBatchMode || catalogBrowseMode === "creators");
     if (catBatchMode) {
       if (!cachedCreatorsList.length) {
-        api("/creators?creator_kind=all&limit=200").then((r) => {
+        api("/creators?creator_kind=creators&limit=200").then((r) => {
           cachedCreatorsList = r.items || [];
           populateBatchSelectors();
         }).catch(() => {});
@@ -3265,11 +3265,12 @@
     });
   }
 
-  let activeCreatorKind = "all";
+  let activeCreatorKind = "creators";
   let activeCreatorSort = "count_desc";
   let creatorPage = 1;
   const creatorPageSize = 48;
   let allMergeCandidates = [];
+  let cachedCreatorKindCounts = {};
 
   const CREATOR_SOURCE_LABELS = {
     local_parser: "本地解析",
@@ -3298,26 +3299,60 @@
   };
 
   const CREATOR_KIND_FILTERS = [
-    { key: "all", label: "全部" },
-    { key: "cn_selfie", label: "🔥 国产自拍/网黄" },
-    { key: "twitter_creator", label: "🐦 推特" },
+    { key: "creators", label: "全部创作者" },
+    { key: "cn_selfie", label: "🔥 网黄 / 自拍" },
     { key: "western_star", label: "🌍 欧美演员" },
     { key: "cn_studio", label: "🎬 国产厂牌" },
-    { key: "comic_creator", label: "🧊 AI漫剧/3D" },
-    { key: "fc2_seller", label: "📹 FC2" },
-    { key: "jav_actor", label: "🇯🇵 日本演员" },
+    { key: "comic_creator", label: "🧊 AI漫剧 / 3D" },
+    { key: "fc2_seller", label: "📹 FC2 卖家" },
   ];
 
   const CREATOR_KIND_LABELS = {
-    cn_selfie: "国产自拍",
-    twitter_creator: "推特创作者",
+    cn_selfie: "网黄 / 自拍",
+    twitter_creator: "网黄 / 自拍",
     western_star: "欧美演员",
     western_performer: "欧美演员",
     cn_studio: "国产厂牌",
-    comic_creator: "AI漫剧/3D",
+    comic_creator: "AI漫剧 / 3D",
+    "3d_artist": "AI漫剧 / 3D",
     fc2_seller: "FC2 卖家",
-    jav_actor: "日本演员",
   };
+
+  const PLATFORM_LABELS = {
+    onlyfans: "OnlyFans",
+    twitter: "Twitter",
+    fansly: "Fansly",
+    fc2: "FC2",
+  };
+
+  function _normalizeEditKind(kind) {
+    const k = String(kind || "cn_selfie").toLowerCase();
+    if (k === "twitter_creator") return "cn_selfie";
+    if (k === "western_performer") return "western_star";
+    if (k === "3d_artist") return "comic_creator";
+    if (["cn_selfie", "western_star", "cn_studio", "comic_creator", "fc2_seller"].includes(k)) return k;
+    return "cn_selfie";
+  }
+
+  function jumpToCreatorFilms(name) {
+    if (!name) return;
+    activeGroupKey = "";
+    activeGroupObj = null;
+    activeLibraryKey = "";
+    activeLibraryName = "";
+    activeCollectionId = 0;
+    activeCollectionName = "";
+    activeContentTypes.clear();
+    activeFeatureKeys.clear();
+    if ($("cat-search")) $("cat-search").value = "";
+    activeActorFilter = name;
+    catPage = 1;
+    renderSmartGroupsBar();
+    renderFeatureFilterChips();
+    renderCatalogLibrariesBar(cachedLibraries);
+    loadContentTypeChips();
+    setCatalogBrowseMode("films");
+  }
 
   function _creatorAvatarEl(url, name, cls) {
     const box = document.createElement("div");
@@ -3341,8 +3376,11 @@
     for (const k of CREATOR_KIND_FILTERS) {
       const b = document.createElement("button");
       b.type = "button";
-      b.className = `chip clickable${activeCreatorKind === k.key ? " active-coll" : ""}`;
-      b.textContent = k.label;
+      const hasCounts = Object.keys(cachedCreatorKindCounts).length > 0;
+      const cnt = hasCounts ? Number(cachedCreatorKindCounts[k.key] || 0) : null;
+      const isAct = activeCreatorKind === k.key;
+      b.className = `chip clickable${isAct ? " active-coll" : ""}${!isAct && cnt === 0 ? " chip-muted" : ""}`;
+      b.textContent = cnt !== null ? `${k.label} (${cnt})` : k.label;
       b.addEventListener("click", () => {
         activeCreatorKind = k.key;
         creatorPage = 1;
@@ -3519,15 +3557,19 @@
       }
 
       grid.textContent = "";
+      if (cRes.kind_counts) {
+        cachedCreatorKindCounts = cRes.kind_counts;
+        renderCreatorKindChips();
+      }
       const creators = cRes.items || [];
       cachedCreatorsList = creators;
       populateBatchSelectors();
       if (!creators.length) {
         const em = document.createElement("div");
         em.className = "empty-state";
-        em.textContent = q || activeCreatorKind !== "all"
-          ? "当前筛选下没有匹配的创作者。"
-          : "暂无创作者档案：点右上角「✨ 自动整理与补全档案」即可自动归集。";
+        em.textContent = q || activeCreatorKind !== "creators"
+          ? "当前分类下还没有创作者，可切回「全部创作者」或更换关键词。"
+          : "暂无非 JAV 创作者档案：点右上角「✨ 自动整理与补全档案」即可自动归集网黄、欧美演员与工作室。";
         grid.appendChild(em);
         if (pagWrap) pagWrap.textContent = "";
         return;
@@ -3555,8 +3597,9 @@
         subLine.className = "dim";
         subLine.style.fontSize = "11px";
         const kindTxt = CREATOR_KIND_LABELS[cr.creator_kind] || "";
+        const platTxt = PLATFORM_LABELS[String(cr.platform || "").toLowerCase()] || "";
         const srcTxt = CREATOR_SOURCE_LABELS[cr.profile_source] || "";
-        subLine.textContent = [kindTxt, srcTxt, cr.social_handle || ""].filter(Boolean).join(" · ");
+        subLine.textContent = [kindTxt, platTxt, cr.social_handle || "", srcTxt].filter(Boolean).join(" · ");
         titleWrap.appendChild(subLine);
 
         left.appendChild(titleWrap);
@@ -3597,9 +3640,7 @@
         viewBtn.textContent = "🎬 看作品";
         viewBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          activeActorFilter = cr.name;
-          catPage = 1;
-          setCatalogBrowseMode("films");
+          jumpToCreatorFilms(cr.name);
         });
         const detHint = document.createElement("span");
         detHint.className = "dim";
@@ -3683,9 +3724,10 @@
       const works = res.works || [];
       $("cr-det-name").textContent = `${cr.name || ""}${cr.social_handle ? ` (${cr.social_handle})` : ""}`;
       const kindLabel = CREATOR_KIND_LABELS[cr.creator_kind] || "";
+      const platLabel = PLATFORM_LABELS[String(cr.platform || "").toLowerCase()] || "";
       const srcLabel = CREATOR_SOURCE_LABELS[cr.profile_source] || "自动识别";
       const lockTxt = (cr.locked_fields || []).length ? " · 已锁定" : "";
-      $("cr-det-meta").textContent = [`${cr.item_count || works.length} 部作品`, kindLabel, srcLabel + lockTxt]
+      $("cr-det-meta").textContent = [`${cr.item_count || works.length} 部作品`, kindLabel, platLabel, srcLabel + lockTxt]
         .filter(Boolean)
         .join(" · ");
       renderCreatorDetailAvatar(cr.avatar_url, cr.name, Boolean(opts.bustAvatar));
@@ -3703,13 +3745,14 @@
       }
 
       if ($("cr-edit-name")) $("cr-edit-name").value = cr.name || "";
+      if ($("cr-edit-kind")) $("cr-edit-kind").value = _normalizeEditKind(cr.creator_kind);
       if ($("cr-edit-handle")) $("cr-edit-handle").value = cr.social_handle || "";
       if ($("cr-edit-aliases")) $("cr-edit-aliases").value = (cr.aliases || []).join(", ");
       if ($("cr-edit-bio")) $("cr-edit-bio").value = cr.bio || "";
       if ($("cr-merge-search")) $("cr-merge-search").value = "";
 
       if (!allMergeCandidates.length) {
-        api("/creators?creator_kind=all&limit=200").then((r) => {
+        api("/creators?creator_kind=creators&limit=200").then((r) => {
           allMergeCandidates = r.items || [];
           renderMergeSelectOptions($("cr-merge-search") ? $("cr-merge-search").value : "");
         }).catch(() => {});
@@ -3854,10 +3897,7 @@
     $("btn-cr-det-filter").addEventListener("click", () => {
       const nm = $("cr-edit-name") ? $("cr-edit-name").value.trim() : "";
       $("creator-detail-modal").classList.add("hidden");
-      if (nm) {
-        activeActorFilter = nm;
-        setCatalogBrowseMode("films");
-      }
+      jumpToCreatorFilms(nm);
     });
   }
   if ($("btn-cr-det-follow")) {
@@ -3901,6 +3941,7 @@
           method: "PATCH",
           body: JSON.stringify({
             name: $("cr-edit-name").value.trim(),
+            creator_kind: $("cr-edit-kind") ? $("cr-edit-kind").value : undefined,
             social_handle: $("cr-edit-handle").value.trim(),
             aliases,
             bio: $("cr-edit-bio").value.trim(),

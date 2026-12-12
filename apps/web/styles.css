@@ -2118,6 +2118,10 @@ input:focus, .glass-select:focus {
   color: #fca5a5;
 }
 
+.chip-muted {
+  opacity: 0.52;
+}
+
 .hidden {
   display: none !important;
 }

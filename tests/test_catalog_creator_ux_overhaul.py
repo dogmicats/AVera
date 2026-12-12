@@ -166,3 +166,32 @@ def test_viewer_cannot_manage(catalog):
     assert client.post(BATCH, json=dict(item_ids=[1], action="assign_creator", creator_name="Jane")).status_code == 403
     assert client.post(CREATORS + "/dismiss-suggestion", json={"token": "Jane"}).status_code == 403
     assert client.delete(CREATORS + "/1/works/1").status_code == 403
+
+
+def test_creators_exclude_jav_and_merge_twitter_with_selfie(catalog):
+    from server.media.western_parser import parse_western_metadata
+
+    client, db = catalog
+    with db.catalog_db() as conn:
+        conn.executemany(
+            "INSERT INTO actors(canonical_name,creator_kind,platform,updated_at) VALUES(?,?,?,'2026-01-01')",
+            [
+                ("三上悠亜", "jav_actor", ""),
+                ("HongKongDoll", "cn_selfie", "onlyfans"),
+                ("LoveLolita", "twitter_creator", "twitter"),
+                ("Nicole Doshi", "western_star", ""),
+            ],
+        )
+    res_all = client.get(CREATORS, params={"creator_kind": "creators"}).json()
+    names_all = {x["name"] for x in res_all["items"]}
+    assert "三上悠亜" not in names_all
+    assert names_all == {"HongKongDoll", "LoveLolita", "Nicole Doshi"}
+    assert res_all["kind_counts"]["creators"] == 3
+    assert res_all["kind_counts"]["cn_selfie"] == 2
+    assert res_all["kind_counts"]["western_star"] == 1
+
+    res_selfie = client.get(CREATORS, params={"creator_kind": "cn_selfie"}).json()
+    assert {x["name"] for x in res_selfie["items"]} == {"HongKongDoll", "LoveLolita"}
+
+    parsed = parse_western_metadata("欧美/Backroom Casting Couch - Veronica - Scene.mp4", "欧美")
+    assert "Backroom Casting Couch" not in parsed["actors"]

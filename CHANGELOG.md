@@ -3,11 +3,15 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 12:08
+## [0.3.5-m3.5.1] - 2026-12-12 17:26
 
-> 影响前序版本：① 片库页副标题与保存分组说明精准统一为「已保存的分组会像媒体库一样显示在首页」；② 创作者冷启动建议彻底停止把欧美自由英文标题逐词切分，并屏蔽英语停用词与广告站域名前缀，支持一键永久忽略；③ Emby / Jellyfin 远端播片改本机流代理不泄露 `api_key`，全局重复候选收紧为管理员权限，纯文本模糊检索不再自动合并影片。
+> 影响前序版本：① 「片库 → 按创作者」默认与全链路（列表、批量归入、合并候选）彻底排除 `jav_actor`（日本女优不混入创作者墙），并将 `twitter_creator` 与 `cn_selfie` 统一归并为单一「网黄 / 自拍」分类（Twitter / OnlyFans 作为平台属性展示，不再分裂）；② 片库页副标题与保存分组说明精准统一为「已保存的分组会像媒体库一样显示在首页」；③ 创作者冷启动建议彻底停止把欧美自由英文标题逐词切分，并屏蔽英语停用词与广告站域名前缀，支持一键永久忽略；④ Emby / Jellyfin 远端播片改本机流代理不泄露 `api_key`，全局重复候选收紧为管理员权限，纯文本模糊检索不再自动合并影片。
 
-### Upgraded (片库交互与创作者管理台全面打磨 + 国产脏域名清洗)
+### Upgraded (片库交互与创作者管理台全面打磨 + 创作者分类去 JAV 与网黄/推特统一)
+- **创作者分类收敛与体验补齐 (`server/domains/creators.py`, `server/media/western_parser.py`, `apps/web/{index.html,app.js,styles.css}`, `tests/test_catalog_creator_ux_overhaul.py`)**:
+  - `list_creators()` 返回按产品分类归并的实时 `kind_counts`（排除 `jav_actor`），并将 `cn_selfie` 与 `twitter_creator` 统一归入同一「网黄 / 自拍」池；
+  - Web「按创作者」默认切为 `creator_kind=creators`（彻底移除 `日本演员` 胶囊，批量归入与合并重复下拉同样排除 JAV 女优），分类胶囊展示实时人数并对 0 人分类视觉弱化；创作者详情支持原地修改并锁定分类；点「看作品 / 只看 TA 的作品」自动清理残留互斥筛选；
+  - `western_parser.py` 补齐空格分隔欧美厂牌名拦截（如 `Backroom Casting Couch`），杜绝厂牌名混入欧美演员列表。
 - **后端清洗、冷启动降噪与批量管理接口 (`server/media/cn_parser.py`, `server/domains/{creators,query_builder,smart_groups}.py`, `server/api/v1/{creators_router,router}.py`, `tests/test_catalog_creator_ux_overhaul.py`)**:
   - `cn_parser.py` 扩展清洗国产搬运裸域名前缀（如 `guochan2048.com-`）、圆括号域名（如 `（x1080x.com）`），并将创作者目录下的 `fulibl.net (103)` 等纯域名序号文件解析为 `LoveLolita #103`；
   - `creators.py` 扩充英文与成人通用词停用表、禁止对欧美自由场景标题分词聚类、过滤 `creator_blocklist` 与库根目录名；新增 `POST /api/v1/creators/dismiss-suggestion` 一键拉黑误建议、`DELETE /api/v1/creators/{id}/works/{item_id}` 单部作品移出档案、以及 `GET /api/v1/creators` 排序与 `western_performer/western_star` 兼容筛选；
