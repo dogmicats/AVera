@@ -24,7 +24,7 @@ from itertools import islice
 
 import httpx
 from PIL import Image
-from server.ai.vision import public_fetch, wiki_image
+from server.ai.vision import _is_placeholder_bytes, public_fetch, wiki_image
 from server.media.image_proxy import ALLOWED_IMAGE_EXTS
 from collections import Counter
 from pathlib import Path
@@ -131,43 +131,136 @@ def _parse_gf_raw(raw: str) -> tuple[dict, dict]:
     return by_name, by_compact
 
 
-def _calc_dhash_bytes(blob: bytes) -> int | None:
+def _calc_dhash_img(im: Image.Image) -> int:
+    g = im.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+    px = list(g.tobytes())
+    h = 0
+    bit = 0
+    for row in range(8):
+        off = row * 9
+        for col in range(8):
+            if px[off + col] > px[off + col + 1]:
+                h |= (1 << bit)
+            bit += 1
+    return h
+
+
+def _calc_color_sig(im: Image.Image) -> tuple[float, ...]:
+    small = im.convert("HSV").resize((32, 32), Image.Resampling.BILINEAR)
+    raw = small.tobytes()
+    h_bins = [0.0] * 12
+    s_bins = [0.0] * 4
+    v_bins = [0.0] * 4
+    for i in range(0, len(raw), 3):
+        h_bins[min(11, raw[i] * 12 // 256)] += 1.0
+        s_bins[min(3, raw[i + 1] * 4 // 256)] += 1.0
+        v_bins[min(3, raw[i + 2] * 4 // 256)] += 1.0
+    vec = h_bins + s_bins + v_bins
+    norm = sum(x * x for x in vec) ** 0.5
+    if norm <= 1e-6:
+        return tuple(0.0 for _ in vec)
+    return tuple(round(x / norm, 4) for x in vec)
+
+
+def _calc_photo_fp_bytes(blob: bytes) -> dict[str, Any] | None:
     try:
-        import io
-        from PIL import Image  # type: ignore
         with Image.open(io.BytesIO(blob)) as im:
-            g = im.convert("L").resize((9, 8))
-            px = list(g.tobytes())
-        h = 0
-        bit = 0
-        for row in range(8):
-            off = row * 9
-            for col in range(8):
-                if px[off + col] > px[off + col + 1]:
-                    h |= (1 << bit)
-                bit += 1
-        return h
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            if w < 16 or h < 16:
+                return None
+            full_dh = _calc_dhash_img(rgb)
+            mx = max(1, int(round(w * 0.12)))
+            my = max(1, int(round(h * 0.12)))
+            if w - 2 * mx >= 16 and h - 2 * my >= 16:
+                center = rgb.crop((mx, my, w - mx, h - my))
+            else:
+                center = rgb
+            center_dh = _calc_dhash_img(center)
+            color = _calc_color_sig(rgb)
+        return {
+            "full": full_dh,
+            "center": center_dh,
+            "color": color,
+            "w": w,
+            "h": h,
+        }
     except Exception:
         return None
 
 
-def _dhash_hamming(a: int, b: int) -> int:
+def _calc_dhash_bytes(blob: bytes) -> int | None:
+    fp = _calc_photo_fp_bytes(blob)
+    return fp["full"] if fp else None
+
+
+def _dhash_hamming(a: int | None, b: int | None) -> int:
     if a is None or b is None:
         return 64
-    return (a ^ b).bit_count()
+    return (int(a) ^ int(b)).bit_count()
 
 
-@lru_cache(maxsize=4000)
-def _file_dhash(path, mtime_ns):
+def _color_cos(a: tuple[float, ...] | list[float], b: tuple[float, ...] | list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    return sum(float(x) * float(y) for x, y in zip(a, b))
+
+
+def _is_visual_dup(fp_a: dict[str, Any] | None, fp_b: dict[str, Any] | None) -> bool:
+    if not fp_a or not fp_b:
+        return False
+    d_full = _dhash_hamming(fp_a.get("full"), fp_b.get("full"))
+    d_center = _dhash_hamming(fp_a.get("center"), fp_b.get("center"))
+    ccos = _color_cos(fp_a.get("color") or (), fp_b.get("color") or ())
+    # 1. Exact / near-exact full-frame match (same image or light JPEG recompress)
+    if d_full <= 6 and ccos >= 0.80:
+        return True
+    # 2. Both full & center closely match with strong color consistency
+    if d_full <= 10 and d_center <= 10 and ccos >= 0.88:
+        return True
+    # 3. Border-cropped / slightly resized copy of the SAME photo
+    if d_center <= 6 and ccos >= 0.93:
+        return True
+    if (d_full <= 13 or d_center <= 10) and ccos >= 0.96:
+        return True
+    return False
+
+
+@lru_cache(maxsize=6000)
+def _file_photo_fp(path: Path, mtime_ns: int) -> dict[str, Any] | None:
     with path.open("rb") as fh:
-        return _calc_dhash_bytes(fh.read(12 << 20))
+        return _calc_photo_fp_bytes(fh.read(12 << 20))
 
 
-def _photo_hash(path):
+def _photo_fp(path: Path | None) -> dict[str, Any] | None:
+    if not path:
+        return None
     try:
-        return _file_dhash(path, path.stat().st_mtime_ns)
+        return _file_photo_fp(path, path.stat().st_mtime_ns)
     except OSError:
         return None
+
+
+def _photo_hash(path: Path | None) -> int | None:
+    fp = _photo_fp(path)
+    return fp["full"] if fp else None
+
+
+_GALLERY_REJECT_URL_RE = re.compile(
+    r"(pics\.dmm\.co\.jp/(?:mono/movie|digital/video|digital/amateur)|"
+    r"/(?:pl|ps|pt)\.jpg(?:$|\?)|javbus\.|javdb\.|dmm\.co\.jp/mono/movie|"
+    r"logo|favicon|sprite|banner|placeholder|now_printing|default_avatar|icon[_-])",
+    re.I,
+)
+
+
+def _is_clean_lifestyle_url(url: str) -> bool:
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")) or len(u) > 700:
+        return False
+    if _GALLERY_REJECT_URL_RE.search(u):
+        return False
+    return True
 
 
 def _sns_link(platform, url, handle="", label="", verified=1):
@@ -220,8 +313,102 @@ class DiscoveryDomainService:
         self._gf_lock = threading.Lock()
         self._gf_probe_cache = {}
         self._gf_probe_inflight = set()
+        self._gallery_bg_inflight: set[int] = set()
+        self._gallery_bg_at: dict[int, float] = {}
+        self._sns_probe_at: dict[int, float] = {}
         self._save_lock = threading.Lock()
         self.image_url_fn: Callable[[str], str] | None = None
+        self._ensure_photo_fp_table()
+
+    def _ensure_photo_fp_table(self) -> None:
+        try:
+            with self.db.user_db() as conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS actor_photo_fingerprints ("
+                    "url_key TEXT PRIMARY KEY, "
+                    "local_url TEXT NOT NULL DEFAULT '', "
+                    "full_dhash TEXT NOT NULL DEFAULT '', "
+                    "center_dhash TEXT NOT NULL DEFAULT '', "
+                    "color_json TEXT NOT NULL DEFAULT '[]', "
+                    "width INTEGER NOT NULL DEFAULT 0, "
+                    "height INTEGER NOT NULL DEFAULT 0, "
+                    "bad INTEGER NOT NULL DEFAULT 0, "
+                    "updated_at TEXT NOT NULL)"
+                )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _canonical_photo_key(raw: str) -> str:
+        match = re.search(r"/Content/(.+?)(?:\?.*)?$", raw)
+        if match:
+            return "gf:" + urllib.parse.unquote(match[1]).lower()
+        return raw.strip()
+
+    def _load_photo_fps(self, keys: list[str]) -> dict[str, dict[str, Any]]:
+        if not keys:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        try:
+            with self.db.user_db() as conn:
+                for start in range(0, len(keys), 500):
+                    batch = keys[start:start + 500]
+                    ph = ",".join("?" * len(batch))
+                    for r in conn.execute(
+                        f"SELECT url_key, local_url, full_dhash, center_dhash, color_json, width, height, bad "
+                        f"FROM actor_photo_fingerprints WHERE url_key IN ({ph})",
+                        tuple(batch),
+                    ):
+                        fp = None
+                        if r["full_dhash"]:
+                            try:
+                                fp = {
+                                    "full": int(r["full_dhash"], 16),
+                                    "center": int(r["center_dhash"] or r["full_dhash"], 16),
+                                    "color": tuple(json.loads(r["color_json"] or "[]")),
+                                    "w": int(r["width"] or 0),
+                                    "h": int(r["height"] or 0),
+                                }
+                            except Exception:
+                                fp = None
+                        out[str(r["url_key"])] = {
+                            "local_url": str(r["local_url"] or ""),
+                            "fp": fp,
+                            "bad": bool(r["bad"]),
+                        }
+        except Exception:
+            pass
+        return out
+
+    def _save_photo_fp(self, url_key: str, fp: dict[str, Any] | None = None, *, local_url: str = "", bad: bool = False) -> None:
+        try:
+            with self.db.user_db() as conn:
+                conn.execute(
+                    "INSERT INTO actor_photo_fingerprints("
+                    "url_key, local_url, full_dhash, center_dhash, color_json, width, height, bad, updated_at"
+                    ") VALUES(?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(url_key) DO UPDATE SET "
+                    "local_url=CASE WHEN excluded.local_url != '' THEN excluded.local_url ELSE actor_photo_fingerprints.local_url END, "
+                    "full_dhash=CASE WHEN excluded.full_dhash != '' THEN excluded.full_dhash ELSE actor_photo_fingerprints.full_dhash END, "
+                    "center_dhash=CASE WHEN excluded.center_dhash != '' THEN excluded.center_dhash ELSE actor_photo_fingerprints.center_dhash END, "
+                    "color_json=CASE WHEN excluded.color_json != '[]' THEN excluded.color_json ELSE actor_photo_fingerprints.color_json END, "
+                    "width=CASE WHEN excluded.width > 0 THEN excluded.width ELSE actor_photo_fingerprints.width END, "
+                    "height=CASE WHEN excluded.height > 0 THEN excluded.height ELSE actor_photo_fingerprints.height END, "
+                    "bad=excluded.bad, updated_at=excluded.updated_at",
+                    (
+                        url_key,
+                        local_url,
+                        f"{int(fp['full']):016x}" if fp else "",
+                        f"{int(fp['center']):016x}" if fp else "",
+                        json.dumps(list(fp.get("color") or [])) if fp else "[]",
+                        int(fp.get("w") or 0) if fp else 0,
+                        int(fp.get("h") or 0) if fp else 0,
+                        1 if bad else 0,
+                        utc_now_iso(),
+                    ),
+                )
+        except Exception:
+            pass
 
     def _pub_url(self, raw: str) -> str:
         s = (raw or "").strip()
@@ -1197,6 +1384,19 @@ class DiscoveryDomainService:
             for key in ("twitter", "x", "instagram", "wiki", "homepage"):
                 if data.get(key):
                     add(key, data[key])
+        has_verified_social = any(
+            by_platform.get(p, {}).get("verified") == 1 for p in ("x", "instagram")
+        )
+        if not has_verified_social and name:
+            now_ts = time.time()
+            if now_ts - self._sns_probe_at.get(aid, 0.0) > 21600.0:
+                self._sns_probe_at[aid] = now_ts
+                threading.Thread(
+                    target=self._enrich_actor_sns_from_avbase,
+                    args=(aid, name),
+                    daemon=True,
+                    name=f"sns-avbase-{aid}",
+                ).start()
         q = urllib.parse.quote(name, safe="")
         defaults = [
             ("minnano", f"https://www.minnano-av.com/search_result.php?search_scope=actress&search_word={q}", "公式百科"),
@@ -1207,6 +1407,47 @@ class DiscoveryDomainService:
             add(plat, url, label, label, 0)
         rows = list(by_platform.values())
         return dict(ok=True, actor_id=aid, actor_name=name, links=rows, items=rows, sns=rows)
+
+    def _enrich_actor_sns_from_avbase(self, aid: int, name: str) -> int:
+        """从 AVBase 公开演员页自动识别并缓存官方 X / Instagram 认证账号（不阻塞常规查询）。"""
+        if not name or self.vision._transport is not None:
+            return 0
+        try:
+            url = f"https://www.avbase.net/talents/{urllib.parse.quote(name, safe='')}"
+            hdr = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                "Accept-Language": "ja,en;q=0.9",
+            }
+            st, _, body = public_fetch(self.vision.proxy_router, url, timeout=5.0, limit=4 << 20, headers=hdr)
+            if st != 200 or not body:
+                return 0
+            m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', body.decode("utf-8", "ignore"), re.S)
+            if not m:
+                return 0
+            nd = json.loads(m.group(1))
+            talent = (nd.get("props") or {}).get("pageProps", {}).get("talent") or {}
+            meta = talent.get("meta") if isinstance(talent.get("meta"), dict) else {}
+            saved = 0
+            for item in meta.get("sns") or []:
+                if not isinstance(item, dict):
+                    continue
+                plat = str(item.get("sns") or item.get("platform") or "").strip().lower()
+                handle = str(item.get("id") or item.get("handle") or "").strip().lstrip("@")
+                if plat in ("twitter", "x", "instagram") and handle:
+                    try:
+                        link = _sns_link(plat, handle, f"@{handle}", verified=1)
+                        with self.db.user_db() as conn:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO actor_sns_links(actor_id, platform, url, handle, verified, updated_at) "
+                                "VALUES(?,?,?,?,1,?)",
+                                (aid, link["platform"], link["url"], link["handle"], utc_now_iso()),
+                            )
+                            saved += 1
+                    except ValueError:
+                        continue
+            return saved
+        except Exception:
+            return 0
 
     def save_actor_sns(self, aid, platform, url, handle):
         self._actor_row(aid)
@@ -1415,73 +1656,348 @@ class DiscoveryDomainService:
                     urls.extend(value if isinstance(value, list) else [value])
         return [u for u in urls if isinstance(u, str) and u.strip()]
 
+    def _discover_web_lifestyle_urls(self, name: str, aliases: list[str], *, max_urls: int = 64) -> list[str]:
+        """多源并发聚合公开高清生活照 / グラビア / 写真集 / オフショット（自动排除 DVD 影片封面与小缩略图）。"""
+        if not name or self.vision._transport is not None:
+            return []
+        from concurrent.futures import ThreadPoolExecutor
+
+        hdr = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept-Language": "ja,en;q=0.9",
+        }
+        q_name = name.strip()
+        tasks: list[tuple[str, str]] = [
+            ("yahoo", f"https://search.yahoo.co.jp/image/search?p={urllib.parse.quote(f'{q_name} グラビア 写真集')}"),
+            ("yahoo", f"https://search.yahoo.co.jp/image/search?p={urllib.parse.quote(f'{q_name} インスタ オフショット')}"),
+            ("bing", f"https://www.bing.com/images/async?q={urllib.parse.quote(f'{q_name} グラビア 写真集')}&first=1&count=35&adlt=off&qft=+filterui:imagesize-large"),
+            ("bing", f"https://www.bing.com/images/async?q={urllib.parse.quote(f'{q_name} オフショット 私服')}&first=1&count=35&adlt=off&qft=+filterui:imagesize-medium"),
+        ]
+        en_alias = next((a.strip() for a in aliases if a and re.fullmatch(r"[A-Za-z .'-]{4,40}", a.strip())), "")
+        if en_alias:
+            tasks.append(("bing", f"https://www.bing.com/images/async?q={urllib.parse.quote(f'{en_alias} gravure photobook')}&first=1&count=25&adlt=off&qft=+filterui:imagesize-large"))
+
+        def _fetch_one(kind: str, url: str) -> list[str]:
+            found: list[str] = []
+            try:
+                st, _, body = public_fetch(self.vision.proxy_router, url, timeout=8.0, limit=6 << 20, headers=hdr)
+                if st != 200 or not body:
+                    return []
+                txt = body.decode("utf-8", "ignore")
+                if kind == "yahoo":
+                    for raw_u in re.findall(r'"original":\{"url":"(https?://[^"]+)"', txt):
+                        try:
+                            clean_u = raw_u.encode("utf-8").decode("unicode_escape")
+                        except Exception:
+                            clean_u = raw_u
+                        if _is_clean_lifestyle_url(clean_u):
+                            found.append(clean_u)
+                else:
+                    for raw_u in re.findall(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', txt):
+                        clean_u = urllib.parse.unquote(raw_u) if "%3A%2F%2F" in raw_u else raw_u
+                        if _is_clean_lifestyle_url(clean_u):
+                            found.append(clean_u)
+                    if not found:
+                        for raw_u in re.findall(r'"murl":"(https?://[^"]+?)"', txt):
+                            if _is_clean_lifestyle_url(raw_u):
+                                found.append(raw_u)
+            except Exception:
+                return []
+            return found
+
+        out: list[str] = []
+        seen: set[str] = set()
+        try:
+            with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+                for batch in ex.map(lambda t: _fetch_one(t[0], t[1]), tasks):
+                    for u in batch:
+                        if u not in seen:
+                            seen.add(u)
+                            out.append(u)
+                            if len(out) >= max_urls:
+                                return out
+        except Exception:
+            pass
+        return out
+
+    def _bg_fingerprint_remote_urls(self, actor_id: int, urls: list[str]) -> None:
+        """后台静默计算未缓存外链写真的感知指纹并入库，确保二次刷新与跨厂牌彻底零重复。"""
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _fp_one(raw: str) -> None:
+            key = self._canonical_photo_key(raw)
+            try:
+                blob = self.vision.image_bytes(raw, timeout=8.0)
+                if len(blob) < 6000 or _is_placeholder_bytes(blob):
+                    self._save_photo_fp(key, None, bad=True)
+                    return
+                fp = _calc_photo_fp_bytes(blob)
+                if not fp or min(fp["w"], fp["h"]) < 200:
+                    self._save_photo_fp(key, None, bad=True)
+                    return
+                self._save_photo_fp(key, fp, bad=False)
+            except Exception:
+                self._save_photo_fp(key, None, bad=True)
+
+        try:
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                list(ex.map(_fp_one, urls[:32]))
+        finally:
+            self._gallery_bg_inflight.discard(actor_id)
+
+    def _prune_duplicate_gallery_rows(self, actor_id: int, name: str, user_id: int) -> int:
+        """清理同一演员历史已入库但视觉重复的 actor_gallery 记录（优先保留更高分辨率版本）。"""
+        with self.db.user_db() as conn:
+            rows = conn.execute(
+                "SELECT id, url FROM actor_gallery WHERE user_id=? AND actor_key IN (?,?) ORDER BY id ASC",
+                (user_id, name, str(actor_id)),
+            ).fetchall()
+        if len(rows) < 2:
+            return 0
+        kept: list[tuple[int, str, dict[str, Any]]] = []
+        drop_ids: list[int] = []
+        for r in rows:
+            rid, raw = int(r["id"]), str(r["url"] or "")
+            fp = None
+            if not raw.startswith(("http://", "https://")):
+                try:
+                    p = self.vision.local_image_path(raw)
+                    fp = _photo_fp(p) if p.is_file() else None
+                except Exception:
+                    fp = None
+            if not fp:
+                continue
+            dup_idx = next((i for i, (_, _, kfp) in enumerate(kept) if _is_visual_dup(fp, kfp)), -1)
+            if dup_idx >= 0:
+                prev_id, prev_raw, prev_fp = kept[dup_idx]
+                if (fp["w"] * fp["h"]) > (prev_fp["w"] * prev_fp["h"]):
+                    drop_ids.append(prev_id)
+                    kept[dup_idx] = (rid, raw, fp)
+                else:
+                    drop_ids.append(rid)
+            else:
+                kept.append((rid, raw, fp))
+        if drop_ids:
+            with self.db.user_db() as conn:
+                conn.executemany("DELETE FROM actor_gallery WHERE id=?", [(i,) for i in drop_ids])
+        return len(drop_ids)
+
     def list_actor_gallery(self, actor_id: int, *, user_id: int = 1) -> dict[str, Any]:
         actor = self._actor_row(actor_id)
         name = actor["canonical_name"]
-        photos, hashes, seen = [], [], set()
+        aliases = json.loads(actor["aliases_json"] or "[]")
+        local_entries = list(self.local_actor_photos(actor_id, name, user_id))
+        actor_imgs = list(self._actor_images(actor))
+        gf_hits = self._gf_urls_for_actor(name, aliases, limit=60)
+        gf_live = self._filter_live_gf_urls(gf_hits, max_keep=48)
 
-        def add(raw, source, path=None):
-            match = re.search(r"/Content/(.+?)(?:\?.*)?$", raw)
-            key = "gf:" + urllib.parse.unquote(match[1]).lower() if match else raw
+        remote_keys = [
+            self._canonical_photo_key(u)
+            for u in [*actor_imgs, *gf_live]
+            if isinstance(u, str) and u.startswith(("http://", "https://"))
+        ]
+        fp_store = self._load_photo_fps(list(dict.fromkeys(remote_keys)))
+
+        photos: list[dict[str, Any]] = []
+        fps: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        seen_local_urls: set[str] = set()
+        need_bg_fp: list[str] = []
+
+        def add(raw: str, source: str, path: Path | None = None) -> None:
+            key = self._canonical_photo_key(raw)
             if key in seen:
                 return
             remote = raw.startswith(("http://", "https://"))
+            fp: dict[str, Any] | None = None
             if remote:
-                path = self.vision.portrait_cache_path(raw)
-            elif not path:
-                try:
-                    path = self.vision.local_image_path(raw)
-                    if not path.is_file():
+                rec = fp_store.get(key)
+                if rec:
+                    if rec.get("bad"):
                         return
-                except (OSError, ValueError):
-                    return
-            dh = _photo_hash(path)
-            if dh is not None:
-                if any(_dhash_hamming(dh, h) <= 8 for h in hashes):
-                    return
-                hashes.append(dh)
-            seen.add(key)
-            url = self._pub_url(raw) if raw.startswith("/api/user/photo/") else self.vision.portrait_url(raw, mode="raw")
-            photos.append({"url": url, "raw_url": raw, "source": source})
+                    if rec.get("local_url") and rec["local_url"] in seen_local_urls:
+                        return
+                    fp = rec.get("fp")
+                if fp is None:
+                    cpath = self.vision.portrait_cache_path(raw)
+                    if cpath.is_file():
+                        fp = _photo_fp(cpath)
+                        if fp:
+                            self._save_photo_fp(key, fp, bad=False)
+                    else:
+                        need_bg_fp.append(raw)
+            else:
+                if not path:
+                    try:
+                        path = self.vision.local_image_path(raw)
+                        if not path.is_file():
+                            return
+                    except (OSError, ValueError):
+                        return
+                fp = _photo_fp(path)
 
-        for raw, source, _, path in self.local_actor_photos(actor_id, name, user_id):
+            if fp is not None:
+                if any(_is_visual_dup(fp, prev) for prev in fps):
+                    return
+                fps.append(fp)
+
+            seen.add(key)
+            if raw.startswith("/api/user/photo/"):
+                seen_local_urls.add(raw)
+            url = self._pub_url(raw) if raw.startswith("/api/user/photo/") else self.vision.portrait_url(raw, mode="raw")
+            photos.append({
+                "url": url,
+                "raw_url": raw,
+                "source": source,
+                "width": int(fp["w"]) if fp else 0,
+                "height": int(fp["h"]) if fp else 0,
+            })
+
+        for raw, source, _, path in local_entries:
             add(raw, source, path)
-        for raw in self._actor_images(actor):
+        for raw in actor_imgs:
             add(raw, "wikimedia" if wiki_image(raw) else "avatar")
-        hits = self._gf_urls_for_actor(name, json.loads(actor["aliases_json"] or "[]"))
-        for raw in self._filter_live_gf_urls(hits, max_keep=24):
+        for raw in gf_live:
             add(raw, "gfriends")
+
+        # Kick off non-blocking fingerprint warmup for uncached remote URLs so cross-studio duplicates vanish automatically
+        if need_bg_fp and self.vision._transport is None:
+            now_ts = time.time()
+            if actor_id not in self._gallery_bg_inflight and (now_ts - self._gallery_bg_at.get(actor_id, 0.0)) > 180.0:
+                self._gallery_bg_inflight.add(actor_id)
+                self._gallery_bg_at[actor_id] = now_ts
+                threading.Thread(
+                    target=self._bg_fingerprint_remote_urls,
+                    args=(actor_id, need_bg_fp),
+                    daemon=True,
+                    name=f"gf-fp-{actor_id}",
+                ).start()
+
         return {"ok": True, "actor_id": actor_id, "items": [p["url"] for p in photos], "photos": photos}
 
-    def gallery_fetch(self, actor_id, limit=8, *, user_id=1):
+    def gallery_fetch(self, actor_id: int, limit: int = 36, *, user_id: int = 1) -> dict[str, Any]:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
         actor = self._actor_row(actor_id)
         name = actor["canonical_name"]
-        urls = self._gf_urls_for_actor(name, json.loads(actor["aliases_json"] or "[]"), blocking=True)
-        candidates = list(dict.fromkeys(urls + [u for u in self._actor_images(actor) if wiki_image(u)]))
-        hashes = [_photo_hash(path) for _, _, _, path in self.local_actor_photos(actor_id, name, user_id) if path]
-        added = failures = 0
-        for url in candidates[:max(1, min(limit, 24))]:
-            try:
-                blob = self.vision.image_bytes(url, timeout=30)
-                with Image.open(io.BytesIO(blob)) as img:
-                    ext = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif"}[img.format]
-                dh = _calc_dhash_bytes(blob)
-                if dh is None or any(_dhash_hamming(dh, h) <= 8 for h in hashes):
+        aliases = json.loads(actor["aliases_json"] or "[]")
+        target_total = max(1, min(int(limit or 36), 60))
+
+        # 0. Clean up any legacy duplicate rows already stored for this actor & enrich official SNS
+        pruned = self._prune_duplicate_gallery_rows(actor_id, name, user_id)
+        self._enrich_actor_sns_from_avbase(actor_id, name)
+
+        # 1. Aggregate candidates from gfriends (all aliases) + Wikimedia + Yahoo JP + Bing lifestyle/gravure
+        gf_urls = self._gf_urls_for_actor(name, aliases, limit=60, blocking=True)
+        wiki_urls = [u for u in self._actor_images(actor) if wiki_image(u)]
+        web_urls = self._discover_web_lifestyle_urls(name, aliases, max_urls=72)
+        candidates: list[tuple[str, str]] = []
+        seen_c: set[str] = set()
+        for src_tag, seq in (("gfriends", gf_urls), ("wikimedia", wiki_urls), ("web", web_urls)):
+            for u in seq:
+                k = self._canonical_photo_key(u)
+                if k not in seen_c:
+                    seen_c.add(k)
+                    candidates.append((u, src_tag))
+
+        # 2. Load existing local fingerprints so we NEVER re-import visual duplicates
+        fps: list[dict[str, Any]] = []
+        for _, _, _, path in self.local_actor_photos(actor_id, name, user_id):
+            fp = _photo_fp(path)
+            if fp:
+                fps.append(fp)
+
+        existing_cnt = len(fps)
+        need_more = max(4, target_total - existing_cnt) if existing_cnt < target_total else min(12, target_total)
+        fp_store = self._load_photo_fps([self._canonical_photo_key(u) for u, _ in candidates])
+
+        queue: list[tuple[str, str]] = []
+        for u, src_tag in candidates:
+            rec = fp_store.get(self._canonical_photo_key(u))
+            if rec:
+                if rec.get("bad") or rec.get("local_url"):
                     continue
-                fname, _ = self.save_photo_bytes(blob, ext)
-                with self.db.user_db() as conn:
-                    added += conn.execute("INSERT OR IGNORE INTO actor_gallery(user_id,actor_key,url,created_at) "
-                                          "VALUES(?,?,?,?)", (user_id, name, f"/api/user/photo/{fname}", utc_now_iso())).rowcount
-                hashes.append(dh)
-            except (OSError, ValueError, KeyError, SyntaxError, Image.DecompressionBombError, httpx.HTTPError):
-                failures += 1
-        note = f"新增 {added} 张写真，已跳过重复图片。" if candidates else f"未找到「{name}」的写真。"
+                if rec.get("fp") and any(_is_visual_dup(rec["fp"], prev) for prev in fps):
+                    continue
+            queue.append((u, src_tag))
+
+        added = duplicates_skipped = failures = 0
+        sources_hit: set[str] = set()
+
+        def _download(item: tuple[str, str]) -> tuple[str, str, bytes | None, str, dict[str, Any] | None]:
+            url, src_tag = item
+            try:
+                blob = self.vision.image_bytes(url, timeout=10.0)
+                if len(blob) < 10_000 or _is_placeholder_bytes(blob):
+                    return url, src_tag, None, "", None
+                with Image.open(io.BytesIO(blob)) as img:
+                    ext = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif"}.get(img.format or "", "")
+                if not ext:
+                    return url, src_tag, None, "", None
+                fp = _calc_photo_fp_bytes(blob)
+                if not fp:
+                    return url, src_tag, None, "", None
+                w, h = fp["w"], fp["h"]
+                ratio = w / float(max(1, h))
+                if min(w, h) < 280 or ratio < 0.35 or ratio > 2.45:
+                    return url, src_tag, None, "", None
+                return url, src_tag, blob, ext, fp
+            except Exception:
+                return url, src_tag, None, "", None
+
+        batch_urls = queue[: max(need_more * 3, 48)]
+        if batch_urls:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                fut_map = {ex.submit(_download, item): item for item in batch_urls}
+                for fut in as_completed(fut_map):
+                    url, src_tag, blob, ext, fp = fut.result()
+                    key = self._canonical_photo_key(url)
+                    if not blob or not fp:
+                        failures += 1
+                        self._save_photo_fp(key, None, bad=True)
+                        continue
+                    if any(_is_visual_dup(fp, prev) for prev in fps):
+                        duplicates_skipped += 1
+                        self._save_photo_fp(key, fp, bad=False)
+                        continue
+                    if added >= need_more:
+                        self._save_photo_fp(key, fp, bad=False)
+                        continue
+                    fname, _ = self.save_photo_bytes(blob, ext)
+                    local_url = f"/api/user/photo/{fname}"
+                    with self.db.user_db() as conn:
+                        ins = conn.execute(
+                            "INSERT OR IGNORE INTO actor_gallery(user_id,actor_key,url,created_at) VALUES(?,?,?,?)",
+                            (user_id, name, local_url, utc_now_iso()),
+                        ).rowcount
+                    self._save_photo_fp(key, fp, local_url=local_url, bad=False)
+                    fps.append(fp)
+                    if ins:
+                        added += ins
+                        sources_hit.add(src_tag)
+
+        gal = self.list_actor_gallery(actor_id, user_id=user_id)
+        total_now = len(gal["photos"])
+        parts: list[str] = []
+        if added > 0:
+            parts.append(f"已补齐 {added} 张高清不重复写真（现共 {total_now} 张）")
+        elif total_now > 0:
+            parts.append(f"当前写真墙共 {total_now} 张高清不重复写真，已无更多新图")
+        else:
+            parts.append(f"暂未找到「{name}」的公开高清写真")
+        if pruned > 0 or duplicates_skipped > 0:
+            parts.append(f"已智能去重 {pruned + duplicates_skipped} 张重复图")
         if not candidates and not self._gf["by_name"]:
-            note = "写真索引暂不可用，已保留本地图片。请检查代理后重试。"
-        if failures:
-            note += f"有 {failures} 张图片暂不可用，请检查代理后重试。"
-        return {**self.list_actor_gallery(actor_id, user_id=user_id), "added": added,
-                "total": len(candidates), "source": "gfriends", "note": note}
+            parts = ["写真索引暂不可用，已保留本地图片。请检查代理后重试"]
+        return {
+            **gal,
+            "added": added,
+            "pruned": pruned,
+            "duplicates_skipped": duplicates_skipped,
+            "total": len(candidates),
+            "source": ",".join(sorted(sources_hit)) or "multi",
+            "note": "，".join(parts) + "。",
+        }
 
     def add_actor_gallery_url(self, actor_id: int, url: str, *, user_id: int = 1) -> dict[str, Any]:
         u = url.strip()

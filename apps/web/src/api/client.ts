@@ -87,15 +87,21 @@ export async function fetchHome(fresh = false): Promise<HomeData> {
   const rec = (raw.recommend ?? raw.daily ?? []) as MediaItem[];
   const hero = (raw.hero ?? []) as MediaItem[];
   const banners = (raw.banners ?? []) as MediaItem[];
+  const mapRows = (rawList: Array<Record<string, unknown>>) =>
+    rawList.map((r, idx) => ({
+      kind: String(r.kind || 'library'),
+      id: String(r.id || r.group_key || r.content_type || r.library_key || r.library_id || `row-${idx}`),
+      title: String(r.title || r.name || '片库'),
+      library_id: typeof r.library_id === 'number' ? r.library_id : undefined,
+      content_type: typeof r.content_type === 'string' ? r.content_type : undefined,
+      group_key: typeof r.group_key === 'string' ? r.group_key : undefined,
+      count: typeof r.count === 'number' ? r.count : undefined,
+      items: (Array.isArray(r.items) ? r.items : []) as MediaItem[],
+    }));
   const rawRows = (raw.rows ?? []) as Array<Record<string, unknown>>;
-  const rows = rawRows.map((r, idx) => ({
-    kind: String(r.kind || 'library'),
-    id: String(r.id || r.library_key || r.library_id || `row-${idx}`),
-    title: String(r.title || r.name || '片库'),
-    library_id: typeof r.library_id === 'number' ? r.library_id : undefined,
-    count: typeof r.count === 'number' ? r.count : undefined,
-    items: (Array.isArray(r.items) ? r.items : []) as MediaItem[],
-  }));
+  const rows = mapRows(rawRows);
+  const rawCatRows = (raw.category_rows ?? []) as Array<Record<string, unknown>>;
+  const categoryRows = mapRows(rawCatRows);
   const libraries = (Array.isArray(raw.libraries) ? raw.libraries : []) as HomeData['libraries'];
   const contentCategories = (
     Array.isArray(raw.content_categories) ? raw.content_categories : []
@@ -106,6 +112,7 @@ export async function fetchHome(fresh = false): Promise<HomeData> {
     recommend: rec,
     banners,
     rows,
+    category_rows: categoryRows,
     libraries,
     content_categories: contentCategories,
     latest: Array.isArray(raw.latest) ? raw.latest : [],
@@ -723,9 +730,9 @@ export async function fetchActorWardrobe(id: number) {
   return (res.outfits || res.items || res.wardrobe || []).map(normalizeOutfit);
 }
 
-export async function autoFetchActorGallery(id: number) {
+export async function autoFetchActorGallery(id: number, limit = 36) {
   const res = await transport.request<{ ok: boolean; added: number; note?: string }>(
-    `/api/user/actors/${id}/gallery/fetch`, { method: 'POST', body: JSON.stringify({ limit: 8 }), timeoutMs: 120000 },
+    `/api/user/actors/${id}/gallery/fetch`, { method: 'POST', body: JSON.stringify({ limit }), timeoutMs: 120000 },
   );
   if (res.ok === false) throw new Error(res.note || '暂时无法补图，请检查写真来源');
   return res;

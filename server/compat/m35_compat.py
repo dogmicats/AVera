@@ -833,7 +833,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.post("/actors/{aid}/gallery/fetch")
-    def compat_actor_gallery_fetch(aid: int, payload: dict[str, int] | None = None, limit: int = 8,
+    def compat_actor_gallery_fetch(aid: int, payload: dict[str, int] | None = None, limit: int = 36,
                                    principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)):
         return ctx.discovery.gallery_fetch(aid, (payload or {}).get("limit", limit), user_id=principal.user_id)
 
@@ -1921,16 +1921,38 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/visual-channels")
     def compat_visual_channels_list(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return {"ok": True, "items": ctx.vision.list_visual_channels()}
+        st = ctx.vision.vision_status()
+        return {
+            "ok": True,
+            "items": ctx.vision.list_visual_channels(with_previews=True),
+            "indexed_movies": int(st.get("catalog_items_with_stills") or 0),
+            "indexed_attrs": int(st.get("indexed_attrs") or 0),
+            "indexed_embeddings": int(st.get("indexed_embeddings") or 0),
+            "warming": bool((st.get("backfill") or {}).get("running")),
+        }
 
     @router.post("/visual-channels")
     async def compat_visual_channels_create(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
-        return ctx.vision.create_visual_channel(
-            name=str((body or {}).get("name") or "").strip(),
-            query_text=str((body or {}).get("query_text") or (body or {}).get("query") or "").strip(),
-            seed_still_urls=list((body or {}).get("seed_still_urls") or []),
-        )
+        try:
+            return ctx.vision.create_visual_channel(
+                name=str((body or {}).get("name") or "").strip(),
+                prompt_text=str((body or {}).get("prompt_text") or (body or {}).get("prompt") or "").strip(),
+                query_text=str((body or {}).get("query_text") or (body or {}).get("query") or "").strip(),
+                color_hint=str((body or {}).get("color_hint") or "#D95382").strip(),
+                seed_still_urls=list((body or {}).get("seed_still_urls") or []),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/visual-channels/{channel_id}")
+    def compat_visual_channels_delete(channel_id: str, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        try:
+            return ctx.vision.delete_visual_channel(channel_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/visual-channels/{channel_id}/stills")
     def compat_visual_channel_stills(channel_id: str, limit: int = 36, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1941,6 +1963,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         body = await request.json()
         return ctx.vision.search_similar_stills(
             still_url=str((body or {}).get("still_url") or (body or {}).get("url") or "").strip(),
+            metadata_id=int((body or {}).get("metadata_id") or 0),
+            canonical_key=str((body or {}).get("canonical_key") or "").strip(),
             query_text=str((body or {}).get("query") or (body or {}).get("q") or "").strip(),
             limit=int((body or {}).get("limit") or 24),
         )

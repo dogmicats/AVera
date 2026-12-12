@@ -36,38 +36,53 @@ from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.text_norm import norm_query
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 
-# 14 curated preset Visual Channels (DESIGN_AI_EXPERIENCE.md §5.3)
+# 16 curated preset Visual Channels (DESIGN_AI_EXPERIENCE.md §5.3)
 PRESET_VISUAL_CHANNELS: list[dict[str, Any]] = [
-    {"id": "stockings", "name": "黑丝与高跟", "keywords": ["黑丝", "丝袜", "パンスト", "美腿", "高跟"], "mood": "rose"},
-    {"id": "glasses_ol", "name": "眼镜与白衬衫", "keywords": ["眼镜", "眼鏡", "白衬衫", "职场", "OL", "女教师", "女秘书"], "mood": "cool"},
-    {"id": "warm_home", "name": "暖光居家", "keywords": ["人妻", "居家", "温柔", "治愈", "新婚", "家庭"], "mood": "warm"},
-    {"id": "neon_night", "name": "霓虹夜景", "keywords": ["夜", "酒店", "旅馆", "出差", "约会"], "mood": "neon"},
-    {"id": "school_uniform", "name": "制服校园", "keywords": ["制服", "学生", "大学生", "校园", "清纯"], "mood": "cool"},
-    {"id": "yukata_kimono", "name": "浴衣与和服", "keywords": ["和服", "浴衣", "温泉", "着物", "古风"], "mood": "warm"},
-    {"id": "maid_cos", "name": "女仆与侍奉", "keywords": ["女仆", "メイド", "角色扮演", "COS", "兔女郎"], "mood": "rose"},
-    {"id": "tokusatsu_suit", "name": "特摄与战衣", "keywords": ["特摄", "战衣破坏", "战斗堕落", "漆皮长靴", "面罩战损", "GIGA"], "mood": "neon"},
-    {"id": "slender_grace", "name": "纤细高挑美学", "keywords": ["纤细", "高挑", "美腿", "美乳", "美少女"], "mood": "rose"},
-    {"id": "rain_wet", "name": "湿身与雨夜", "keywords": ["雨", "湿", "汗", "温泉", "潮吹", "水着"], "mood": "cool"},
-    {"id": "drama_tension", "name": "禁忌戏剧张力", "keywords": ["剧情", "NTR", "隐瞒", "反转", "禁忌", "出轨"], "mood": "neon"},
-    {"id": "sweet_romance", "name": "纯爱高甜特写", "keywords": ["纯爱", "约会", "甜", "单体作品", "美少女"], "mood": "warm"},
-    {"id": "sport_active", "name": "运动与活力", "keywords": ["运动", "健身", "竞泳", "泳装", "汗"], "mood": "cool"},
-    {"id": "mature_elegance", "name": "熟韵与礼服", "keywords": ["人妻", "熟女", "痴女", "女上司", "礼服"], "mood": "rose"},
+    {"id": "stockings", "name": "黑丝与高跟", "keywords": ["黑丝", "丝袜", "パンスト", "美腿", "高跟"], "mood": "rose", "color": "#D95382", "vtags": ["dark"], "styles": ["暗调胶片", "霓虹夜景"]},
+    {"id": "glasses_ol", "name": "眼镜与白衬衫", "keywords": ["眼镜", "眼鏡", "白衬衫", "职场", "OL", "女教师", "女秘书"], "mood": "cool", "color": "#5B8DEF", "vtags": ["cool", "bright"], "styles": ["清冷通勤", "纯白极简"]},
+    {"id": "warm_home", "name": "暖光居家", "keywords": ["人妻", "居家", "温柔", "治愈", "新婚", "家庭"], "mood": "warm", "color": "#E69A53", "vtags": ["warm"], "styles": ["暖光居家", "复古暖调"]},
+    {"id": "neon_night", "name": "霓虹夜景", "keywords": ["夜", "酒店", "旅馆", "出差", "约会"], "mood": "neon", "color": "#A855F7", "vtags": ["neon", "dark"], "styles": ["霓虹夜景", "暗调胶片"]},
+    {"id": "school_uniform", "name": "制服校园", "keywords": ["制服", "学生", "大学生", "校园", "清纯", "JK", "水手服"], "mood": "cool", "color": "#38BDF8", "vtags": ["bright"], "styles": ["日系柔光", "纯白极简"]},
+    {"id": "yukata_kimono", "name": "浴衣与和服", "keywords": ["和服", "浴衣", "温泉", "着物", "古风", "旅館"], "mood": "warm", "color": "#F59E0B", "vtags": ["warm", "vivid"], "styles": ["复古暖调", "暖光居家"]},
+    {"id": "maid_cos", "name": "女仆与侍奉", "keywords": ["女仆", "メイド", "角色扮演", "COS", "兔女郎", "旗袍"], "mood": "rose", "color": "#EC4899", "vtags": ["vivid"], "styles": ["高饱和艳丽"]},
+    {"id": "tokusatsu_suit", "name": "特摄与战衣", "keywords": ["特摄", "战衣破坏", "战斗堕落", "漆皮长靴", "面罩战损", "GIGA", "皮衣", "紧身衣"], "mood": "neon", "color": "#8B5CF6", "vtags": ["dark", "vivid"], "styles": ["暗调胶片", "霓虹夜景"]},
+    {"id": "slender_grace", "name": "纤细高挑美学", "keywords": ["纤细", "高挑", "美腿", "美乳", "美少女", "模特"], "mood": "rose", "color": "#F472B6", "vtags": ["bright"], "styles": ["日系柔光"]},
+    {"id": "rain_wet", "name": "湿身与雨夜", "keywords": ["雨", "湿", "汗", "温泉", "潮吹", "水着", "泳装"], "mood": "cool", "color": "#06B6D4", "vtags": ["cool"], "styles": ["清冷通勤", "暗调胶片"]},
+    {"id": "drama_tension", "name": "禁忌戏剧张力", "keywords": ["剧情", "NTR", "隐瞒", "反转", "禁忌", "出轨"], "mood": "neon", "color": "#EF4444", "vtags": ["dark"], "styles": ["暗调胶片", "复古暖调"]},
+    {"id": "sweet_romance", "name": "纯爱高甜特写", "keywords": ["纯爱", "约会", "甜", "单体作品", "美少女", "恋人"], "mood": "warm", "color": "#FB7185", "vtags": ["bright", "warm"], "styles": ["日系柔光", "暖光居家"]},
+    {"id": "sport_active", "name": "运动与活力", "keywords": ["运动", "健身", "竞泳", "泳装", "汗", "体操服", "瑜伽"], "mood": "cool", "color": "#10B981", "vtags": ["vivid", "bright"], "styles": ["高饱和艳丽", "日系柔光"]},
+    {"id": "mature_elegance", "name": "熟韵与礼服", "keywords": ["人妻", "熟女", "痴女", "女上司", "礼服", "婚纱", "晚礼服"], "mood": "rose", "color": "#C084FC", "vtags": ["warm", "dark"], "styles": ["复古暖调", "暗调胶片"]},
+    {"id": "jp_softlight", "name": "日系柔光氛围", "keywords": ["清纯", "美少女", "写真", "纯爱", "白衬衫", "日常"], "mood": "warm", "color": "#FDE68A", "vtags": ["bright"], "styles": ["日系柔光", "纯白极简"]},
+    {"id": "dark_cinema", "name": "暗调电影胶片", "keywords": ["搜查官", "夜", "剧情", "黑丝", "酒吧", "神秘"], "mood": "neon", "color": "#6366F1", "vtags": ["dark"], "styles": ["暗调胶片", "霓虹夜景"]},
 ]
 
 WARDROBE_PROFILES: list[dict] = [
-    {"key": "ol", "name": "职场 OL", "tags": ["OL", "女上司", "秘书", "秘書", "女社长", "女社長", "オフィス", "スーツ", "职业装", "スーツ・制服"], "title_kw": ["OL", "女上司", "秘书", "秘書", "女社長", "スーツ"], "visual": "cool_clean"},
-    {"key": "student", "name": "清纯制服", "tags": ["女子校生", "制服", "JK", "水手服", "校服", "学生服", "セーラー服", "ブレザー"], "title_kw": ["女子校生", "JK", "水手服", "セーラー服", "制服"], "visual": "bright"},
-    {"key": "glasses", "name": "眼镜知性", "tags": ["眼镜", "眼鏡", "メガネ", "めがね"], "title_kw": ["眼镜", "眼鏡", "メガネ", "めがね"], "visual": "clean"},
-    {"key": "kimono", "name": "和服浴衣", "tags": ["和服", "浴衣", "着物", "和装"], "title_kw": ["和服", "浴衣", "着物"], "visual": "warm"},
-    {"key": "stockings", "name": "黑丝高跟", "tags": ["黑丝", "丝袜", "パンスト", "ストッキング", "タイツ", "网袜", "ニーハイ"], "title_kw": ["黑丝", "パンスト", "ストッキング", "美脚"], "visual": "dark_mood"},
-    {"key": "nurse", "name": "白衣护士", "tags": ["护士", "ナース", "白衣", "女医", "女医生", "看護婦"], "title_kw": ["护士", "ナース", "女医", "看護"], "visual": "bright"},
-    {"key": "teacher", "name": "女教师", "tags": ["女教师", "女教師", "家庭教师", "家庭教師"], "title_kw": ["女教师", "女教師", "家庭教師", "家庭教师"], "visual": "clean"},
-    {"key": "wife", "name": "人妻居家", "tags": ["人妻", "若妻", "新婚", "主妇", "主婦", "家政妇", "家政婦"], "title_kw": ["人妻", "若妻", "新婚", "家政婦", "家政妇"], "visual": "warm"},
-    {"key": "sport", "name": "运动活力", "tags": ["体操服", "ブルマ", "競泳", "スクール水着", "死库水", "瑜伽", "ヨガ", "运动装", "スポーツウェア"], "title_kw": ["体操服", "ブルマ", "競泳", "スクール水着", "ヨガ"], "visual": "vivid"},
-    {"key": "detective", "name": "搜查特工", "tags": ["搜查官", "捜査官", "潜入捜査官", "女警", "特工", "女间谍", "キャットスーツ"], "title_kw": ["搜查官", "捜査官", "女警", "特工"], "visual": "dark_mood"},
-    {"key": "maid", "name": "女仆扮装", "tags": ["女仆", "メイド", "兔女郎", "バニーガール", "コスプレ", "旗袍", "チャイナドレス"], "title_kw": ["女仆", "メイド", "バニー", "コスプレ", "旗袍"], "visual": "vivid"},
-    {"key": "swim", "name": "泳装假日", "tags": ["泳装", "水着", "比基尼", "ビキニ"], "title_kw": ["泳装", "水着", "比基尼", "ビキニ"], "visual": "bright"},
+    {"key": "ol", "name": "职场 OL", "tags": ["OL", "女上司", "秘书", "秘書", "女社长", "女社長", "オフィス", "スーツ", "职业装", "スーツ・制服", "社员", "社員", "女白领"], "title_kw": ["OL", "女上司", "秘书", "秘書", "女社長", "スーツ", "职场", "出差", "出張"], "visual": "cool_clean"},
+    {"key": "student", "name": "清纯制服", "tags": ["女子校生", "制服", "JK", "水手服", "校服", "学生服", "セーラー服", "ブレザー", "学园", "学園", "女学生"], "title_kw": ["女子校生", "JK", "水手服", "セーラー服", "制服", "校服", "学園"], "visual": "bright"},
+    {"key": "glasses", "name": "眼镜知性", "tags": ["眼镜", "眼鏡", "メガネ", "めがね", "眼镜娘"], "title_kw": ["眼镜", "眼鏡", "メガネ", "めがね"], "visual": "clean"},
+    {"key": "kimono", "name": "和服浴衣", "tags": ["和服", "浴衣", "着物", "和装", "振袖"], "title_kw": ["和服", "浴衣", "着物", "和装"], "visual": "warm"},
+    {"key": "stockings", "name": "黑丝高跟", "tags": ["黑丝", "丝袜", "パンスト", "ストッキング", "タイツ", "网袜", "ニーハイ", "美脚", "美腿", "连裤袜"], "title_kw": ["黑丝", "パンスト", "ストッキング", "美脚", "丝袜", "タイツ"], "visual": "dark_mood"},
+    {"key": "nurse", "name": "白衣护士", "tags": ["护士", "ナース", "白衣", "女医", "女医生", "看護婦", "医院", "病院", "看护"], "title_kw": ["护士", "ナース", "女医", "看護", "白衣"], "visual": "bright"},
+    {"key": "teacher", "name": "女教师", "tags": ["女教师", "女教師", "家庭教师", "家庭教師", "老师", "先生", "塾講師"], "title_kw": ["女教师", "女教師", "家庭教師", "家庭教师", "女老师"], "visual": "clean"},
+    {"key": "wife", "name": "人妻居家", "tags": ["人妻", "若妻", "新婚", "主妇", "主婦", "家政妇", "家政婦", "围裙", "エプロン", "已婚", "邻家少妇"], "title_kw": ["人妻", "若妻", "新婚", "家政婦", "家政妇", "主妇", "主婦", "围裙"], "visual": "warm"},
+    {"key": "sport", "name": "运动活力", "tags": ["体操服", "ブルマ", "競泳", "スクール水着", "死库水", "瑜伽", "ヨガ", "运动装", "スポーツウェア", "网球", "健身", "ジム", "体育"], "title_kw": ["体操服", "ブルマ", "競泳", "スクール水着", "ヨガ", "健身", "运动"], "visual": "vivid"},
+    {"key": "detective", "name": "搜查特工", "tags": ["搜查官", "捜査官", "潜入捜査官", "女警", "ミニスカポリス", "特工", "女间谍", "スパイ", "警官", "秘密捜査官"], "title_kw": ["搜查官", "捜査官", "女警", "特工", "潜入", "ポリス"], "visual": "dark_mood"},
+    {"key": "maid", "name": "女仆侍奉", "tags": ["女仆", "メイド", "メイド服", "女佣", "家政", "咖啡厅", "ウェイトレス", "女服务员"], "title_kw": ["女仆", "メイド", "ウェイトレス", "咖啡厅"], "visual": "vivid"},
+    {"key": "swim", "name": "泳装假日", "tags": ["泳装", "水着", "比基尼", "ビキニ", "泳池", "プール", "海滩", "ビーチ"], "title_kw": ["泳装", "水着", "比基尼", "ビキニ", "泳池"], "visual": "bright", "relaxed_skin": True},
+    {"key": "bunny", "name": "兔女郎派对", "tags": ["兔女郎", "バニーガール", "バニー", "陪酒", "キャバ嬢", "夜店", "酒吧", "俱乐部", "派对", "バニーちゃん"], "title_kw": ["兔女郎", "バニー", "キャバ嬢", "夜店", "派对"], "visual": "dark_mood"},
+    {"key": "stewardess", "name": "空姐制服", "tags": ["空姐", "CA", "スチュワーデス", "キャビンアテンダント", "客室乗務員", "航空", "乘务员"], "title_kw": ["空姐", "スチュワーデス", "キャビンアテンダント", "客室乗務員", "CA"], "visual": "cool_clean"},
+    {"key": "qipao", "name": "旗袍华服", "tags": ["旗袍", "チャイナドレス", "チャイナ", "中国服", "中式", "汉服"], "title_kw": ["旗袍", "チャイナドレス", "チャイナ", "汉服"], "visual": "vivid"},
+    {"key": "dress", "name": "婚纱礼服", "tags": ["婚纱", "ウェディング", "花嫁", "礼服", "ドレス", "晚礼服", "优雅", "千金", "お嬢様", "大小姐"], "title_kw": ["婚纱", "ウェディング", "花嫁", "礼服", "ドレス", "お嬢様"], "visual": "bright"},
+    {"key": "gyaru", "name": "辣妹潮搭", "tags": ["辣妹", "ギャル", "黒ギャル", "白ギャル", "赛车女郎", "レースクイーン", "豹纹", "辣妹装", "ビッチ"], "title_kw": ["辣妹", "ギャル", "レースクイーン", "赛车女郎"], "visual": "vivid"},
+    {"key": "shrine", "name": "巫女修女", "tags": ["巫女", "修女", "シスター", "神社", "教堂", "神职", "尼姑"], "title_kw": ["巫女", "修女", "シスター", "神社"], "visual": "clean"},
+    {"key": "catsuit", "name": "紧身战衣", "tags": ["皮衣", "ボンテージ", "ラバー", "キャットスーツ", "特摄", "ヒロイン", "战衣", "紧身衣", "レオタード", "漆皮", "乳胶"], "title_kw": ["ボンテージ", "キャットスーツ", "ヒロイン", "战衣", "皮衣", "紧身衣", "特摄"], "visual": "dark_mood"},
+    {"key": "lingerie", "name": "蕾丝居家", "tags": ["ランジェリー", "ネグリジェ", "下着", "内衣", "蕾丝", "睡衣", "情趣内衣", "吊带", "丝质睡衣"], "title_kw": ["ランジェリー", "ネグリジェ", "下着", "内衣", "蕾丝", "睡衣"], "visual": "warm", "relaxed_skin": True},
+    {"key": "casual", "name": "约会私服", "tags": ["女大学生", "女子大生", "私服", "约会", "デート", "连衣裙", "ワンピース", "针织", "毛衣", "ニット", "邻家", "清纯少女", "恋人"], "title_kw": ["女子大生", "女大学生", "约会", "デート", "私服", "ワンピース", "恋人"], "visual": "warm"},
+    {"key": "idol", "name": "偶像舞台", "tags": ["偶像", "アイドル", "グラビア", "写真偶像", "模特", "モデル", "艺能人", "芸能人", "女主播", "アナウンサー", "舞台"], "title_kw": ["アイドル", "偶像", "グラビア", "モデル", "芸能人", "アナウンサー", "女主播"], "visual": "bright"},
+    {"key": "onsen", "name": "温泉浴袍", "tags": ["温泉", "旅館", "混浴", "浴袍", "バスローブ", "旅馆", "汤屋", "露天風呂"], "title_kw": ["温泉", "旅館", "混浴", "露天風呂", "浴袍", "旅馆"], "visual": "warm", "relaxed_skin": True},
+    {"key": "cosplay", "name": "幻想角色", "tags": ["コスプレ", "COS", "角色扮演", "ロリータ", "哥特", "ゴスロリ", "军装", "魔法少女", "吸血鬼", "精灵", "动漫"], "title_kw": ["コスプレ", "角色扮演", "ロリータ", "ゴスロリ", "COS"], "visual": "vivid"},
 ]
+_RELAXED_SKIN_OUTFITS = {p["name"] for p in WARDROBE_PROFILES if p.get("relaxed_skin")}
 
 _NOW_PRINTING_MD5S = {"f591f3826a"}
 
@@ -362,16 +377,47 @@ def _detect_person_and_garment(img_bytes: bytes) -> tuple[str, float, dict]:
         return "0.18,0.0,0.82,1.0", 0.5, {}
 
 
+def _classify_still_styles(feats: dict, vtags: list[str], clean: float = 0.75, person: float = 0.5) -> list[str]:
+    """根据单张剧照真实像素光影、色彩、饱和度与主体特征拆解视觉画风标签。"""
+    styles: list[str] = []
+    vt = set(vtags or [])
+    br = float(feats.get("bright", 0.0))
+    dk = float(feats.get("dark", 0.0))
+    wm = float(feats.get("warm", 0.0))
+    cl = float(feats.get("cool", 0.0))
+    st = float(feats.get("sat", 0.0))
+    tw = float(feats.get("t_white", 0.0))
+    if "neon" in vt or (dk > 0.34 and st > 0.36):
+        styles.append("霓虹夜景")
+    if ("dark" in vt or dk > 0.38) and "霓虹夜景" not in styles:
+        styles.append("暗调胶片")
+    if ("warm" in vt or wm > 0.42) and dk < 0.36:
+        styles.append("暖光居家")
+    elif wm > 0.40 and dk >= 0.36:
+        styles.append("复古暖调")
+    if "cool" in vt or cl > 0.28:
+        styles.append("清冷通勤")
+    if ("bright" in vt or br > 0.34) and st < 0.40:
+        styles.append("日系柔光")
+    if tw > 0.34 and br > 0.24:
+        styles.append("纯白极简")
+    if "vivid" in vt or st > 0.42:
+        styles.append("高饱和艳丽")
+    if person >= 0.62 and clean >= 0.60:
+        styles.append("人物特写")
+    return styles[:4]
+
+
 def _still_outfit_matches(feats: dict, vtags: list[str], film_cues: dict[str, float]) -> list[tuple[str, float]]:
-    """严格双门控剧照/封面造型判断（彻底剔除脱衣后期剧照与纯色误猜）：
-      1. 衣着完整度门控：非泳装造型要求画面肤色占比 <= 0.36（排除已换装/大面积裸露的后期剧照）；
-      2. 必须有影片级官方造型线索，并叠加单张剧照自身的人物框内衣着与光影视觉校验；
-      3. 仅保留高置信度命中的单张剧照/封面。
+    """严格双门控剧照/封面造型判断（覆盖 24 种细分人设风格，彻底剔除脱衣后期剧照与纯色误猜）：
+      1. 衣着完整度门控：常规着装要求整体肤色 <= 0.36 且躯干肤色 <= 0.34；泳装/蕾丝/温泉允许 <= 0.54；
+      2. 影片官方造型线索 + 单张剧照人物框内衣着与光影视觉双路校准；
+      3. 仅保留高置信度命中的单张剧照/封面（最多归入 2 个高契合造型，避免重复刷屏）。
     """
     if not film_cues:
         return []
     if not feats:
-        return [(k, v * 0.6) for k, v in film_cues.items() if v >= 2.5][:1]
+        return [(k, v * 0.6) for k, v in sorted(film_cues.items(), key=lambda kv: -kv[1]) if v >= 2.5][:1]
 
     tw = feats.get("t_white", 0.0)
     td = feats.get("t_dark", 0.0)
@@ -383,21 +429,34 @@ def _still_outfit_matches(feats: dict, vtags: list[str], film_cues: dict[str, fl
     wm = feats.get("warm", 0.0)
     cl = feats.get("cool", 0.0)
     sk = feats.get("skin", 0.0)
+    tsk = feats.get("torso_skin", sk)
     st = feats.get("sat", 0.0)
 
     vis: dict[str, float] = {
-        "职场 OL": (0.85 if (td > 0.24 and tw > 0.12) else 0.0) + (0.45 if cl > 0.22 else 0.0) + (0.35 if td > 0.32 else 0.0),
-        "清纯制服": (0.95 if (tw > 0.22 and (tn > 0.08 or td > 0.16)) else 0.0) + (0.45 if br > 0.26 else 0.0),
-        "眼镜知性": (0.75 if (sk >= 0.06 and sk <= 0.32 and (tw > 0.16 or td > 0.18)) else 0.0),
-        "和服浴衣": (1.05 if (tr > 0.22 and wm > 0.38 and st > 0.28) else 0.0) + (0.35 if wm > 0.50 else 0.0),
-        "黑丝高跟": (1.10 if (ld > 0.32 and sk >= 0.06) else 0.0) + (0.45 if dk > 0.28 else 0.0),
-        "白衣护士": (1.15 if (tw > 0.36 and br > 0.30) else 0.0),
-        "女教师": (0.80 if (td > 0.20 and tw > 0.16) else 0.0) + (0.30 if br > 0.20 else 0.0),
-        "人妻居家": (0.95 if (wm > 0.42 and br > 0.16 and dk < 0.35) else 0.0),
-        "运动活力": (0.85 if ((tn > 0.18 or tw > 0.20) and st > 0.26) else 0.0),
-        "搜查特工": (1.00 if (td > 0.42 and dk > 0.34) else 0.0),
-        "女仆扮装": (0.90 if ((tr > 0.20 or (td > 0.26 and tw > 0.22)) and st > 0.30) else 0.0),
-        "泳装假日": (1.15 if (sk > 0.26 and br > 0.26) else 0.0),
+        "职场 OL": (0.85 if (td > 0.22 and tw > 0.10) else 0.0) + (0.45 if cl > 0.20 else 0.0) + (0.35 if td > 0.30 else 0.0),
+        "清纯制服": (0.95 if (tw > 0.20 and (tn > 0.07 or td > 0.14)) else 0.0) + (0.45 if br > 0.24 else 0.0),
+        "眼镜知性": (0.75 if (0.05 <= sk <= 0.34 and (tw > 0.14 or td > 0.16 or br > 0.22)) else 0.0),
+        "和服浴衣": (1.00 if (tr > 0.18 and wm > 0.34 and st > 0.24) else 0.0) + (0.40 if wm > 0.46 else 0.0),
+        "黑丝高跟": (1.05 if (ld > 0.28 and sk >= 0.05) else 0.0) + (0.45 if dk > 0.26 else 0.0),
+        "白衣护士": (1.15 if (tw > 0.32 and br > 0.26) else 0.0),
+        "女教师": (0.80 if (td > 0.18 and tw > 0.14) else 0.0) + (0.35 if br > 0.18 else 0.0),
+        "人妻居家": (0.95 if (wm > 0.38 and br > 0.14 and dk < 0.38) else 0.0),
+        "运动活力": (0.85 if ((tn > 0.15 or tw > 0.18) and st > 0.24) else 0.0) + (0.30 if br > 0.22 else 0.0),
+        "搜查特工": (1.00 if (td > 0.36 and dk > 0.30) else 0.0) + (0.30 if cl > 0.18 else 0.0),
+        "女仆侍奉": (0.95 if (td > 0.22 and tw > 0.18) else 0.0) + (0.30 if st > 0.24 else 0.0),
+        "泳装假日": (1.15 if (sk > 0.22 and (br > 0.22 or st > 0.26)) else 0.0),
+        "兔女郎派对": (0.95 if ((td > 0.24 or tr > 0.18) and (dk > 0.26 or st > 0.30)) else 0.0),
+        "空姐制服": (0.95 if ((tn > 0.14 or td > 0.22) and (tw > 0.12 or cl > 0.20)) else 0.0),
+        "旗袍华服": (1.05 if ((tr > 0.20 or st > 0.34) and wm > 0.28) else 0.0),
+        "婚纱礼服": (1.10 if ((tw > 0.30 and br > 0.26) or (br > 0.34 and sk <= 0.32)) else 0.0),
+        "辣妹潮搭": (0.95 if (st > 0.34 and (wm > 0.32 or br > 0.22)) else 0.0),
+        "巫女修女": (1.05 if ((tw > 0.24 and tr > 0.18) or (td > 0.34 and tw > 0.12)) else 0.0),
+        "紧身战衣": (1.05 if ((td > 0.34 or st > 0.36) and dk > 0.28) else 0.0),
+        "蕾丝居家": (0.95 if ((tw > 0.16 or td > 0.16 or tr > 0.14) and wm > 0.24 and sk <= 0.54) else 0.0),
+        "约会私服": (0.85 if ((br > 0.22 or wm > 0.32) and sk <= 0.32 and dk < 0.42) else 0.0),
+        "偶像舞台": (0.95 if (br > 0.26 and st > 0.26) else 0.0),
+        "温泉浴袍": (1.00 if (wm > 0.34 and (tw > 0.14 or sk > 0.20)) else 0.0),
+        "幻想角色": (0.95 if (st > 0.30 and (tr > 0.14 or tn > 0.14 or td > 0.20)) else 0.0),
     }
 
     matched: list[tuple[str, float]] = []
@@ -406,16 +465,20 @@ def _still_outfit_matches(feats: dict, vtags: list[str], film_cues: dict[str, fl
         c_sc = film_cues.get(pname, 0.0)
         if c_sc < 1.5:
             continue
-        # 衣着完整度门控：除泳装外，肤色占比过高（>0.36）说明已不在着装状态，直接剔除！
-        if pname != "泳装假日" and sk > 0.36:
-            continue
+        relaxed = pname in _RELAXED_SKIN_OUTFITS
+        if relaxed:
+            if sk > 0.56:
+                continue
+        else:
+            if sk > 0.36 or tsk > 0.34:
+                continue
         v_sc = vis.get(pname, 0.0)
         if c_sc >= 2.5 and v_sc >= 0.35:
             matched.append((pname, round(c_sc * 0.8 + v_sc * 1.15, 3)))
-        elif c_sc >= 4.0 and sk <= 0.30:
+        elif c_sc >= 4.0 and sk <= (0.48 if relaxed else 0.30):
             matched.append((pname, round(c_sc * 0.65 + v_sc * 0.6, 3)))
     matched.sort(key=lambda x: -x[1])
-    return matched[:1]
+    return matched[:2]
 
 
 def _film_outfit_cues(title: str, tags_str: str) -> dict[str, float]:
@@ -535,6 +598,8 @@ class VisionIntelligenceService:
         self._wardrobe_inflight = set()
         self._wardrobe_workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="wardrobe")
         self.actor_photos = None
+        self._vc_summary_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._auto_backfill_kicked = False
         self._seed_visual_channels()
 
     def _pub_url(self, raw: str) -> str:
@@ -761,28 +826,59 @@ class VisionIntelligenceService:
     # Still Indexing & Visual Channel Recall
     # ------------------------------------------------------------------
 
-    def index_item_stills(self, canonical_key: str) -> dict[str, Any]:
-        """Index official extrafanart stills: real ML vectors if `ml_base_url` configured, else strict metadata-only."""
+    def _read_local_or_cached_still_bytes(self, ref: str, *, allow_remote: bool = False) -> bytes | None:
+        if not ref:
+            return None
+        if ref.startswith(("http://", "https://")):
+            cpath = self.portrait_cache_path(ref, "", "raw")
+            if cpath.is_file():
+                try:
+                    return cpath.read_bytes()
+                except OSError:
+                    pass
+            if allow_remote:
+                try:
+                    return self.image_bytes(ref, timeout=5.0)
+                except Exception:
+                    return None
+            return None
+        _ckeys, cloud_roots = get_cloud_mount_scope(self.db)
+        if is_path_on_cloud_mount(ref, cloud_roots):
+            return None
+        try:
+            p = Path(ref)
+            if p.is_file():
+                return p.read_bytes()
+        except OSError:
+            pass
+        return None
+
+    def index_item_stills(self, canonical_key: str, *, allow_remote: bool = False) -> dict[str, Any]:
+        """Index official extrafanart stills: real ML vectors if `ml_base_url` configured, else 64-dim local visual style breakdown."""
         with self.db.catalog_db() as cconn:
             row = cconn.execute(
-                "SELECT canonical_key, title, actors_json, tags_json, extrafanart_json FROM catalog_items WHERE canonical_key = ?",
+                "SELECT id, canonical_key, title, actors_json, tags_json, extrafanart_json FROM catalog_items WHERE canonical_key = ?",
                 (canonical_key,),
             ).fetchone()
         if not row:
             return {"ok": False, "canonical_key": canonical_key, "indexed": 0}
 
+        mid = int(row["id"])
         stills = [u for u in json.loads(row["extrafanart_json"] or "[]") if u]
         tags = json.loads(row["tags_json"] or "[]")
+        cues = _film_outfit_cues(str(row["title"] or ""), str(row["tags_json"] or "[]"))
         pal = self.palettes.get_or_extract(canonical_key)
         mood = pal.get("mood", "rose")
         ml_cfg = self.get_ml_config(include_secret=False)
         ml_enabled = bool(ml_cfg["enabled"])
         now = utc_now_iso()
 
-        kept_vecs: list[list[float]] = []
+        kept_ml_vecs: list[list[float]] = []
+        kept_local_vecs: list[tuple[str, list[float]]] = []
         indexed = 0
         embedded = 0
         deduped = 0
+        placeholders = 0
 
         with self.db.user_db() as uconn:
             for idx, url in enumerate(stills[:20]):
@@ -790,10 +886,10 @@ class VisionIntelligenceService:
                 if ml_enabled:
                     vec = self.embed_image_via_ml(url)
                     if vec:
-                        if any(cosine_sim(vec, kv) > 0.96 for kv in kept_vecs):
+                        if any(cosine_sim(vec, kv) > 0.96 for kv in kept_ml_vecs):
                             deduped += 1
                             continue
-                        kept_vecs.append(vec)
+                        kept_ml_vecs.append(vec)
                         uconn.execute(
                             "INSERT INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) "
                             "VALUES(?, ?, ?, ?, ?) "
@@ -803,7 +899,8 @@ class VisionIntelligenceService:
                         )
                         embedded += 1
 
-                attrs = {
+                attrs: dict[str, Any] = {
+                    "still_key": _still_key(mid, url),
                     "mood": mood,
                     "tags": tags[:10],
                     "sfw_score": sfw_score,
@@ -811,6 +908,58 @@ class VisionIntelligenceService:
                     "is_portrait": False,
                     "quality_score": round(0.7 + (1.0 / (idx + 2)), 3),
                 }
+                raw_bytes = self._read_local_or_cached_still_bytes(url, allow_remote=allow_remote)
+                if raw_bytes:
+                    lvec, clean, mscore, vtags = _extract_visual_features(raw_bytes)
+                    if "placeholder" in vtags or clean <= 0.1:
+                        placeholders += 1
+                        attrs["clean_score"] = 0.05
+                        attrs["visual_tags"] = ["placeholder"]
+                        attrs["style_tags"] = []
+                    else:
+                        dup_ref = ""
+                        if lvec:
+                            for prev_ref, prev_v in kept_local_vecs:
+                                if cosine_sim(lvec, prev_v) > 0.965:
+                                    dup_ref = prev_ref
+                                    break
+                            if dup_ref:
+                                deduped += 1
+                                attrs["dup_of"] = dup_ref
+                            else:
+                                kept_local_vecs.append((url, lvec))
+                                if not ml_enabled:
+                                    uconn.execute(
+                                        "INSERT INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) "
+                                        "VALUES(?, ?, ?, ?, ?) "
+                                        "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET model=excluded.model, "
+                                        "vector_blob=excluded.vector_blob, updated_at=excluded.updated_at",
+                                        (canonical_key, url, "local-hsv64-v1", pack_embedding(lvec), now),
+                                    )
+                                    embedded += 1
+                        box, person, feats = _detect_person_and_garment(raw_bytes)
+                        styles = _classify_still_styles(feats, vtags, clean, person)
+                        outfits = [nm for nm, _ in _still_outfit_matches(feats, vtags, cues)]
+                        dims = self.parse_image_size(raw_bytes)
+                        if dims and dims[1] > 0:
+                            attrs["w"] = dims[0]
+                            attrs["h"] = dims[1]
+                            attrs["aspect_ratio"] = round(dims[0] / float(dims[1]), 3)
+                            attrs["is_portrait"] = dims[1] > dims[0]
+                        attrs.update({
+                            "crop_box": box,
+                            "clean_score": clean,
+                            "mood_score": mscore,
+                            "person_score": person,
+                            "skin_ratio": float(feats.get("skin", 0.0)) if feats else 0.0,
+                            "visual_tags": vtags,
+                            "style_tags": styles,
+                            "outfit_tags_json": json.dumps(outfits, ensure_ascii=False),
+                            "cues": cues,
+                            "sfw_score": round(max(0.05, min(0.98, 1.0 - float(feats.get("torso_skin", 0.25)) * 1.4)), 3) if feats else sfw_score,
+                            "quality_score": round(min(1.0, clean * 0.6 + mscore * 0.25 + person * 0.15), 3),
+                        })
+
                 uconn.execute(
                     "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) "
                     "VALUES(?, ?, ?, ?) "
@@ -819,23 +968,125 @@ class VisionIntelligenceService:
                 )
                 indexed += 1
 
+        self._vc_summary_cache = None
         return {
             "ok": True,
             "canonical_key": canonical_key,
-            "mode": "ml_embeddings" if ml_enabled else "keyword_only",
+            "mode": "ml_embeddings" if ml_enabled else ("local_visual_64d" if embedded > 0 else "keyword_only"),
             "indexed": indexed,
             "embedded": embedded,
             "deduped": deduped,
+            "placeholders": placeholders,
         }
 
-    def list_visual_channels(self) -> list[dict[str, Any]]:
+    def list_visual_channels(self, *, with_previews: bool = True) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if with_previews and self._vc_summary_cache and self._vc_summary_cache[0] > now:
+            return self._vc_summary_cache[1]
+
+        preset_by_slug = {c["id"]: c for c in PRESET_VISUAL_CHANNELS}
         with self.db.user_db() as uconn:
             rows = uconn.execute(
                 "SELECT id, slug, name, prompt_text AS prompt, is_preset, created_at FROM visual_channels ORDER BY is_preset DESC, id ASC"
             ).fetchall()
-        return [dict(r) for r in rows]
+            attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs WHERE canonical_key != '_dims'").fetchone()[0])
 
-    def create_custom_channel(self, name: str, prompt: str) -> dict[str, Any]:
+        # Gentle one-shot background warmup for local stills if visual index is still cold
+        if with_previews and not self._auto_backfill_kicked and attr_cnt < 24:
+            self._auto_backfill_kicked = True
+            try:
+                self.start_vision_backfill(limit=60)
+            except Exception:
+                pass
+
+        out: list[dict[str, Any]] = []
+        used_covers: set[str] = set()
+        for r in rows:
+            d = dict(r)
+            slug = str(d.get("slug") or "")
+            preset = preset_by_slug.get(slug)
+            color_hint = (preset or {}).get("color") or "#D95382"
+            d["prompt_text"] = str(d.get("prompt") or "")
+            d["color_hint"] = color_hint
+            d["is_builtin"] = int(d.get("is_preset") or 0)
+            d["count"] = 0
+            d["cover"] = ""
+            d["covers"] = []
+            out.append(d)
+
+        if with_previews and out:
+            try:
+                with self.db.user_db() as uconn:
+                    pal_map = {
+                        str(r["canonical_key"]): str(r["dominant"] or "")
+                        for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()
+                    }
+                    style_still_by_ck: dict[str, tuple[str, set[str], set[str]]] = {}
+                    for ar in uconn.execute(
+                        "SELECT canonical_key, still_ref, attrs_json FROM still_attrs WHERE canonical_key != '_dims'"
+                    ).fetchall():
+                        try:
+                            att = json.loads(ar["attrs_json"] or "{}")
+                            if att.get("dup_of") or float(att.get("clean_score") or 0.7) < 0.42:
+                                continue
+                            ck_a = str(ar["canonical_key"])
+                            if ck_a not in style_still_by_ck:
+                                style_still_by_ck[ck_a] = (
+                                    str(ar["still_ref"]),
+                                    set(att.get("visual_tags") or []),
+                                    set(att.get("style_tags") or []),
+                                )
+                        except Exception:
+                            continue
+                with self.db.catalog_db() as cconn:
+                    cat_rows = cconn.execute(
+                        "SELECT canonical_key, title, tags_json, actors_json, fanart_path, poster_path, extrafanart_json "
+                        "FROM catalog_items ORDER BY updated_at DESC"
+                    ).fetchall()
+                # Pre-prepare channel specs & normalized text once for O(1) single-pass scoring
+                specs = []
+                for d in out:
+                    _, kws, tmood, tvtags, tstyles = self._resolve_channel_spec(str(d["id"]))
+                    specs.append((d, [norm_query(k) for k in kws if k.strip()], tmood, tvtags, tstyles, []))
+
+                for r in cat_rows:
+                    ck = str(r["canonical_key"])
+                    stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
+                    best_ref, vtags, stags = style_still_by_ck.get(ck, ("", set(), set()))
+                    preview_raw = best_ref or (stills[0] if stills else str(r["fanart_path"] or r["poster_path"] or ""))
+                    if not preview_raw:
+                        continue
+                    hay = norm_query(f"{r['title']} {' '.join(json.loads(r['tags_json'] or '[]'))} {' '.join(json.loads(r['actors_json'] or '[]'))}")
+                    mood = classify_palette_mood(pal_map.get(ck, "")) if ck in pal_map else ""
+                    for d, nkws, tmood, tvtags, tstyles, bucket in specs:
+                        hit = False
+                        if nkws and any(k in hay for k in nkws):
+                            hit = True
+                        elif (not nkws) and tmood and mood == tmood:
+                            hit = True
+                        elif (tstyles and (stags & tstyles)) or (tvtags and (vtags & tvtags)):
+                            hit = True
+                        if hit:
+                            d["count"] = int(d["count"]) + 1
+                            if len(bucket) < 8:
+                                bucket.append(self._pub_url(preview_raw))
+                for d, _, _, _, _, bucket in specs:
+                    chosen = [u for u in bucket if u not in used_covers][:2]
+                    if len(chosen) < 2:
+                        for u in bucket:
+                            if u not in chosen:
+                                chosen.append(u)
+                            if len(chosen) >= 2:
+                                break
+                    used_covers.update(chosen)
+                    d["covers"] = chosen
+                    d["cover"] = chosen[0] if chosen else ""
+            except Exception:
+                pass
+            self._vc_summary_cache = (now + 60.0, out)
+        return out
+
+    def create_custom_channel(self, name: str, prompt: str, color_hint: str = "#D95382") -> dict[str, Any]:
         nm = (name or "").strip()
         pr = (prompt or "").strip()
         if not nm or not pr:
@@ -848,47 +1099,113 @@ class VisionIntelligenceService:
                 (slug, nm, pr, now),
             )
             cid = int(cur.lastrowid)
-        return {"ok": True, "id": cid, "slug": slug, "name": nm, "prompt": pr, "is_preset": 0}
+        self._vc_summary_cache = None
+        return {
+            "ok": True, "id": cid, "slug": slug, "name": nm, "prompt": pr, "prompt_text": pr,
+            "color_hint": color_hint or "#D95382", "is_preset": 0, "is_builtin": 0,
+        }
 
-    def query_visual_channel(
-        self, prompt_or_channel: str, *, limit: int = 24, allowed_library_keys: set[str] | None = None,
+    def create_visual_channel(
+        self,
+        *,
+        name: str,
+        query_text: str = "",
+        prompt_text: str = "",
+        color_hint: str = "#D95382",
+        seed_still_urls: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Visual channel recall: true ML cosine when `ml_base_url` is configured, else strict deterministic matching."""
+        pr = (prompt_text or query_text or "").strip()
+        return self.create_custom_channel(name=name, prompt=pr, color_hint=color_hint)
+
+    def delete_visual_channel(self, channel_id: int | str) -> dict[str, Any]:
+        cid_s = str(channel_id or "").strip()
+        with self.db.user_db() as uconn:
+            if cid_s.isdigit():
+                row = uconn.execute("SELECT id, is_preset FROM visual_channels WHERE id = ?", (int(cid_s),)).fetchone()
+            else:
+                row = uconn.execute("SELECT id, is_preset FROM visual_channels WHERE slug = ?", (cid_s,)).fetchone()
+            if not row:
+                raise FileNotFoundError("视觉频道不存在")
+            if int(row["is_preset"] or 0) == 1:
+                raise ValueError("内置视觉频道不可删除")
+            uconn.execute("DELETE FROM visual_channels WHERE id = ?", (int(row["id"]),))
+        self._vc_summary_cache = None
+        return {"ok": True, "deleted_id": int(row["id"])}
+
+    def _resolve_channel_spec(self, prompt_or_channel: str) -> tuple[str, list[str], str, set[str], set[str]]:
         raw_q = (prompt_or_channel or "").strip()
         preset = next(
             (c for c in PRESET_VISUAL_CHANNELS if c["id"] == raw_q or c["name"] == raw_q),
             None,
         )
+        ch_name = preset["name"] if preset else raw_q
+        if preset is None and raw_q:
+            with self.db.user_db() as uconn:
+                if raw_q.isdigit():
+                    db_ch = uconn.execute(
+                        "SELECT slug, name, prompt_text FROM visual_channels WHERE id = ?", (int(raw_q),)
+                    ).fetchone()
+                else:
+                    db_ch = uconn.execute(
+                        "SELECT slug, name, prompt_text FROM visual_channels WHERE slug = ? OR name = ?", (raw_q, raw_q)
+                    ).fetchone()
+            if db_ch:
+                slug = str(db_ch["slug"] or "")
+                ch_name = str(db_ch["name"] or raw_q)
+                preset = next((c for c in PRESET_VISUAL_CHANNELS if c["id"] == slug), None)
+                if preset is None:
+                    raw_q = str(db_ch["prompt_text"] or ch_name)
+
         raw_terms = list(preset["keywords"]) if preset else [w for w in re.split(r"[\s,，、/]+", raw_q) if w]
-        target_mood = preset["mood"] if preset else ""
+        target_mood = str(preset["mood"]) if preset else ""
+        target_vtags = set(preset.get("vtags") or []) if preset else set()
+        target_styles = set(preset.get("styles") or []) if preset else set()
         keywords: list[str] = []
         for t in raw_terms:
             if not preset and t in _MOOD_ONLY_WORDS:
                 target_mood = target_mood or _MOOD_ONLY_WORDS[t]
             else:
                 keywords.append(t)
+        return ch_name, keywords, target_mood, target_vtags, target_styles
+
+    def query_visual_channel(
+        self, prompt_or_channel: str, *, limit: int = 24, allowed_library_keys: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Visual channel recall: fuses per-still visual style tags/features, ML cosine (when enabled), and film cues."""
+        ch_name, keywords, target_mood, target_vtags, target_styles = self._resolve_channel_spec(prompt_or_channel)
+        raw_terms = keywords or ([ch_name] if ch_name else [])
 
         # Check optional real ML container embeddings
         ml_cfg = self.get_ml_config(include_secret=False)
         q_vec = self.embed_text_via_ml(" ".join(raw_terms)) if ml_cfg["enabled"] else []
-        emb_by_ck: dict[str, list[list[float]]] = {}
+        emb_by_ck: dict[str, list[tuple[str, list[float]]]] = {}
+        attrs_by_ck: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         with self.db.user_db() as uconn:
             pal_map = {
                 r["canonical_key"]: r["dominant"]
                 for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()
             }
+            for ar in uconn.execute(
+                "SELECT canonical_key, still_ref, attrs_json FROM still_attrs WHERE canonical_key != '_dims'"
+            ).fetchall():
+                try:
+                    att = json.loads(ar["attrs_json"] or "{}")
+                    if isinstance(att, dict):
+                        attrs_by_ck.setdefault(str(ar["canonical_key"]), []).append((str(ar["still_ref"]), att))
+                except Exception:
+                    continue
             if q_vec:
                 for er in uconn.execute(
-                    "SELECT canonical_key, vector_blob FROM still_embeddings WHERE model != 'avera-lite-v1'"
+                    "SELECT canonical_key, still_ref, vector_blob FROM still_embeddings "
+                    "WHERE model NOT IN ('avera-lite-v1', 'local-hsv64-v1')"
                 ).fetchall():
                     vec = unpack_embedding(er["vector_blob"])
                     if vec and len(vec) == len(q_vec):
-                        emb_by_ck.setdefault(er["canonical_key"], []).append(vec)
+                        emb_by_ck.setdefault(str(er["canonical_key"]), []).append((str(er["still_ref"]), vec))
 
         with self.db.catalog_db() as cconn:
-            # Scan full catalog (ZERO hardcoded LIMIT 300 cutoff!) so 10k-film libraries recall deeply
             items = cconn.execute(
-                "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, poster_path, extrafanart_json "
+                "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, poster_path, fanart_path, extrafanart_json "
                 "FROM catalog_items ORDER BY updated_at DESC"
             ).fetchall()
             if allowed_library_keys is not None:
@@ -903,45 +1220,89 @@ class VisionIntelligenceService:
         used_ml = bool(q_vec and emb_by_ck)
 
         for r in items:
-            ck = r["canonical_key"]
+            ck = str(r["canonical_key"])
             tags = json.loads(r["tags_json"] or "[]")
             actors = json.loads(r["actors_json"] or "[]")
-            stills = json.loads(r["extrafanart_json"] or "[]")
+            stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
             hay_norm = norm_query(f"{r['title']} {r['plot']} {' '.join(tags)} {' '.join(actors)}")
             kw_hits = sum(1 for nkw in norm_kws if nkw and nkw in hay_norm)
             mood = classify_palette_mood(pal_map.get(ck, "")) if ck in pal_map else ""
 
             ml_sim = 0.0
+            best_ml_still = ""
             if used_ml and ck in emb_by_ck:
-                ml_sim = max(cosine_sim(q_vec, v) for v in emb_by_ck[ck])
+                for sref, v in emb_by_ck[ck]:
+                    sim = cosine_sim(q_vec, v)
+                    if sim > ml_sim:
+                        ml_sim = sim
+                        best_ml_still = sref
 
-            # Strict anti-false-positive gating:
-            # - If ML returned a strong cosine hit (>= 0.22), allow ML recall.
-            # - Otherwise in deterministic keyword/mood mode, require at least 1 real keyword hit when keywords exist
-            #   (or an exact mood match when query is mood-only). Empty-shell items ALWAYS score 0.0!
+            # Pick the best visually-analyzed still for this channel (using per-still style_tags / visual_tags / outfit_tags)
+            best_still = best_ml_still
+            best_still_bonus = 0.0
+            best_styles: list[str] = []
+            still_attr_list = attrs_by_ck.get(ck) or []
+            if still_attr_list:
+                best_cand_score = -1.0
+                for sref, att in still_attr_list:
+                    if att.get("dup_of") or float(att.get("clean_score") or 0.7) < 0.42:
+                        continue
+                    vtags = set(att.get("visual_tags") or [])
+                    stags = list(att.get("style_tags") or [])
+                    try:
+                        otags = json.loads(att.get("outfit_tags_json") or "[]")
+                    except Exception:
+                        otags = []
+                    sb = 0.0
+                    if target_styles and any(s in target_styles for s in stags):
+                        sb += 1.8
+                    if target_vtags and (vtags & target_vtags):
+                        sb += 1.0
+                    if norm_kws and otags:
+                        ohay = norm_query(" ".join(otags))
+                        if any(nkw in ohay for nkw in norm_kws):
+                            sb += 1.6
+                    qscore = float(att.get("quality_score") or 0.6) + float(att.get("mood_score") or 0.4) * 0.4
+                    total_s = sb + qscore
+                    if total_s > best_cand_score:
+                        best_cand_score = total_s
+                        best_still = sref
+                        best_still_bonus = sb
+                        best_styles = stags
+
+            if not best_still:
+                best_still = stills[0] if stills else str(r["fanart_path"] or r["poster_path"] or "")
+
             score = 0.0
             if kw_hits > 0:
-                score += kw_hits * 3.0
+                score += kw_hits * 3.0 + best_still_bonus
                 if target_mood and mood == target_mood:
                     score += 1.0
             elif not norm_kws and target_mood and mood == target_mood:
-                score += 2.0
+                score += 2.0 + best_still_bonus
+            elif best_still_bonus >= 1.8 and (target_styles or target_vtags):
+                # Pure per-still visual style recall when still pixel analysis strongly matched the channel style!
+                score += best_still_bonus * 1.4
 
             if ml_sim >= 0.22:
                 score += ml_sim * 5.0
 
             if score > 0.0:
+                pub_still = self._pub_url(best_still) if best_still else ""
                 scored.append((
                     score,
                     {
                         "id": int(r["id"]),
+                        "metadata_id": int(r["id"]),
                         "canonical_key": ck,
                         "number": r["number"],
                         "title": r["title"],
                         "actors": actors[:3],
                         "tags": tags[:6],
                         "mood": mood or "rose",
-                        "still_preview": self._pub_url(stills[0]) if stills else "",
+                        "style_tags": best_styles,
+                        "url": pub_still,
+                        "still_preview": pub_still,
                         "still_count": len(stills),
                         "match_score": round(score, 2),
                         "ml_similarity": round(ml_sim, 3) if used_ml else None,
@@ -952,7 +1313,7 @@ class VisionIntelligenceService:
         return {
             "ok": True,
             "mode": "ml_embeddings" if used_ml else "keyword_deterministic",
-            "channel": preset["name"] if preset else raw_q,
+            "channel": ch_name,
             "keywords": keywords,
             "items": [x[1] for x in scored[:limit]],
             "total": len(scored),
@@ -1075,15 +1436,17 @@ class VisionIntelligenceService:
             if remaining <= 0:
                 return None
             img = self.image_bytes(raw, timeout=min(3.5, remaining))
-            _, clean, mood, tags = _extract_visual_features(img)
+            lvec, clean, mood, tags = _extract_visual_features(img)
             box, person, feats = _detect_person_and_garment(img)
             if not feats:
                 return None
             names = [name for name, _ in _still_outfit_matches(feats, tags, f["cues"])]
+            styles = _classify_still_styles(feats, tags, clean, person)
             return {"still_key": _still_key(f["id"], raw), "crop_box": box,
                     "outfit_tags_json": json.dumps(names, ensure_ascii=False), "cues": f["cues"],
                     "clean_score": clean, "mood_score": mood, "person_score": person,
-                    "skin_ratio": feats["skin"], "visual_tags": tags}
+                    "skin_ratio": feats["skin"], "visual_tags": tags, "style_tags": styles,
+                    "_vec": lvec}
 
         pending = {}
         for f in films:
@@ -1097,6 +1460,8 @@ class VisionIntelligenceService:
         for future in late:
             future.cancel()
         rows = []
+        emb_rows = []
+        now_iso = utc_now_iso()
         for future in done:
             try:
                 att = future.result()
@@ -1104,14 +1469,21 @@ class VisionIntelligenceService:
                 continue
             if att:
                 key = pending[future]
+                lvec = att.pop("_vec", None)
                 attrs[key] = att
-                rows.append((*key, json.dumps(att, ensure_ascii=False), utc_now_iso()))
+                rows.append((*key, json.dumps(att, ensure_ascii=False), now_iso))
+                if lvec:
+                    emb_rows.append((key[0], key[1], "local-hsv64-v1", pack_embedding(lvec), now_iso))
         if rows:
             with self.db.user_db() as conn:
                 conn.executemany(
                     "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) VALUES(?,?,?,?) "
                     "ON CONFLICT(canonical_key,still_ref) DO UPDATE SET "
                     "attrs_json=json_patch(still_attrs.attrs_json,excluded.attrs_json), updated_at=excluded.updated_at", rows)
+                if emb_rows:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) "
+                        "VALUES(?,?,?,?,?)", emb_rows)
         return attrs
 
     def _kick_actor_wardrobe_bg(self, aid, films):
@@ -1147,7 +1519,7 @@ class VisionIntelligenceService:
             if not cues:
                 continue
             covers = (f["poster_path"], f["fanart_path"])
-            urls = [*covers, *json.loads(f["extrafanart_json"] or "[]")[:3]]
+            urls = [*covers, *json.loads(f["extrafanart_json"] or "[]")[:5]]
             f["candidates"] = [(url, url in covers) for url in dict.fromkeys(u for u in urls if isinstance(u, str) and u)]
             f["cues"] = cues
             eligible.append(f)
@@ -1172,8 +1544,11 @@ class VisionIntelligenceService:
                     except Exception:
                         outfits_hit = []
                     # 兜底过滤：只保留有影片线索支撑且着装状态正常的图
-                    outfits_hit = [n for n in outfits_hit if cues.get(n, 0.0) >= 1.5
-                                   and (n == "泳装假日" or att.get("skin_ratio", 0) <= 0.36)]
+                    outfits_hit = [
+                        n for n in outfits_hit
+                        if cues.get(n, 0.0) >= 1.5
+                        and (att.get("skin_ratio", 0) <= (0.56 if n in _RELAXED_SKIN_OUTFITS else 0.36))
+                    ]
                     box_s = str(att.get("crop_box") or "")
                     pscore = float(att.get("person_score") or 0.65)
                     clean = float(att.get("clean_score") or 0.75)
@@ -1232,7 +1607,7 @@ class VisionIntelligenceService:
             if len(stills) >= 2:
                 shelves.append({"name": label, "film_count": 0, "count": len(stills),
                                 "cover": stills[0]["portrait_url"], "stills": stills[:24]})
-        outfits = (shelves + outfits)[:14]
+        outfits = (shelves + outfits)[:24]
         for item in outfits:
             item.update(label=item["name"], items=item["stills"],
                         preview_urls=[s["portrait_url"] for s in item["stills"][:4]])
@@ -1608,15 +1983,35 @@ class VisionIntelligenceService:
         self,
         *,
         still_url: str = "",
+        metadata_id: int = 0,
         canonical_key: str = "",
+        query_text: str = "",
         limit: int = 12,
     ) -> dict[str, Any]:
-        """Find visually/palette-similar stills across the full catalog (P0-9)."""
+        """Find visually/palette-similar stills across the full catalog using 64-dim HSV+spatial / ML embeddings (P0-9)."""
         lim = max(1, min(40, int(limit or 12)))
         target_vec: list[float] | None = None
         target_tags: set[str] = set()
         target_mood = ""
         target_ck = (canonical_key or "").strip()
+
+        raw_still_ref = (still_url or "").strip()
+        if raw_still_ref and ("/api/user/img" in raw_still_ref or "/api/user/vision/portrait" in raw_still_ref):
+            try:
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(raw_still_ref).query)
+                if qs.get("src"):
+                    raw_still_ref = qs["src"][0].strip()
+            except Exception:
+                pass
+
+        if not target_ck and metadata_id:
+            with self.db.catalog_db() as cconn:
+                mr = cconn.execute("SELECT canonical_key FROM catalog_items WHERE id = ?", (int(metadata_id),)).fetchone()
+                if mr:
+                    target_ck = str(mr["canonical_key"] or "")
+
+        if query_text and not raw_still_ref and not target_ck:
+            return self.query_visual_channel(query_text, limit=lim)
 
         def _decode_vec(blob: Any) -> list[float] | None:
             if not blob:
@@ -1627,23 +2022,40 @@ class VisionIntelligenceService:
             return None
 
         with self.db.user_db() as uconn:
-            if still_url:
+            for cand_ref in dict.fromkeys(r for r in (raw_still_ref, still_url.strip()) if r):
                 er = uconn.execute(
                     "SELECT canonical_key, vector_blob FROM still_embeddings WHERE still_ref = ? LIMIT 1",
-                    (still_url.strip(),),
+                    (cand_ref,),
                 ).fetchone()
                 if er:
                     target_ck = target_ck or str(er["canonical_key"])
                     target_vec = _decode_vec(er["vector_blob"])
+                    if target_vec:
+                        break
+            if target_vec is None and raw_still_ref:
+                raw_bytes = self._read_local_or_cached_still_bytes(raw_still_ref, allow_remote=False)
+                if raw_bytes:
+                    lvec, _, _, _ = _extract_visual_features(raw_bytes)
+                    if lvec:
+                        target_vec = lvec
             if target_vec is None and target_ck:
                 er = uconn.execute(
-                    "SELECT vector_blob FROM still_embeddings WHERE canonical_key = ? LIMIT 1",
+                    "SELECT vector_blob FROM still_embeddings WHERE canonical_key = ? "
+                    "ORDER BY CASE WHEN model = 'local-hsv64-v1' THEN 1 ELSE 0 END ASC, updated_at DESC LIMIT 1",
                     (target_ck,),
                 ).fetchone()
                 if er:
                     target_vec = _decode_vec(er["vector_blob"])
             all_embs = uconn.execute("SELECT canonical_key, still_ref, vector_blob FROM still_embeddings").fetchall()
             pal_map = {str(r["canonical_key"]): str(r["dominant"] or "") for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes")}
+            style_map: dict[str, list[str]] = {}
+            for ar in uconn.execute("SELECT still_ref, attrs_json FROM still_attrs WHERE canonical_key != '_dims'").fetchall():
+                try:
+                    st = json.loads(ar["attrs_json"] or "{}").get("style_tags") or []
+                    if st:
+                        style_map[str(ar["still_ref"])] = list(st)
+                except Exception:
+                    continue
 
         if target_ck:
             with self.db.catalog_db() as cconn:
@@ -1655,10 +2067,11 @@ class VisionIntelligenceService:
         scored: list[tuple[float, dict[str, Any]]] = []
         if target_vec and len(target_vec) >= 4:
             t_norm = l2_normalize(target_vec)
+            raw_matches: list[tuple[float, str, str]] = []
             for r in all_embs:
                 su = str(r["still_ref"] or "")
                 ck = str(r["canonical_key"] or "")
-                if not su or su == still_url or (target_ck and ck == target_ck and not still_url):
+                if not su or su in (raw_still_ref, still_url.strip()) or (target_ck and ck == target_ck):
                     continue
                 v = _decode_vec(r["vector_blob"])
                 if not v or len(v) != len(t_norm):
@@ -1666,12 +2079,51 @@ class VisionIntelligenceService:
                 v_norm = l2_normalize(v)
                 sim = cosine_sim(t_norm, v_norm)
                 if sim > 0.05:
-                    scored.append((sim, {"canonical_key": ck, "url": self._pub_url(su), "score": round(sim, 4), "mode": "embedding"}))
+                    raw_matches.append((sim, ck, su))
+            raw_matches.sort(key=lambda x: -x[0])
+            top_matches = raw_matches[: lim * 2]
+            ck_set = list({ck for _, ck, _ in top_matches})
+            meta_by_ck: dict[str, dict[str, Any]] = {}
+            if ck_set:
+                with self.db.catalog_db() as cconn:
+                    ph = ",".join("?" * len(ck_set))
+                    for mr in cconn.execute(
+                        f"SELECT id, canonical_key, number, title, actors_json FROM catalog_items WHERE canonical_key IN ({ph})",
+                        tuple(ck_set),
+                    ):
+                        meta_by_ck[str(mr["canonical_key"])] = {
+                            "id": int(mr["id"]),
+                            "metadata_id": int(mr["id"]),
+                            "number": str(mr["number"] or ""),
+                            "title": str(mr["title"] or ""),
+                            "actors": json.loads(mr["actors_json"] or "[]")[:3],
+                        }
+            seen_per_ck: dict[str, int] = {}
+            for sim, ck, su in top_matches:
+                if seen_per_ck.get(ck, 0) >= 2:
+                    continue
+                seen_per_ck[ck] = seen_per_ck.get(ck, 0) + 1
+                m = meta_by_ck.get(ck) or {}
+                scored.append((
+                    sim,
+                    {
+                        "id": m.get("id", 0),
+                        "metadata_id": m.get("metadata_id", 0),
+                        "canonical_key": ck,
+                        "number": m.get("number", ""),
+                        "title": m.get("title", ""),
+                        "actors": m.get("actors", []),
+                        "style_tags": style_map.get(su, []),
+                        "url": self._pub_url(su),
+                        "score": round(sim, 4),
+                        "mode": "embedding",
+                    },
+                ))
 
         if not scored:
             with self.db.catalog_db() as cconn:
                 rows = cconn.execute(
-                    "SELECT id, canonical_key, number, title, tags_json, extrafanart_json FROM catalog_items "
+                    "SELECT id, canonical_key, number, title, actors_json, tags_json, extrafanart_json FROM catalog_items "
                     "WHERE extrafanart_json != '[]' AND extrafanart_json != '' ORDER BY updated_at DESC"
                 ).fetchall()
             for r in rows:
@@ -1690,9 +2142,12 @@ class VisionIntelligenceService:
                         sc,
                         {
                             "id": int(r["id"]),
+                            "metadata_id": int(r["id"]),
                             "canonical_key": ck,
                             "number": str(r["number"]),
                             "title": str(r["title"]),
+                            "actors": json.loads(r["actors_json"] or "[]")[:3],
+                            "style_tags": style_map.get(stills[0], []),
                             "url": self._pub_url(stills[0]),
                             "score": round(sc, 3),
                             "mode": "palette_tag_fallback",
@@ -1700,3 +2155,20 @@ class VisionIntelligenceService:
                     ))
         scored.sort(key=lambda x: -x[0])
         return {"ok": True, "items": [x[1] for x in scored[:lim]], "total": len(scored)}
+
+    def search_similar_stills(
+        self,
+        *,
+        still_url: str = "",
+        metadata_id: int = 0,
+        canonical_key: str = "",
+        query_text: str = "",
+        limit: int = 24,
+    ) -> dict[str, Any]:
+        return self.find_similar_stills(
+            still_url=still_url,
+            metadata_id=metadata_id,
+            canonical_key=canonical_key,
+            query_text=query_text,
+            limit=limit,
+        )

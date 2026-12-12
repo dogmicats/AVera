@@ -1297,6 +1297,138 @@ def test_legacy_sns_wardrobe_portrait_radar_and_deep_cloud_adaptive_watch(client
     assert mon["indexed_dirs"] >= 3 and "2026/12" in (mon.get("pinned_hot_dirs") or [])
 
 
+def test_home_category_rows_photo_dedup_wardrobe24_and_still_styles(client, tmp_path):
+    """Regression: Home category_rows sync, 2-stage perceptual photo dedup, 24-profile wardrobe & per-still style breakdown."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from server.ai.vision import WARDROBE_PROFILES, _classify_still_styles, _extract_visual_features
+    from server.domains.discovery import _calc_photo_fp_bytes, _is_visual_dup
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    assert len(WARDROBE_PROFILES) >= 24
+
+    # Create two distinct textured still images + a border-cropped duplicate of still 1
+    def _make_img(seed_rgb, accent_rgb, size=(640, 480)):
+        im = Image.new("RGB", size, seed_rgb)
+        dr = ImageDraw.Draw(im)
+        dr.rectangle([60, 40, size[0] - 60, size[1] - 40], fill=accent_rgb)
+        dr.ellipse([size[0] // 3, size[1] // 4, size[0] * 2 // 3, size[1] * 3 // 4], fill=(235, 195, 175))
+        dr.rectangle([size[0] // 3, size[1] // 2, size[0] * 2 // 3, size[1] - 50], fill=(25, 30, 55))
+        buf = BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+
+    img1_bytes = _make_img((30, 35, 65), (210, 140, 80))
+    # Border-cropped + slightly recompressed copy of img1 (must be detected as visual dup!)
+    with Image.open(BytesIO(img1_bytes)) as im1:
+        im1_crop = im1.crop((18, 14, im1.width - 18, im1.height - 14)).resize((580, 440))
+        buf_dup = BytesIO()
+        im1_crop.save(buf_dup, format="JPEG", quality=75)
+        img1_dup_bytes = buf_dup.getvalue()
+
+    img2_bytes = _make_img((235, 240, 245), (40, 110, 210))
+    fp1 = _calc_photo_fp_bytes(img1_bytes)
+    fp1_dup = _calc_photo_fp_bytes(img1_dup_bytes)
+    fp2 = _calc_photo_fp_bytes(img2_bytes)
+    assert _is_visual_dup(fp1, fp1_dup) is True
+    assert _is_visual_dup(fp1, fp2) is False
+
+    s1 = tmp_path / "still_warm.jpg"
+    s2 = tmp_path / "still_cool.jpg"
+    s1.write_bytes(img1_bytes)
+    s2.write_bytes(img2_bytes)
+
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, created_at, updated_at) "
+            "VALUES('lib_cat_test', '分类测试盘', 'local', ?, '2026-12-13', '2026-12-13')",
+            (str(tmp_path),),
+        )
+        aid = int(cconn.execute(
+            "INSERT INTO actors(canonical_name, aliases_json, gender, avatar_path, updated_at) "
+            "VALUES('白峰ミウ', '[\"白峰美羽\"]', 'female', ?, '2026-12-13')",
+            (str(s1),),
+        ).lastrowid)
+        i1 = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, poster_path, fanart_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('ATID-501', 'ATID-501', '空姐制服与兔女郎派对', 'jav', '[\"白峰ミウ\"]', '[\"空姐\",\"CA\",\"兔女郎\",\"黑丝\"]', ?, ?, ?, '2026-12-13', '2026-12-13')",
+            (str(s1), str(s1), json.dumps([str(s1), str(s2)])),
+        ).lastrowid)
+        i2 = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, poster_path, fanart_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('CN-SELFIE-1', 'CN-SELFIE-1', '国产私拍合集', 'cn_selfie', '[]', '[\"暖光\",\"居家\"]', ?, ?, ?, '2026-12-13', '2026-12-13')",
+            (str(s2), str(s2), json.dumps([str(s2)])),
+        ).lastrowid)
+        for iid in (i1, i2):
+            cconn.execute(
+                "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, is_online, created_at, updated_at) "
+                "VALUES(?, 'lib_cat_test', 'local', ?, 1, '2026-12-13', '2026-12-13')",
+                (iid, str(tmp_path / f"v_{iid}.mp4")),
+            )
+        cconn.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?)", (i1, aid))
+
+    # 1. Home returns category_rows matching visible content categories alongside classic rows
+    home = client.get("/api/user/home?fresh=1", headers=admin).json()
+    cat_rows = home.get("category_rows") or []
+    assert len(cat_rows) >= 2
+    assert {r.get("content_type") for r in cat_rows if r.get("kind") == "category"} >= {"jav", "cn_selfie"}
+    assert all(len(r.get("items") or []) >= 1 for r in cat_rows)
+
+    # 2. Local actor gallery deduplicates cropped/recompressed duplicates automatically
+    f1, _ = ctx.discovery.save_photo_bytes(img1_bytes, "jpg")
+    f1_dup, _ = ctx.discovery.save_photo_bytes(img1_dup_bytes, "jpg")
+    f2, _ = ctx.discovery.save_photo_bytes(img2_bytes, "jpg")
+    with ctx.db.user_db() as uconn:
+        for fn in (f1, f1_dup, f2):
+            uconn.execute(
+                "INSERT INTO actor_gallery(user_id, actor_key, url, created_at) VALUES(1, '白峰ミウ', ?, '2026-12-13')",
+                (f"/api/user/photo/{fn}",),
+            )
+    gal = client.get(f"/api/user/actors/{aid}/gallery", headers=admin).json()
+    assert gal["ok"] is True
+    assert len(gal["photos"]) == 2  # img1 + img2 only; img1_dup AND duplicate avatar filtered out!
+
+    # 3. Real 64-dim still indexing + style tags + Visual Channels (GET/POST/DELETE/stills) + Similar Stills!
+    idx_res = ctx.vision.index_item_stills("ATID-501")
+    ctx.vision.index_item_stills("CN-SELFIE-1")
+    assert idx_res["ok"] is True and idx_res["embedded"] >= 1
+    vec_check, clean_c, _, vt_c = _extract_visual_features(img1_bytes)
+    assert len(vec_check) == 64 and clean_c > 0.3
+    assert isinstance(_classify_still_styles({"warm": 0.5, "dark": 0.1, "bright": 0.4, "sat": 0.25}, vt_c, clean_c, 0.7), list)
+
+    vcs = client.get("/api/user/visual-channels", headers=admin).json()
+    assert vcs["ok"] is True and len(vcs["items"]) >= 16
+    stockings_ch = next(c for c in vcs["items"] if c["slug"] == "stockings")
+    assert stockings_ch["count"] >= 1 and len(stockings_ch["covers"]) >= 1
+    stills_resp = client.get(f"/api/user/visual-channels/{stockings_ch['id']}/stills", headers=admin).json()
+    assert stills_resp["ok"] is True and len(stills_resp["items"]) >= 1
+    assert stills_resp["items"][0]["url"] and stills_resp["items"][0]["metadata_id"] == i1
+
+    created = client.post(
+        "/api/user/visual-channels",
+        headers=admin,
+        json={"name": "我的空姐频道", "prompt_text": "空姐 兔女郎"},
+    ).json()
+    assert created["ok"] is True and created["id"] > 0
+    deleted = client.delete(f"/api/user/visual-channels/{created['id']}", headers=admin).json()
+    assert deleted["ok"] is True
+
+    sim_resp = client.post(
+        "/api/user/stills/similar",
+        headers=admin,
+        json={"url": str(s1), "metadata_id": i1, "limit": 8},
+    ).json()
+    assert sim_resp["ok"] is True and len(sim_resp["items"]) >= 1
+    assert sim_resp["items"][0]["metadata_id"] == i2 and sim_resp["items"][0]["url"]
+
+    # 4. Expanded 24-profile wardrobe matches new profiles (空姐制服 / 兔女郎派对)
+    wd = client.get(f"/api/user/actors/{aid}/wardrobe", headers=admin).json()
+    wnames = {o["name"] for o in (wd.get("outfits") or [])}
+    assert wnames & {"空姐制服", "兔女郎派对", "黑丝高跟"}
+
+
+
 
 
 

@@ -3,7 +3,24 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 01:33
+## [0.3.5-m3.5.1] - 2026-12-13 02:17
+
+> 影响前序版本：① 首页下方「最新片架」现在与顶部「大类与分组 / 经典文件夹」视图开关实时联动（切「大类与分组」时下方同步按内容大类与已置顶智能分组展示最新片架，切「经典文件夹」时按物理/网盘目录展示）；② 演员「生活化写真墙」彻底改为自然比例多列瀑布流震撼写真墙，默认补图上限从 8 张扩容至 36 张（聚合 gfriends 全别名 + Yahoo Japan / Bing 高清写真与生活照源并自动剔除 DVD 封套），引入全图+中心裁切 dHash 与 HSV 色卡联合持久化去重表并自动清理历史重复记录，同时自动从 AVBase 补齐官方认证 X / Instagram 账号；③ 「人设衣橱」从 12 套扩容至 24 套细分化人设风格（新增兔女郎派对、空姐制服、旗袍华服、婚纱礼服、辣妹潮搭、巫女修女、紧身战衣、蕾丝居家、约会私服、偶像舞台、温泉浴袍、幻想角色），并完整接入零 ML 下的 64 维剧照视觉特征拆解、单张剧照画风标签分类、连拍去重与「视觉画廊 / 找类似画面」全链路修通。
+
+### Upgraded & Fixed (首页大类片架联动 + 演员多源写真瀑布墙与彻底去重 + 24 风格人设衣橱与剧照视觉风格拆解全量回归)
+- **首页下方片架随「大类与分组 / 经典文件夹」视图实时联动 (`server/compat/router.py`, `apps/web/src/types/amane.ts`, `apps/web/src/api/client.ts`, `apps/web/src/pages/HomePage.tsx`)**:
+  - `compat_home` 新增单次批量查询的 `category_rows`（按全部非空内容大类 + 最多 6 个已置顶非私密智能分组生成最新片架），并保留经典 `rows` 兼容；
+  - `HomePage.tsx` 将 `activeMode` 提升至组件级，切换「大类与分组 / 经典文件夹」时同时切换顶部卡片与底部横排片架及「查看更多」跳转路由（`/library?ct=...`、`/library?group=...`、`/library?lib=...`）。
+- **演员「生活化写真墙」多源扩容、双重感知彻底去重与 AVBase 官方 SNS 自动补齐 (`server/domains/discovery.py`, `server/compat/m35_compat.py`, `apps/web/src/api/client.ts`, `apps/web/src/pages/ActorDetailPage.tsx`)**:
+  - 新增 `actor_photo_fingerprints` 持久化指纹表与「全图 dHash + 中心 76% 裁切 dHash + 20 维 HSV 色卡余弦」联合判重（彻底消除本地已存、头像、gfriends 跨厂牌裁切/重压缩副本重复，同时避免不同造型同站姿误删），并在补图前自动清理历史重复入库行；
+  - `gallery_fetch` 默认目标提升至 36 张（上限 60 张），8 线程并发聚合 `gfriends`（主名+全别名最多 60 项）+ `Yahoo Japan` / `Bing` 公开高清写真/生活照源（过滤 DVD 封套、小缩略图与占位图）+ Wikimedia，并自动从 AVBase 公开页补齐并缓存认证 X / Instagram 官号；
+  - `ActorDetailPage.tsx` 升级为自然纵横比多列瀑布流写真墙（默认展开 24 张 + 展开全部），支持高清张数徽章与「一键铺满写真墙」。
+- **24 风格「人设衣橱」扩容 + 完整剧照视觉风格拆解与视觉画廊/以图找图全链路修通 (`server/ai/vision.py`, `server/compat/m35_compat.py`)**:
+  - `WARDROBE_PROFILES` 由 12 套扩容至 24 套精细人设风格并校准对应衣着/肤色/光影双门控，扫描范围扩至前 5 张剧照、最多展示 24 组衣橱；
+  - `index_item_stills` 与 `_analyze_actor_stills_batch` 完整接入 64 维 HSV+空间网格视觉向量（`local-hsv64-v1`）、`_classify_still_styles`（暖光居家 / 霓虹夜景 / 清冷通勤 / 日系柔光 / 暗调胶片 / 高饱和艳丽 / 纯白极简 / 复古暖调 / 人物特写）、连拍去重（余弦 `> 0.965`）与占位废图剔除；
+  - 彻底修复 `GET/POST/DELETE /api/user/visual-channels`、`GET /api/user/visual-channels/{id}/stills`（支持数字 ID 查询、单次全库扫描生成真实双图封面与数量、返回带 `url` 与 `style_tags` 的单张最佳匹配剧照）及 `POST /api/user/stills/similar`（64 维视觉余弦 + 外挂 ML 优先 + 跨片召回）。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 01:33)
 
 > 影响前序版本：① 演员详情页「生活化写真」「官方 SNS」「人设衣橱」全面按旧版 `amane-harmony` 1:1 源码直迁：新增 `gfriends` 32,000+ 演员自动匹配与一键本地落盘补图（四重去重 + 服务端代理防破图）、全员自动生成公式百科/X/Instagram 查询入口与官号绑定，以及 12 套精准词典 + 着装期视觉双门控 + 2:3 竖版人物精裁的「人设衣橱」与「剧照 | 对应作品」双视图相册弹层；② 订阅页默认首屏切回「演员发售雷达」并 1:1 复刻旧版 AVBase（`__NEXT_DATA__`）→ JavDB → JavBus → r18.dev 四源全履历引擎、多因子合集/VR 噪音漏斗、异步同步诊断横幅与高清画报缺片墙/预览弹层；③ 网盘监控彻底废除仅检顶层目录方案，升级为支持 4 层嵌套的「热点前沿（15 分）+ 单线程限速冷树游标环 + 自适应延迟退避 + 可选重点目录置顶」分层全深守护引擎。
 

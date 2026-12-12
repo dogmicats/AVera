@@ -179,6 +179,7 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
   const input = React.useRef<HTMLInputElement>(null);
   const [link, setLink] = useState('');
   const [adding, setAdding] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [broken, setBroken] = useState<Set<string>>(new Set());
   const { data = [], isError, refetch } = useQuery({
     queryKey: ['actor-gallery', id],
@@ -186,15 +187,15 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
   });
   const refresh = () => {
     setBroken(new Set());
-    return Promise.all(['actor-gallery', 'actor', 'actor-wardrobe'].map(key => qc.invalidateQueries({ queryKey: [key, id] })));
+    return Promise.all(['actor-gallery', 'actor', 'actor-sns', 'actor-wardrobe'].map(key => qc.invalidateQueries({ queryKey: [key, id] })));
   };
   const autoFetch = useMutation({
-    mutationFn: () => autoFetchActorGallery(id),
+    mutationFn: () => autoFetchActorGallery(id, 36),
     onSuccess: async ({ added, note }) => {
       await refresh();
-      pushToast(added > 0 ? `已下载补齐 ${added} 张高清写真到本地` : note || '暂无新写真', added > 0 ? 'accent' : 'info');
+      pushToast(note || (added > 0 ? `已补齐 ${added} 张高清写真` : '写真墙已是最新'), added > 0 ? 'accent' : 'info');
     },
-    onError: () => pushToast('补图失败，请检查服务连接和写真来源后重试', 'danger'),
+    onError: () => pushToast('补图失败，请检查服务连接和代理设置后重试', 'danger'),
   });
   const edit = useMutation({
     mutationFn: (change: Parameters<typeof updateActorGallery>[1]) => updateActorGallery(id, change),
@@ -208,11 +209,19 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
   const visible = data.filter(p => p.url && !broken.has(p.url));
   const photos: GalleryPhoto[] = visible.length ? visible : (avatars || [])
     .filter(url => url && !broken.has(url)).map(url => ({ url }));
+  const shownPhotos = expanded ? photos : photos.slice(0, 24);
   const busy = edit.isPending || autoFetch.isPending || transport.isDemoMode();
   return (
-    <section className="space-y-3">
+    <section className="space-y-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="font-bold text-lg">生活化写真画廊</h2>
+        <div className="flex items-center gap-2.5">
+          <h2 className="font-bold text-lg text-white">生活化写真墙</h2>
+          {photos.length > 0 ? (
+            <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--soft)] text-[var(--ink)] tabular-nums">
+              {photos.length} 张高清写真
+            </span>
+          ) : null}
+        </div>
         <div className="flex flex-wrap gap-2">
           <input ref={input} hidden type="file" accept="image/jpeg,image/png,image/webp"
             onChange={e => {
@@ -220,9 +229,9 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
               e.target.value = '';
               if (upload) edit.mutate({ upload });
             }} />
-          <GlassCapsule size="sm" disabled={busy} onClick={() => autoFetch.mutate()}>
+          <GlassCapsule size="sm" active={photos.length < 16} disabled={busy} onClick={() => autoFetch.mutate()}>
             <RefreshCw className={`size-3.5 ${autoFetch.isPending ? 'animate-spin' : ''}`} />
-            {autoFetch.isPending ? '正在找图…' : '自动补图（gfriends）'}
+            {autoFetch.isPending ? '正在多源找图并去重…' : photos.length < 16 ? '一键铺满写真墙' : '继续补齐 / 深度去重'}
           </GlassCapsule>
           <GlassCapsule size="sm" disabled={busy} onClick={() => input.current?.click()}>
             <ImageIcon className="w-3.5 h-3.5" /> 上传本地写真
@@ -241,27 +250,46 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
           <GlassCapsule type="submit" disabled={busy || !link.trim()}>添加</GlassCapsule>
         </form>
       )}
-      {photos.length > 0 && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-3">
-          {photos.map((p, i) => (
-            <div key={p.raw_url || p.url} className="group relative aspect-[3/4] rounded-2xl overflow-hidden">
-              <button className="w-full h-full cursor-zoom-in"
-                onClick={() => openLightbox(photos.map(({ url }) => ({ url, title: name })), i)}>
-                <img loading="lazy" src={transport.resolveMediaUrl(p.url)} alt={`${name} 写真 ${i + 1}`}
-                  className="w-full h-full object-cover object-top transition-transform group-hover:scale-105"
-                  onError={() => setBroken(prev => new Set(prev).add(p.url))} />
-              </button>
-              {p.source === 'gallery' && (
-                <button aria-label="删除写真" disabled={busy}
-                  onClick={() => { if (window.confirm('从写真画廊移除这张图片？')) edit.mutate({ remove: p.raw_url || p.url }); }}
-                  className="absolute top-2 right-2 rounded-full bg-black/70 p-2 cursor-pointer md:opacity-0 group-hover:opacity-100 focus:opacity-100">
-                  <Trash2 className="w-4 h-4" />
+      {shownPhotos.length > 0 ? (
+        <div className="space-y-3">
+          <div className="columns-2 sm:columns-3 md:columns-4 lg:columns-5 xl:columns-6 gap-2.5 [column-fill:_balance]">
+            {shownPhotos.map((p, i) => (
+              <div
+                key={p.raw_url || p.url}
+                className="group relative mb-2.5 break-inside-avoid rounded-2xl overflow-hidden border border-white/10 hover:border-[rgba(var(--ink-rgb),0.55)] bg-black/40 shadow-lg transition-all"
+              >
+                <button
+                  type="button"
+                  className="block w-full cursor-zoom-in"
+                  onClick={() => openLightbox(photos.map(({ url }) => ({ url, title: name })), i)}
+                >
+                  <img
+                    loading="lazy"
+                    src={transport.resolveMediaUrl(p.url)}
+                    alt={`${name} 写真 ${i + 1}`}
+                    className="w-full h-auto max-h-[420px] object-cover object-top block transition-transform duration-300 group-hover:scale-[1.03]"
+                    onError={() => setBroken(prev => new Set(prev).add(p.url))}
+                  />
                 </button>
-              )}
+                {p.source === 'gallery' && (
+                  <button aria-label="删除写真" disabled={busy}
+                    onClick={() => { if (window.confirm('从写真墙移除这张图片？')) edit.mutate({ remove: p.raw_url || p.url }); }}
+                    className="absolute top-2 right-2 rounded-full bg-black/70 p-2 cursor-pointer md:opacity-0 group-hover:opacity-100 focus:opacity-100">
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+          {photos.length > 24 && (
+            <div className="flex justify-center">
+              <GlassCapsule size="sm" onClick={() => setExpanded(prev => !prev)}>
+                {expanded ? '收起写真墙' : `展开全部 ${photos.length} 张高清写真`}
+              </GlassCapsule>
             </div>
-          ))}
+          )}
         </div>
-      )}
+      ) : null}
     </section>
   );
 }

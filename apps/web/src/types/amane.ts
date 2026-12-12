@@ -258,6 +258,8 @@ export interface HomeRow {
   id: string;
   title: string;
   library_id?: number;
+  content_type?: string;
+  group_key?: string;
   count?: number;
   items: MediaItem[];
 }
@@ -270,6 +272,7 @@ export interface HomeData {
   recommend: MediaItem[];
   banners: MediaItem[];
   rows: HomeRow[];
+  category_rows?: HomeRow[];
   libraries: LibraryInfo[];
   content_categories?: Array<{
     key: string;

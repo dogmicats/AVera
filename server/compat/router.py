@@ -330,6 +330,7 @@ def build_compat_router() -> APIRouter:
             for ck_extra in sorted(cat_cks_map.keys() - set(cat_labels.keys()) - {"cn_studio"}):
                 cat_labels[ck_extra] = str(all_ct_meta.get(ck_extra, {}).get("label") or ck_extra)
             content_categories: list[dict[str, Any]] = []
+            category_rows: list[dict[str, Any]] = []
             used_cat_cover_ids: set[int] = set()
             samples = list({ck for values in cat_cks_map.values() for ck in values[-60:]})
             covers = {}
@@ -337,18 +338,27 @@ def build_compat_router() -> APIRouter:
                 batch = samples[start:start + 800]
                 ph = ",".join("?" * len(batch))
                 for row in cconn.execute(
-                    f"SELECT id, canonical_key, updated_at, fanart_path, poster_path FROM catalog_items "
-                    f"WHERE canonical_key IN ({ph}) AND (fanart_path != '' OR poster_path != '')", batch,
+                    f"SELECT * FROM catalog_items WHERE canonical_key IN ({ph})", batch,
                 ):
                     covers[row["canonical_key"]] = row
+            cat_card_ids = {
+                int(covers[ck]["id"])
+                for values in cat_cks_map.values()
+                for ck in values[-24:]
+                if ck in covers
+            }
+            extra_cat_ids = list(cat_card_ids - set(latest_marks.keys()))
+            if extra_cat_ids:
+                latest_marks.update(_marks_map_for_ids(cconn, extra_cat_ids))
             for ct_key, ct_lbl in cat_labels.items():
                 cks_list = cat_cks_map.get(ct_key) or []
                 if not cks_list:
                     continue
-                c_rows = sorted(
+                all_cat_rows = sorted(
                     (covers[ck] for ck in cks_list[-60:] if ck in covers),
                     key=lambda r: (r["updated_at"] or "", r["id"]), reverse=True,
-                )[:12]
+                )
+                c_rows = [r for r in all_cat_rows if r["fanart_path"] or r["poster_path"]][:12]
                 c_sorted = sorted(
                     c_rows,
                     key=lambda r: (1 if int(r["id"]) in used_cat_cover_ids else 0, 0 if r["fanart_path"] else 1),
@@ -369,6 +379,48 @@ def build_compat_router() -> APIRouter:
                     "cover": c_posters[0] if c_posters else "",
                     "posters": c_posters,
                 })
+                shelf_items = all_cat_rows[:12]
+                if shelf_items:
+                    category_rows.append({
+                        "id": f"cat:{ct_key}",
+                        "kind": "category",
+                        "content_type": ct_key,
+                        "name": ct_lbl,
+                        "title": ct_lbl,
+                        "count": len(cks_list),
+                        "items": [_item_card(r, ctx, marks=latest_marks.get(int(r["id"]), [])) for r in shelf_items],
+                    })
+
+        # Append pinned non-private smart-group shelves to modern category_rows (cap at 6)
+        try:
+            pinned_groups = [
+                g for g in ctx.smart_groups.list_groups()
+                if g.get("pinned", True) is not False and g.get("visibility_mode") != "private"
+            ][:6]
+            for grp in pinned_groups:
+                gkey = str(grp.get("group_key") or "").strip()
+                if not gkey:
+                    continue
+                gres = ctx.query_builder.query_items(
+                    {"group_key": gkey, "limit": "6", "sort": "recent"},
+                    user_id=principal.user_id,
+                    sign_fn=lambda iid: ctx.sign_media_urls(iid),
+                    card_style="compat",
+                    allowed_library_keys=allowed_libs,
+                )
+                g_items = list(gres.get("items") or [])
+                if g_items:
+                    category_rows.append({
+                        "id": f"group:{gkey}",
+                        "kind": "group",
+                        "group_key": gkey,
+                        "name": str(grp.get("name") or gkey),
+                        "title": str(grp.get("name") or gkey),
+                        "count": int(gres.get("total") or len(g_items)),
+                        "items": g_items,
+                    })
+        except Exception:
+            pass
         with ctx.db.user_db() as uconn:
             cw_rows = uconn.execute(
                 "SELECT canonical_key, position, duration, played_at, client_ts FROM history "
@@ -459,6 +511,7 @@ def build_compat_router() -> APIRouter:
             "daily": daily_cards or cards,
             "libraries": libs,
             "content_categories": content_categories,
+            "category_rows": category_rows,
             "rows": lib_rows,
             "home_date": banners_res["day"],
             "generated_at": utc_now_iso(),

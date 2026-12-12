@@ -21740,7 +21740,7 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "default": 8,
+              "default": 36,
               "title": "Limit"
             }
           }
@@ -27405,6 +27405,50 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Compat Visual Channels Create Api User Visual Channels Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/visual-channels/{channel_id}": {
+      "delete": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Visual Channels Delete",
+        "operationId": "compat_visual_channels_delete_api_user_visual_channels__channel_id__delete",
+        "parameters": [
+          {
+            "name": "channel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Channel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Visual Channels Delete Api User Visual Channels  Channel Id  Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }

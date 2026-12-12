@@ -114,6 +114,15 @@ export const HomePage: React.FC = () => {
     );
   }
 
+  const homeGroups = smartGroups.filter((g) => g.pinned !== false && g.visibility_mode !== 'private');
+  const categories = home?.content_categories ?? [];
+  const hasModern = categories.length > 0 || homeGroups.length > 0;
+  const activeMode = hasModern ? catalogMode : 'classic';
+  const displayRows =
+    activeMode === 'modern' && (home?.category_rows?.length ?? 0) > 0
+      ? (home?.category_rows ?? [])
+      : (home?.rows ?? []);
+
   const sections: Record<string, React.ReactNode> = {
     hero: activeHero ? (
       <section className="min-h-[340px] md:min-h-[380px] lg:min-h-[420px] rounded-3xl overflow-hidden border border-[var(--stroke)] relative bg-[#0B0B0F] flex items-center">
@@ -270,14 +279,9 @@ export const HomePage: React.FC = () => {
       </section>
     ) : null,
 
-    libraries: (home?.content_categories && home.content_categories.length > 0) || (home?.libraries && home.libraries.length > 0) || smartGroups.some((g) => g.pinned !== false && g.visibility_mode !== 'private') ? (
+    libraries: (home?.content_categories && home.content_categories.length > 0) || (home?.libraries && home.libraries.length > 0) || homeGroups.length > 0 ? (
       <section className="space-y-6">
         {(() => {
-          const homeGroups = smartGroups.filter((g) => g.pinned !== false && g.visibility_mode !== 'private');
-          const categories = home?.content_categories ?? [];
-          const hasModern = categories.length > 0 || homeGroups.length > 0;
-          const activeMode = hasModern ? catalogMode : 'classic';
-
           return (
             <>
               <SectionHeader
@@ -570,29 +574,39 @@ export const HomePage: React.FC = () => {
 
     rows: (
       <>
-        {(home?.rows ?? []).map((row) => (
-          <section key={row.id || row.title}>
-            <SectionHeader
-              title={row.title}
-              badge={row.count ? `${row.count} 部` : undefined}
-              action={
-                <GlassCapsule
-                  size="sm"
-                  onClick={() =>
-                    navigate(row.library_id ? `/library?lib=${row.library_id}` : '/library')
-                  }
-                >
-                  查看更多 <ChevronRight className="w-3.5 h-3.5" />
-                </GlassCapsule>
-              }
-            />
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-              {row.items.slice(0, 6).map((item) => (
-                <PosterCard key={item.id} item={item} list={row.items} />
-              ))}
-            </div>
-          </section>
-        ))}
+        {displayRows.map((row) => {
+          const targetPath = row.group_key
+            ? `/library?group=${encodeURIComponent(row.group_key)}`
+            : row.content_type
+              ? `/library?ct=${encodeURIComponent(row.content_type)}`
+              : row.library_id
+                ? `/library?lib=${row.library_id}`
+                : '/library';
+          const badgeText =
+            row.kind === 'group'
+              ? `分组${row.count ? ` · ${row.count} 部` : ''}`
+              : row.count
+                ? `${row.count} 部`
+                : undefined;
+          return (
+            <section key={row.id || row.title}>
+              <SectionHeader
+                title={row.title}
+                badge={badgeText}
+                action={
+                  <GlassCapsule size="sm" onClick={() => navigate(targetPath)}>
+                    查看更多 <ChevronRight className="w-3.5 h-3.5" />
+                  </GlassCapsule>
+                }
+              />
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+                {row.items.slice(0, 6).map((item) => (
+                  <PosterCard key={item.id} item={item} list={row.items} />
+                ))}
+              </div>
+            </section>
+          );
+        })}
       </>
     ),
   };
