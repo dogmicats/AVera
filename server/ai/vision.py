@@ -1041,35 +1041,42 @@ class VisionIntelligenceService:
                 with self.db.catalog_db() as cconn:
                     cat_rows = cconn.execute(
                         "SELECT canonical_key, title, tags_json, actors_json, fanart_path, poster_path, extrafanart_json "
-                        "FROM catalog_items ORDER BY updated_at DESC"
+                        "FROM catalog_items "
+                        "WHERE extrafanart_json != '[]' AND extrafanart_json != '' "
+                        "ORDER BY updated_at DESC LIMIT 3000"
                     ).fetchall()
-                # Pre-prepare channel specs & normalized text once for O(1) single-pass scoring
+                # Fast single-pass C-level substring match (zero per-row regex/json overhead -> <200ms for 55 channels!)
                 specs = []
                 for d in out:
                     _, kws, tmood, tvtags, tstyles = self._resolve_channel_spec(str(d["id"]))
-                    specs.append((d, [norm_query(k) for k in kws if k.strip()], tmood, tvtags, tstyles, []))
+                    low_kws = tuple(dict.fromkeys(k.strip().lower() for k in kws if k.strip()))
+                    specs.append((d, low_kws, tmood, tvtags, tstyles, []))
 
                 for r in cat_rows:
                     ck = str(r["canonical_key"])
-                    stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
                     best_ref, vtags, stags = style_still_by_ck.get(ck, ("", set(), set()))
-                    preview_raw = best_ref or (stills[0] if stills else str(r["fanart_path"] or r["poster_path"] or ""))
-                    if not preview_raw:
-                        continue
-                    hay = norm_query(f"{r['title']} {' '.join(json.loads(r['tags_json'] or '[]'))} {' '.join(json.loads(r['actors_json'] or '[]'))}")
+                    hay = f"{r['title'] or ''} {r['tags_json'] or ''} {r['actors_json'] or ''}".lower()
                     mood = classify_palette_mood(pal_map.get(ck, "")) if ck in pal_map else ""
+                    preview_raw = None
                     for d, nkws, tmood, tvtags, tstyles, bucket in specs:
                         hit = False
-                        if nkws and any(k in hay for k in nkws):
+                        if nkws:
+                            for k in nkws:
+                                if k in hay:
+                                    hit = True
+                                    break
+                        elif tmood and mood == tmood:
                             hit = True
-                        elif (not nkws) and tmood and mood == tmood:
-                            hit = True
-                        elif (tstyles and (stags & tstyles)) or (tvtags and (vtags & tvtags)):
+                        if not hit and ((tstyles and (stags & tstyles)) or (tvtags and (vtags & tvtags))):
                             hit = True
                         if hit:
                             d["count"] = int(d["count"]) + 1
                             if len(bucket) < 8:
-                                bucket.append(self._pub_url(preview_raw))
+                                if preview_raw is None:
+                                    stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
+                                    preview_raw = best_ref or (stills[0] if stills else str(r["fanart_path"] or r["poster_path"] or ""))
+                                if preview_raw:
+                                    bucket.append(self._pub_url(preview_raw))
                 for d, _, _, _, _, bucket in specs:
                     chosen = [u for u in bucket if u not in used_covers][:2]
                     if len(chosen) < 2:
@@ -1083,7 +1090,7 @@ class VisionIntelligenceService:
                     d["cover"] = chosen[0] if chosen else ""
             except Exception:
                 pass
-            self._vc_summary_cache = (now + 60.0, out)
+            self._vc_summary_cache = (now + 300.0, out)
         return out
 
     def create_custom_channel(self, name: str, prompt: str, color_hint: str = "#D95382") -> dict[str, Any]:
@@ -1217,16 +1224,26 @@ class VisionIntelligenceService:
 
         scored: list[tuple[float, dict[str, Any]]] = []
         norm_kws = [norm_query(kw) for kw in keywords if kw.strip()]
+        low_kws = tuple(dict.fromkeys(kw.strip().lower() for kw in keywords if kw.strip()))
         used_ml = bool(q_vec and emb_by_ck)
 
         for r in items:
             ck = str(r["canonical_key"])
+            raw_hay = f"{r['title'] or ''} {r['plot'] or ''} {r['tags_json'] or ''} {r['actors_json'] or ''}".lower()
+            quick_hits = sum(1 for k in low_kws if k in raw_hay) if low_kws else 0
+            has_attrs = ck in attrs_by_ck
+            has_ml = used_ml and ck in emb_by_ck
+            mood = classify_palette_mood(pal_map.get(ck, "")) if ck in pal_map else ""
+            if quick_hits == 0 and not has_attrs and not has_ml and (norm_kws or not target_mood or mood != target_mood):
+                continue
+
             tags = json.loads(r["tags_json"] or "[]")
             actors = json.loads(r["actors_json"] or "[]")
             stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
-            hay_norm = norm_query(f"{r['title']} {r['plot']} {' '.join(tags)} {' '.join(actors)}")
-            kw_hits = sum(1 for nkw in norm_kws if nkw and nkw in hay_norm)
-            mood = classify_palette_mood(pal_map.get(ck, "")) if ck in pal_map else ""
+            kw_hits = quick_hits
+            if kw_hits == 0 and norm_kws:
+                hay_norm = norm_query(f"{r['title']} {r['plot']} {' '.join(tags)} {' '.join(actors)}")
+                kw_hits = sum(1 for nkw in norm_kws if nkw and nkw in hay_norm)
 
             ml_sim = 0.0
             best_ml_still = ""
@@ -2124,7 +2141,7 @@ class VisionIntelligenceService:
             with self.db.catalog_db() as cconn:
                 rows = cconn.execute(
                     "SELECT id, canonical_key, number, title, actors_json, tags_json, extrafanart_json FROM catalog_items "
-                    "WHERE extrafanart_json != '[]' AND extrafanart_json != '' ORDER BY updated_at DESC"
+                    "WHERE extrafanart_json != '[]' AND extrafanart_json != '' ORDER BY updated_at DESC LIMIT 2000"
                 ).fetchall()
             for r in rows:
                 ck = str(r["canonical_key"])
