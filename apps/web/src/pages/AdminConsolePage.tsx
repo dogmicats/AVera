@@ -73,10 +73,11 @@ import {
   NetworkAndScraperAdvanced,
 } from '@/components/admin/ScraperQualityOrganizerPanels';
 import { BackupAndStoragePanel, LlmProfilePool, PluginsAndMcpPanel } from '@/components/admin/PluginsMcpBackupPanels';
+import { ScraperCenterPanel } from '@/components/admin/ScraperCenterPanel';
 import { SubtitleWorkbenchPanel } from '@/components/admin/SubtitleWorkbenchPanel';
 import { UsersAndSessionsPanel } from '@/components/admin/UsersAndSessionsPanel';
 
-type AdminTab = 'overview' | 'library' | 'ai' | 'system';
+type AdminTab = 'overview' | 'library' | 'scraper' | 'ai' | 'system';
 
 const TAB_ALIASES: Record<string, AdminTab> = {
   overview: 'overview',
@@ -85,7 +86,9 @@ const TAB_ALIASES: Record<string, AdminTab> = {
   library: 'library',
   libraries: 'library',
   quality: 'library',
-  scraper: 'library',
+  scraper: 'scraper',
+  triage: 'scraper',
+  ingest: 'scraper',
   ai: 'ai',
   llm: 'ai',
   subtitles: 'ai',
@@ -98,7 +101,8 @@ const TAB_ALIASES: Record<string, AdminTab> = {
 const WORKBENCH_TABS: Array<{ key: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { key: 'overview', label: '总览与待办', icon: Activity },
   { key: 'library', label: '片库与清理', icon: HardDrive },
-  { key: 'ai', label: 'AI 与字幕', icon: Sparkles },
+  { key: 'scraper', label: '刮削与入库', icon: Sparkles },
+  { key: 'ai', label: 'AI 与字幕', icon: Cpu },
   { key: 'system', label: '系统与安全', icon: ShieldCheck },
 ];
 
@@ -172,12 +176,14 @@ export const AdminConsolePage: React.FC = () => {
       {tab === 'overview' ? (
         <OverviewTab
           onGoLibrary={() => switchTab('library')}
+          onGoScraper={() => switchTab('scraper')}
           onOpenMigration={() => setMigrationDrawerOpen(true)}
         />
       ) : null}
       {tab === 'library' ? (
         <LibraryAndCleanupTab onOpenMigration={() => setMigrationDrawerOpen(true)} />
       ) : null}
+      {tab === 'scraper' ? <ScraperWorkbenchTab /> : null}
       {tab === 'ai' ? <AiAndSubtitlesTab /> : null}
       {tab === 'system' ? <SystemAndSecurityTab /> : null}
 
@@ -216,10 +222,24 @@ export const AdminConsolePage: React.FC = () => {
 };
 
 /* =========================================================================
+ * Tab 3: 刮削与入库（独立一级主标签页 · 默认透明流水 + 完整专业控制力）
+ * ========================================================================= */
+const ScraperWorkbenchTab: React.FC = () => {
+  const { data: libs = [] } = useQuery({ queryKey: ['v1-libs'], queryFn: fetchV1Libraries });
+  const { data: inbox, refetch: refetchInbox } = useQuery({
+    queryKey: ['v1-triage-inbox'],
+    queryFn: () => fetchTriageInbox('open'),
+  });
+  const inboxItems = Array.isArray(inbox?.items) ? inbox.items : [];
+  return <ScraperCenterPanel libs={libs} inboxItems={inboxItems} refetchInbox={refetchInbox} />;
+};
+
+/* =========================================================================
  * Tab 1: 总览与待办（一眼看健康 + 有待办才出现行动卡 + 简洁后台自治开关）
  * ========================================================================= */
-const OverviewTab: React.FC<{ onGoLibrary: () => void; onOpenMigration: () => void }> = ({
+const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoScraper: () => void; onOpenMigration: () => void }> = ({
   onGoLibrary,
+  onGoScraper,
   onOpenMigration,
 }) => {
   const qc = useQueryClient();
@@ -320,8 +340,8 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onOpenMigration: () => vo
               支持按文件夹扎堆忽略、一键清理误扫花絮或批量重刮，修正一次后自动记住规则。
             </div>
           </div>
-          <PrimaryCta size="sm" onClick={onGoLibrary}>
-            前往批量处理 <ArrowRight className="w-3.5 h-3.5" />
+          <PrimaryCta size="sm" onClick={onGoScraper}>
+            前往刮削收件箱处理 <ArrowRight className="w-3.5 h-3.5" />
           </PrimaryCta>
         </div>
       ) : null}

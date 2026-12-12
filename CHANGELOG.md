@@ -3,7 +3,17 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 23:12
+## [0.3.5-m3.5.1] - 2026-12-12 23:18
+
+> 影响前序版本：管理工作台顶层分区由 4 项升级为 5 项——将「刮削与入库」正式升格为与「片库与清理」平级的独立主标签页（平铺入库流水、待确认收件箱、17 数据源与健康、镜像池与代理、自动化与网盘通知、字段优先级与去噪 6 大直达分区，并附 Cloudflare 人机盾拦截说明）；「片库与清理」聚焦片源大类配置、智能洗版回收站、本地更名落盘与图库瘦身。
+
+### Upgraded (刮削与入库升格独立主标签页 + 片库与清理清爽归口)
+- **管理工作台 5 大主分区 (`apps/web/src/pages/AdminConsolePage.tsx`, `apps/web/src/components/admin/ScraperCenterPanel.tsx`, `apps/web/src/components/admin/ScraperQualityOrganizerPanels.tsx`)**:
+  - 新增顶层主标签页 `刮削与入库`（`ScraperWorkbenchTab`），彻底解开原本挤在「片库与清理」下方的嵌套卡片，6 大刮削功能平级直达；
+  - 对触发 Cloudflare 人机盾（`HTTP 403 / cf-mitigated: challenge`）的数据源展示清晰人话提示与合规处理建议；
+  - 「片库与清理」移除重复刮削与四棒飞轮折叠块，统一收纳片源配置、洗版回收站、本地更名落盘与图库瘦身。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-12 23:12)
 
 > 影响前序版本：① 海报角标（`破解` / `无码` / `流出` / `中字`）升级为深色高对比胶囊，彻底解决亮底海报上标签看不清的问题；② 补齐章节缩略图、剧情分镜抽帧与视觉轻小说 3 条兼容路由（`/api/user/chapters/{id}/thumb/{idx}`、`/frame/{idx}`、`/api/user/story/{id}`），所有已拆解剧情章节卡片与视觉轻小说即时恢复配图与加载；③ 在「管理工作台 → AI 与字幕」补齐完整「全库字幕管理工作台」（缺字幕检索与批量寻字、单部在线挑字、寻字任务进度与队列、全库已存字幕台账、字幕源与验证码）；④ 全站清理前端暴露的技术黑话（去除「自动防 XSS 转义」「SQLite」「JSON」「UDP/mDNS」「Token」「403」「ffmpeg」等研发措辞）。
 

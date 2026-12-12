@@ -46,7 +46,6 @@ import {
   type AveraLibrary,
   type TriageInboxItem,
 } from '@/api/averaV1';
-import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
 import { useApp } from '@/state/appStore';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 
@@ -145,41 +144,38 @@ export const ScraperCenterPanel: React.FC<{
   const navigate = useNavigate();
   const { pushToast } = useApp();
 
-  // 第 1 层（默认开箱即用）：流水线透明追踪 / 待确认批量处理 / 高级刮削配置 / 图库瘦身
-  const [activeTab, setActiveTab] = useState<'none' | 'timeline' | 'triage' | 'pro' | 'slim'>(() =>
-    inboxItems.length > 0 ? 'timeline' : 'none',
-  );
-  const [proTab, setProTab] = useState<'sources' | 'mirrors' | 'automation' | 'fields'>('sources');
+  // 独立「刮削与入库」一级页签：顶层清晰 6 分区，默认直达入库流水（零嵌套挤迫感）
+  const [activeTab, setActiveTab] = useState<'timeline' | 'triage' | 'sources' | 'mirrors' | 'automation' | 'fields'>('timeline');
 
   const { data: pipeStatus, refetch: refetchPipe } = useQuery({
     queryKey: ['v1-ingest-pipeline-status'],
-    queryFn: () => fetchIngestPipelineStatus(16),
+    queryFn: () => fetchIngestPipelineStatus(20),
     refetchInterval: 10000,
   });
   const { data: healthData, refetch: refetchHealth } = useQuery({
     queryKey: ['v1-scraper-health'],
     queryFn: fetchScraperSourcesHealth,
-    enabled: activeTab === 'pro',
+    enabled: activeTab === 'sources' || activeTab === 'fields',
   });
   const { data: mirrorsData, refetch: refetchMirrors } = useQuery({
     queryKey: ['v1-scraper-mirrors'],
     queryFn: fetchScraperMirrors,
-    enabled: activeTab === 'pro' && proTab === 'mirrors',
+    enabled: activeTab === 'mirrors',
   });
   const { data: proxiesData, refetch: refetchProxies } = useQuery({
     queryKey: ['v1-proxies'],
     queryFn: fetchProxies,
-    enabled: activeTab === 'pro' && proTab === 'mirrors',
+    enabled: activeTab === 'mirrors',
   });
   const { data: pipeCfg, refetch: refetchPipeCfg } = useQuery({
     queryKey: ['v1-ingest-pipeline-cfg'],
     queryFn: fetchIngestPipelineConfig,
-    enabled: activeTab === 'pro' && proTab === 'automation',
+    enabled: activeTab === 'automation',
   });
   const { data: affixes = [], refetch: refetchAffix } = useQuery({
     queryKey: ['v1-affixes'],
     queryFn: fetchAffixRules,
-    enabled: activeTab === 'pro' && proTab === 'fields',
+    enabled: activeTab === 'fields',
   });
   const { data: clusterRes, refetch: refetchClusters } = useQuery({
     queryKey: ['v1-triage-clusters'],
@@ -367,40 +363,35 @@ export const ScraperCenterPanel: React.FC<{
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <GlassCapsule
-            size="sm"
-            active={activeTab === 'timeline'}
-            onClick={() => setActiveTab((v) => (v === 'timeline' ? 'none' : 'timeline'))}
-          >
-            <FolderSync className="w-3.5 h-3.5 text-[var(--ink)]" />
-            入库流水 {recentJobs.length > 0 ? `(${recentJobs.length})` : ''}
-          </GlassCapsule>
-          <GlassCapsule
-            size="sm"
-            active={activeTab === 'triage'}
-            onClick={() => setActiveTab((v) => (v === 'triage' ? 'none' : 'triage'))}
-          >
-            <Inbox className="w-3.5 h-3.5 text-amber-300" />
-            待确认 {inboxItems.length > 0 ? `(${inboxItems.length})` : ''}
-          </GlassCapsule>
-          <GlassCapsule
-            size="sm"
-            active={activeTab === 'pro'}
-            onClick={() => setActiveTab((v) => (v === 'pro' ? 'none' : 'pro'))}
-          >
-            <Settings2 className="w-3.5 h-3.5 text-[var(--ink)]" /> 高级刮削配置
-          </GlassCapsule>
-          <GlassCapsule
-            size="sm"
-            active={activeTab === 'slim'}
-            onClick={() => setActiveTab((v) => (v === 'slim' ? 'none' : 'slim'))}
-          >
-            <HardDrive className="w-3.5 h-3.5" /> 图库瘦身
-          </GlassCapsule>
           <GlassCapsule size="sm" title="刷新状态" onClick={() => { void refetchPipe(); void refetchInbox(); }}>
-            <RefreshCw className="w-3.5 h-3.5" />
+            <RefreshCw className="w-3.5 h-3.5" /> 刷新
           </GlassCapsule>
         </div>
+      </div>
+
+      {/* 一级横向分区栏：常用在前，高阶配置平级直达 */}
+      <div className="flex flex-wrap items-center gap-1.5 pb-1">
+        <GlassCapsule size="sm" active={activeTab === 'timeline'} onClick={() => setActiveTab('timeline')}>
+          <FolderSync className="w-3.5 h-3.5 text-[var(--ink)]" />
+          入库流水 {recentJobs.length > 0 ? `(${recentJobs.length})` : ''}
+        </GlassCapsule>
+        <GlassCapsule size="sm" active={activeTab === 'triage'} onClick={() => setActiveTab('triage')}>
+          <Inbox className="w-3.5 h-3.5 text-amber-300" />
+          待确认收件箱 {inboxItems.length > 0 ? `(${inboxItems.length})` : ''}
+        </GlassCapsule>
+        <GlassCapsule size="sm" active={activeTab === 'sources'} onClick={() => setActiveTab('sources')}>
+          <Settings2 className="w-3.5 h-3.5 text-[var(--ink)]" />
+          数据源与健康 ({sourcesMeta.length || 17})
+        </GlassCapsule>
+        <GlassCapsule size="sm" active={activeTab === 'mirrors'} onClick={() => setActiveTab('mirrors')}>
+          <Globe className="w-3.5 h-3.5" /> 镜像池与代理
+        </GlassCapsule>
+        <GlassCapsule size="sm" active={activeTab === 'automation'} onClick={() => setActiveTab('automation')}>
+          <Webhook className="w-3.5 h-3.5" /> 自动化与网盘通知
+        </GlassCapsule>
+        <GlassCapsule size="sm" active={activeTab === 'fields'} onClick={() => setActiveTab('fields')}>
+          <ShieldCheck className="w-3.5 h-3.5" /> 字段优先级与去噪
+        </GlassCapsule>
       </div>
 
       {/* 随手可用的单号实时试刮条（永远顺手、零干扰） */}
@@ -674,26 +665,9 @@ export const ScraperCenterPanel: React.FC<{
         </div>
       ) : null}
 
-      {/* ==================== 面板 3：高级刮削配置（任天堂式“高上限”专业控制力） ==================== */}
-      {activeTab === 'pro' ? (
-        <div className="pt-3 border-t border-[var(--stroke)] space-y-4 text-xs">
-          {/* 4 个清晰专业分区 */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {[
-              { id: 'sources' as const, label: `数据源与健康 (${sourcesMeta.length || 17})` },
-              { id: 'mirrors' as const, label: '镜像池与代理' },
-              { id: 'automation' as const, label: '自动化与网盘通知' },
-              { id: 'fields' as const, label: '字段优先级与去噪' },
-            ].map((t) => (
-              <GlassCapsule key={t.id} size="sm" active={proTab === t.id} onClick={() => setProTab(t.id)}>
-                {t.label}
-              </GlassCapsule>
-            ))}
-          </div>
-
-          {/* 3A. 17 个数据源启停、分级、真实健康状态与一键复位（彻底修复 0 1 2 3 乱码） */}
-          {proTab === 'sources' ? (
-            <div className="space-y-3">
+      {/* ==================== 面板 3A：17 个数据源启停、分级、真实健康状态与一键复位 ==================== */}
+      {activeTab === 'sources' ? (
+        <div className="pt-3 border-t border-[var(--stroke)] space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
                 <span>
                   T0 主源默认并发查询，T1 备源与 T2 厂牌专源按番号前缀精准触发；单源被挡会自动冷却跳过，不阻塞其他源。
@@ -783,20 +757,25 @@ export const ScraperCenterPanel: React.FC<{
                         </div>
                       </div>
                       {src.last_error && needReset ? (
-                        <div className="text-[10px] text-amber-200/85 bg-black/30 px-2 py-1 rounded truncate" title={src.last_error}>
-                          最近报错：{src.last_error}
+                        <div className="text-[10px] text-amber-200/85 bg-black/30 px-2 py-1 rounded space-y-0.5" title={src.last_error}>
+                          <div className="truncate">最近报错：{src.last_error}</div>
+                          {/cloudflare/i.test(src.last_error) ? (
+                            <div className="text-[var(--text-faint)]">
+                              提示：该站启用了 Cloudflare 人机验证盾，可换干净住宅代理节点或直接关闭此源（其余源不受影响）。
+                            </div>
+                          ) : null}
                         </div>
                       ) : null}
                     </div>
                   );
                 })}
               </div>
-            </div>
-          ) : null}
+        </div>
+      ) : null}
 
           {/* 3B. 镜像池编辑 + 全源一键测速切源 + 刮削专用代理 */}
-          {proTab === 'mirrors' ? (
-            <div className="space-y-4">
+          {activeTab === 'mirrors' ? (
+            <div className="pt-3 border-t border-[var(--stroke)] space-y-4 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="font-semibold text-white">刮削镜像池（无法访问或被拦时自动测速切源）</div>
@@ -916,8 +895,8 @@ export const ScraperCenterPanel: React.FC<{
           ) : null}
 
           {/* 3C. 四阶段自动化策略 + 网盘实时定向通知 Webhook & 子目录快扫 */}
-          {proTab === 'automation' ? (
-            <div className="space-y-4">
+          {activeTab === 'automation' ? (
+            <div className="pt-3 border-t border-[var(--stroke)] space-y-4 text-xs">
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 {([
                   ['stage1_scrape', '① 自动刮削与核销'],
@@ -1032,8 +1011,8 @@ export const ScraperCenterPanel: React.FC<{
           ) : null}
 
           {/* 3D. 字段合并优先级 + 文件名广告清洗规则 */}
-          {proTab === 'fields' ? (
-            <div className="space-y-4">
+          {activeTab === 'fields' ? (
+            <div className="pt-3 border-t border-[var(--stroke)] space-y-4 text-xs">
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <div>
@@ -1112,15 +1091,6 @@ export const ScraperCenterPanel: React.FC<{
               </div>
             </div>
           ) : null}
-        </div>
-      ) : null}
-
-      {/* ==================== 面板 4：图库无损瘦身 ==================== */}
-      {activeTab === 'slim' ? (
-        <div className="pt-3 border-t border-[var(--stroke)]">
-          <MediaSlimmerCard />
-        </div>
-      ) : null}
     </section>
   );
 };

@@ -63,7 +63,7 @@ import {
   type TriageInboxItem,
 } from '@/api/averaV1';
 import { CategorySourceConfigPanel } from '@/components/admin/CategorySourceConfigPanel';
-import { ScraperCenterPanel } from '@/components/admin/ScraperCenterPanel';
+import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
 import { EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
@@ -248,17 +248,14 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
 
   return (
     <div className="space-y-6">
-      {/* 1. 按大类归口添加文件夹（4204baf 反转极简配置） */}
+      {/* 1. 按大类归口添加文件夹 */}
       <CategorySourceConfigPanel
         libs={libs}
         refetchLibs={refetchLibs}
         onOpenMigration={onOpenMigration}
       />
 
-      {/* 2. 自动入库与刮削状态（进度一眼看清 + 批量待确认 + 试刮/测速 + 图库瘦身） */}
-      <ScraperCenterPanel libs={libs} inboxItems={inboxItems} refetchInbox={refetchInbox} />
-
-      {/* 3. 智能洗版与同卷安全回收站（分组筛选 + 批量多选 + 导出清单） */}
+      {/* 2. 智能洗版与同卷安全回收站（分组筛选 + 批量多选 + 导出清单） */}
       <section className="glass-card p-6 space-y-4">
         <SectionHeader
           title="智能洗版清理"
@@ -774,75 +771,13 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
         ) : null}
       </AdvancedFold>
 
-      {/* 3.5 新片入库全自动四棒飞轮 */}
-      <AdvancedFold
-        title="新片入库全自动飞轮（四棒自动化）"
-        subtitle="新片入库后自动串行执行「刮削 → 预热 → 找字幕 → AI 拆解」，各阶段可独立设立即、夜间或关闭"
-        badge={pipelineCfg?.auto_scan_enabled ? '自动巡检中' : '按需触发'}
-      >
-        <div className="space-y-3 text-xs">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-            {([
-              ['stage1_scrape', '第 1 棒 · 刮削元数据'],
-              ['stage2_warmup', '第 2 棒 · 封面与缓存预热'],
-              ['stage3_subtitle', '第 3 棒 · 自动找字幕'],
-              ['stage4_ai', '第 4 棒 · AI 剧情拆解'],
-            ] as Array<[keyof IngestPipelineConfig, string]>).map(([field, label]) => {
-              const val = String(pipelineCfg?.[field] || 'off');
-              return (
-                <div key={field} className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] space-y-2">
-                  <div className="font-semibold text-white">{label}</div>
-                  <div className="flex gap-1">
-                    {([
-                      ['immediate', '立即'],
-                      ['night_only', '夜间'],
-                      ['off', '关闭'],
-                    ] as const).map(([modeKey, modeLbl]) => (
-                      <button
-                        key={modeKey}
-                        type="button"
-                        onClick={async () => {
-                          await updateIngestPipelineConfig({ [field]: modeKey });
-                          pushToast(`${label}已切换为「${modeLbl}」`, 'accent');
-                          await refetchPipeline();
-                        }}
-                        className={[
-                          'flex-1 py-1 rounded-lg text-[11px] cursor-pointer transition-colors',
-                          val === modeKey
-                            ? 'bg-[var(--accent)] text-[var(--on-accent)] font-semibold'
-                            : 'bg-white/[0.06] text-[var(--text-dim)] hover:text-white',
-                        ].join(' ')}
-                      >
-                        {modeLbl}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-          <div className="flex items-center justify-between text-[11px] text-[var(--text-faint)]">
-            <span>夜间静默窗口：{pipelineCfg?.night_start_hour ?? 2}:00 – {pipelineCfg?.night_end_hour ?? 7}:00</span>
-            <GlassCapsule
-              size="sm"
-              active={Boolean(pipelineCfg?.auto_scan_enabled)}
-              onClick={async () => {
-                const next = !pipelineCfg?.auto_scan_enabled;
-                await updateIngestPipelineConfig({ auto_scan_enabled: next });
-                pushToast(next ? '已开启定时增量扫描' : '已暂停定时增量扫描', 'accent');
-                await refetchPipeline();
-              }}
-            >
-              {pipelineCfg?.auto_scan_enabled ? '定时扫描：已开启' : '定时扫描：已关闭'}
-            </GlassCapsule>
-          </div>
-        </div>
-      </AdvancedFold>
+      {/* 4. 剧照与缓存无损瘦身（空间清理归口在「片库与清理」） */}
+      <MediaSlimmerCard />
 
-      {/* 4. 底部折叠专家区：桌面 SMB 映射 + 文件名清洗规则 */}
+      {/* 5. 底部折叠专家区：桌面端共享盘直通映射 */}
       <AdvancedFold
-        title="高级：桌面 SMB 局域网直通与文件名清洗规则"
-        subtitle="日常自动运行无需干预；仅在需要桌面直连 NAS 共享盘或微调文件名提取规则时展开"
+        title="高级：桌面端局域网共享盘直通映射"
+        subtitle="日常无需配置；仅在桌面客户端需要直接读取本机共享盘时展开"
         badge={`${mappings.length} 条映射`}
       >
 
