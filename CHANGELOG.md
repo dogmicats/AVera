@@ -3,7 +3,27 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 23:18
+## [0.3.5-m3.5.1] - 2026-12-12 23:45
+
+> 影响前序版本：① 首页默认模块顺序调整为「英雄横幅 → 继续观看 → 每日推荐 → 片库与分组 → 各库最新」，并在现代大类/分组卡片与经典文件夹卡片上统一恢复底部海报倒影、修复「大类与分组 / 经典文件夹」切换按钮缺失与分库横轨标题空白；② 首页英雄横幅、海报、继续观看与演员头像全面切换为上半身优先取景（消除裁切砍头），继续观看卡片新增独立「详情」入口；③ 演员页默认视图改为「女演员 + 日本影片」大类隔离（可顶部一键切换欧美/国产/全部大类与男/女/全部性别），并修复身高/三围数字排序 500 崩溃；④ 完整直迁原版剧情拆解长提示词与 6 种官方文风视觉小说引擎（含双阶段「完整小说」架构圣经与长文精写）、两阶段字幕正文打分（含评分依据与连续空段缺漏封顶）、标准可读字幕命名（本地可写目录同步落盘）、多字幕确定性优选规则及演员别名模糊搜索与联想；⑤ 补通演员详情页「人设衣橱」「3D 反差翻转墙」「SNS」「雷达追更」以及剧情桥段、视觉频道、相似剧照、雷达同步等兼容路由。
+
+### Restored & Fixed (原版拆解与六文风小说直迁 + 字幕两阶段评分命名与三源验证 + 演员别名搜索与详情生态 + 首页防砍头倒影顺序修复)
+- **原版剧情拆解、六文风视觉小说引擎与多字幕优选 (`server/ai/subtitles.py`, `server/compat/m35_compat.py`)**:
+  - 严格按 `AGENTS.md §3.2` 从原版 `plot_chapters/server_ext.py` 直迁完整剧情拆解提示词（`[--- 转场/静默 ---]` 场切标记、全量影片元数据、动态幕数指引、受控桥段词库、`max_tokens=4096`、`spoiler` 字段）与 6 种官方文风引擎（`ultimate` 双阶段 `v4_novel` 全局圣经 + 并行 360–560 字长文精写，及 `light_novel` / `diary_female` / `diary_male` / `noir` / `erotica` 5 种文风与 `frame_lines` 锚点）；
+  - 固化多字幕确定性优选规则（`subtitle_choice` 手动首选 → 同目录视频同名中文旁挂 → 已入库中文字幕 → 外语字幕 → 本地非网盘内封软字幕）。
+- **字幕两阶段综合打分、可读命名、本地落盘与三源诊断 (`server/ai/subtitle_providers.py`, `server/ai/subtitles.py`, `server/api/v1/m35_router.py`, `apps/web/src/pages/DetailPage.tsx`, `apps/web/src/components/admin/SubtitleWorkbenchPanel.tsx`)**:
+  - 补全 `content_score()` 连续空段缺漏封顶（`seg_empty_run >= 3` 封顶 45 分）与完整中文评分依据，`score_candidates()` 并发 3 路按 `0.4 * meta + 0.6 * content` 实时升级搜索候选分；
+  - `save_online_subtitle()` 改用标准可读命名（`{番号}.{语言}.{后缀}`），本地可写目录同步写入 `<视频同名>.<语言>.<后缀>` 旁挂（绝不覆盖已有非托管字幕），列表与台账不再暴露 24 位十六进制哈希文件名；
+  - 修复 `SubtitleProvider._client` 代理通道名（`scraper_proxy`）、`v1_sub_captcha_post` 调用不存在 `submit_captcha` 崩溃、`SubtitleWorkbenchPanel` 读取 `providers` 字段与传递 `captchaId` Bug，并在弹窗透出三源实时状态与验证码跳转入口。
+- **演员别名模糊搜索、大类隔离、排序修复与详情页衣橱/反差/雷达 (`server/domains/query_builder.py`, `server/domains/search_stats_tier.py`, `server/domains/discovery.py`, `server/ai/vision.py`, `server/compat/m35_compat.py`, `apps/web/src/pages/ActorsPage.tsx`, `apps/web/src/pages/ActorDetailPage.tsx`)**:
+  - 将 `catalog.db.actors.aliases_json` 全面接入 `query_builder._expand_token_targets`、`search_stats_tier.suggest` 与 `reindex_pinyin`（搜「蕾」精准联想 `つぼみ` 并命中全部作品）；
+  - `list_actors()` 支持 `content_type` 过滤并修复数值列排序 `TypeError`；演员页默认展示「日本影片 · 女演员」；
+  - 补齐 `/api/user/actors/{aid}/{wardrobe,contrast-box,sns}`、`/api/user/radar/{follow,sync,state}`、`/api/user/plot-tags*`、`/api/user/visual-channels*`、`/api/user/stills/similar`，修复收藏分类 `favorite`/`isFavorite` 字段对齐与 `LibraryPage` `未看 4K` 筛选。
+- **首页布局顺序、大类/文件夹切换、媒体库倒影与防砍头取景 (`apps/web/src/api/client.ts`, `apps/web/src/api/averaV1.ts`, `server/domains/preferences_qr.py`, `server/compat/router.py`, `apps/web/src/pages/HomePage.tsx`, `apps/web/src/components/media/PosterCard.tsx`)**:
+  - 修复 `fetchHome` 漏透传 `content_categories` 与分库横轨缺 `title`/`id`、英雄横幅缺 `marks`/`has_chapters`/`has_story`；
+  - 调整首页默认顺序为 `hero -> continue -> recommend -> libraries -> rows`，继续观看卡片增加独立「详情」按钮，全首页大类/分组/文件夹卡片统一恢复鸿蒙风格底部倒影，全站海报/横幅/头像统一上半身优先取景防砍头。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-12 23:18)
 
 > 影响前序版本：管理工作台顶层分区由 4 项升级为 5 项——将「刮削与入库」正式升格为与「片库与清理」平级的独立主标签页（平铺入库流水、待确认收件箱、17 数据源与健康、镜像池与代理、自动化与网盘通知、字段优先级与去噪 6 大直达分区，并附 Cloudflare 人机盾拦截说明）；「片库与清理」聚焦片源大类配置、智能洗版回收站、本地更名落盘与图库瘦身。
 

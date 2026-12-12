@@ -281,12 +281,15 @@ def build_m35_router() -> APIRouter:
         gender: str = "",
         favorite: bool = False,
         rating: str = "",
+        content_type: str = "",
+        ct: str = "",
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.discovery.list_actors(
             offset=offset, limit=limit, sort_by=(sort_by or sort or "count"), order=order, search=(search or q),
-            gender=gender, favorite=favorite, rating=rating, user_id=principal.user_id, sign_fn=_sign_fn(ctx),
+            gender=gender, favorite=favorite, rating=rating, content_type=(content_type or ct),
+            user_id=principal.user_id, sign_fn=_sign_fn(ctx),
         )
 
     @router.get("/actors/lookup")
@@ -1143,7 +1146,12 @@ def build_m35_router() -> APIRouter:
     @router.post("/subtitles/captcha")
     async def v1_sub_captcha_post(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
-        return ctx.subtitles.javzimu_provider().submit_captcha(str((body or {}).get("code") or ""))
+        cid = str((body or {}).get("captchaId") or "").strip()
+        ans = str((body or {}).get("answer") or (body or {}).get("code") or "").strip()
+        try:
+            return ctx.subtitles.javzimu_provider().verify_captcha(cid, ans)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @router.post("/subtitles/auto")
     async def v1_sub_auto(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

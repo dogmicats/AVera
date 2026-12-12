@@ -181,7 +181,7 @@ def test_item3_llm_subtitles_signature_fuse_and_plot_split_pool(tmp_path: Path, 
     story = ctx.subtitles.get_or_generate_story("IPZZ-301", regenerate=True)
     assert story["ok"] is True
     assert story["pages"][0]["narration"] == "LLM视觉小说段落"
-    assert len(seen_calls) == 2
+    assert len(seen_calls) >= 2  # plot_split + ultimate Stage A bible & Stage B writer
 
     # LLMFuseTrippedError MUST NOT be silently swallowed
     def tripped(*args: Any, **kwargs: Any) -> dict[str, Any]:

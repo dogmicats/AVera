@@ -62,7 +62,8 @@ import {
   postItemComment,
   saveMetaOverride,
   saveOnlineSubtitle,
-  searchOnlineSubtitles,
+  scoreOnlineSubtitles,
+  searchOnlineSubtitlesWithMeta,
   setMyRating,
   toggleFavorite,
   toggleWatchLater,
@@ -252,7 +253,7 @@ export const DetailPage: React.FC = () => {
           <img
             src={fanartUrl}
             alt={detail.title}
-            className="w-full h-full object-cover"
+            className="w-full h-full object-cover object-[50%_18%]"
           />
           <div className="absolute inset-0 bg-gradient-to-r from-[#0B0B0F]/95 via-[#0B0B0F]/72 to-[#0B0B0F]/35" />
           <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/35 to-transparent" />
@@ -1341,11 +1342,14 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
   number,
   onClose,
 }) => {
+  const navigate = useNavigate();
   const { pushToast } = useApp();
   const [q, setQ] = useState(number);
   const [urlInput, setUrlInput] = useState('');
   const [searching, setSearching] = useState(false);
+  const [scoring, setScoring] = useState(false);
   const [results, setResults] = useState<SubtitleSearchResult[]>([]);
+  const [searchErrors, setSearchErrors] = useState<Array<{ provider: string; error: string; captcha?: boolean }>>([]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1362,9 +1366,40 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
 
   const doSearch = async () => {
     setSearching(true);
+    setScoring(false);
+    setSearchErrors([]);
     try {
-      const list = await searchOnlineSubtitles(itemId, q);
-      setResults(list);
+      const res = await searchOnlineSubtitlesWithMeta(itemId, q);
+      setResults(res.items);
+      setSearchErrors(res.errors);
+      if (res.items.length > 0) {
+        setScoring(true);
+        try {
+          const scores = await scoreOnlineSubtitles(itemId, res.items);
+          setResults((prev) =>
+            prev
+              .map((it) => {
+                const hit = scores[it.ref];
+                return hit
+                  ? {
+                      ...it,
+                      score: hit.score,
+                      meta: hit.meta,
+                      content: hit.content,
+                      score_kind: hit.score_kind || 'full',
+                      reasons: hit.reasons || it.reasons,
+                      detail: hit.detail,
+                    }
+                  : it;
+              })
+              .sort((a, b) => Number(b.score || 0) - Number(a.score || 0)),
+          );
+        } catch {
+          // 保留元数据预估分
+        } finally {
+          setScoring(false);
+        }
+      }
     } catch {
       pushToast('在线搜索字幕失败', 'danger');
     } finally {
@@ -1434,18 +1469,61 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
                 <Search className="w-3.5 h-3.5" /> {searching ? '搜索中…' : '搜字幕'}
               </PrimaryCta>
             </div>
+            {searchErrors.length > 0 ? (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 space-y-1.5">
+                {searchErrors.map((err, idx) => (
+                  <div key={`${err.provider}-${idx}`} className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-200">
+                    <span>
+                      <strong className="uppercase">{err.provider}</strong>：{err.error}
+                    </span>
+                    {err.captcha ? (
+                      <GlassCapsule
+                        size="sm"
+                        onClick={() => {
+                          onClose();
+                          navigate('/admin');
+                        }}
+                      >
+                        去字幕工作台验证
+                      </GlassCapsule>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {scoring ? (
+              <div className="text-[11px] text-[var(--ink)]">正在核验前 8 条字幕正文时间轴与中文占比，自动刷新精准综合分…</div>
+            ) : null}
             {results.length > 0 ? (
-              <div className="space-y-1.5 max-h-52 overflow-y-auto">
+              <div className="space-y-1.5 max-h-64 overflow-y-auto">
                 {results.map((r, i) => (
                   <div
                     key={`${r.provider}-${r.ref}-${i}`}
-                    className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-3"
+                    className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-start justify-between gap-3"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1 space-y-1">
                       <div className="text-white font-medium truncate">{r.name}</div>
-                      <div className="text-[11px] text-[var(--text-dim)]">
-                        {r.provider} {r.lang ? `· ${r.lang}` : ''} {r.score ? `· 匹配 ${r.score} 分` : ''}
+                      <div className="text-[11px] text-[var(--text-dim)] flex flex-wrap items-center gap-1.5">
+                        <span>{r.provider}</span>
+                        {r.lang ? <span>· {r.lang}</span> : null}
+                        {typeof r.score === 'number' ? (
+                          <span className="text-[var(--ink)] font-semibold tabular-nums">
+                            · {r.score_kind === 'full' ? '正文综合分' : '预估分'} {r.score} 分
+                          </span>
+                        ) : null}
                       </div>
+                      {Array.isArray(r.reasons) && r.reasons.length > 0 ? (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {r.reasons.map((rs, ri) => (
+                            <span
+                              key={ri}
+                              className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-[var(--text-dim)]"
+                            >
+                              {rs}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
                     </div>
                     <GlassCapsule
                       size="sm"

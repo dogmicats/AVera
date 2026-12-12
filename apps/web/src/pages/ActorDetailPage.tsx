@@ -133,7 +133,7 @@ export const ActorDetailPage: React.FC = () => {
 
         <div className="w-28 h-28 md:w-36 md:h-36 rounded-3xl overflow-hidden border border-[var(--stroke-hi)] shrink-0 mt-8 md:mt-0 md:ml-10 shadow-2xl bg-black/40">
           {avatar ? (
-            <img src={avatar} alt={actor?.name} className="w-full h-full object-cover" />
+            <img src={avatar} alt={actor?.name} className="w-full h-full object-cover object-top" />
           ) : null}
         </div>
 
@@ -169,12 +169,24 @@ export const ActorDetailPage: React.FC = () => {
             </GlassCapsule>
             <GlassCapsule
               size="sm"
+              active={Boolean(actor?.radar_followed)}
               onClick={async () => {
-                await toggleRadarFollow(actorId, true);
-                pushToast(`已加入发售雷达追更：${actor?.name}`, 'accent');
+                const nextFollow = !actor?.radar_followed;
+                try {
+                  await toggleRadarFollow(actorId, nextFollow);
+                  pushToast(
+                    nextFollow ? `已加入发售雷达追更：${actor?.name}` : `已取消雷达追更：${actor?.name}`,
+                    'accent',
+                  );
+                  void qc.invalidateQueries({ queryKey: ['actor', actorId] });
+                  void qc.invalidateQueries({ queryKey: ['radar'] });
+                } catch (e) {
+                  pushToast(e instanceof Error ? e.message : '雷达追更更新失败', 'danger');
+                }
               }}
             >
-              <Radar className="w-3.5 h-3.5 text-[var(--ink)]" /> 雷达追更
+              <Radar className="w-3.5 h-3.5 text-[var(--ink)]" />
+              {actor?.radar_followed ? '已雷达追更' : '雷达追更'}
             </GlassCapsule>
             {(sns || []).map((s) => (
               <a
@@ -227,7 +239,7 @@ export const ActorDetailPage: React.FC = () => {
                       <img
                         src={transport.resolveMediaUrl(pair.front)}
                         alt={pair.number}
-                        className="w-full h-full object-cover"
+                        className="w-full h-full object-cover object-top"
                       />
                       <div className="absolute inset-x-0 bottom-0 p-3 bg-gradient-to-t from-black/85 to-transparent flex items-center justify-between">
                         <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-white/15 backdrop-blur-md text-white">
@@ -242,7 +254,7 @@ export const ActorDetailPage: React.FC = () => {
                       <img
                         src={transport.resolveMediaUrl(pair.back)}
                         alt={pair.title}
-                        className="w-full h-full object-cover"
+                        className="w-full h-full object-cover object-[50%_18%]"
                       />
                       <div className="absolute inset-x-0 bottom-0 p-3 bg-gradient-to-t from-black/92 via-black/55 to-transparent space-y-1.5">
                         <div className="flex items-center justify-between">

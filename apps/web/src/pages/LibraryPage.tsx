@@ -58,7 +58,7 @@ const SORT_OPTIONS = [
   { key: 'random', label: '随机漫游' },
 ];
 
-const MARK_OPTIONS = ['中字', '无码', '破解', '流出'];
+const MARK_OPTIONS = ['中字', '4K', '无码', '破解', '流出'];
 
 const LANDSCAPE_CHANNELS = new Set(['western', 'cn_studio', 'cn', 'cn_selfie', 'fc2']);
 const libraryLabel = (lib: LibraryInfo) => lib.disambiguator ? `${lib.name} · ${lib.disambiguator}` : lib.name;

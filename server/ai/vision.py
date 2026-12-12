@@ -717,25 +717,44 @@ class VisionIntelligenceService:
             return dims
         return None
 
-    def build_contrast_blindbox(self, *, limit: int = 12, actor: str = "", probe_remote: bool = False) -> dict[str, Any]:
+    def build_contrast_blindbox(
+        self,
+        *,
+        limit: int = 12,
+        actor: str = "",
+        probe_remote: bool = False,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
         """Dual-Side Contrast Blindbox: forbids single-image self-pairing & matches real aspect ratio via 128KB probe."""
+        import random
+
         with self.db.catalog_db() as cconn:
             if actor:
-                rows = cconn.execute(
+                rows = list(cconn.execute(
                     "SELECT id, canonical_key, number, title, actors_json, poster_path, fanart_path, extrafanart_json "
-                    "FROM catalog_items WHERE actors_json LIKE ? ORDER BY updated_at DESC",
+                    "FROM catalog_items WHERE actors_json LIKE ? ORDER BY release_date DESC, updated_at DESC",
                     (f'%"{actor}"%',),
-                ).fetchall()
+                ).fetchall())
             else:
-                rows = cconn.execute(
+                rows = list(cconn.execute(
                     "SELECT id, canonical_key, number, title, actors_json, poster_path, fanart_path, extrafanart_json "
                     "FROM catalog_items ORDER BY updated_at DESC"
-                ).fetchall()
+                ).fetchall())
+            avatar_map = {
+                str(a["canonical_name"]): str(a["avatar_path"])
+                for a in cconn.execute("SELECT canonical_name, avatar_path FROM actors WHERE avatar_path != ''").fetchall()
+            }
+
+        if refresh and len(rows) > 1:
+            random.shuffle(rows)
 
         with self.db.user_db() as uconn:
             photo_map: dict[str, list[str]] = {}
             for r in uconn.execute("SELECT actor_key, file_path FROM actor_photos ORDER BY id DESC").fetchall():
                 photo_map.setdefault(r["actor_key"], []).append(r["file_path"])
+            for r in uconn.execute("SELECT actor_key, url FROM actor_gallery ORDER BY id DESC").fetchall():
+                if r["url"]:
+                    photo_map.setdefault(str(r["actor_key"]), []).append(str(r["url"]))
 
         pairs: list[dict[str, Any]] = []
         for r in rows:
@@ -743,19 +762,23 @@ class VisionIntelligenceService:
                 break
             actors = json.loads(r["actors_json"] or "[]")
             stills = [u for u in json.loads(r["extrafanart_json"] or "[]") if u]
-            actor_primary = actors[0] if actors else ""
+            actor_primary = actor or (actors[0] if actors else "")
 
             front_cands: list[tuple[str, str]] = []
             for p in photo_map.get(actor_primary, []):
                 front_cands.append(("sfw_photo", p))
-            if r["fanart_path"]:
-                front_cands.append(("sfw_fanart", str(r["fanart_path"])))
-            if stills:
-                front_cands.append(("sfw_ambient", stills[0]))
             if r["poster_path"]:
                 front_cands.append(("sfw_poster", str(r["poster_path"])))
+            if r["fanart_path"]:
+                front_cands.append(("sfw_fanart", str(r["fanart_path"])))
+            if avatar_map.get(actor_primary):
+                front_cands.append(("sfw_avatar", avatar_map[actor_primary]))
+            if stills:
+                front_cands.append(("sfw_ambient", stills[0]))
 
             back_cands = list(reversed(stills))
+            if refresh and len(back_cands) > 1:
+                random.shuffle(back_cands)
             if not front_cands or not back_cands:
                 continue
 

@@ -34,7 +34,7 @@ DEFAULT_USER_PREFERENCES: dict[str, Any] = {
     "card_title_fields": ["number", "title", "actors"],  # DESIGN_UI_RULES.md §2.1 default
     "card_title_separator": " · ",
     "theme": DEFAULT_THEME_KEY,
-    "home_modules": ["hero", "continue", "banners", "libraries", "recommend"],
+    "home_modules": ["hero", "continue", "recommend", "libraries", "rows"],
     "daily_preset": "balanced",
     "explore_ratio": 0.25,
     "grid_columns": 3,

@@ -224,12 +224,12 @@ export async function applyRecommendedGroupsV1() {
 }
 
 // --- 1. Cloud User Preferences (Theme / Card Title Fields / Grid & Still Columns / Home Modules) ---
-export const DEFAULT_HOME_MODULE_KEYS = ['hero', 'continue', 'libraries', 'recommend', 'rows'] as const;
+export const DEFAULT_HOME_MODULE_KEYS = ['hero', 'continue', 'recommend', 'libraries', 'rows'] as const;
 const VALID_HOME_MODULE_SET = new Set<string>(DEFAULT_HOME_MODULE_KEYS);
 
 /**
- * 兼容服务端 `home_modules: string[]`（默认 ["hero","continue","banners","libraries","recommend"]）
- * 以及旧前端对象数组或异常脏数据，始终产出合法非空的有序模块键列表。
+ * 兼容服务端 `home_modules: string[]`（默认 ["hero","continue","recommend","libraries","rows"]）
+ * 以及旧前端对象数组或旧默认序，始终产出合法非空的有序模块键列表。
  */
 export function normalizeHomeModules(raw: unknown): string[] {
   if (!Array.isArray(raw) || raw.length === 0) {
@@ -254,9 +254,17 @@ export function normalizeHomeModules(raw: unknown): string[] {
   if (out.length === 0) {
     return [...DEFAULT_HOME_MODULE_KEYS];
   }
-  // 服务端内置默认值含 banners 而不含 rows：自动补齐分库最新横轨，确保首页完整呈现
-  if (hasStockBanners && !out.includes('rows')) {
-    out.push('rows');
+  // 旧内置默认序（含 banners 且 libraries 在 recommend 之前）：平滑升级为「继续观看 → 每日推荐 → 片库与分组」
+  if (hasStockBanners) {
+    const li = out.indexOf('libraries');
+    const ri = out.indexOf('recommend');
+    if (li >= 0 && ri > li) {
+      out.splice(ri, 1);
+      out.splice(li, 0, 'recommend');
+    }
+    if (!out.includes('rows')) {
+      out.push('rows');
+    }
   }
   return out;
 }

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import threading
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from server.ai.subtitle_providers import (
     MAX_SUB_BYTES,
     JavzimuSubtitleProvider,
     SubtitleProviderRegistry,
+    _cn_ratio,
     content_score,
     cues_to_vtt,
     decode_candidate_ref,
@@ -40,7 +42,243 @@ from server.media.cloud_guard import get_cloud_mount_scope
 
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
-PLOT_PROMPT_VER = "avera_plot_v1"
+PLOT_PROMPT_VER = "avera_plot_v2"
+ULTIMATE_STORY_PROMPT_VER = "v4_novel"
+
+_CN_SUB_HINTS = (".zh", ".chs", ".cht", ".sc", ".tc", "中文", "简体", "繁体", "中字", "-c", "_c")
+
+# 1:1 inherited from legacy amane-user `extensions/public/plot_chapters/server_ext.py`
+_STORY_STYLES: dict[str, dict[str, str]] = {
+    "ultimate": {
+        "label": "完整小说",
+        "desc": "全局策划 · 章节视角流转 · 长文官能融合",
+        "prompt": (
+            "【完整中短篇小说（第一性原理融合体）】不是机械拼贴三种文风，而是以「整部完整小说」为本位，将轻小说电影感氛围、章节级男女双视角流转与渐进式官能沉浸有机融为一体：\n"
+            "1. 全局统一人物称谓、关系张力与贯穿伏笔意象，章节首尾自然衔接，形成完整起承转合；\n"
+            "2. 视角只在章节自然转换（第三人称近距叙事 / 女主「我」/ 男主「我」），严禁在正文段落里出现【她】【他】或任何剧本标签；\n"
+            "3. 将实录对白自然织入散文段落，剧情章重氛围铺陈与心理博弈，高潮章随关系破防自然升华细腻炽热的成人官能描写，终章回扣开篇意象收束余韵。"
+        ),
+    },
+    "light_novel": {
+        "label": "轻小说",
+        "desc": "第三人称心理拉扯与留白",
+        "prompt": (
+            "【细腻物语体（第三人称文学叙事）】完整流畅的第三人称散文段落：聚焦人物细微情绪变化、眼神试探、呼吸停顿、心理挣扎与关系反差，"
+            "文字柔和克制而富有文学氛围与留白；严禁出现【场景】、镜头术语或剧本格式"
+        ),
+    },
+    "diary_female": {
+        "label": "第一人称·女主",
+        "desc": "女主「我」视角私密独白",
+        "prompt": (
+            "【第一人称·女性主角视角私密独白体】全程严格以女性主角「我」的第一人称贴身视角或事后深夜回望口吻书写（称呼男性对手戏角色为「他」或具体称谓），"
+            "细腻刻画女主「我」的羞耻、警惕、心理动摇、呼吸失序与情绪拉扯（如「那一刻我明明可以退后一步，却没有…」「他的视线落下来时，我连指尖都绷紧了…」），"
+            "私密沉浸感极强；严禁切换到男主视角、严禁使用第三人称或剧本格式"
+        ),
+    },
+    "diary_male": {
+        "label": "第一人称·男主",
+        "desc": "男主「我」视角沉浸直叙",
+        "prompt": (
+            "【第一人称·男性主角视角沉浸直叙体】全程严格以男性主角「我」的第一人称视角书写（称呼女性主角为「她」或片中身份/名字），"
+            "聚焦男主「我」眼中的神情变化、试探推进、近距离观察、掌控与博弈张力以及内心波澜（如「她嘴上说着不要，目光却没有移开…」「我往前逼近半步，听见她的呼吸突然乱了…」），"
+            "代入感强且行文自然；严禁切换到女主第一人称、严禁使用第三人称或剧本格式"
+        ),
+    },
+    "noir": {
+        "label": "速览",
+        "desc": "极简短句与暗涌悬疑",
+        "prompt": (
+            "【冷峻电影 / 暗涌旁白体】极短断句、时间刻度、冷热反差与大量留白；"
+            "每句不超过 18 字，以冷静克制的句点与换行制造窒息般的悬疑与背德张力，不把情绪说破却字字带钩"
+        ),
+    },
+    "erotica": {
+        "label": "官能",
+        "desc": "贴身感官描写与炽热张力",
+        "prompt": (
+            "【成人官能小说体】高浓度感官与情欲文学笔触：紧密贴合本幕对白与亲密进展，放大呼吸热度、肌肤触感、衣料摩擦、声息颤抖、失控与沉沦的身体细节，"
+            "写出强烈直接的 NSFW 官能张力与情欲氛围，同时保持流畅的中文小说文采（禁止流水账或剧本格式）"
+        ),
+    },
+}
+
+
+def _fmt_ms_clock(ms: int) -> str:
+    sec = max(0, int(ms) // 1000)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
+def _normalize_story_style(raw: str) -> tuple[str, str]:
+    """Return (storage_style, prompt_style_key). Preserves legacy 'cinematic' cache compatibility."""
+    st = (raw or "ultimate").strip().lower()
+    if st == "cinematic":
+        return "cinematic", "light_novel"
+    if st == "cinema":
+        return "noir", "noir"
+    if st == "diary":
+        return "diary_female", "diary_female"
+    if st not in _STORY_STYLES:
+        return "ultimate", "ultimate"
+    return st, st
+
+
+def _clean_story_quote(raw: str) -> str:
+    """Recursively strip nested quotes & keep a single punchy dialogue line (legacy parity)."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    lines = [ln.strip() for ln in re.split(r"[\r\n|]+", s) if ln.strip()]
+    if len(lines) > 1:
+        best = next((ln for ln in lines if 5 <= len(ln) <= 34), "")
+        s = best or lines[0]
+    pairs = (
+        ("「", "」"), ("『", "』"), ("“", "”"), ("\"", "\""),
+        ("'", "'"), ("‘", "’"), ("《", "》"), ("【", "】"),
+    )
+    changed = True
+    while changed and len(s) >= 2:
+        changed = False
+        s = s.strip()
+        for lq, rq in pairs:
+            if s.startswith(lq) and s.endswith(rq) and len(s) >= 2:
+                s = s[len(lq) : len(s) - len(rq)].strip()
+                changed = True
+        if s and s[0] in "「『“\"'‘":
+            s = s[1:].strip()
+            changed = True
+        if s and s[-1] in "」』”\"'’":
+            s = s[:-1].strip()
+            changed = True
+    if len(s) > 38:
+        sents = [x.strip() for x in re.split(r"(?<=[。！？!?…])\s*", s) if x.strip()]
+        if sents:
+            picked = sents[0]
+            if len(picked) < 12 and len(sents) > 1 and len(picked) + len(sents[1]) <= 36:
+                picked = picked + " " + sents[1]
+            s = picked
+    return s[:42].strip()
+
+
+def _clean_story_title(raw: str, number: str = "") -> str:
+    s = _clean_story_quote(raw)
+    if number:
+        num_u = number.strip().upper()
+        if num_u and s.upper().startswith(num_u):
+            s = re.sub(r"^[\s\-·:：/|]+", "", s[len(num_u) :]).strip()
+    return s[:28]
+
+
+def _fallback_story_title(meta_info: dict[str, Any], summary: str, pages: list[dict[str, Any]]) -> str:
+    num = str(meta_info.get("number") or "").strip()
+    if summary:
+        first_clause = re.split(r"[。！？!?；;\n]", summary.strip())[0].strip()
+        if 4 <= len(first_clause) <= 22:
+            return _clean_story_title(first_clause, num)
+    if pages:
+        t0 = str(pages[0].get("title") or "").strip()
+        t_end = str(pages[-1].get("title") or "").strip()
+        if t0 and t_end and t0 != t_end:
+            return f"{t0} · {t_end}"[:22]
+        if t0:
+            return t0[:22]
+    return _clean_story_title(str(meta_info.get("title") or ""), num) or "视觉小说"
+
+
+def _clean_novel_prose(raw: str) -> str:
+    """Strip any stray script-style prefixes while preserving natural paragraphs (legacy parity)."""
+    s = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not s:
+        return ""
+    paras: list[str] = []
+    for blk in re.split(r"\n+", s):
+        ln = blk.strip()
+        if not ln:
+            continue
+        ln = re.sub(r"^(?:【(?:她|他|女主|男主|旁白|场景|视角[^】]*)】|(?:女主|男主|旁白)\s*[：:])\s*", "", ln).strip()
+        if ln:
+            paras.append(ln)
+    return "\n\n".join(paras)
+
+
+def _group_novel_chapters(ch_rows: list[dict[str, Any]], target_max: int = 10) -> list[list[dict[str, Any]]]:
+    """Merge short adjacent same-kind beats into 8-10 rich novel chapters without crossing plot/nsfw bounds."""
+    rows = list(ch_rows[:24])
+    if len(rows) <= target_max:
+        return [[r] for r in rows]
+    groups: list[list[dict[str, Any]]] = [[r] for r in rows]
+    while len(groups) > target_max:
+        best_i = -1
+        best_dur = 10**12
+        for i in range(len(groups) - 1):
+            k1 = str(groups[i][0].get("kind") or "plot")
+            k2 = str(groups[i + 1][0].get("kind") or "plot")
+            if k1 != k2:
+                continue
+            if len(groups[i]) + len(groups[i + 1]) > 4:
+                continue
+            s1 = int(groups[i][0].get("start_ms") or 0)
+            e2 = int(groups[i + 1][-1].get("end_ms") or s1 + 180000)
+            dur = max(1, e2 - s1)
+            if dur < best_dur:
+                best_dur = dur
+                best_i = i
+        if best_i < 0:
+            break
+        groups[best_i] = groups[best_i] + groups[best_i + 1]
+        groups.pop(best_i + 1)
+    return groups
+
+
+def _story_word_count(pages: list[dict[str, Any]]) -> int:
+    return sum(len(re.sub(r"\s+", "", str(p.get("narration") or ""))) for p in pages)
+
+
+def _extract_json_obj(raw_text: str) -> dict[str, Any] | None:
+    s = (raw_text or "").strip()
+    if not s:
+        return None
+    s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.I)
+    s = re.sub(r"\s*```$", "", s)
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, dict):
+            return parsed
+        if isinstance(parsed, list):
+            return {
+                "pages": [
+                    {**it, "idx": it.get("idx") or it.get("chapter_idx") or it.get("page") or idx}
+                    for idx, it in enumerate(parsed, 1)
+                    if isinstance(it, dict)
+                ]
+            }
+    except Exception:
+        pass
+    m_arr = re.search(r"^\s*\[[\s\S]*\]\s*$", s)
+    if m_arr:
+        try:
+            arr = json.loads(m_arr.group(0))
+            if isinstance(arr, list):
+                return {
+                    "pages": [
+                        {**it, "idx": it.get("idx") or it.get("chapter_idx") or it.get("page") or idx}
+                        for idx, it in enumerate(arr, 1)
+                        if isinstance(it, dict)
+                    ]
+                }
+        except Exception:
+            pass
+    m = re.search(r"\{[\s\S]*\}", s)
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
 
 AUTO_PLOT_TYPES = frozenset({"jav", "cn", "cn_studio", "anime", "comic_3d", "western", "fc2"})
 
@@ -232,16 +470,26 @@ def parse_subtitle_cues(text: str) -> list[SubtitleCue]:
     return cues
 
 
-def compress_cues_for_llm(cues: list[SubtitleCue], max_chars: int = 22000) -> str:
-    """Compress cues into `#line_no text` format (4k-9k tokens for 2h films, 0 timestamp hallucination)."""
+def compress_cues_for_llm(cues: list[SubtitleCue], max_chars: int = 58000) -> str:
+    """Compress cues into `#line_no text` format with >=60s silence/scene transition markers (1:1 legacy parity)."""
     lines: list[str] = []
     total = 0
+    prev_e = 0
     for c in cues:
+        cur_s = int(c.start_ms)
+        if prev_e > 0 and (cur_s - prev_e) >= 60000:
+            gap_s = int(round((cur_s - prev_e) / 1000.0))
+            gap_txt = f"{gap_s // 60}分{gap_s % 60}秒" if gap_s >= 60 else f"{gap_s}秒"
+            marker = f"[--- 转场/静默约 {gap_txt} ---]"
+            if total + len(marker) + 1 <= max_chars:
+                lines.append(marker)
+                total += len(marker) + 1
         row = f"#{c.line_no} {c.text}"
         if total + len(row) + 1 > max_chars:
             break
         lines.append(row)
         total += len(row) + 1
+        prev_e = int(c.end_ms)
     return "\n".join(lines)
 
 
@@ -528,41 +776,205 @@ class SubtitlePlotService:
             pass
         return ""
 
-    def load_cues(self, canonical_key: str) -> tuple[list[SubtitleCue], str, bool]:
-        """Return (cues, sha256, analysis_only) across the 3-tier cascade."""
-        subs = self.discover_subtitles(canonical_key)
-        for s in subs:
-            p = Path(s["path"])
-            if p.is_file():
-                raw = p.read_bytes()
-                txt, _ = decode_subtitle_bytes(raw)
+    def _full_item_meta(self, canonical_key: str) -> dict[str, Any]:
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute(
+                "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, runtime_sec "
+                "FROM catalog_items WHERE canonical_key = ?",
+                (canonical_key,),
+            ).fetchone()
+        if not row:
+            return {
+                "id": 0,
+                "canonical_key": canonical_key,
+                "number": canonical_key,
+                "title": "",
+                "plot": "",
+                "actors": [],
+                "tags": [],
+                "runtime_sec": 0,
+            }
+        d = dict(row)
+        try:
+            d["actors"] = [str(x).strip() for x in json.loads(d.get("actors_json") or "[]") if str(x).strip()]
+        except Exception:
+            d["actors"] = []
+        try:
+            d["tags"] = [str(x).strip() for x in json.loads(d.get("tags_json") or "[]") if str(x).strip()]
+        except Exception:
+            d["tags"] = []
+        return d
+
+    def _active_plot_vocab(self) -> list[str]:
+        vocab: list[str] = []
+        with self.db.user_db() as uconn:
+            for r in uconn.execute(
+                "SELECT name FROM plot_tags WHERE status IN ('seed', 'promoted') ORDER BY hit_count DESC, name ASC LIMIT 80"
+            ).fetchall():
+                nm = str(r["name"] or "").strip()
+                if nm and nm not in vocab:
+                    vocab.append(nm)
+        for nm, _cat in SEED_PLOT_TAGS:
+            if nm not in vocab:
+                vocab.append(nm)
+        return vocab[:80]
+
+    def _resolve_display_name(self, canonical_key: str, sid: str, fallback_file: str) -> str:
+        """Resolve a human-readable subtitle filename instead of exposing a bare 24-hex hash."""
+        fn = (fallback_file or "").strip()
+        is_hash = bool(re.match(r"^[0-9a-f]{24}\.[a-z0-9]{2,4}$", fn, re.I))
+        if not is_hash and fn:
+            return fn
+        if sid:
+            with self.db.user_db() as uconn:
+                vr = uconn.execute(
+                    "SELECT filename, provider FROM subtitle_version WHERE sid = ? AND filename != '' ORDER BY id DESC LIMIT 1",
+                    (sid,),
+                ).fetchone()
+            if vr and vr["filename"]:
+                cand = str(vr["filename"]).strip()
+                if not re.match(r"^[0-9a-f]{24}\.[a-z0-9]{2,4}$", cand, re.I):
+                    return cand
+        ext = Path(fn).suffix.lower() if "." in fn else ".srt"
+        if ext not in SUB_EXTS:
+            ext = ".srt"
+        meta = self._item_meta(canonical_key) if canonical_key else {}
+        num = str(meta.get("number") or canonical_key or "subtitle").strip()
+        safe_num = re.sub(r'[\\/:*?"<>|]+', "_", num) or "subtitle"
+        return f"{safe_num}.chs{ext}"
+
+    def _clean_save_filename(self, canonical_key: str, raw_name: str, lang: str, text: str, ext: str) -> str:
+        meta = self._item_meta(canonical_key) if canonical_key else {}
+        num = str(meta.get("number") or canonical_key or "subtitle").strip()
+        safe_num = re.sub(r'[\\/:*?"<>|]+', "_", num) or "subtitle"
+        tag = lang_tag_of(lang, raw_name)
+        if tag == "und":
+            if (lang or "").strip().lower() in ("chs", "cht", "chs&eng", "eng", "jpn"):
+                tag = lang.strip().lower()
+            elif _cn_ratio(text) >= 0.40:
+                tag = "chs"
+        return f"{safe_num}.{tag}{ext}"
+
+    def load_cues_with_source(
+        self, canonical_key: str, *, user_id: int = 1
+    ) -> tuple[list[SubtitleCue], str, bool, dict[str, Any]]:
+        """Deterministic multi-subtitle priority cascade (1:1 legacy parity):
+        1. User-pinned `subtitle_choice` (explicit manual choice always wins)
+        2. Ranked local sidecar & cached subtitles: video-stem match + Chinese filename/content + complete cues
+        3. Local non-cloud embedded soft subtitle extraction via ffmpeg
+        """
+        # 1. Explicit user-pinned subtitle_choice
+        with self.db.user_db() as uconn:
+            ch_row = uconn.execute(
+                "SELECT subtitle_id FROM subtitle_choice WHERE user_id = ? AND canonical_key = ?",
+                (user_id, canonical_key),
+            ).fetchone()
+        if ch_row and ch_row["subtitle_id"]:
+            sid = str(ch_row["subtitle_id"]).strip()
+            p_pinned = self._find_cached_file(sid)
+            if p_pinned and p_pinned.is_file():
+                txt, _ = decode_subtitle_bytes(p_pinned.read_bytes())
                 cues = parse_subtitle_cues(txt)
                 if cues:
                     sha = hashlib.sha256(txt.encode("utf-8")).hexdigest()
-                    return cues, sha, bool(s.get("analysis_only"))
+                    disp = self._resolve_display_name(canonical_key, sid, p_pinned.name)
+                    return cues, sha, self._item_has_hardsub_zh(canonical_key), {
+                        "source": "choice",
+                        "filename": disp,
+                        "rule": "用户手动指定的首选字幕",
+                    }
 
-        # Tier 2: Try MKV/MP4 embedded soft sub extraction (STRICTLY FORBIDDEN on .strm and cloud mounts — prevents multi-GB 115 downloads!)
-        cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
+        # Collect video stems to boost exact stem-matched sidecars
+        video_stems: set[str] = set()
         with self.db.catalog_db() as cconn:
             row = cconn.execute("SELECT id FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
             srcs = (
                 cconn.execute(
-                    "SELECT library_key, file_path FROM catalog_sources WHERE item_id = ? AND is_online = 1 AND is_strm = 0",
+                    "SELECT library_key, file_path, is_online, is_strm FROM catalog_sources WHERE item_id = ?",
                     (row["id"],),
                 ).fetchall()
                 if row
                 else []
             )
         for s in srcs:
-            if str(s["library_key"] or "") in cloud_keys:
+            if s["file_path"]:
+                video_stems.add(Path(str(s["file_path"])).stem.lower())
+
+        # 2. Rank discovered local sidecars + cached/owned subtitles
+        subs = self.discover_subtitles(canonical_key)
+        scored_cands: list[tuple[int, int, list[SubtitleCue], str, bool, dict[str, Any]]] = []
+        for order_i, s in enumerate(subs):
+            p = Path(s["path"])
+            if not p.is_file():
+                continue
+            try:
+                raw = p.read_bytes()
+                txt, _ = decode_subtitle_bytes(raw)
+                cues = parse_subtitle_cues(txt)
+            except OSError:
+                continue
+            if not cues:
+                continue
+            fname = str(s.get("filename") or p.name)
+            low = fname.lower()
+            is_local = s.get("source") == "local"
+            prio = 10 if is_local else 5
+            if is_local and any(low.startswith(st) for st in video_stems if st):
+                prio += 20
+            if any(h in low for h in _CN_SUB_HINTS):
+                prio += 25
+            cn_r = _cn_ratio(txt[:16000])
+            if cn_r >= 0.40:
+                prio += 25
+            elif cn_r >= 0.15:
+                prio += 10
+            if len(cues) >= MIN_PLOT_LINES:
+                prio += 15
+            sha = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+            sid_guess = p.stem if re.match(r"^[0-9a-f]{24}$", p.stem) else ""
+            disp = fname if is_local else self._resolve_display_name(canonical_key, sid_guess, fname)
+            rule = (
+                "同目录中文字幕（与视频同名优先）"
+                if (is_local and cn_r >= 0.40)
+                else ("已入库中文字幕（按语言与完整度优选）" if cn_r >= 0.40 else ("同目录外语旁挂字幕" if is_local else "已入库外语字幕"))
+            )
+            scored_cands.append((
+                prio,
+                len(cues),
+                cues,
+                sha,
+                bool(s.get("analysis_only")),
+                {"source": str(s.get("source") or "cached"), "filename": disp, "rule": rule, "cn_ratio": round(cn_r, 2)},
+            ))
+        if scored_cands:
+            scored_cands.sort(key=lambda x: (-x[0], -x[1]))
+            best = scored_cands[0]
+            return best[2], best[3], best[4], best[5]
+
+        # 3. Tier 2: Local non-cloud non-strm embedded soft sub extraction
+        cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
+        for s in srcs:
+            if not s["is_online"] or s["is_strm"] or str(s["library_key"] or "") in cloud_keys:
                 continue
             txt = self.extract_embedded_subtitle(Path(s["file_path"]))
             if txt:
                 cues = parse_subtitle_cues(txt)
                 if cues:
                     sha = hashlib.sha256(txt.encode("utf-8")).hexdigest()
-                    return cues, sha, False
-        return [], "", False
+                    return cues, sha, False, {
+                        "source": "embedded",
+                        "filename": Path(str(s["file_path"])).name,
+                        "rule": "本地视频内封软字幕轨",
+                    }
+        return [], "", False, {"source": "", "filename": "", "rule": "未找到可用字幕"}
+
+    def load_cues(self, canonical_key: str) -> tuple[list[SubtitleCue], str, bool]:
+        """Return (cues, sha256, analysis_only) across the deterministic 3-tier cascade."""
+        cues, sha, analysis_only, src = self.load_cues_with_source(canonical_key)
+        if not hasattr(self, "_last_sub_used"):
+            self._last_sub_used: dict[str, dict[str, Any]] = {}
+        self._last_sub_used[canonical_key] = src
+        return cues, sha, analysis_only
 
     def _heuristic_chapters(self, cues: list[SubtitleCue], canonical_key: str) -> dict[str, Any]:
         """Zero-token deterministic fallback chapterizer when LLM is unconfigured."""
@@ -610,8 +1022,9 @@ class SubtitlePlotService:
         ignore_window: bool = True,
         user_id: int = 1,
     ) -> dict[str, Any]:
-        """Split subtitle into exact-ms chapters via line-number indexing (0 timestamp hallucination)."""
+        """Split subtitle into exact-ms chapters via line-number indexing (1:1 legacy prompt & narrative quality)."""
         cues, sha, analysis_only = self.load_cues(canonical_key)
+        sub_used = getattr(self, "_last_sub_used", {}).get(canonical_key) or {"source": "cached", "filename": "", "rule": "默认字幕"}
         now = utc_now_iso()
 
         if len(cues) < MIN_PLOT_LINES:
@@ -628,6 +1041,7 @@ class SubtitlePlotService:
                 "status": "no_plot",
                 "cue_count": len(cues),
                 "analysis_only": analysis_only,
+                "subtitle_used": sub_used,
                 "chapters": [],
                 "note": f"有效台词不足 {MIN_PLOT_LINES} 行（当前 {len(cues)} 行），已本地标记 no_plot（0 Token 消耗）。",
             }
@@ -646,61 +1060,112 @@ class SubtitlePlotService:
                     "status": "ok",
                     "cached": True,
                     "analysis_only": analysis_only,
+                    "subtitle_used": sub_used,
                     "summary": cached["summary"],
                     "chapters": json.loads(cached["chapters_json"] or "[]"),
                 }
 
         cue_by_line = {c.line_no: c for c in cues}
+        max_line = len(cues)
         parsed_data: dict[str, Any] | None = None
 
         if self.llm.is_configured("plot_split"):
-            compressed = compress_cues_for_llm(cues)
-            seed_names = ", ".join(n for n, _ in SEED_PLOT_TAGS[:40])
+            transcript = compress_cues_for_llm(cues)
+            meta = self._full_item_meta(canonical_key)
+            vocab = self._active_plot_vocab()
+            vocab_str = "、".join(vocab[:80])
+            plot_txt = str(meta.get("plot") or "").strip()[:800]
+            actors_txt = "、".join(meta.get("actors") or [])[:160]
+            tags_txt = "、".join(meta.get("tags") or [])[:240]
+            dur_min = max(1, int(round((cues[-1].end_ms - cues[0].start_ms) / 60000.0))) if len(cues) >= 2 else 60
+            if len(cues) < 160 and dur_min < 70:
+                chapter_guide = "约 6-10 个（按剧情自然起伏增减，不必凑数）"
+            elif len(cues) < 380 and dur_min < 130:
+                chapter_guide = "约 10-15 个（长剧情自然展开，不强行压缩）"
+            else:
+                chapter_guide = "约 12-20 个（充分呈现完整起承转合与多场过渡，最多不超过 22 个）"
+
+            # 1:1 inherited from legacy `extensions/public/plot_chapters/server_ext.py`
             sys_prompt = (
-                "你是资深电影场记，根据带行号的字幕把影片划分为 3-7 个连续章节（plot 或 nsfw）。"
-                "必须严格输出 JSON：{\"summary\":\"80字内中文梗概\",\"ai_tags\":[\"从种子词选2-4个\"],"
-                "\"candidate_tags\":[\"最多2个新词\"],\"chapters\":[{\"start_line\":1,\"end_line\":20,"
-                "\"quote_line\":8,\"kind\":\"plot\",\"title\":\"章节名\",\"detail\":\"50字内概述\"}]}。"
-                f"优先从以下种子词选 ai_tags：{seed_names}"
+                "你是资深电影剪辑师与剧情编导。请结合「影片标题、官方简介」与「带行号(#1,#2...)的完整字幕台词」，输出严格合法的 JSON 对象（不要任何多余解释）。\n"
+                "核心叙事准则（极重要）：\n"
+                "- 务必完全忽略任何残留的片头免责声明、版权警告、未成年提示、字幕组署名、网址或广告水印，绝不要把这类无关内容拆成章节！\n"
+                "- 人物称谓、关系设定与故事走向必须与影片标题和官方简介保持一致，不要凭空臆造与简介矛盾的设定。\n"
+                "- **不要机械固定段数 & 一章一场景**：优先在 `[--- 转场/静默 ---]` 标记处自然切分场景边界，按真实的「时间推移 / 地点切换 / 关系转折 / 情绪递进」自然分幕；避免把两个不同地点硬塞在同一章，也避免把同一连续对话硬拆成碎章。\n"
+                f"- **必须完整覆盖至片尾结局**：从正片第一句有效剧情对白一路顺畅推进到影片末尾（最后一章的 end_line 须覆盖至接近最后一行 #{max_line}），绝不能在中途戛然而止！相邻章节须首尾衔接，不要留下大段未交代的剧情空白。\n"
+                "JSON 字段要求：\n"
+                "1. summary: 两三句话精炼概括影片核心人物关系、关键转折与故事收束（克制、电影感、中文，60-110字）。\n"
+                "2. plot_tags: 按本片实际包含的剧情桥段自然挑选（不凑数、不机械截断：剧情单一可只选 1-2 个，多线或情节丰富可选 5-10 个）。\n"
+                "3. candidate_tags: 若词库不足，可按需提议最多 4 个新的2-6字高区分度中文成人剧情桥段词（贴合中文老司机常用表述，如相部屋共处、肉体偿债、战败恶堕、温泉调教、当面NTR、醉后失控、职场潜规则、秘密要挟等；否则空数组）。\n"
+                f"4. chapters: 按时间升序、首尾衔接、不重叠的自然分幕数组（参考规模：{chapter_guide}），每项包含：\n"
+                "   - start_line (int): 起始台词行号（第一章从正片第一句有效剧情对白开始，后续章紧接前章之后）\n"
+                "   - end_line (int): 结束台词行号（最后一章须覆盖至影片结尾对白）\n"
+                "   - kind (str): 'plot'（剧情推进/人物冲突/对话铺垫/结局收束）或 'nsfw'（大段亲密互动/高潮片段）\n"
+                "   - title (str): 4-10字精炼章节短标题（中文，无标点）\n"
+                "   - detail (str): 30-70字完整说明本幕地点、事件起因、人物反应与情绪推进（承上启下，不跳脱）\n"
+                "   - quote_line (int): 本章内最具戏剧张力或代表性的一句台词行号\n"
+                "   - spoiler (bool): 若属于核心结局反转或终章剧透点则为 true，否则 false。\n"
+                f"可选受控桥段词库：[{vocab_str}]"
             )
+            meta_block = [
+                f"影片番号：{meta.get('number') or canonical_key}",
+                f"影片标题：{meta.get('title') or ''}",
+            ]
+            if actors_txt:
+                meta_block.append(f"主要演员：{actors_txt}")
+            if tags_txt:
+                meta_block.append(f"影片标签：{tags_txt}")
+            if plot_txt:
+                meta_block.append(f"影片简介：{plot_txt}")
+            meta_block.append(f"字幕跨度：约 {dur_min} 分钟，有效台词共 {max_line} 行（#1 ~ #{max_line}）")
+            user_prompt = "\n".join(meta_block) + f"\n--- 字幕台词 ---\n{transcript}"
+
             try:
                 res = self.llm.chat_complete(
                     system_prompt=sys_prompt,
-                    user_prompt=compressed,
+                    user_prompt=user_prompt,
                     task_type="plot_split",
                     pool="backfill",
-                    max_tokens=1536,
+                    max_tokens=4096,
                     ignore_window=ignore_window,
                     item_key=canonical_key,
                     user_id=user_id,
                 )
-                raw_json = re.search(r"\{[\s\S]*\}", res.get("text") or "")
-                if raw_json:
-                    obj = json.loads(raw_json.group(0))
+                obj = _extract_json_obj(str(res.get("text") or ""))
+                if obj:
                     chapters_out: list[dict[str, Any]] = []
-                    for idx, ch in enumerate(obj.get("chapters") or [], 1):
-                        sl = int(ch.get("start_line") or 1)
-                        el = int(ch.get("end_line") or sl)
-                        ql = int(ch.get("quote_line") or sl)
+                    for idx, ch in enumerate((obj.get("chapters") or [])[:24], 1):
+                        if not isinstance(ch, dict):
+                            continue
+                        sl = max(1, min(max_line, int(ch.get("start_line") or 1)))
+                        el = max(sl, min(max_line, int(ch.get("end_line") or sl)))
+                        ql = max(sl, min(el, int(ch.get("quote_line") or sl)))
                         c_start = cue_by_line.get(sl) or cues[0]
                         c_end = cue_by_line.get(el) or cues[-1]
                         c_quote = cue_by_line.get(ql) or c_start
+                        kind = "nsfw" if str(ch.get("kind") or "").lower() == "nsfw" else "plot"
+                        s_ms = int(c_start.start_ms)
+                        e_ms = max(int(c_end.end_ms), s_ms + 3000)
+                        q_ms = int(c_quote.start_ms)
                         chapters_out.append({
                             "idx": idx,
-                            "start_ms": max(0, c_start.start_ms - 2000),
-                            "end_ms": c_end.end_ms + 2000,
-                            "kind": "nsfw" if str(ch.get("kind")).lower() == "nsfw" else "plot",
-                            "title": str(ch.get("title") or f"第 {idx} 章"),
-                            "detail": str(ch.get("detail") or ""),
-                            "quote_ms": c_quote.start_ms,
-                            "quote_text": c_quote.text[:90],
-                            "thumb_ms": c_quote.start_ms,
+                            "start_ms": s_ms,
+                            "end_ms": e_ms,
+                            "kind": kind,
+                            "title": str(ch.get("title") or f"第{idx}幕").strip()[:28],
+                            "detail": str(ch.get("detail") or "").strip()[:220],
+                            "quote_line": ql,
+                            "quote_ms": q_ms,
+                            "quote_text": str(c_quote.text)[:140],
+                            "spoiler": bool(ch.get("spoiler")),
+                            "thumb_ms": q_ms if kind == "plot" else s_ms,
                         })
                     if chapters_out:
+                        raw_tags = obj.get("plot_tags") if obj.get("plot_tags") is not None else obj.get("ai_tags")
                         parsed_data = {
-                            "summary": str(obj.get("summary") or ""),
-                            "ai_tags": list(obj.get("ai_tags") or []),
-                            "candidate_tags": list(obj.get("candidate_tags") or [])[:2],
+                            "summary": str(obj.get("summary") or "").strip()[:300],
+                            "ai_tags": [str(x).strip() for x in (raw_tags or []) if str(x).strip()],
+                            "candidate_tags": [str(x).strip() for x in (obj.get("candidate_tags") or []) if str(x).strip()][:4],
                             "chapters": chapters_out,
                         }
             except LLMFuseTrippedError as exc:
@@ -732,6 +1197,9 @@ class SubtitlePlotService:
                     now,
                 ),
             )
+            # Invalidate stale story scripts when chapters are re-analyzed so novel chapters stay aligned
+            if force:
+                uconn.execute("DELETE FROM story_scripts WHERE canonical_key = ?", (canonical_key,))
         # Persist controlled plot tags & auto-promote candidates hitting >= 3 films
         self._record_plot_tags(
             list(parsed_data.get("ai_tags") or []) + list(parsed_data.get("candidate_tags") or []),
@@ -744,6 +1212,7 @@ class SubtitlePlotService:
             "status": "ok",
             "cached": False,
             "analysis_only": analysis_only,
+            "subtitle_used": sub_used,
             "summary": parsed_data["summary"],
             "ai_tags": parsed_data.get("ai_tags") or [],
             "chapters": parsed_data["chapters"],
@@ -775,28 +1244,382 @@ class SubtitlePlotService:
             "updated_at": row["updated_at"],
         }
 
+    def _list_cached_story_styles(self, canonical_key: str) -> list[str]:
+        out: list[str] = []
+        with self.db.user_db() as uconn:
+            for r in uconn.execute(
+                "SELECT style, pages_json FROM story_scripts WHERE canonical_key = ? AND LENGTH(COALESCE(pages_json,'')) > 4 ORDER BY updated_at DESC",
+                (canonical_key,),
+            ).fetchall():
+                st = str(r["style"] or "").strip()
+                if st in _STORY_STYLES and st not in out:
+                    out.append(st)
+        return out
+
+    def _call_story_llm_json(
+        self,
+        sys_prompt: str,
+        user_prompt: str,
+        *,
+        canonical_key: str,
+        max_tokens: int,
+        user_id: int = 1,
+    ) -> dict[str, Any] | None:
+        res = self.llm.chat_complete(
+            system_prompt=sys_prompt,
+            user_prompt=user_prompt,
+            task_type="story_novel",
+            pool="light",
+            max_tokens=max_tokens,
+            ignore_window=True,
+            item_key=canonical_key,
+            user_id=user_id,
+        )
+        return _extract_json_obj(str(res.get("text") or ""))
+
+    def _generate_ultimate_novel(
+        self,
+        canonical_key: str,
+        meta_info: dict[str, Any],
+        summary: str,
+        ch_rows: list[dict[str, Any]],
+        local_cues: list[SubtitleCue],
+        *,
+        user_id: int = 1,
+    ) -> tuple[str, str, list[dict[str, Any]], bool]:
+        """1:1 inherited from legacy `_generate_ultimate_novel` (`v4_novel`):
+        Stage A — Global Novel Bible (characters, motifs, per-chapter POV & tone & beat_plan)
+        Stage B — Multi-chunk parallel literary prose writer (360-560 chars/chapter, natural paragraphs, anchored frames).
+        """
+        film_number = str(meta_info.get("number") or canonical_key).strip()
+        groups = _group_novel_chapters(ch_rows, target_max=10)
+        cue_by_i = {int(c.line_no): c for c in local_cues}
+        pages: list[dict[str, Any]] = []
+        ch_bounds_map: dict[int, tuple[int, int]] = {}
+        plan_briefs: list[str] = []
+        write_briefs: list[str] = []
+
+        for gi, grp in enumerate(groups):
+            c0 = grp[0]
+            c_last = grp[-1]
+            idx = int(c0.get("idx") or (gi + 1))
+            s_ms = int(c0.get("start_ms") or 0)
+            e_ms = int(c_last.get("end_ms") or 0)
+            if e_ms <= s_ms:
+                e_ms = s_ms + 300000
+            kind = str(c0.get("kind") or "plot")
+            spoiler = any(bool(x.get("spoiler")) for x in grp)
+            beat_titles = [str(x.get("title") or "").strip() for x in grp if str(x.get("title") or "").strip()]
+            beat_details = [str(x.get("detail") or "").strip() for x in grp if str(x.get("detail") or "").strip()]
+            raw_quotes = [_clean_story_quote(str(x.get("quote_text") or "")) for x in grp]
+            raw_quotes = [q for q in raw_quotes if q]
+            fallback_title = beat_titles[0] if beat_titles else f"第{gi + 1}章"
+            fallback_nar = "\n\n".join(beat_details) if beat_details else fallback_title
+            fallback_qt = raw_quotes[0] if raw_quotes else ""
+
+            ch_bounds_map[idx] = (s_ms, e_ms)
+            pages.append({
+                "idx": idx,
+                "page": gi + 1,
+                "chapter_idx": idx,
+                "start_ms": s_ms,
+                "end_ms": e_ms,
+                "kind": kind,
+                "spoiler": spoiler,
+                "pov": "third",
+                "tone": "climax" if kind == "nsfw" else "atmosphere",
+                "title": fallback_title,
+                "context": f"{_fmt_ms_clock(s_ms)} · {fallback_title}",
+                "narration": fallback_nar,
+                "quote": fallback_qt,
+                "quote_text": fallback_qt,
+                "quote_ms": int(c0.get("quote_ms") or s_ms),
+            })
+
+            in_ch = [c for c in local_cues if s_ms <= int(c.start_ms) <= e_ms and len(c.text) >= 3]
+            kind_lbl = "亲密高潮" if kind == "nsfw" else "剧情推进"
+            p_dial = ""
+            if in_ch:
+                step_p = max(1, len(in_ch) // 4)
+                picked_p = [in_ch[k] for k in range(0, len(in_ch), step_p)][:4]
+                p_dial = " | 关键对白：" + " / ".join(c.text[:20] for c in picked_p)
+            plan_briefs.append(
+                f"第{gi + 1}章(idx={idx}, {kind_lbl}, {_fmt_ms_clock(s_ms)}-{_fmt_ms_clock(e_ms)}): "
+                f"节点={'→'.join(beat_titles[:3])} | 概要={'；'.join(d[:65] for d in beat_details[:3])}{p_dial}"
+            )
+            w_dial = ""
+            if in_ch:
+                step_w = max(1, len(in_ch) // 10)
+                picked_w = [in_ch[k] for k in range(0, len(in_ch), step_w)][:10]
+                w_dial = "\n    实录对白：" + " | ".join(
+                    f"#{c.line_no}[{_fmt_ms_clock(int(c.start_ms))}]{c.text[:26]}" for c in picked_w
+                )
+            write_briefs.append(
+                f"第{gi + 1}章(idx={idx}, {kind_lbl}, {_fmt_ms_clock(s_ms)}-{_fmt_ms_clock(e_ms)}): "
+                f"原事件={'；'.join(beat_details[:3]) or fallback_title} | 备选金句=「{fallback_qt}」{w_dial}"
+            )
+
+        head_parts = []
+        film_title = str(meta_info.get("title") or "").strip()
+        film_plot = str(meta_info.get("plot") or "").strip()[:360]
+        if film_title:
+            head_parts.append(f"影片标题：{film_title}")
+        if meta_info.get("actors"):
+            head_parts.append("主演：" + "、".join(str(x) for x in meta_info["actors"][:4]))
+        if film_plot:
+            head_parts.append(f"影片简介：{film_plot}")
+        if summary:
+            head_parts.append(f"剧情总梗概：{summary}")
+        head_txt = "\n".join(head_parts)
+
+        story_title = _fallback_story_title(meta_info, summary, pages)
+        epigraph = ""
+        n_ch = len(pages)
+
+        # Stage A: Global Novel Bible
+        sys_plan = (
+            "你是华语畅销情感与成人官能小说主编。你要把一部影片改编成【一部真正完整的长篇感中短篇小说】，而不是零散的章节解说。\n"
+            "请先阅读全片信息与各章原始事件，输出全局《小说架构圣经》JSON：\n"
+            "{\n"
+            '  "story_title": "6-16字富有文学质感与情感钩子的中文小说书名（不含书名号、不含番号）",\n'
+            '  "epigraph": "22-56字卷首题记/扉页引语，点破这段关系的宿命张力",\n'
+            '  "characters": {"female": "女主在本书中的固定称谓/名字及性格防线（全书统一）", "male": "男主固定称谓/名字及关系位置与欲望动机", "dynamic": "两人核心关系张力与禁忌感"},\n'
+            '  "motifs": ["贯穿全书的具体意象/物件/环境细节1（来自影片真实内容）", "意象2"],\n'
+            '  "chapters": [\n'
+            '    {"idx": 1, "chapter_title": "4-11字文学章名（不含第X章）", "pov": "third|female|male", "tone": "atmosphere|tension|escalation|climax|afterglow", "beat_plan": "35-60字：本章情感转折、如何承接上章、埋入或呼应哪个意象、交给下章什么余波"}\n'
+            "  ]\n"
+            "}\n"
+            "核心策划原则：\n"
+            f"- chapters 必须完整对应给定的全部 {n_ch} 个 idx，顺序一致；\n"
+            "- **有机章节视角流转（绝不机械轮换）**：\n"
+            "  · 开篇与收尾常用 `third`（轻小说式电影感近距第三人称）稳住氛围与余韵；\n"
+            "  · 当某章的情感重心压在女主的羞耻动摇/防线崩塌时用 `female`（女主第一人称「我」）；\n"
+            "  · 当某章的戏剧重心在于男主的试探观察/逼近掌控时用 `male`（男主第一人称「我」）；\n"
+            "  · 全书应自然包含至少两种视角，但切换只服务于剧情重心，严禁生硬交替；\n"
+            "- **官能张力渐进**：`剧情推进`章选 atmosphere/tension/escalation，`亲密高潮`章选 escalation/climax，终章选 afterglow 并呼应开篇意象。"
+        )
+        usr_plan = f"{head_txt}\n\n--- 全书 {n_ch} 章原始事件 ---\n" + "\n".join(plan_briefs)
+        plan_res = self._call_story_llm_json(sys_plan, usr_plan, canonical_key=canonical_key, max_tokens=1600, user_id=user_id)
+
+        bible_chars = ""
+        bible_motifs = ""
+        plan_by_idx: dict[int, dict[str, Any]] = {}
+        if isinstance(plan_res, dict):
+            gt = _clean_story_title(str(plan_res.get("story_title") or ""), film_number)
+            if gt:
+                story_title = gt
+            ep = _clean_story_quote(str(plan_res.get("epigraph") or ""))
+            if not ep:
+                ep = str(plan_res.get("epigraph") or "").strip()[:70]
+            epigraph = ep[:72]
+            chars_obj = plan_res.get("characters")
+            if isinstance(chars_obj, dict):
+                bible_chars = (
+                    f"女主设定：{chars_obj.get('female', '')}\n"
+                    f"男主设定：{chars_obj.get('male', '')}\n"
+                    f"核心关系：{chars_obj.get('dynamic', '')}"
+                ).strip()
+            motifs_obj = plan_res.get("motifs")
+            if isinstance(motifs_obj, list) and motifs_obj:
+                bible_motifs = "、".join(str(x).strip() for x in motifs_obj[:3] if str(x).strip())
+            for ch_p in (plan_res.get("chapters") or []):
+                if isinstance(ch_p, dict) and ch_p.get("idx") is not None:
+                    try:
+                        c_idx = int(ch_p["idx"])
+                    except (TypeError, ValueError):
+                        continue
+                    pov_v = str(ch_p.get("pov") or "third").strip().lower()
+                    if pov_v not in ("third", "female", "male"):
+                        pov_v = "third"
+                    tone_v = str(ch_p.get("tone") or "atmosphere").strip().lower()
+                    if tone_v not in ("atmosphere", "tension", "escalation", "climax", "afterglow"):
+                        tone_v = "atmosphere"
+                    plan_by_idx[c_idx] = {
+                        "chapter_title": _clean_story_title(str(ch_p.get("chapter_title") or ""), film_number)[:18],
+                        "pov": pov_v,
+                        "tone": tone_v,
+                        "beat_plan": str(ch_p.get("beat_plan") or "").strip()[:120],
+                    }
+
+        outline_lines: list[str] = []
+        pov_cn = {"third": "近距第三人称", "female": "女主第一人称「我」", "male": "男主第一人称「我」"}
+        tone_cn = {
+            "atmosphere": "氛围铺陈与暗涌",
+            "tension": "心理试探与博弈",
+            "escalation": "防线动摇与失守",
+            "climax": "官能炽热与沉沦",
+            "afterglow": "余韵收束与意象回扣",
+        }
+        for gi, p in enumerate(pages):
+            pidx = int(p["idx"])
+            pl = plan_by_idx.get(pidx)
+            if pl:
+                if pl["chapter_title"]:
+                    p["title"] = pl["chapter_title"]
+                    p["context"] = f"{_fmt_ms_clock(int(p['start_ms']))} · {pl['chapter_title']}"
+                p["pov"] = pl["pov"]
+                p["tone"] = pl["tone"]
+            else:
+                if gi == 0 or gi == n_ch - 1:
+                    p["pov"] = "third"
+                elif gi % 3 == 1:
+                    p["pov"] = "female"
+                elif gi % 3 == 2:
+                    p["pov"] = "male"
+                else:
+                    p["pov"] = "third"
+                p["tone"] = (
+                    "afterglow" if gi == n_ch - 1
+                    else ("climax" if p["kind"] == "nsfw" else ("escalation" if gi >= n_ch // 2 else "atmosphere"))
+                )
+            bp = (pl.get("beat_plan") if pl else "") or str(p["narration"])[:55]
+            outline_lines.append(f"第{gi + 1}章(idx={pidx})《{p['title']}》[{pov_cn[p['pov']]} · {tone_cn[p['tone']]}]：{bp}")
+
+        bible_block = (
+            f"《{story_title}》\n"
+            + (f"卷首题记：{epigraph}\n" if epigraph else "")
+            + (f"{bible_chars}\n" if bible_chars else "")
+            + (f"贯穿意象：{bible_motifs}\n" if bible_motifs else "")
+            + "全书章节大纲（所有章节必须严格共享统一称谓、因果连贯与意象呼应）：\n"
+            + "\n".join(outline_lines)
+        )
+
+        # Stage B: Parallel literary prose chunks
+        if n_ch <= 4:
+            chunks = [(0, n_ch)]
+        elif n_ch <= 7:
+            m = (n_ch + 1) // 2
+            chunks = [(0, m), (m, n_ch)]
+        else:
+            c1 = (n_ch + 2) // 3
+            c2 = (n_ch * 2 + 2) // 3
+            chunks = [(0, c1), (c1, c2), (c2, n_ch)]
+
+        def _write_novel_chunk(bounds: tuple[int, int]) -> dict[str, Any] | None:
+            lo, hi = bounds
+            seg_n = hi - lo
+            seg_specs = [
+                f"▶ 第{k + 1}章(idx={pages[k]['idx']}) 规定章名=《{pages[k]['title']}》 | 规定视角={pov_cn[pages[k]['pov']]} | 规定基调={tone_cn[pages[k]['tone']]}\n  {write_briefs[k]}"
+                for k in range(lo, hi)
+            ]
+            sys_w = (
+                f"你是资深中文小说家，正在执笔中短篇插画小说《{story_title}》的第 {lo + 1}–{hi} 章（全书共 {n_ch} 章）。\n"
+                "请以真正的文学出版物水准写作，彻底告别机械分幕解说或模板拼贴！\n\n"
+                "【绝对铁律（违反即退稿）】\n"
+                "1. **严禁机械标签**：正文中绝对禁止出现 `【她】` `【他】` `女主：` `男主：` `旁白：` `【场景】` 等任何剧本/角色标签！\n"
+                "2. **严格遵守各章规定视角**：\n"
+                "   - `近距第三人称`：用轻小说电影感散文写光影、空间、微表情与自由间接心理流，称呼角色用统一名字/称谓或「她」「他」；\n"
+                "   - `女主第一人称「我」`：整章沉浸在女主的「我」中，细腻写出她的感官颤栗、羞耻拉扯、心理失防，称男主用固定称谓或「他」；\n"
+                "   - `男主第一人称「我」`：整章沉浸在男主的「我」中，写出他的贴身观察、步步试探、掌控欲与呼吸压迫，称女主用固定称谓或「她」；\n"
+                "3. **像真正的小说一样自然融合**：\n"
+                "   - 每章 360–560 字，自然分成 4–6 段（段落间用 \\n\\n 分隔），节奏有呼吸感，长短句错落；\n"
+                "   - 把影片实录对白自然融入动作与心理描写之中（使用「……」中文引号，像真正的小说对话），切忌生硬罗列；\n"
+                "   - 剧情章注重氛围、留白、身份禁忌与心理暗涌；`防线动摇`与`官能炽热`章（nsfw）则让情欲描写从前文积蓄的心理张力中自然爆发——大胆而细腻地写出体温炙烤、呼吸凌乱、衣料摩擦、肌肤触碰、声息失控与理智融化的沉浸官能质感，同时扣紧人物关系与贯穿意象，绝不写成廉价流水账；\n"
+                "   - 本段首章自然承接前章余韵；若包含全书终章，必须用余韵与开篇意象形成文学闭环。\n\n"
+                "严格输出 JSON：\n"
+                f'{{"pages": [{{"idx": {pages[lo]["idx"]}, "narration": "360-560字完整小说章节正文（4-6自然段，\\n\\n分段，零标签）", '
+                '"quote": "本章最具灵魂的1句点睛台词（8-26字，无外层引号）", "frame_lines": [12, 28, 45]}]}}\n'
+                f"必须完整输出第 {lo + 1}–{hi} 章全部 {seg_n} 个 idx，并从各章实录对白行号中按时间升序选 3 个错开的 frame_lines（无对白则空数组）。"
+            )
+            usr_w = f"=== 全书《小说架构圣经》 ===\n{bible_block}\n\n=== 本次执笔章节详材（第 {lo + 1}–{hi} 章） ===\n" + "\n\n".join(seg_specs)
+            return self._call_story_llm_json(sys_w, usr_w, canonical_key=canonical_key, max_tokens=3600, user_id=user_id)
+
+        if len(chunks) == 1:
+            chunk_results = [_write_novel_chunk(chunks[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+                chunk_results = list(pool.map(_write_novel_chunk, chunks))
+
+        by_idx: dict[int, dict[str, Any]] = {}
+        for p_res in chunk_results:
+            if not isinstance(p_res, dict):
+                continue
+            for item in (p_res.get("pages") or []):
+                if isinstance(item, dict):
+                    raw_i = item.get("idx") if item.get("idx") is not None else (item.get("chapter_idx") or item.get("page"))
+                    if raw_i is not None:
+                        try:
+                            by_idx[int(raw_i)] = item
+                        except (TypeError, ValueError):
+                            pass
+
+        novelized = False
+        if len(by_idx) >= max(1, len(pages) // 2):
+            for p in pages:
+                pidx = int(p["idx"])
+                hit = by_idx.get(pidx)
+                if not hit:
+                    continue
+                nar = _clean_novel_prose(str(hit.get("narration") or ""))
+                qt = _clean_story_quote(str(hit.get("quote") or ""))
+                if nar:
+                    p["narration"] = nar[:1800]
+                if qt:
+                    p["quote"] = qt[:120]
+                    p["quote_text"] = qt[:120]
+                flines = hit.get("frame_lines")
+                s_ms, e_ms = ch_bounds_map.get(pidx, (int(p["start_ms"]), int(p["end_ms"])))
+                span_ch = max(3000, e_ms - s_ms)
+                min_gap = max(3500, span_ch // 5)
+                if isinstance(flines, list) and len(flines) >= 3 and cue_by_i:
+                    pts: list[int] = []
+                    for fl in flines[:3]:
+                        try:
+                            c_obj = cue_by_i.get(int(fl))
+                        except (TypeError, ValueError):
+                            c_obj = None
+                        if c_obj is not None:
+                            pts.append(max(s_ms, min(e_ms, int(c_obj.start_ms))))
+                    if len(pts) == 3:
+                        pts.sort()
+                        for k in range(1, 3):
+                            if pts[k] - pts[k - 1] < min_gap:
+                                pts[k] = min(e_ms, pts[k - 1] + min_gap)
+                        p["frame_times"] = pts
+            novelized = True
+
+        return story_title, epigraph, pages, novelized
+
     def get_or_generate_story(
         self,
         canonical_key: str,
         *,
-        style: str = "cinematic",
+        style: str = "ultimate",
         regenerate: bool = False,
         user_id: int = 1,
     ) -> dict[str, Any]:
-        """Lazy Visual Light-Novel Story Mode: generates 5-8 glass storyboard pages on first click & caches permanently."""
+        """Full 6-style Visual Novel Story Engine (1:1 legacy parity: ultimate v4_novel + 5 distinct literary styles)."""
+        store_style, prompt_style = _normalize_story_style(style)
+        meta_info = self._full_item_meta(canonical_key)
+        film_number = str(meta_info.get("number") or canonical_key).strip()
+
         if not regenerate:
             with self.db.user_db() as uconn:
                 row = uconn.execute(
                     "SELECT pages_json, updated_at FROM story_scripts WHERE canonical_key = ? AND style = ?",
-                    (canonical_key, style),
+                    (canonical_key, store_style),
                 ).fetchone()
             if row:
+                cached_pages = json.loads(row["pages_json"] or "[]")
+                avail = self._list_cached_story_styles(canonical_key)
+                st_title = ""
+                epigraph = ""
+                if cached_pages and isinstance(cached_pages[0], dict):
+                    st_title = str(cached_pages[0].get("_story_title") or "")
+                    epigraph = str(cached_pages[0].get("_epigraph") or cached_pages[0].get("epigraph") or "")
+                if not st_title:
+                    st_title = _fallback_story_title(meta_info, "", cached_pages)
                 return {
                     "ok": True,
                     "canonical_key": canonical_key,
-                    "style": style,
+                    "style": store_style,
+                    "story_title": st_title,
+                    "epigraph": epigraph,
+                    "word_count": _story_word_count(cached_pages),
                     "cached": True,
-                    "pages": json.loads(row["pages_json"] or "[]"),
+                    "novelized": True,
+                    "available_styles": avail,
+                    "pages": cached_pages,
                     "updated_at": row["updated_at"],
                 }
 
@@ -808,52 +1631,166 @@ class SubtitlePlotService:
                 "detail": "尚未生成字幕剧情章节，请先挂载字幕并执行剧情拆解后再开启故事模式。",
             }
 
-        chapters = ch_data["chapters"]
+        chapters = list(ch_data["chapters"])[:24]
+        summary = str(ch_data.get("summary") or "")
+        local_cues, _, _ = self.load_cues(canonical_key)
+        story_title = _fallback_story_title(meta_info, summary, chapters)
+        epigraph = ""
         pages: list[dict[str, Any]] = []
+        novelized = False
 
         if self.llm.is_configured("story"):
             try:
-                brief = "\n".join(
-                    f"第{c['idx']}幕({c['kind']}): {c['title']} - {c['detail']} | 金句: {c.get('quote_text', '')}"
-                    for c in chapters[:8]
-                )
-                res = self.llm.chat_complete(
-                    system_prompt=(
-                        f"将以下影片章节润色为 {style} 风格视觉轻小说分镜脚本（每页 40-70 字中文叙事）。"
-                        "输出 JSON 数组：[{\"page\":1,\"chapter_idx\":1,\"narration\":\"...\",\"quote_text\":\"...\"}]。"
-                    ),
-                    user_prompt=brief,
-                    task_type="story_novel",
-                    pool="light",
-                    max_tokens=1024,
-                    ignore_window=True,
-                    item_key=canonical_key,
-                    user_id=user_id,
-                )
-                m = re.search(r"\[[\s\S]*\]", res.get("text") or "")
-                if m:
-                    arr = json.loads(m.group(0))
-                    for idx, p in enumerate(arr[:8], 1):
-                        c_idx = int(p.get("chapter_idx") or idx)
-                        ref_ch = chapters[min(len(chapters) - 1, max(0, c_idx - 1))]
+                if prompt_style == "ultimate":
+                    story_title, epigraph, pages, novelized = self._generate_ultimate_novel(
+                        canonical_key, meta_info, summary, chapters, local_cues, user_id=user_id
+                    )
+                else:
+                    # 1:1 inherited multi-chunk parallel generator for the 5 distinct literary styles
+                    style_spec = _STORY_STYLES[prompt_style]
+                    cue_by_i = {int(c.line_no): c for c in local_cues}
+                    ch_bounds_map: dict[int, tuple[int, int]] = {}
+                    brief_lines: list[str] = []
+                    for i, ch in enumerate(chapters):
+                        cidx = int(ch.get("idx") or (i + 1))
+                        s_ms = int(ch.get("start_ms") or 0)
+                        e_ms = int(ch.get("end_ms") or (s_ms + 300000))
+                        ch_bounds_map[cidx] = (s_ms, e_ms)
                         pages.append({
-                            "idx": idx,
-                            "page": idx,
-                            "chapter_idx": ref_ch["idx"],
-                            "title": str(p.get("title") or ref_ch.get("title") or f"第 {idx} 幕"),
-                            "start_ms": int(ref_ch.get("start_ms") or 0),
-                            "end_ms": int(ref_ch.get("end_ms") or 0),
-                            "narration": str(p.get("narration") or ref_ch["detail"]),
-                            "quote": str(p.get("quote_text") or p.get("quote") or ref_ch.get("quote_text") or ""),
-                            "quote_text": str(p.get("quote_text") or p.get("quote") or ref_ch.get("quote_text") or ""),
-                            "quote_ms": int(ref_ch.get("quote_ms") or ref_ch["start_ms"]),
-                            "kind": ref_ch["kind"],
+                            "idx": cidx,
+                            "page": i + 1,
+                            "chapter_idx": cidx,
+                            "title": str(ch.get("title") or f"第 {i + 1} 幕"),
+                            "context": f"{_fmt_ms_clock(s_ms)} · {ch.get('title') or f'第 {i + 1} 幕'}",
+                            "start_ms": s_ms,
+                            "end_ms": e_ms,
+                            "kind": str(ch.get("kind") or "plot"),
+                            "spoiler": bool(ch.get("spoiler")),
+                            "narration": str(ch.get("detail") or ch.get("title") or ""),
+                            "quote": _clean_story_quote(str(ch.get("quote_text") or "")),
+                            "quote_text": _clean_story_quote(str(ch.get("quote_text") or "")),
+                            "quote_ms": int(ch.get("quote_ms") or s_ms),
                         })
+                        in_ch = [c for c in local_cues if s_ms <= int(c.start_ms) <= e_ms and len(c.text) >= 3]
+                        sample_d = ""
+                        if in_ch:
+                            step = max(1, len(in_ch) // 6)
+                            picked_c = [in_ch[k] for k in range(0, len(in_ch), step)][:6]
+                            sample_d = "\n    实录对白：" + " | ".join(
+                                f"#{c.line_no}[{_fmt_ms_clock(int(c.start_ms))}]{c.text[:22]}" for c in picked_c
+                            )
+                        kind_lbl = "亲密高潮" if pages[-1]["kind"] == "nsfw" else "剧情推进"
+                        brief_lines.append(
+                            f"第{i + 1}幕(idx={cidx}, {kind_lbl}, {_fmt_ms_clock(s_ms)}-{_fmt_ms_clock(e_ms)}): "
+                            f"标题「{pages[-1]['title']}」 概要={pages[-1]['narration']} 代表台词=「{pages[-1]['quote']}」{sample_d}"
+                        )
+
+                    head_parts = []
+                    if meta_info.get("title"):
+                        head_parts.append(f"影片标题：{meta_info['title']}")
+                    if meta_info.get("actors"):
+                        head_parts.append("主演：" + "、".join(str(x) for x in meta_info["actors"][:4]))
+                    if meta_info.get("plot"):
+                        head_parts.append(f"影片简介：{str(meta_info['plot'])[:320]}")
+                    if summary:
+                        head_parts.append(f"剧情总梗概：{summary}")
+                    head_txt = "\n".join(head_parts)
+
+                    n_pages = len(pages)
+                    if n_pages <= 7:
+                        chunks = [(0, n_pages)]
+                    elif n_pages <= 14:
+                        mid_pt = (n_pages + 1) // 2
+                        chunks = [(0, mid_pt), (mid_pt, n_pages)]
+                    else:
+                        c1 = (n_pages + 2) // 3
+                        c2 = (n_pages * 2 + 2) // 3
+                        chunks = [(0, c1), (c1, c2), (c2, n_pages)]
+
+                    def _gen_chunk(arg: tuple[int, tuple[int, int]]) -> dict[str, Any] | None:
+                        ci, (lo, hi) = arg
+                        need_title = ci == 0
+                        seg_n = hi - lo
+                        prev_bridge = ""
+                        if lo > 0:
+                            prev_p = pages[lo - 1]
+                            prev_bridge = f"\n前情衔接（第{lo}幕）：「{prev_p['title']}」— {str(prev_p['narration'])[:80]}\n"
+                        title_schema = '"story_title": "6-16字贴合全篇剧情与文风的中文标题（不含书名号、不含番号）", ' if need_title else ""
+                        sys_p = (
+                            f"你是资深影视编剧与小说作家。请以「每幕实录对白」为核心依据，将给定的这 {seg_n} 幕（全篇第 {lo + 1}–{hi} 幕，共 {n_pages} 幕）连贯改写为严格符合以下文风的视觉小说脚本。\n"
+                            f"目标文风（务必特征鲜明、绝不混同其他体裁）：\n{style_spec['prompt']}\n\n"
+                            "严格输出 JSON：\n"
+                            "{" + title_schema +
+                            f'"pages": [{{"idx": {pages[lo]["idx"]}, "narration": "65-145字严格符合目标文风的段落", '
+                            '"quote": "只挑最点睛的单句原声台词（8-28字，严禁合并多句、严禁换行、不加外层引号）", "frame_lines": [12, 28, 45]}]}\n'
+                            "核心要求：\n"
+                            f"- 必须完整输出这 {seg_n} 幕（idx 与输入一一对应），不得遗漏或提前截断；\n"
+                            "- **文风界限极致清晰**：严格遵守目标文风的人称、句式与节奏；\n"
+                            "- **quote 只保留 1 句最点睛台词（≤28字）**：严禁合并多句或加外层引号；\n"
+                            "- **严格忠实实录对白与情绪动作**：不凭空捏造未出现的地点/家具/服饰；\n"
+                            "- **图文锚定**：每幕从实录对白行号中按时间升序选 3 个尽量错开的 `frame_lines: [l1, l2, l3]`（无对白则空数组）。"
+                        )
+                        usr_p = f"{head_txt}{prev_bridge}\n--- 本段分幕（第 {lo + 1}–{hi} 幕 / 共 {n_pages} 幕）---\n" + "\n".join(brief_lines[lo:hi])
+                        return self._call_story_llm_json(sys_p, usr_p, canonical_key=canonical_key, max_tokens=2200, user_id=user_id)
+
+                    if len(chunks) == 1:
+                        chunk_results = [_gen_chunk((0, chunks[0]))]
+                    else:
+                        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+                            chunk_results = list(pool.map(_gen_chunk, list(enumerate(chunks))))
+
+                    by_idx: dict[int, dict[str, Any]] = {}
+                    for ci, p_res in enumerate(chunk_results):
+                        if not isinstance(p_res, dict):
+                            continue
+                        if ci == 0:
+                            gt = _clean_story_title(str(p_res.get("story_title") or ""), film_number)
+                            if gt:
+                                story_title = gt
+                        for item in (p_res.get("pages") or []):
+                            if isinstance(item, dict) and item.get("idx") is not None:
+                                try:
+                                    by_idx[int(item["idx"])] = item
+                                except (TypeError, ValueError):
+                                    pass
+                    if len(by_idx) >= max(1, len(pages) // 2):
+                        for p in pages:
+                            pidx = int(p["idx"])
+                            hit = by_idx.get(pidx)
+                            if not hit:
+                                continue
+                            nar = _clean_novel_prose(str(hit.get("narration") or ""))
+                            qt = _clean_story_quote(str(hit.get("quote") or hit.get("quote_text") or ""))
+                            if nar:
+                                p["narration"] = nar[:420]
+                            if qt:
+                                p["quote"] = qt[:120]
+                                p["quote_text"] = qt[:120]
+                            flines = hit.get("frame_lines")
+                            s_ms, e_ms = ch_bounds_map.get(pidx, (int(p["start_ms"]), int(p["end_ms"])))
+                            span_ch = max(3000, e_ms - s_ms)
+                            min_gap = max(3500, span_ch // 5)
+                            if isinstance(flines, list) and len(flines) >= 3 and cue_by_i:
+                                pts: list[int] = []
+                                for fl in flines[:3]:
+                                    try:
+                                        c_obj = cue_by_i.get(int(fl))
+                                    except (TypeError, ValueError):
+                                        c_obj = None
+                                    if c_obj is not None:
+                                        pts.append(max(s_ms, min(e_ms, int(c_obj.start_ms))))
+                                if len(pts) == 3:
+                                    pts.sort()
+                                    for k in range(1, 3):
+                                        if pts[k] - pts[k - 1] < min_gap:
+                                            pts[k] = min(e_ms, pts[k - 1] + min_gap)
+                                    p["frame_times"] = pts
+                        novelized = True
             except LLMFuseTrippedError as exc:
                 return {
                     "ok": False,
                     "canonical_key": canonical_key,
-                    "style": style,
+                    "style": store_style,
                     "fuse_tripped": True,
                     "detail": str(exc),
                 }
@@ -861,33 +1798,52 @@ class SubtitlePlotService:
                 pages = []
 
         if not pages:
-            for idx, ch in enumerate(chapters[:8], 1):
+            for idx, ch in enumerate(chapters, 1):
+                s_ms = int(ch.get("start_ms") or 0)
+                e_ms = int(ch.get("end_ms") or (s_ms + 180000))
+                qt = _clean_story_quote(str(ch.get("quote_text") or ""))
                 pages.append({
-                    "idx": idx,
+                    "idx": int(ch.get("idx") or idx),
                     "page": idx,
-                    "chapter_idx": ch["idx"],
+                    "chapter_idx": int(ch.get("idx") or idx),
                     "title": str(ch.get("title") or f"第 {idx} 幕"),
-                    "start_ms": int(ch.get("start_ms") or 0),
-                    "end_ms": int(ch.get("end_ms") or 0),
-                    "narration": f"【{ch['title']}】{ch['detail'] or ch_data.get('summary') or '故事在此悄然推进。'}",
-                    "quote": ch.get("quote_text") or "",
-                    "quote_text": ch.get("quote_text") or "",
-                    "quote_ms": int(ch.get("quote_ms") or ch["start_ms"]),
-                    "kind": ch["kind"],
+                    "context": f"{_fmt_ms_clock(s_ms)} · {ch.get('title') or f'第 {idx} 幕'}",
+                    "start_ms": s_ms,
+                    "end_ms": e_ms,
+                    "narration": str(ch.get("detail") or ch_data.get("summary") or "故事在此悄然推进。"),
+                    "quote": qt,
+                    "quote_text": qt,
+                    "quote_ms": int(ch.get("quote_ms") or s_ms),
+                    "kind": str(ch.get("kind") or "plot"),
+                    "spoiler": bool(ch.get("spoiler")),
                 })
+
+        if pages:
+            pages[0]["_story_title"] = story_title
+            if epigraph:
+                pages[0]["_epigraph"] = epigraph
+                pages[0]["epigraph"] = epigraph
+            if prompt_style == "ultimate":
+                pages[0]["_prompt_ver"] = ULTIMATE_STORY_PROMPT_VER
 
         now = utc_now_iso()
         with self.db.user_db() as uconn:
             uconn.execute(
                 "INSERT INTO story_scripts(canonical_key, style, pages_json, updated_at) VALUES(?,?,?,?) "
                 "ON CONFLICT(canonical_key, style) DO UPDATE SET pages_json=excluded.pages_json, updated_at=excluded.updated_at",
-                (canonical_key, style, json.dumps(pages, ensure_ascii=False), now),
+                (canonical_key, store_style, json.dumps(pages, ensure_ascii=False), now),
             )
+        avail = self._list_cached_story_styles(canonical_key)
         return {
             "ok": True,
             "canonical_key": canonical_key,
-            "style": style,
+            "style": store_style,
+            "story_title": story_title,
+            "epigraph": epigraph,
+            "word_count": _story_word_count(pages),
             "cached": False,
+            "novelized": novelized,
+            "available_styles": avail,
             "pages": pages,
             "updated_at": now,
         }
@@ -970,8 +1926,10 @@ class SubtitlePlotService:
         }
 
     def list_providers(self) -> dict[str, Any]:
+        desc = self.providers.describe()
         return {
-            "providers": self.providers.describe(),
+            "providers": desc,
+            "items": desc,
             "note": "默认启用内置迅雷、Javzimu（中字）与 avsubtitles.com（日语原轴）三源，支持插件扩展更多来源。",
         }
 
@@ -1011,15 +1969,17 @@ class SubtitlePlotService:
         }
 
     def score_candidates(self, candidates: list[dict[str, Any]], *, canonical_key: str = "") -> dict[str, Any]:
+        """Full content scoring (1:1 legacy parity: 0.4 * meta + 0.6 * content, parallel top-8)."""
         meta = self._item_meta(canonical_key) if canonical_key else {"number": "", "title": "", "runtime_sec": 0}
         film_sec = float(meta.get("runtime_sec") or 0)
-        scores: dict[str, Any] = {}
-        for cand in (candidates or [])[:8]:
+        cands = [c for c in (candidates or [])[:8] if isinstance(c, dict) and c.get("ref")]
+
+        def _eval_one(cand: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
             ref_tok = str(cand.get("ref") or "")
             prov_id = str(cand.get("provider") or "")
             prov = self.providers.get(prov_id)
             if not prov or not ref_tok:
-                continue
+                return ref_tok, None
             try:
                 ref_obj = decode_candidate_ref(prov_id, ref_tok, require_sig=True)
                 raw = prov.download(ref_obj)
@@ -1035,19 +1995,107 @@ class SubtitlePlotService:
                     site_duration=float(cand.get("site_duration") or 0),
                     lang_tag=ltag,
                 )
-                final_sc = int(round(meta_sc * 0.35 + cs["content"] * 0.65))
-                scores[ref_tok] = {
+                final_sc = int(round(meta_sc * 0.4 + cs["content"] * 0.6))
+                return ref_tok, {
                     "score": final_sc,
                     "meta": meta_sc,
                     "content": cs["content"],
                     "score_kind": "full",
                     "lang_tag": ltag,
                     "reasons": meta_reasons + cs["reasons"],
-                    "detail": {"cues": cs["cues"], "seg_hits": cs["seg_hits"], "cn_cue_ratio": cs["cn_cue_ratio"], "encoding": enc},
+                    "detail": {
+                        "cues": cs["cues"],
+                        "seg_hits": cs["seg_hits"],
+                        "seg_empty_run": cs.get("seg_empty_run", 0),
+                        "cn_cue_ratio": cs["cn_cue_ratio"],
+                        "encoding": enc,
+                    },
                 }
             except Exception as exc:
-                scores[ref_tok] = {"score": 0, "meta": 0, "content": 0, "score_kind": "error", "reasons": [str(exc)], "detail": {}}
+                return ref_tok, {"score": 0, "meta": 0, "content": 0, "score_kind": "error", "reasons": [str(exc)[:100]], "detail": {}}
+
+        scores: dict[str, Any] = {}
+        if len(cands) <= 1:
+            for c in cands:
+                rk, rv = _eval_one(c)
+                if rv is not None:
+                    scores[rk] = rv
+        else:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                for rk, rv in pool.map(_eval_one, cands):
+                    if rv is not None:
+                        scores[rk] = rv
         return {"ok": True, "scores": scores}
+
+    def _try_write_local_sidecar(
+        self,
+        canonical_key: str,
+        *,
+        text: str,
+        lang_tag: str,
+        ext: str,
+        provider: str,
+        sid: str,
+    ) -> list[str]:
+        """Write `<video_stem>.<lang_tag><ext>` next to writable local (non-cloud, non-strm) video files (legacy parity)."""
+        cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
+        with self.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT id, number FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
+            if not row:
+                return []
+            srcs = cconn.execute(
+                "SELECT library_key, file_path, is_online, is_strm FROM catalog_sources WHERE item_id = ? AND is_online = 1",
+                (int(row["id"]),),
+            ).fetchall()
+            num = str(row["number"] or canonical_key).strip()
+        targets: list[tuple[Path, str]] = []
+        for s in srcs:
+            if int(s["is_strm"] or 0) or str(s["library_key"] or "") in cloud_keys:
+                continue
+            fp = str(s["file_path"] or "")
+            if not fp:
+                continue
+            vp = Path(fp)
+            if vp.parent.is_dir() and os.access(vp.parent, os.W_OK):
+                pair = (vp.parent, vp.stem or num)
+                if pair not in targets:
+                    targets.append(pair)
+        written: list[str] = []
+        now = utc_now_iso()
+        for folder, stem in targets:
+            target = folder / f"{stem}.{lang_tag}{ext}"
+            if target.exists():
+                with self.db.user_db() as uconn:
+                    is_own = bool(
+                        uconn.execute(
+                            "SELECT 1 FROM subtitle_owned WHERE canonical_key = ? AND filename = ?",
+                            (canonical_key, target.name),
+                        ).fetchone()
+                    )
+                if not is_own:
+                    for i in range(2, 10):
+                        alt = folder / f"{stem}.{lang_tag}-{i}{ext}"
+                        if not alt.exists():
+                            target = alt
+                            break
+            try:
+                target.write_text(text, encoding="utf-8", newline="\n")
+            except OSError:
+                continue
+            written.append(target.name)
+            with self.db.user_db() as uconn:
+                uconn.execute(
+                    "INSERT INTO subtitle_owned(canonical_key, filename, source, provider, analysis_only, created_at) "
+                    "VALUES(?,?,?,?,0,?) ON CONFLICT(canonical_key, filename) DO UPDATE SET "
+                    "source=excluded.source, provider=excluded.provider",
+                    (canonical_key, target.name, "local", provider, now),
+                )
+                uconn.execute(
+                    "INSERT INTO subtitle_version(canonical_key, filename, source, provider, sid, action, created_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (canonical_key, target.name, "local", provider, sid, "added", now),
+                )
+        return written
 
     def save_online_subtitle(
         self,
@@ -1063,23 +2111,40 @@ class SubtitlePlotService:
             raise ValueError(f"未知字幕来源：{provider}")
         ref_obj = decode_candidate_ref(provider, ref, require_sig=False)
         raw = prov.download(ref_obj)
-        fname = (name or f"{canonical_key}.srt").strip()
-        if "." not in fname:
-            fname += ".srt"
+        text, _enc = decode_subtitle_bytes(raw)
+        raw_ext = Path((name or "").strip()).suffix.lower()
+        ext = raw_ext if raw_ext in SUB_EXTS else ".srt"
+        clean_name = self._clean_save_filename(canonical_key, name, lang, text, ext)
+        tag = lang_tag_of(lang, clean_name)
+        if tag == "und" and _cn_ratio(text) >= 0.40:
+            tag = "chs"
         stored = self._store_cached_subtitle(
             raw,
             canonical_key=canonical_key,
-            filename=fname,
+            filename=clean_name,
             source="online",
             provider=provider,
-            lang=lang,
+            lang=tag,
+        )
+        written = self._try_write_local_sidecar(
+            canonical_key,
+            text=text,
+            lang_tag=tag,
+            ext=ext,
+            provider=provider,
+            sid=str(stored["subtitle_id"]),
         )
         return {
             "ok": True,
-            "kind": "cache",
-            "files": [stored["stored_name"]],
-            "reason": "已保存到 AVera 字幕缓存并关联至影片（原媒体目录保持只读不动）",
+            "kind": "library" if written else "cache",
+            "files": written or [clean_name],
+            "reason": (
+                f"已同步落盘为同目录字幕 {', '.join(written)} 并加入字幕库"
+                if written
+                else "已保存为标准命名托管字幕（原目录只读或为网盘目录，保持不动）"
+            ),
             **stored,
+            "name": written[0] if written else clean_name,
         }
 
     def import_subtitle_base64(self, *, content_b64: str, filename: str = "subtitle.srt", canonical_key: str = "") -> dict[str, Any]:
@@ -1155,15 +2220,18 @@ class SubtitlePlotService:
             if p and p.is_file():
                 with self.db.user_db() as uconn:
                     orow = uconn.execute(
-                        "SELECT analysis_only FROM subtitle_owned WHERE canonical_key = ? AND filename = ?",
+                        "SELECT analysis_only, provider FROM subtitle_owned WHERE canonical_key = ? AND filename = ?",
                         (canonical_key, p.name),
                     ).fetchone()
+                disp_name = self._resolve_display_name(canonical_key, sid, p.name)
                 cached_list.append({
                     "id": sid,
-                    "name": p.name,
+                    "name": disp_name,
+                    "label": disp_name,
+                    "stored_name": p.name,
                     "ext": p.suffix.lstrip("."),
-                    "source": "cache",
-                    "lang": lang_tag_of("", p.name),
+                    "source": (str(orow["provider"]) if orow and orow["provider"] else "已保存字幕"),
+                    "lang": lang_tag_of("", disp_name),
                     "analysis_only": bool(orow["analysis_only"]) if orow else False,
                     "size": p.stat().st_size,
                     "created_at": cat,
@@ -1269,14 +2337,16 @@ class SubtitlePlotService:
                 cues_n = len(cues)
                 sample = " / ".join(c.text for c in cues[:2])[:120]
             sid = Path(fn).stem if re.match(r"^[0-9a-f]{24}$", Path(fn).stem) else ""
+            disp_name = self._resolve_display_name(str(r["canonical_key"]), sid, fn) if sid else fn
             items.append({
                 "canonical_key": str(r["canonical_key"]),
                 "filename": fn,
+                "display_name": disp_name,
                 "source": str(r["source"]),
                 "provider": str(r["provider"]),
                 "created_at": str(r["created_at"]),
                 "exists": exists,
-                "lang": lang_tag_of("", fn),
+                "lang": lang_tag_of("", disp_name),
                 "cues": cues_n,
                 "sample": sample,
                 "encoding": enc,

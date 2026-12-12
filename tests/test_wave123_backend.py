@@ -947,6 +947,110 @@ def test_chapter_thumbs_story_compat_and_full_library_subtitle_workbench(client,
     assert ow["total"] >= 1 and any(it["canonical_key"] == "SAME-013" for it in ow["items"])
 
 
+def test_actor_alias_search_content_type_wardrobe_contrast_radar_and_subtitle_scoring(client, tmp_path):
+    from server.ai.subtitle_providers import content_score
+    from server.ai.subtitles import SubtitleCue
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+
+    loc_dir = tmp_path / "media_rw"
+    loc_dir.mkdir()
+    vid = loc_dir / "MIDA-649.mp4"
+    vid.write_bytes(b"0" * 1024)
+    # Two sidecar subtitles: JP vs CN -> multi-subtitle priority MUST prefer CN!
+    (loc_dir / "MIDA-649.jpn.srt").write_text(
+        "1\n00:00:01,000 --> 00:00:04,000\nこんにちは、今日はいい天気ですね\n", encoding="utf-8"
+    )
+    cn_lines = []
+    for i in range(1, 36):
+        s_sec = i * 60
+        h, r = divmod(s_sec, 3600)
+        m, s = divmod(r, 60)
+        cn_lines.append(f"{i}\n{h:02d}:{m:02d}:{s:02d},000 --> {h:02d}:{m:02d}:{s+3:02d},000\n这是第{i}句完整中文对白测试内容\n")
+    (loc_dir / "MIDA-649.chs.srt").write_text("\n".join(cn_lines), encoding="utf-8")
+
+    with ctx.db.catalog_db() as db:
+        db.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, read_only, config_json, created_at, updated_at) "
+            "VALUES('rw_lib', '本地JAV', 'local', ?, 0, '{\"is_cloud_mount\":false}', '2026-12-12', '2026-12-12')",
+            (str(loc_dir),),
+        )
+        aid_tsubomi = int(db.execute(
+            "INSERT INTO actors(canonical_name, aliases_json, gender, birthday, avatar_path, bio_json, updated_at) "
+            "VALUES('つぼみ', '[\"Tsubomi\", \"蕾\"]', 'female', '1987-12-25', 'https://img.example/tsubomi.jpg', "
+            "'{\"height\":160,\"bust\":84,\"waist\":58,\"hip\":85,\"cup\":\"D\"}', '2026-12-12')"
+        ).lastrowid)
+        aid_west = int(db.execute(
+            "INSERT INTO actors(canonical_name, aliases_json, gender, birthday, avatar_path, bio_json, updated_at) "
+            "VALUES('Western Star', '[]', 'female', '', '', '{\"height\":0}', '2026-12-12')"
+        ).lastrowid)
+        i1 = int(db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, poster_path, fanart_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('MIDA-649', 'MIDA-649', '黑丝OL女上司测试1', 'jav', '[\"つぼみ\"]', '[\"黑丝\", \"OL\", \"女上司\"]', "
+            "'p1.jpg', 'f1.jpg', '[\"https://img.example/s1.jpg\", \"https://img.example/s2.jpg\"]', '2026-12-12', '2026-12-12')"
+        ).lastrowid)
+        i2 = int(db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, poster_path, fanart_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('MIDA-650', 'MIDA-650', '丝袜OL女上司测试2', 'jav', '[\"つぼみ\"]', '[\"丝袜\", \"办公室\"]', "
+            "'p2.jpg', 'f2.jpg', '[\"https://img.example/s3.jpg\", \"https://img.example/s4.jpg\"]', '2026-12-12', '2026-12-12')"
+        ).lastrowid)
+        i_west = int(db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, created_at, updated_at) "
+            "VALUES('WEST-001', 'WEST-001', 'Western Film', 'western', '[\"Western Star\"]', '[]', '2026-12-12', '2026-12-12')"
+        ).lastrowid)
+        db.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?), (?, ?), (?, ?)", (i1, aid_tsubomi, i2, aid_tsubomi, i_west, aid_west))
+        db.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, version_tags_json, created_at, updated_at) "
+            "VALUES(?, 'rw_lib', 'local', ?, 1024, 1, '[\"1080P\"]', '2026-12-12', '2026-12-12')",
+            (i1, str(vid)),
+        )
+
+    # 1. Searching actor alias "蕾" matches つぼみ in suggest, browse, AND actors!
+    sug = client.get("/api/user/suggest", params={"q": "蕾", "types": "film,actor"}, headers=admin).json()
+    assert any(it["type"] == "actor" and it["name"] == "つぼみ" and it.get("alias") == "蕾" for it in sug["items"])
+    assert any(it["type"] == "film" and it["number"] == "MIDA-649" for it in sug["items"])
+    br = client.get("/api/user/browse", params={"q": "蕾"}, headers=admin).json()
+    assert br["total"] >= 2 and any(it["number"] == "MIDA-649" for it in br["items"])
+
+    # 2. Actors content_type isolation + numeric sort (mixed height=160 and height=0 must NOT crash 500!)
+    jav_actors = client.get("/api/user/actors", params={"content_type": "jav", "gender": "female", "sort_by": "height"}, headers=admin).json()
+    assert [a["name"] for a in jav_actors["items"]] == ["つぼみ"]
+    all_actors = client.get("/api/user/actors", params={"sort_by": "height"}, headers=admin).json()
+    assert len(all_actors["items"]) >= 2
+
+    # 3. Actor detail wardrobe, contrast-box, sns, AND radar follow toggle all work (0 404s!)
+    wd = client.get(f"/api/user/actors/{aid_tsubomi}/wardrobe", headers=admin).json()
+    assert wd["ok"] is True and len(wd["items"]) >= 1
+    cb = client.get(f"/api/user/actors/{aid_tsubomi}/contrast-box?count=6", headers=admin).json()
+    assert cb["ok"] is True and len(cb["pairs"]) >= 1
+    sns = client.get(f"/api/user/actors/{aid_tsubomi}/sns", headers=admin).json()
+    assert sns["ok"] is True
+
+    rf = client.post("/api/user/radar/follow", headers=admin, json={"actor_id": aid_tsubomi, "action": "add"}).json()
+    assert rf["ok"] is True and rf["followed"] is True
+    det = client.get(f"/api/user/actors/{aid_tsubomi}", headers=admin).json()
+    assert det["radar_followed"] is True and det["measurements"] == "B84-W58-H85"
+    rf2 = client.post("/api/user/radar/follow", headers=admin, json={"actor_id": aid_tsubomi, "action": "remove"}).json()
+    assert rf2["ok"] is True and rf2["followed"] is False
+
+    # 4. Multi-subtitle priority prefers CN sidecar over JP sidecar!
+    cues, _sha, _ao, sub_used = ctx.subtitles.load_cues_with_source("MIDA-649")
+    assert len(cues) == 35 and sub_used["filename"] == "MIDA-649.chs.srt"
+
+    # 5. Subtitle content_score caps severely gapped subtitle (seg_empty_run >= 3) at 45 with clear reasons!
+    gapped_cues = [SubtitleCue(i, i * 2000, i * 2000 + 1500, "开头中文字幕台词") for i in range(1, 20)]
+    cs_gap = content_score(gapped_cues, 0.8, film_sec=3600.0, lang_tag="chs")
+    assert cs_gap["content"] <= 45 and cs_gap["seg_empty_run"] >= 3
+    assert any("缺漏" in r for r in cs_gap["reasons"])
+
+    # 6. Providers endpoint returns all 3 built-in providers under both `providers` & `items`
+    pr = client.get("/api/v1/subtitles/providers", headers=admin).json()
+    assert {p["id"] for p in pr["providers"]} >= {"xunlei", "javzimu", "avsubtitles"}
+    assert len(pr["items"]) == len(pr["providers"])
+
+
+
 
 
 

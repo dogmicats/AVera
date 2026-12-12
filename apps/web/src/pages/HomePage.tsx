@@ -105,12 +105,12 @@ export const HomePage: React.FC = () => {
 
   const sections: Record<string, React.ReactNode> = {
     hero: activeHero ? (
-      <section className="relative rounded-3xl overflow-hidden border border-[var(--stroke)] min-h-[360px] md:min-h-[430px] flex items-end shadow-[0_24px_64px_rgba(0,0,0,0.55)]">
+      <section className="relative rounded-3xl overflow-hidden border border-[var(--stroke)] min-h-[400px] md:min-h-[480px] lg:min-h-[520px] flex items-end shadow-[0_24px_64px_rgba(0,0,0,0.55)]">
         <img
           key={activeHero.id}
           src={transport.resolveMediaUrl(activeHero.fanart || activeHero.poster)}
           alt={activeHero.title}
-          className="absolute inset-0 w-full h-full object-cover transition-opacity duration-500"
+          className="absolute inset-0 w-full h-full object-cover object-[50%_18%] transition-opacity duration-500"
         />
         <div className="absolute inset-0 bg-gradient-to-r from-[#0B0B0F]/95 via-[#0B0B0F]/62 to-transparent" />
         <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/25 to-transparent" />
@@ -208,14 +208,16 @@ export const HomePage: React.FC = () => {
             return (
               <div
                 key={item.id}
-                onClick={() => navigate(`/play/${item.id}?t=${Math.floor(item.position || 0)}`)}
-                className="group glass-card overflow-hidden cursor-pointer"
+                className="group glass-card overflow-hidden"
               >
-                <div className="relative aspect-video bg-black/50 overflow-hidden">
+                <div
+                  onClick={() => navigate(`/play/${item.id}?t=${Math.floor(item.position || 0)}`)}
+                  className="relative aspect-video bg-black/50 overflow-hidden cursor-pointer"
+                >
                   <img
                     src={transport.resolveMediaUrl(item.fanart || item.poster)}
                     alt={item.title}
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                    className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
                   <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
@@ -239,10 +241,22 @@ export const HomePage: React.FC = () => {
                     />
                   </div>
                 </div>
-                <div className="p-3">
-                  <div className="text-[13px] font-medium text-white line-clamp-1">
+                <div className="p-3 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/item/${item.id}`)}
+                    title="进入影片详情页"
+                    className="text-[13px] font-medium text-white hover:text-[var(--ink)] line-clamp-1 text-left flex-1 cursor-pointer transition-colors"
+                  >
                     {formatDisplayTitle(item, cardTitleFields)}
-                  </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/item/${item.id}`)}
+                    className="px-2.5 py-1 rounded-full text-[11px] bg-white/[0.08] hover:bg-white/[0.18] text-[var(--text-dim)] hover:text-white border border-[var(--stroke)] shrink-0 inline-flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <Info className="w-3 h-3" /> 详情
+                  </button>
                 </div>
               </div>
             );
@@ -314,7 +328,7 @@ export const HomePage: React.FC = () => {
                                   src={cover}
                                   alt={cat.label}
                                   loading="lazy"
-                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                                  className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
                                 />
                               ) : (
                                 <div className="w-full h-full bg-gradient-to-br from-[var(--card)] via-white/[0.04] to-black/60 flex items-center justify-center text-2xl font-bold text-white/15">
@@ -334,6 +348,16 @@ export const HomePage: React.FC = () => {
                                 <ChevronRight className="w-4 h-4 text-white/80 group-hover:translate-x-0.5 transition-transform shrink-0" />
                               </div>
                             </div>
+                            {cover ? (
+                              <div className="h-7 overflow-hidden rounded-b-2xl pointer-events-none -mt-0.5">
+                                <img
+                                  src={cover}
+                                  alt=""
+                                  aria-hidden="true"
+                                  className="w-full aspect-[16/9] object-cover object-[50%_18%] -scale-y-100 lib-reflection-mask opacity-75"
+                                />
+                              </div>
+                            ) : null}
                           </div>
                         );
                       })}
@@ -368,7 +392,7 @@ export const HomePage: React.FC = () => {
                                     src={cover}
                                     alt={g.name}
                                     loading="lazy"
-                                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                                    className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
                                   />
                                 ) : (
                                   <div className="w-full h-full bg-gradient-to-br from-[var(--soft)] via-[var(--card)] to-black/60 flex items-center justify-center text-2xl font-bold text-white/20">
@@ -387,6 +411,16 @@ export const HomePage: React.FC = () => {
                                   <ChevronRight className="w-4 h-4 text-white/80 group-hover:translate-x-0.5 transition-transform shrink-0" />
                                 </div>
                               </div>
+                              {cover ? (
+                                <div className="h-7 overflow-hidden rounded-b-2xl pointer-events-none -mt-0.5">
+                                  <img
+                                    src={cover}
+                                    alt=""
+                                    aria-hidden="true"
+                                    className="w-full aspect-[16/9] object-cover object-[50%_18%] -scale-y-100 lib-reflection-mask opacity-75"
+                                  />
+                                </div>
+                              ) : null}
                             </div>
                           );
                         })}
@@ -413,7 +447,7 @@ export const HomePage: React.FC = () => {
                               src={cover}
                               alt={displayName}
                               loading="lazy"
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                              className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
                             />
                           ) : (
                             <div className="w-full h-full bg-gradient-to-br from-[var(--card)] via-white/[0.04] to-black/60 flex items-center justify-center text-xl font-bold text-white/15">
@@ -435,7 +469,7 @@ export const HomePage: React.FC = () => {
                               src={cover}
                               alt=""
                               aria-hidden="true"
-                              className="w-full aspect-[16/9] object-cover -scale-y-100 lib-reflection-mask opacity-75"
+                              className="w-full aspect-[16/9] object-cover object-[50%_18%] -scale-y-100 lib-reflection-mask opacity-75"
                             />
                           </div>
                         ) : null}

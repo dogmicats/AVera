@@ -208,15 +208,31 @@ class SearchStatsTierService:
                     "has_poster": bool(r["poster_path"]),
                     "libs": item_libs.get(iid, set()),
                 })
-            # P1-11: Real actors primary key, gender & avatar_path map
+            # P1-11 + Alias Indexing: Real actors primary key, gender, avatar_path & aliases_json map
             actors_by_name: dict[str, dict[str, Any]] = {}
-            for ar in cconn.execute("SELECT id, canonical_name, gender, avatar_path FROM actors").fetchall():
-                actors_by_name[str(ar["canonical_name"])] = {
+            actor_aliases_index: list[tuple[str, str, str]] = []  # (raw_alias, norm_alias_low, canonical_name)
+            for ar in cconn.execute("SELECT id, canonical_name, gender, avatar_path, aliases_json FROM actors").fetchall():
+                cname = str(ar["canonical_name"])
+                try:
+                    als = [str(x).strip() for x in json.loads(ar["aliases_json"] or "[]") if str(x).strip()]
+                except Exception:
+                    als = []
+                actors_by_name[cname] = {
                     "id": int(ar["id"]),
                     "gender": str(ar["gender"] or ""),
                     "avatar_path": str(ar["avatar_path"] or ""),
+                    "aliases": als,
                 }
-        snap = {"films": films, "counts": counts_by_kind, "actors_by_name": actors_by_name}
+                for al in als:
+                    al_low = norm_query(al).lower()
+                    if al_low and al_low != norm_query(cname).lower():
+                        actor_aliases_index.append((al, al_low, cname))
+        snap = {
+            "films": films,
+            "counts": counts_by_kind,
+            "actors_by_name": actors_by_name,
+            "actor_aliases_index": actor_aliases_index,
+        }
         self._suggest_sig = sig
         self._suggest_cache = snap
         return snap
@@ -253,10 +269,19 @@ class SearchStatsTierService:
         variants: list[tuple[str, str, str]] = []
 
         with self.db.catalog_db() as cconn:
-            for r in cconn.execute("SELECT canonical_name FROM actors"):
+            for r in cconn.execute("SELECT canonical_name, aliases_json FROM actors"):
                 nm = str(r["canonical_name"]).strip()
                 if nm:
                     entries[("actor", nm)] = self._name_sig(nm)
+                    try:
+                        als = json.loads(r["aliases_json"] or "[]")
+                    except Exception:
+                        als = []
+                    for al in als:
+                        al_s = str(al or "").strip()
+                        if al_s and al_s != nm:
+                            variants.append((norm_query(al_s), "actor", nm))
+                            entries.setdefault(("actor", al_s), self._name_sig(al_s))
             for r in cconn.execute("SELECT tags_json, series FROM catalog_items"):
                 for t in json.loads(r["tags_json"] or "[]"):
                     tn = str(t).strip()
@@ -344,6 +369,21 @@ class SearchStatsTierService:
 
         snap = self._suggest_snapshot()
         actors_by_name = snap["actors_by_name"]
+        # Automatically expand actors.aliases_json (both exact match and substring fuzzy match!)
+        seen_actor_alias: set[str] = {t for _, k, t in alias_targets if k == "actor"}
+        for raw_al, al_low, cname in snap.get("actor_aliases_index") or []:
+            if al_low == q_low and cname not in seen_actor_alias:
+                alias_targets.append((raw_al, "actor", cname))
+                seen_actor_alias.add(cname)
+        if len(q_low) >= 1:
+            for raw_al, al_low, cname in snap.get("actor_aliases_index") or []:
+                if cname in seen_actor_alias:
+                    continue
+                if q_low in al_low:
+                    alias_targets.append((raw_al, "actor", cname))
+                    seen_actor_alias.add(cname)
+                    if len(seen_actor_alias) >= 16:
+                        break
         private_hidden_ids = (
             self.smart_groups.get_hidden_item_ids(scope="catalog")
             if getattr(self, "smart_groups", None) is not None

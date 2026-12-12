@@ -6,15 +6,23 @@ import { transport } from '@/adapters/transport';
 import { fetchActors } from '@/api/client';
 import { EmptyGlassState, GlassCapsule, SkeletonBlock } from '@/components/ui/GlassKit';
 
+const ACTOR_CT_TABS: Array<{ key: string; label: string }> = [
+  { key: 'jav', label: '日本影片' },
+  { key: 'western', label: '欧美' },
+  { key: 'cn', label: '国产' },
+  { key: 'all', label: '全部大类' },
+];
+
 export const ActorsPage: React.FC = () => {
   const navigate = useNavigate();
   const [q, setQ] = useState('');
-  const [gender, setGender] = useState<'all' | 'female' | 'male'>('all');
+  const [gender, setGender] = useState<'female' | 'male' | 'all'>('female');
+  const [contentType, setContentType] = useState<string>('jav');
   const [favOnly, setFavOnly] = useState(false);
 
   const { data, isLoading } = useQuery({
-    queryKey: ['actors', { q, gender, favOnly }],
-    queryFn: () => fetchActors({ q, gender, favorite: favOnly, limit: 80 }),
+    queryKey: ['actors', { q, gender, contentType, favOnly }],
+    queryFn: () => fetchActors({ q, gender, contentType, favorite: favOnly, limit: 80 }),
   });
 
   const items = data?.items ?? [];
@@ -22,7 +30,21 @@ export const ActorsPage: React.FC = () => {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <h1 className="text-2xl font-bold text-white tracking-tight">演员</h1>
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-2xl font-bold text-white tracking-tight">演员</h1>
+          <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle">
+            {ACTOR_CT_TABS.map((ct) => (
+              <GlassCapsule
+                key={ct.key}
+                size="sm"
+                active={contentType === ct.key}
+                onClick={() => setContentType(ct.key)}
+              >
+                {ct.label}
+              </GlassCapsule>
+            ))}
+          </div>
+        </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative">
@@ -34,9 +56,9 @@ export const ActorsPage: React.FC = () => {
               className="pl-9 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white placeholder:text-[var(--text-faint)] focus:outline-none focus:border-[var(--ink)] w-52"
             />
           </div>
-          {(['all', 'female', 'male'] as const).map((g) => (
+          {(['female', 'male', 'all'] as const).map((g) => (
             <GlassCapsule key={g} size="sm" active={gender === g} onClick={() => setGender(g)}>
-              {g === 'all' ? '全部' : g === 'female' ? '女优' : '男优'}
+              {g === 'female' ? '女演员' : g === 'male' ? '男演员' : '全部性别'}
             </GlassCapsule>
           ))}
           <GlassCapsule size="sm" active={favOnly} onClick={() => setFavOnly((v) => !v)}>
@@ -69,7 +91,7 @@ export const ActorsPage: React.FC = () => {
                       src={avatar}
                       alt={actor.name}
                       loading="lazy"
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                      className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500"
                     />
                   ) : (
                     <div className="w-full h-full flex items-center justify-center text-2xl font-bold text-[var(--text-faint)]">

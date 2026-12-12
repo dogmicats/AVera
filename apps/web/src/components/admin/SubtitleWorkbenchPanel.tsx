@@ -51,6 +51,7 @@ interface SubAutoTask {
 interface OwnedSubItem {
   canonical_key: string;
   filename: string;
+  display_name?: string;
   source: string;
   provider: string;
   created_at: string;
@@ -64,7 +65,15 @@ interface OnlineSubCandidate {
   lang?: string;
   lang_tag?: string;
   score: number;
+  score_kind?: string;
+  reasons?: string[];
   ref: string;
+}
+
+interface SubProviderError {
+  provider: string;
+  error: string;
+  captcha?: boolean;
 }
 
 const TASK_STATE_LABEL: Record<string, { label: string; cls: string }> = {
@@ -90,10 +99,13 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
     ck: string;
     number: string;
     loading: boolean;
+    scoring: boolean;
     items: OnlineSubCandidate[];
+    errors: SubProviderError[];
   } | null>(null);
 
   // JavZimu 验证码状态
+  const [captchaId, setCaptchaId] = useState('');
   const [captchaImg, setCaptchaImg] = useState('');
   const [captchaCode, setCaptchaCode] = useState('');
 
@@ -131,7 +143,11 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
 
   const { data: providersResp, refetch: refetchProviders } = useQuery({
     queryKey: ['v1-sub-providers'],
-    queryFn: () => transport.request<{ items?: Array<{ id?: string; provider_id?: string; name?: string; label?: string; enabled?: boolean }> }>('/api/v1/subtitles/providers'),
+    queryFn: () =>
+      transport.request<{
+        providers?: Array<{ id?: string; provider_id?: string; name?: string; label?: string; note?: string; enabled?: boolean }>;
+        items?: Array<{ id?: string; provider_id?: string; name?: string; label?: string; note?: string; enabled?: boolean }>;
+      }>('/api/v1/subtitles/providers'),
     enabled: tab === 'sources',
   });
 
@@ -149,7 +165,7 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
   const activeTasks = Number(tasksResp?.active || 0);
   const queueItems = queueResp?.items || [];
   const ownedItems = ownedResp?.items || [];
-  const providers = providersResp?.items || [];
+  const providers = providersResp?.providers || providersResp?.items || [];
 
   const allMissingSelected =
     missingItems.length > 0 && missingItems.every((it) => selectedCks.includes(it.canonical_key));
@@ -177,16 +193,42 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
   };
 
   const openSingleSearch = async (ck: string, num: string) => {
-    setSearchModal({ ck, number: num, loading: true, items: [] });
+    setSearchModal({ ck, number: num, loading: true, scoring: false, items: [], errors: [] });
     try {
-      const res = await transport.request<{ items?: OnlineSubCandidate[] }>(
+      const res = await transport.request<{ items?: OnlineSubCandidate[]; errors?: SubProviderError[] }>(
         `/api/v1/subtitles/search?canonical_key=${encodeURIComponent(ck)}&q=${encodeURIComponent(num)}`,
         { timeoutMs: 30000 },
       );
-      setSearchModal({ ck, number: num, loading: false, items: Array.isArray(res.items) ? res.items : [] });
+      const list = Array.isArray(res.items) ? res.items : [];
+      const errs = Array.isArray(res.errors) ? res.errors : [];
+      setSearchModal({ ck, number: num, loading: false, scoring: list.length > 0, items: list, errors: errs });
+      if (list.length > 0) {
+        try {
+          const scRes = await transport.request<{
+            scores?: Record<string, { score: number; score_kind?: string; reasons?: string[] }>;
+          }>('/api/v1/subtitles/score', {
+            method: 'POST',
+            body: JSON.stringify({ canonical_key: ck, items: list.slice(0, 8) }),
+            timeoutMs: 40000,
+          });
+          const scores = scRes.scores || {};
+          setSearchModal((prev) => {
+            if (!prev || prev.ck !== ck) return prev;
+            const merged = prev.items
+              .map((it) => {
+                const hit = scores[it.ref];
+                return hit ? { ...it, score: hit.score, score_kind: hit.score_kind || 'full', reasons: hit.reasons || it.reasons } : it;
+              })
+              .sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
+            return { ...prev, scoring: false, items: merged };
+          });
+        } catch {
+          setSearchModal((prev) => (prev && prev.ck === ck ? { ...prev, scoring: false } : prev));
+        }
+      }
     } catch (e) {
       pushToast(e instanceof Error ? e.message : '在线搜索字幕失败', 'danger');
-      setSearchModal({ ck, number: num, loading: false, items: [] });
+      setSearchModal({ ck, number: num, loading: false, scoring: false, items: [], errors: [] });
     }
   };
 
@@ -457,7 +499,7 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
               >
                 <div className="min-w-0 flex-1 flex flex-wrap items-center gap-2">
                   <span className="font-mono font-semibold text-[var(--ink)]">{o.canonical_key}</span>
-                  <span className="text-white/90 truncate">{o.filename}</span>
+                  <span className="text-white/90 truncate">{o.display_name || o.filename}</span>
                   <span className="px-1.5 py-0.5 rounded bg-white/[0.07] text-[10px] text-[var(--text-dim)]">
                     {o.provider || o.source || '已托管'}
                   </span>
@@ -515,7 +557,8 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                 size="sm"
                 onClick={async () => {
                   try {
-                    const r = await transport.request<{ image?: string; captcha?: string }>('/api/v1/subtitles/captcha');
+                    const r = await transport.request<{ captchaId?: string; image?: string; captcha?: string }>('/api/v1/subtitles/captcha');
+                    setCaptchaId(r.captchaId || '');
                     setCaptchaImg(r.image || r.captcha || '');
                   } catch (e) {
                     pushToast(e instanceof Error ? e.message : '获取验证码失败', 'danger');
@@ -538,14 +581,19 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                   size="sm"
                   disabled={!captchaCode.trim()}
                   onClick={async () => {
-                    await transport.request('/api/v1/subtitles/captcha', {
-                      method: 'POST',
-                      body: JSON.stringify({ code: captchaCode.trim() }),
-                    });
-                    setCaptchaCode('');
-                    setCaptchaImg('');
-                    pushToast('验证码已提交', 'accent');
-                    await Promise.all([refetchJz(), refetchProviders()]);
+                    try {
+                      const res = await transport.request<{ ok?: boolean; remaining?: number }>('/api/v1/subtitles/captcha', {
+                        method: 'POST',
+                        body: JSON.stringify({ captchaId, answer: captchaCode.trim(), code: captchaCode.trim() }),
+                      });
+                      setCaptchaCode('');
+                      setCaptchaImg('');
+                      setCaptchaId('');
+                      pushToast(res?.ok ? `验证通过（可用配额 ${res.remaining ?? 20} 次）` : '验证码校验未通过，请重试', res?.ok ? 'accent' : 'danger');
+                      await Promise.all([refetchJz(), refetchProviders()]);
+                    } catch (e) {
+                      pushToast(e instanceof Error ? e.message : '验证码提交失败', 'danger');
+                    }
                   }}
                 >
                   提交验证
@@ -570,7 +618,32 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
               <div className="text-sm font-bold text-white">在线挑选字幕 · {searchModal.number}</div>
               <GlassCapsule size="sm" onClick={() => setSearchModal(null)}>关闭</GlassCapsule>
             </div>
-            <div className="flex-1 overflow-y-auto p-5 space-y-2 text-xs">
+            <div className="flex-1 overflow-y-auto p-5 space-y-2.5 text-xs">
+              {searchModal.errors.length > 0 ? (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 space-y-1.5">
+                  {searchModal.errors.map((err, ei) => (
+                    <div key={`${err.provider}-${ei}`} className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-200">
+                      <span>
+                        <strong className="uppercase">{err.provider}</strong>：{err.error}
+                      </span>
+                      {err.captcha ? (
+                        <GlassCapsule
+                          size="sm"
+                          onClick={() => {
+                            setSearchModal(null);
+                            setTab('sources');
+                          }}
+                        >
+                          去完成验证
+                        </GlassCapsule>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              {searchModal.scoring ? (
+                <div className="text-[11px] text-[var(--ink)]">正在并发核验前 8 条字幕正文时间轴与中文占比，稍候自动刷新精准综合分…</div>
+              ) : null}
               {searchModal.loading ? (
                 <div className="py-8 text-center text-[var(--text-dim)]">正在全网检索匹配字幕…</div>
               ) : searchModal.items.length === 0 ? (
@@ -579,13 +652,29 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
                 searchModal.items.map((c, i) => (
                   <div
                     key={`${c.provider}-${c.ref}-${i}`}
-                    className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-3"
+                    className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-start justify-between gap-3"
                   >
-                    <div className="min-w-0 flex-1">
+                    <div className="min-w-0 flex-1 space-y-1">
                       <div className="text-white font-medium truncate">{c.name}</div>
-                      <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
-                        来源：{c.provider} · 语言：{c.lang_tag || c.lang || '中文'} · 匹配度：{c.score} 分
+                      <div className="text-[11px] text-[var(--text-faint)] flex flex-wrap items-center gap-2">
+                        <span>来源：{c.provider}</span>
+                        <span>· 语言：{c.lang_tag || c.lang || '中文'}</span>
+                        <span className="text-[var(--ink)] font-semibold tabular-nums">
+                          · {c.score_kind === 'full' ? '正文综合分' : '预估分'} {c.score} 分
+                        </span>
                       </div>
+                      {Array.isArray(c.reasons) && c.reasons.length > 0 ? (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {c.reasons.map((rs, ri) => (
+                            <span
+                              key={ri}
+                              className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-[var(--text-dim)]"
+                            >
+                              {rs}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
                     </div>
                     <PrimaryCta
                       size="sm"

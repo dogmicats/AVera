@@ -11851,6 +11851,26 @@
               "default": "",
               "title": "Rating"
             }
+          },
+          {
+            "name": "content_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Content Type"
+            }
+          },
+          {
+            "name": "ct",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Ct"
+            }
           }
         ],
         "responses": {
@@ -20705,6 +20725,26 @@
               "default": "",
               "title": "Rating"
             }
+          },
+          {
+            "name": "content_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Content Type"
+            }
+          },
+          {
+            "name": "ct",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Ct"
+            }
           }
         ],
         "responses": {
@@ -21085,6 +21125,158 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Compat Actor Co Api User Actors  Aid  Co Actors Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/actors/{aid}/wardrobe": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Actor Wardrobe",
+        "operationId": "compat_actor_wardrobe_api_user_actors__aid__wardrobe_get",
+        "parameters": [
+          {
+            "name": "aid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Aid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Actor Wardrobe Api User Actors  Aid  Wardrobe Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/actors/{aid}/contrast-box": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Actor Contrast Box",
+        "operationId": "compat_actor_contrast_box_api_user_actors__aid__contrast_box_get",
+        "parameters": [
+          {
+            "name": "aid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Aid"
+            }
+          },
+          {
+            "name": "count",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 12,
+              "title": "Count"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Refresh"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Actor Contrast Box Api User Actors  Aid  Contrast Box Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/actors/{aid}/sns": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Actor Sns",
+        "operationId": "compat_actor_sns_api_user_actors__aid__sns_get",
+        "parameters": [
+          {
+            "name": "aid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Aid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Actor Sns Api User Actors  Aid  Sns Get"
                 }
               }
             }
@@ -26760,13 +26952,122 @@
         }
       }
     },
-    "/api/user/radar": {
+    "/api/user/plot-tags": {
       "get": {
         "tags": [
           "compat-legacy"
         ],
-        "summary": "Compat Ai Radar",
-        "operationId": "compat_ai_radar_api_user_radar_get",
+        "summary": "Compat Plot Tags Alias",
+        "operationId": "compat_plot_tags_alias_api_user_plot_tags_get",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 80,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Plot Tags Alias Api User Plot Tags Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/plot-tags/{tag_key}/media": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Plot Tag Media",
+        "operationId": "compat_plot_tag_media_api_user_plot_tags__tag_key__media_get",
+        "parameters": [
+          {
+            "name": "tag_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Tag Key"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 40,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Plot Tag Media Api User Plot Tags  Tag Key  Media Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/visual-channels": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Visual Channels List",
+        "operationId": "compat_visual_channels_list_api_user_visual_channels_get",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -26775,7 +27076,252 @@
                 "schema": {
                   "additionalProperties": true,
                   "type": "object",
+                  "title": "Response Compat Visual Channels List Api User Visual Channels Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Visual Channels Create",
+        "operationId": "compat_visual_channels_create_api_user_visual_channels_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Compat Visual Channels Create Api User Visual Channels Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/visual-channels/{channel_id}/stills": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Visual Channel Stills",
+        "operationId": "compat_visual_channel_stills_api_user_visual_channels__channel_id__stills_get",
+        "parameters": [
+          {
+            "name": "channel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Channel Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 36,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Visual Channel Stills Api User Visual Channels  Channel Id  Stills Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/stills/similar": {
+      "post": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Stills Similar",
+        "operationId": "compat_stills_similar_api_user_stills_similar_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Compat Stills Similar Api User Stills Similar Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/radar": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Ai Radar",
+        "operationId": "compat_ai_radar_api_user_radar_get",
+        "parameters": [
+          {
+            "name": "tab",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Tab"
+            }
+          },
+          {
+            "name": "actor_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Actor Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
                   "title": "Response Compat Ai Radar Api User Radar Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/radar/sync": {
+      "post": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Radar Sync",
+        "operationId": "compat_radar_sync_api_user_radar_sync_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Compat Radar Sync Api User Radar Sync Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/radar/state": {
+      "post": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Radar State Alias",
+        "operationId": "compat_radar_state_alias_api_user_radar_state_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Compat Radar State Alias Api User Radar State Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/radar/follow": {
+      "post": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Radar Follow",
+        "operationId": "compat_radar_follow_api_user_radar_follow_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Compat Radar Follow Api User Radar Follow Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/user/radar/item-state": {
+      "post": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Radar Item State",
+        "operationId": "compat_radar_item_state_api_user_radar_item_state_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Compat Radar Item State Api User Radar Item State Post"
                 }
               }
             }

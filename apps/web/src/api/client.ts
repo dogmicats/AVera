@@ -98,6 +98,9 @@ export async function fetchHome(fresh = false): Promise<HomeData> {
     items: (Array.isArray(r.items) ? r.items : []) as MediaItem[],
   }));
   const libraries = (Array.isArray(raw.libraries) ? raw.libraries : []) as HomeData['libraries'];
+  const contentCategories = (
+    Array.isArray(raw.content_categories) ? raw.content_categories : []
+  ) as HomeData['content_categories'];
   return {
     hero,
     continue: cont,
@@ -105,6 +108,7 @@ export async function fetchHome(fresh = false): Promise<HomeData> {
     banners,
     rows,
     libraries,
+    content_categories: contentCategories,
     generated_at: String(raw.generated_at || ''),
     home_date: typeof raw.home_date === 'string' ? raw.home_date : undefined,
   };
@@ -504,19 +508,96 @@ export async function fetchSubtitles(itemId: number): Promise<SubtitleItem[]> {
   return merged.map((s) => ({ ...s, label: s.label || s.name || s.id }));
 }
 
-export async function searchOnlineSubtitles(itemId: number, q = ''): Promise<SubtitleSearchResult[]> {
+export async function searchOnlineSubtitlesWithMeta(
+  itemId: number,
+  q = '',
+): Promise<{
+  items: SubtitleSearchResult[];
+  errors: Array<{ provider: string; error: string; captcha?: boolean }>;
+  providers: string[];
+}> {
   if (demo()) {
-    return [
-      { provider: 'subtitlecat', name: `${q || 'AMN-301'}.zh-CN.srt`, lang: 'zh', score: 96, ref: 'demo1' },
-      { provider: 'javzimu', name: `${q || 'AMN-301'} [中文字幕精校].ass`, lang: 'zh', score: 92, ref: 'demo2' },
-    ];
+    return {
+      items: [
+        {
+          provider: 'subtitlecat',
+          name: `${q || 'AMN-301'}.zh-CN.srt`,
+          lang: 'zh',
+          score: 96,
+          score_kind: 'full',
+          reasons: ['番号匹配', '中文字幕', '贯穿全片（9/10 时间段有字幕）'],
+          ref: 'demo1',
+        },
+        {
+          provider: 'javzimu',
+          name: `${q || 'AMN-301'} [中文字幕精校].ass`,
+          lang: 'zh',
+          score: 92,
+          score_kind: 'full',
+          reasons: ['番号匹配', '中文字幕', '解码正常'],
+          ref: 'demo2',
+        },
+      ],
+      errors: [],
+      providers: ['xunlei', 'javzimu', 'avsubtitles'],
+    };
   }
   const sp = new URLSearchParams({ item_id: String(itemId) });
   if (q.trim()) sp.set('q', q.trim());
-  const res = await transport.request<{ items?: SubtitleSearchResult[] }>(`/api/user/subtitles/search?${sp.toString()}`, {
+  const res = await transport.request<{
+    items?: SubtitleSearchResult[];
+    errors?: Array<{ provider: string; error: string; captcha?: boolean }>;
+    providers?: string[];
+  }>(`/api/user/subtitles/search?${sp.toString()}`, {
     timeoutMs: 30000,
   });
-  return Array.isArray(res.items) ? res.items : [];
+  return {
+    items: Array.isArray(res.items) ? res.items : [],
+    errors: Array.isArray(res.errors) ? res.errors : [],
+    providers: Array.isArray(res.providers) ? res.providers : [],
+  };
+}
+
+export async function searchOnlineSubtitles(itemId: number, q = ''): Promise<SubtitleSearchResult[]> {
+  const res = await searchOnlineSubtitlesWithMeta(itemId, q);
+  return res.items;
+}
+
+export async function scoreOnlineSubtitles(
+  itemId: number,
+  items: SubtitleSearchResult[],
+): Promise<
+  Record<
+    string,
+    {
+      score: number;
+      meta?: number;
+      content?: number;
+      score_kind?: string;
+      reasons?: string[];
+      detail?: Record<string, unknown>;
+    }
+  >
+> {
+  if (demo() || items.length === 0) return {};
+  const res = await transport.request<{
+    scores?: Record<
+      string,
+      {
+        score: number;
+        meta?: number;
+        content?: number;
+        score_kind?: string;
+        reasons?: string[];
+        detail?: Record<string, unknown>;
+      }
+    >;
+  }>('/api/user/subtitles/score', {
+    method: 'POST',
+    body: JSON.stringify({ item_id: itemId, items: items.slice(0, 8) }),
+    timeoutMs: 40000,
+  });
+  return res.scores || {};
 }
 
 export async function saveOnlineSubtitle(itemId: number, sub: SubtitleSearchResult): Promise<void> {
@@ -564,6 +645,7 @@ export async function fetchActors(params: {
   gender?: string;
   favorite?: boolean;
   sort?: string;
+  contentType?: string;
   limit?: number;
   offset?: number;
 }): Promise<{ items: ActorItem[]; total: number }> {
@@ -581,6 +663,7 @@ export async function fetchActors(params: {
   sp.set('offset', String(params.offset ?? 0));
   if (params.q?.trim()) sp.set('q', params.q.trim());
   if (params.gender && params.gender !== 'all') sp.set('gender', params.gender);
+  if (params.contentType && params.contentType !== 'all') sp.set('content_type', params.contentType);
   if (params.favorite) sp.set('favorite', '1');
   if (params.sort) sp.set('sort', params.sort);
   const res = await transport.request<{ items?: ActorItem[]; total?: number }>(`/api/user/actors?${sp.toString()}`);

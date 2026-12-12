@@ -453,6 +453,7 @@ export interface ActorDetail extends ActorItem {
   measurements?: string;
   debut?: string;
   stills?: string[];
+  radar_followed?: boolean;
   sns?: Array<{ platform: string; label?: string; url: string; handle?: string }>;
 }
 
@@ -740,8 +741,14 @@ export interface SubtitleSearchResult {
   provider: string;
   name: string;
   lang?: string;
+  lang_tag?: string;
   score?: number;
+  meta?: number;
   meta_score?: number;
+  content?: number;
+  score_kind?: 'meta' | 'full' | 'error' | string;
+  reasons?: string[];
+  detail?: Record<string, unknown>;
   ref: string;
   size?: number;
 }

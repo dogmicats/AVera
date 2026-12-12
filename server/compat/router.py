@@ -241,9 +241,12 @@ def build_compat_router() -> APIRouter:
                 l_marks = _marks_map_for_ids(cconn, [int(r["id"]) for r in l_items])
                 l_cards = [_item_card(r, ctx, marks=l_marks.get(int(r["id"]), [])) for r in l_items]
                 lib_rows.append({
+                    "id": str(lib["id"]),
+                    "kind": "library",
                     "library_id": lib["id"],
                     "library_key": lib["key"],
                     "name": lib["name"],
+                    "title": lib["name"],
                     "count": lib["count"],
                     "items": l_cards,
                 })

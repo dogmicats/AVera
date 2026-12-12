@@ -254,9 +254,22 @@ class UnifiedQueryBuilder:
                         vcfg = {}
                     virtual_libs.append((str(lr["library_key"]), vcfg))
 
-            actor_rows = cconn.execute("SELECT id, canonical_name, gender, birthday FROM actors").fetchall()
+            actor_rows = cconn.execute("SELECT id, canonical_name, gender, birthday, aliases_json FROM actors").fetchall()
             actor_by_id = {int(r["id"]): dict(r) for r in actor_rows}
             actor_by_name = {str(r["canonical_name"]): dict(r) for r in actor_rows}
+            actor_alias_pairs: list[tuple[str, str]] = []
+            for r in actor_rows:
+                cname = str(r["canonical_name"] or "").strip()
+                if not cname:
+                    continue
+                try:
+                    als = json.loads(r["aliases_json"] or "[]")
+                except Exception:
+                    als = []
+                for al in als:
+                    als_s = str(al or "").strip()
+                    if als_s and als_s.lower() != cname.lower():
+                        actor_alias_pairs.append((norm_query(als_s).lower(), cname))
 
             src_info: dict[int, dict[str, Any]] = {}
             for s in cconn.execute(
@@ -332,6 +345,7 @@ class UnifiedQueryBuilder:
             "lib_item_counts": lib_item_counts,
             "actor_by_id": actor_by_id,
             "actor_by_name": actor_by_name,
+            "actor_alias_pairs": actor_alias_pairs,
             "src_info": src_info,
             "item_actor_ids": item_actor_ids,
             "rows": rows,
@@ -573,7 +587,21 @@ class UnifiedQueryBuilder:
 
     def _expand_token_targets(self, tok: str, user_id: int = 1) -> list[str]:
         targets: list[str] = []
-        tok_low = tok.lower()
+        tok_low = norm_query(tok).lower()
+        if not tok_low:
+            return targets
+        # 1. Exact + fuzzy match against catalog.db actors.aliases_json (e.g. "蕾" -> "つぼみ", "tsubomi" -> "つぼみ")
+        snap = self._catalog_snapshot()
+        alias_pairs: list[tuple[str, str]] = snap.get("actor_alias_pairs") or []
+        for al_low, cname in alias_pairs:
+            if al_low == tok_low and cname not in targets:
+                targets.append(cname)
+        if len(targets) < 6:
+            for al_low, cname in alias_pairs:
+                if (tok_low in al_low or (len(al_low) >= 2 and al_low in tok_low)) and cname not in targets:
+                    targets.append(cname)
+                    if len(targets) >= 6:
+                        break
         with self.db.user_db() as uconn:
             for r in uconn.execute(
                 "SELECT target FROM search_alias WHERE user_id = ? AND LOWER(alias) = ?",
@@ -596,7 +624,7 @@ class UnifiedQueryBuilder:
                 ):
                     if r["name"] not in targets:
                         targets.append(str(r["name"]))
-        return targets[:6]
+        return targets[:8]
 
     # ------------------------------------------------------------------
     # Unified Browse / Catalog / CastFinder Query Executor

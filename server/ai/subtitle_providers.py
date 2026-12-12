@@ -106,7 +106,7 @@ def decode_candidate_ref(provider: str, token: str, *, require_sig: bool = False
 
 
 def match_confidence(number: str, title: str, cand: dict[str, Any]) -> tuple[int, list[str]]:
-    """Inherited legacy metadata confidence score (0..100)."""
+    """Inherited legacy metadata confidence score (0..100) with explicit human-readable reasons."""
     score = 0
     reasons: list[str] = []
     num = _norm_alnum(number)
@@ -116,24 +116,26 @@ def match_confidence(number: str, title: str, cand: dict[str, Any]) -> tuple[int
 
     if num and num in cnorm:
         score += 60
-        reasons.append("番号精确命中(+60)")
+        reasons.append(f"番号匹配 {number}")
     elif len(num) >= 6 and tnorm and num[:5] in cnorm:
         score += 40
-        reasons.append("番号前缀命中(+40)")
+        reasons.append("番号前缀近似")
 
     lblob = f"{cand.get('lang', '')} {cname}".lower()
     if any(t in lblob for t in _CN_TAGS):
         score += 30
-        reasons.append("中文字幕(+30)")
+        reasons.append("中文字幕")
     elif any(t in lblob for t in _FOREIGN_TAGS):
         score += 8
-        reasons.append("外语字幕(+8)")
+        reasons.append("外语字幕")
+    else:
+        reasons.append("语言未标注")
 
     if tnorm and cnorm:
         ratio = difflib.SequenceMatcher(None, tnorm[:80], cnorm[:80]).ratio()
         if ratio >= 0.5:
             score += 10
-            reasons.append("标题高相似(+10)")
+            reasons.append(f"文件名相似 {int(ratio * 100)}%")
     return min(100, score), reasons
 
 
@@ -174,8 +176,9 @@ def content_score(
     reasons: list[str] = []
     n_cues = len(cues)
 
-    # 1. 10-segment coverage
+    # 1. 10-segment coverage & consecutive empty run detection (1:1 legacy parity)
     seg_hits = 0
+    seg_empty_run = 0
     if film_sec > 0 and n_cues > 0:
         buckets = [False] * 10
         for c in cues:
@@ -186,36 +189,41 @@ def content_score(
             for bi in range(b0, b1 + 1):
                 buckets[bi] = True
         seg_hits = sum(1 for x in buckets if x)
+        run = best_run = 0
+        for x in buckets:
+            run = 0 if x else run + 1
+            best_run = max(best_run, run)
+        seg_empty_run = best_run
         seg_ratio = seg_hits / 10.0
         if seg_ratio >= 0.8:
             score += 40
-            reasons.append(f"时间轴覆盖 {seg_hits}/10(+40)")
+            reasons.append(f"贯穿全片（{seg_hits}/10 时间段有字幕）")
         elif seg_ratio >= 0.6:
             score += 32
-            reasons.append(f"时间轴覆盖 {seg_hits}/10(+32)")
+            reasons.append(f"覆盖较广（{seg_hits}/10 时间段）")
         elif seg_ratio >= 0.4:
             score += 22
-            reasons.append(f"时间轴覆盖 {seg_hits}/10(+22)")
+            reasons.append(f"覆盖约半片（{seg_hits}/10 时间段）")
         elif seg_ratio >= 0.2:
             score += 10
-            reasons.append(f"时间轴覆盖 {seg_hits}/10(+10)")
+            reasons.append(f"覆盖偏少（{seg_hits}/10 时间段）")
         else:
             score -= 3
-            reasons.append(f"时间轴覆盖稀疏 {seg_hits}/10(-3)")
+            reasons.append("字幕只集中在少数片段")
         if site_duration > 0:
             diff = abs(site_duration - film_sec) / film_sec
             if diff <= 0.05:
                 score += 6
-                reasons.append("片长吻合(+6)")
+                reasons.append("站点片长与本地一致")
             elif diff > 0.25:
                 score -= 8
-                reasons.append("片长偏差较大(-8)")
+                reasons.append("站点片长与本地不符")
     elif n_cues > 0:
         score += 20
-        reasons.append("有效时间轴(+20)")
+        reasons.append("缺片长数据，未按时长判分")
     else:
         score -= 10
-        reasons.append("无有效对白(-10)")
+        reasons.append("解析不出字幕条目")
 
     # 2. Language-appropriate dialogue density (`_jp_ratio` for jpn original timelines, `_cn_ratio` otherwise)
     is_jp_track = (lang_tag or "").strip().lower() == "jpn"
@@ -224,61 +232,77 @@ def content_score(
         cue_lang = (jp_cues / float(n_cues)) if n_cues > 0 else 0.0
         if cue_lang >= 0.80:
             score += 25
-            reasons.append("日文原轴对白高占比(+25)")
+            reasons.append(f"日文原轴对白完整（{int(cue_lang * 100)}%）")
         elif cue_lang >= 0.60:
             score += 20
-            reasons.append("日文原轴对白占比良好(+20)")
+            reasons.append(f"日文原轴为主（{int(cue_lang * 100)}%）")
         elif cue_lang >= 0.40:
             score += 12
-            reasons.append("部分日文对白(+12)")
+            reasons.append(f"部分日文对白（{int(cue_lang * 100)}%）")
         elif cue_lang >= 0.15:
             score += 6
-            reasons.append("少量日文对白(+6)")
+            reasons.append(f"少量日文对白（{int(cue_lang * 100)}%）")
+        else:
+            reasons.append("绝大多数条目非日文")
         cue_cn = cue_lang
     else:
         cn_cues = sum(1 for c in cues if _cn_ratio(getattr(c, "text", "")) >= 0.15)
         cue_cn = (cn_cues / float(n_cues)) if n_cues > 0 else 0.0
         if cue_cn >= 0.80:
             score += 25
-            reasons.append("中文对白高占比(+25)")
+            reasons.append(f"几乎每条都是中文（{int(cue_cn * 100)}% 条含中文）")
         elif cue_cn >= 0.60:
             score += 20
-            reasons.append("中文对白占比良好(+20)")
+            reasons.append(f"中文为主（{int(cue_cn * 100)}% 条含中文）")
         elif cue_cn >= 0.40:
             score += 12
-            reasons.append("部分中文对白(+12)")
+            reasons.append(f"约四成条目含中文（{int(cue_cn * 100)}%）")
         elif cue_cn >= 0.15:
             score += 6
-            reasons.append("少量中文对白(+6)")
+            reasons.append(f"少量中文条目（{int(cue_cn * 100)}%）")
+        else:
+            reasons.append("绝大多数条目无中文")
 
     # 3. Cue density
     if n_cues > 0:
         per_min = n_cues / max(1.0, film_sec / 60.0) if film_sec > 0 else 5.0
         if per_min >= 2.0 or film_sec <= 0:
             score += 20
+            reasons.append(f"字幕条目充足（{n_cues} 条）")
         elif per_min >= 0.5:
             score += 16
+            reasons.append(f"条目偏少（{n_cues} 条）")
         else:
             score += 12
+            reasons.append(f"条目稀少（{n_cues} 条）")
     else:
         score -= 10
 
     # 4. Decode health
     if decode_quality >= 0.5:
         score += 15
+        reasons.append("解码正常")
     elif decode_quality >= 0.0:
         score += 10
     elif decode_quality >= -0.3:
         score += 4
+        reasons.append("解码质量偏低")
     else:
         score -= 10
-        reasons.append("疑似乱码(-10)")
+        reasons.append("疑似乱码")
+
+    # 5. Severe gap cap (legacy parity: >= 3 consecutive empty segments = 30% missing)
+    if film_sec > 0 and seg_empty_run >= 3:
+        if score > 45:
+            score = 45
+        reasons.append(f"连续 {seg_empty_run} 个时间段无字幕，判为缺漏字幕")
 
     clamped = max(0, min(100, score))
     return {
         "content": clamped,
         "cues": n_cues,
         "seg_hits": seg_hits,
+        "seg_empty_run": seg_empty_run,
         "cn_cue_ratio": round(cue_cn, 3),
         "reasons": reasons,
     }
@@ -384,7 +408,7 @@ class SubtitleProvider(ABC):
         if self._transport is not None:
             kw["transport"] = self._transport
         elif self.proxy_router is not None:
-            _ch, px = self.proxy_router.resolve(url, channel="scraper_default")
+            _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
             kw["trust_env"] = False
             if px:
                 kw["proxy"] = px
@@ -471,6 +495,7 @@ class JavzimuSubtitleProvider(SubtitleProvider):
             "verified_at": "",
             "last_error": "",
         }
+        self._last_captcha_id: str = ""
 
     def status(self) -> dict[str, Any]:
         need = (not self.state["verified"]) or int(self.state["remaining"] or 0) <= 0
@@ -486,14 +511,20 @@ class JavzimuSubtitleProvider(SubtitleProvider):
             resp = client.get(url, headers={"Referer": "https://javzimu.com/"})
             resp.raise_for_status()
             data = resp.json()
-        return {"captchaId": str(data.get("captchaId") or ""), "image": str(data.get("image") or "")}
+        cid = str(data.get("captchaId") or "")
+        self._last_captcha_id = cid
+        return {"captchaId": cid, "image": str(data.get("image") or "")}
 
     def verify_captcha(self, captcha_id: str, answer: str) -> dict[str, Any]:
+        cid = (captcha_id or self._last_captcha_id or "").strip()
+        ans = (answer or "").strip()
+        if not cid or not ans:
+            raise ValueError("验证码编号或输入内容不能为空，请重新获取验证码后再提交")
         url = "https://javzimu.com/api/captcha/verify"
         with self._client(url, timeout=SEARCH_TIMEOUT) as client:
             resp = client.post(
                 url,
-                json={"captchaId": captcha_id, "answer": answer},
+                json={"captchaId": cid, "answer": ans},
                 headers={"Referer": "https://javzimu.com/", "Origin": "https://javzimu.com"},
             )
             resp.raise_for_status()
@@ -505,6 +536,9 @@ class JavzimuSubtitleProvider(SubtitleProvider):
         else:
             self.state.update({"verified": False, "remaining": 0, "last_error": "验证码校验未通过"})
         return {"ok": ok, "remaining": rem}
+
+    def submit_captcha(self, code: str, captcha_id: str = "") -> dict[str, Any]:
+        return self.verify_captcha(captcha_id or self._last_captcha_id, code)
 
     def search(self, query: str) -> list[SubtitleCandidate]:
         url = f"https://javzimu.com/api/search?name={quote(query)}"
@@ -641,14 +675,19 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
         out: list[SubtitleCandidate] = []
         urls = [
             f"{self.BASE_URL}/search?q={quote(q)}",
+            f"{self.BASE_URL}/?s={quote(q)}",
             f"{self.BASE_URL}/{quote(q.lower())}",
         ]
+        saw_ok = False
+        last_err = ""
         for u in urls:
             try:
                 with self._client(u, timeout=SEARCH_TIMEOUT) as client:
                     resp = client.get(u, headers={"Referer": f"{self.BASE_URL}/"})
                 if resp.status_code != 200:
+                    last_err = f"HTTP {resp.status_code}"
                     continue
+                saw_ok = True
                 ctype = str(resp.headers.get("content-type") or "").lower()
                 if "json" in ctype:
                     data = resp.json()
@@ -681,8 +720,11 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
                     out.extend(self._extract_links_from_html(resp.text, q))
                 if out:
                     break
-            except Exception:
+            except Exception as exc:
+                last_err = str(exc)[:140]
                 continue
+        if not out and not saw_ok and last_err:
+            raise RuntimeError(f"avsubtitles.com 连接受阻（{last_err}），可在「系统与安全 → 代理通道」配置刮削代理")
         return out
 
     def download(self, ref_payload: dict[str, Any]) -> bytes:
@@ -719,8 +761,15 @@ class SubtitleProviderRegistry:
     def all(self) -> list[SubtitleProvider]:
         return list(self._providers.values())
 
-    def describe(self) -> list[dict[str, str]]:
+    def describe(self) -> list[dict[str, Any]]:
         return [
-            {"id": p.provider_id, "name": p.display_name, "note": p.note}
+            {
+                "id": p.provider_id,
+                "provider_id": p.provider_id,
+                "name": p.display_name,
+                "label": p.display_name,
+                "note": p.note,
+                "enabled": True,
+            }
             for p in self._providers.values()
         ]

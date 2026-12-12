@@ -171,7 +171,10 @@ export const PosterCard: React.FC<PosterCardProps> = ({
             src={displaySrc}
             alt={item.title || item.number}
             loading="lazy"
-            className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
+            className={[
+              'w-full h-full object-cover transition-transform duration-500 group-hover:scale-[1.03]',
+              variant === 'landscape' ? 'object-[50%_18%]' : 'object-top',
+            ].join(' ')}
           />
         ) : (
           <div className="w-full h-full flex items-center justify-center text-xs text-[var(--text-faint)]">

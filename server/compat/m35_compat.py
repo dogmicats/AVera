@@ -9,6 +9,7 @@ Security invariants enforced:
 
 from __future__ import annotations
 
+import json as _json
 import mimetypes
 import re
 from pathlib import Path
@@ -24,6 +25,7 @@ from server.auth import AuthPrincipal
 from server.config import VERSION
 from server.context import AppContext
 from server.db.connection import utc_now_iso
+from server.domains.discovery import stable_facet_id
 from server.domains.query_builder import BadFilterError
 from server.media.cloud_guard import is_library_cloud_mount
 from server.media.streaming import direct_play_response
@@ -470,7 +472,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             }
         raw_pages = list(res.get("pages") or [])
         norm_pages: list[dict[str, Any]] = []
-        story_title = ""
+        story_title = str(res.get("story_title") or "")
+        epigraph = str(res.get("epigraph") or "")
         for pos, raw_pg in enumerate(raw_pages, 1):
             pg = dict(raw_pg)
             p_idx = int(pg.get("idx") or pg.get("page") or pos)
@@ -478,10 +481,15 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             e_ms = int(pg.get("end_ms") or (s_ms + 60000))
             if not story_title and pg.get("_story_title"):
                 story_title = str(pg.get("_story_title"))
-            # Rewrite any stale legacy item IDs in thumb/frames to current AVera cid
-            t0 = s_ms + max(0, (e_ms - s_ms) // 6)
-            t1 = s_ms + max(0, (e_ms - s_ms) // 2)
-            t2 = s_ms + max(0, (e_ms - s_ms) * 5 // 6)
+            if not epigraph and (pg.get("_epigraph") or pg.get("epigraph")):
+                epigraph = str(pg.get("_epigraph") or pg.get("epigraph"))
+            ftimes = pg.get("frame_times")
+            if isinstance(ftimes, list) and len(ftimes) >= 3:
+                t0, t1, t2 = int(ftimes[0]), int(ftimes[1]), int(ftimes[2])
+            else:
+                t0 = s_ms + max(0, (e_ms - s_ms) // 6)
+                t1 = s_ms + max(0, (e_ms - s_ms) // 2)
+                t2 = s_ms + max(0, (e_ms - s_ms) * 5 // 6)
             pg["idx"] = p_idx
             pg["start_ms"] = s_ms
             pg["end_ms"] = e_ms
@@ -500,6 +508,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             "canonical_key": ck,
             "style": str(res.get("style") or style),
             "title": story_title,
+            "story_title": story_title,
+            "epigraph": epigraph,
+            "word_count": int(res.get("word_count") or 0),
+            "novelized": bool(res.get("novelized", True)),
+            "available_styles": list(res.get("available_styles") or []),
             "cached": bool(res.get("cached", False)),
             "pages": norm_pages,
             "updated_at": str(res.get("updated_at") or ""),
@@ -689,11 +702,13 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     def compat_actors(
         offset: int = 0, limit: int = 30, sort_by: str = "", sort: str = "", order: str = "desc",
         search: str = "", q: str = "", gender: str = "", favorite: bool = False, rating: str = "",
+        content_type: str = "", ct: str = "",
         principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.discovery.list_actors(
             offset=offset, limit=limit, sort_by=(sort_by or sort or "count"), order=order, search=(search or q),
-            gender=gender, favorite=favorite, rating=rating, user_id=principal.user_id, sign_fn=_sign_fn(ctx),
+            gender=gender, favorite=favorite, rating=rating, content_type=(content_type or ct),
+            user_id=principal.user_id, sign_fn=_sign_fn(ctx),
         )
 
     @router.get("/actors/lookup")
@@ -732,6 +747,77 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/actors/{aid}/co-actors")
     def compat_actor_co(aid: int, limit: int = 24, offset: int = 0, search: str = "", gender: str = "", _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         return ctx.discovery.get_actor_co_actors(aid, limit=limit, offset=offset, search=search, gender=gender)
+
+    @router.get("/actors/{aid}/wardrobe")
+    def compat_actor_wardrobe(aid: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        nm = ctx.discovery._resolve_actor_name_by_id(aid)
+        if not nm:
+            return {"ok": True, "items": [], "wardrobe": []}
+        uni = ctx.vision.actor_universe(nm)
+        items = [
+            {
+                "name": str(w.get("label") or w.get("name") or ""),
+                "label": str(w.get("label") or w.get("name") or ""),
+                "count": int(w.get("count") or 0),
+                "items": w.get("items") or [],
+            }
+            for w in (uni.get("wardrobe") or [])
+        ]
+        return {"ok": True, "items": items, "wardrobe": items}
+
+    @router.get("/actors/{aid}/contrast-box")
+    def compat_actor_contrast_box(
+        aid: int,
+        count: int = 12,
+        refresh: int = 0,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        nm = ctx.discovery._resolve_actor_name_by_id(aid)
+        if not nm:
+            return {"ok": True, "pairs": [], "items": []}
+        res = ctx.vision.build_contrast_blindbox(limit=max(1, min(24, count)), actor=nm, refresh=bool(refresh))
+        pairs = []
+        for idx, it in enumerate(res.get("items") or [], 1):
+            front_obj = it.get("front") if isinstance(it.get("front"), dict) else {}
+            back_obj = it.get("back") if isinstance(it.get("back"), dict) else {}
+            pairs.append({
+                "id": f"{aid}-{it.get('id')}-{idx}",
+                "metadata_id": int(it.get("id") or 0),
+                "number": str(it.get("number") or ""),
+                "title": str(it.get("title") or ""),
+                "front": str(front_obj.get("url") or ""),
+                "back": str(back_obj.get("url") or ""),
+                "front_kind": str(front_obj.get("kind") or "sfw_photo"),
+                "aspect_ratio": float(it.get("aspect_ratio") or 1.5),
+            })
+        return {"ok": True, "pairs": pairs, "items": pairs, "total": len(pairs)}
+
+    @router.get("/actors/{aid}/sns")
+    def compat_actor_sns(aid: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        with ctx.db.catalog_db() as cconn:
+            row = cconn.execute("SELECT canonical_name, bio_json FROM actors WHERE id = ?", (aid,)).fetchone()
+        if not row:
+            return {"ok": True, "items": [], "sns": []}
+        try:
+            bio = _json.loads(row["bio_json"] or "{}")
+        except Exception:
+            bio = {}
+        sns_items: list[dict[str, str]] = []
+        raw_sns = bio.get("sns")
+        if isinstance(raw_sns, list):
+            for entry in raw_sns:
+                if isinstance(entry, dict) and entry.get("url"):
+                    sns_items.append({
+                        "platform": str(entry.get("platform") or "web"),
+                        "label": str(entry.get("label") or entry.get("platform") or "主页"),
+                        "url": str(entry["url"]),
+                    })
+        for key, label in (("twitter", "X / Twitter"), ("x", "X / Twitter"), ("instagram", "Instagram"), ("wiki", "Wiki"), ("homepage", "官网")):
+            u = str(bio.get(key) or "").strip()
+            if u.startswith(("http://", "https://")) and not any(x["url"] == u for x in sns_items):
+                sns_items.append({"platform": key, "label": label, "url": u})
+        return {"ok": True, "items": sns_items, "sns": sns_items}
 
     @router.get("/actors/{aid}/gallery")
     def compat_actor_gallery(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1804,6 +1890,161 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     def compat_ai_plot_tags(limit: int = 80, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         return ctx.subtitles.list_plot_tags_summary(limit=limit)
 
+    @router.get("/plot-tags")
+    def compat_plot_tags_alias(q: str = "", limit: int = 80, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        res = ctx.subtitles.list_plot_tags_summary(limit=limit)
+        items = list(res.get("items") or [])
+        ql = q.strip().lower()
+        if ql:
+            items = [x for x in items if ql in str(x.get("tag") or "").lower()]
+        norm = [
+            {
+                "id": stable_facet_id("plot_tag", str(x.get("tag") or "")),
+                "name": str(x.get("tag") or ""),
+                "tag": str(x.get("tag") or ""),
+                "count": int(x.get("film_count") or x.get("scene_count") or 0),
+                "scene_count": int(x.get("scene_count") or 0),
+                "film_count": int(x.get("film_count") or 0),
+                "status": str(x.get("status") or "seed"),
+            }
+            for x in items
+        ]
+        return {"ok": True, "items": norm, "total": len(norm)}
+
+    @router.get("/plot-tags/{tag_key}/media")
+    def compat_plot_tag_media(tag_key: str, limit: int = 40, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        want = tag_key.strip()
+        if want.isdigit():
+            fid = int(want)
+            for t in (ctx.subtitles.list_plot_tags_summary(limit=200).get("items") or []):
+                tname = str(t.get("tag") or "")
+                if stable_facet_id("plot_tag", tname) == fid:
+                    want = tname
+                    break
+        return ctx.subtitles.list_plot_tag_scenes(want, limit=limit, sign_fn=_sign_fn(ctx))
+
+    @router.get("/visual-channels")
+    def compat_visual_channels_list(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return {"ok": True, "items": ctx.vision.list_visual_channels()}
+
+    @router.post("/visual-channels")
+    async def compat_visual_channels_create(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.vision.create_visual_channel(
+            name=str((body or {}).get("name") or "").strip(),
+            query_text=str((body or {}).get("query_text") or (body or {}).get("query") or "").strip(),
+            seed_still_urls=list((body or {}).get("seed_still_urls") or []),
+        )
+
+    @router.get("/visual-channels/{channel_id}/stills")
+    def compat_visual_channel_stills(channel_id: str, limit: int = 36, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.vision.query_visual_channel(channel_id, limit=limit)
+
+    @router.post("/stills/similar")
+    async def compat_stills_similar(request: Request, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.vision.search_similar_stills(
+            still_url=str((body or {}).get("still_url") or (body or {}).get("url") or "").strip(),
+            query_text=str((body or {}).get("query") or (body or {}).get("q") or "").strip(),
+            limit=int((body or {}).get("limit") or 24),
+        )
+
     @router.get("/radar")
-    def compat_ai_radar(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.search_curate.get_radar_feed(user_id=principal.user_id)
+    def compat_ai_radar(
+        tab: str = "",
+        actor_id: int = 0,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        res = ctx.search_curate.get_radar_feed(user_id=principal.user_id)
+        followed_names = list(res.get("followed_actors") or [])
+        follows_objs: list[dict[str, Any]] = []
+        if followed_names:
+            with ctx.db.catalog_db() as cconn:
+                for nm in followed_names:
+                    ar = cconn.execute("SELECT id, avatar_path FROM actors WHERE canonical_name = ?", (nm,)).fetchone()
+                    follows_objs.append({
+                        "actor_id": int(ar["id"]) if ar else 0,
+                        "name": nm,
+                        "avatar": ctx.discovery._pub_url(str(ar["avatar_path"] or "")) if ar else "",
+                    })
+        items = list(res.get("items") or [])
+        if actor_id > 0:
+            anm = ctx.discovery._resolve_actor_name_by_id(actor_id)
+            if anm:
+                items = [x for x in items if str(x.get("actor_key") or "") == anm]
+        noise_items = [x for x in items if bool(x.get("is_noise"))]
+        return {
+            **res,
+            "items": items,
+            "follows": follows_objs,
+            "noise_items": noise_items,
+        }
+
+    @router.post("/radar/sync")
+    def compat_radar_sync(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.search_curate.poll_radar_subscriptions(user_id=principal.user_id)
+
+    @router.post("/radar/state")
+    async def compat_radar_state_alias(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        num = str((body or {}).get("number") or "").strip()
+        st = str((body or {}).get("state") or "new").strip().lower()
+        if not num:
+            raise HTTPException(status_code=422, detail="number 必填")
+        return ctx.search_curate.set_radar_state(num, st, user_id=principal.user_id)
+
+    @router.post("/radar/follow")
+    async def compat_radar_follow(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        aid = int((body or {}).get("actor_id") or 0)
+        actor_key = str((body or {}).get("actor_key") or (body or {}).get("name") or "").strip()
+        if not actor_key and aid > 0:
+            actor_key = ctx.discovery._resolve_actor_name_by_id(aid)
+        if not actor_key:
+            raise HTTPException(status_code=422, detail="缺少 actor_id 或演员名称")
+        action = str((body or {}).get("action") or "").strip().lower()
+        want_follow = action != "remove" if action else bool((body or {}).get("follow", True))
+        if want_follow:
+            ctx.search_curate.follow_actor(actor_key, user_id=principal.user_id)
+            try:
+                ctx.search_curate.upsert_radar_subscription(
+                    kind="actor",
+                    target_name=actor_key,
+                    enabled=True,
+                    user_id=principal.user_id,
+                )
+            except Exception:
+                pass
+            return {"ok": True, "followed": True, "actor": actor_key}
+        ctx.search_curate.unfollow_actor(actor_key, user_id=principal.user_id)
+        try:
+            with ctx.db.user_db() as uconn:
+                uconn.execute(
+                    "DELETE FROM radar_subscriptions WHERE user_id = ? AND kind = 'actor' AND target_name = ?",
+                    (principal.user_id, actor_key),
+                )
+        except Exception:
+            pass
+        return {"ok": True, "followed": False, "actor": actor_key}
+
+    @router.post("/radar/item-state")
+    async def compat_radar_item_state(
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        num = str((body or {}).get("number") or "").strip()
+        st = str((body or {}).get("state") or "new").strip().lower()
+        if not num:
+            raise HTTPException(status_code=422, detail="number 必填")
+        return ctx.search_curate.set_radar_state(num, st, user_id=principal.user_id)

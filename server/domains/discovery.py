@@ -23,6 +23,7 @@ from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.text_norm import norm_query
 from server.domains.query_builder import UnifiedQueryBuilder, _age_at_release, _best_score_of, _parse_str_csv
+from server.media.classifier import catalog_content_type, content_type_filter
 from server.providers.base import compute_marks
 
 # Match Python str.strip() including non-ASCII whitespace.
@@ -310,12 +311,15 @@ class DiscoveryDomainService:
                 "id": fid,
                 "name": nm,
                 "count": int(b["count"]),
+                "favorite": is_fav,
+                "is_favorite": is_fav,
                 "isFavorite": is_fav,
                 "myRating": my_rating,
                 "posters": b["posters"],
                 "posterItems": b["posterItems"],
                 "topTags": top_tags,
                 "prefixes": [p for p, _ in b["prefix_counter"].most_common(3)],
+                "last_release": b["lastRelease"],
                 "lastRelease": b["lastRelease"],
                 "lastIngest": b["lastIngest"],
                 "isHidden": is_hidden,
@@ -822,23 +826,36 @@ class DiscoveryDomainService:
         gender: str = "",
         favorite: bool = False,
         rating: str = "",
+        content_type: str = "",
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         lim = max(1, min(int(limit or 30), 200))
         off = max(0, int(offset or 0))
+        ct_allowed = content_type_filter(content_type)
         with self.db.catalog_db() as cconn:
             actors = [dict(r) for r in cconn.execute("SELECT * FROM actors").fetchall()]
-            counts = {
-                int(r["actor_id"]): int(r["n"])
-                for r in cconn.execute("SELECT actor_id, COUNT(*) AS n FROM item_actors GROUP BY actor_id")
-            }
+            if ct_allowed:
+                counts: dict[int, int] = {}
+                for r in cconn.execute(
+                    "SELECT ia.actor_id, ci.content_type FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id"
+                ):
+                    if catalog_content_type(r["content_type"]) in ct_allowed:
+                        aid_i = int(r["actor_id"])
+                        counts[aid_i] = counts.get(aid_i, 0) + 1
+            else:
+                counts = {
+                    int(r["actor_id"]): int(r["n"])
+                    for r in cconn.execute("SELECT actor_id, COUNT(*) AS n FROM item_actors GROUP BY actor_id")
+                }
             sample_items: dict[int, list[tuple[int, str]]] = {}
             if favorite:
                 for r in cconn.execute(
-                    "SELECT ia.actor_id, ci.id, ci.poster_path FROM item_actors ia "
+                    "SELECT ia.actor_id, ci.id, ci.poster_path, ci.content_type FROM item_actors ia "
                     "JOIN catalog_items ci ON ci.id = ia.item_id WHERE (ci.poster_path != '' OR ci.fanart_path != '') ORDER BY ci.release_date DESC"
                 ):
+                    if ct_allowed and catalog_content_type(r["content_type"]) not in ct_allowed:
+                        continue
                     slot = sample_items.setdefault(int(r["actor_id"]), [])
                     if len(slot) < 4:
                         slot.append((int(r["id"]), str(r["poster_path"])))
@@ -868,6 +885,8 @@ class DiscoveryDomainService:
 
         for a in actors:
             aid = int(a["id"])
+            if ct_allowed and counts.get(aid, 0) <= 0:
+                continue
             nm = str(a["canonical_name"])
             bio = json.loads(a["bio_json"] or "{}")
             aliases = json.loads(a["aliases_json"] or "[]")
@@ -903,6 +922,8 @@ class DiscoveryDomainService:
                 "hip": int(bio.get("hip") or 0),
                 "cup": str(bio.get("cup") or ""),
                 "avatar": avatar,
+                "aliases": aliases,
+                "favorite": is_fav,
                 "isFavorite": is_fav,
                 "myRating": my_r,
                 "updated_at": str(a["updated_at"] or ""),
@@ -919,8 +940,10 @@ class DiscoveryDomainService:
             out.sort(key=lambda x: x["name"].lower(), reverse=rev)
         elif sort_by == "my_rating":
             out.sort(key=lambda x: (x["myRating"], x["count"]), reverse=rev)
-        elif sort_by in ("birthday", "height", "bust", "waist", "hip", "cup", "updated_at"):
-            out.sort(key=lambda x: (x.get(sort_by) or "", x["count"]), reverse=rev)
+        elif sort_by in ("height", "bust", "waist", "hip"):
+            out.sort(key=lambda x: (int(x.get(sort_by) or 0), x["count"]), reverse=rev)
+        elif sort_by in ("birthday", "cup", "updated_at"):
+            out.sort(key=lambda x: (str(x.get(sort_by) or ""), x["count"]), reverse=rev)
         else:
             out.sort(key=lambda x: (x["count"], x["name"]), reverse=rev)
 
@@ -972,6 +995,26 @@ class DiscoveryDomainService:
                 "SELECT stars FROM facet_rating WHERE user_id = ? AND kind = 'actor' AND facet_key IN (?, ?)",
                 (user_id, nm, str(actor_id)),
             ).fetchone()
+            radar_followed = bool(
+                uconn.execute(
+                    "SELECT 1 FROM radar_follows WHERE user_id = ? AND actor_key IN (?, ?)",
+                    (user_id, nm, str(actor_id)),
+                ).fetchone()
+            )
+            if not radar_followed:
+                try:
+                    radar_followed = bool(
+                        uconn.execute(
+                            "SELECT 1 FROM radar_subscriptions WHERE user_id = ? AND kind = 'actor' AND target_name = ? AND enabled = 1",
+                            (user_id, nm),
+                        ).fetchone()
+                    )
+                except Exception:
+                    radar_followed = False
+        bust_v = int(bio.get("bust") or 0)
+        waist_v = int(bio.get("waist") or 0)
+        hip_v = int(bio.get("hip") or 0)
+        measurements = f"B{bust_v}-W{waist_v}-H{hip_v}" if (bust_v or waist_v or hip_v) else ""
         return {
             "id": actor_id,
             "name": nm,
@@ -980,9 +1023,10 @@ class DiscoveryDomainService:
             "birthday": str(row["birthday"] or ""),
             "birthplace": str(bio.get("birthplace") or ""),
             "height": int(bio.get("height") or 0),
-            "bust": int(bio.get("bust") or 0),
-            "waist": int(bio.get("waist") or 0),
-            "hip": int(bio.get("hip") or 0),
+            "bust": bust_v,
+            "waist": waist_v,
+            "hip": hip_v,
+            "measurements": measurements,
             "cup": str(bio.get("cup") or ""),
             "overview": str(bio.get("overview") or ""),
             "tagline": str(bio.get("tagline") or ""),
@@ -990,7 +1034,9 @@ class DiscoveryDomainService:
             "avatar": avatars[0] if avatars else "",
             "avatars": avatars,
             "updated_at": str(row["updated_at"] or ""),
+            "favorite": is_fav,
             "isFavorite": is_fav,
+            "radar_followed": radar_followed,
             "myRating": int(r_row["stars"]) if r_row else 0,
         }
 
@@ -1141,6 +1187,7 @@ class DiscoveryDomainService:
                 "gender": str(r["gender"] or "female").lower(),
                 "avatar": self._pub_url(str(r["avatar_path"] or "")),
                 "shared": int(r["shared"]),
+                "count": int(r["shared"]),
             })
         return {"items": filtered[off : off + lim], "total": len(filtered), "offset": off, "limit": lim}
 
@@ -1890,7 +1937,48 @@ class DiscoveryDomainService:
 
         with_fanart = [r for r in filtered if r.get("fanart_path")]
         chosen = (with_fanart if with_fanart else filtered)[:limit]
-        return [self._row_to_simple_card(r, sign_fn=sign_fn) for r in chosen]
+        chosen_ids = [int(r["id"]) for r in chosen]
+        chosen_cks = [str(r["canonical_key"]) for r in chosen]
+        marks_by_id: dict[int, list[str]] = {}
+        if chosen_ids:
+            with self.db.catalog_db() as cconn:
+                ph = ",".join("?" * len(chosen_ids))
+                by_iid: dict[int, list[dict[str, Any]]] = {}
+                for s in cconn.execute(
+                    f"SELECT item_id, file_path, version_tags_json, has_external_sub, media_info_json "
+                    f"FROM catalog_sources WHERE item_id IN ({ph})",
+                    tuple(chosen_ids),
+                ):
+                    by_iid.setdefault(int(s["item_id"]), []).append(dict(s))
+                for iid_k, srcs_k in by_iid.items():
+                    marks_by_id[iid_k] = compute_marks(srcs_k)
+        chap_cks: set[str] = set()
+        story_cks: set[str] = set()
+        if chosen_cks:
+            with self.db.user_db() as uconn:
+                ph = ",".join("?" * len(chosen_cks))
+                chap_cks = {
+                    str(r[0])
+                    for r in uconn.execute(
+                        f"SELECT DISTINCT canonical_key FROM media_chapters WHERE status = 'ok' AND canonical_key IN ({ph})",
+                        tuple(chosen_cks),
+                    )
+                }
+                story_cks = {
+                    str(r[0])
+                    for r in uconn.execute(
+                        f"SELECT DISTINCT canonical_key FROM story_scripts WHERE canonical_key IN ({ph})",
+                        tuple(chosen_cks),
+                    )
+                }
+        out_cards = []
+        for r in chosen:
+            card = self._row_to_simple_card(r, sign_fn=sign_fn)
+            card["marks"] = marks_by_id.get(int(r["id"]), [])
+            card["has_chapters"] = str(r["canonical_key"]) in chap_cks
+            card["has_story"] = str(r["canonical_key"]) in story_cks
+            out_cards.append(card)
+        return out_cards
 
     def _row_to_simple_card(
         self,
