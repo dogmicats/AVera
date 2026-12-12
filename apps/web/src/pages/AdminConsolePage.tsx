@@ -174,7 +174,9 @@ export const AdminConsolePage: React.FC = () => {
           onOpenMigration={() => setMigrationDrawerOpen(true)}
         />
       ) : null}
-      {tab === 'library' ? <LibraryAndCleanupTab /> : null}
+      {tab === 'library' ? (
+        <LibraryAndCleanupTab onOpenMigration={() => setMigrationDrawerOpen(true)} />
+      ) : null}
       {tab === 'ai' ? <AiAndSubtitlesTab /> : null}
       {tab === 'system' ? <SystemAndSecurityTab /> : null}
 

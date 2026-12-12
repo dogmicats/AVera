@@ -81,10 +81,21 @@ export const MinePage: React.FC = () => {
 
   const [tab, setTab] = useState<MineTab>(() => (searchParams.get('tab') as MineTab) || 'favorites');
   React.useEffect(() => {
-    const qTab = searchParams.get('tab') as MineTab | null;
-    if (qTab && qTab !== tab) setTab(qTab);
-  }, [searchParams]);
-  const [favSub, setFavSub] = useState<FavSubTab>('movies');
+    const qTab = (searchParams.get('tab') as MineTab | null) || 'favorites';
+    if (qTab !== tab) setTab(qTab);
+  }, [searchParams, tab]);
+  const rawFavSub = searchParams.get('sub') as FavSubTab | null;
+  const favSub: FavSubTab =
+    rawFavSub && (['movies', 'stills', 'actors', 'tag', 'series', 'director'] as const).includes(rawFavSub)
+      ? rawFavSub
+      : 'movies';
+  const setFavSub = (nextSub: FavSubTab) => {
+    const next = new URLSearchParams(searchParams);
+    next.set('tab', 'favorites');
+    if (nextSub === 'movies') next.delete('sub');
+    else next.set('sub', nextSub);
+    setSearchParams(next);
+  };
   const [likedShorts, setLikedShorts] = useState<LikedShortRecord[]>(() => {
     try {
       const raw = JSON.parse(localStorage.getItem(LIKED_SHORTS_META_KEY) || '[]');

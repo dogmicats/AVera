@@ -3,9 +3,23 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 21:14
+## [0.3.5-m3.5.1] - 2026-12-12 21:55
 
-> 影响前序版本：① 洗版扫描（`GET /api/v1/quality/redundant`）现在严格按分集/场景标识（`scene_1..5`、`part_1..N`、`ep1..N`、`CD1..2`、`第N集`）隔离不同片段，并过滤无实盘文件的幽灵 `0 B` 源，彻底消除误将多集正片或唯一实盘 FC2 视频判为可删旧版的风险；② 洗版页内新增透明回收站管理（人话解释「暂存未删 / 清空才释放空间」，新增单条彻底删除与「清空回收站释放空间」）；③ 媒体库与创作者墙持久化记住排序、升降序与布局偏好；④ 「国产自拍/网黄」人物墙新增「未归属散片/孤片」独立卡片与一键归入已有网黄；⑤ 「欧美」频道彻底拆分为「全部影片 / 按演员 / 按厂牌」三独立视角；⑥ LLM 模型配置更新最新 Gemini 默认列表，新增 `POST /api/v1/ai/llm/models` 实时拉取最新模型列表并在「测试连通」后自动回填下拉框；同步按 `4204baf` 精简首页分组引导文案。
+> 影响前序版本：① 「片源配置」（管理工作台 → 片库与清理）由多步建库表单反转为按大类平铺卡片（`日本影片（JAV / FC2）` / `网黄与自拍` / `欧美影片` / `里番 / 漫剧` / `其他 / 混合` + 插件大类），直接通过挂载目录浏览下拉一键添加文件夹，单文件夹本地/网盘、只读、整理写回、扫描间隔与移除收进点击胶囊后展开的次级配置卡片；② 全站清除长文案引导与工程括号词，统一使用「分组」，片库顶部按真实库存自动排好常用分组胶囊，筛选栏末尾「保存为分组」弹窗收敛为名称、`显示在首页`、`设为私密` 3 项 + 实时命中数；③ 洗版扫描新增尾号裸分集保护（`FC2PPV-3292343-1/-2/-3` 等不再互相洗版），新增 `POST /api/v1/quality/recycle-batch` 批量移入回收站、按条件筛选导出待删清单与洗版分页多选工具栏；④ 视觉指纹查重卡片补齐时长、文件大小、匹配依据、全 4 帧时间点与动态「推荐保留」高亮；⑤ 片库目录折叠按钮在仅剩 1 项时不冗余折叠，折叠时改为「还有 +N 个」消除总数误导；⑥ 全站子视图状态（网黄/未归属散片/查重/欧美演员与厂牌/发现视觉频道与剧情标签/我的收藏子页）同步入 URL 参数，解决从详情页返回多退一级的问题。
+
+### Upgraded & Fixed (按大类反转片源配置 + 极简分组体验 + 洗版尾号分集保护与批量操作 + 视觉查重证据 + 全站返回状态同步)
+- **按大类归口添加文件夹（4204baf）(`apps/web/src/components/admin/CategorySourceConfigPanel.tsx`, `server/api/v1/router.py`)**:
+  - 新增 `CategorySourceConfigPanel`：顶部仅留「只需把文件夹添加到对应大类，其余全部自动完成」，平铺 5 大内置大类及插件扩展大类，接入 `/api/v1/libraries/browse-mounts` 浏览下拉一键勾选添加；点击已添加胶囊展开次级配置卡片（`PUT /api/v1/libraries/{key}` 新增 `writeback_enabled` 支持，兼容只读/网盘/扫描间隔/安全移除）；底部轻入口收纳 `接入 Emby / Jellyfin` 与 `从旧版 Amane / Jvedio 搬家`。
+- **极简「分组」体验与目录展开文案修正 (`apps/web/src/pages/LibraryPage.tsx`, `apps/web/src/pages/HomePage.tsx`)**:
+  - 移除首页长文案分组引导卡与「物理媒体库（按文件夹）」工程括号词；片库顶部自动排好大类 + `未看 4K` / `最近入库` + 已保存分组 + `+ 新建`；筛选条末尾「保存为分组」弹窗仅留名称、`显示在首页`、`设为私密` 3 项 + `POST /api/v1/groups/preview` 实时命中数；目录总数 `<= 9` 直接全显，超过时显示「还有 +N 个」。
+- **洗版尾号分集保护、同级重复识别与批量清理 (`server/scraper/quality.py`, `server/api/v1/m2_router.py`, `apps/web/src/components/admin/ScraperQualityOrganizerPanels.tsx`)**:
+  - 新增 `_assign_sibling_trailing_parts()` 保护同前缀 `-1/-2/-3` / `_1/_2` / `-A/-B` 分集，同时保留 Windows 重复副本 `foo (1).mp4` 与同级重复破解版（`wash_reason = duplicate_same_tier`）检出；
+  - 新增 `POST /api/v1/quality/recycle-batch` 与带筛选参数的 `GET /api/v1/quality/redundant/export`；前端洗版区新增 5 档分类筛选、目录过滤、搜索、20 组/页分页、多选批量移入回收站与按筛选/已选导出清单。
+- **视觉查重说服力证据与全站返回状态同步 (`server/media/vhash.py`, `apps/web/src/components/media/CreatorWallView.tsx`, `apps/web/src/pages/{LibraryPage,DiscoverPage,MinePage,FacetsPage}.tsx`)**:
+  - `list_candidates()` 新增 `preview_timestamps`、`duration_diff_sec`、`watermark_penalty` 与 `evidence_summary`；查重卡片展示全部 4 帧带时间戳、时长、大小、匹配原因，并按 `recommended_keep` 动态高亮推荐保留按钮；
+  - 将 `creator` / `unassigned` / `dedup` / `view` / `ch` / `tag` / `sub` / `kind` 全量同步到 URL `searchParams`，彻底解决点击影片详情返回后多退一级的问题；同步导出 `packages/api-schema/openapi-v1.json`（529 路径）并补齐回归单测 `tests/test_wave123_backend.py`。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-12 21:14)
 
 ### Fixed & Upgraded (洗版安全防误删 + 回收站人话清空 + 排序持久化 + 未归属散片 + 欧美演员/厂牌拆分 + LLM 实时拉取最新模型)
 - **洗版引擎安全加固与回收站清空 (`server/scraper/quality.py`, `server/api/v1/m2_router.py`, `apps/web/src/components/admin/ScraperQualityOrganizerPanels.tsx`)**:

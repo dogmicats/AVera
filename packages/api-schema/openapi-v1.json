@@ -6405,12 +6405,56 @@
         ],
         "summary": "Quality Redundant Export",
         "operationId": "quality_redundant_export_api_v1_quality_redundant_export_get",
+        "parameters": [
+          {
+            "name": "source_ids",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Optional comma-separated source_ids filter",
+              "default": "",
+              "title": "Source Ids"
+            },
+            "description": "Optional comma-separated source_ids filter"
+          },
+          {
+            "name": "library_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Library Key"
+            }
+          },
+          {
+            "name": "wash_reason",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Wash Reason"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -6443,6 +6487,49 @@
                   "additionalProperties": true,
                   "type": "object",
                   "title": "Response Quality Recycle Api V1 Quality Recycle Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/quality/recycle-batch": {
+      "post": {
+        "tags": [
+          "v1-m2-scraper"
+        ],
+        "summary": "Quality Recycle Batch",
+        "operationId": "quality_recycle_batch_api_v1_quality_recycle_batch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecycleBatchPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Quality Recycle Batch Api V1 Quality Recycle Batch Post"
                 }
               }
             }
@@ -27869,6 +27956,17 @@
             ],
             "title": "Read Only"
           },
+          "writeback_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Writeback Enabled"
+          },
           "auto_scan_interval_sec": {
             "anyOf": [
               {
@@ -28964,6 +29062,34 @@
           "score"
         ],
         "title": "RatingPayload"
+      },
+      "RecycleBatchPayload": {
+        "properties": {
+          "source_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Source Ids"
+          },
+          "confirmed": {
+            "type": "boolean",
+            "title": "Confirmed",
+            "default": false
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": "quality_upgrade"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source_ids"
+        ],
+        "title": "RecycleBatchPayload"
       },
       "RecyclePayload": {
         "properties": {

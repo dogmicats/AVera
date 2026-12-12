@@ -1,8 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Download,
   FolderSync,
   Globe,
   HardDrive,
@@ -10,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -18,9 +22,9 @@ import {
 } from 'lucide-react';
 import { formatBytes } from '@/adapters/player';
 import {
+  buildQualityExportUrl,
   createAffixRule,
   createPathMapping,
-  createV1Library,
   deleteAffixRule,
   deletePathMapping,
   executeOrganizer,
@@ -39,6 +43,7 @@ import {
   markTriageNonStandard,
   previewOrganizer,
   purgeRecycleBinV1,
+  recycleRedundantBatch,
   recycleRedundantSource,
   resetScraperSource,
   restoreRecycledFile,
@@ -46,23 +51,15 @@ import {
   runManualScrape,
   saveOrganizerPolicy,
   saveProxies,
-  scanV1Library,
   testProxyChannel,
   updateIngestPipelineConfig,
   updateLanDiscoveryConfig,
   type IngestPipelineConfig,
 } from '@/api/averaV1';
+import { CategorySourceConfigPanel } from '@/components/admin/CategorySourceConfigPanel';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
 import { EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
-
-const PROVIDER_LABELS: Record<string, string> = {
-  local: '本地只读目录',
-  strm: '网盘虚拟库',
-  emby: 'Emby 桥接',
-  jellyfin: 'Jellyfin 桥接',
-  legacy_amane: '旧版片库',
-};
 
 export const AdvancedFold: React.FC<{
   title: string;
@@ -104,7 +101,7 @@ export const AdvancedFold: React.FC<{
  * 3. 本地文件整理（默认折叠安全说明 + 人话干跑结果条 + 一键整批撤销，零原始 JSON 堆砌）
  * 4. 底部折叠专家区：桌面 SMB 路径映射 / 文件名清洗规则 / 异常分诊
  * ========================================================================= */
-export const LibraryAndCleanupTab: React.FC = () => {
+export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = ({ onOpenMigration }) => {
   const { pushToast } = useApp();
   const { data: libs = [], refetch: refetchLibs } = useQuery({ queryKey: ['v1-libs'], queryFn: fetchV1Libraries });
   const { data: redundant, refetch: refetchRed } = useQuery({ queryKey: ['v1-quality-red'], queryFn: fetchQualityRedundant });
@@ -115,13 +112,13 @@ export const LibraryAndCleanupTab: React.FC = () => {
   const { data: affixes = [], refetch: refetchAffix } = useQuery({ queryKey: ['v1-affixes'], queryFn: fetchAffixRules });
   const { data: inbox, refetch: refetchInbox } = useQuery({ queryKey: ['v1-triage-inbox'], queryFn: () => fetchTriageInbox('open') });
 
-  const [addLibOpen, setAddLibOpen] = useState(false);
-  const [libKey, setLibKey] = useState('');
-  const [libName, setLibName] = useState('');
-  const [libProvider, setLibProvider] = useState('local');
-  const [libRoot, setLibRoot] = useState('');
-  const [libCloud, setLibCloud] = useState(false);
-  const [scanningKey, setScanningKey] = useState('');
+  // 洗版批量筛选、分页与多选状态
+  const [washTab, setWashTab] = useState<'all' | 'duplicate_same_tier' | 'quality_upgrade' | 'local_writable' | 'cloud_ro'>('all');
+  const [washLibFilter, setWashLibFilter] = useState('');
+  const [washQuery, setWashQuery] = useState('');
+  const [washPage, setWashPage] = useState(1);
+  const [selectedSourceIds, setSelectedSourceIds] = useState<number[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
 
   const [orgLib, setOrgLib] = useState('');
   const [orgBusy, setOrgBusy] = useState(false);
@@ -144,130 +141,139 @@ export const LibraryAndCleanupTab: React.FC = () => {
     if (!orgLib && libs.length > 0) setOrgLib(libs[0].library_key);
   }, [libs, orgLib]);
 
-  const groups = Array.isArray(redundant?.groups) ? redundant.groups : [];
+  const groups = useMemo(() => (Array.isArray(redundant?.groups) ? redundant.groups : []), [redundant]);
   const binItems = Array.isArray(bin?.items) ? bin.items : [];
   const inboxItems = Array.isArray(inbox?.items) ? inbox.items : [];
 
+  const washLibOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const g of groups) {
+      for (const r of g.redundant || []) {
+        if (r.library_key) map.set(r.library_key, r.library_name || r.library_key);
+      }
+    }
+    return Array.from(map.entries());
+  }, [groups]);
+
+  const filteredGroups = useMemo(() => {
+    const qLow = washQuery.trim().toLowerCase();
+    return groups.filter((g) => {
+      if (washTab === 'duplicate_same_tier' && g.wash_reason !== 'duplicate_same_tier') return false;
+      if (washTab === 'quality_upgrade' && g.wash_reason !== 'quality_upgrade') return false;
+      if (washTab === 'local_writable' && !g.can_recycle_direct) return false;
+      if (washTab === 'cloud_ro' && !g.has_readonly_or_cloud) return false;
+      if (washLibFilter && !(g.redundant || []).some((r) => r.library_key === washLibFilter)) return false;
+      if (qLow) {
+        const hay = `${g.canonical_key} ${g.number || ''} ${g.title || ''} ${(g.redundant || []).map((r) => r.file_path).join(' ')}`.toLowerCase();
+        if (!hay.includes(qLow)) return false;
+      }
+      return true;
+    });
+  }, [groups, washTab, washLibFilter, washQuery]);
+
+  const WASH_PAGE_SIZE = 20;
+  const totalWashPages = Math.max(1, Math.ceil(filteredGroups.length / WASH_PAGE_SIZE));
+  const safeWashPage = Math.min(washPage, totalWashPages);
+  const pageGroups = filteredGroups.slice((safeWashPage - 1) * WASH_PAGE_SIZE, safeWashPage * WASH_PAGE_SIZE);
+
+  useEffect(() => {
+    setWashPage(1);
+  }, [washTab, washLibFilter, washQuery]);
+
+  const selectedSet = useMemo(() => new Set(selectedSourceIds), [selectedSourceIds]);
+  const sourceSizeById = useMemo(() => {
+    const m = new Map<number, number>();
+    for (const g of groups) {
+      for (const r of g.redundant || []) m.set(r.source_id, Number(r.file_size || 0));
+    }
+    return m;
+  }, [groups]);
+  const selectedBytes = useMemo(
+    () => selectedSourceIds.reduce((sum, id) => sum + (sourceSizeById.get(id) || 0), 0),
+    [selectedSourceIds, sourceSizeById],
+  );
+  const toggleSourceId = (sid: number) =>
+    setSelectedSourceIds((prev) => (prev.includes(sid) ? prev.filter((x) => x !== sid) : [...prev, sid]));
+  const pageSourceIds = pageGroups.flatMap((g) => (g.redundant || []).map((r) => r.source_id));
+  const allPageSelected = pageSourceIds.length > 0 && pageSourceIds.every((id) => selectedSet.has(id));
+  const toggleSelectPage = () => {
+    if (allPageSelected) {
+      const pSet = new Set(pageSourceIds);
+      setSelectedSourceIds((prev) => prev.filter((id) => !pSet.has(id)));
+    } else {
+      setSelectedSourceIds((prev) => Array.from(new Set([...prev, ...pageSourceIds])));
+    }
+  };
+  const selectFilteredTop100 = () => {
+    const ids = filteredGroups
+      .flatMap((g) => (g.redundant || []).map((r) => r.source_id))
+      .slice(0, 100);
+    setSelectedSourceIds(ids);
+  };
+  const handleBatchRecycle = async () => {
+    if (selectedSourceIds.length === 0 || batchBusy) return;
+    if (
+      !window.confirm(
+        `确认将已勾选的 ${selectedSourceIds.length} 个旧版文件（约 ${formatBytes(selectedBytes)}）批量移入同卷安全回收站？\n网盘或只读目录会自动跳过保护，移入回收站的文件随时可还原。`,
+      )
+    ) {
+      return;
+    }
+    setBatchBusy(true);
+    try {
+      const res = await recycleRedundantBatch(selectedSourceIds);
+      const parts: string[] = [];
+      if (res.recycled_count > 0) parts.push(`已移入回收站 ${res.recycled_count} 个（${res.freed_gb} GB）`);
+      if (res.read_only_count > 0) parts.push(`${res.read_only_count} 个位于只读盘已跳过，可导出清单处理`);
+      if (res.error_count > 0) parts.push(`${res.error_count} 个失败`);
+      pushToast(parts.join(' · ') || '批量处理完成', res.recycled_count > 0 ? 'accent' : 'info');
+      setSelectedSourceIds([]);
+      await refetchRed();
+      await refetchBin();
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '批量移入失败', 'danger');
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      {/* 1. 我的片库源 */}
-      <section className="glass-card p-6 space-y-4">
-        <SectionHeader
-          title="我的片库源"
-          badge={`${libs.length} 个`}
-          subtitle="原片默认只读保护；网盘目录自动开启零风控防探针"
-          action={
-            <PrimaryCta size="sm" onClick={() => setAddLibOpen((v) => !v)}>
-              {addLibOpen ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
-              {addLibOpen ? '收起表单' : '接入新片库'}
-            </PrimaryCta>
-          }
-        />
+      {/* 1. 按大类归口添加文件夹（4204baf 反转极简配置） */}
+      <CategorySourceConfigPanel
+        libs={libs}
+        refetchLibs={refetchLibs}
+        onOpenMigration={onOpenMigration}
+      />
 
-        {addLibOpen ? (
-          <div className="p-4 rounded-2xl bg-white/[0.04] border border-[var(--stroke-hi)] space-y-3 text-xs">
-            <div className="flex flex-wrap gap-1.5">
-              {(['local', 'strm', 'emby', 'jellyfin'] as const).map((pv) => (
-                <GlassCapsule key={pv} size="sm" active={libProvider === pv} onClick={() => setLibProvider(pv)}>
-                  {PROVIDER_LABELS[pv]}
-                </GlassCapsule>
-              ))}
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-              <input value={libName} onChange={(e) => setLibName(e.target.value)} placeholder="片库名称（如：本地 4K 主库）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-              <input value={libKey} onChange={(e) => setLibKey(e.target.value)} placeholder="英文标识（如：local_4k）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-              <input value={libRoot} onChange={(e) => setLibRoot(e.target.value)} placeholder="目录路径或服务地址（如 /media）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="inline-flex items-center gap-2 text-[var(--text-dim)] cursor-pointer">
-                <input type="checkbox" checked={libCloud || libProvider === 'strm'} onChange={(e) => setLibCloud(e.target.checked)} className="accent-[var(--accent)]" />
-                网盘挂载防风控模式（CloudDrive2 / Rclone / 115）
-              </label>
-              <PrimaryCta
-                size="sm"
-                disabled={!libKey.trim() || !libName.trim() || !libRoot.trim()}
-                onClick={async () => {
-                  try {
-                    await createV1Library({
-                      library_key: libKey.trim(),
-                      name: libName.trim(),
-                      provider: libProvider,
-                      root_path: libRoot.trim(),
-                      read_only: true,
-                      is_cloud_mount: libCloud || libProvider === 'strm',
-                    });
-                    setLibKey('');
-                    setLibName('');
-                    setLibRoot('');
-                    setAddLibOpen(false);
-                    pushToast('新片库已接入', 'accent');
-                    await refetchLibs();
-                  } catch (e) {
-                    pushToast(e instanceof Error ? e.message : '接入失败', 'danger');
-                  }
-                }}
-              >
-                确认接入
-              </PrimaryCta>
-            </div>
-          </div>
-        ) : null}
-
-        {libs.length === 0 ? (
-          <EmptyGlassState title="还没有接入媒体库" desc="点击右上角「接入新片库」，或在总览页使用旧版 Amane 三步搬家向导" />
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {libs.map((l) => (
-              <div key={l.library_key} className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-bold text-white truncate">{l.name}</span>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] bg-[var(--soft)] text-[var(--ink)]">
-                      {PROVIDER_LABELS[l.provider] || l.provider}
-                    </span>
-                    {l.read_only ? (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-300">只读保护</span>
-                    ) : null}
-                    {l.is_cloud_mount ? (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] bg-sky-500/15 text-sky-300">网盘防风控</span>
-                    ) : null}
-                  </div>
-                  <div className="text-[11px] text-[var(--text-faint)] truncate mt-1">{l.root_path}</div>
-                </div>
-                <GlassCapsule
-                  size="sm"
-                  disabled={scanningKey === l.library_key}
-                  onClick={async () => {
-                    setScanningKey(l.library_key);
-                    try {
-                      const r = await scanV1Library(l.library_key);
-                      pushToast(`「${l.name}」扫描完成：识别 ${String(r.scanned ?? 0)} 个文件`, 'accent');
-                      await refetchLibs();
-                    } catch (e) {
-                      pushToast(e instanceof Error ? e.message : '扫描失败', 'danger');
-                    } finally {
-                      setScanningKey('');
-                    }
-                  }}
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${scanningKey === l.library_key ? 'animate-spin' : ''}`} /> 扫描
-                </GlassCapsule>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* 2. 智能洗版与同卷安全回收站（保留最优版 vs 冗余旧版） */}
+      {/* 2. 智能洗版与同卷安全回收站（分组筛选 + 批量多选 + 导出清单） */}
       <section className="glass-card p-6 space-y-4">
         <SectionHeader
           title="智能洗版清理"
           badge={groups.length > 0 ? `${groups.length} 组 · 可腾出 ${(redundant?.reclaimable_gb ?? 0).toFixed(2)} GB` : '片库清爽'}
-          subtitle="移入回收站不会立刻删文件，而是暂存在同硬盘内随时可还原；确认无误后在下方清空回收站才会真正释放空间。"
+          subtitle="移入回收站暂存在同硬盘随时可还原；确认无误后清空回收站才真正释放空间。"
           action={
-            <GlassCapsule size="sm" onClick={() => { void refetchRed(); void refetchBin(); }}>
-              <RefreshCw className="w-3.5 h-3.5" /> 重新扫描
-            </GlassCapsule>
+            <div className="flex flex-wrap items-center gap-2">
+              {groups.length > 0 ? (
+                <a
+                  href={buildQualityExportUrl({
+                    sourceIds: selectedSourceIds.length > 0 ? selectedSourceIds : undefined,
+                    libraryKey: washLibFilter || undefined,
+                    washReason:
+                      washTab === 'duplicate_same_tier' || washTab === 'quality_upgrade' ? washTab : undefined,
+                  })}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs bg-white/[0.06] border border-[var(--stroke)] text-white hover:border-[var(--ink)] transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5 text-[var(--ink)]" />
+                  {selectedSourceIds.length > 0 ? `导出已选 (${selectedSourceIds.length})` : '导出待删清单'}
+                </a>
+              ) : null}
+              <GlassCapsule size="sm" onClick={() => { void refetchRed(); void refetchBin(); }}>
+                <RefreshCw className="w-3.5 h-3.5" /> 重新扫描
+              </GlassCapsule>
+            </div>
           }
         />
 
@@ -277,84 +283,236 @@ export const LibraryAndCleanupTab: React.FC = () => {
             <span>当前片库没有重复低配版本，无需洗版清理。</span>
           </div>
         ) : (
-          <div className="space-y-3">
-            {groups.map((g) => (
-              <div key={g.canonical_key} className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="px-2.5 py-0.5 rounded-full font-bold bg-[var(--soft)] text-[var(--ink)] tabular-nums shrink-0">
-                      {g.number || g.canonical_key}
-                    </span>
-                    <span className="text-sm font-semibold text-white truncate">{g.title}</span>
-                  </div>
-                  {g.reclaimable_bytes ? (
-                    <span className="text-[11px] text-[var(--gold)] tabular-nums shrink-0">
-                      可释放 {formatBytes(g.reclaimable_bytes)}
-                    </span>
-                  ) : null}
-                </div>
+          <div className="space-y-3.5">
+            {/* 分类筛选 + 目录 + 搜索 */}
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {(
+                [
+                  ['all', `全部 (${groups.length})`],
+                  ['duplicate_same_tier', `同级重复下载 (${redundant?.summary?.duplicate_same_tier_groups ?? groups.filter((g) => g.wash_reason === 'duplicate_same_tier').length})`],
+                  ['quality_upgrade', `低配旧版可洗 (${redundant?.summary?.quality_upgrade_groups ?? groups.filter((g) => g.wash_reason === 'quality_upgrade').length})`],
+                  ['local_writable', `本地可直清 (${redundant?.summary?.local_writable_groups ?? groups.filter((g) => g.can_recycle_direct).length})`],
+                  ['cloud_ro', `网盘/只读 (${redundant?.summary?.cloud_or_readonly_groups ?? groups.filter((g) => g.has_readonly_or_cloud).length})`],
+                ] as const
+              ).map(([k, lbl]) => (
+                <GlassCapsule key={k} size="sm" active={washTab === k} onClick={() => setWashTab(k)}>
+                  {lbl}
+                </GlassCapsule>
+              ))}
+            </div>
 
-                {/* 保留的最优版本 */}
-                {g.keep_best ? (
-                  <div className="px-3.5 py-2.5 rounded-xl bg-emerald-500/[0.08] border border-emerald-400/25 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2 min-w-0">
-                      <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/25 text-emerald-200">
-                        保留最优
-                      </span>
-                      <MarkBadges marks={g.keep_best.marks} size="xs" />
-                      {g.keep_best.quality_label ? (
-                        <span className="text-[11px] text-emerald-100/90">{g.keep_best.quality_label}</span>
-                      ) : null}
-                      <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
-                        {formatBytes(g.keep_best.file_size)}
-                      </span>
-                    </div>
-                    <span className="font-mono text-[11px] text-[var(--text-faint)] truncate max-w-md">
-                      {g.keep_best.file_path}
-                    </span>
-                  </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={washQuery}
+                  onChange={(e) => setWashQuery(e.target.value)}
+                  placeholder="搜番号、标题或文件名…"
+                  className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                />
+              </div>
+              {washLibOptions.length > 1 ? (
+                <select
+                  value={washLibFilter}
+                  onChange={(e) => setWashLibFilter(e.target.value)}
+                  className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                >
+                  <option value="" className="bg-[#161215]">全部目录</option>
+                  {washLibOptions.map(([lk, lname]) => (
+                    <option key={lk} value={lk} className="bg-[#161215]">
+                      {lname}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+            </div>
+
+            {/* 批量勾选操作栏 */}
+            <div className="px-3.5 py-2.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <label className="inline-flex items-center gap-1.5 text-white cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={allPageSelected}
+                    onChange={toggleSelectPage}
+                    className="accent-[var(--accent)]"
+                  />
+                  全选本页 ({pageSourceIds.length})
+                </label>
+                {filteredGroups.length > WASH_PAGE_SIZE ? (
+                  <button
+                    type="button"
+                    onClick={selectFilteredTop100}
+                    className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    勾选当前筛选前 100 项
+                  </button>
                 ) : null}
+                {selectedSourceIds.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSourceIds([])}
+                    className="text-[11px] text-[var(--text-dim)] hover:text-white cursor-pointer"
+                  >
+                    清空已选
+                  </button>
+                ) : null}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedSourceIds.length > 0 ? (
+                  <span className="text-[11px] text-[var(--gold)] tabular-nums">
+                    已选 {selectedSourceIds.length} 个 · {formatBytes(selectedBytes)}
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-[var(--text-faint)] tabular-nums">
+                    筛选命中 {filteredGroups.length} 组
+                  </span>
+                )}
+                <PrimaryCta
+                  size="sm"
+                  disabled={selectedSourceIds.length === 0 || batchBusy}
+                  onClick={() => void handleBatchRecycle()}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {batchBusy ? '批量处理中…' : `批量移入回收站${selectedSourceIds.length > 0 ? ` (${selectedSourceIds.length})` : ''}`}
+                </PrimaryCta>
+              </div>
+            </div>
 
-                {/* 可安全清理的冗余低配版本 */}
-                <div className="space-y-1.5">
-                  {(g.redundant || []).map((cand) => (
-                    <div key={cand.source_id} className="px-3.5 py-2.5 rounded-xl bg-black/30 border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2">
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-500/20 text-amber-200">
-                            可清理旧版
+            {pageGroups.length === 0 ? (
+              <div className="py-6 text-center text-xs text-[var(--text-dim)]">当前筛选条件下暂无洗版项。</div>
+            ) : (
+              <div className="space-y-3">
+                {pageGroups.map((g) => (
+                  <div key={g.canonical_key} className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span className="px-2.5 py-0.5 rounded-full font-bold bg-[var(--soft)] text-[var(--ink)] tabular-nums shrink-0">
+                          {g.number || g.canonical_key}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] shrink-0 ${
+                            g.wash_reason === 'duplicate_same_tier'
+                              ? 'bg-sky-500/20 text-sky-200'
+                              : 'bg-amber-500/20 text-amber-200'
+                          }`}
+                        >
+                          {g.wash_reason === 'duplicate_same_tier' ? '同级重复' : '画质升级'}
+                        </span>
+                        <span className="text-sm font-semibold text-white truncate">{g.title}</span>
+                      </div>
+                      {g.reclaimable_bytes ? (
+                        <span className="text-[11px] text-[var(--gold)] tabular-nums shrink-0">
+                          可释放 {formatBytes(g.reclaimable_bytes)}
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {/* 保留的最优版本 */}
+                    {g.keep_best ? (
+                      <div className="px-3.5 py-2.5 rounded-xl bg-emerald-500/[0.08] border border-emerald-400/25 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/25 text-emerald-200">
+                            保留最优
                           </span>
-                          <MarkBadges marks={cand.marks} size="xs" />
-                          {cand.quality_label ? (
-                            <span className="text-[11px] text-[var(--text-dim)]">{cand.quality_label}</span>
+                          <MarkBadges marks={g.keep_best.marks} size="xs" />
+                          {g.keep_best.quality_label ? (
+                            <span className="text-[11px] text-emerald-100/90">{g.keep_best.quality_label}</span>
                           ) : null}
-                          <span className="text-[11px] text-[var(--text-faint)] tabular-nums">
-                            {formatBytes(cand.file_size)}
+                          <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
+                            {formatBytes(g.keep_best.file_size)}
                           </span>
                         </div>
-                        <div className="font-mono text-[11px] text-white/75 truncate">{cand.file_path}</div>
+                        <span className="font-mono text-[11px] text-[var(--text-faint)] truncate max-w-md">
+                          {g.keep_best.file_path}
+                        </span>
                       </div>
-                      <GlassCapsule
-                        size="sm"
-                        onClick={async () => {
-                          if (!window.confirm(`确认将低配旧版移入同卷安全回收站？\n${cand.file_path}`)) return;
-                          try {
-                            await recycleRedundantSource(cand.source_id);
-                            pushToast('已安全移入同卷回收站，可随时一键还原', 'accent');
-                            await refetchRed();
-                            await refetchBin();
-                          } catch (e) {
-                            pushToast(e instanceof Error ? e.message : '移入回收站失败（请检查该目录是否为只读挂载）', 'danger');
-                          }
-                        }}
-                      >
-                        <Trash2 className="w-3 h-3" /> 移入回收站
-                      </GlassCapsule>
+                    ) : null}
+
+                    {/* 可安全清理的冗余低配版本 */}
+                    <div className="space-y-1.5">
+                      {(g.redundant || []).map((cand) => {
+                        const checked = selectedSet.has(cand.source_id);
+                        return (
+                          <div
+                            key={cand.source_id}
+                            className={`px-3.5 py-2.5 rounded-xl bg-black/30 border flex flex-wrap items-center justify-between gap-2 ${
+                              checked ? 'border-[var(--accent)]' : 'border-[var(--stroke)]'
+                            }`}
+                          >
+                            <label className="flex items-start gap-2.5 min-w-0 flex-1 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleSourceId(cand.source_id)}
+                                className="mt-0.5 accent-[var(--accent)] shrink-0"
+                              />
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-500/20 text-amber-200">
+                                    可清理旧版
+                                  </span>
+                                  {cand.is_cloud_mount || cand.read_only ? (
+                                    <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-white/[0.08] text-[var(--text-dim)]">
+                                      {cand.is_cloud_mount ? '网盘' : '只读'}
+                                    </span>
+                                  ) : null}
+                                  <MarkBadges marks={cand.marks} size="xs" />
+                                  {cand.quality_label ? (
+                                    <span className="text-[11px] text-[var(--text-dim)]">{cand.quality_label}</span>
+                                  ) : null}
+                                  <span className="text-[11px] text-[var(--text-faint)] tabular-nums">
+                                    {formatBytes(cand.file_size)}
+                                  </span>
+                                </div>
+                                <div className="font-mono text-[11px] text-white/75 truncate">{cand.file_path}</div>
+                              </div>
+                            </label>
+                            <GlassCapsule
+                              size="sm"
+                              onClick={async () => {
+                                if (!window.confirm(`确认将低配旧版移入同卷安全回收站？\n${cand.file_path}`)) return;
+                                try {
+                                  const res = await recycleRedundantSource(cand.source_id);
+                                  if (res.read_only_blocked) {
+                                    pushToast('该文件在只读/网盘目录，请勾选后点击「导出待删清单」处理', 'info');
+                                  } else {
+                                    pushToast('已安全移入同卷回收站，可随时一键还原', 'accent');
+                                  }
+                                  await refetchRed();
+                                  await refetchBin();
+                                } catch (e) {
+                                  pushToast(e instanceof Error ? e.message : '移入回收站失败（请检查该目录是否为只读挂载）', 'danger');
+                                }
+                              }}
+                            >
+                              <Trash2 className="w-3 h-3" /> 移入回收站
+                            </GlassCapsule>
+                          </div>
+                        );
+                      })}
                     </div>
-                  ))}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* 分页器 */}
+            {totalWashPages > 1 ? (
+              <div className="flex items-center justify-between pt-2 text-xs text-[var(--text-dim)]">
+                <span className="tabular-nums">
+                  第 {safeWashPage} / {totalWashPages} 页（共 {filteredGroups.length} 组）
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <GlassCapsule size="sm" disabled={safeWashPage <= 1} onClick={() => setWashPage((p) => Math.max(1, p - 1))}>
+                    <ChevronLeft className="w-3.5 h-3.5" /> 上一页
+                  </GlassCapsule>
+                  <GlassCapsule size="sm" disabled={safeWashPage >= totalWashPages} onClick={() => setWashPage((p) => Math.min(totalWashPages, p + 1))}>
+                    下一页 <ChevronRight className="w-3.5 h-3.5" />
+                  </GlassCapsule>
                 </div>
               </div>
-            ))}
+            ) : null}
           </div>
         )}
 

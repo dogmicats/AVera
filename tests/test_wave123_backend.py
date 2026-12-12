@@ -422,3 +422,163 @@ def test_wash_skips_scenes_and_phantom_zero_byte_sources(client, tmp_path):
     assert "gemini-2.5-flash-preview-tts" not in mres["models"]
     assert mres["models"][0] == "gemini-4-pro"
     assert "gemini-flash-latest" in mres["models"]
+
+
+def test_wash_protects_trailing_fc2_parts_and_supports_batch_recycle_and_export(client, tmp_path):
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    # 1. Multi-part FC2 files with bare -1 / -2 / -3 MUST NOT wash each other!
+    fc1 = tmp_path / "FC2PPV-3292343-1.mp4"
+    fc2 = tmp_path / "FC2PPV-3292343-2.mp4"
+    fc3 = tmp_path / "FC2PPV-3292343-3.mp4"
+    fc1.write_bytes(b"1" * 6000)
+    fc2.write_bytes(b"2" * 4000)
+    fc3.write_bytes(b"3" * 2000)
+
+    # 2. Duplicate cracked downloads MUST be detected as duplicate_same_tier!
+    c1 = tmp_path / "MIGD-486-cracked.mp4"
+    c2 = tmp_path / "www.98T.la@MIGD-486_restored_wm.mp4"
+    c1.write_bytes(b"x" * 10000)
+    c2.write_bytes(b"y" * 9800)
+
+    # 3. Windows duplicate download `ABC-123 (1).mp4` alongside `ABC-123.mp4` MUST still be detected!
+    d1 = tmp_path / "ABC-123.mp4"
+    d2 = tmp_path / "ABC-123 (1).mp4"
+    d1.write_bytes(b"p" * 8000)
+    d2.write_bytes(b"q" * 8000)
+
+    with ctx.db.catalog_db() as db:
+        db.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, read_only, created_at, updated_at) "
+            "VALUES('local-wash', '本地洗版', 'local', ?, 0, '2026-01-01', '2026-01-01')",
+            (str(tmp_path),),
+        )
+        i_fc = int(db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('FC2-PPV-3292343', 'FC2-PPV-3292343', 'FC2 MultiPart', 'fc2', '2026-01-01', '2026-01-01')"
+        ).lastrowid)
+        for fp in (fc1, fc2, fc3):
+            db.execute(
+                "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, is_strm, version_tags_json, created_at, updated_at) "
+                "VALUES(?, 'local-wash', 'local', ?, ?, 1, 0, '[]', '2026-01-01', '2026-01-01')",
+                (i_fc, str(fp), fp.stat().st_size),
+            )
+        i_migd = int(db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('MIGD-486', 'MIGD-486', 'Cracked Dup', 'jav', '2026-01-01', '2026-01-01')"
+        ).lastrowid)
+        for fp in (c1, c2):
+            db.execute(
+                "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, is_strm, version_tags_json, created_at, updated_at) "
+                "VALUES(?, 'local-wash', 'local', ?, ?, 1, 0, '[\"破解\"]', '2026-01-01', '2026-01-01')",
+                (i_migd, str(fp), fp.stat().st_size),
+            )
+        i_abc = int(db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('ABC-123', 'ABC-123', 'Win Copy Dup', 'jav', '2026-01-01', '2026-01-01')"
+        ).lastrowid)
+        for fp in (d1, d2):
+            db.execute(
+                "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, is_strm, version_tags_json, created_at, updated_at) "
+                "VALUES(?, 'local-wash', 'local', ?, ?, 1, 0, '[\"1080P\"]', '2026-01-01', '2026-01-01')",
+                (i_abc, str(fp), fp.stat().st_size),
+            )
+
+    res = client.get("/api/v1/quality/redundant", headers=admin).json()
+    keys = {g["canonical_key"]: g for g in res["groups"]}
+    assert "FC2-PPV-3292343" not in keys
+    assert "MIGD-486" in keys and keys["MIGD-486"]["wash_reason"] == "duplicate_same_tier"
+    assert "ABC-123" in keys
+    assert res["summary"]["duplicate_same_tier_groups"] == 2
+
+    red_ids = [r["source_id"] for g in res["groups"] for r in g["redundant"]]
+    assert len(red_ids) == 2
+
+    # Filtered export returns only the requested source_id
+    exp = client.get(f"/api/v1/quality/redundant/export?source_ids={red_ids[0]}", headers=admin)
+    assert exp.status_code == 200
+    assert "共筛选出 1 组冗余旧版" in exp.text
+
+    # Batch recycle moves both redundant files atomically to same-volume .avera_recycle
+    bres = client.post(
+        "/api/v1/quality/recycle-batch",
+        headers=admin,
+        json={"source_ids": red_ids, "confirmed": True, "reason": "test_batch"},
+    ).json()
+    assert bres["ok"] is True
+    assert bres["recycled_count"] == 2
+    assert client.get("/api/v1/quality/redundant", headers=admin).json()["groups"] == []
+
+
+def test_vhash_candidate_evidence_and_library_secondary_config(client, tmp_path):
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    # Verify PUT /api/v1/libraries/{key} supports writeback_enabled, read_only, auto_scan_interval_sec, default_content_type
+    media_dir = tmp_path / "cn_selfie"
+    media_dir.mkdir()
+    c_res = client.post(
+        "/api/v1/libraries",
+        headers=admin,
+        json={
+            "library_key": "cat_cn_1",
+            "name": "国产网黄",
+            "provider": "local",
+            "root_path": str(media_dir),
+            "read_only": True,
+            "config": {"default_content_type": "cn_selfie"},
+        },
+    )
+    assert c_res.status_code == 200
+    u_res = client.put(
+        "/api/v1/libraries/cat_cn_1",
+        headers=admin,
+        json={
+            "read_only": False,
+            "writeback_enabled": True,
+            "auto_scan_interval_sec": 3600,
+            "is_cloud_mount": False,
+        },
+    ).json()
+    assert u_res["ok"] is True and u_res["read_only"] is False and u_res["writeback_enabled"] is True
+
+    # Verify list_candidates exposes preview_timestamps, duration_diff_sec, watermark_penalty, evidence_summary
+    with ctx.db.catalog_db() as db:
+        ia = int(db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('CN-A', 'CN-A', 'Clip A', 'cn_selfie', '2026-01-01', '2026-01-01')"
+        ).lastrowid)
+        ib = int(db.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('CN-B', 'CN-B', 'Clip B', 'cn_selfie', '2026-01-01', '2026-01-01')"
+        ).lastrowid)
+        sa = int(db.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, created_at, updated_at) "
+            "VALUES(?, 'cat_cn_1', 'local', '/media/a.mp4', 420000000, 1, '2026-01-01', '2026-01-01')", (ia,),
+        ).lastrowid)
+        sb = int(db.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, created_at, updated_at) "
+            "VALUES(?, 'cat_cn_1', 'local', '/media/b.mp4', 1600000000, 1, '2026-01-01', '2026-01-01')", (ib,),
+        ).lastrowid)
+        for sid, iid, dur, h, br in ((sa, ia, 600, 720, 2395), (sb, ib, 602, 1080, 9225)):
+            db.execute(
+                "INSERT INTO video_fingerprints(source_id, item_id, library_key, duration_sec, width, height, fps, bitrate_kbps, "
+                "codec, vhash_hex, keyframe_seq_json, preview_frames_json, watermark_penalty, computed_at) "
+                "VALUES(?, ?, 'cat_cn_1', ?, 1920, ?, 30.0, ?, 'h264', '0000', '[]', ?, 0, '2026-01-01')",
+                (sid, iid, dur, h, br, json.dumps([f"p{sid}_0.webp", f"p{sid}_1.webp", f"p{sid}_2.webp", f"p{sid}_3.webp"])),
+            )
+        db.execute(
+            "INSERT INTO duplicate_candidates(source_a_id, source_b_id, item_a_id, item_b_id, match_kind, confidence, hamming_avg, "
+            "offset_sec, recommended_keep, status, detail_json, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, 'exact_reencode', 99.0, 1.0, 0.0, 'b', 'open', ?, '2026-01-01', '2026-01-01')",
+            (sa, sb, ia, ib, json.dumps({"quality_a_label": "720p · 2395kbps", "quality_b_label": "1080p · 9225kbps", "frames_compared": 8})),
+        )
+
+    cands = client.get("/api/v1/dedup/candidates?status=open", headers=admin).json()["items"]
+    assert len(cands) == 1
+    c0 = cands[0]
+    assert c0["duration_diff_sec"] == 2
+    assert c0["recommended_keep"] == "b"
+    assert "推荐保留右版" in c0["evidence_summary"]
+    assert len(c0["side_a"]["preview_timestamps"]) == 4
+    assert c0["side_a"]["preview_timestamps"][0] == 108  # 600 * 0.18
+    assert c0["side_b"]["file_size"] == 1600000000

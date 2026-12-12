@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import {
   BookOpen,
   ChevronDown,
@@ -8,7 +8,6 @@ import {
   ChevronUp,
   FolderOpen,
   Info,
-  Layers,
   Play,
   Sparkles,
   Wand2,
@@ -16,7 +15,7 @@ import {
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { fetchHome, fetchPlotTags } from '@/api/client';
-import { applyRecommendedGroupsV1, fetchSmartGroupsV1, normalizeHomeModules } from '@/api/averaV1';
+import { fetchSmartGroupsV1, normalizeHomeModules } from '@/api/averaV1';
 import { formatTime } from '@/adapters/player';
 import {
   AmbientBackdrop,
@@ -32,20 +31,10 @@ import { useApp } from '@/state/appStore';
 
 export const HomePage: React.FC = () => {
   const navigate = useNavigate();
-  const qc = useQueryClient();
-  const { cardTitleFields, cloudPrefs, authUser, pushToast } = useApp();
-  const isAdmin = authUser?.role === 'admin';
+  const { cardTitleFields, cloudPrefs, authUser } = useApp();
   const [heroIdx, setHeroIdx] = useState(0);
   const [deckTab, setDeckTab] = useState<'recommend' | 'plot'>('recommend');
   const [reasonsOpen, setReasonsOpen] = useState(false);
-  const [guideDismissed, setGuideDismissed] = useState(() => {
-    try {
-      return localStorage.getItem('avera_hide_group_guide') === '1';
-    } catch {
-      return false;
-    }
-  });
-  const [applyingGroups, setApplyingGroups] = useState(false);
   const [showPhysicalLibs, setShowPhysicalLibs] = useState(true);
 
   const orderedModules = React.useMemo(
@@ -247,121 +236,78 @@ export const HomePage: React.FC = () => {
       </section>
     ) : null,
 
-    libraries: (home?.libraries && home.libraries.length > 0) || smartGroups.length > 0 ? (
+    libraries: (home?.libraries && home.libraries.length > 0) || smartGroups.some((g) => g.pinned !== false && g.visibility_mode !== 'private') ? (
       <section className="space-y-6">
-        {/* 首页分组（克制极简，严禁长文案） */}
-        {smartGroups.length > 0 ? (
-          <div>
-            <SectionHeader
-              title="分组"
-              badge={`${smartGroups.length} 个`}
-              action={
-                <GlassCapsule size="sm" onClick={() => navigate('/library')}>
-                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 新建分组 <ChevronRight className="w-3.5 h-3.5" />
-                </GlassCapsule>
-              }
-            />
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-              {smartGroups.map((g) => {
-                const cover = transport.resolveMediaUrl(g.preview_posters?.[0] || home?.recommend?.[0]?.fanart);
-                return (
-                  <div
-                    key={g.group_key}
-                    onClick={() => navigate(`/library?group=${encodeURIComponent(g.group_key)}`)}
-                    className="group cursor-pointer select-none"
-                  >
-                    <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[rgba(var(--ink-rgb),0.45)] group-hover:border-[var(--accent)] transition-all shadow-lg">
-                      {cover ? (
-                        <img
-                          src={cover}
-                          alt={g.name}
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                        />
-                      ) : (
-                        <div className="w-full h-full bg-[var(--card)]" />
-                      )}
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
-                      <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
-                        <div className="min-w-0">
-                          <div className="text-sm font-bold text-white pill-shadow-text truncate">
-                            {g.icon ? `${g.icon} ` : ''}
-                            {g.name}
+        {/* 首页分组（仅展示设为显示在首页且非私密的分组，无长文案引导卡） */}
+        {(() => {
+          const homeGroups = smartGroups.filter((g) => g.pinned !== false && g.visibility_mode !== 'private');
+          if (homeGroups.length === 0) return null;
+          return (
+            <div>
+              <SectionHeader
+                title="分组"
+                badge={`${homeGroups.length} 个`}
+                action={
+                  <GlassCapsule size="sm" onClick={() => navigate('/library')}>
+                    <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 新建分组 <ChevronRight className="w-3.5 h-3.5" />
+                  </GlassCapsule>
+                }
+              />
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                {homeGroups.map((g) => {
+                  const cover = transport.resolveMediaUrl(g.preview_posters?.[0] || home?.recommend?.[0]?.fanart);
+                  return (
+                    <div
+                      key={g.group_key}
+                      onClick={() => navigate(`/library?group=${encodeURIComponent(g.group_key)}`)}
+                      className="group cursor-pointer select-none"
+                    >
+                      <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[rgba(var(--ink-rgb),0.45)] group-hover:border-[var(--accent)] transition-all shadow-lg">
+                        {cover ? (
+                          <img
+                            src={cover}
+                            alt={g.name}
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                          />
+                        ) : (
+                          <div className="w-full h-full bg-[var(--card)]" />
+                        )}
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                        <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
+                          <div className="min-w-0">
+                            <div className="text-sm font-bold text-white pill-shadow-text truncate">
+                              {g.icon ? `${g.icon} ` : ''}
+                              {g.name}
+                            </div>
+                            <div className="text-[11px] text-white/80 tabular-nums">{g.item_count} 部</div>
                           </div>
-                          <div className="text-[11px] text-white/80 tabular-nums">{g.item_count} 部</div>
+                          <ChevronRight className="w-4 h-4 text-white/80 group-hover:translate-x-0.5 transition-transform shrink-0" />
                         </div>
-                        <ChevronRight className="w-4 h-4 text-white/80 group-hover:translate-x-0.5 transition-transform shrink-0" />
                       </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        ) : !guideDismissed ? (
-          <div className="rounded-2xl px-4 py-3 border border-[rgba(var(--ink-rgb),0.4)] bg-[var(--soft)]/40 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2 text-white">
-              <Layers className="w-4 h-4 text-[var(--ink)] shrink-0" />
-              <span>可把常用筛选存为「分组」直接挂在首页，随新片自动更新</span>
-            </div>
-            <div className="flex items-center gap-2">
-              {isAdmin ? (
-                <PrimaryCta
-                  size="sm"
-                  disabled={applyingGroups}
-                  onClick={async () => {
-                    setApplyingGroups(true);
-                    try {
-                      const res = await applyRecommendedGroupsV1();
-                      await qc.invalidateQueries({ queryKey: ['smart-groups'] });
-                      pushToast(`已生成 ${res.created_count || 0} 个首页分组`, 'accent');
-                    } catch {
-                      pushToast('生成失败，请稍后重试', 'danger');
-                    } finally {
-                      setApplyingGroups(false);
-                    }
-                  }}
-                >
-                  <Sparkles className="w-3.5 h-3.5" /> {applyingGroups ? '生成中…' : '一键生成分组'}
-                </PrimaryCta>
-              ) : null}
-              <GlassCapsule size="sm" onClick={() => navigate('/library')}>
-                去片库自建
-              </GlassCapsule>
-              <button
-                type="button"
-                aria-label="收起提示"
-                onClick={() => {
-                  setGuideDismissed(true);
-                  try {
-                    localStorage.setItem('avera_hide_group_guide', '1');
-                  } catch {
-                    // ignore storage error
-                  }
-                }}
-                className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        ) : null}
+          );
+        })()}
 
-        {/* 物理媒体库（默认 Emby 习惯兼容；有智能分组后可一键折叠） */}
+        {/* 文件夹视图（克制简洁，无工程括号黑话） */}
         {home?.libraries && home.libraries.length > 0 ? (
           <div>
             <SectionHeader
-              title={smartGroups.length > 0 ? '物理媒体库（按文件夹）' : '媒体库'}
-              badge={smartGroups.length > 0 ? `${home.libraries.length} 个目录` : undefined}
+              title={smartGroups.some((g) => g.pinned !== false && g.visibility_mode !== 'private') ? '文件夹' : '媒体库'}
+              badge={smartGroups.some((g) => g.pinned !== false && g.visibility_mode !== 'private') ? `${home.libraries.length} 个` : undefined}
               action={
                 <div className="flex items-center gap-2">
-                  {smartGroups.length > 0 ? (
+                  {smartGroups.some((g) => g.pinned !== false && g.visibility_mode !== 'private') ? (
                     <GlassCapsule size="sm" onClick={() => setShowPhysicalLibs((v) => !v)}>
                       <FolderOpen className="w-3.5 h-3.5" />
-                      {showPhysicalLibs ? <>收起目录 <ChevronUp className="w-3.5 h-3.5" /></> : <>展开目录 <ChevronDown className="w-3.5 h-3.5" /></>}
+                      {showPhysicalLibs ? <>收起 <ChevronUp className="w-3.5 h-3.5" /></> : <>展开 <ChevronDown className="w-3.5 h-3.5" /></>}
                     </GlassCapsule>
                   ) : null}
                   <GlassCapsule size="sm" onClick={() => navigate('/library')}>
-                    进入全部片库 <ChevronRight className="w-3.5 h-3.5" />
+                    全部片库 <ChevronRight className="w-3.5 h-3.5" />
                   </GlassCapsule>
                 </div>
               }

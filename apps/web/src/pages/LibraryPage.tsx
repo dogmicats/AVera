@@ -14,19 +14,28 @@ import {
   Grid2x2,
   LayoutGrid,
   List,
+  Lock,
   Play,
+  Plus,
   RotateCcw,
   Search,
   SlidersHorizontal,
   Sparkles,
   Star,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
 import { COLOR_MOOD_SWATCHES } from '@/design/palettes';
 import { transport } from '@/adapters/transport';
 import { fetchBrowse, fetchClientConfig, toggleFavorite } from '@/api/client';
-import { createSmartGroupV1, fetchSmartGroupsV1, fetchTopFacetSuggestions } from '@/api/averaV1';
+import {
+  createSmartGroupV1,
+  deleteSmartGroupV1,
+  fetchSmartGroupsV1,
+  fetchTopFacetSuggestions,
+  previewSmartGroupV1,
+} from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
 import {
   AmbientBackdrop,
@@ -114,40 +123,108 @@ export const LibraryPage: React.FC = () => {
   const savedView = savedViews.find((view) => view.id === searchParams.get('sv'));
   const contentType = searchParams.get('ct') ?? savedView?.contentType ?? '';
   const activeGroupKey = searchParams.get('group')?.trim() || '';
+  const activePreset = searchParams.get('preset')?.trim() || '';
   const groups = useQuery({
-    queryKey: ['smart-groups'], queryFn: fetchSmartGroupsV1, enabled: !!activeGroupKey,
+    queryKey: ['smart-groups'],
+    queryFn: fetchSmartGroupsV1,
+    enabled: !transport.isDemoMode(),
   });
-  const activeGroup = groups.data?.find(g => g.group_key === activeGroupKey);
+  const smartGroups = groups.data ?? [];
+  const activeGroup = smartGroups.find((g) => g.group_key === activeGroupKey);
   const exitGroup = () => {
     const next = new URLSearchParams(searchParams);
     next.delete('group');
     setSearchParams(next, { state: location.state });
   };
+  const selectGroup = (groupKey: string) => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('ct');
+    next.delete('preset');
+    next.delete('view');
+    next.delete('creator');
+    next.delete('unassigned');
+    next.delete('dedup');
+    if (groupKey) next.set('group', groupKey);
+    else next.delete('group');
+    setSearchParams(next, { state: location.state });
+  };
   const seriesChannel = contentType === 'anime' || contentType === 'comic_3d';
-  const [cnViewMode, setCnViewMode] = useState<'creators' | 'videos'>('creators');
-  const [westernViewMode, setWesternViewMode] = useState<'videos' | 'actors' | 'studios'>('videos');
-  const [seriesCollapse, setSeriesCollapse] = useState(seriesChannel);
+  const urlView = searchParams.get('view') || '';
+  const cnViewMode: 'creators' | 'videos' =
+    contentType === 'cn_selfie' && urlView === 'videos' ? 'videos' : 'creators';
+  const westernViewMode: 'videos' | 'actors' | 'studios' =
+    contentType === 'western'
+      ? urlView === 'actors'
+        ? 'actors'
+        : urlView === 'studios'
+          ? 'studios'
+          : 'videos'
+      : 'videos';
+  const seriesCollapse = seriesChannel ? urlView !== 'episodes' : false;
+  const setChannelView = (nextView: string, extra?: Record<string, string>) => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('creator');
+    next.delete('unassigned');
+    next.delete('dedup');
+    if (nextView) next.set('view', nextView);
+    else next.delete('view');
+    if (extra) {
+      for (const [k, v] of Object.entries(extra)) {
+        if (v) next.set(k, v);
+        else next.delete(k);
+      }
+    }
+    setSearchParams(next, { state: location.state });
+  };
   const creatorKind = contentType === 'cn_selfie' && cnViewMode === 'creators' ? 'cn_selfie'
     : contentType === 'western' && westernViewMode === 'actors' ? 'western_performer' : null;
   const studioWallActive = contentType === 'western' && westernViewMode === 'studios';
   const customWallActive = Boolean(creatorKind || studioWallActive);
-  const resetChannelView = (key: string) => {
-    setCnViewMode('creators');
-    setWesternViewMode('videos');
-    setSeriesCollapse(key === 'anime' || key === 'comic_3d');
-  };
-  useEffect(() => { resetChannelView(contentType); }, [contentType]);
   const shortForm = contentType === 'cn_selfie' || contentType === 'clip';
   const markOptions = !contentType || contentType === 'jav' ? MARK_OPTIONS : shortForm ? [] : ['中字'];
   const [expandedLibraries, setExpandedLibraries] = useState(false);
   const [showFilters, setShowFilters] = useState(true);
+  const [manageGroupsOpen, setManageGroupsOpen] = useState(false);
   const selectChannel = (key: string) => {
-    resetChannelView(key);
     const next = new URLSearchParams(searchParams);
+    next.delete('group');
+    next.delete('preset');
+    next.delete('view');
+    next.delete('creator');
+    next.delete('unassigned');
+    next.delete('dedup');
     if (key || savedView?.contentType) next.set('ct', key);
     else next.delete('ct');
     setSearchParams(next, { state: location.state });
     setExpandedLibraries(false);
+  };
+  const applyQuickPreset = (presetKey: 'unwatched_4k' | 'recent') => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('group');
+    next.delete('ct');
+    next.delete('view');
+    next.delete('creator');
+    next.delete('unassigned');
+    next.delete('dedup');
+    if (activePreset === presetKey) {
+      next.delete('preset');
+      setMarks([]);
+      setWatchState('');
+    } else {
+      next.set('preset', presetKey);
+      if (presetKey === 'unwatched_4k') {
+        setMarks(['4K']);
+        setWatchState('unwatched');
+        setSort('recent');
+        setOrder('desc');
+      } else {
+        setMarks([]);
+        setWatchState('');
+        setSort('recent');
+        setOrder('desc');
+      }
+    }
+    setSearchParams(next, { state: location.state });
   };
 
   const [q, setQ] = useState(() => searchParams.get('q') || '');
@@ -206,7 +283,7 @@ export const LibraryPage: React.FC = () => {
   const [yearTo, setYearTo] = useState(() => searchParams.get('yearTo') || '');
   const [prefix, setPrefix] = useState(() => searchParams.get('prefix') || '');
   const [minScore, setMinScore] = useState(0);
-  const [studio, setStudio] = useState('');
+  const [studio, setStudio] = useState(() => searchParams.get('studio') || '');
   const [series, setSeries] = useState('');
   const [director, setDirector] = useState('');
   const [tagNames, setTagNames] = useState<string[]>(() => {
@@ -221,6 +298,8 @@ export const LibraryPage: React.FC = () => {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [savePopoverOpen, setSavePopoverOpen] = useState(false);
   const [saveName, setSaveName] = useState('');
+  const [savePinned, setSavePinned] = useState(true);
+  const [savePrivate, setSavePrivate] = useState(false);
   const [saving, setSaving] = useState(false);
   const savePopoverRef = useRef<HTMLDivElement | null>(null);
   const [colorMood, setColorMood] = useState('');
@@ -263,10 +342,15 @@ export const LibraryPage: React.FC = () => {
     };
   }, [savePopoverOpen]);
 
-  // A channel click updates the URL without reapplying the rest of a saved view.
+  // A channel/sub-view click updates the URL without reapplying the rest of a saved view.
   const sourceParams = new URLSearchParams(searchParams);
   sourceParams.delete('ct');
   sourceParams.delete('group');
+  sourceParams.delete('view');
+  sourceParams.delete('creator');
+  sourceParams.delete('unassigned');
+  sourceParams.delete('dedup');
+  sourceParams.delete('preset');
   const source = sourceParams.toString();
   useEffect(() => {
     const sv = savedView;
@@ -323,6 +407,7 @@ export const LibraryPage: React.FC = () => {
     setYearFrom(params.get('yearFrom') || '');
     setYearTo(params.get('yearTo') || '');
     setPrefix(params.get('prefix') || '');
+    setStudio(params.get('studio') || '');
     const rawTag = params.get('tag') || params.get('tags') || '';
     setTagNames(rawTag ? rawTag.split(',').map((s) => s.trim()).filter(Boolean) : []);
   }, [source, savedView]);
@@ -390,7 +475,11 @@ export const LibraryPage: React.FC = () => {
   }, [cfg, contentType]);
   const libraries = (cfg?.libraries ?? []).filter(lib =>
     !contentType || libraryIds.includes(lib.id) || (lib.content_type_counts?.[contentType] ?? 0) > 0);
-  const visibleLibraries = expandedLibraries ? libraries : libraries.filter((lib, i) => i < 8 || libraryIds.includes(lib.id));
+  const shouldCollapseLibraries = libraries.length > 9;
+  const visibleLibraries = expandedLibraries || !shouldCollapseLibraries
+    ? libraries
+    : libraries.filter((lib, i) => i < 8 || libraryIds.includes(lib.id));
+  const hiddenLibraryCount = Math.max(0, libraries.length - visibleLibraries.length);
   // Group membership currently omits years. Intersect saved bounds with any further filtering.
   const from = [activeGroup?.filter.year_from, yearFrom.trim()].filter(Boolean).sort().at(-1);
   const to = [activeGroup?.filter.year_to, yearTo.trim()].filter(Boolean).sort()[0];
@@ -572,12 +661,48 @@ export const LibraryPage: React.FC = () => {
   filters.push(...advancedFilters);
   const currentFilterSummary = filters.map((f) => f.label);
 
+  const buildGroupFilterSpec = () => {
+    const libraryKeys = libraries.filter((lib) => libraryIds.includes(lib.id) && lib.key).map((lib) => lib.key);
+    return {
+      content_types: contentType ? [contentType] : undefined,
+      libraries: libraryKeys.length > 0 ? libraryKeys : undefined,
+      marks: marks.length > 0 ? marks : undefined,
+      min_rating: minRating > 0 ? minRating : undefined,
+      q: effectiveQuery || undefined,
+      year_from: from || undefined,
+      year_to: to || undefined,
+      studio: studio.trim() || undefined,
+      tags: tagNames.length > 0 ? tagNames : undefined,
+      series: series.trim() || undefined,
+      prefix: prefix.trim() || undefined,
+      state: watchState || undefined,
+      min_score: minScore > 0 ? minScore : undefined,
+      online_only: onlineOnly || undefined,
+      multi_version: multiOnly || undefined,
+    };
+  };
+
+  const groupPreviewFilter = useMemo(
+    () => buildGroupFilterSpec(),
+    [contentType, libraries, libraryIds, marks, minRating, effectiveQuery, from, to, studio, tagNames, series, prefix, watchState, minScore, onlineOnly, multiOnly],
+  );
+
+  const { data: previewRes, isFetching: previewFetching } = useQuery({
+    queryKey: ['group-preview', groupPreviewFilter],
+    queryFn: () => previewSmartGroupV1(groupPreviewFilter),
+    enabled: savePopoverOpen && isAdmin && !transport.isDemoMode() && filters.length > 0,
+    staleTime: 10_000,
+  });
+  const previewHitCount = previewRes?.ok ? previewRes.total : total;
+
   const openSaveFilterPopover = () => {
     if (!savePopoverOpen) {
       const suggested =
         currentFilterSummary.slice(0, 2).join(' · ') ||
-        (sort === 'score' ? '高分精选' : '我的常用筛选');
+        (sort === 'score' ? '高分精选' : '我的分组');
       setSaveName(suggested);
+      setSavePinned(true);
+      setSavePrivate(false);
     }
     setSavePopoverOpen((v) => !v);
   };
@@ -586,7 +711,7 @@ export const LibraryPage: React.FC = () => {
     if (saving) return;
     const finalName = saveName.trim();
     if (!finalName) {
-      pushToast('请先给这组筛选起个名字', 'danger');
+      pushToast('请先输入分组名称', 'danger');
       return;
     }
     const libraryKeys = libraries.filter(lib => libraryIds.includes(lib.id) && lib.key).map(lib => lib.key);
@@ -594,18 +719,14 @@ export const LibraryPage: React.FC = () => {
       setSaving(true);
       try {
         await createSmartGroupV1({
-          name: finalName, pinned: true,
-          filter: {
-            content_types: contentType ? [contentType] : undefined,
-            libraries: libraryKeys, marks, min_rating: minRating, q: effectiveQuery,
-            year_from: from, year_to: to, studio: studio.trim(), tags: tagNames,
-            series: series.trim(), prefix: prefix.trim(), state: watchState,
-            min_score: minScore, online_only: onlineOnly, multi_version: multiOnly || undefined,
-          },
+          name: finalName,
+          pinned: savePrivate ? false : savePinned,
+          visibility_mode: savePrivate ? 'private' : 'normal',
+          filter: buildGroupFilterSpec(),
         });
         setSavePopoverOpen(false);
         void qc.invalidateQueries({ queryKey: ['smart-groups'] });
-        pushToast(`已将「${finalName}」添加到首页智能分组`, 'accent');
+        pushToast(`已保存分组「${finalName}」`, 'accent');
         return;
       } catch {
         // Keep the complete local filter if the server cannot save it.
@@ -646,7 +767,7 @@ export const LibraryPage: React.FC = () => {
       maleMin: maleMin > 0 ? maleMin : undefined,
     });
     setSavePopoverOpen(false);
-    pushToast(isAdmin ? '智能分组未能保存，已存入本机「常用筛选」' : `已保存「${finalName}」到左侧「常用筛选」`, 'accent');
+    pushToast(`已保存分组「${finalName}」`, 'accent');
   };
 
   function resetAdvancedOnly() {
@@ -775,38 +896,136 @@ export const LibraryPage: React.FC = () => {
         ) : null}
       </div>
 
-      {cfg?.content_types?.length ? (
-        <div className="flex flex-wrap items-center gap-2.5">
-          <ContentChannels channels={cfg.content_types} value={contentType} onChange={selectChannel} />
-          {contentType === 'cn_selfie' ? (
-            <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle shrink-0">
-              <GlassCapsule size="sm" active={cnViewMode === 'creators'} onClick={() => setCnViewMode('creators')}>
-                <Users className="w-3.5 h-3.5" /> 按网黄
+      {/* 顶部常用分组胶囊条（按真实库存自动排好，无长文案引导卡） */}
+      {(cfg?.content_types?.length || smartGroups.length > 0) ? (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {cfg?.content_types?.length ? (
+              <ContentChannels
+                channels={cfg.content_types}
+                value={activeGroupKey || activePreset ? '__none__' : contentType}
+                onChange={selectChannel}
+              />
+            ) : null}
+
+            {/* 自动常用快捷分组 + 已保存分组 + 新建 */}
+            <div className="flex flex-wrap items-center gap-1.5 py-1">
+              <GlassCapsule
+                size="sm"
+                active={activePreset === 'unwatched_4k'}
+                onClick={() => applyQuickPreset('unwatched_4k')}
+              >
+                未看 4K
               </GlassCapsule>
-              <GlassCapsule size="sm" active={cnViewMode === 'videos'} onClick={() => setCnViewMode('videos')}>
-                全部视频
+              <GlassCapsule
+                size="sm"
+                active={activePreset === 'recent'}
+                onClick={() => applyQuickPreset('recent')}
+              >
+                最近入库
               </GlassCapsule>
+              {smartGroups.map((g) => (
+                <GlassCapsule
+                  key={g.group_key}
+                  size="sm"
+                  active={activeGroupKey === g.group_key}
+                  onClick={() => selectGroup(activeGroupKey === g.group_key ? '' : g.group_key)}
+                >
+                  {g.visibility_mode === 'private' ? <Lock className="w-3 h-3 text-[var(--gold)]" /> : null}
+                  <span>{g.name}</span>
+                  <span className="rounded-full px-1.5 text-[10px] bg-white/10 tabular-nums">{g.item_count}</span>
+                </GlassCapsule>
+              ))}
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  setShowFilters(true);
+                  openSaveFilterPopover();
+                }}
+              >
+                <Plus className="w-3.5 h-3.5 text-[var(--ink)]" /> 新建
+              </GlassCapsule>
+              {smartGroups.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowFilters(true);
+                    openSaveFilterPopover();
+                  }}
+                  className="ml-1 text-[11px] text-[var(--text-faint)] hover:text-[var(--text-dim)] cursor-pointer"
+                >
+                  已自动生成常用分组 · 管理
+                </button>
+              ) : isAdmin ? (
+                <button
+                  type="button"
+                  onClick={() => setManageGroupsOpen((v) => !v)}
+                  className="ml-1 text-[11px] text-[var(--text-faint)] hover:text-white cursor-pointer"
+                >
+                  {manageGroupsOpen ? '完成' : '管理'}
+                </button>
+              ) : null}
             </div>
-          ) : contentType === 'western' ? (
-            <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle shrink-0">
-              <GlassCapsule size="sm" active={westernViewMode === 'videos'} onClick={() => setWesternViewMode('videos')}>
-                全部影片
-              </GlassCapsule>
-              <GlassCapsule size="sm" active={westernViewMode === 'actors'} onClick={() => setWesternViewMode('actors')}>
-                <Users className="w-3.5 h-3.5" /> 按演员
-              </GlassCapsule>
-              <GlassCapsule size="sm" active={westernViewMode === 'studios'} onClick={() => setWesternViewMode('studios')}>
-                按厂牌
-              </GlassCapsule>
-            </div>
-          ) : seriesChannel ? (
-            <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle shrink-0">
-              <GlassCapsule size="sm" active={seriesCollapse} onClick={() => setSeriesCollapse(true)}>
-                按系列折叠
-              </GlassCapsule>
-              <GlassCapsule size="sm" active={!seriesCollapse} onClick={() => setSeriesCollapse(false)}>
-                全部单集
-              </GlassCapsule>
+
+            {contentType === 'cn_selfie' ? (
+              <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle shrink-0">
+                <GlassCapsule size="sm" active={cnViewMode === 'creators'} onClick={() => setChannelView('creators')}>
+                  <Users className="w-3.5 h-3.5" /> 按网黄
+                </GlassCapsule>
+                <GlassCapsule size="sm" active={cnViewMode === 'videos'} onClick={() => setChannelView('videos')}>
+                  全部视频
+                </GlassCapsule>
+              </div>
+            ) : contentType === 'western' ? (
+              <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle shrink-0">
+                <GlassCapsule size="sm" active={westernViewMode === 'videos'} onClick={() => setChannelView('videos')}>
+                  全部影片
+                </GlassCapsule>
+                <GlassCapsule size="sm" active={westernViewMode === 'actors'} onClick={() => setChannelView('actors')}>
+                  <Users className="w-3.5 h-3.5" /> 按演员
+                </GlassCapsule>
+                <GlassCapsule size="sm" active={westernViewMode === 'studios'} onClick={() => setChannelView('studios')}>
+                  按厂牌
+                </GlassCapsule>
+              </div>
+            ) : seriesChannel ? (
+              <div className="flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle shrink-0">
+                <GlassCapsule size="sm" active={seriesCollapse} onClick={() => setChannelView('series')}>
+                  按系列折叠
+                </GlassCapsule>
+                <GlassCapsule size="sm" active={!seriesCollapse} onClick={() => setChannelView('episodes')}>
+                  全部单集
+                </GlassCapsule>
+              </div>
+            ) : null}
+          </div>
+
+          {manageGroupsOpen && smartGroups.length > 0 ? (
+            <div className="glass-card p-3 flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-[var(--text-dim)]">管理已保存分组：</span>
+              {smartGroups.map((g) => (
+                <span
+                  key={g.group_key}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-white"
+                >
+                  {g.visibility_mode === 'private' ? <Lock className="w-3 h-3 text-[var(--gold)]" /> : null}
+                  <span>{g.name}</span>
+                  <button
+                    type="button"
+                    title="删除分组"
+                    onClick={async () => {
+                      if (!window.confirm(`确认删除分组「${g.name}」？（不影响影片文件）`)) return;
+                      await deleteSmartGroupV1(g.group_key);
+                      if (activeGroupKey === g.group_key) exitGroup();
+                      void qc.invalidateQueries({ queryKey: ['smart-groups'] });
+                      pushToast(`已删除分组「${g.name}」`, 'info');
+                    }}
+                    className="text-[var(--text-dim)] hover:text-rose-300 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
             </div>
           ) : null}
         </div>
@@ -865,63 +1084,69 @@ export const LibraryPage: React.FC = () => {
             ) : null}
           </GlassCapsule>
 
+          {(filters.length > 0 || savePopoverOpen) ? (
           <div ref={savePopoverRef} className="relative ml-auto sm:ml-0">
             <GlassCapsule
               size="sm"
               edgeLight
               active={savePopoverOpen}
               onClick={openSaveFilterPopover}
-              title="将当前筛选存为首页智能分组，不受硬盘目录限制"
             >
-              <BookmarkPlus className="w-3.5 h-3.5 text-[var(--ink)]" /> 存为分组
+              <BookmarkPlus className="w-3.5 h-3.5 text-[var(--ink)]" /> 保存为分组
             </GlassCapsule>
 
             {savePopoverOpen ? (
-              <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-3rem)] p-4 rounded-2xl bg-[var(--bg-raised)] backdrop-blur-2xl border border-[var(--stroke-hi)] edge-light z-50 space-y-3 shadow-2xl">
-                <div>
-                  <div className="text-xs font-semibold text-[var(--text-primary)]">
-                    {isAdmin ? '保存为首页「智能分组」' : '保存到左侧「常用筛选」'}
-                  </div>
-                  <div className="text-[11px] text-[var(--text-dim)] mt-0.5">
-                    {isAdmin
-                      ? '不受硬盘目录限制，会像媒体库一样挂在首页并自动随新片更新。'
-                      : '保存后可从侧栏「常用筛选」一键切回。'}
-                  </div>
+              <div className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-3rem)] p-4 rounded-2xl bg-[var(--bg-raised)] backdrop-blur-2xl border border-[var(--stroke-hi)] edge-light z-50 space-y-3 shadow-2xl">
+                <input
+                  autoFocus
+                  value={saveName}
+                  onChange={(e) => setSaveName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void confirmSaveView();
+                  }}
+                  placeholder="输入分组名称"
+                  className="w-full px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--stroke-hi)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                />
+
+                <div className="space-y-2 text-xs">
+                  <label className="flex items-center justify-between gap-2 cursor-pointer">
+                    <span className={savePrivate ? 'text-[var(--text-faint)]' : 'text-[var(--text-primary)]'}>
+                      显示在首页
+                    </span>
+                    <input
+                      type="checkbox"
+                      disabled={savePrivate}
+                      checked={!savePrivate && savePinned}
+                      onChange={(e) => setSavePinned(e.target.checked)}
+                      className="accent-[var(--accent)] w-4 h-4"
+                    />
+                  </label>
+                  <label className="flex items-start justify-between gap-2 cursor-pointer">
+                    <div>
+                      <div className="text-[var(--text-primary)]">设为私密</div>
+                      <div className="text-[10px] text-[var(--text-faint)]">隐藏于首页、搜索和推荐</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={savePrivate}
+                      onChange={(e) => setSavePrivate(e.target.checked)}
+                      className="mt-0.5 accent-[var(--accent)] w-4 h-4"
+                    />
+                  </label>
                 </div>
-                {currentFilterSummary.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5">
-                    {currentFilterSummary.slice(0, 6).map((tag, i) => (
-                      <span
-                        key={i}
-                        className="px-2 py-0.5 rounded-full text-[10px] bg-[var(--stroke)] text-[var(--ink)] border border-[var(--stroke)]"
-                      >
-                        {tag}
-                      </span>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="text-[11px] text-[var(--text-faint)]">
-                    将保存当前排序和全部影片。
-                  </div>
-                )}
-                <div className="flex items-center gap-2">
-                  <input
-                    autoFocus
-                    value={saveName}
-                    onChange={(e) => setSaveName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') confirmSaveView();
-                    }}
-                    placeholder="起个好记的名字，如：未看中字高分"
-                    className="flex-1 min-w-0 px-3 py-1.5 rounded-xl bg-[var(--card)] border border-[var(--stroke-hi)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
-                  />
-                  <PrimaryCta size="sm" disabled={saving} onClick={confirmSaveView}>
+
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--stroke)]">
+                  <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
+                    {previewFetching ? '统计中…' : `命中 ${previewHitCount.toLocaleString()} 部`}
+                  </span>
+                  <PrimaryCta size="sm" disabled={saving} onClick={() => void confirmSaveView()}>
                     {saving ? '保存中…' : '保存'}
                   </PrimaryCta>
                 </div>
               </div>
             ) : null}
           </div>
+          ) : null}
           </>
           ) : null}
         </div>
@@ -936,11 +1161,11 @@ export const LibraryPage: React.FC = () => {
                     <GlassCapsule key={lib.id} size="sm" active={libraryIds.includes(lib.id)}
                       onClick={() => toggleLibrary(lib.id)}>{libraryLabel(lib)}</GlassCapsule>
                   ))}
-                  {libraries.length > 8 && (
+                  {shouldCollapseLibraries && (
                     <GlassCapsule size="sm" className="text-[var(--ink)]" aria-expanded={expandedLibraries}
                       onClick={() => setExpandedLibraries(!expandedLibraries)}>
                       {expandedLibraries ? <>收起 <ChevronUp className="w-3 h-3" /></>
-                        : <>展开全部 ({libraries.length}) <ChevronDown className="w-3 h-3" /></>}
+                        : <>还有 +{hiddenLibraryCount} 个 <ChevronDown className="w-3 h-3" /></>}
                     </GlassCapsule>
                   )}
                 </div>
@@ -1243,7 +1468,7 @@ export const LibraryPage: React.FC = () => {
           searchQuery={q}
           onSelectStudio={(st) => {
             setStudio(st);
-            setWesternViewMode('videos');
+            setChannelView('videos', { studio: st });
           }}
         />
       ) : creatorKind ? (

@@ -164,6 +164,12 @@ class RecyclePayload(BaseModel):
     reason: str = "quality_upgrade"
 
 
+class RecycleBatchPayload(BaseModel):
+    source_ids: list[int] = Field(..., min_length=1, max_length=500)
+    confirmed: bool = False
+    reason: str = "quality_upgrade"
+
+
 def update_llm_config(ctx: AppContext, payload: LLMConfigPayload) -> dict[str, Any]:
     try:
         return ctx.llm.update_config(payload.model_dump(exclude_none=True)).masked_dict()
@@ -529,10 +535,20 @@ def build_m2_router() -> APIRouter:
 
     @router.get("/quality/redundant/export")
     def quality_redundant_export(
+        source_ids: str = Query(default="", description="Optional comma-separated source_ids filter"),
+        library_key: str = Query(default=""),
+        wash_reason: str = Query(default=""),
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
-        txt = ctx.quality.export_redundant_text()
+        parsed_ids: set[int] | None = None
+        if source_ids.strip():
+            parsed_ids = {int(x) for x in source_ids.split(",") if x.strip().isdigit()}
+        txt = ctx.quality.export_redundant_text(
+            source_ids=parsed_ids,
+            library_key=library_key,
+            wash_reason=wash_reason,
+        )
         return Response(
             content=txt.encode("utf-8"),
             media_type="text/plain; charset=utf-8",
@@ -553,6 +569,19 @@ def build_m2_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/quality/recycle-batch")
+    def quality_recycle_batch(
+        payload: RecycleBatchPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.quality.move_batch_to_recycle_bin(
+                payload.source_ids, confirmed=payload.confirmed, reason=payload.reason
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/quality/recycle-bin")
     def quality_recycle_list(

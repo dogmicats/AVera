@@ -108,8 +108,22 @@ export const DiscoverPage: React.FC = () => {
     raw && VALID_VIEWS.has(raw) ? (raw as DiscoverView) : 'hub';
 
   const [view, setView] = useState<DiscoverView>(() => resolveView(searchParams.get('tab')));
-  const [activePlotTagId, setActivePlotTagId] = useState<number>(() => Number(searchParams.get('tag') || 0));
-  const [activeChannelId, setActiveChannelId] = useState<number>(0);
+  const activePlotTagId = Number(searchParams.get('tag') || 0);
+  const activeChannelId = Number(searchParams.get('ch') || 0);
+  const setActivePlotTagId = (id: number) => {
+    const next = new URLSearchParams(searchParams);
+    if (id > 0) next.set('tag', String(id));
+    else next.delete('tag');
+    if (next.get('tab') !== 'plot' && id > 0) next.set('tab', 'plot');
+    setSearchParams(next);
+  };
+  const setActiveChannelId = (id: number) => {
+    const next = new URLSearchParams(searchParams);
+    if (id > 0) next.set('ch', String(id));
+    else next.delete('ch');
+    if (next.get('tab') !== 'gallery' && id > 0) next.set('tab', 'gallery');
+    setSearchParams(next);
+  };
   const [gachaSeed, setGachaSeed] = useState(0);
   const [miniSwipeIdx, setMiniSwipeIdx] = useState(0);
 
@@ -126,15 +140,11 @@ export const DiscoverPage: React.FC = () => {
   useEffect(() => {
     const next = resolveView(searchParams.get('tab'));
     if (next !== view) setView(next);
-    const qTag = Number(searchParams.get('tag') || 0);
-    if (qTag > 0 && qTag !== activePlotTagId) setActivePlotTagId(qTag);
-  }, [searchParams]);
+  }, [searchParams, view]);
 
   const switchView = (next: DiscoverView, extraParams?: Record<string, string>) => {
     setView(next);
     if (next === 'hub') {
-      setActivePlotTagId(0);
-      setActiveChannelId(0);
       setSearchParams({});
     } else {
       setSearchParams({ tab: next, ...(extraParams || {}) });
@@ -639,8 +649,7 @@ export const DiscoverPage: React.FC = () => {
                         onClick={(e) => {
                           if (item.id > 0) {
                             e.stopPropagation();
-                            setActiveChannelId(item.id);
-                            switchView('gallery');
+                            switchView('gallery', { ch: String(item.id) });
                           }
                         }}
                         className="px-2.5 py-1 rounded-full bg-white/[0.10] hover:bg-white/[0.20] backdrop-blur-md text-[11px] text-white border border-white/15 transition-colors"
@@ -722,7 +731,6 @@ export const DiscoverPage: React.FC = () => {
                         onClick={(e) => {
                           if (t.id > 0) {
                             e.stopPropagation();
-                            setActivePlotTagId(t.id);
                             switchView('plot', { tag: String(t.id) });
                           }
                         }}
@@ -792,7 +800,6 @@ export const DiscoverPage: React.FC = () => {
                   <div
                     key={tag.id}
                     onClick={() => {
-                      setActivePlotTagId(tag.id);
                       switchView('plot', { tag: String(tag.id) });
                     }}
                     className="group relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all"
@@ -1075,7 +1082,6 @@ export const DiscoverPage: React.FC = () => {
                     size="sm"
                     active={view === 'plot'}
                     onClick={() => {
-                      setActivePlotTagId(0);
                       switchView('plot');
                     }}
                   >

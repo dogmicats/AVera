@@ -32,6 +32,80 @@ _PART_SCENE_RE = re.compile(
     r"|(上[集部篇]|下[集部篇]|中[集部篇]|前篇|后篇|後篇)",
     re.I,
 )
+_NOISE_TAIL_RE = re.compile(
+    r"(?:[\s._\-]+(?:4k|8k|2160p|1440p|1080p|720p|480p|360p|fhd|hd|sd|uhd|hdr|60fps|30fps|h264|h265|hevc|x264|x265|avc|mp4|mkv|uncensored|uncen|leaked|cracked|restored|wm|ch|chs|cht|sub|subbed|uc|u|c|ltx))+$",
+    re.I,
+)
+_TRAILING_BARE_NUM_RE = re.compile(r"^(.*?\d.*?)(?:[-_.\s]+)0*(\d{1,2})$")
+_TRAILING_PAREN_NUM_RE = re.compile(r"^(.*?\d.*?)\s*[\(\[（【]\s*0*(\d{1,2})\s*[\)\]）】]$")
+_TRAILING_LETTER_PART_RE = re.compile(r"^(.*?\d.*?)[-_]([ABDEFabdef])$")
+
+
+def _extract_trailing_part_candidate(file_path: str) -> tuple[str, str, str]:
+    """Extract `(normalized_base, token, style)` for bare trailing part indices like `FC2PPV-3292343-1.mp4` or `SSIS-123-A.mp4`.
+
+    `style` is `'dash_num'`, `'paren_num'`, `'letter'`, or `''` (no trailing part).
+    Strictly ignores standard JAV numbers (e.g. `MIGD-486` where base has no digits and 486 > 20),
+    resolutions (`-1080p`), and subtitle/uncensored markers (`-C`, `-U`, `-UC`).
+    """
+    stem = Path(str(file_path or "").replace("\\", "/")).stem.strip()
+    if not stem:
+        return "", "", ""
+    cleaned = _NOISE_TAIL_RE.sub("", stem).strip() or stem
+
+    m = _TRAILING_BARE_NUM_RE.match(cleaned)
+    if m:
+        base, num_s = m.group(1).strip(" -_."), int(m.group(2))
+        if 1 <= num_s <= 20 and len(base) >= 4:
+            return base.lower(), f"num:{num_s}", "dash_num"
+
+    m = _TRAILING_PAREN_NUM_RE.match(cleaned)
+    if m:
+        base, num_s = m.group(1).strip(" -_."), int(m.group(2))
+        if 1 <= num_s <= 20 and len(base) >= 4:
+            return base.lower(), f"num:{num_s}", "paren_num"
+
+    m = _TRAILING_LETTER_PART_RE.match(cleaned)
+    if m:
+        base, letter = m.group(1).strip(" -_."), m.group(2).upper()
+        if len(base) >= 4:
+            return base.lower(), f"let:{letter}", "letter"
+
+    return cleaned.lower(), "", ""
+
+
+def _assign_sibling_trailing_parts(sources: list[dict[str, Any]]) -> None:
+    """Detect sibling multi-part splits like `FC2PPV-3292343-1/-2/-3.mp4` without misclassifying Windows `foo (1).mp4` duplicates."""
+    untagged = [s for s in sources if not s.get("_part_key")]
+    if len(untagged) < 2:
+        return
+    by_base: dict[str, list[tuple[dict[str, Any], str, str]]] = {}
+    for s in untagged:
+        base, tok, style = _extract_trailing_part_candidate(str(s.get("file_path") or ""))
+        if base:
+            by_base.setdefault(base, []).append((s, tok, style))
+
+    for _base, entries in by_base.items():
+        if len(entries) < 2:
+            continue
+        non_empty_tokens = {tok for _, tok, _ in entries if tok}
+        if not non_empty_tokens:
+            continue
+        styles = {style for _, _, style in entries if style}
+        # Guard against Windows/NAS duplicate download naming: `foo.mp4` + `foo (1).mp4` (only paren_num 1 + bare)
+        if styles == {"paren_num"} and non_empty_tokens == {"num:1"}:
+            continue
+        # Require either >= 2 distinct trailing tokens (e.g. -1, -2, -3 or -A, -B)
+        # OR bare base + dash_num >= 2 (e.g. `ABC-123.mp4` + `ABC-123-2.mp4`)
+        has_multi_distinct = len(non_empty_tokens) >= 2
+        has_bare_plus_part2 = (
+            any(tok == "" for _, tok, _ in entries)
+            and any(style == "dash_num" and tok != "num:1" for _, tok, style in entries)
+        )
+        if not (has_multi_distinct or has_bare_plus_part2):
+            continue
+        for s, tok, _style in entries:
+            s["_part_key"] = f"trail:{tok or 'num:1'}"
 
 
 def _extract_part_or_scene_key(file_path: str, disc_part: str = "") -> str:
@@ -157,10 +231,17 @@ class QualityVersionManager:
         cloud_keys, cloud_roots = get_cloud_mount_scope(self.db)
 
         with self.db.catalog_db() as conn:
-            valid_libs = {
-                str(r["library_key"]): str(r["provider"] or "local")
-                for r in conn.execute("SELECT library_key, provider FROM libraries").fetchall()
-            }
+            lib_meta: dict[str, dict[str, Any]] = {}
+            for r in conn.execute("SELECT library_key, name, provider, read_only, config_json FROM libraries").fetchall():
+                lk = str(r["library_key"])
+                cfg = json.loads(r["config_json"] or "{}")
+                prov = str(r["provider"] or "local")
+                lib_meta[lk] = {
+                    "name": str(r["name"] or lk),
+                    "provider": prov,
+                    "read_only": bool(r["read_only"]),
+                    "is_cloud_mount": bool(cfg.get("is_cloud_mount", prov == "strm")),
+                }
             multi_items = conn.execute(
                 "SELECT ci.id, ci.canonical_key, ci.title, ci.content_type, COUNT(cs.id) AS src_n "
                 "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id = ci.id "
@@ -180,11 +261,17 @@ class QualityVersionManager:
                 for s in srcs:
                     lk = str(s["library_key"] or "")
                     fp = str(s["file_path"] or "")
-                    prov = str(s["provider"] or valid_libs.get(lk, "local"))
-                    if valid_libs and lk not in valid_libs:
+                    lm = lib_meta.get(lk)
+                    prov = str(s["provider"] or (lm["provider"] if lm else "local"))
+                    if lib_meta and lk not in lib_meta:
                         continue
                     fsize = int(s["file_size"] or 0)
-                    is_cloud = (lk in cloud_keys) or is_path_on_cloud_mount(fp, cloud_roots)
+                    is_cloud = (
+                        (lk in cloud_keys)
+                        or is_path_on_cloud_mount(fp, cloud_roots)
+                        or bool(lm and lm["is_cloud_mount"])
+                        or bool(s["is_strm"])
+                    )
                     if prov == "local" and not bool(s["is_strm"]):
                         if not _looks_like_real_local_path(fp):
                             continue
@@ -200,13 +287,20 @@ class QualityVersionManager:
                         if fsize <= 0 and not is_cloud:
                             continue
                     s["file_size"] = fsize
+                    s["_is_cloud"] = is_cloud
+                    s["_read_only"] = bool(lm and lm["read_only"])
+                    s["_library_name"] = lm["name"] if lm else lk
+                    s["_can_recycle_direct"] = (prov == "local" and not bool(s["is_strm"]) and not is_cloud and not s["_read_only"])
                     s["_part_key"] = _extract_part_or_scene_key(fp, str(s.get("disc_part") or ""))
                     verified_srcs.append(s)
 
                 if len(verified_srcs) < 2:
                     continue
 
-                # Group by part/scene/episode key so Scene 1..5 or CD1..CD2 NEVER wash each other!
+                # Also detect sibling bare trailing multi-part files (e.g. FC2PPV-3292343-1/-2/-3.mp4)
+                _assign_sibling_trailing_parts(verified_srcs)
+
+                # Group by part/scene/episode key so Scene 1..5, CD1..CD2, or -1/-2/-3 NEVER wash each other!
                 by_part: dict[str, list[dict[str, Any]]] = {}
                 for s in verified_srcs:
                     by_part.setdefault(s["_part_key"], []).append(s)
@@ -224,6 +318,7 @@ class QualityVersionManager:
                         ranked.append({
                             "source_id": int(s["id"]),
                             "library_key": s["library_key"],
+                            "library_name": s["_library_name"],
                             "file_path": s["file_path"],
                             "file_size": int(s["file_size"] or 0),
                             "disc_part": s["disc_part"],
@@ -231,6 +326,9 @@ class QualityVersionManager:
                             "quality_score": qscore,
                             "quality_label": qlabel,
                             "is_strm": bool(s["is_strm"]),
+                            "is_cloud_mount": bool(s["_is_cloud"]),
+                            "read_only": bool(s["_read_only"]),
+                            "can_recycle_direct": bool(s["_can_recycle_direct"]),
                         })
                     ranked.sort(key=lambda x: (-x["quality_score"], -x["file_size"]))
                     best = ranked[0]
@@ -250,33 +348,73 @@ class QualityVersionManager:
                     continue
                 reclaim_bytes = sum(r["file_size"] for r in redundant_all)
                 total_reclaimable += reclaim_bytes
+                best_lbl = str(best_overall.get("quality_label") or "")
+                same_tier_all = all(str(r.get("quality_label") or "") == best_lbl for r in redundant_all)
+                wash_reason = "duplicate_same_tier" if same_tier_all else "quality_upgrade"
+                red_libs = sorted({str(r.get("library_name") or r.get("library_key") or "") for r in redundant_all if (r.get("library_name") or r.get("library_key"))})
                 groups.append({
                     "canonical_key": item["canonical_key"],
                     "title": item["title"],
                     "keep_best": best_overall,
                     "redundant": redundant_all,
                     "reclaimable_bytes": reclaim_bytes,
+                    "wash_reason": wash_reason,
+                    "same_library": all(r.get("library_key") == best_overall.get("library_key") for r in redundant_all),
+                    "can_recycle_direct": any(bool(r.get("can_recycle_direct")) for r in redundant_all),
+                    "has_readonly_or_cloud": any(bool(r.get("is_cloud_mount") or r.get("read_only")) for r in redundant_all),
+                    "library_names": red_libs,
                 })
 
+        summary = {
+            "duplicate_same_tier_groups": sum(1 for g in groups if g["wash_reason"] == "duplicate_same_tier"),
+            "quality_upgrade_groups": sum(1 for g in groups if g["wash_reason"] == "quality_upgrade"),
+            "local_writable_groups": sum(1 for g in groups if g["can_recycle_direct"]),
+            "cloud_or_readonly_groups": sum(1 for g in groups if g["has_readonly_or_cloud"]),
+        }
         return {
             "ok": True,
             "duplicate_groups": len(groups),
             "reclaimable_bytes": total_reclaimable,
             "reclaimable_gb": round(total_reclaimable / float(1024 ** 3), 2),
+            "summary": summary,
             "groups": groups,
             "export_url": "/api/v1/quality/redundant/export",
         }
 
-    def export_redundant_text(self) -> str:
+    def export_redundant_text(
+        self,
+        *,
+        source_ids: set[int] | None = None,
+        library_key: str = "",
+        wash_reason: str = "",
+    ) -> str:
         """Render a clean human-readable deletion checklist for :ro volumes / NAS manual cleanup."""
         scan = self.scan_redundant_versions()
+        lk_f = (library_key or "").strip()
+        wr_f = (wash_reason or "").strip()
+        filtered_groups: list[dict[str, Any]] = []
+        total_bytes = 0
+        for g in scan["groups"]:
+            if wr_f and g.get("wash_reason") != wr_f:
+                continue
+            reds = [
+                r for r in g["redundant"]
+                if (source_ids is None or int(r["source_id"]) in source_ids)
+                and (not lk_f or str(r.get("library_key") or "") == lk_f)
+            ]
+            if not reds:
+                continue
+            total_bytes += sum(int(r.get("file_size") or 0) for r in reds)
+            filtered_groups.append({**g, "redundant": reds})
+
+        total_gb = round(total_bytes / float(1024 ** 3), 2)
         lines = [
             f"# AVera 智能洗版待清理清单（生成时间：{utc_now_iso()}）",
-            f"# 共发现 {scan['duplicate_groups']} 组冗余旧版，预计可释放 {scan['reclaimable_gb']} GB",
-            "# 说明：以下路径均为已有更高画质/破解/中字版本覆盖的冗余旧版，确认后可在 NAS/宿主机安全清理。",
+            f"# 共筛选出 {len(filtered_groups)} 组冗余旧版，预计可释放 {total_gb} GB",
+            "# 说明：以下路径均为已有更高画质/破解/中字或同级更优副本覆盖的冗余文件，确认后可在 NAS/宿主机安全清理。",
             "",
         ]
-        for g in scan["groups"]:
+        for g in filtered_groups:
             best = g["keep_best"]
             lines.append(f"## {g['canonical_key']} {g['title']}")
             lines.append(f"# 保留最佳：{best['quality_label']} -> {best['file_path']}")
@@ -284,9 +422,66 @@ class QualityVersionManager:
                 mb = round((r["file_size"] or 0) / (1024 * 1024), 1)
                 lines.append(f"{r['file_path']}  # [{r['quality_label']} · {mb} MB]")
             lines.append("")
-        if not scan["groups"]:
-            lines.append("# 当前片库非常整洁，暂无待清理的冗余旧版。")
+        if not filtered_groups:
+            lines.append("# 当前筛选条件下暂无待清理的冗余旧版。")
         return "\n".join(lines) + "\n"
+
+    def move_batch_to_recycle_bin(
+        self,
+        source_ids: list[int],
+        *,
+        confirmed: bool = False,
+        reason: str = "quality_upgrade",
+    ) -> dict[str, Any]:
+        """Batch-move selected redundant sources into same-volume `.avera_recycle/` safely."""
+        if not confirmed:
+            raise ValueError("批量移入回收站必须显式二次确认（confirmed=true）。")
+        unique_ids: list[int] = []
+        seen: set[int] = set()
+        for raw_id in source_ids[:500]:
+            sid = int(raw_id)
+            if sid > 0 and sid not in seen:
+                seen.add(sid)
+                unique_ids.append(sid)
+
+        recycled_count = 0
+        read_only_count = 0
+        mount_unavailable_count = 0
+        error_count = 0
+        freed_bytes = 0
+        sample_errors: list[str] = []
+
+        for sid in unique_ids:
+            try:
+                res = self.move_to_recycle_bin(sid, confirmed=True, reason=reason)
+                if res.get("ok"):
+                    recycled_count += 1
+                    freed_bytes += int(res.get("freed_bytes") or 0)
+                elif res.get("read_only_blocked"):
+                    read_only_count += 1
+                elif res.get("mount_unavailable"):
+                    mount_unavailable_count += 1
+                else:
+                    error_count += 1
+                    if len(sample_errors) < 5:
+                        sample_errors.append(str(res.get("reason_human") or res.get("error_code") or "failed"))
+            except Exception as exc:
+                error_count += 1
+                if len(sample_errors) < 5:
+                    sample_errors.append(str(exc))
+
+        return {
+            "ok": recycled_count > 0 or (read_only_count == 0 and error_count == 0 and mount_unavailable_count == 0),
+            "requested": len(unique_ids),
+            "recycled_count": recycled_count,
+            "read_only_count": read_only_count,
+            "mount_unavailable_count": mount_unavailable_count,
+            "error_count": error_count,
+            "freed_bytes": freed_bytes,
+            "freed_gb": round(freed_bytes / float(1024 ** 3), 2),
+            "sample_errors": sample_errors,
+            "export_url": "/api/v1/quality/redundant/export",
+        }
 
     def move_to_recycle_bin(self, source_id: int, *, confirmed: bool = False, reason: str = "quality_upgrade") -> dict[str, Any]:
         """Require explicit confirmation; atomically move redundant file into same-volume `.avera_recycle/`.

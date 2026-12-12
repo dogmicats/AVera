@@ -774,7 +774,8 @@ class PerceptualDedupService:
                     srow = cconn.execute(
                         "SELECT cs.id, cs.file_path, cs.file_size, cs.library_key, "
                         "ci.canonical_key, ci.title, ci.content_type, ci.actors_json, "
-                        "vf.duration_sec, vf.width, vf.height, vf.fps, vf.bitrate_kbps, vf.codec, vf.preview_frames_json "
+                        "vf.duration_sec, vf.width, vf.height, vf.fps, vf.bitrate_kbps, vf.codec, "
+                        "vf.preview_frames_json, vf.watermark_penalty "
                         "FROM catalog_sources cs "
                         "JOIN catalog_items ci ON ci.id = cs.item_id "
                         "LEFT JOIN video_fingerprints vf ON vf.source_id = cs.id "
@@ -784,6 +785,14 @@ class PerceptualDedupService:
                     if not srow:
                         return {"source_id": sid, "item_id": iid, "missing": True}
                     prevs = [self._pub_url(u) for u in json.loads(srow["preview_frames_json"] or "[]") if u]
+                    dur_s = int(srow["duration_sec"] or 0)
+                    n_prev = len(prevs)
+                    if dur_s <= 0 or n_prev == 0:
+                        prev_ts: list[int] = []
+                    elif dur_s <= 2 or n_prev == 1:
+                        prev_ts = [int(round(dur_s * 0.2))]
+                    else:
+                        prev_ts = [int(round(dur_s * (0.18 + 0.67 * idx / max(1, n_prev - 1)))) for idx in range(n_prev)]
                     return {
                         "source_id": int(srow["id"]),
                         "item_id": iid,
@@ -795,27 +804,51 @@ class PerceptualDedupService:
                         "file_name": Path(str(srow["file_path"] or "")).name,
                         "file_path": str(srow["file_path"] or ""),
                         "file_size": int(srow["file_size"] or 0),
-                        "duration_sec": int(srow["duration_sec"] or 0),
+                        "duration_sec": dur_s,
                         "width": int(srow["width"] or 0),
                         "height": int(srow["height"] or 0),
                         "fps": float(srow["fps"] or 0.0),
                         "bitrate_kbps": int(srow["bitrate_kbps"] or 0),
                         "codec": str(srow["codec"] or ""),
+                        "watermark_penalty": int(srow["watermark_penalty"] or 0),
                         "preview_frames": prevs,
+                        "preview_timestamps": prev_ts,
                     }
 
                 side_a = _load_side(int(d["source_a_id"]), int(d["item_a_id"]))
                 side_b = _load_side(int(d["source_b_id"]), int(d["item_b_id"]))
                 side_a["quality_label"] = detail.get("quality_a_label", "")
                 side_b["quality_label"] = detail.get("quality_b_label", "")
+                dur_a = int(side_a.get("duration_sec") or 0)
+                dur_b = int(side_b.get("duration_sec") or 0)
+                dur_diff = abs(dur_a - dur_b) if (dur_a > 0 and dur_b > 0) else None
+                mkind = str(d["match_kind"])
+                off_s = float(d.get("offset_sec") or 0.0)
+                frames_cmp = int(detail.get("frames_compared") or 0)
                 match_labels = {
                     "exact_reencode": "重编码同片",
-                    "intro_shifted": f"含片头/裁剪偏移 ({d['offset_sec']:+.0f}s)",
-                    "subclip_in_compilation": f"单集位于合集 {int(d['offset_sec']) // 60:02d}:{int(d['offset_sec']) % 60:02d}",
+                    "intro_shifted": f"片头偏移 {off_s:+.0f}s",
+                    "subclip_in_compilation": f"单集位于合集 {int(abs(off_s)) // 60:02d}:{int(abs(off_s)) % 60:02d}",
                 }
+                evidence_parts: list[str] = []
+                if mkind == "exact_reencode":
+                    evidence_parts.append(f"{frames_cmp or 8} 个时间点画面高度吻合")
+                elif mkind == "intro_shifted":
+                    evidence_parts.append(f"对齐偏移 {off_s:+.0f} 秒后连续 {frames_cmp or 4} 帧一致")
+                elif mkind == "subclip_in_compilation":
+                    evidence_parts.append(
+                        f"短片画面出现在长合集 {int(abs(off_s)) // 60:02d}:{int(abs(off_s)) % 60:02d} 处"
+                    )
+                if dur_diff is not None and mkind != "subclip_in_compilation":
+                    evidence_parts.append("时长完全一致" if dur_diff == 0 else f"时长相差 {dur_diff} 秒")
+                keep_hint = "左版" if str(d.get("recommended_keep") or "a") == "a" else "右版"
+                keep_lbl = (side_a if keep_hint == "左版" else side_b).get("quality_label") or ""
+                evidence_parts.append(f"推荐保留{keep_hint}" + (f"（{keep_lbl}）" if keep_lbl else ""))
                 out.append({
                     **d,
-                    "match_label": match_labels.get(str(d["match_kind"]), str(d["match_kind"])),
+                    "match_label": match_labels.get(mkind, mkind),
+                    "duration_diff_sec": dur_diff,
+                    "evidence_summary": " · ".join(evidence_parts),
                     "detail": detail,
                     "side_a": side_a,
                     "side_b": side_b,

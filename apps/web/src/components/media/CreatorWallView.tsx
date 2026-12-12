@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Building2, Camera, Check, Copy, Layers, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
+import { ArrowLeft, Building2, Camera, Check, Clock, Copy, Film, Layers, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
+import { formatBytes, formatTime } from '@/adapters/player';
 import { transport } from '@/adapters/transport';
 import {
   claimCreatorSuggestionV1,
@@ -39,6 +40,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   isAdmin,
 }) => {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
   const { pushToast } = useApp();
 
@@ -59,9 +61,44 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
       // ignore storage error
     }
   };
-  const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [viewingUnassigned, setViewingUnassigned] = useState(false);
-  const [showDedup, setShowDedup] = useState(false);
+  // Sub-view state synced in URL searchParams so clicking into an item and pressing Back returns to the EXACT sub-view!
+  const rawCreatorParam = Number(searchParams.get('creator') || 0);
+  const selectedId = rawCreatorParam > 0 ? rawCreatorParam : null;
+  const viewingUnassigned = searchParams.get('unassigned') === '1';
+  const showDedup = searchParams.get('dedup') === '1';
+
+  const setSelectedId = (id: number | null) => {
+    const next = new URLSearchParams(searchParams);
+    if (id !== null && id > 0) {
+      next.set('creator', String(id));
+      next.delete('unassigned');
+    } else {
+      next.delete('creator');
+    }
+    setSearchParams(next);
+  };
+  const setViewingUnassigned = (open: boolean) => {
+    const next = new URLSearchParams(searchParams);
+    if (open) {
+      next.set('unassigned', '1');
+      next.delete('creator');
+    } else {
+      next.delete('unassigned');
+    }
+    setSearchParams(next);
+  };
+  const setShowDedup = (open: boolean | ((prev: boolean) => boolean)) => {
+    const val = typeof open === 'function' ? open(showDedup) : open;
+    const next = new URLSearchParams(searchParams);
+    if (val) {
+      next.set('dedup', '1');
+      next.delete('creator');
+      next.delete('unassigned');
+    } else {
+      next.delete('dedup');
+    }
+    setSearchParams(next);
+  };
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [busyKey, setBusyKey] = useState('');
 
@@ -459,14 +496,14 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
         </div>
       ) : null}
 
-      {/* Inline visual dedup side-by-side drawer */}
+      {/* Inline visual dedup side-by-side drawer with persuasive evidence */}
       {isAdmin && showDedup ? (
         <div className="glass-card p-4 space-y-3 text-xs border-[rgba(var(--ink-rgb),0.45)]">
           <div className="flex items-center justify-between gap-2">
             <div>
-              <div className="font-semibold text-white">视觉指纹查重（跨改名 / 跨重编码 / 跨水印）</div>
+              <div className="font-semibold text-white">视觉指纹查重</div>
               <div className="text-[11px] text-[var(--text-dim)]">
-                合并仅折叠为同影片多版本，绝不删除你的原始视频文件。
+                合并仅折叠为同影片多版本，不删除原始视频文件。
               </div>
             </div>
             <GlassCapsule size="sm" onClick={() => setShowDedup(false)}>
@@ -476,95 +513,202 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           {dedupItems.length === 0 ? (
             <div className="py-6 text-center text-[var(--text-dim)]">当前没有待处理的视觉重复视频。</div>
           ) : (
-            <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
-              {dedupItems.slice(0, 15).map((cand) => (
-                <div
-                  key={cand.id}
-                  className="p-3 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-2.5"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] font-semibold tabular-nums">
-                      相似度 {Math.round(cand.confidence)}%
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      <PrimaryCta
-                        size="sm"
-                        disabled={busyKey === `dedup-${cand.id}`}
-                        onClick={async () => {
-                          setBusyKey(`dedup-${cand.id}`);
-                          try {
-                            await resolveDedupCandidateV1(cand.id, 'merge_keep_a');
-                            pushToast('已合并并保留左版为主版本', 'accent');
-                            await refetchDedup();
-                            invalidateAll();
-                          } finally {
-                            setBusyKey('');
-                          }
-                        }}
-                      >
-                        <Check className="w-3 h-3" /> 留左合并
-                      </PrimaryCta>
-                      <GlassCapsule
-                        size="sm"
-                        disabled={busyKey === `dedup-${cand.id}`}
-                        onClick={async () => {
-                          setBusyKey(`dedup-${cand.id}`);
-                          try {
-                            await resolveDedupCandidateV1(cand.id, 'merge_keep_b');
-                            pushToast('已合并并保留右版为主版本', 'accent');
-                            await refetchDedup();
-                            invalidateAll();
-                          } finally {
-                            setBusyKey('');
-                          }
-                        }}
-                      >
-                        留右合并
-                      </GlassCapsule>
-                      <GlassCapsule
-                        size="sm"
-                        disabled={busyKey === `dedup-${cand.id}`}
-                        onClick={async () => {
-                          setBusyKey(`dedup-${cand.id}`);
-                          try {
-                            await resolveDedupCandidateV1(cand.id, 'dismiss');
-                            await refetchDedup();
-                            invalidateAll();
-                          } finally {
-                            setBusyKey('');
-                          }
-                        }}
-                      >
-                        不是同一段
-                      </GlassCapsule>
+            <div className="space-y-3.5 max-h-[640px] overflow-y-auto pr-1">
+              {dedupItems.slice(0, 20).map((cand) => {
+                const recKeep = cand.recommended_keep === 'b' ? 'b' : 'a';
+                return (
+                  <div
+                    key={cand.id}
+                    className="p-3.5 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span className="px-2.5 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] font-bold tabular-nums shrink-0">
+                          相似度 {Math.round(cand.confidence)}%
+                        </span>
+                        {cand.match_label ? (
+                          <span className="px-2 py-0.5 rounded-full bg-white/[0.08] text-white/90 text-[11px] shrink-0">
+                            {cand.match_label}
+                          </span>
+                        ) : null}
+                        {cand.evidence_summary ? (
+                          <span className="text-[11px] text-[var(--text-dim)] truncate">
+                            {cand.evidence_summary}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 shrink-0">
+                        {recKeep === 'a' ? (
+                          <PrimaryCta
+                            size="sm"
+                            disabled={busyKey === `dedup-${cand.id}`}
+                            onClick={async () => {
+                              setBusyKey(`dedup-${cand.id}`);
+                              try {
+                                await resolveDedupCandidateV1(cand.id, 'merge_keep_a');
+                                pushToast('已合并并保留左版为主版本', 'accent');
+                                await refetchDedup();
+                                invalidateAll();
+                              } finally {
+                                setBusyKey('');
+                              }
+                            }}
+                          >
+                            <Check className="w-3 h-3" /> 留左合并（推荐）
+                          </PrimaryCta>
+                        ) : (
+                          <GlassCapsule
+                            size="sm"
+                            disabled={busyKey === `dedup-${cand.id}`}
+                            onClick={async () => {
+                              setBusyKey(`dedup-${cand.id}`);
+                              try {
+                                await resolveDedupCandidateV1(cand.id, 'merge_keep_a');
+                                pushToast('已合并并保留左版为主版本', 'accent');
+                                await refetchDedup();
+                                invalidateAll();
+                              } finally {
+                                setBusyKey('');
+                              }
+                            }}
+                          >
+                            留左合并
+                          </GlassCapsule>
+                        )}
+                        {recKeep === 'b' ? (
+                          <PrimaryCta
+                            size="sm"
+                            disabled={busyKey === `dedup-${cand.id}`}
+                            onClick={async () => {
+                              setBusyKey(`dedup-${cand.id}`);
+                              try {
+                                await resolveDedupCandidateV1(cand.id, 'merge_keep_b');
+                                pushToast('已合并并保留右版为主版本', 'accent');
+                                await refetchDedup();
+                                invalidateAll();
+                              } finally {
+                                setBusyKey('');
+                              }
+                            }}
+                          >
+                            <Check className="w-3 h-3" /> 留右合并（推荐）
+                          </PrimaryCta>
+                        ) : (
+                          <GlassCapsule
+                            size="sm"
+                            disabled={busyKey === `dedup-${cand.id}`}
+                            onClick={async () => {
+                              setBusyKey(`dedup-${cand.id}`);
+                              try {
+                                await resolveDedupCandidateV1(cand.id, 'merge_keep_b');
+                                pushToast('已合并并保留右版为主版本', 'accent');
+                                await refetchDedup();
+                                invalidateAll();
+                              } finally {
+                                setBusyKey('');
+                              }
+                            }}
+                          >
+                            留右合并
+                          </GlassCapsule>
+                        )}
+                        <GlassCapsule
+                          size="sm"
+                          disabled={busyKey === `dedup-${cand.id}`}
+                          onClick={async () => {
+                            setBusyKey(`dedup-${cand.id}`);
+                            try {
+                              await resolveDedupCandidateV1(cand.id, 'dismiss');
+                              await refetchDedup();
+                              invalidateAll();
+                            } finally {
+                              setBusyKey('');
+                            }
+                          }}
+                        >
+                          不是同一段
+                        </GlassCapsule>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                      {([
+                        ['a', '左版', cand.side_a],
+                        ['b', '右版', cand.side_b],
+                      ] as const).map(([sideKey, sideLabel, side]) => {
+                        const isRec = recKeep === sideKey;
+                        const frames = side.preview_frames ?? [];
+                        const tsList = side.preview_timestamps ?? [];
+                        return (
+                          <div
+                            key={sideKey}
+                            className={`p-3 rounded-xl space-y-2 border ${
+                              isRec
+                                ? 'bg-emerald-500/[0.06] border-emerald-400/30'
+                                : 'bg-black/25 border-[var(--stroke)]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="text-white font-semibold truncate" title={side.title || side.file_name}>
+                                {sideLabel}：{side.title || side.file_name || '未命名'}
+                              </div>
+                              {isRec ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/25 text-emerald-200 shrink-0">
+                                  推荐保留
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-dim)] tabular-nums">
+                              {side.duration_sec ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.06] text-white">
+                                  <Clock className="w-3 h-3 text-[var(--ink)]" />
+                                  时长 {formatTime(side.duration_sec)}
+                                </span>
+                              ) : null}
+                              {side.file_size ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.06] text-white">
+                                  <Film className="w-3 h-3 text-[var(--ink)]" />
+                                  {formatBytes(side.file_size)}
+                                </span>
+                              ) : null}
+                              {side.quality_label ? (
+                                <span className="px-2 py-0.5 rounded-md bg-white/[0.05]">{side.quality_label}</span>
+                              ) : null}
+                              {side.fps && side.fps > 0 ? (
+                                <span>{Math.round(side.fps)}fps</span>
+                              ) : null}
+                              {side.watermark_penalty && side.watermark_penalty > 0 ? (
+                                <span className="px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-200">疑似水印</span>
+                              ) : null}
+                            </div>
+                            {side.file_name ? (
+                              <div className="font-mono text-[10px] text-[var(--text-faint)] truncate" title={side.file_path}>
+                                {side.file_name}
+                              </div>
+                            ) : null}
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {frames.slice(0, 4).map((fr, fi) => (
+                                <div key={fi} className="relative rounded-lg overflow-hidden bg-black/50">
+                                  <img
+                                    src={transport.resolveMediaUrl(fr)}
+                                    alt=""
+                                    loading="lazy"
+                                    className="w-full aspect-video object-cover"
+                                  />
+                                  {tsList[fi] !== undefined ? (
+                                    <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/75 text-[10px] text-white font-mono tabular-nums">
+                                      {formatTime(tsList[fi])}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {[cand.side_a, cand.side_b].map((side, idx) => (
-                      <div key={idx} className="space-y-1.5">
-                        <div className="text-white font-medium truncate" title={side.title}>
-                          {idx === 0 ? '左版：' : '右版：'}
-                          {side.title || '未命名'}
-                        </div>
-                        {side.quality_label ? (
-                          <div className="text-[11px] text-[var(--text-dim)]">{side.quality_label}</div>
-                        ) : null}
-                        <div className="grid grid-cols-2 gap-1.5">
-                          {(side.preview_frames ?? []).slice(0, 2).map((fr, fi) => (
-                            <img
-                              key={fi}
-                              src={transport.resolveMediaUrl(fr)}
-                              alt=""
-                              loading="lazy"
-                              className="w-full aspect-video object-cover rounded-lg bg-black/50"
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

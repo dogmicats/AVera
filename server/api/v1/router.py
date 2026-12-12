@@ -275,6 +275,7 @@ class LibraryUpdatePayload(BaseModel):
     root_path: str | None = None
     is_cloud_mount: bool | None = None
     read_only: bool | None = None
+    writeback_enabled: bool | None = None
     auto_scan_interval_sec: int | None = None
     config: dict[str, Any] | None = None
 
@@ -1164,6 +1165,13 @@ def build_v1_router() -> APIRouter:
                 cfg["auto_scan_interval_sec"] = 0 if v <= 0 else max(60, min(86400, v))
             new_name = payload.name.strip() if payload.name else row["name"]
             new_ro = (1 if payload.read_only else 0) if payload.read_only is not None else int(row["read_only"])
+            new_wb = (
+                (1 if payload.writeback_enabled else 0)
+                if payload.writeback_enabled is not None
+                else int(row["writeback_enabled"] or 0)
+            )
+            if new_ro == 1:
+                new_wb = 0
             new_root = row["root_path"]
             if payload.root_path is not None and payload.root_path.strip():
                 rp = payload.root_path.strip()
@@ -1171,14 +1179,16 @@ def build_v1_router() -> APIRouter:
                 if provider in ("emby", "jellyfin"):
                     cfg["base_url"] = new_root
             conn.execute(
-                "UPDATE libraries SET name=?, root_path=?, read_only=?, config_json=?, updated_at=? WHERE library_key=?",
-                (new_name, new_root, new_ro, json.dumps(cfg, ensure_ascii=False), now, library_key),
+                "UPDATE libraries SET name=?, root_path=?, read_only=?, writeback_enabled=?, config_json=?, updated_at=? WHERE library_key=?",
+                (new_name, new_root, new_ro, new_wb, json.dumps(cfg, ensure_ascii=False), now, library_key),
             )
         return {
             "ok": True,
             "library_key": library_key,
             "name": new_name,
             "root_path": new_root,
+            "read_only": bool(new_ro),
+            "writeback_enabled": bool(new_wb),
             "is_cloud_mount": bool(cfg.get("is_cloud_mount", False)),
         }
 

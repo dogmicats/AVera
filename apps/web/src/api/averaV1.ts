@@ -30,23 +30,56 @@ interface CreatorSuggestion {
 }
 
 export interface DedupSide {
+  source_id?: number;
+  item_id?: number;
+  canonical_key?: string;
   title?: string;
+  file_name?: string;
+  file_path?: string;
+  file_size?: number;
+  duration_sec?: number;
+  width?: number;
+  height?: number;
+  fps?: number;
+  bitrate_kbps?: number;
+  codec?: string;
+  watermark_penalty?: number;
   quality_label?: string;
   preview_frames?: string[];
+  preview_timestamps?: number[];
   missing?: boolean;
 }
 
-interface SmartGroup {
+export interface SmartGroup {
   group_key: string;
   icon: string;
   name: string;
+  pinned?: boolean | number;
+  visibility_mode?: 'normal' | 'hide_home' | 'private' | string;
   item_count: number;
   preview_posters: string[];
-  filter: { year_from?: string; year_to?: string };
+  filter: { year_from?: string; year_to?: string; [k: string]: unknown };
 }
 
 type Page<T> = { items: T[]; total: number };
-type DedupCandidate = { id: number; confidence: number; side_a: DedupSide; side_b: DedupSide };
+export interface DedupCandidate {
+  id: number;
+  confidence: number;
+  match_kind?: string;
+  match_label?: string;
+  offset_sec?: number;
+  recommended_keep?: 'a' | 'b' | string;
+  duration_diff_sec?: number | null;
+  evidence_summary?: string;
+  detail?: {
+    frames_compared?: number;
+    compilation_side?: string;
+    quality_a?: number;
+    quality_b?: number;
+  };
+  side_a: DedupSide;
+  side_b: DedupSide;
+}
 
 function postV1<T = { ok: boolean }>(path: string, payload: object) {
   return transport.request<T>(`/api/v1/${path}`, { method: 'POST', body: JSON.stringify(payload) });
@@ -149,9 +182,38 @@ export async function fetchSmartGroupsV1() {
 }
 
 export function createSmartGroupV1(payload: {
-  name: string; icon?: string; filter: Record<string, unknown>; pinned?: boolean;
+  name: string;
+  icon?: string;
+  filter: Record<string, unknown>;
+  pinned?: boolean;
+  visibility_mode?: 'normal' | 'hide_home' | 'private';
 }) {
   return postV1<{ ok: boolean; group: SmartGroup }>('groups', payload);
+}
+
+export function previewSmartGroupV1(filter: Record<string, unknown>) {
+  return postV1<{ ok: boolean; total: number; sample_posters?: string[] }>('groups/preview', { filter });
+}
+
+export function deleteSmartGroupV1(groupKey: string) {
+  return transport.request<{ ok: boolean }>(`/api/v1/groups/${encodeURIComponent(groupKey)}`, {
+    method: 'DELETE',
+  });
+}
+
+export interface ContentTypeMetaV1 {
+  key: string;
+  code: string;
+  label: string;
+  icon?: string;
+  builtin?: boolean;
+  hint?: string;
+  count: number;
+}
+
+export async function fetchContentTypesV1(): Promise<ContentTypeMetaV1[]> {
+  const res = await transport.request<{ items?: ContentTypeMetaV1[] }>('/api/v1/catalog/content-types');
+  return Array.isArray(res.items) ? res.items : [];
 }
 
 export async function applyRecommendedGroupsV1() {
@@ -254,9 +316,33 @@ export interface AveraLibrary {
   read_only: number | boolean;
   writeback_enabled: number | boolean;
   is_cloud_mount: number | boolean;
+  config?: Record<string, unknown>;
   item_count?: number;
   source_count?: number;
   last_scan_at?: string;
+}
+
+export interface MountEntryV1 {
+  name: string;
+  path: string;
+  parent?: string;
+  is_root?: boolean;
+  is_cloud_hint?: boolean;
+  suggested_content_type?: string;
+  child_count?: number;
+}
+
+export interface BrowseMountsRespV1 {
+  ok: boolean;
+  current_path: string;
+  parent_path: string;
+  roots: MountEntryV1[];
+  entries: MountEntryV1[];
+}
+
+export async function browseMountedDirsV1(path = ''): Promise<BrowseMountsRespV1> {
+  const qs = path.trim() ? `?path=${encodeURIComponent(path.trim())}` : '';
+  return transport.request<BrowseMountsRespV1>(`/api/v1/libraries/browse-mounts${qs}`);
 }
 
 export async function fetchV1Libraries(): Promise<AveraLibrary[]> {
@@ -270,12 +356,57 @@ export async function createV1Library(payload: {
   provider: string;
   root_path: string;
   read_only?: boolean;
+  writeback_enabled?: boolean;
   is_cloud_mount?: boolean | null;
   config?: Record<string, unknown>;
 }): Promise<Record<string, unknown>> {
   return transport.request('/api/v1/libraries', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export async function updateV1Library(
+  libraryKey: string,
+  payload: {
+    name?: string;
+    root_path?: string;
+    is_cloud_mount?: boolean;
+    read_only?: boolean;
+    writeback_enabled?: boolean;
+    auto_scan_interval_sec?: number;
+    config?: Record<string, unknown>;
+  },
+): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/libraries/${encodeURIComponent(libraryKey)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteV1Library(
+  libraryKey: string,
+  removeOrphanItems = true,
+): Promise<Record<string, unknown>> {
+  return transport.request(
+    `/api/v1/libraries/${encodeURIComponent(libraryKey)}?remove_orphan_items=${removeOrphanItems ? 'true' : 'false'}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function previewEmbyViewsV1(payload: {
+  base_url: string;
+  api_key: string;
+  username?: string;
+  library_key?: string;
+}): Promise<{
+  ok?: boolean;
+  views?: Array<{ id: string; name: string; collection_type?: string; item_count?: number }>;
+}> {
+  return transport.request('/api/v1/libraries/emby/preview-views', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 20000,
   });
 }
 
@@ -554,6 +685,7 @@ export async function deleteAffixRule(id: number): Promise<void> {
 export interface QualitySourceEntry {
   source_id: number;
   library_key?: string;
+  library_name?: string;
   file_path: string;
   file_size: number;
   disc_part?: string;
@@ -561,6 +693,9 @@ export interface QualitySourceEntry {
   quality_score?: number;
   quality_label?: string;
   is_strm?: boolean;
+  is_cloud_mount?: boolean;
+  read_only?: boolean;
+  can_recycle_direct?: boolean;
 }
 
 export interface QualityRedundantGroup {
@@ -570,12 +705,25 @@ export interface QualityRedundantGroup {
   keep_best?: QualitySourceEntry;
   redundant: QualitySourceEntry[];
   reclaimable_bytes?: number;
+  wash_reason?: 'duplicate_same_tier' | 'quality_upgrade' | string;
+  same_library?: boolean;
+  can_recycle_direct?: boolean;
+  has_readonly_or_cloud?: boolean;
+  library_names?: string[];
+}
+
+export interface QualityRedundantSummary {
+  duplicate_same_tier_groups: number;
+  quality_upgrade_groups: number;
+  local_writable_groups: number;
+  cloud_or_readonly_groups: number;
 }
 
 export async function fetchQualityRedundant(): Promise<{
   duplicate_groups: number;
   reclaimable_gb: number;
   reclaimable_bytes?: number;
+  summary?: QualityRedundantSummary;
   groups: QualityRedundantGroup[];
 }> {
   const raw = await transport.request<Record<string, unknown>>('/api/v1/quality/redundant');
@@ -593,12 +741,18 @@ export async function fetchQualityRedundant(): Promise<{
       keep_best: (g.keep_best ?? g.keep) as QualitySourceEntry | undefined,
       redundant: red,
       reclaimable_bytes: Number(g.reclaimable_bytes ?? 0),
+      wash_reason: typeof g.wash_reason === 'string' ? g.wash_reason : 'quality_upgrade',
+      same_library: Boolean(g.same_library),
+      can_recycle_direct: Boolean(g.can_recycle_direct),
+      has_readonly_or_cloud: Boolean(g.has_readonly_or_cloud),
+      library_names: Array.isArray(g.library_names) ? (g.library_names as string[]) : [],
     };
   });
   return {
     duplicate_groups: Number(raw.duplicate_groups ?? groups.length),
     reclaimable_gb: Number(raw.reclaimable_gb ?? 0),
     reclaimable_bytes: Number(raw.reclaimable_bytes ?? 0),
+    summary: raw.summary as QualityRedundantSummary | undefined,
     groups,
   };
 }
@@ -608,6 +762,40 @@ export async function recycleRedundantSource(sourceId: number, reason = 'smart_w
     method: 'POST',
     body: JSON.stringify({ source_id: sourceId, confirmed: true, reason }),
   });
+}
+
+export async function recycleRedundantBatch(
+  sourceIds: number[],
+  reason = 'smart_washup_batch',
+): Promise<{
+  ok: boolean;
+  requested: number;
+  recycled_count: number;
+  read_only_count: number;
+  mount_unavailable_count: number;
+  error_count: number;
+  freed_bytes: number;
+  freed_gb: number;
+  sample_errors?: string[];
+}> {
+  return transport.request('/api/v1/quality/recycle-batch', {
+    method: 'POST',
+    body: JSON.stringify({ source_ids: sourceIds, confirmed: true, reason }),
+    timeoutMs: 120000,
+  });
+}
+
+export function buildQualityExportUrl(params?: {
+  sourceIds?: number[];
+  libraryKey?: string;
+  washReason?: string;
+}): string {
+  const sp = new URLSearchParams();
+  if (params?.sourceIds?.length) sp.set('source_ids', params.sourceIds.join(','));
+  if (params?.libraryKey) sp.set('library_key', params.libraryKey);
+  if (params?.washReason) sp.set('wash_reason', params.washReason);
+  const qs = sp.toString();
+  return transport.resolveMediaUrl(`/api/v1/quality/redundant/export${qs ? `?${qs}` : ''}`);
 }
 
 export async function fetchRecycleBin(): Promise<{ items: Array<Record<string, unknown>>; total: number }> {

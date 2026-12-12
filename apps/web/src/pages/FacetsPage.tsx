@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Heart, Search, Tag } from 'lucide-react';
@@ -57,6 +57,11 @@ export const FacetsPage: React.FC = () => {
   const [kind, setKind] = useState<FacetKind>(
     KIND_TABS.some((t) => t.key === initialKind) ? initialKind : 'tag',
   );
+  useEffect(() => {
+    const qKind = (searchParams.get('kind') as FacetKind) || 'tag';
+    const valid = KIND_TABS.some((t) => t.key === qKind) ? qKind : 'tag';
+    if (valid !== kind) setKind(valid);
+  }, [searchParams, kind]);
   const [q, setQ] = useState('');
   const [sortBy, setSortBy] = useState('count');
   const [order, setOrder] = useState<'asc' | 'desc'>('desc');
