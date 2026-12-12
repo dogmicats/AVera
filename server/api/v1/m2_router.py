@@ -9,7 +9,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from server.ai.llm_core import LLMConfig
 from server.api.v1.router import get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
 from server.context import AppContext
@@ -79,6 +78,9 @@ class LLMConfigPayload(BaseModel):
     window_start_hour: int | None = None
     window_end_hour: int | None = None
     window_weekday_all: bool | None = None
+    profiles: list[dict[str, Any]] | None = None
+    default_profile_id: str | None = None
+    task_routes: dict[str, str] | None = None
 
 
 class LLMTestPayload(BaseModel):
@@ -160,6 +162,13 @@ class RecyclePayload(BaseModel):
     source_id: int
     confirmed: bool = False
     reason: str = "quality_upgrade"
+
+
+def update_llm_config(ctx: AppContext, payload: LLMConfigPayload) -> dict[str, Any]:
+    try:
+        return ctx.llm.update_config(payload.model_dump(exclude_none=True)).masked_dict()
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="请检查模型 ID 是否唯一、温度和价格是否为数字。") from exc
 
 
 def build_m2_router() -> APIRouter:
@@ -441,15 +450,7 @@ def build_m2_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        cur = ctx.llm.cfg
-        upd = {k: getattr(cur, k) for k in LLMConfig.__dataclass_fields__}
-        for k, v in payload.model_dump(exclude_none=True).items():
-            # Keep existing api_key if empty string submitted
-            if k == "api_key" and not str(v).strip():
-                continue
-            upd[k] = v
-        ctx.llm.save_config(LLMConfig(**upd))
-        return {"ok": True, "config": ctx.llm.cfg.masked_dict()}
+        return {"ok": True, "config": update_llm_config(ctx, payload)}
 
     @router.get("/llm/usage")
     def llm_usage_get(

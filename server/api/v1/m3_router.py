@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Upl
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from server.api.v1.m2_router import LLMConfigPayload, LLM_PRESETS, update_llm_config
 from server.api.v1.router import get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
 from server.context import AppContext
@@ -167,8 +168,61 @@ class IngestPipelineConfigPayload(BaseModel):
     subtitle_min_score: int | None = None
 
 
+class ProfileTestRequest(BaseModel):
+    profile_id: str = ""
+    draft: dict[str, Any] | None = None
+
+
+def mount_ai_routes(router: APIRouter, *, compat: bool = False) -> None:
+    prefix = "/ai" if compat else "/ai/llm"
+
+    @router.get(prefix + "/config")
+    def get_config(
+        _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        config = ctx.llm.cfg.masked_dict()
+        return {"ok": True, "config": config, "presets": LLM_PRESETS, **config}
+
+    @router.put(prefix + "/config")
+    def put_config(
+        payload: LLMConfigPayload,
+        _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        config = update_llm_config(ctx, payload)
+        return {"ok": True, "config": config, **config}
+
+    @router.post(prefix + "/test-profile")
+    def test_profile(
+        payload: ProfileTestRequest,
+        _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.llm.test_profile(payload.profile_id, payload.draft)
+
+    @router.get("/ai/analyzed")
+    def analyzed(
+        limit: int = Query(default=30, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+        content_type: str = "",
+        q: str = "",
+        story_only: bool = False,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.subtitles.list_analyzed_films(
+            limit=limit, offset=offset, content_type=content_type, sign_fn=ctx.sign_media_urls,
+            q=q, story_only=story_only,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+            hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog"),
+        )
+
+    for alias in (("/chapters/analyzed", "/plot_tags/analyzed") if compat else ("/ai/chapters",)):
+        router.add_api_route(alias, analyzed, methods=["GET"])
+
+
 def build_m3_router() -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1-m3-ai-caretaker-eco"])
+
+    mount_ai_routes(router)
 
     # --- 1. Dynamic Ambient Glass (OKLCH Palette) ---
 
@@ -478,15 +532,6 @@ def build_m3_router() -> APIRouter:
             canonical_key=str((body or {}).get("canonical_key") or ""),
             limit=int((body or {}).get("limit") or 12),
         )
-
-    @router.get("/ai/chapters")
-    def ai_list_chapters_wall(
-        limit: int = Query(default=30, ge=1, le=100),
-        offset: int = Query(default=0, ge=0),
-        _user: AuthPrincipal = Depends(require_user),
-        ctx: AppContext = Depends(get_ctx),
-    ) -> dict[str, Any]:
-        return ctx.subtitles.list_chapter_items(limit=limit, offset=offset, sign_fn=ctx.sign_media_urls)
 
     @router.post("/ai/chapters/backfill")
     async def ai_chapters_backfill(

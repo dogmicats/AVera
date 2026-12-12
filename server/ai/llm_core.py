@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import re
 import threading
-from dataclasses import dataclass, field
+import time
+from dataclasses import asdict, dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -27,10 +30,86 @@ class LLMFuseTrippedError(RuntimeError):
     """Raised when one of the 7 hard LLM safety fuses blocks execution."""
 
 
+LLM_TASK_SLOTS = {
+    "search": "语义搜片与意图理解",
+    "translate": "标题简介补译与字幕精译",
+    "plot_split": "剧情章节拆解与桥段打标",
+    "story": "视觉轻小说写文",
+    "creator_norm": "创作者别名归一与噪声清洗",
+    "vision": "剧照视觉理解（多模态）",
+}
+_TASK_ALIASES = {
+    "smart_search": "search", "query_expand": "search",
+    "translate_meta": "translate", "metadata_translate": "translate",
+    "translate_subtitle": "translate", "subtitle_translate": "translate",
+    "chapters": "plot_split", "analyze_chapters": "plot_split", "plot_split_backfill": "plot_split",
+    "story_mode": "story", "story_script": "story", "story_novel": "story",
+    "creator_normalize": "creator_norm", "still_tag": "vision", "vlm": "vision",
+}
+
+
+def normalize_task_slot(task_type: str) -> str:
+    key = (task_type or "").strip().lower()
+    return _TASK_ALIASES.get(key, key if key in LLM_TASK_SLOTS else "")
+
+
+@dataclass
+class LLMProfile:
+    id: str = ""
+    name: str = ""
+    base_url: str = ""
+    api_key: str = field(default="", repr=False)
+    model: str = ""
+    temperature: float = 0.2
+    disable_thinking: bool = True
+    price_in_per_m: float = 0.27
+    price_out_per_m: float = 1.10
+    supports_vision: bool = False
+
+
+def _profile(data: dict[str, Any], previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    fields = LLMProfile.__dataclass_fields__
+    values = {k: v for src in (previous or {}, data) for k, v in src.items() if k in fields and v is not None}
+    key = str(values.get("api_key") or "").strip()
+    if not key or "***" in key or "..." in key or "…" in key:
+        values["api_key"] = (previous or {}).get("api_key", "")
+    for k in ("id", "name", "base_url", "api_key", "model"):
+        values[k] = str(values.get(k) or "").strip()
+    return asdict(LLMProfile(**values))
+
+
+def _masked_profile(data: dict[str, Any]) -> dict[str, Any]:
+    public = _profile(data)
+    secret = public.pop("api_key")
+    return {**public, "has_api_key": bool(secret), "api_key_masked": mask_secret(secret)}
+
+
+def _valid_profile(p: dict[str, Any]) -> bool:
+    try:
+        url = urlsplit(p["base_url"])
+        local = url.hostname in {"localhost", "127.0.0.1", "::1", "ollama", "host.docker.internal"} or url.port == 11434
+        return bool(url.scheme in {"http", "https"} and url.hostname and p["model"] and (p["api_key"] or local))
+    except ValueError:
+        return False
+
+
+def resolve_profile_for_task(cfg: LLMConfig, task_type: str) -> dict[str, Any]:
+    slot = normalize_task_slot(task_type)
+    for pid in (cfg.task_routes.get(slot) if slot else None, cfg.default_profile_id):
+        if pid:
+            for data in cfg.profiles:
+                if data.get("id") == pid:
+                    profile = _profile(data)
+                    if _valid_profile(profile):
+                        return profile
+    # Legacy top-level endpoints may be unauthenticated, including on private networks.
+    return {k: getattr(cfg, k) for k in LLMProfile.__dataclass_fields__ if hasattr(cfg, k)}
+
+
 @dataclass
 class LLMConfig:
     base_url: str = ""
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     model: str = "deepseek-chat"
     temperature: float = 0.2
     timeout_sec: float = 60.0
@@ -47,6 +126,9 @@ class LLMConfig:
     window_end_hour: int = 0
     window_weekday_all: bool = False
     paused: bool = False
+    profiles: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    default_profile_id: str = ""
+    task_routes: dict[str, str] = field(default_factory=dict)
 
     def masked_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +147,10 @@ class LLMConfig:
             "window_end_hour": self.window_end_hour,
             "window_weekday_all": self.window_weekday_all,
             "paused": self.paused,
+            "profiles": [_masked_profile(p) for p in self.profiles],
+            "default_profile_id": self.default_profile_id,
+            "task_routes": dict(self.task_routes),
+            "task_slots": [{"key": k, "label": v} for k, v in LLM_TASK_SLOTS.items()],
         }
 
 
@@ -119,8 +205,38 @@ class LLMCore:
         except Exception:
             return LLMConfig()
 
-    def save_config(self, cfg: LLMConfig) -> LLMConfig:
-        self.cfg = cfg
+    def is_configured(self, task_type: str = "") -> bool:
+        p = resolve_profile_for_task(self.cfg, task_type)
+        return bool(p["base_url"].strip() and p["model"].strip())
+
+    def update_config(self, patch: dict[str, Any]) -> LLMConfig:
+        values = asdict(self.cfg)
+        for key, value in patch.items():
+            if key not in values or value is None:
+                continue
+            if key == "api_key" and (not str(value).strip() or any(m in str(value) for m in ("***", "...", "…"))):
+                continue
+            values[key] = value
+        return self.save_config(LLMConfig(**values))
+
+    def save_config(self, cfg: LLMConfig | dict[str, Any]) -> LLMConfig:
+        if isinstance(cfg, dict):
+            return self.update_config(cfg)
+        previous = {p["id"]: p for p in self.cfg.profiles if p.get("id")}
+        profiles = []
+        ids = set()
+        for data in cfg.profiles:
+            pid = str(data.get("id") or "").strip()
+            if not pid or pid in ids:
+                raise ValueError("每个模型配置需要唯一且非空的 ID。")
+            ids.add(pid)
+            profile = _profile(data, previous.get(pid))
+            for key in ("temperature", "price_in_per_m", "price_out_per_m"):
+                profile[key] = float(profile[key])
+                if not math.isfinite(profile[key]) or profile[key] < 0:
+                    raise ValueError("温度和价格必须为非负数。")
+            profiles.append(profile)
+        cfg.profiles = profiles
         payload = {k: getattr(cfg, k) for k in LLMConfig.__dataclass_fields__}
         with self.db.user_db() as conn:
             conn.execute(
@@ -128,6 +244,7 @@ class LLMCore:
                 "VALUES('llm_config', ?, 1, ?)",
                 (json.dumps(payload, ensure_ascii=False), utc_now_iso()),
             )
+        self.cfg = cfg
         return cfg
 
     def list_profiles(self) -> list[dict[str, Any]]:
@@ -165,6 +282,8 @@ class LLMCore:
             prev = raw.get(key) if isinstance(raw.get(key), dict) else {}
             merged = dict(prev)
             for fk in LLMConfig.__dataclass_fields__:
+                if fk in ("profiles", "default_profile_id", "task_routes"):
+                    continue
                 if fk in profile and profile[fk] is not None:
                     if fk == "api_key" and not str(profile[fk]).strip():
                         continue
@@ -222,11 +341,11 @@ class LLMCore:
 
     def today_usage(self, pool: str = "backfill") -> dict[str, Any]:
         today_prefix = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
-        task_filter = (
-            "task_type IN ('metadata_translate', 'plot_split', 'plot_split_backfill')"
-            if pool == "backfill"
-            else "task_type NOT IN ('metadata_translate', 'plot_split', 'plot_split_backfill')"
+        backfill_tasks = (
+            "('metadata_translate', 'translate_meta', 'plot_split', 'plot_split_backfill', "
+            "'chapters', 'analyze_chapters', 'creator_norm', 'creator_normalize')"
         )
+        task_filter = f"task_type {'IN' if pool == 'backfill' else 'NOT IN'} {backfill_tasks}"
         with self.db.user_db() as conn:
             row = conn.execute(
                 f"SELECT COUNT(*) AS calls, COALESCE(SUM(tok_in),0) AS tok_in, "
@@ -286,22 +405,78 @@ class LLMCore:
         return round(float(row["cost"] or 0.0), 6) if row else 0.0
 
     def _log_usage(
-        self, task_type: str, tok_in: int, tok_out: int, status: str, note: str = "", *, user_id: int = 1
+        self, task_type: str, tok_in: int, tok_out: int, status: str, note: str = "", *, user_id: int = 1,
+        profile: dict[str, Any] | None = None,
     ) -> float:
-        cost = (tok_in / 1_000_000.0) * self.cfg.price_in_per_m + (tok_out / 1_000_000.0) * self.cfg.price_out_per_m
+        profile = profile or resolve_profile_for_task(self.cfg, task_type)
+        cost = (tok_in * profile["price_in_per_m"] + tok_out * profile["price_out_per_m"]) / 1_000_000
         with self.db.user_db() as conn:
             conn.execute(
                 "INSERT INTO llm_usage_log(user_id, task_type, model, tok_in, tok_out, cost, status, note, created_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?)",
-                (int(user_id), task_type, self.cfg.model, tok_in, tok_out, round(cost, 6), status, note[:200], utc_now_iso()),
+                (int(user_id), task_type, profile["model"], tok_in, tok_out, round(cost, 6), status, note[:200], utc_now_iso()),
             )
         return cost
 
+    def _post_chat(self, profile: dict[str, Any], body: dict[str, Any], timeout: float) -> httpx.Response:
+        base = profile["base_url"].rstrip("/")
+        signature = (base, profile["model"])
+        if profile["disable_thinking"] and signature not in self._no_thinking_endpoints:
+            body["thinking"] = {"type": "disabled"}
+        url = f"{base}/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if profile["api_key"].strip():
+            headers["Authorization"] = f"Bearer {profile['api_key'].strip()}"
+        _, proxy = self.proxy_router.resolve(url, channel="ai_proxy")
+        kwargs: dict[str, Any] = {"timeout": timeout, "trust_env": False}
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        elif proxy:
+            kwargs["proxy"] = proxy
+        with httpx.Client(**kwargs) as client:
+            resp = client.post(url, headers=headers, json=body)
+            if resp.status_code == 400 and "thinking" in body:
+                self._no_thinking_endpoints.add(signature)
+                body.pop("thinking")
+                resp = client.post(url, headers=headers, json=body)
+            return resp
+
+    def test_profile(self, profile_id: str = "", draft: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Test the requested endpoint only. A draft must never change saved routes or the breaker."""
+        draft = draft or {}
+        pid = profile_id or draft.get("id")
+        saved = next((p for p in self.cfg.profiles if p.get("id") == pid), None)
+        if not pid and not draft:
+            saved = resolve_profile_for_task(self.cfg, "")
+        if saved and "base_url" in draft and str(draft["base_url"]).strip().rstrip("/") != saved["base_url"].rstrip("/"):
+            # A test draft targeting another endpoint must supply its own credentials.
+            saved = {**saved, "api_key": ""}
+        profile = _profile(draft, saved)
+        result = {"ok": False, "model": profile["model"], "latency_ms": 0, "error": ""}
+        if not _valid_profile(profile):
+            return {**result, "error": "请检查模型配置、接口地址和密钥。"}
+        body = {"model": profile["model"], "temperature": profile["temperature"], "max_tokens": 8,
+                "messages": [{"role": "user", "content": "Reply OK"}]}
+        start = time.perf_counter()
+        try:
+            with self._serial_lock:
+                response = self._post_chat(profile, body, 8.0)
+            if not response.is_success:
+                result["error"] = f"模型测试失败（HTTP {response.status_code}），请检查服务地址、权限和余额。"
+            elif isinstance(response.json()["choices"][0]["message"], dict):
+                result["ok"] = True
+            else:
+                result["error"] = "模型未返回消息，请检查接口兼容性。"
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, httpx.InvalidURL):
+            result["error"] = "无法获取模型回复，请检查网络、代理和接口格式。"
+        result["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
+        return result
+
     def chat_complete(
         self,
-        *,
         system_prompt: str,
         user_prompt: str,
+        *,
         task_type: str = "metadata_translate",
         pool: str = "backfill",
         max_tokens: int = 1024,
@@ -315,8 +490,11 @@ class LLMCore:
         # Fuse #3: circuit breaker already tripped
         if self._circuit_tripped:
             raise LLMFuseTrippedError(f"LLM 熔断器已触发停机：{self._trip_reason}")
-        if not self.cfg.base_url.strip():
+        profile = resolve_profile_for_task(self.cfg, task_type)
+        if not profile["base_url"].strip():
             raise LLMFuseTrippedError("尚未配置 LLM 接口地址（base_url）。")
+        if not profile["model"].strip():
+            raise LLMFuseTrippedError("请在设置中填写模型名称。")
         if not ignore_window and not in_time_window(self.cfg):
             raise LLMFuseTrippedError(
                 f"当前不在允许运行时间窗（{self.cfg.window_start_hour:02d}:00-{self.cfg.window_end_hour:02d}:00）内。"
@@ -352,60 +530,38 @@ class LLMCore:
         # Fuse #2: cap max_tokens <= 2048 & disable reasoning thinking (with P1-3 auto-strip fallback on HTTP 400)
         capped_max = min(max(64, int(max_tokens)), MAX_OUTPUT_TOKENS_HARD)
         body: dict[str, Any] = {
-            "model": self.cfg.model,
-            "temperature": self.cfg.temperature,
+            "model": profile["model"],
+            "temperature": profile["temperature"],
             "max_tokens": capped_max,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
-        ep_sig = (self.cfg.base_url.rstrip("/"), self.cfg.model)
-        if self.cfg.disable_thinking and ep_sig not in self._no_thinking_endpoints:
-            body["thinking"] = {"type": "disabled"}
-
-        url = f"{self.cfg.base_url.rstrip('/')}/chat/completions"
-        headers = {"Content-Type": "application/json"}
-        if self.cfg.api_key.strip():
-            headers["Authorization"] = f"Bearer {self.cfg.api_key.strip()}"
-
-        _ch, proxy = self.proxy_router.resolve(url, channel="ai_proxy")
-        client_kwargs: dict[str, Any] = {"timeout": self.cfg.timeout_sec, "trust_env": False}
-        if self._transport is not None:
-            client_kwargs["transport"] = self._transport
-        elif proxy:
-            client_kwargs["proxy"] = proxy
-
         # Fuse #6: strict serial concurrency = 1
         with self._serial_lock:
             try:
-                with httpx.Client(**client_kwargs) as client:
-                    resp = client.post(url, headers=headers, json=body)
-                    if resp.status_code == 400 and "thinking" in body:
-                        # P1-3: Auto-strip non-standard `thinking` field & retry once without tripping circuit breaker
-                        self._no_thinking_endpoints.add(ep_sig)
-                        body.pop("thinking", None)
-                        resp = client.post(url, headers=headers, json=body)
+                resp = self._post_chat(profile, body, self.cfg.timeout_sec)
             except httpx.HTTPError as exc:
-                self._handle_transient_error(task_type, est_in, f"Network error: {exc}", user_id=user_id)
+                self._handle_transient_error(task_type, est_in, f"Network error: {exc}", user_id=user_id, profile=profile)
                 raise LLMFuseTrippedError(f"LLM 请求网络异常：{exc}") from exc
 
             # Fuse #3: 401/402/403 -> immediate global trip on strike 1 (0 retries!)
             if resp.status_code in (401, 402, 403):
                 self._circuit_tripped = True
                 self._trip_reason = f"鉴权或余额异常 HTTP {resp.status_code}，已立即全局停机（0 重试）"
-                self._log_usage(task_type, est_in, 0, f"http_{resp.status_code}", self._trip_reason, user_id=user_id)
+                self._log_usage(task_type, est_in, 0, f"http_{resp.status_code}", self._trip_reason, user_id=user_id, profile=profile)
                 raise LLMFuseTrippedError(self._trip_reason)
 
             if resp.status_code >= 400:
-                self._handle_transient_error(task_type, est_in, f"HTTP {resp.status_code}", user_id=user_id)
+                self._handle_transient_error(task_type, est_in, f"HTTP {resp.status_code}", user_id=user_id, profile=profile)
                 raise LLMFuseTrippedError(f"LLM 返回错误 HTTP {resp.status_code}")
 
             try:
                 data = resp.json()
                 raw_text = str(data["choices"][0]["message"]["content"] or "")
             except Exception as exc:
-                self._handle_transient_error(task_type, est_in, f"Malformed JSON: {exc}", user_id=user_id)
+                self._handle_transient_error(task_type, est_in, f"Malformed JSON: {exc}", user_id=user_id, profile=profile)
                 raise LLMFuseTrippedError(f"LLM 响应格式异常：{exc}") from exc
 
             clean_text = THINK_TAG_RE.sub("", raw_text).strip()
@@ -414,17 +570,20 @@ class LLMCore:
             tok_out = int(u.get("completion_tokens") or estimate_tokens(clean_text))
             self._consecutive_errors = 0
             note_tag = f"ck:{item_key}" if item_key else ""
-            cost = self._log_usage(task_type, tok_in, tok_out, "ok", note_tag, user_id=user_id)
+            cost = self._log_usage(task_type, tok_in, tok_out, "ok", note_tag, user_id=user_id, profile=profile)
             return {
                 "text": clean_text,
                 "tok_in": tok_in,
                 "tok_out": tok_out,
                 "cost_usd": cost,
+                "model": profile["model"],
             }
 
-    def _handle_transient_error(self, task_type: str, est_in: int, reason: str, *, user_id: int = 1) -> None:
+    def _handle_transient_error(
+        self, task_type: str, est_in: int, reason: str, *, user_id: int, profile: dict[str, Any],
+    ) -> None:
         self._consecutive_errors += 1
         if self._consecutive_errors >= 3:
             self._circuit_tripped = True
             self._trip_reason = f"连续 3 次异常触发三振熔断：{reason}"
-        self._log_usage(task_type, est_in, 0, "error", reason, user_id=user_id)
+        self._log_usage(task_type, est_in, 0, "error", reason, user_id=user_id, profile=profile)

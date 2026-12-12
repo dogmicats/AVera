@@ -417,6 +417,18 @@ def normalize_content_type(raw: str | None) -> str:
     return alias_map.get(s, "")
 
 
+def catalog_content_type(raw: str | None) -> str:
+    """Keep custom keys queryable even when their plugin is temporarily offline."""
+    return normalize_content_type(raw) or (raw or "").strip().lower() or "jav"
+
+
+def content_type_filter(raw: str) -> set[str]:
+    keys = {catalog_content_type(k) for k in raw.split(",") if k.strip()}
+    if "cn" in keys:
+        keys.add("cn_studio")
+    return keys
+
+
 def infer_dir_default_content_type(name: str = "", path: str = "") -> str:
     """Smartly infer an optional directory default content_type from folder name / path."""
     hay = f"{name} {path}".strip()

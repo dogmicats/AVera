@@ -18,6 +18,7 @@ from urllib.parse import parse_qsl, unquote, urlencode
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 
+from server.api.v1.m3_router import mount_ai_routes
 from server.api.v1.router import get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
 from server.config import VERSION
@@ -92,6 +93,7 @@ def require_user_or_cast(request: Request, ctx: AppContext = Depends(get_ctx)) -
 
 def mount_m35_compat_routes(router: APIRouter) -> None:
     """Attach all M3.5a / M3.5b / M3.5c `/api/user/*` compat routes onto the `/api/user` APIRouter."""
+    mount_ai_routes(router, compat=True)
 
     # ==================================================================
     # High-Priority Public Endpoints (`ping`, `upstream`, `extensions`, `daily`, `banners`, `shorts`)

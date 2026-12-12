@@ -12,8 +12,10 @@ Usage (CLI):
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from itertools import groupby
 import json
 import os
 import shutil
@@ -43,8 +45,8 @@ LEGACY_USER_TABLES = [
     # 4. Subtitles
     "subtitle_choice", "subtitle_item", "subtitle_owned", "subtitle_version",
     # 5. AI assets
-    "media_palettes", "media_chapters", "plot_tags", "plot_tag_aliases",
-    "media_plot_tags", "story_scripts", "llm_usage_log", "still_embeddings",
+    "media_palettes", "media_plot_meta", "media_chapters", "plot_tags", "plot_tag_aliases",
+    "media_plot_tags", "story_scripts", "story_scripts_v2", "llm_usage_log", "still_embeddings",
     "still_attrs", "visual_channels", "actor_photos", "radar_follows",
     "actor_source_ids", "radar_items",
     # 7. Legacy self private extensions
@@ -63,6 +65,15 @@ LEGACY_EXT_STAGING_TABLES = (
 
 
 MIGRATION_STATE_SETTING_KEY = "migration_job_state"
+
+
+def _resolve_legacy_ck(keys: dict[int, str], mid: Any) -> tuple[str, bool]:
+    try:
+        legacy_id = int(mid)
+    except (TypeError, ValueError):
+        return f"LEGACY-RAW-{mid}", True
+    ck = keys.get(legacy_id)
+    return (ck, False) if ck else (f"LEGACY-ID-{legacy_id}", True)
 
 
 class MigrationCancelledError(Exception):
@@ -1384,14 +1395,7 @@ class LegacyMigrationEngine:
             self._set_stage("catalog", "skipped", "未检测到旧主片库")
 
         def resolve_ck(mid: Any) -> tuple[str, bool]:
-            try:
-                imid = int(mid)
-            except (TypeError, ValueError):
-                return f"LEGACY-RAW-{mid}", True
-            ck = id_to_ck.get(imid)
-            if ck:
-                return ck, False
-            return f"LEGACY-ID-{imid}", True
+            return _resolve_legacy_ck(id_to_ck, mid)
 
         def rec(table: str, source_n: int, migrated_n: int, ghost_n: int = 0, skipped_n: int = 0) -> None:
             reconciliation[table] = {
@@ -1883,55 +1887,7 @@ class LegacyMigrationEngine:
                         )
                     rec("subtitle_choice", len(rows), len(rows), ghosts)
 
-                if "subtitle_item" in tbls:
-                    rows = lconn.execute("SELECT subtitle_id, item_id, created_at FROM subtitle_item").fetchall()
-                    ghosts = 0
-                    for r in rows:
-                        ck, is_g = resolve_ck(r["item_id"])
-                        ghosts += int(is_g)
-                        uconn.execute(
-                            "INSERT OR IGNORE INTO subtitle_item(subtitle_id, canonical_key, created_at) VALUES(?,?,?)",
-                            (str(r["subtitle_id"]), ck, str(r["created_at"] or now)),
-                        )
-                    rec("subtitle_item", len(rows), len(rows), ghosts)
-
-                if "subtitle_owned" in tbls:
-                    rows = lconn.execute("SELECT item_id, filename, source, provider, created_at FROM subtitle_owned").fetchall()
-                    ghosts = 0
-                    for r in rows:
-                        ck, is_g = resolve_ck(r["item_id"])
-                        ghosts += int(is_g)
-                        uconn.execute(
-                            "INSERT OR IGNORE INTO subtitle_owned(canonical_key, filename, source, provider, created_at) VALUES(?,?,?,?,?)",
-                            (ck, str(r["filename"]), str(r["source"] or ""), str(r["provider"] or ""), str(r["created_at"] or now)),
-                        )
-                    rec("subtitle_owned", len(rows), len(rows), ghosts)
-
-                if "subtitle_version" in tbls:
-                    rows = lconn.execute("SELECT item_id, filename, source, provider, sid, action, created_at FROM subtitle_version").fetchall()
-                    existing_sv = {
-                        (r["canonical_key"], r["filename"], r["sid"], r["action"], r["created_at"])
-                        for r in uconn.execute("SELECT canonical_key, filename, sid, action, created_at FROM subtitle_version")
-                    }
-                    ghosts = 0
-                    mig = 0
-                    for r in rows:
-                        ck, is_g = resolve_ck(r["item_id"])
-                        ghosts += int(is_g)
-                        fname = str(r["filename"] or "")
-                        sid_s = str(r["sid"] or "")
-                        act_s = str(r["action"] or "")
-                        cat_s = str(r["created_at"] or now)
-                        key = (ck, fname, sid_s, act_s, cat_s)
-                        if key in existing_sv:
-                            continue
-                        existing_sv.add(key)
-                        uconn.execute(
-                            "INSERT INTO subtitle_version(canonical_key, filename, source, provider, sid, action, created_at) VALUES(?,?,?,?,?,?,?)",
-                            (ck, fname, str(r["source"] or ""), str(r["provider"] or ""), sid_s, act_s, cat_s),
-                        )
-                        mig += 1
-                    rec("subtitle_version", len(rows), mig, ghosts, len(rows) - mig)
+                self._migrate_subtitle_tables(lconn, uconn, tbls, resolve_ck, rec, now)
 
                 # 5. AI Experience Assets (lossless pass-through)
                 self._migrate_ai_tables(lconn, uconn, tbls, resolve_ck, rec, now, user_id)
@@ -2054,6 +2010,157 @@ class LegacyMigrationEngine:
             "completed_at": utc_now_iso(),
         }
 
+    def migrate_user_db_incremental(
+        self, user_db_path: Path, amane_db_path: Path | None = None, *, user_id: int = 1,
+    ) -> dict[str, Any]:
+        """Replay subtitle and AI data only. Never run catalog import, overrides or asset copies."""
+        with self.db.catalog_db() as catalog:
+            keys = {int(mid): ck for mid, ck in catalog.execute(
+                "SELECT legacy_metadata_id, canonical_key FROM catalog_items WHERE legacy_metadata_id IS NOT NULL"
+            )}
+            if amane_db_path:
+                existing = {r[0] for r in catalog.execute("SELECT canonical_key FROM catalog_items")}
+                with open_legacy_ro(Path(amane_db_path)) as source:
+                    cols = {r[1] for r in source.execute("PRAGMA table_info(metadata)")}
+                    if "id" in cols:
+                        for row in source.execute("SELECT " + ", ".join(
+                            col for col in ("id", "canonical_key", "number") if col in cols
+                        ) + " FROM metadata"):
+                            d = dict(row)
+                            mid = int(d["id"])
+                            ck = d.get("canonical_key") or normalize_number(d.get("number") or "") or f"LEGACY-ID-{mid}"
+                            if ck in existing:
+                                keys.setdefault(mid, ck)
+
+        missing: set[str] = set()
+
+        def resolve_ck(mid: Any) -> tuple[str, bool]:
+            if mid is None or not str(mid).strip():
+                return "", True
+            ck, ghost = _resolve_legacy_ck(keys, mid)
+            if ghost:
+                missing.add(str(mid))
+            return ck, ghost
+
+        receipt = {}
+
+        def rec(table, source_n, migrated_n, ghost_n=0, skipped_n=0):
+            receipt[table] = {"source": source_n, "migrated": migrated_n,
+                              "ghost_retained": ghost_n, "skipped": skipped_n}
+
+        now = utc_now_iso()
+        with open_legacy_ro(Path(user_db_path)) as src, self.db.user_db() as dst:
+            tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self._migrate_subtitle_tables(src, dst, tables, resolve_ck, rec, now)
+            # This repair pass must not replay unrelated radar, actor, palette or usage history.
+            repair_tables = tables & {
+                "media_plot_meta", "media_chapters", "plot_tags", "plot_tag_aliases", "media_plot_tags",
+                "story_scripts", "story_scripts_v2", "still_attrs", "still_embeddings", "visual_channels",
+            }
+            self._migrate_ai_tables(src, dst, repair_tables, resolve_ck, rec, now, user_id)
+        return {"ok": True, "mode": "incremental", "mapped_ids": len(keys),
+                "unresolved_ids": len(missing), "reconciliation": receipt}
+
+    @staticmethod
+    def _migrate_subtitle_tables(lconn, uconn, tbls, resolve_ck, rec, now):
+        for table in ("subtitle_item", "subtitle_owned", "subtitle_version"):
+            if table not in tbls:
+                continue
+            source = migrated = ghosts = 0
+            if table == "subtitle_version":
+                # Two actions can share the same timestamp. Keep their multiplicity across reruns.
+                seen = Counter(tuple(r) for r in uconn.execute(
+                    "SELECT canonical_key, filename, source, provider, sid, action, created_at FROM subtitle_version"
+                ))
+            for row in lconn.execute(f"SELECT * FROM {table}"):
+                source += 1
+                d = dict(row)
+                ck = str(d.get("canonical_key") or "").strip()
+                if not ck:
+                    ck, ghost = resolve_ck(d.get("item_id"))
+                    ghosts += int(ghost)
+                if not ck:
+                    continue
+                created = str(d.get("created_at") or d.get("updated_at") or "")
+                if table == "subtitle_item":
+                    cur = uconn.execute(
+                        "INSERT OR IGNORE INTO subtitle_item(subtitle_id, canonical_key, created_at) VALUES(?,?,?)",
+                        (str(d["subtitle_id"]), ck, created or now),
+                    )
+                elif table == "subtitle_owned":
+                    cur = uconn.execute(
+                        "INSERT OR IGNORE INTO subtitle_owned(canonical_key, filename, source, provider, analysis_only, created_at) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (ck, d["filename"], d.get("source") or "", d.get("provider") or "",
+                         int(d.get("analysis_only") or 0), created or now),
+                    )
+                else:
+                    key = (ck, *(str(d.get(k) or "") for k in ("filename", "source", "provider", "sid", "action")), created)
+                    if seen[key]:
+                        seen[key] -= 1
+                        continue
+                    cur = uconn.execute(
+                        "INSERT INTO subtitle_version(canonical_key, filename, source, provider, sid, action, created_at) "
+                        "VALUES(?,?,?,?,?,?,?)", key,
+                    )
+                migrated += cur.rowcount
+            rec(table, source, migrated, ghosts, source - migrated)
+
+    @staticmethod
+    def _migrate_normalized_chapters(lconn, uconn, tbls, columns, resolve_ck, rec, now):
+        meta = {}
+        if "media_plot_meta" in tbls:
+            meta = {row["metadata_id"]: dict(row) for row in lconn.execute("SELECT * FROM media_plot_meta")}
+        fields = ("idx", "start_ms", "end_ms", "kind", "title", "detail", "quote_line",
+                  "quote_ms", "quote_text", "spoiler", "thumb_ms")
+        total = migrated = ghosts = 0
+
+        def save(mid, chapters):
+            nonlocal total, migrated, ghosts
+            total += 1
+            d = meta.pop(mid, {})
+            if mid is None or not str(mid).strip():
+                return
+            ck, ghost = resolve_ck(mid)
+            if not ck:
+                return
+            ghosts += int(ghost)
+            status = d.get("status") or "ok"
+            sha, ver = d.get("subtitle_sha256") or "", d.get("prompt_ver") or "v1"
+            # Older imports created an empty v1 placeholder with a fresh timestamp.
+            # Repair it in place if the actual version does not already exist.
+            if sha or ver != "v1":
+                uconn.execute(
+                    "UPDATE OR IGNORE media_chapters SET subtitle_sha256=?, prompt_ver=? "
+                    "WHERE canonical_key=? AND subtitle_sha256='' AND prompt_ver='v1' AND summary='' "
+                    "AND trim(chapters_json) IN ('','[]') AND status='ok'", (sha, ver, ck),
+                )
+            cur = uconn.execute(
+                "INSERT INTO media_chapters(canonical_key, subtitle_sha256, prompt_ver, summary, chapters_json, status, updated_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(canonical_key, subtitle_sha256, prompt_ver) DO UPDATE SET "
+                "summary=excluded.summary, chapters_json=excluded.chapters_json, status=excluded.status, updated_at=excluded.updated_at "
+                "WHERE trim(media_chapters.chapters_json) IN ('','[]','null') AND "
+                "(excluded.chapters_json!='[]' OR (media_chapters.summary='' AND "
+                "(excluded.summary!='' OR media_chapters.status!=excluded.status)))",
+                (ck, sha, ver, d.get("summary") or "", json.dumps(chapters, ensure_ascii=False),
+                 "ok" if status == "done" else status, d.get("updated_at") or now),
+            )
+            migrated += cur.rowcount
+
+        if columns:
+            order = ", ".join(k for k in ("metadata_id", "idx", "id") if k in columns)
+            rows = lconn.execute(f"SELECT * FROM media_chapters ORDER BY {order}")
+            for mid, group in groupby(rows, key=lambda row: row["metadata_id"]):
+                if "chapters_json" in columns:
+                    row = dict(next(group))
+                    meta[mid] = {**row, **meta.get(mid, {})}
+                    save(mid, json.loads(row.get("chapters_json") or "[]"))
+                else:
+                    save(mid, [{k: row[k] if k in columns else None for k in fields} for row in group])
+        for mid in list(meta):
+            save(mid, [])
+        rec("media_chapters", total, migrated, ghosts, total - migrated)
+
     def _migrate_ai_tables(
         self,
         lconn: sqlite3.Connection,
@@ -2080,7 +2187,10 @@ class LegacyMigrationEngine:
                 )
             rec("media_palettes", len(rows), len(rows))
 
-        if "media_chapters" in tbls:
+        columns = {r[1] for r in lconn.execute("PRAGMA table_info(media_chapters)")}
+        if "media_plot_meta" in tbls or (columns and "chapters_json" not in columns):
+            self._migrate_normalized_chapters(lconn, uconn, tbls, columns, resolve_ck, rec, now)
+        elif "media_chapters" in tbls:
             rows = lconn.execute("SELECT * FROM media_chapters").fetchall()
             for r in rows:
                 d = dict(r)
@@ -2096,51 +2206,95 @@ class LegacyMigrationEngine:
                 )
             rec("media_chapters", len(rows), len(rows))
 
+        def media_key(d):
+            key = str(d.get("canonical_key") or "").strip()
+            return key or (resolve_ck(d["metadata_id"])[0] if d.get("metadata_id") is not None else "")
+
+        tag_id_to_name = {}
         if "plot_tags" in tbls:
             rows = lconn.execute("SELECT * FROM plot_tags").fetchall()
+            migrated = 0
             for r in rows:
                 d = dict(r)
-                uconn.execute(
-                    "INSERT OR IGNORE INTO plot_tags(name, status, hit_count, created_at) VALUES(?,?,?,?)",
-                    (str(d.get("name") or ""), str(d.get("status") or "seed"), int(d.get("hit_count") or 0), str(d.get("created_at") or now)),
-                )
-            rec("plot_tags", len(rows), len(rows))
+                name = str(d.get("name") or "").strip()
+                if not name:
+                    continue
+                if d.get("id") is not None:
+                    tag_id_to_name[int(d["id"])] = name
+                count = int(d["hit_count"] if d.get("hit_count") is not None else d.get("count") or 0)
+                migrated += uconn.execute(
+                    "INSERT INTO plot_tags(name, status, hit_count, created_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(name) DO UPDATE SET hit_count=excluded.hit_count, created_at=excluded.created_at "
+                    "WHERE plot_tags.hit_count=0 AND excluded.hit_count>0",
+                    (name, d.get("status") or "seed", count, d.get("created_at") or d.get("updated_at") or now),
+                ).rowcount
+            rec("plot_tags", len(rows), migrated, 0, len(rows) - migrated)
 
         if "plot_tag_aliases" in tbls:
             rows = lconn.execute("SELECT * FROM plot_tag_aliases").fetchall()
+            migrated = 0
             for r in rows:
                 d = dict(r)
-                uconn.execute(
-                    "INSERT OR IGNORE INTO plot_tag_aliases(alias, target, created_at) VALUES(?,?,?)",
-                    (str(d.get("alias") or ""), str(d.get("target") or ""), str(d.get("created_at") or now)),
-                )
-            rec("plot_tag_aliases", len(rows), len(rows))
+                alias = str(d.get("alias") or "").strip()
+                target = str(d.get("target") or d.get("canonical") or "").strip()
+                if not alias or not target:
+                    continue
+                migrated += uconn.execute(
+                    "INSERT INTO plot_tag_aliases(alias, target, created_at) VALUES(?,?,?) "
+                    "ON CONFLICT(alias) DO UPDATE SET target=excluded.target WHERE trim(plot_tag_aliases.target)=''",
+                    (alias, target, d.get("created_at") or d.get("updated_at") or now),
+                ).rowcount
+            rec("plot_tag_aliases", len(rows), migrated, 0, len(rows) - migrated)
 
         if "media_plot_tags" in tbls:
-            rows = lconn.execute("SELECT * FROM media_plot_tags").fetchall()
-            for r in rows:
+            total = migrated = 0
+            for r in lconn.execute("SELECT * FROM media_plot_tags"):
+                total += 1
                 d = dict(r)
-                ck = str(d.get("canonical_key") or "")
-                if not ck:
-                    ck, _ = resolve_ck(d.get("metadata_id"))
-                uconn.execute(
+                ck = media_key(d)
+                name = str(d.get("tag_name") or "").strip()
+                if not name and d.get("tag_id") is not None:
+                    try:
+                        name = tag_id_to_name.get(int(d["tag_id"]), "")
+                    except (TypeError, ValueError):
+                        continue
+                if not ck or not name:
+                    continue
+                migrated += uconn.execute(
                     "INSERT OR IGNORE INTO media_plot_tags(canonical_key, tag_name, confidence, created_at) VALUES(?,?,?,?)",
-                    (ck, str(d.get("tag_name") or ""), float(d.get("confidence") or 1.0), str(d.get("created_at") or now)),
-                )
-            rec("media_plot_tags", len(rows), len(rows))
+                    (ck, name, float(d["confidence"] if d.get("confidence") is not None else 1.0),
+                     d.get("created_at") or d.get("updated_at") or now),
+                ).rowcount
+            rec("media_plot_tags", total, migrated, 0, total - migrated)
 
-        if "story_scripts" in tbls:
-            rows = lconn.execute("SELECT * FROM story_scripts").fetchall()
-            for r in rows:
+        # Prefer v2 on style collisions. Pages remain an array for story-mode clients.
+        for table in ("story_scripts_v2", "story_scripts"):
+            if table not in tbls:
+                continue
+            total = migrated = 0
+            for r in lconn.execute(f"SELECT * FROM {table}"):
+                total += 1
                 d = dict(r)
-                ck = str(d.get("canonical_key") or "")
+                ck = media_key(d)
                 if not ck:
-                    ck, _ = resolve_ck(d.get("metadata_id"))
-                uconn.execute(
-                    "INSERT OR REPLACE INTO story_scripts(canonical_key, style, pages_json, updated_at) VALUES(?,?,?,?)",
-                    (ck, str(d.get("style") or "default"), str(d.get("pages_json") or "[]"), str(d.get("updated_at") or now)),
-                )
-            rec("story_scripts", len(rows), len(rows))
+                    continue
+                raw = d.get("pages_json") or "[]"
+                title = str(d.get("story_title") or "").strip()
+                if title:
+                    try:
+                        pages = json.loads(raw)
+                    except (ValueError, TypeError):
+                        pages = None
+                    if isinstance(pages, list) and pages and all(isinstance(page, dict) for page in pages):
+                        pages[0].setdefault("_story_title", title)
+                        raw = json.dumps(pages, ensure_ascii=False)
+                migrated += uconn.execute(
+                    "INSERT INTO story_scripts(canonical_key, style, pages_json, updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(canonical_key, style) DO UPDATE SET pages_json=excluded.pages_json, updated_at=excluded.updated_at "
+                    "WHERE trim(story_scripts.pages_json) IN ('','[]') AND excluded.pages_json!='[]'",
+                    (ck, d.get("style") or "default", raw, d.get("updated_at") or now),
+                ).rowcount
+            rec(table, total, migrated, 0, total - migrated)
 
         if "llm_usage_log" in tbls:
             rows = lconn.execute("SELECT * FROM llm_usage_log").fetchall()
@@ -2175,32 +2329,64 @@ class LegacyMigrationEngine:
                 d = dict(r)
                 ck = str(d.get("canonical_key") or "") or resolve_ck(d.get("metadata_id"))[0]
                 uconn.execute(
-                    "INSERT OR REPLACE INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) VALUES(?,?,?,?,?)",
+                    "INSERT OR IGNORE INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) VALUES(?,?,?,?,?)",
                     (ck, str(d.get("still_ref") or ""), str(d.get("model") or ""), d.get("vector_blob"), str(d.get("updated_at") or now)),
                 )
             rec("still_embeddings", len(rows), len(rows))
 
         if "still_attrs" in tbls:
-            rows = lconn.execute("SELECT * FROM still_attrs").fetchall()
-            for r in rows:
+            total = migrated = 0
+            for r in lconn.execute("SELECT * FROM still_attrs"):
+                total += 1
                 d = dict(r)
-                ck = str(d.get("canonical_key") or "") or resolve_ck(d.get("metadata_id"))[0]
-                uconn.execute(
-                    "INSERT OR REPLACE INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) VALUES(?,?,?,?)",
-                    (ck, str(d.get("still_ref") or ""), str(d.get("attrs_json") or "{}"), str(d.get("updated_at") or now)),
-                )
-            rec("still_attrs", len(rows), len(rows))
+                ck = media_key(d)
+                ref = str(d.get("still_ref") or d.get("still_key") or d.get("url") or "")
+                if not ck or not ref:
+                    continue
+                updated = d.get("updated_at") or now
+                raw = d.get("attrs_json")
+                if not raw:
+                    attrs = {k: d.get(k) for k in ("url", "clean_score", "mood_score", "crop_box",
+                                                    "person_score", "skin_ratio", "dup_of")}
+                    for field in ("persona_tags", "visual_tags", "outfit_tags"):
+                        value = d.get(field + "_json") or "[]"
+                        try:
+                            attrs[field] = json.loads(value)
+                        except (ValueError, TypeError):
+                            attrs[field] = value
+                    raw = json.dumps(attrs, ensure_ascii=False)
+                migrated += uconn.execute(
+                    "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET attrs_json=excluded.attrs_json, updated_at=excluded.updated_at "
+                    "WHERE still_attrs.attrs_json='{}' AND excluded.attrs_json!='{}'",
+                    (ck, ref, raw, updated),
+                ).rowcount
+                # AVera stores one vector per still. Prefer the semantic embedding.
+                for field, model in (("sem_vec_blob", "legacy_sem"), ("vec_blob", "legacy_vec")):
+                    blob = d.get(field)
+                    if isinstance(blob, bytes) and blob:
+                        uconn.execute(
+                            "INSERT OR IGNORE INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) "
+                            "VALUES(?,?,?,?,?)", (ck, ref, model, blob, updated),
+                        )
+                        break
+            rec("still_attrs", total, migrated, 0, total - migrated)
 
         if "visual_channels" in tbls:
             rows = lconn.execute("SELECT * FROM visual_channels").fetchall()
-            for r in rows:
+            migrated = 0
+            for idx, r in enumerate(rows, 1):
                 d = dict(r)
-                uconn.execute(
+                if int(d.get("hidden") or 0) == 1:
+                    continue
+                slug = str(d.get("slug") or f"legacy-vc-{d.get('id') or idx}")
+                preset = int(d["is_preset"] if d.get("is_preset") is not None else d.get("is_builtin") or 0)
+                migrated += uconn.execute(
                     "INSERT OR IGNORE INTO visual_channels(user_id, slug, name, prompt_text, is_preset, created_at) VALUES(?,?,?,?,?,?)",
-                    (user_id, str(d.get("slug") or ""), str(d.get("name") or ""), str(d.get("prompt_text") or ""),
-                     int(d.get("is_preset") or 0), str(d.get("created_at") or now)),
-                )
-            rec("visual_channels", len(rows), len(rows))
+                    (user_id, slug, d.get("name") or "", d.get("prompt_text") or "", preset,
+                     d.get("created_at") or d.get("updated_at") or now),
+                ).rowcount
+            rec("visual_channels", len(rows), migrated, 0, len(rows) - migrated)
 
         if "actor_photos" in tbls:
             rows = lconn.execute("SELECT * FROM actor_photos").fetchall()

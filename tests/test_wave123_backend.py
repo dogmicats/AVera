@@ -1,0 +1,335 @@
+"""SQLite and HTTP regressions for the legacy user import, scoped categories and model routing."""
+
+import json
+import sqlite3
+import time
+from contextlib import closing
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from server.ai.llm_core import LLMConfig, LLMCore, normalize_task_slot, resolve_profile_for_task
+from server.ai.subtitles import SubtitleCue, is_auto_plot_split_eligible
+from server.app import create_app
+from server.config import AveraSettings
+
+
+@pytest.fixture
+def client(tmp_path):
+    settings = AveraSettings(
+        db_dir=tmp_path / "db", assets_dir=tmp_path / "assets", plugins_dir=tmp_path / "plugins",
+        signing_secret="wave-test-signing-only", cookie_secure=False,
+        discovery_enabled=False, watchdog_interval_sec=3600, sandbox_mode=True,
+    )
+    # These tests drive the caretaker explicitly. Do not race its startup sweep.
+    api = TestClient(create_app(settings))
+    try:
+        yield api
+    finally:
+        api.close()
+
+
+def login(client, name):
+    data = {"username": name, "password": "TestPassword1!"}
+    if name == "admin":
+        assert client.post("/api/v1/auth/setup", json=data).status_code == 200
+    response = client.post("/api/v1/auth/login", json={**data, "device_name": name, "device_type": "desktop"})
+    return {"Authorization": "Bearer " + response.json()["bearer_token"]}
+
+
+def viewer(client, admin):
+    response = client.post("/api/v1/users", headers=admin, json={
+        "username": "viewer", "password": "TestPassword1!", "role": "viewer", "allowed_library_ids": [1, 2],
+    })
+    assert response.status_code == 200, response.text
+    return login(client, "viewer")
+
+
+def test_normalized_user_only_incremental_import(client, tmp_path):
+    ctx = client.app.state.ctx
+    path = tmp_path / "legacy.db"
+    catalog = tmp_path / "amane.db"
+    with ctx.db.catalog_db() as conn:
+        conn.executemany(
+            "INSERT INTO catalog_items(canonical_key, legacy_metadata_id, content_type, created_at, updated_at) "
+            "VALUES(?,?,'anime','old','old')",
+            [(f"ABC-{i:05}", i if i % 2 else None) for i in range(1, 10131)],
+        )
+        conn.execute("INSERT INTO actors(canonical_name, updated_at) VALUES('Test','then')")
+
+    def catalog_snapshot():
+        with ctx.db.catalog_db() as conn:
+            return {t: [tuple(row) for row in conn.execute(f"SELECT * FROM {t} ORDER BY id")]
+                    for t in ("catalog_items", "actors")}
+
+    snapshot = catalog_snapshot()
+    with closing(sqlite3.connect(catalog)) as db, db:
+        db.execute("CREATE TABLE metadata(id INTEGER PRIMARY KEY, number TEXT)")
+        db.executemany("INSERT INTO metadata VALUES(?,?)", [(i, f"ABC-{i:05}") for i in range(1, 10131)])
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE media_plot_meta(metadata_id PRIMARY KEY, summary, subtitle_sha256, prompt_ver,
+                                         status, fail_count, source, error, updated_at);
+            INSERT INTO media_plot_meta VALUES(1,'Summary','hash','v2','done',0,'ai','','2026-01-01');
+            INSERT INTO media_plot_meta VALUES(3,'','failed','v2','failed',1,'ai','error','2026-01-02');
+            CREATE TABLE media_chapters(id INTEGER PRIMARY KEY, metadata_id, idx, start_ms, end_ms, kind,
+                                        title, detail, quote_line, quote_ms, quote_text, spoiler, thumb_ms);
+            INSERT INTO media_chapters VALUES(1,1,2,1000,2000,'story','End','D',2,1500,'Q',1,1700);
+            INSERT INTO media_chapters VALUES(2,1,1,0,999,'intro','Start','D',1,500,'Q',0,700);
+            INSERT INTO media_chapters VALUES(3,2,1,0,999,'intro','No meta','D',1,500,'Q',0,700);
+            CREATE TABLE plot_tags(id, name, count, updated_at);
+            INSERT INTO plot_tags VALUES(5,'Tag',8,'yesterday');
+            CREATE TABLE plot_tag_aliases(alias, canonical);
+            INSERT INTO plot_tag_aliases VALUES('Alias','Tag'),('ignored','');
+            CREATE TABLE media_plot_tags(metadata_id, tag_id);
+            INSERT INTO media_plot_tags VALUES(1,5),(2,99);
+            CREATE TABLE story_scripts_v2(metadata_id, style, story_title, pages_json, prompt_ver, updated_at);
+            INSERT INTO story_scripts_v2 VALUES(1,'cinematic','Intro','[{"page":1,"narration":"hello"}]','v2','then');
+            CREATE TABLE still_attrs(still_key, metadata_id, url, clean_score, mood_score, persona_tags_json,
+                 visual_tags_json, outfit_tags_json, crop_box, person_score, skin_ratio, dup_of, vec_blob,
+                 sem_vec_blob, updated_at);
+            INSERT INTO still_attrs VALUES('k',2,'url',0.8,0.3,'["p"]','["v"]','["hat"]','1,2,3,4',0.5,0.1,
+                                           '',X'01',X'0203','then');
+            INSERT INTO still_attrs VALUES('k2',2,'u',0,0,'[]','[]','[]','',0,0,'',X'04',X'','then');
+            CREATE TABLE visual_channels(id, name, prompt_text, tags_json, color_hint, is_builtin, sort_order, updated_at, hidden);
+            INSERT INTO visual_channels VALUES(9,'Visible','prompt','[]','',1,0,'then',0),(10,'Hidden','','[]','',0,1,'then',1);
+            CREATE TABLE subtitle_item(item_id, subtitle_id, created_at);
+            CREATE TABLE subtitle_owned(item_id, filename, source, provider, created_at);
+            CREATE TABLE subtitle_version(item_id, filename, source, provider, sid, action, created_at);
+        """)
+        db.executemany("INSERT INTO subtitle_item VALUES(?,?,'then')", [(i, f"s{i}") for i in range(1, 7067)])
+        db.executemany("INSERT INTO subtitle_owned VALUES(?,'a.srt','src','provider','then')", [(i,) for i in range(7067, 8605)])
+        db.executemany("INSERT INTO subtitle_version VALUES(?,'a.srt','src','provider',?,'add','then')",
+                       [(i, f"s{i}") for i in range(8560, 10131)])
+    with ctx.db.user_db() as db:
+        db.execute("INSERT INTO media_chapters(canonical_key,updated_at) VALUES('ABC-00001','today')")
+    result = ctx.migration.migrate_user_db_incremental(path, catalog)
+    assert result["mapped_ids"] == 10130 and result["unresolved_ids"] == 0
+    for table, count in (("subtitle_item", 7066), ("subtitle_owned", 1538), ("subtitle_version", 1571)):
+        assert result["reconciliation"][table]["migrated"] == count
+    chapters = ctx.subtitles.get_chapters("ABC-00001")
+    assert chapters["summary"] == "Summary" and chapters["status"] == "ok"
+    assert [ch["idx"] for ch in chapters["chapters"]] == [1, 2]
+    assert chapters["chapters"][1] == {
+        "idx": 2, "start_ms": 1000, "end_ms": 2000, "kind": "story", "title": "End", "detail": "D",
+        "quote_line": 2, "quote_ms": 1500, "quote_text": "Q", "spoiler": 1, "thumb_ms": 1700,
+    }
+    assert chapters["ai_tags"] == ["Tag"]
+    assert ctx.subtitles.get_chapters("ABC-00003")["status"] == "failed"
+    assert ctx.subtitles.list_analyzed_films()["type_counts"] == {"anime": 2}
+    pages = ctx.subtitles.get_or_generate_story("ABC-00001", style="cinematic")["pages"]
+    assert pages == [{"page": 1, "narration": "hello", "_story_title": "Intro"}]
+    with ctx.db.user_db() as db:
+        db.execute("UPDATE media_chapters SET summary='Local' WHERE canonical_key='ABC-00001'")
+    ctx.migration.migrate_user_db_incremental(path, catalog)
+    assert catalog_snapshot() == snapshot
+    assert ctx.subtitles.get_chapters("ABC-00001")["summary"] == "Local"
+    with ctx.db.user_db() as db:
+        for table, count in (("media_chapters", 3), ("story_scripts", 1), ("media_plot_tags", 1),
+                             ("subtitle_item", 7066), ("subtitle_owned", 1538), ("subtitle_version", 1571)):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == count
+        assert db.execute("SELECT canonical_key FROM subtitle_version WHERE sid='s10130'").fetchone()[0] == "ABC-10130"
+        assert tuple(db.execute("SELECT hit_count, created_at FROM plot_tags WHERE name='Tag'").fetchone()) == (8, "yesterday")
+        assert db.execute("SELECT target FROM plot_tag_aliases WHERE alias='Alias'").fetchone()[0] == "Tag"
+        attrs = json.loads(db.execute("SELECT attrs_json FROM still_attrs WHERE still_ref='k'").fetchone()[0])
+        assert attrs["outfit_tags"] == ["hat"] and attrs["crop_box"] == "1,2,3,4"
+        assert [tuple(r) for r in db.execute("SELECT model, vector_blob FROM still_embeddings ORDER BY still_ref")] == [
+            ("legacy_sem", b"\x02\x03"), ("legacy_vec", b"\x04"),
+        ]
+        assert [tuple(r) for r in db.execute("SELECT slug,is_preset FROM visual_channels WHERE slug LIKE 'legacy-vc-%'")] == [
+            ("legacy-vc-9", 1),
+        ]
+
+
+def seed(ctx, types):
+    with ctx.db.catalog_db() as conn:
+        conn.executescript("""
+            INSERT INTO libraries(id,library_key,name,provider,root_path,config_json,created_at,updated_at) VALUES
+              (1,'local','Films','local','/private/media','{"default_content_type":"western"}','t','t'),
+              (2,'cloud','Films','strm','/private/network','{"is_cloud_mount":true}','t','t'),
+              (3,'secret','Films','emby','/private/secret','{}','t','t');
+        """)
+        for i, ct in enumerate(types, 1):
+            conn.execute(
+                "INSERT INTO catalog_items(id,canonical_key,number,content_type,created_at,updated_at) VALUES(?,?,?,?,'t','t')",
+                (i, ct, ct, ct),
+            )
+            conn.execute(
+                "INSERT INTO catalog_sources(item_id,provider,library_key,file_path,created_at,updated_at) "
+                "VALUES(?,'local',?,?,'t','t')", (i, "secret" if ct == "clip" else "local", f"{i}.mp4"),
+            )
+        conn.execute("INSERT INTO catalog_sources(item_id,provider,library_key,file_path,created_at,updated_at) "
+                     "VALUES(1,'strm','cloud','duplicate.strm','t','t')")
+
+
+def test_categories_and_analyzed_visibility(client):
+    ctx = client.app.state.ctx
+    admin = login(client, "admin")
+    types = ["western", "anime", "comic_3d", "clip", "custom_test", "cn", "cn_studio"]
+    seed(ctx, types)
+    headers = viewer(client, admin)
+    with ctx.db.user_db() as db:
+        db.executemany("INSERT INTO media_chapters(canonical_key, chapters_json,updated_at) VALUES(?,'[{}]','t')",
+                       [(ct,) for ct in types])
+        db.execute("INSERT INTO media_chapters(canonical_key,subtitle_sha256,updated_at) VALUES('anime','old','a')")
+        db.execute("UPDATE media_chapters SET summary='A Winter Tale' WHERE canonical_key IN ('western','clip')")
+        db.execute("INSERT INTO story_scripts(canonical_key,updated_at) VALUES('anime','t'),('clip','t')")
+    analyzed = "/api/v1/ai/analyzed"
+    assert client.get(analyzed, params={"q": "wINter"}, headers=headers).json()["type_counts"] == {"western": 1}
+    stories = client.get(analyzed, params={"story_only": 1}, headers=headers).json()
+    assert stories["total"] == 1 and [i["canonical_key"] for i in stories["items"]] == ["anime"]
+    cfg = client.get("/api/user/config", headers=headers).json()
+    assert "/private" not in json.dumps(cfg) and "root_path" not in json.dumps(cfg)
+    assert [(l["disambiguator"], l["is_cloud_mount"]) for l in cfg["libraries"]] == [("本地", False), ("网盘", True)]
+    assert cfg["libraries"][0]["default_content_type"] == "western"
+    assert [(t["key"], t["count"]) for t in cfg["content_types"]] == [
+        ("western", 1), ("anime", 1), ("comic_3d", 1), ("cn_studio", 1), ("cn", 2), ("custom_test", 1),
+    ]
+    for category in cfg["content_types"]:
+        data = client.get("/api/user/browse", params={"content_type": category["key"]}, headers=headers).json()
+        assert data["total"] == category["count"]
+        if category["key"] == "western":
+            assert data["items"][0]["content_type"] == "western"
+    for endpoint in ("/api/user/browse", "/api/v1/ai/analyzed", "/api/user/ai/analyzed", "/api/user/chapters/analyzed"):
+        result = client.get(endpoint, params={"content_type": "anime,comic_3d"}, headers=headers).json()
+        assert result["total"] == 2
+        assert {item["content_type"] for item in result["items"]} == {"anime", "comic_3d"}
+        if endpoint != "/api/user/browse":
+            assert result["type_counts"]["western"] == 1 and "clip" not in result["type_counts"]
+    assert ctx.subtitles.list_analyzed_films(content_type="western", limit=1)["total"] == 1
+    assert ctx.subtitles.list_analyzed_films(allowed_library_keys=set())["type_counts"] == {}
+
+
+def test_auto_split_policy_and_manual_override(client, monkeypatch):
+    ctx = client.app.state.ctx
+    types = ["jav", "cn_studio", "anime", "cn_selfie", "clip", "fc2", "western"]
+    seed(ctx, types)
+    assert is_auto_plot_split_eligible("comic_3d")
+    assert is_auto_plot_split_eligible("clip", config_override=["clip"])
+    assert not is_auto_plot_split_eligible("jav", config_override=[])
+    ctx.llm.save_config({"profiles": [{"id": "local", "base_url": "http://localhost:11434/v1", "model": "local"}],
+                         "task_routes": {"plot_split": "local"}})
+    cues = [SubtitleCue(i, i * 5000, i * 5000 + 3000, "Dialogue") for i in range(1, 31)]
+    monkeypatch.setattr(ctx.subtitles, "load_cues", lambda ck: (cues[:29] if ck in ("western", "fc2") else cues, "sha", False))
+    calls = []
+
+    def complete(**kwargs):
+        calls.append(kwargs["item_key"])
+        return {"text": json.dumps({"summary": "test", "chapters": [
+            {"start_line": 1, "end_line": 30, "title": "Scene", "kind": "intro", "quote_line": 1},
+        ]})}
+
+    monkeypatch.setattr(ctx.llm, "chat_complete", complete)
+    for ct in types:
+        ctx.ingest_pipeline._run_stage4({"canonical_key": ct}, {})
+    assert calls == types[:3]
+    calls.clear()
+    with ctx.db.user_db() as conn:
+        conn.execute("DELETE FROM media_chapters")
+    ctx.caretaker.run_job("ai_warmup")
+    assert calls == types[:3]
+    calls.clear()
+    ctx.subtitles.start_chapters_backfill(force=True)
+    deadline = time.monotonic() + 5
+    while ctx.subtitles.get_chapters_backfill_status()["running"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not ctx.subtitles.get_chapters_backfill_status()["running"]
+    assert sorted(calls) == sorted(types[:3])
+    for ct in ("cn_selfie", "clip"):
+        assert ctx.subtitles.analyze_chapters(ct, force=True)["status"] == "ok"
+    assert calls[-2:] == ["cn_selfie", "clip"]
+
+
+def test_profiles_routes_masking_and_admin_ping(client, monkeypatch):
+    ctx = client.app.state.ctx
+    admin = login(client, "admin")
+    seed(ctx, ["jav"])
+    restricted = viewer(client, admin)
+    payload = {
+        "profiles": [
+            {"id": "ds", "name": "DS", "base_url": "https://ds.invalid/v1", "model": "ds-model",
+             "api_key": "dummy-key-one", "price_in_per_m": 2, "price_out_per_m": 3, "temperature": 0.1},
+            {"id": "gemini", "name": "Gemini", "base_url": "https://gemini.invalid/v1", "model": "gem-model",
+             "api_key": "dummy-key-two", "price_in_per_m": 4, "price_out_per_m": 5, "disable_thinking": False},
+        ],
+        "default_profile_id": "ds",
+        "task_routes": {"search": "ds", "plot_split": "ds", "story": "gemini"},
+    }
+    api = "/api/v1/ai/llm"
+    compat = "/api/user/ai"
+    response = client.put(api + "/config", headers=admin, json=payload)
+    assert response.status_code == 200 and "dummy-key" not in response.text
+    cfg = client.get(compat + "/config", headers=admin).json()["config"]
+    assert cfg["default_profile_id"] == "ds" and cfg["task_routes"] == payload["task_routes"]
+    assert {t["key"] for t in cfg["task_slots"]} == {"search", "translate", "plot_split", "story", "creator_norm", "vision"}
+    assert all("api_key" not in p and p["has_api_key"] and p["api_key_masked"] for p in cfg["profiles"])
+    cfg["profiles"].reverse()
+    for mask in ("", "***", "..."):
+        cfg["profiles"][0]["api_key"] = mask
+        res = client.put(compat + "/config", headers=admin, json=cfg)
+        assert res.status_code == 200 and "dummy-key" not in res.text
+    assert client.get(api + "/config", headers=admin).json()["profiles"][1]["has_api_key"]
+    requests = []
+
+    def provider(req):
+        requests.append((str(req.url), req.headers.get("authorization"), json.loads(req.content)))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}],
+                                         "usage": {"prompt_tokens": 1000, "completion_tokens": 100}})
+
+    ctx.llm = LLMCore(ctx.db, ctx.proxy_router, transport=httpx.MockTransport(provider))
+    original_client = httpx.Client
+    seen = []
+
+    def checked_client(**kwargs):
+        seen.append(kwargs["trust_env"])
+        return original_client(**kwargs)
+
+    monkeypatch.setattr(httpx, "Client", checked_client)
+    assert ctx.llm.is_configured("smart_search")
+    for task in ("smart_search", "story_mode"):
+        ctx.llm.chat_complete(system_prompt="Test", user_prompt="ping", task_type=task)
+    assert [(url, key, body["model"]) for url, key, body in requests] == [
+        ("https://ds.invalid/v1/chat/completions", "Bearer dummy-key-one", "ds-model"),
+        ("https://gemini.invalid/v1/chat/completions", "Bearer dummy-key-two", "gem-model"),
+    ]
+    assert requests[0][2]["temperature"] == 0.1 and "thinking" not in requests[1][2]
+    with ctx.db.user_db() as db:
+        assert [tuple(r) for r in db.execute("SELECT model, cost FROM llm_usage_log ORDER BY id")] == [
+            ("ds-model", 0.0023), ("gem-model", 0.0045),
+        ]
+    for prefix in (api, compat):
+        assert client.put(prefix + "/config", json=payload, headers=restricted).status_code == 403
+        url = prefix + "/test-profile"
+        assert client.post(url, json={"profile_id": "ds"}, headers=restricted).status_code == 403
+        result = client.post(url, json={"profile_id": "gemini", "draft": {"api_key": "***"}}, headers=admin).json()
+        assert result["ok"] and result["model"] == "gem-model" and not result["error"]
+        assert requests[-1][2]["max_tokens"] == 8 and requests[-1][1] == "Bearer dummy-key-two"
+    assert not ctx.llm.test_profile("missing")["ok"]
+    assert not ctx.llm.test_profile("ds", {"base_url": "https://other.invalid/v1"})["ok"]
+    assert seen == [False] * 4
+
+    def denied(req):
+        return httpx.Response(401, json={"error": "dummy-key-two"})
+
+    ctx.llm._transport = httpx.MockTransport(denied)
+    ping = ctx.llm.test_profile("gemini")
+    assert not ping["ok"] and "401" in ping["error"] and "dummy-key" not in str(ping)
+    assert not ctx.llm._circuit_tripped
+
+
+def test_profile_fallback_and_aliases():
+    for slot, aliases in {
+        "search": ["smart_search", "query_expand"], "translate": ["translate_meta", "metadata_translate",
+        "translate_subtitle", "subtitle_translate"], "plot_split": ["chapters", "analyze_chapters"],
+        "story": ["story_mode", "story_script", "story_novel"], "creator_norm": ["creator_normalize"],
+        "vision": ["still_tag", "vlm"],
+    }.items():
+        assert all(normalize_task_slot(task) == slot for task in [slot, *aliases])
+    cfg = LLMConfig(base_url="https://fallback.invalid", model="legacy", profiles=[
+        {"id": "incomplete", "base_url": "https://example.invalid", "model": "missing-key"},
+        {"id": "local", "base_url": "http://localhost:11434/v1", "model": "local"},
+    ], default_profile_id="local", task_routes={"story": "incomplete"})
+    assert resolve_profile_for_task(cfg, "story_script")["model"] == "local"
+    cfg.default_profile_id = "missing"
+    assert resolve_profile_for_task(cfg, "story_script")["model"] == "legacy"

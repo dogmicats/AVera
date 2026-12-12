@@ -1561,7 +1561,7 @@ class AutoCreatorBootstrapService:
         )
         user_prompt = "Creators:\n" + "\n".join(summary_lines)
         try:
-            res = self.llm_core.chat_complete(sys_prompt, user_prompt, pool="backfill", temperature=0.1, max_tokens=600)
+            res = self.llm_core.chat_complete(sys_prompt, user_prompt, task_type="creator_norm", pool="backfill", max_tokens=600)
             txt = str((res or {}).get("text") or "").strip()
             m_json = re.search(r"\{[\s\S]*\}", txt)
             if not m_json:

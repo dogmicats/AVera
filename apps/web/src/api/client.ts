@@ -111,6 +111,7 @@ export async function fetchHome(fresh = false): Promise<HomeData> {
 }
 
 export interface BrowseQueryParams {
+  contentType?: string;
   limit?: number;
   offset?: number;
   q?: string;
@@ -191,6 +192,7 @@ export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResu
   sp.set('offset', String(params.offset ?? 0));
   if (params.q?.trim()) sp.set('q', params.q.trim());
   if (params.qmode && params.qmode !== 'and') sp.set('qmode', params.qmode);
+  if (params.contentType) sp.set('content_type', params.contentType);
   if (params.sort) sp.set('sort', params.sort);
   if (params.order) sp.set('order', params.order);
 
@@ -201,16 +203,9 @@ export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResu
     sp.set('libs', params.libraryIds.join(','));
   }
 
-  // core/filters.py: sub=1, mosaic=CRACKED|LEAKED|NONE, ctype=UNCENSORED
+  // Use server-computed marks. The legacy ctype filter conflicts with content channels.
   if (params.marks && params.marks.length > 0) {
-    const mosaicVals: string[] = [];
-    for (const mk of params.marks) {
-      if (mk === '中字') sp.set('sub', '1');
-      if (mk === '无码') sp.set('ctype', 'UNCENSORED');
-      if (mk === '破解') mosaicVals.push('CRACKED');
-      if (mk === '流出') mosaicVals.push('LEAKED');
-    }
-    if (mosaicVals.length > 0) sp.set('mosaic', mosaicVals.join(','));
+    sp.set('marks', params.marks.join(','));
   }
 
   // ratings 扩展钩子: myrating=4|5

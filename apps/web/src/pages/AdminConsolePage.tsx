@@ -69,7 +69,7 @@ import {
   LibraryAndCleanupTab,
   NetworkAndScraperAdvanced,
 } from '@/components/admin/ScraperQualityOrganizerPanels';
-import { BackupAndStoragePanel, PluginsAndMcpPanel } from '@/components/admin/PluginsMcpBackupPanels';
+import { BackupAndStoragePanel, LlmProfilePool, PluginsAndMcpPanel } from '@/components/admin/PluginsMcpBackupPanels';
 import { UsersAndSessionsPanel } from '@/components/admin/UsersAndSessionsPanel';
 
 type AdminTab = 'overview' | 'library' | 'ai' | 'system';
@@ -479,14 +479,15 @@ const AiAndSubtitlesTab: React.FC = () => {
     );
     if (!autoOpenedRef.current) {
       autoOpenedRef.current = true;
-      if (!nextUrl) {
+      if (!nextUrl && !cfg.default_profile_id) {
         setConfigOpen(true);
       }
     }
-  }, [cfg, presets]);
+  }, [cfg?.base_url, cfg?.model, presets]);
 
   const activePreset = useMemo(() => presets.find((p) => p.id === presetId) || null, [presets, presetId]);
   const hasSavedKey = Boolean(cfg?.has_api_key);
+  const poolDefault = cfg?.profiles?.find((p) => p.id === cfg.default_profile_id);
   const savedKeyMasked = String(cfg?.api_key_masked || '');
   const isConfigured = Boolean((cfg?.base_url || '').trim() && (cfg?.model || '').trim());
   const savedPreset = useMemo(
@@ -510,6 +511,7 @@ const AiAndSubtitlesTab: React.FC = () => {
     if (!name) return;
     try {
       await activateLlmProfile(name);
+      if (poolDefault) await saveV1LlmConfig({ default_profile_id: '' });
       setApiKey('');
       setShowKey(false);
       setTestState({ ok: null, msg: '' });
@@ -552,11 +554,13 @@ const AiAndSubtitlesTab: React.FC = () => {
             <span className="inline-flex items-center gap-1.5">
               <Cpu className="w-3.5 h-3.5" />
               当前模型：
-              {isConfigured
+              {poolDefault ? `${poolDefault.name} · ${poolDefault.model}` : isConfigured
                 ? `${savedPreset && savedPreset.id !== 'custom' ? `${savedPreset.shortName} · ` : ''}${String(cfg?.model || model)}`
                 : '未配置（下方选服务商并填入 Key 即可开启）'}
             </span>
-            {isConfigured && hasSavedKey ? (
+            {poolDefault ? (
+              <span className="text-[var(--text-dim)]">{poolDefault.has_api_key ? '已存密钥' : '使用方案池默认模型'}</span>
+            ) : isConfigured && hasSavedKey ? (
               <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-400/30">
                 已存密钥 {savedKeyMasked || '已保护'}
               </span>
@@ -577,14 +581,14 @@ const AiAndSubtitlesTab: React.FC = () => {
           {profiles.length > 0 ? (
             <select
               aria-label="快捷切换已保存的 AI 方案"
-              value={activeProfileName}
+              value={poolDefault ? '' : activeProfileName}
               onChange={(e) => {
                 if (e.target.value) void handleActivateSavedProfile(e.target.value);
               }}
               className="h-8 px-3 rounded-full bg-white/[0.08] border border-[var(--stroke-hi)] text-xs text-white focus:outline-none focus:border-[var(--accent)] cursor-pointer max-w-[240px]"
             >
-              {!activeProfileName ? (
-                <option value="" className="bg-[#161215] text-white/75">
+              {poolDefault || !activeProfileName ? (
+                <option value="" className="bg-[var(--card)] text-[var(--text-dim)]">
                   切换已保存方案 ({profiles.length})…
                 </option>
               ) : null}
@@ -621,6 +625,7 @@ const AiAndSubtitlesTab: React.FC = () => {
       {/* 按需展开的模型与多 Profile 配置区 */}
       {configOpen ? (
         <div className="glass-card p-6 space-y-5 text-xs border-[var(--stroke-hi)]">
+          {poolDefault && <p className="text-[var(--ink)]">当前默认使用「{poolDefault.name}」。保存或切换这里的配置后，将改用上方全局设置。</p>}
           {/* 已保存的 AI 方案下拉菜单（保存配置时自动沉淀，此处一键切换或删除） */}
           {profiles.length > 0 ? (
             <div className="flex flex-wrap items-center gap-2.5 pb-4 border-b border-white/[0.06]">
@@ -851,7 +856,7 @@ const AiAndSubtitlesTab: React.FC = () => {
                     if (activePreset.priceOutPerM !== undefined) payload.price_out_per_m = activePreset.priceOutPerM;
                     if (activePreset.disableThinking !== undefined) payload.disable_thinking = activePreset.disableThinking;
                   }
-                  await saveV1LlmConfig(payload);
+                  await saveV1LlmConfig({ ...payload, default_profile_id: '' });
                   // 自动沉淀到已保存方案列表（若已有同端点同模型方案则原地更新，否则自动命名新增）
                   const existingSame = profiles.find(
                     (p) =>
@@ -927,6 +932,8 @@ const AiAndSubtitlesTab: React.FC = () => {
           </div>
         </div>
       ) : null}
+
+      {cfg && <LlmProfilePool cfg={cfg} presets={presets} />}
 
       {/* 三大核心能力卡片 */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

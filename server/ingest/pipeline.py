@@ -20,7 +20,7 @@ from typing import Any
 
 from server.ai.llm_core import LLMFuseTrippedError
 from server.ai.palette import PaletteService
-from server.ai.subtitles import SubtitlePlotService
+from server.ai.subtitles import MIN_PLOT_LINES, SubtitlePlotService, is_auto_plot_split_eligible
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.ingest.pool import SubscriptionPoolService
@@ -809,13 +809,14 @@ class AutoIngestPipeline:
         }
 
         llm = self.translator.llm
-        llm_ready = bool(llm.cfg.base_url.strip()) and not llm.cfg.paused and not llm._circuit_tripped
+        llm_ready = llm.is_configured("translate") and not llm.cfg.paused and not llm._circuit_tripped
 
+        row = None
         # 1. Japanese title/plot backfill translation + FTS refresh (cache hits still work even if LLM paused)
         try:
             with self.db.catalog_db() as cconn:
                 row = cconn.execute(
-                    "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, studio, series, locked_fields_json "
+                    "SELECT id, canonical_key, number, title, plot, actors_json, tags_json, studio, series, locked_fields_json, content_type "
                     "FROM catalog_items WHERE canonical_key = ?",
                     (ck,),
                 ).fetchone()
@@ -884,13 +885,15 @@ class AutoIngestPipeline:
                 ).fetchone()
             if existing_ch and str(existing_ch["status"]) == "ok":
                 out["chapters_status"] = "already_ok"
-            elif not llm.cfg.base_url.strip():
+            elif not row or not is_auto_plot_split_eligible(row["content_type"]):
+                out["chapters_status"] = "ineligible_content_type"
+            elif not llm.is_configured("plot_split"):
                 out["chapters_status"] = "llm_unconfigured"
             elif llm.cfg.paused or llm._circuit_tripped:
                 out["chapters_status"] = "fuse_skipped"
             else:
                 cues, _sha, _ao = self.subtitles.load_cues(ck)
-                if len(cues) < 30:
+                if len(cues) < MIN_PLOT_LINES:
                     out["chapters_status"] = "insufficient_cues"
                 else:
                     try:

@@ -227,6 +227,9 @@ export interface ItemDetail extends MediaItem {
 }
 
 export interface LibraryInfo {
+  is_cloud_mount?: boolean;
+  default_content_type?: string;
+  disambiguator?: string;
   id: number;
   name: string;
   count: number;
@@ -264,6 +267,7 @@ export interface BrowseResult {
 }
 
 export interface ClientConfig {
+  content_types?: Array<{ key: string; label: string; count: number }>;
   version: string;
   image_token: string;
   playback_source: string;
@@ -817,6 +821,7 @@ export interface StorageReport {
 }
 
 export interface SavedView {
+  contentType?: string;
   id: string;
   name: string;
   libraryIds: number[];

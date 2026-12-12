@@ -839,7 +839,25 @@ export async function createScopedToken(
 }
 
 // --- 10. Dual-Pool LLM Budget, Multi-Profiles & Translation Backfill ---
+export interface V1LlmProfileItem {
+  id: string;
+  name: string;
+  base_url: string;
+  model: string;
+  has_api_key?: boolean;
+  api_key_masked?: string;
+  supports_vision?: boolean;
+  temperature?: number;
+  disable_thinking?: boolean;
+  price_in_per_m?: number;
+  price_out_per_m?: number;
+}
+
 export interface V1LlmConfigState {
+  profiles?: V1LlmProfileItem[];
+  default_profile_id?: string;
+  task_routes?: Record<string, string>;
+  task_slots?: Array<{ key: string; label: string; hint?: string }>;
   base_url?: string;
   api_key_masked?: string;
   has_api_key?: boolean;
@@ -880,12 +898,18 @@ export async function fetchV1LlmConfig(): Promise<V1LlmConfigResponse> {
   return { config: nested || {}, presets };
 }
 
-export async function saveV1LlmConfig(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+export async function saveV1LlmConfig(payload: Record<string, unknown>): Promise<{ ok: boolean; config: V1LlmConfigState }> {
   return transport.request('/api/v1/llm/config', { method: 'PUT', body: JSON.stringify(payload) });
 }
 
 export async function testV1LlmConfig(payload: { base_url?: string; api_key?: string; model?: string }): Promise<Record<string, unknown>> {
   return transport.request('/api/v1/llm/test', { method: 'POST', body: JSON.stringify(payload), timeoutMs: 20000 });
+}
+
+export async function testV1LlmProfile(payload: { profile_id?: string; draft?: Record<string, unknown> }) {
+  return transport.request<{ ok: boolean; latency_ms: number; error?: string }>('/api/v1/ai/llm/test-profile', {
+    method: 'POST', body: JSON.stringify(payload), timeoutMs: 20000,
+  });
 }
 
 export async function fetchV1LlmUsage(): Promise<Record<string, unknown>> {
@@ -1334,16 +1358,19 @@ export async function fetchAnalyzedFilmsV1(params: {
   offset?: number;
   q?: string;
   story_only?: boolean;
-} = {}): Promise<{ items: Array<Record<string, unknown>>; total: number }> {
+  content_type?: string;
+} = {}): Promise<{ items: Array<Record<string, unknown>>; total: number; type_counts?: Record<string, number> }> {
   const sp = new URLSearchParams();
   sp.set('limit', String(params.limit ?? 40));
   sp.set('offset', String(params.offset ?? 0));
   if (params.q?.trim()) sp.set('q', params.q.trim());
   if (params.story_only) sp.set('story_only', '1');
-  const res = await transport.request<{ items?: Array<Record<string, unknown>>; total?: number }>(
-    `/api/v1/ai/chapters?${sp.toString()}`,
+  if (params.content_type) sp.set('content_type', params.content_type);
+  const res = await transport.request<{ items?: Array<Record<string, unknown>>; total?: number; type_counts?: Record<string, number> }>(
+    `/api/v1/ai/analyzed?${sp.toString()}`,
   );
   return {
+    type_counts: res.type_counts,
     items: Array.isArray(res.items) ? res.items : [],
     total: Number(res.total ?? (res.items?.length || 0)),
   };

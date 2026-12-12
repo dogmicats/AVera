@@ -34,11 +34,21 @@ from server.ai.subtitle_providers import (
 )
 from server.config import ProxyRouter
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.domains.query_builder import visible_categories
+from server.media.classifier import catalog_content_type, content_type_filter
 from server.media.cloud_guard import get_cloud_mount_scope
 
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
 MIN_PLOT_LINES = 30
 PLOT_PROMPT_VER = "avera_plot_v1"
+
+AUTO_PLOT_TYPES = frozenset({"jav", "cn", "cn_studio", "anime", "comic_3d", "western", "fc2"})
+
+
+def is_auto_plot_split_eligible(content_type: str, *, config_override: list[str] | None = None) -> bool:
+    allowed = AUTO_PLOT_TYPES if config_override is None else config_override
+    return catalog_content_type(content_type) in allowed
+
 
 # Curated 60+ high-signal seed plot tropes (DESIGN_AI_EXPERIENCE.md §2.3)
 SEED_PLOT_TAGS: list[tuple[str, str]] = [
@@ -641,10 +651,9 @@ class SubtitlePlotService:
                 }
 
         cue_by_line = {c.line_no: c for c in cues}
-        llm_cfg = self.llm.cfg
         parsed_data: dict[str, Any] | None = None
 
-        if llm_cfg.base_url:
+        if self.llm.is_configured("plot_split"):
             compressed = compress_cues_for_llm(cues)
             seed_names = ", ".join(n for n, _ in SEED_PLOT_TAGS[:40])
             sys_prompt = (
@@ -801,9 +810,8 @@ class SubtitlePlotService:
 
         chapters = ch_data["chapters"]
         pages: list[dict[str, Any]] = []
-        llm_cfg = self.llm.cfg
 
-        if llm_cfg.base_url:
+        if self.llm.is_configured("story"):
             try:
                 brief = "\n".join(
                     f"第{c['idx']}幕({c['kind']}): {c['title']} - {c['detail']} | 金句: {c.get('quote_text', '')}"
@@ -1586,7 +1594,9 @@ class SubtitlePlotService:
                 "hint": "已命中本地永久翻译缓存（0 Token 消耗），可直接在播放器切换。",
             }
 
-        if not self.llm or not self.llm.is_configured():
+        if not self.llm or not (
+            self.llm.is_configured("translate") if isinstance(self.llm, LLMCore) else self.llm.is_configured()
+        ):
             raise RuntimeError("尚未配置 AI 模型接口，无法执行按需精译（请在「洗版与 AI 补译」页配置模型）。")
 
         text, _enc = decode_subtitle_bytes(raw_bytes)
@@ -1621,7 +1631,7 @@ class SubtitlePlotService:
                 sys_prompt,
                 "\n".join(lines),
                 pool="interactive",
-                temperature=0.2,
+                task_type="subtitle_translate",
                 max_tokens=1800,
             )
             chunks_run += 1
@@ -1788,27 +1798,66 @@ class SubtitlePlotService:
             })
         return {"ok": True, "tag": tag, "items": scenes, "total": len(scenes)}
 
-    def list_chapter_items(
-        self,
-        *,
-        limit: int = 30,
-        offset: int = 0,
-        sign_fn: Any = None,
+    def list_chapter_items(self, **kwargs: Any) -> dict[str, Any]:
+        return self.list_analyzed_films(**kwargs)
+
+    def list_analyzed_films(
+        self, *, limit: int = 30, offset: int = 0, sign_fn: Any = None, content_type: str = "",
+        q: str = "", story_only: bool = False,
+        allowed_library_keys: set[str] | None = None, hidden_ids: set[int] | None = None,
     ) -> dict[str, Any]:
-        """Paginated wall of items with generated AI chapters / story scripts (P0-9)."""
+        """Count visible films before category filtering. Hydrate only the requested page."""
         lim = max(1, min(100, int(limit or 30)))
         off = max(0, int(offset or 0))
+        selected = content_type_filter(content_type)
+        needle = q.strip().casefold()
+        with self.db.catalog_db() as cconn:
+            categories = dict(visible_categories(cconn, allowed_library_keys, hidden_ids))
+            matching_keys = {
+                ck for ck, number, title in cconn.execute("SELECT canonical_key, number, title FROM catalog_items")
+                if ck in categories and (needle in (number or "").casefold() or needle in (title or "").casefold())
+            } if needle else set()
+        counts: dict[str, int] = {}
+        total = 0
+        rows = []
+        story_cks = set()
+        mpt_by_ck: dict[str, list[str]] = {}
         with self.db.user_db() as uconn:
-            total = int(uconn.execute("SELECT COUNT(*) FROM media_chapters WHERE status = 'ok'").fetchone()[0])
-            rows = uconn.execute(
-                "SELECT canonical_key, chapters_json, updated_at FROM media_chapters "
-                "WHERE status = 'ok' ORDER BY updated_at DESC LIMIT ? OFFSET ?",
-                (lim, off),
-            ).fetchall()
-            story_cks = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM story_scripts")}
-            mpt_by_ck: dict[str, list[str]] = {}
-            for mr in uconn.execute("SELECT canonical_key, tag_name FROM media_plot_tags").fetchall():
-                mpt_by_ck.setdefault(str(mr["canonical_key"]), []).append(str(mr["tag_name"]))
+            seen = set()
+            ids = []
+            sql = "SELECT id, canonical_key, " + ("summary" if needle else "NULL") + " FROM media_chapters WHERE status='ok'"
+            if story_only:
+                sql += " AND canonical_key IN (SELECT canonical_key FROM story_scripts)"
+            for rid, ck, summary in uconn.execute(sql + " ORDER BY updated_at DESC, id DESC"):
+                if ck in seen or (ck not in categories and (allowed_library_keys is not None or hidden_ids)):
+                    continue
+                seen.add(ck)
+                if needle and ck not in matching_keys and needle not in ck.casefold() and needle not in (summary or "").casefold():
+                    continue
+                ct = categories.get(ck, "")
+                if ct:
+                    counts[ct] = counts.get(ct, 0) + 1
+                if selected and ct not in selected:
+                    continue
+                if off <= total < off + lim:
+                    ids.append(rid)
+                total += 1
+            if counts.get("cn"):
+                counts["cn"] += counts.get("cn_studio", 0)
+            if ids:
+                ph = ",".join("?" * len(ids))
+                rows = uconn.execute(
+                    f"SELECT canonical_key, chapters_json, summary, updated_at FROM media_chapters WHERE id IN ({ph}) "
+                    "ORDER BY updated_at DESC, id DESC", ids,
+                ).fetchall()
+                keys = [r["canonical_key"] for r in rows]
+                story_cks = {r[0] for r in uconn.execute(
+                    f"SELECT canonical_key FROM story_scripts WHERE canonical_key IN ({ph})", keys
+                )}
+                for ck, name in uconn.execute(
+                    f"SELECT canonical_key, tag_name FROM media_plot_tags WHERE canonical_key IN ({ph}) AND tag_name!=''", keys
+                ):
+                    mpt_by_ck.setdefault(ck, []).append(name)
         cks = [str(r["canonical_key"]) for r in rows]
         meta_map: dict[str, dict[str, Any]] = {}
         if cks:
@@ -1828,16 +1877,18 @@ class SubtitlePlotService:
             items.append({
                 "id": iid,
                 "canonical_key": ck,
+                "content_type": categories.get(ck, ""),
                 "number": str(m.get("number") or ck),
                 "title": str(m.get("title") or ""),
                 "actors": json.loads(m.get("actors_json") or "[]")[:3],
                 "chapter_count": len(chapters),
+                "summary": r["summary"] or "",
                 "plot_tags": mpt_by_ck.get(ck, []),
                 "has_story": ck in story_cks,
                 "poster": sign_fn(iid).get("thumb_md", "") if (callable(sign_fn) and iid and m.get("poster_path")) else "",
                 "updated_at": str(r["updated_at"]),
             })
-        return {"ok": True, "items": items, "total": total, "limit": lim, "offset": off}
+        return {"ok": True, "items": items, "total": total, "type_counts": counts, "limit": lim, "offset": off}
 
     def start_chapters_backfill(self, *, limit: int = 20, force: bool = False) -> dict[str, Any]:
         """Background batch chapter analysis with cancel switch & live progress (P0-9)."""
@@ -1851,7 +1902,10 @@ class SubtitlePlotService:
         with self.db.user_db() as uconn:
             done_cks = set() if force else {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status = 'ok'")}
         with self.db.catalog_db() as cconn:
-            all_cks = [str(r[0]) for r in cconn.execute("SELECT canonical_key FROM catalog_items ORDER BY id DESC")]
+            all_cks = [
+                ck for ck, ct in cconn.execute("SELECT canonical_key, content_type FROM catalog_items ORDER BY id DESC")
+                if is_auto_plot_split_eligible(ct)
+            ]
         targets = [ck for ck in all_cks if ck not in done_cks][:lim]
         self._chap_bf_state["total"] = len(targets)
 

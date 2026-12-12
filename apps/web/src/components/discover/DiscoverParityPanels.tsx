@@ -20,6 +20,7 @@ import { transport } from '@/adapters/transport';
 import {
   fetchActors,
   fetchBrowse,
+  fetchClientConfig,
   toggleActorFavorite,
   toggleFavorite,
   toggleWatchLater,
@@ -33,6 +34,7 @@ import {
   fetchVirtualFacets,
 } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
+import { channelLabel, ContentChannels } from '@/components/media/ContentChannels';
 import { useApp } from '@/state/appStore';
 import { EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 
@@ -496,50 +498,74 @@ export const VirtualFacetsPanel: React.FC = () => {
 /* =========================================================================
  * 5. 已用 AI 拆解的影片总览（对照鸿蒙 v3.0.1.0 AnalyzedFilmsPage）
  * ========================================================================= */
+const ANALYZED_PAGE_SIZE = 48;
 export const AnalyzedFilmsPanel: React.FC = () => {
   const navigate = useNavigate();
   const [q, setQ] = useState('');
   const [storyOnly, setStoryOnly] = useState(false);
+  const [contentType, setContentType] = useState('');
+  const [page, setPage] = useState(0);
+  const { data: cfg } = useQuery({ queryKey: ['client-config'], queryFn: fetchClientConfig });
 
-  const { data, isLoading } = useQuery({
-    queryKey: ['v1-analyzed-films', q, storyOnly],
-    queryFn: () => fetchAnalyzedFilmsV1({ limit: 48, offset: 0, q, story_only: storyOnly }),
+  const { data, isLoading, isError, refetch, isPlaceholderData } = useQuery({
+    queryKey: ['v1-analyzed-films', q.trim(), storyOnly, contentType, page],
+    queryFn: () => fetchAnalyzedFilmsV1({
+      limit: ANALYZED_PAGE_SIZE, offset: page * ANALYZED_PAGE_SIZE, q, story_only: storyOnly, content_type: contentType,
+    }),
+    placeholderData: (previous) => previous,
     enabled: !transport.isDemoMode(),
   });
 
   const items = data?.items ?? [];
+  const pages = Math.max(1, Math.ceil((data?.total ?? 0) / ANALYZED_PAGE_SIZE));
+  const channels = Object.entries(data?.type_counts ?? {}).map(([key, count]) => ({
+    key, count, label: channelLabel(key, cfg?.content_types),
+  }));
+  const paging = pages > 1 || page > 0 ? (
+    <div className="flex justify-center items-center gap-3 text-xs tabular-nums text-[var(--text-dim)]">
+      <GlassCapsule size="sm" disabled={!page || isPlaceholderData} className="disabled:opacity-40"
+        onClick={() => setPage(page - 1)}>上一页</GlassCapsule>
+      <span aria-live="polite">第 {page + 1} / {pages} 页</span>
+      <GlassCapsule size="sm" disabled={page + 1 >= pages || isPlaceholderData} className="disabled:opacity-40"
+        onClick={() => setPage(page + 1)}>下一页</GlassCapsule>
+    </div>
+  ) : null;
 
   return (
     <div className="space-y-4">
       <SectionHeader
         title="已用 AI 拆解的影片"
-        badge={`${data?.total ?? items.length} 部`}
-        subtitle="支持按番号/片名/剧情摘要搜索，点「视觉小说」直达图文故事模式"
-        action={
-          <div className="flex flex-wrap items-center gap-2">
+        badge={data ? `${data.total.toLocaleString()} 部` : undefined}
+        subtitle="按番号、片名或剧情摘要搜索，点「视觉小说」阅读图文故事"
+      />
+      <ContentChannels channels={channels} value={contentType} total={contentType ? undefined : data?.total}
+        onChange={(key) => { setContentType(key); setPage(0); }} />
+      <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 value={q}
-                onChange={(e) => setQ(e.target.value)}
+                onChange={(e) => { setQ(e.target.value); setPage(0); }}
                 placeholder="搜番号、标题或剧情…"
-                className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-48"
+                className="pl-8 pr-3 py-1.5 rounded-full bg-[var(--stroke)] border border-[var(--stroke)] text-xs w-48"
               />
             </div>
-            <GlassCapsule size="sm" active={storyOnly} onClick={() => setStoryOnly((v) => !v)}>
+            <GlassCapsule size="sm" active={storyOnly} onClick={() => { setStoryOnly(!storyOnly); setPage(0); }}>
               <BookOpen className="w-3.5 h-3.5" /> 仅看已有轻小说
             </GlassCapsule>
-          </div>
-        }
-      />
+        <div className="ml-auto">{paging}</div>
+      </div>
 
-      {isLoading ? (
+      {isError ? (
+        <EmptyGlassState title="已拆解影片暂时无法加载" desc="请检查连接和访问权限后重试。"
+          action={<GlassCapsule onClick={() => void refetch()}>重新加载</GlassCapsule>} />
+      ) : isLoading || isPlaceholderData ? (
         <div className="py-10 text-center text-xs text-[var(--text-dim)]">正在加载已拆解影片…</div>
       ) : items.length === 0 ? (
         <EmptyGlassState
           icon={<Sparkles className="w-6 h-6" />}
           title="暂无匹配的已拆解影片"
-          desc="在影片详情页点击「AI 拆解章节」或在管理台开启自动拆解后，影片会自动汇聚于此。"
+          desc={q || storyOnly || contentType ? '试试其他关键词，或放宽筛选条件。' : '在影片详情页点击「AI 拆解章节」，拆解完成后就能在这里看到。'}
         />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -548,7 +574,7 @@ export const AnalyzedFilmsPanel: React.FC = () => {
             const poster = String(it.fanart || it.poster || it.thumb || '');
             return (
               <div
-                key={`${mid}-${idx}`}
+                key={String(it.canonical_key || mid || idx)}
                 onClick={() => mid && navigate(`/item/${mid}`)}
                 className="glass-card p-3.5 flex gap-3.5 cursor-pointer hover:border-[var(--ink)] transition-colors"
               >
@@ -587,6 +613,7 @@ export const AnalyzedFilmsPanel: React.FC = () => {
           })}
         </div>
       )}
+      {items.length > 6 && !isPlaceholderData ? paging : null}
     </div>
   );
 };

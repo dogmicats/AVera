@@ -9,7 +9,7 @@ from typing import Any
 
 from server.ai.llm_core import LLMFuseTrippedError
 from server.ai.palette import PaletteService
-from server.ai.subtitles import SubtitlePlotService
+from server.ai.subtitles import MIN_PLOT_LINES, SubtitlePlotService, is_auto_plot_split_eligible
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.media.cloud_guard import get_cloud_mount_scope
@@ -472,7 +472,7 @@ class CaretakerService:
                     pass
             # Real LLM metadata backfill when configured & allowed
             cands = self.translator.scan_candidates(limit=10)
-            if cands and self.translator.llm.cfg.base_url.strip() and not self.translator.llm.cfg.paused:
+            if cands and self.translator.llm.is_configured("translate") and not self.translator.llm.cfg.paused:
                 try:
                     bres = self.translator.backfill_batch(limit=min(10, len(cands)), ignore_window=False)
                     translated_n = int(bres.get("translated") or 0) + int(bres.get("cache_hits") or 0)
@@ -689,19 +689,19 @@ class CaretakerService:
             cursor = self._get_job_cursor(job_id)
             with self.db.catalog_db() as cconn:
                 rows = cconn.execute(
-                    "SELECT id, canonical_key FROM catalog_items WHERE id > ? ORDER BY id ASC LIMIT 40",
+                    "SELECT id, canonical_key, content_type FROM catalog_items WHERE id > ? ORDER BY id ASC LIMIT 40",
                     (cursor,),
                 ).fetchall()
                 if not rows and cursor > 0:
                     cursor = 0
                     rows = cconn.execute(
-                        "SELECT id, canonical_key FROM catalog_items ORDER BY id ASC LIMIT 40"
+                        "SELECT id, canonical_key, content_type FROM catalog_items ORDER BY id ASC LIMIT 40"
                     ).fetchall()
             next_cursor = int(rows[-1]["id"]) if rows else 0
             stills_n = 0
             chapters_n = 0
             llm = getattr(self.subtitles, "llm", None)
-            llm_ok = bool(llm and llm.cfg.base_url.strip() and not llm.cfg.paused and not llm._circuit_tripped)
+            llm_ok = bool(llm and llm.is_configured("plot_split") and not llm.cfg.paused and not llm._circuit_tripped)
             existing_ch_cks: set[str] = set()
             if llm_ok and rows:
                 with self.db.user_db() as uconn:
@@ -714,10 +714,11 @@ class CaretakerService:
                 res = self.vision.index_item_stills(ck)
                 stills_n += int(res.get("indexed") or 0)
                 # Historical chapter backfill cursor (bounded to 5/run; strictly skips unconfigured/tripped LLM; NEVER pre-runs Story Mode!)
-                if llm_ok and chapters_n < 5 and ck not in existing_ch_cks:
+                if (llm_ok and chapters_n < 5 and ck not in existing_ch_cks
+                        and is_auto_plot_split_eligible(r["content_type"])):
                     try:
                         cues, _sha, _ao = self.subtitles.load_cues(ck)
-                        if len(cues) >= 30:
+                        if len(cues) >= MIN_PLOT_LINES:
                             cres = self.subtitles.analyze_chapters(ck, ignore_window=False)
                             if cres.get("fuse_tripped"):
                                 llm_ok = False

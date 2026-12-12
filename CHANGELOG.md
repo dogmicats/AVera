@@ -3,9 +3,22 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-12 19:22
+## [0.3.5-m3.5.1] - 2026-12-12 20:22
 
-> 影响前序版本：① 多用户分库权限进一步收口至创作者体系（`GET /api/v1/creators`、`GET /api/v1/creators/{id}`、`GET /api/v1/creators/suggestions`）：受限用户仅可见授权库内的作品计数、封面与建议，访问无授权作品的创作者统一返回 404；② 影片详情（`GET /api/v1/catalog/items/{ck}` 与兼容详情接口）对普通 viewer 账号隐藏原始宿主机/SMB 绝对路径与 `emby_raw_path`，仅返回安全文件名，管理员保留完整路径与一键复制按钮。
+> 影响前序版本：① 后台自动剧情章节拆解（入库第 4 棒、自治管家 `ai_warmup` 与批量回填）默认跳过 `cn_selfie` 与 `clip`（避免对无剧本自拍/小视频空烧 Token 与污染桥段库），单部手动触发仍完全可用；② 新版 React 媒体库页重构为「大类频道切换 + 上行搜索/排序下拉 + 下行有标签分层目录/特征 + 色彩情绪收进更多筛选」，目录超 8 个默认折叠且同名目录自动追加「本地 / 网盘」区分；③ LLM 配置新增多模型方案池与 6 场景独立路由（未配置路由时 100% 沿用全局默认模型）。
+
+### Upgraded & Fixed (旧库 `amane-user-dev` 全量拆表无损迁入 + 大类分空间媒体库重构 + LLM 多模型按功能独立路由)
+- **旧版 `amane-user-dev` 拆表迁移全量适配 (`server/db/migrate_v3.py`, `tests/test_wave123_backend.py`)**:
+  - 支持 `media_plot_meta`（`status='done'` → `'ok'`）+ 按章分行的 `media_chapters` 自动聚合迁移；
+  - 支持 `plot_tags.count`、`plot_tag_aliases.canonical`、`media_plot_tags(metadata_id, tag_id)` 按 ID 反查标签名；
+  - 支持 `story_scripts_v2` 视觉轻小说、富字段 `still_attrs`（同步迁出 `sem_vec_blob`/`vec_blob` 至 `still_embeddings`）、无 `slug` 的 `visual_channels`（自动跳过隐藏项），以及 `subtitle_item`/`subtitle_owned`/`subtitle_version` 按 `item_id` 映射，新增幂等无损增量接口 `migrate_user_db_incremental()`。
+- **按内容大类分空间管理、AI 白名单与媒体库前端重做 (`server/compat/router.py`, `server/domains/query_builder.py`, `server/ai/subtitles.py`, `server/api/v1/m3_router.py`, `server/ingest/pipeline.py`, `server/caretaker/service.py`, `apps/web/src/{pages/LibraryPage.tsx,components/media/ContentChannels.tsx,components/discover/DiscoverParityPanels.tsx,api/client.ts,api/averaV1.ts,types/amane.ts}`)**:
+  - `GET /api/user/config` 返回按多用户权限过滤的实时 `content_types` 计数，并为同名媒体库自动生成安全 `disambiguator`（`本地` / `网盘` / `Emby`，不暴露宿主机路径）；
+  - React 媒体库页彻底消除「24 颗同类灰胶囊混排」，落地「大类频道切换条（自动适配当前大类特征、隐藏无关日系项并给国产自拍提供创作者/视觉查重快捷入口）+ 搜索与排序下拉分离 + 有左标签可折叠目录/特征行 + 色彩情绪移入高级抽屉 + 仅在有筛选时出现的已选条件条」；
+  - 「已用 AI 拆解的影片」补齐服务端 `q` / `story_only` / `content_type` 筛选与前端大类胶囊和分页，支持流畅浏览万部级拆解库。
+- **LLM 多模型方案池与 6 场景按功能独立路由 (`server/ai/llm_core.py`, `server/api/v1/{m2_router,m3_router}.py`, `server/compat/m35_compat.py`, `apps/web/src/components/admin/PluginsMcpBackupPanels.tsx`)**:
+  - `LLMCore` 扩展 `profiles` / `default_profile_id` / `task_routes` 与 6 大功能槽位（`search`、`translate`、`plot_split`、`story`、`creator_norm`、`vision`），按任务自动选择对应模型端点、密钥与单价计费，同时保持 7 道安全熔断与双池日限额；
+  - 新增 `POST /api/v1/ai/llm/test-profile` 单方案连通测试（密钥脱敏且重保存不丢失），Web 控制台新增折叠式「高级设置：多模型方案与按功能独立指派」面板；同步导出 `packages/api-schema/openapi-v1.json`（521 条路径）。
 
 ### Hardened & Fixed (`gpt-6.3-astra` 增量代码巡检 R1–R10 全清零)
 - **R1 / R7 / R8 / R9 非 JAV 后台自动刮削巡检修复与加固 (`server/domains/creator_enrichment.py`, `server/scraper/{stashbox,tpdb,anime_dlsite}.py`, `server/app.py`)**:

@@ -17,13 +17,27 @@ from typing import Any, Callable
 
 from server.db.connection import DatabaseManager
 from server.db.text_norm import norm_query
-from server.media.classifier import normalize_content_type
+from server.media.classifier import catalog_content_type, content_type_filter
 from server.media.fingerprint import compute_rel_path
 from server.providers.base import compute_marks
 
 _SQLITE_IN_BATCH = 500
 _PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9]{1,11}$")
 _TOKEN_SPLIT_RE = re.compile(r"[\s\-_/]+")
+
+def visible_categories(conn, allowed_library_keys: set[str] | None, hidden_ids: set[int] | None = None):
+    """Yield each visible item once, even when several authorized sources point to it."""
+    if allowed_library_keys == set():
+        return
+    sql = "SELECT id, canonical_key, content_type FROM catalog_items"
+    params = tuple(allowed_library_keys or ())
+    if params:
+        marks = ",".join("?" * len(params))
+        sql += f" WHERE id IN (SELECT item_id FROM catalog_sources WHERE library_key IN ({marks}))"
+    for iid, ck, raw in conn.execute(sql, params):
+        if not hidden_ids or iid not in hidden_ids:
+            yield ck, catalog_content_type(raw)
+
 
 CORE_SORTS: dict[str, tuple[str, str]] = {
     "recent": ("m.updated_at", "desc"),
@@ -758,14 +772,8 @@ class UnifiedQueryBuilder:
 
         mosaic_vals = [m.upper() for m in _parse_str_csv(str(params.get("mosaic") or ""), max_items=6)]
         ctype_vals = [c.upper() for c in _parse_str_csv(str(params.get("ctype") or ""), max_items=10)]
-        content_types_filter = [
-            normalize_content_type(c)
-            for c in _parse_str_csv(str(params.get("content_types") or params.get("content_type") or ""), max_items=10)
-            if normalize_content_type(c)
-        ]
+        content_types_filter = content_type_filter(str(params.get("content_types") or params.get("content_type") or ""))
         req_marks_filter = _parse_str_csv(str(params.get("marks") or ""), max_items=8)
-        if "cn" in content_types_filter and "cn_studio" not in content_types_filter:
-            content_types_filter.append("cn_studio")
         orientation_filter = str(params.get("orientation") or "").strip().lower()
         duration_bucket = str(params.get("duration_bucket") or "").strip().lower()
         has_metadata_raw = params.get("has_metadata")
@@ -914,7 +922,7 @@ class UnifiedQueryBuilder:
 
                 # Canonical Content Types (7-type taxonomy)
                 if content_types_filter:
-                    item_ct = normalize_content_type(r.get("content_type") or "") or "jav"
+                    item_ct = catalog_content_type(r.get("content_type"))
                     if item_ct not in content_types_filter:
                         continue
 
@@ -1292,7 +1300,7 @@ class UnifiedQueryBuilder:
                     "series": r["series"] or "",
                     "release_date": r["release_date"] or "",
                     "runtime_sec": int(r["runtime_sec"] or sinfo.get("max_duration") or 0),
-                    "content_type": normalize_content_type(r.get("content_type") or "") or "jav",
+                    "content_type": catalog_content_type(r.get("content_type")),
                     "media_orientation": str(r.get("media_orientation") or ""),
                     "episode_group_key": str(r.get("episode_group_key") or ""),
                     "episode_no": str(r.get("episode_no") or ""),

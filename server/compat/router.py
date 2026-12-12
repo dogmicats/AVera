@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import Counter
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -19,7 +20,9 @@ from server.config import FINISH_RATIO, VERSION
 from server.context import AppContext
 from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
-from server.domains.query_builder import BadFilterError
+from server.domains.query_builder import BadFilterError, visible_categories
+from server.media.classifier import get_all_content_type_meta
+from server.media.cloud_guard import looks_like_cloud_mount
 from server.providers.base import compute_marks, source_filename
 from server.rbac import assert_item_allowed, resolve_allowed_library_keys
 
@@ -119,17 +122,39 @@ def build_compat_router() -> APIRouter:
                 "SELECT library_key, COUNT(DISTINCT item_id) AS cnt FROM catalog_sources GROUP BY library_key"
             ).fetchall()
         }
-        return [
-            {
-                "id": int(r["id"]),
-                "key": r["library_key"],
-                "name": r["name"],
-                "provider": r["provider"],
-                "count": cnt_map.get(str(r["library_key"]), 0),
+        libraries = []
+        groups = {}
+        for r in cconn.execute("SELECT id, library_key, name, provider, config_json, root_path FROM libraries ORDER BY id"):
+            if allowed_libs is not None and r["library_key"] not in allowed_libs:
+                continue
+            try:
+                config = json.loads(r["config_json"] or "{}")
+            except ValueError:
+                config = {}
+            if not isinstance(config, dict):
+                config = {}
+            provider = r["provider"]
+            cloud = config.get("is_cloud_mount")
+            if cloud is None:
+                cloud = provider == "strm" or looks_like_cloud_mount(r["name"], r["root_path"])
+            lib = {
+                "id": int(r["id"]), "key": r["library_key"], "name": r["name"],
+                "provider": provider, "count": cnt_map.get(r["library_key"], 0),
+                "is_cloud_mount": bool(cloud),
+                "default_content_type": str(config.get("default_content_type") or ""),
+                "disambiguator": "",
             }
-            for r in cconn.execute("SELECT id, library_key, name, provider FROM libraries ORDER BY id")
-            if allowed_libs is None or str(r["library_key"] or "") in allowed_libs
-        ]
+            libraries.append(lib)
+            label = {"emby": "Emby", "jellyfin": "Jellyfin"}.get(provider, "网盘" if cloud else "本地")
+            groups.setdefault(r["name"], []).append((lib, label))
+        for group in groups.values():
+            if len(group) < 2:
+                continue
+            counts = Counter(label for _, label in group)
+            for lib, label in group:
+                # Stable ids also work for shared parents and remote URLs without exposing paths.
+                lib["disambiguator"] = label if counts[label] == 1 else f"{label} #{lib['id']}"
+        return libraries
 
     @router.get("/config")
     def compat_config(
@@ -139,7 +164,19 @@ def build_compat_router() -> APIRouter:
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         with ctx.db.catalog_db() as cconn:
             libs = _list_libraries_with_counts(cconn, allowed_libs)
+            hidden = ctx.smart_groups.get_hidden_item_ids(scope="catalog")
+            counts = Counter(ct for _, ct in visible_categories(cconn, allowed_libs, hidden))
+        labels = {
+            "jav": "JAV", "cn_selfie": "国产自拍/网黄", "western": "欧美", "anime": "里番",
+            "comic_3d": "3D/AI漫剧", "cn_studio": "国产厂牌", "cn": "国产", "fc2": "FC2", "clip": "小视频",
+        }
+        meta = get_all_content_type_meta()
+        for key in sorted(counts.keys() - labels.keys()):
+            labels[key] = meta.get(key, {}).get("label") or key
+        if counts["cn"]:
+            counts["cn"] += counts["cn_studio"]  # Legacy cn filter includes studio titles.
         return {
+            "content_types": [{"key": k, "label": label, "count": counts[k]} for k, label in labels.items() if counts[k]],
             "version": VERSION,
             "playback_source": "avera.local",
             "image_token": "",

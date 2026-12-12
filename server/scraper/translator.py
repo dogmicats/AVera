@@ -122,7 +122,7 @@ class MetadataTranslator:
             )
             last_out = res["text"]
             if not looks_untranslated(last_out, src):
-                self.save_cache(src, last_out, field_type, provider=self.llm.cfg.model)
+                self.save_cache(src, last_out, field_type, provider=res.get("model") or self.llm.cfg.model)
                 return {
                     "ok": True,
                     "status": "translated" if idx == 0 else "translated_retry",
