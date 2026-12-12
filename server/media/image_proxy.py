@@ -60,6 +60,9 @@ def referer_for_url(url: str) -> str:
     return ""
 
 
+_TRANSPARENT_PROXY_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
 def _ip_is_forbidden(ip_str: str) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str)
@@ -73,6 +76,15 @@ def _ip_is_forbidden(ip_str: str) -> bool:
         or ip.is_reserved
         or ip.is_unspecified
     )
+
+
+def _ip_is_transparent_proxy_fake_ip(ip_str: str) -> bool:
+    """RFC 2544 (198.18.0.0/15) used as Fake-IP pool by Clash/Mihomo/Sing-box/Surge."""
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return isinstance(ip, ipaddress.IPv4Address) and ip in _TRANSPARENT_PROXY_FAKE_IP_NET
 
 
 def _url_matches_origin_base(url: str, base: str) -> bool:
@@ -116,17 +128,23 @@ def is_safe_public_url(
         b = (base or "").strip().rstrip("/")
         if b and _url_matches_origin_base(raw, b):
             return True, "allowed_library_origin"
-    if host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".lan", ".internal")):
+    norm_host = host.rstrip(".")
+    if (
+        not norm_host
+        or norm_host in ("localhost", "localhost.localdomain")
+        or norm_host.endswith((".local", ".lan", ".internal", ".home", ".arpa"))
+    ):
         return False, f"Forbidden internal hostname: {host}"
-    # Literal IP check
+    # Literal IP check (always strict — never allow literal 198.18.x.x or private IPs)
     try:
-        ip = ipaddress.ip_address(host)
+        ip = ipaddress.ip_address(norm_host)
         if _ip_is_forbidden(str(ip)):
             return False, f"Forbidden internal IP: {host}"
         return True, "ok"
     except ValueError:
         pass
-    # DNS resolution check (all returned A/AAAA records must be public)
+    # DNS resolution check (all returned A/AAAA records must be public, or transparent-proxy Fake-IP for FQDNs)
+    is_public_fqdn = "." in norm_host and not norm_host.startswith(".")
     try:
         infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
     except OSError:
@@ -136,8 +154,13 @@ def is_safe_public_url(
         return True, "dns_deferred_to_proxy"
     for info in infos:
         sockaddr = info[4]
-        if sockaddr and _ip_is_forbidden(str(sockaddr[0])):
-            return False, f"Hostname {host} resolves to forbidden IP {sockaddr[0]}"
+        if not sockaddr:
+            continue
+        resolved_ip = str(sockaddr[0])
+        if _ip_is_forbidden(resolved_ip):
+            if is_public_fqdn and _ip_is_transparent_proxy_fake_ip(resolved_ip):
+                continue
+            return False, f"Hostname {host} resolves to forbidden IP {resolved_ip}"
     return True, "ok"
 
 

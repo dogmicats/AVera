@@ -134,6 +134,27 @@ def test_image_dns_failure_requires_proxy(tmp_path, monkeypatch):
     assert image_proxy.fetch_remote_image_cached(url, ctx)
 
 
+def test_transparent_proxy_fake_ip_allowed_for_public_fqdn_only(tmp_path, monkeypatch):
+    ctx = image_ctx(tmp_path, monkeypatch, lambda r: httpx.Response(200, content=b"\xff\xd8\xff\xe0" + b"0" * 64))
+    monkeypatch.setattr(image_proxy.socket, "getaddrinfo", lambda *a, **k: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.23", 443)),
+    ])
+    # Public FQDN resolved via Clash/Mihomo/Sing-box Fake-IP pool (198.18.0.0/15) must succeed
+    assert image_proxy.is_safe_public_url("https://www.giga-web.jp/db_titles/ghmt/ghmt36/pac_s.jpg")[0]
+    fetched = image_proxy.fetch_remote_image_cached("https://www.giga-web.jp/db_titles/ghmt/ghmt36/pac_s.jpg", ctx)
+    assert fetched is not None and fetched[0].is_file()
+    # Literal Fake-IP, single-label internal host, and reserved suffixes must remain blocked
+    assert not image_proxy.is_safe_public_url("http://198.18.0.23/internal")[0]
+    assert not image_proxy.is_safe_public_url("http://redis/dump")[0]
+    assert not image_proxy.is_safe_public_url("https://nas.local./cover.jpg")[0]
+    # True private/loopback/metadata DNS targets must remain blocked
+    for forbidden_ip in ("127.0.0.1", "192.168.1.1", "10.0.0.1", "169.254.169.254"):
+        monkeypatch.setattr(image_proxy.socket, "getaddrinfo", lambda *a, _ip=forbidden_ip, **k: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (_ip, 443)),
+        ])
+        assert not image_proxy.is_safe_public_url("https://www.giga-web.jp/cover.jpg")[0]
+
+
 def test_image_cache_concurrent_writers_have_distinct_temp_files(tmp_path, monkeypatch):
     ctx = image_ctx(tmp_path, monkeypatch, lambda r: httpx.Response(200, content=b"image" * 20))
     barrier = Barrier(2)
