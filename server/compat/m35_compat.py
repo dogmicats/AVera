@@ -895,6 +895,54 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     def compat_actor_gallery_del(aid: int, url: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         return ctx.discovery.delete_actor_gallery_url(aid, url, user_id=principal.user_id)
 
+    @router.post("/actors/gallery/audit")
+    def compat_actor_gallery_audit(
+        payload: dict[str, Any] | None = None,
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = payload or {}
+        return ctx.discovery.audit_actor_galleries(
+            actor_id=int(body.get("actor_id") or 0),
+            user_id=principal.user_id,
+            max_actors=int(body.get("max_actors") or 0),
+        )
+
+    @router.get("/actors/{aid}/live-portrait")
+    @router.head("/actors/{aid}/live-portrait", include_in_schema=False)
+    def compat_actor_live_portrait(
+        aid: int,
+        _user: AuthPrincipal = Depends(require_user_or_cast),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        from server.media.live_portrait import get_live_portrait_path
+        p = get_live_portrait_path(ctx.discovery.assets_dir, aid)
+        if not p:
+            raise HTTPException(status_code=404, detail="Live portrait not found")
+        return FileResponse(
+            path=str(p),
+            media_type="image/webp",
+            headers={"Cache-Control": "private, max-age=604800"},
+        )
+
+    @router.post("/actors/{aid}/live-portrait")
+    def compat_actor_live_portrait_gen(
+        aid: int,
+        payload: dict[str, Any] | None = None,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = payload or {}
+        return ctx.discovery.generate_live_portrait(aid, regenerate=bool(body.get("regenerate")))
+
+    @router.delete("/actors/{aid}/live-portrait")
+    def compat_actor_live_portrait_del(
+        aid: int,
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.discovery.delete_live_portrait(aid)
+
     @router.get("/cast/find")
     def compat_cast_find(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         qp = dict(request.query_params)

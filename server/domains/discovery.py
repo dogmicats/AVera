@@ -26,6 +26,11 @@ import httpx
 from PIL import Image
 from server.ai.vision import _is_placeholder_bytes, public_fetch, wiki_image
 from server.media.image_proxy import ALLOWED_IMAGE_EXTS
+from server.media.live_portrait import (
+    LIVE_PORTRAIT_VERSION, delete_actor_live_portrait, generate_actor_live_portrait,
+    get_live_portrait_path, local_actor_films,
+)
+from server.media.portrait_verify import extract_face_features, inspect_portrait_bytes, verify_actor_identity
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
@@ -255,6 +260,7 @@ _GALLERY_REJECT_URL_RE = re.compile(
     r"bookoff\.co\.jp|auctions\.c\.yimg\.jp|auctions\.afimg\.jp|img\.fril\.jp|"
     r"mercari|m\.media-amazon\.com|ssl-images-amazon\.com|baseec-img-mng\.akamaized\.net|"
     r"rakuten\.co\.jp|shopping\.c\.yimg\.jp|item\.shopping\.c\.yimg\.jp|"
+    r"summary_product_image|rss_news|bakusai\.com|sexy-tour\.jp|/tour/|oricon\.co\.jp/upimg/news|prtimes\.jp|"
     r"trump|biden|harris|election|politics|app-store|"
     r"logo|favicon|sprite|banner|placeholder|now_printing|default_avatar|icon[_-])",
     re.I,
@@ -312,49 +318,30 @@ def _result_matches_actor(text_blob: str, exact_tokens: list[str], word_pairs: l
     return False
 
 
-_CV2_FACE_CASCADES: list[Any] | None = None
-_CV2_FACE_LOCK = threading.Lock()
+def _is_gif(url: str) -> bool:
+    return url.partition("?")[0].lower().endswith(".gif")
 
 
-def _count_faces_bytes(blob: bytes) -> int | None:
-    """使用容器内置 OpenCV Haar 级联检测人像面孔数量（~10ms/张），剔除无人物截图/封套/大合照噪声。"""
-    global _CV2_FACE_CASCADES
+@lru_cache(maxsize=1024)
+def _has_motion(path: Path, mtime_ns: int) -> bool:
     try:
-        import cv2
-        import numpy as np
-    except Exception:
-        return None
-    if _CV2_FACE_CASCADES is None:
-        with _CV2_FACE_LOCK:
-            if _CV2_FACE_CASCADES is None:
-                cdir = getattr(cv2.data, "haarcascades", "")
-                cascades = []
-                for fname in ("haarcascade_frontalface_alt2.xml", "haarcascade_frontalface_default.xml"):
-                    p = os.path.join(cdir, fname)
-                    if os.path.isfile(p):
-                        cc = cv2.CascadeClassifier(p)
-                        if not cc.empty():
-                            cascades.append(cc)
-                _CV2_FACE_CASCADES = cascades
-    if not _CV2_FACE_CASCADES:
-        return None
-    try:
-        arr = np.frombuffer(blob, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
-        if img is None or img.size == 0:
-            return None
-        h, w = img.shape[:2]
-        scale = min(1.0, 640.0 / float(max(w, h)))
-        if scale < 1.0:
-            img = cv2.resize(img, (max(32, int(w * scale)), max(32, int(h * scale))))
-        min_sz = max(24, int(min(img.shape[:2]) * 0.07))
-        for cc in _CV2_FACE_CASCADES:
-            faces = cc.detectMultiScale(img, scaleFactor=1.12, minNeighbors=4, minSize=(min_sz, min_sz))
-            if len(faces) > 0:
-                return int(len(faces))
-        return 0
-    except Exception:
-        return None
+        with Image.open(path) as img:
+            if img.format != "GIF":
+                return False
+            img.seek(5)
+            return True
+    except (EOFError, OSError, ValueError, Image.DecompressionBombError):
+        return False
+
+
+def _portrait_rejection(blob: bytes, gif: bool, refs: list[Any], assets_dir: Path) -> str:
+    info = inspect_portrait_bytes(blob)
+    if not info["ok"]:
+        return info["reject_reason"]
+    if gif and not info["is_animated"]:
+        return "static_gif"
+    matches, _ = verify_actor_identity(refs, info["best_bgr"], info["all_faces"], assets_dir)
+    return "" if matches else "identity_mismatch"
 
 
 def _sns_link(platform, url, handle="", label="", verified=1):
@@ -417,6 +404,10 @@ class DiscoveryDomainService:
         self._prewarm_thread: threading.Thread | None = None
         self._sns_probe_at: dict[int, float] = {}
         self._save_lock = threading.Lock()
+        self._ref_cache: dict[int, tuple[tuple, float, list[Any]]] = {}
+        self._ref_lock = threading.Lock()
+        self._live_seeds: Counter[int] = Counter()
+        self._live_lock = threading.Lock()
         self.image_url_fn: Callable[[str], str] | None = None
         self._ensure_photo_fp_table()
 
@@ -1223,6 +1214,31 @@ class DiscoveryDomainService:
             r = cconn.execute("SELECT canonical_name FROM actors WHERE id = ?", (actor_id,)).fetchone()
         return str(r["canonical_name"]) if r else ""
 
+    def _static_avatar(self, actor, aliases: list[str], fallback: str) -> str:
+        raw = str(actor["avatar_path"] or "").strip()
+        if not raw:
+            hits = self._gf_urls_for_actor(actor["canonical_name"], aliases, limit=1, blocking=False)
+            raw = hits[0] if hits else fallback
+        return self._pub_url(raw)
+
+    def _live_portrait(self, aid: int, gif: str) -> tuple[str, str]:
+        path = get_live_portrait_path(self.assets_dir, aid)
+        if path:
+            try:
+                stamp = int(path.stat().st_mtime)
+                url = f"/api/user/actors/{aid}/live-portrait?v={LIVE_PORTRAIT_VERSION}&t={stamp}"
+                return self._pub_url(url), "local_video"
+            except OSError:
+                pass  # Concurrent eviction.
+        if gif:
+            try:
+                path = self.vision.local_image_path(gif)
+                if _has_motion(path, path.stat().st_mtime_ns):
+                    return self._pub_url(gif), "gallery_gif"
+            except (OSError, ValueError):
+                pass
+        return "", ""
+
     def list_actors(
         self,
         *,
@@ -1296,11 +1312,16 @@ class DiscoveryDomainService:
                 )
             }
             gallery_first: dict[str, str] = {}
+            gallery_gif_first: dict[str, str] = {}
             for r in uconn.execute(
                 "SELECT actor_key, url FROM actor_gallery WHERE user_id = ? ORDER BY id DESC",
                 (user_id,),
             ):
-                gallery_first.setdefault(str(r["actor_key"]), str(r["url"]))
+                key, raw = str(r["actor_key"]), str(r["url"])
+                if not _is_gif(raw):
+                    gallery_first.setdefault(key, raw)
+                elif raw.startswith("/api/user/photo/"):
+                    gallery_gif_first.setdefault(key, raw)
 
         g_filters = {g.strip().lower() for g in gender.split(",") if g.strip()} if gender else set()
         q_low = norm_query(search).lower() if search else ""
@@ -1332,8 +1353,9 @@ class DiscoveryDomainService:
                     continue
                 relevance[aid] = 0 if q_low in names else 1 if any(x.startswith(q_low) for x in names) else 2
 
-            raw_avatar = gallery_first.get(nm) or gallery_first.get(str(aid)) or str(a["avatar_path"] or "")
-            if has_image is not None and bool(raw_avatar.strip()) != has_image:
+            fallback = gallery_first.get(nm) or gallery_first.get(str(aid), "")
+            avatar = self._static_avatar(a, aliases, fallback)
+            if has_image is not None and bool(avatar) != has_image:
                 continue
             if has_person is not None and bool(a["birthday"] or bio or json.loads(a["external_ids_json"] or "{}")) != has_person:
                 continue
@@ -1356,7 +1378,6 @@ class DiscoveryDomainService:
                 ) if lo is not None or hi is not None
             ):
                 continue
-            avatar = self._pub_url(raw_avatar) if raw_avatar else ""
             card: dict[str, Any] = {
                 "id": aid,
                 "name": nm,
@@ -1394,7 +1415,11 @@ class DiscoveryDomainService:
 
         if q_low:
             out.sort(key=lambda x: relevance[x["id"]])
-        return {"items": out[off : off + lim], "total": len(out), "offset": off, "limit": lim}
+        page = out[off : off + lim]
+        for card in page:
+            gif = gallery_gif_first.get(card["name"]) or gallery_gif_first.get(str(card["id"]), "")
+            card["live_portrait"], _ = self._live_portrait(card["id"], gif)
+        return {"items": page, "total": len(out), "offset": off, "limit": lim}
 
     def lookup_actor(self, name: str) -> dict[str, Any]:
         target = name.strip()
@@ -1425,6 +1450,12 @@ class DiscoveryDomainService:
         gallery = self.list_actor_gallery(actor_id, user_id=user_id, auto_fill=False)
         avatars = gallery["items"]
         with self.db.user_db() as uconn:
+            images = [r[0] for r in uconn.execute(
+                "SELECT url FROM actor_gallery WHERE user_id=? AND actor_key IN (?,?) ORDER BY id DESC",
+                (user_id, nm, str(actor_id)),
+            )]
+            gif = next((u for u in images if u.startswith("/api/user/photo/") and _is_gif(u)), "")
+            fallback = next((u for u in images if not _is_gif(u)), "")
             is_fav = bool(
                 uconn.execute(
                     "SELECT 1 FROM actor_favorites WHERE user_id = ? AND actor_key IN (?, ?)",
@@ -1462,6 +1493,10 @@ class DiscoveryDomainService:
         waist_v = int(bio.get("waist") or 0)
         hip_v = int(bio.get("hip") or 0)
         measurements = f"B{bust_v}-W{waist_v}-H{hip_v}" if (bust_v or waist_v or hip_v) else ""
+        live, source = self._live_portrait(actor_id, gif)
+        avatar = self._static_avatar(row, aliases, fallback)
+        if not avatar:
+            avatar = next((p["url"] for p in gallery["photos"] if not _is_gif(p["raw_url"])), "")
         return {
             "id": actor_id,
             "name": nm,
@@ -1478,7 +1513,10 @@ class DiscoveryDomainService:
             "overview": str(bio.get("overview") or ""),
             "tagline": str(bio.get("tagline") or ""),
             "aliases": aliases,
-            "avatar": avatars[0] if avatars else "",
+            "avatar": avatar,
+            "live_portrait": live,
+            "live_portrait_source": source,
+            "can_generate_live_portrait": bool(local_actor_films(self.db, actor_id)),
             "avatars": avatars,
             "photos": gallery["photos"],
             "updated_at": str(row["updated_at"] or ""),
@@ -1633,6 +1671,8 @@ class DiscoveryDomainService:
                         return by_name
             except (OSError, ValueError, AttributeError):
                 pass
+        if "PYTEST_CURRENT_TEST" in os.environ and self.vision._transport is None:
+            return gf["by_name"]
         if not blocking and time.time() < gf["retry"]:
             return gf["by_name"]
         if not self._gf_lock.acquire(blocking=blocking):
@@ -1813,6 +1853,57 @@ class DiscoveryDomainService:
                     value = data.get(key)
                     urls.extend(value if isinstance(value, list) else [value])
         return [u for u in urls if isinstance(u, str) and u.strip()]
+
+    def _get_actor_ref_features(self, actor, actor_id: int) -> list[Any]:
+        """Use trusted portraits only. Never train a reference from web search hits."""
+        avatar = str(actor["avatar_path"] or "")
+        aliases = json.loads(actor["aliases_json"] or "[]")
+        gf = self._gf_urls_for_actor(actor["canonical_name"], aliases, limit=24, blocking=False)
+        keys = [self._canonical_photo_key(u) for u in gf]
+        saved = self._load_photo_fps(keys)
+        paths: list[Path] = []
+        for raw in filter(None, [avatar, *gf]):
+            try:
+                entry = saved.get(self._canonical_photo_key(raw), {})
+                if entry.get("bad"):
+                    continue
+                local = entry.get("local_url") or raw
+                if local.startswith(("http://", "https://")):
+                    path = self.vision.portrait_cache_path(local)
+                    if not path.is_file():
+                        digest = hashlib.sha256(local.encode()).hexdigest()[:24]
+                        path = next((p for ext in ("jpg", "webp", "png", "gif", "avif")
+                                     if (p := self.assets_dir / "img_proxy_cache" / f"p_{digest}.{ext}").is_file()), None)
+                else:
+                    path = self.vision.local_image_path(local)
+                if path and path.is_file() and path not in paths:
+                    paths.append(path)
+            except (OSError, ValueError):
+                continue
+            if len(paths) == 2 + bool(avatar):
+                break
+        signature = (avatar, actor["updated_at"], *paths)
+        with self._ref_lock:
+            cached = self._ref_cache.get(actor_id)
+            if cached and cached[0] == signature and cached[1] > time.monotonic():
+                return cached[2]
+        refs = []
+        for path in paths:
+            try:
+                with path.open("rb") as stream:
+                    info = inspect_portrait_bytes(stream.read(MAX_UPLOAD_BYTES + 1))
+                if info["ok"] and info["face_count"] == 1:
+                    refs.extend(extract_face_features(
+                        info["best_bgr"], info["all_faces"], self.assets_dir,
+                        proxy_router=self.vision.proxy_router, allow_download=True,
+                    ))
+            except (OSError, ValueError):
+                continue
+        with self._ref_lock:
+            if len(self._ref_cache) >= 512:
+                self._ref_cache.pop(next(iter(self._ref_cache)))
+            self._ref_cache[actor_id] = (signature, time.monotonic() + (3600 if refs else 60), refs)
+        return refs
 
     def _discover_web_lifestyle_urls(
         self, name: str, aliases: list[str], *, handles: list[str] | None = None, max_urls: int = 64
@@ -2181,6 +2272,68 @@ class DiscoveryDomainService:
         except Exception:
             pass
 
+    def generate_live_portrait(self, actor_id: int, regenerate: bool = False) -> dict[str, Any]:
+        try:
+            actor = self._actor_row(actor_id)
+        except FileNotFoundError:
+            return {"ok": False, "error": "演员不存在，请刷新演员列表。"}
+        if not self._live_lock.acquire(blocking=False):
+            return {"ok": False, "error": "正在制作另一张动态肖像，请稍后再试。"}
+        try:
+            if not regenerate and get_live_portrait_path(self.assets_dir, actor_id):
+                url, src = self._live_portrait(actor_id, "")
+                return {"ok": True, "source": src or "local_video", "cached": True, "live_portrait": url}
+            if not local_actor_films(self.db, actor_id):
+                return {"ok": False, "error": "没有可用的本地影片，请添加已在线的本地视频后再试。"}
+            if regenerate:
+                self._live_seeds[actor_id] += 1
+            result = generate_actor_live_portrait(
+                self.db, self.assets_dir, actor_id, ref_features=self._get_actor_ref_features(actor, actor_id),
+                seed_offset=self._live_seeds[actor_id],
+            )
+            result.pop("path", None)  # Never expose server disk paths.
+            if result.get("ok"):
+                url, _ = self._live_portrait(actor_id, "")
+                result["live_portrait"] = url
+            return result
+        finally:
+            self._live_lock.release()
+
+    def delete_live_portrait(self, actor_id: int) -> dict[str, Any]:
+        try:
+            removed = delete_actor_live_portrait(self.assets_dir, actor_id)
+        except OSError:
+            return {"ok": False, "error": "肖像暂时无法删除，请稍后重试。"}
+        self._live_seeds.pop(actor_id, None)
+        return {"ok": True, "deleted": removed}
+
+    def _prewarm_live_portraits(self) -> None:
+        with self.db.user_db() as conn:
+            preferred = {r[0] for r in conn.execute(
+                "SELECT actor_key FROM actor_favorites UNION "
+                "SELECT facet_key FROM facet_rating WHERE kind='actor' AND stars>=4"
+            )}
+            gifs = dict(conn.execute(
+                "SELECT actor_key,url FROM actor_gallery WHERE url LIKE '/api/user/photo/%.gif' ORDER BY id"
+            ))
+        with self.db.catalog_db() as conn:
+            rows = conn.execute(
+                "SELECT a.id,a.canonical_name FROM actors a JOIN item_actors ia ON ia.actor_id=a.id "
+                "WHERE lower(a.gender)='female' GROUP BY a.id ORDER BY COUNT(*) DESC,a.id"
+            ).fetchall()
+        candidates = [(aid, name) for i, (aid, name) in enumerate(rows)
+                      if i < 24 or name in preferred or str(aid) in preferred]
+        candidates.sort(key=lambda pair: pair[1] not in preferred and str(pair[0]) not in preferred)
+        attempted = 0
+        for aid, name in candidates:
+            if attempted >= 8 or self._prewarm_stop.is_set() or self._gallery_autofill_inflight:
+                break
+            if self._live_portrait(aid, gifs.get(name) or gifs.get(str(aid), ""))[0]:
+                continue
+            if local_actor_films(self.db, aid):
+                attempted += 1
+                self.generate_live_portrait(aid)
+
     def start_gallery_prewarm(self) -> None:
         """启动低优先级演员写真后台预热守护线程（仅生产运行态启用，不阻塞启动，遇用户主动访问自动让路）。"""
         if self.vision._transport is not None or "PYTEST_CURRENT_TEST" in os.environ:
@@ -2217,6 +2370,7 @@ class DiscoveryDomainService:
                             self._gallery_autofill_sem.release()
                         if self._prewarm_stop.wait(2.5):
                             return
+                    self._prewarm_live_portraits()
                 except Exception:
                     pass
                 # 每 45 分钟巡检一轮新收藏/新追更/新入库热门演员
@@ -2290,6 +2444,9 @@ class DiscoveryDomainService:
         added = duplicates_skipped = failures = 0
         sources_hit: set[str] = set()
 
+        batch_urls = queue[: max(need_more * 3, 48)]
+        refs = self._get_actor_ref_features(actor, actor_id) if any(tag == "web" for _, tag in batch_urls) else []
+
         def _download(item: tuple[str, str]) -> tuple[str, str, bytes | None, str, dict[str, Any] | None]:
             url, src_tag = item
             try:
@@ -2307,16 +2464,14 @@ class DiscoveryDomainService:
                 ratio = w / float(max(1, h))
                 if min(w, h) < 280 or ratio < 0.35 or ratio > 2.45:
                     return url, src_tag, None, "", None
-                # OpenCV Face Sanity Gate on web-discovered images: require 1-2 clear portrait faces (rejects logos/banners/crowds/misc)
                 if src_tag == "web":
-                    nfaces = _count_faces_bytes(blob)
-                    if nfaces is not None and (nfaces < 1 or nfaces > 2):
-                        return url, src_tag, None, "", None
+                    reason = _portrait_rejection(blob, ext == "gif", refs, self.assets_dir)
+                    if reason:
+                        return url, src_tag, None, reason, None
                 return url, src_tag, blob, ext, fp
             except Exception:
                 return url, src_tag, None, "", None
 
-        batch_urls = queue[: max(need_more * 3, 48)]
         if batch_urls:
             ex = ThreadPoolExecutor(max_workers=12)
             deadline = time.monotonic() + 14.0
@@ -2330,7 +2485,8 @@ class DiscoveryDomainService:
                         key = self._canonical_photo_key(url)
                         if not blob or not fp:
                             failures += 1
-                            self._save_photo_fp(key, None, bad=True)
+                            if ext != "detector_unavailable":
+                                self._save_photo_fp(key, None, bad=True)
                             continue
                         if any(_is_visual_dup(fp, prev) for prev in fps):
                             duplicates_skipped += 1
@@ -2380,6 +2536,63 @@ class DiscoveryDomainService:
             "note": "，".join(parts) + "。",
         }
 
+    def audit_actor_galleries(self, actor_id: int = 0, user_id: int = 1, max_actors: int = 0) -> dict[str, Any]:
+        """Only remove attributable web rows. Never unlink shared content-addressed files."""
+        with self.db.user_db() as conn:
+            rows = conn.execute(
+                "SELECT g.id,g.actor_key,g.url,f.url_key FROM actor_gallery g "
+                "JOIN actor_photo_fingerprints f ON f.local_url=g.url "
+                "WHERE g.user_id=? AND g.url!='' ORDER BY g.id", (user_id,),
+            ).fetchall()
+        origins: dict[str, set[str]] = {}
+        for _, _, raw, src in rows:
+            origins.setdefault(raw, set()).add(src)
+        with self.db.catalog_db() as conn:
+            actors = conn.execute("SELECT * FROM actors WHERE ?=0 OR id=? ORDER BY id",
+                                  (actor_id, actor_id)).fetchall()
+        by_key = {key: a for a in actors for key in (str(a["id"]), a["canonical_name"])}
+        groups: dict[int, dict[int, str]] = {}
+        for rid, key, raw, _ in rows:
+            actor = by_key.get(key)
+            if actor is None or raw.startswith(("http://", "https://")):
+                continue
+            if not all(s.startswith(("http://", "https://")) and "gfriends" not in s.lower()
+                       for s in origins[raw]):
+                continue  # Includes gf: keys, user uploads and ambiguous provenance.
+            groups.setdefault(actor["id"], {})[rid] = raw
+
+        reasons: Counter[str] = Counter()
+        checked = scanned = 0
+        for aid, photos in groups.items():
+            if 0 < max_actors <= scanned:
+                break
+            scanned += 1
+            refs = self._get_actor_ref_features(by_key[str(aid)], aid)
+            for rid, raw in photos.items():
+                checked += 1
+                reason = "blocked_url"
+                if all(_is_clean_lifestyle_url(s) for s in origins[raw]):
+                    try:
+                        path = self.vision.local_image_path(raw)
+                        with path.open("rb") as stream:
+                            blob = stream.read(MAX_UPLOAD_BYTES + 1)
+                    except (ValueError, OSError):
+                        continue  # Unavailable storage is not evidence of a bad photo.
+                    reason = _portrait_rejection(blob, _is_gif(raw), refs, self.assets_dir)
+                if not reason or reason == "detector_unavailable":
+                    continue
+                with self.db.user_db() as conn:
+                    if conn.execute("DELETE FROM actor_gallery WHERE id=? AND user_id=? AND url=?",
+                                    (rid, user_id, raw)).rowcount:
+                        conn.executemany(
+                            "UPDATE actor_photo_fingerprints SET bad=1,local_url='',updated_at=? "
+                            "WHERE url_key=? AND local_url=?",
+                            [(utc_now_iso(), src, raw) for src in origins[raw]],
+                        )
+                        reasons[reason] += 1
+        return dict(ok=True, checked=checked, removed=sum(reasons.values()),
+                    by_reason=dict(reasons), actors_scanned=scanned)
+
     def add_actor_gallery_url(self, actor_id: int, url: str, *, user_id: int = 1) -> dict[str, Any]:
         u = url.strip()
         if not u.startswith(("http://", "https://", "/api/")):
@@ -2396,6 +2609,8 @@ class DiscoveryDomainService:
         blob, real_ext = decode_base64_image(data, ext)
         fname, _ = self.save_photo_bytes(blob, real_ext)
         url = f"/api/user/photo/{fname}"
+        # Uploads and crawls can share the same SHA-1 filename.
+        self._save_photo_fp(f"upload:{fname}", local_url=url)
         nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
         with self.db.user_db() as uconn:
             uconn.execute(

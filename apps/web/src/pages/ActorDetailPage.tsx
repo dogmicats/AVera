@@ -9,9 +9,12 @@ import {
   Heart,
   Image as ImageIcon,
   Layers,
+  Pause,
+  Play,
   Radar,
   RefreshCw,
   Shirt,
+  Sparkles,
   Star,
   Trash2,
 } from 'lucide-react';
@@ -24,6 +27,7 @@ import {
   fetchActorGalleryState,
   fetchActorMediaPage,
   fetchActorSeries,
+  generateActorLivePortrait,
   setActorRating,
   updateActorGallery,
   type GalleryPhoto,
@@ -177,7 +181,7 @@ function ActorOverview({ text }: { text: string }) {
   );
 }
 
-function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars?: string[] }) {
+function ActorGallery({ id, name, avatars, activeLivePortrait }: { id: number; name: string; avatars?: string[]; activeLivePortrait?: string }) {
   const { openLightbox, pushToast } = useApp();
   const qc = useQueryClient();
   const input = React.useRef<HTMLInputElement>(null);
@@ -223,8 +227,18 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
     onError: (err) => pushToast(err.message || '写真更新失败，请检查图片和操作权限', 'danger'),
   });
   const visible = data.filter(p => p.url && !broken.has(p.url));
-  const photos: GalleryPhoto[] = visible.length ? visible : (avatars || [])
+  const rawPhotos: GalleryPhoto[] = visible.length ? visible : (avatars || [])
     .filter(url => url && !broken.has(url)).map(url => ({ url }));
+  const photos = useMemo(() => {
+    if (!activeLivePortrait) return rawPhotos;
+    const rest: GalleryPhoto[] = [];
+    const matched: GalleryPhoto[] = [];
+    for (const p of rawPhotos) {
+      if (transport.resolveMediaUrl(p.url) === activeLivePortrait) matched.push(p);
+      else rest.push(p);
+    }
+    return [...rest, ...matched];
+  }, [rawPhotos, activeLivePortrait]);
   const shownPhotos = expanded ? photos : photos.slice(0, 24);
   const busy = edit.isPending || autoFetch.isPending || transport.isDemoMode();
   return (
@@ -292,6 +306,11 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
                     onError={() => setBroken(prev => new Set(prev).add(p.url))}
                   />
                 </button>
+                {p.url.split('?')[0].toLowerCase().endsWith('.gif') ? (
+                  <span className="pointer-events-none absolute bottom-2 left-2 px-1.5 py-0.5 rounded-full bg-black/65 backdrop-blur-md text-[10px] font-medium text-white/90">
+                    动图
+                  </span>
+                ) : null}
                 <button aria-label="移除写真" disabled={busy}
                   onClick={() => { if (window.confirm('移除这张写真（自动抓取的杂图将永久屏蔽）？')) edit.mutate({ remove: p.raw_url || p.url }); }}
                   className="absolute top-2 right-2 rounded-full bg-black/70 p-2 cursor-pointer md:opacity-0 group-hover:opacity-100 focus:opacity-100">
@@ -325,14 +344,38 @@ export const ActorDetailPage: React.FC = () => {
   const [workSort, setWorkSort] = useState('release');
   const [workMark, setWorkMark] = useState('');
   const [workCoActor, setWorkCoActor] = useState<{ id: number; name: string } | null>(null);
+  const [liveMotion, setLiveMotion] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('avera.livePortrait.enabled') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [liveBroken, setLiveBroken] = useState(false);
   React.useEffect(() => {
     setOutfit('');
     setAliasesExpanded(false);
     setWorkQ('');
     setWorkMark('');
     setWorkCoActor(null);
+    setLiveBroken(false);
   }, [actorId]);
   const [stillsSeed, setStillsSeed] = useState(0);
+
+  const livePortraitMut = useMutation({
+    mutationFn: (regenerate: boolean) => generateActorLivePortrait(actorId, regenerate),
+    onSuccess: async (_res, regenerate) => {
+      setLiveBroken(false);
+      setLiveMotion(true);
+      try { window.localStorage.setItem('avera.livePortrait.enabled', '1'); } catch {}
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['actor', actorId] }),
+        qc.invalidateQueries({ queryKey: ['actors'] }),
+      ]);
+      pushToast(regenerate ? '已换取新的动态肖像片段' : '动态肖像已生成', 'accent');
+    },
+    onError: (err) => pushToast(err instanceof Error ? err.message : '动态肖像生成失败', 'danger'),
+  });
 
   const { data: actor, isLoading } = useQuery({
     queryKey: ['actor', actorId],
@@ -423,6 +466,13 @@ export const ActorDetailPage: React.FC = () => {
 
   if (!actor) return <GlassCapsule onClick={() => void qc.invalidateQueries({ queryKey: ['actor', actorId] })}>演员档案暂不可用，点击重试</GlassCapsule>;
   const avatar = transport.resolveMediaUrl(actor.avatar || actor.avatars?.[0] || actor.image);
+  const livePortrait = actor.live_portrait ? transport.resolveMediaUrl(actor.live_portrait) : '';
+  const showLiveHero = Boolean(livePortrait && liveMotion && !liveBroken);
+  const toggleLiveMotion = () => {
+    const next = !liveMotion;
+    setLiveMotion(next);
+    try { window.localStorage.setItem('avera.livePortrait.enabled', next ? '1' : '0'); } catch {}
+  };
   const measurements = actor.measurements || [actor.bust && `B${actor.bust}`, actor.waist && `W${actor.waist}`, actor.hip && `H${actor.hip}`].filter(Boolean).join('-');
   const selected = wardrobe.find(w => w.name === outfit);
   const overview = actor.overview || actor.bio;
@@ -442,9 +492,53 @@ export const ActorDetailPage: React.FC = () => {
           <ArrowLeft className="w-4 h-4" />
         </GlassIconButton>
 
-        <div className="w-28 aspect-[3/4] md:w-44 rounded-3xl overflow-hidden border border-[var(--stroke-hi)] shrink-0 mt-8 md:mt-0 md:ml-10 shadow-2xl bg-black/40">
-          {avatar ? (
+        <div className="group/hero relative w-28 aspect-[3/4] md:w-44 rounded-3xl overflow-hidden border border-[var(--stroke-hi)] shrink-0 mt-8 md:mt-0 md:ml-10 shadow-2xl bg-black/40">
+          {showLiveHero ? (
+            <img
+              key={livePortrait}
+              src={livePortrait}
+              alt={actor.name}
+              onError={() => setLiveBroken(true)}
+              className="w-full h-full object-cover object-top"
+            />
+          ) : avatar ? (
             <img key={avatar} src={avatar} alt={actor.name} onError={e => { e.currentTarget.hidden = true; }} className="w-full h-full object-cover object-top" />
+          ) : null}
+          {livePortrait ? (
+            <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-1">
+              <button
+                type="button"
+                onClick={toggleLiveMotion}
+                title={showLiveHero ? '切换为静态头像' : '切换为动态肖像'}
+                className="px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/95 inline-flex items-center gap-1 cursor-pointer hover:bg-black/80"
+              >
+                {showLiveHero ? <Pause className="w-2.5 h-2.5 text-[var(--accent)]" /> : <Play className="w-2.5 h-2.5 text-[var(--accent)]" />}
+                {showLiveHero ? '动态' : '静态'}
+              </button>
+              {actor.can_generate_live_portrait && !transport.isDemoMode() ? (
+                <button
+                  type="button"
+                  disabled={livePortraitMut.isPending}
+                  onClick={() => livePortraitMut.mutate(true)}
+                  title="从本地作品重选清晰正脸片段"
+                  className="px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/90 inline-flex items-center gap-1 cursor-pointer hover:bg-black/80 md:opacity-0 group-hover/hero:opacity-100 focus:opacity-100 transition-opacity disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-2.5 h-2.5 ${livePortraitMut.isPending ? 'animate-spin' : ''}`} />
+                  换一帧
+                </button>
+              ) : null}
+            </div>
+          ) : actor.can_generate_live_portrait && !transport.isDemoMode() ? (
+            <button
+              type="button"
+              disabled={livePortraitMut.isPending}
+              onClick={() => livePortraitMut.mutate(false)}
+              title="从本地作品生成 2.4 秒高清无声动态肖像"
+              className="absolute inset-x-2 bottom-2 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/95 inline-flex items-center justify-center gap-1 cursor-pointer hover:bg-black/85 md:opacity-0 group-hover/hero:opacity-100 focus:opacity-100 transition-opacity disabled:opacity-80"
+            >
+              {livePortraitMut.isPending ? <RefreshCw className="w-3 h-3 animate-spin text-[var(--accent)]" /> : <Sparkles className="w-3 h-3 text-[var(--accent)]" />}
+              {livePortraitMut.isPending ? '生成中…' : '动态肖像'}
+            </button>
           ) : null}
         </div>
 
@@ -563,7 +657,7 @@ export const ActorDetailPage: React.FC = () => {
         </div>
       </div>
 
-      <ActorGallery key={actorId} id={actorId} name={actor.name} avatars={actor.avatars} />
+      <ActorGallery key={actorId} id={actorId} name={actor.name} avatars={actor.avatars} activeLivePortrait={showLiveHero ? livePortrait : ''} />
 
       {wardrobeError && <GlassCapsule onClick={() => void reloadWardrobe()}>人设衣橱加载失败，点击重试</GlassCapsule>}
       {wardrobe.length > 0 && (

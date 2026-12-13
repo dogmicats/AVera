@@ -3,7 +3,19 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 21:11
+## [0.3.5-m3.5.1] - 2026-12-13 21:30
+
+> 影响前序版本：① **演员头像与写真全面净化（恢复官方头像优先 + YuNet/SFace 真人本尊核验）**：修复演员列表与详情页此前被随机抓回来的网络杂图（纯色文字卡、3D 巴士、INS 截图、DVD 封套）反客为主覆盖官方高清头像的缺陷，现在静态头像严格优先采用官方/gfriends 肖像；将 OpenCV 5.1 下静默失效的旧 Haar 级联替换为内置 **YuNet 神经人脸检测 + 社交媒体截图/纯色文字卡拦截 + 可选 SFace（Apache-2.0）本尊人脸特征比对**，并新增历史写真巡检清洗接口 `POST /api/user/actors/gallery/audit`（永久拉黑误抓杂图，绝不误删用户上传与 gfriends 官方图）；② **节制复用的「动态肖像 (Living Portrait)」**：支持复用写真墙中经核验的多帧动图（如相泽南/泷本雫叶/蜜美杏/村上悠华），并新增基于**严格本地非网盘独演影片**的 YuNet+SFace 正脸追踪裁剪 2.4 秒 12fps 3:4 无声动态 WebP 引擎（独立 400 张 / 200 MB LRU 容量上限，零网盘风控）；演员列表默认保持安静统一静态肖像，仅带极简 `LIVE` 微标、鼠标悬停单卡才渐隐预览，详情页顶部单焦点播放并提供 `动态/静态` 切换、悬停「换一帧」与按需一键生成。
+
+### Added & Fixed (演员头像优先级修复 + YuNet/SFace 非人非本人写真净化 + 节制版动态肖像)
+- **肖像质量与本尊核验 (`server/media/portrait_verify.py`, `server/domains/discovery.py`)**:
+  - 新增 `inspect_portrait_bytes()`（YuNet 多帧/单帧人脸检测 + 顶部/底部白条 UI 截图检测 + 量化色块纯色图文卡拦截）与 `verify_actor_identity()`（基于 `cv2.FaceRecognizerSF` + 按需缓存至 `assets/models/face_recognition_sface_2021dec.onnx`，仅以官方/gfriends 肖像做基准特征，离线优雅降级）；
+  - 修正 `list_actors()` / `get_actor_detail()` 静态头像优先级（官方 `avatar_path` → `gfriends` → 静态写真兜底），新增 `audit_actor_galleries()` 清理既有网络杂图并标记 `bad=1`。
+- **节制版动态肖像引擎与前后端交互 (`server/media/live_portrait.py`, `server/compat/m35_compat.py`, `apps/web/src/pages/ActorsPage.tsx`, `apps/web/src/pages/ActorDetailPage.tsx`, `apps/web/src/api/client.ts`, `apps/web/src/types/amane.ts`, `tests/test_wave123_backend.py`)**:
+  - 新增 `generate_actor_live_portrait()`（严格校验非网盘本地在线文件、独演优先、早段人脸清晰度与身份打分、3:4 人眼 32% 构图裁切、`libwebp_anim` 2.4 秒无声循环、400 文件 / 200 MB LRU 清理）及 `GET/POST/DELETE /api/user/actors/{aid}/live-portrait`；
+  - 后台预热节制限定在「收藏 / ≥4 星 / Top 24 女演员」（每轮最多补 8 位）；前端实现列表静默悬停单卡唤醒与详情页单焦点 `动态/静态` 开关、「换一帧」与一键「动态肖像」。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 21:11)
 
 > 影响前序版本：① **彻底修复「未识别/刮削失败的 JAV 影片被自动归入小视频」缺陷**：`classify_media_item` 对带站点广告前缀或长片未识别条目（`ambiguous_dirty_name`）不再落入 `clip`，而是保留在 `jav` 大类并进入刮削收件箱；`infer_dir_default_content_type` 补齐 `JAV / GIGA / 破解 / 无码流出 / 有码 / 无码` 目录自动识别（优先级低于 `欧美 / 里番 / FC2 / 国产`，避免跨类误判），真正短视频/竖屏片段不再误入待核对收件箱；② **增强无分隔符站点广告前缀解析**：`canonical.py` 现可剥离紧贴番号的站点前缀（如 `www.98T.laSNOS-161_LTX.mp4` → `SNOS-161`、`www.98T.laIPX-954...` → `IPX-954`、`hhd800.comFC2-PPV-1234567.mp4` → `FC2-PPV-1234567`）；③ **历史修复扩展**：`reconcile_resolved_triage()` 在清理已解决收件箱错挂片源的基础上，新增两步幂等自愈——自动把可重新解析的旧 `FP-*`/`NONSTD-*`/`NS-*` 副本并入已有正式番号档案并清掉空壳，同时将非小视频目录或 `ambiguous_dirty_name` 误归为 `clip` 的未锁定条目恢复回正确大类。
 

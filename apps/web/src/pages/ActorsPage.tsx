@@ -75,6 +75,7 @@ export const ActorsPage: React.FC = () => {
   const [heightBand, setHeightBand] = useState('');
   const [cupBand, setCupBand] = useState('');
   const [birthplace, setBirthplace] = useState('');
+  const [hoveredActorId, setHoveredActorId] = useState<number | null>(null);
 
   const activeFilterCount =
     (rating ? 1 : 0) +
@@ -268,6 +269,8 @@ export const ActorsPage: React.FC = () => {
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
             {items.map((actor) => {
               const avatar = transport.resolveMediaUrl(actor.image || actor.avatar);
+              const livePortrait = actor.live_portrait ? transport.resolveMediaUrl(actor.live_portrait) : '';
+              const showLive = Boolean(livePortrait && hoveredActorId === actor.id);
               const extra = actor as typeof actor & { myRating?: number; bust?: number; waist?: number; hip?: number; height?: number };
               const bwh =
                 extra.bust && extra.waist && extra.hip
@@ -277,6 +280,8 @@ export const ActorsPage: React.FC = () => {
                 <div
                   key={actor.id}
                   onClick={() => navigate(`/actors/${actor.id}`)}
+                  onMouseEnter={() => livePortrait && setHoveredActorId(actor.id)}
+                  onMouseLeave={() => setHoveredActorId((cur) => (cur === actor.id ? null : cur))}
                   className="group glass-card p-3 flex flex-col items-center text-center cursor-pointer"
                 >
                   <div className="relative w-full aspect-square rounded-2xl overflow-hidden bg-black/40 border border-[var(--stroke)] mb-3">
@@ -292,6 +297,24 @@ export const ActorsPage: React.FC = () => {
                         {actor.name.slice(0, 1)}
                       </div>
                     )}
+                    {showLive ? (
+                      <img
+                        src={livePortrait}
+                        alt=""
+                        aria-hidden="true"
+                        className="absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-300"
+                        onError={(e) => { e.currentTarget.hidden = true; }}
+                      />
+                    ) : null}
+                    {livePortrait ? (
+                      <span
+                        title="悬停预览动态肖像"
+                        className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded-full bg-black/60 backdrop-blur-md border border-white/15 text-[9px] font-semibold tracking-wider uppercase text-white/90 inline-flex items-center gap-1"
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full bg-[var(--accent)] ${showLive ? 'animate-pulse' : 'opacity-80'}`} />
+                        LIVE
+                      </span>
+                    ) : null}
                     {extra.myRating && extra.myRating > 0 ? (
                       <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded-full bg-black/65 backdrop-blur-md text-[10px] font-bold text-[var(--gold)] inline-flex items-center gap-0.5">
                         <Star className="w-2.5 h-2.5 fill-current" /> {extra.myRating}

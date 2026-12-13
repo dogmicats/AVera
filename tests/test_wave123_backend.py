@@ -2295,6 +2295,145 @@ def test_legacy_parity_sweep_wave123(client, tmp_path):
     assert exp_html.status_code == 200 and "&lt;script&gt;" in exp_html.text
 
 
+def test_portrait_gate_avatar_priority_live_portrait_budget_and_gallery_audit(client, tmp_path):
+    import base64
+    import io
+    import os
+    from PIL import Image
+    from server.media.live_portrait import (
+        LIVE_PORTRAIT_VERSION,
+        enforce_live_portrait_budget,
+        live_portrait_dir,
+    )
+    from server.media.portrait_verify import inspect_portrait_bytes
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+
+    # 1. inspect_portrait_bytes rejects pink text card (flat/no_face), white-bar UI screenshot, and detects static 1-frame GIF
+    pink_buf = io.BytesIO()
+    Image.new("RGB", (350, 350), color=(250, 215, 225)).save(pink_buf, format="JPEG")
+    pink_info = inspect_portrait_bytes(pink_buf.getvalue())
+    assert pink_info["ok"] is False and pink_info["reject_reason"] in ("flat_graphic", "no_face")
+
+    # Synthetic UI screenshot: bright white top bar + noisy photo middle
+    import numpy as np
+    rng = np.random.default_rng(7)
+    arr = rng.integers(10, 220, size=(400, 320, 3), dtype=np.uint8)
+    arr[:40, :, :] = 252
+    ss_buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(ss_buf, format="JPEG")
+    ss_info = inspect_portrait_bytes(ss_buf.getvalue())
+    assert ss_info["ok"] is False and ss_info["reject_reason"] == "ui_screenshot"
+
+    # Single-frame GIF must report is_animated=False
+    gif1_buf = io.BytesIO()
+    Image.new("RGB", (320, 320), color=(90, 120, 140)).save(gif1_buf, format="GIF")
+    gif1_info = inspect_portrait_bytes(gif1_buf.getvalue())
+    assert gif1_info["n_frames"] == 1 and gif1_info["is_animated"] is False
+
+    # 2. Avatar priority: official avatar_path MUST NEVER be hijacked by crawled actor_gallery items;
+    #    live_portrait exposes verified multi-frame GIF or generated WebP separately!
+    official_av = tmp_path / "official_avatar.jpg"
+    Image.new("RGB", (320, 420), color=(180, 120, 130)).save(official_av, format="JPEG")
+    with ctx.db.catalog_db() as cconn:
+        aid = int(
+            cconn.execute(
+                "INSERT INTO actors(canonical_name, aliases_json, gender, avatar_path, bio_json, updated_at) "
+                "VALUES('桃乃木テスト', '[]', 'female', ?, '{}', '2026-12-13')",
+                (str(official_av),),
+            ).lastrowid
+        )
+        iid = int(
+            cconn.execute(
+                "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, created_at, updated_at) "
+                "VALUES('MOMO-001', 'MOMO-001', 'Test', 'jav', '[\"桃乃木テスト\"]', '2026-12-13', '2026-12-13')"
+            ).lastrowid
+        )
+        cconn.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?)", (iid, aid))
+
+    # Save a crawled pink junk photo, a multi-frame GIF, and a user upload into actor_gallery
+    junk_name, _ = ctx.discovery.save_photo_bytes(pink_buf.getvalue(), "jpg")
+    junk_url = f"/api/user/photo/{junk_name}"
+    ctx.discovery._save_photo_fp("https://example.org/junk-card.jpg", local_url=junk_url, bad=False)
+
+    gfriends_name, _ = ctx.discovery.save_photo_bytes(pink_buf.getvalue(), "png")
+    gfriends_url = f"/api/user/photo/{gfriends_name}"
+    ctx.discovery._save_photo_fp("https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Content/test.png", local_url=gfriends_url, bad=False)
+
+    gif8_buf = io.BytesIO()
+    frames = [Image.new("RGB", (240, 320), color=(30 + i * 20, 60, 90)) for i in range(8)]
+    frames[0].save(gif8_buf, format="GIF", save_all=True, append_images=frames[1:], duration=80, loop=0)
+    gif_name, _ = ctx.discovery.save_photo_bytes(gif8_buf.getvalue(), "gif")
+    gif_url = f"/api/user/photo/{gif_name}"
+
+    with ctx.db.user_db() as uconn:
+        uconn.execute(
+            "INSERT INTO actor_gallery(user_id, actor_key, url, created_at) VALUES(1, '桃乃木テスト', ?, '2026-12-13'), "
+            "(1, '桃乃木テスト', ?, '2026-12-13'), (1, '桃乃木テスト', ?, '2026-12-13')",
+            (gfriends_url, junk_url, gif_url),
+        )
+    # User upload (distinct bytes) must never be deleted by audit
+    up_buf = io.BytesIO()
+    Image.new("RGB", (350, 350), color=(40, 90, 160)).save(up_buf, format="JPEG")
+    up_res = ctx.discovery.upload_actor_gallery_photo(aid, base64.b64encode(up_buf.getvalue()).decode("ascii"), "jpg", user_id=1)
+    assert up_res["ok"] is True
+
+    # Actors list & detail keep official avatar_path instead of junk_url or gif_url, while surfacing gif_url in live_portrait
+    lst = client.get("/api/user/actors", params={"content_type": "jav"}, headers=admin).json()
+    card = next(x for x in lst["items"] if x["id"] == aid)
+    assert junk_name not in card["avatar"] and gif_name not in card["avatar"]
+    assert card["avatar"] != ""
+    assert gif_name in card["live_portrait"]
+
+    det = client.get(f"/api/user/actors/{aid}", headers=admin).json()
+    assert junk_name not in det["avatar"] and gif_name not in det["avatar"]
+    assert gif_name in det["live_portrait"] and det["live_portrait_source"] == "gallery_gif"
+
+    # Generated WebP takes priority over gallery GIF and serves 200 image/webp
+    lp_dir = live_portrait_dir(ctx.discovery.assets_dir)
+    lp_dir.mkdir(parents=True, exist_ok=True)
+    lp_file = lp_dir / f"actor_{aid}_v{LIVE_PORTRAIT_VERSION}.webp"
+    lp_file.write_bytes(b"RIFF" + b"\x00" * 5000)
+    det2 = client.get(f"/api/user/actors/{aid}", headers=admin).json()
+    assert f"/api/user/actors/{aid}/live-portrait" in det2["live_portrait"]
+    assert det2["live_portrait_source"] == "local_video"
+    r_lp = client.get(f"/api/user/actors/{aid}/live-portrait", headers=admin)
+    assert r_lp.status_code == 200 and r_lp.headers["content-type"] == "image/webp"
+    assert client.delete(f"/api/user/actors/{aid}/live-portrait", headers=admin).json()["deleted"] is True
+
+    # 3. audit_actor_galleries removes web-sourced junk & marks bad=1, while preserving gfriends and user upload!
+    aud = client.post("/api/user/actors/gallery/audit", json={"actor_id": aid}, headers=admin).json()
+    assert aud["ok"] is True and aud["removed"] == 1
+    with ctx.db.user_db() as uconn:
+        rem = {r[0] for r in uconn.execute("SELECT url FROM actor_gallery WHERE actor_key='桃乃木テスト'")}
+        bad_flag = uconn.execute(
+            "SELECT bad FROM actor_photo_fingerprints WHERE url_key='https://example.org/junk-card.jpg'"
+        ).fetchone()[0]
+    assert junk_url not in rem
+    assert gfriends_url in rem
+    assert bad_flag == 1
+
+    # 4. LRU budget enforcement trims oldest files when exceeding file count limit
+    budget_dir = tmp_path / "lp_budget"
+    budget_dir.mkdir()
+    import server.media.live_portrait as lp_mod
+    old_max = lp_mod.LIVE_PORTRAIT_MAX_FILES
+    try:
+        lp_mod.LIVE_PORTRAIT_MAX_FILES = 2
+        for idx in range(4):
+            f = budget_dir / f"actor_{idx}_v1.webp"
+            f.write_bytes(b"x" * 5000)
+            os.utime(f, (1700000000 + idx * 10, 1700000000 + idx * 10))
+        evicted = enforce_live_portrait_budget(budget_dir)
+        assert evicted == 2
+        left = sorted(p.name for p in budget_dir.glob("*.webp"))
+        assert left == ["actor_2_v1.webp", "actor_3_v1.webp"]
+    finally:
+        lp_mod.LIVE_PORTRAIT_MAX_FILES = old_max
+
+
+
 
 
 

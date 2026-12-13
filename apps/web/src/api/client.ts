@@ -1019,6 +1019,24 @@ export async function autoFetchActorGallery(id: number, limit = 36) {
   return res;
 }
 
+export async function generateActorLivePortrait(id: number, regenerate = false) {
+  if (demo()) return { ok: false, error: '离线预览不支持生成动态肖像' };
+  const res = await transport.request<{ ok: boolean; live_portrait?: string; source?: string; cached?: boolean; error?: string }>(
+    `/api/user/actors/${id}/live-portrait`,
+    { method: 'POST', body: JSON.stringify({ regenerate }), timeoutMs: 90000 },
+  );
+  if (!res.ok) throw new Error(res.error || '动态肖像生成失败，请稍后重试');
+  return res;
+}
+
+export async function deleteActorLivePortrait(id: number) {
+  if (demo()) return { ok: true, deleted: false };
+  return transport.request<{ ok: boolean; deleted?: boolean; error?: string }>(
+    `/api/user/actors/${id}/live-portrait`,
+    { method: 'DELETE' },
+  );
+}
+
 export interface GalleryPhoto {
   url: string;
   raw_url?: string;

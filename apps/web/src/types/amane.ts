@@ -450,6 +450,7 @@ export interface ActorItem {
   name: string;
   image?: string;
   avatar?: string;
+  live_portrait?: string;
   count?: number;
   media_count?: number;
   gender?: string;
@@ -465,6 +466,8 @@ export interface ActorItem {
 
 export interface ActorDetail extends ActorItem {
   avatars?: string[];
+  live_portrait_source?: string;
+  can_generate_live_portrait?: boolean;
   tagline?: string;
   overview?: string;
   birthplace?: string;
