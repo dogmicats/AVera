@@ -839,6 +839,155 @@ def test_director_facet_actor_age_chapters_compat_and_full_legacy_migration(clie
     assert an["ok"] is True and an["status"] in ("ok", "no_plot")
 
 
+def test_javdb_resilience_avbase_and_rule_migration(client):
+    from server.scraper.adapters import AVBaseAdapter, JavDBAdapter, SourceBlockedError
+    from server.scraper.engine import ScraperEngine
+    from server.scraper.rule_packs import RulePackManager
+
+    ctx = client.app.state.ctx
+    rules = ctx.rule_packs
+    key = "ABC-123"
+    product = {
+        "source": "DMM", "title": "Product title", "date": "2021-02-20T00:00:00Z",
+        "maker": {"name": "Studio"}, "label": {"name": "Label"}, "series": {"name": "Series"},
+        "iteminfo": {"description": " Synopsis ", "director": [{"name": "Director"}], "volume": "147分"},
+        "thumbnail_url": "https://img.test/poster.jpg", "image_url": "https://img.test/full.jpg",
+        "sample_image_urls": [
+            {"l": "https://img.test/1.jpg", "s": "https://img.test/thumb.jpg"},
+            {"s": "https://img.test/2.jpg"}, "https://img.test/3.jpg",
+        ],
+        "sample_movie_url": "https://img.test/trailer.mp4",
+    }
+    work = {
+        "work_id": key, "title": " 作品名 ",
+        "min_date": "Thu Feb 18 2021 09:00:00 GMT+0900 (Japan Standard Time)",
+        "casts": [{"actor": {"name": "Actor"}}, {"actor": None}],
+        "genres": [{"name": "Drama"}, None],
+        "products": [{"image_url": "https://img.test/other.jpg"}, product],
+    }
+
+    def avbase_page(request):
+        assert str(request.url) == f"https://www.avbase.net/works/{key}"
+        payload = json.dumps({"props": {"pageProps": {"work": work}}})
+        return httpx.Response(200, text=f'<script id="__NEXT_DATA__" type="application/json">\n{payload}</script>')
+
+    transport = httpx.MockTransport(avbase_page)
+    engine = ScraperEngine(ctx.db, rules, ctx.proxy_router, transport=transport)
+    records, errors = engine.fetch_sources(key, only_sources=["avbase", "r18dev"])
+    assert not errors and set(records) == {"avbase"}
+    rec = records["avbase"]
+    assert rec.source_url == f"https://www.avbase.net/works/{key}" and rec.number == key
+    assert rec.title == rec.original_title == "作品名" and rec.plot == "Synopsis"
+    assert rec.release_date == "2021-02-18" and rec.runtime_sec == 8820
+    assert rec.actors == ["Actor"] and rec.tags == ["Drama"]
+    assert (rec.studio, rec.publisher, rec.series, rec.director) == ("Studio", "Label", "Series", "Director")
+    assert rec.poster_url == product["thumbnail_url"] and rec.fanart_url == product["image_url"]
+    assert rec.extrafanart == [f"https://img.test/{n}.jpg" for n in (1, 2, 3)]
+    assert rec.trailer_urls == [product["sample_movie_url"]]
+    avbase = AVBaseAdapter(rules, ctx.proxy_router, transport=transport)
+    work.pop("min_date")
+    product["iteminfo"]["director"] = "Director"
+    rec = avbase.fetch(key)
+    assert rec.release_date == "2021-02-20" and rec.director == "Director"
+    work.clear()
+    assert avbase.fetch(key) is None
+
+    domains = ["https://primary.test", "https://backup.test"]
+    rules.active["sources"]["javdb"]["domains"] = domains
+    calls = []
+
+    def javdb_pages(request):
+        calls.append((request.url.host, request.url.path))
+        assert "locale=zh" in request.headers["cookie"] and "over18=1" in request.headers["cookie"]
+        if request.url.host == "primary.test":
+            return httpx.Response(403)
+        if request.url.path == "/search":
+            assert request.headers["referer"] == "https://backup.test/"
+            if request.url.params["q"] == key:
+                return httpx.Response(200, text='<strong class="current-title">Direct result</strong>')
+            return httpx.Response(
+                200, text='<a href="/v/abc"><strong>ABC-456</strong></a>',
+                headers={"Set-Cookie": "search_seen=1; Path=/"},
+            )
+        assert request.url.path == "/v/abc" and "search_seen=1" in request.headers["cookie"]
+        assert request.headers["referer"] == "https://backup.test/search?q=ABC-456&f=all"
+        return httpx.Response(403, text="Login required")
+
+    javdb = JavDBAdapter(rules, ctx.proxy_router, transport=httpx.MockTransport(javdb_pages))
+    assert javdb.fetch(key).title == "Direct result"
+    assert calls == [("primary.test", "/search")] * 2 + [("backup.test", "/search")]
+    assert javdb.fetch("ABC-456") is None
+    assert calls.count(("backup.test", "/v/abc")) == 2
+
+    def challenged_detail(request):
+        calls.append(request.url.path)
+        if request.url.path == "/search":
+            return httpx.Response(200, text='<a href="/v/abc"><strong>ABC-123</strong></a>')
+        return httpx.Response(403, headers={"cf-mitigated": "challenge"})
+
+    calls.clear()
+    guarded = JavDBAdapter(rules, ctx.proxy_router, transport=httpx.MockTransport(challenged_detail))
+    with pytest.raises(SourceBlockedError) as challenge:
+        guarded.fetch(key)
+    assert challenge.value.is_cloudflare and calls == ["/search", "/v/abc"]
+
+    # Exercise classification and the engine's real circuit breaker on separate first failures.
+    for headers, body, expected in [
+        ({}, "Forbidden", "degraded"),
+        ({"cf-mitigated": "Managed"}, "", "tripped"),
+        ({}, "Just a moment...", "tripped"),
+    ]:
+        calls.clear()
+
+        def blocked(request):
+            calls.append(request.url.host)
+            return httpx.Response(403, headers=headers, text=body)
+
+        engine = ScraperEngine(ctx.db, rules, ctx.proxy_router, transport=httpx.MockTransport(blocked))
+        engine.breaker.reset("javdb")
+        _, errors, telemetry = engine.fetch_sources_with_telemetry(key, only_sources=["javdb"])
+        assert "javdb" in errors
+        health = next(s for s in engine.breaker.snapshot_all() if s["source_id"] == "javdb")
+        assert health["state"] == expected and health["consecutive_failures"] == 1
+        if expected == "tripped":
+            assert telemetry[0]["status"] == "blocked_tripped"
+            assert not engine.breaker.is_available("javdb")
+            assert calls == ["primary.test"]  # No retry or mirror after a challenge.
+        else:
+            assert telemetry[0]["status"] == "degraded" and engine.breaker.is_available("javdb")
+            assert calls == ["primary.test"] * 2 + ["backup.test"] * 2
+
+    old = {
+        "schema_version": 1, "pack_name": "avera-official-default", "version": "2026.12.09.1",
+        "sources": {
+            "javdb": {"domains": domains, "enabled": False, "tier": 0},
+            "r18dev": {"tier": 0, "enabled": True, "domains": ["https://custom.test"]},
+        },
+        "field_priority": {
+            "title": ["jav321", "r18dev", "javdb"], "plot": ["javbus"], "community_score": ["r18dev"],
+        },
+    }
+    rules.hot_reload(old)
+    ctx.scraper.breaker.record_failure("r18dev", "stale", immediate_trip=True)
+    upgraded = RulePackManager(ctx.db)
+    pack = upgraded.active
+    assert pack["version"] == upgraded.list_history()[0]["version"] == "2026.12.13.1"
+    assert pack["sources"]["avbase"]["tier"] == 0 and pack["sources"]["avbase"]["enabled"]
+    assert pack["sources"]["javdb"] == old["sources"]["javdb"]
+    assert pack["field_priority"] == {
+        "title": ["jav321", "avbase", "r18dev", "javdb"], "plot": ["javbus"], "community_score": ["r18dev"],
+    }
+    r18 = pack["sources"]["r18dev"]
+    assert r18["tier"] == 1 and not r18["enabled"] and "按需开启" in r18["label"]
+    assert r18["domains"] == ["https://custom.test"]
+    assert RulePackManager(ctx.db).active == pack
+    health = {s["source_id"]: s for s in ctx.scraper.breaker.snapshot_all()}
+    assert health["javdb"]["state"] == "tripped"
+    r18_health = health["r18dev"]
+    assert r18_health["state"] == "healthy" and r18_health["last_error"] == ""
+    assert r18_health["consecutive_failures"] == r18_health["cooldown_until"] == 0
+
+
 def test_scraper_center_controls_pipeline_outcome_and_recent_sort_by_created_at(client):
     admin = login(client, "admin")
     ctx = client.app.state.ctx

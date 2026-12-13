@@ -7,7 +7,7 @@ from typing import Any
 
 from server.db.connection import DatabaseManager, utc_now_iso
 
-BACKOFF_STEPS_SEC = (60, 300, 900, 3600)
+BACKOFF_STEPS_SEC = (30, 120, 300, 900)
 
 
 class SourceCircuitBreaker:

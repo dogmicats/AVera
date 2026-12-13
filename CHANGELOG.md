@@ -3,7 +3,20 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 19:31
+## [0.3.5-m3.5.1] - 2026-12-13 19:45
+
+> 影响前序版本：① 新增 **AVBase（DMM/FANZA 结构化数据）** 作为默认开启的 T0 主源（实测无 Cloudflare 拦截、稳定返回标题/演员/厂牌/封面/高清剧照/预告片），并将频繁触发 Cloudflare 人机验证盾的 **R18.dev** 默认降级为关闭的 T1 可选源（保留一键按需开启，不尝试绕过人机验证，已有库升级自动平滑迁移并清除旧熔断红灯）；② 全面加固 **JavDB** 稳定性（会话与 `over18=1` Cookie 复用、1.8s 线程安全节流、多域名自动故障切换、偶发限流自动退避、单条登录受限详情页不再连累全源熔断）；③ 区分偶发 403/429 限流与硬 Cloudflare 盾（非 CF 403 不再一碰即熔断，熔断退避缩短至 30s/2m/5m/15m），且数据源页已停用源不再显示陈旧报错与复位按钮。
+
+### Upgraded & Fixed (JavDB 抗 403 限流加固 + 新增 AVBase T0 结构化主源替代易触 CF 盾的 R18.dev)
+- **JavDB 会话节流与镜像切换 + 新增 AVBase T0 结构化适配器 (`server/scraper/adapters.py`, `server/scraper/engine.py`, `server/scraper/circuit_breaker.py`)**:
+  - `SourceBlockedError` 新增 `is_cloudflare` 标记并同步检测 `cf-mitigated` 响应头；`engine.py` 仅对硬 Cloudflare 盾立即熔断，非 CF 403/429 走常规 2 次阈值；`BACKOFF_STEPS_SEC` 调整为 `(30, 120, 300, 900)`；
+  - `JavDBAdapter` 新增线程安全 1.8s 请求节流、单会话复用 `over18=1` / `locale=zh` Cookie、全域名故障切换、搜索非 CF 403/429 单次退避重试，以及登录受限详情页非 CF 403 静默回退 `None` 不触发全源熔断；
+  - 新增 `AVBaseAdapter`（`tier=0`，解析 `__NEXT_DATA__` 结构化 JSON，映射标题/发行日/时长/演员/标签/厂牌/系列/导演/封面/剧照/预告片）并注册至默认适配器链。
+- **默认规则包平滑升级与数据源面板降噪 (`server/scraper/default_rules.json`, `server/scraper/rule_packs.py`, `apps/web/src/components/admin/ScraperCenterPanel.tsx`, `tests/test_wave123_backend.py`, `tests/test_m2_scraper_and_quality.py`)**:
+  - `default_rules.json` 升级至 `2026.12.13.1`：新增 `avbase` T0 主源并注入全部相关 `field_priority` 链路，将 `r18dev` 调整为默认停用的 T1 可选源；`RulePackManager._load_or_seed()` 自动为老库无损合入 `avbase`、迁移 `r18dev` 并清理其陈旧熔断状态；
+  - `ScraperCenterPanel.tsx` 已启用源排前、已停用源隐藏陈旧报错与复位按钮。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 19:31)
 
 > 影响前序版本：① 全站彻底清理 `XX与XX` / `XX / XX` 杂糅胶囊，按单一职责清晰拆开并保留 100% 旧深链兼容：**影片详情页**拆为 6 个独立页签（`概览 / 剧情章节 / 剧照 / 高光 / 文件 / 评价`）；**我的**拆为 6 个独立入口（`收藏 / 片单 / 足迹 / 统计 / 天梯榜 / 设置`），足迹扁平展开告别三层套娃，设置拆开 `外观 / 账号 / 投屏 / 关于`；**管理工作台**拆为 7 个独立页签（`总览 / 片源 / 洗版清理 / 刮削 / AI 模型 / 字幕 / 系统`），刮削中心子标签同步精简为 `数据源 / 镜像代理 / 自动入库 / 清洗规则`；首页、发现、统计报告、订阅池、高级筛选、播放页等处散落组合胶囊同步收口；② **番号解析与待确认收件箱**彻底修复三类真实脏文件名解析缺陷（`[LTX]team073.HD_` 被广告域名正则误吞、`HMN-7880.11.2LtX` 多吃 LTX 版本号首字符、`SONE-2001発` 多吃日文量词），修复批量重刮查询不存在列导致的静默失败，并重构收件箱界面层次、自动预填猜中番号、单条私藏/忽略与「纠偏重刮」实时加载动画及行内成败反馈。
 

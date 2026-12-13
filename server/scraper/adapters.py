@@ -1,4 +1,4 @@
-"""Extensible 17-source clean-room MIT scraper adapters.
+"""Extensible clean-room MIT scraper adapters.
 
 Covers mainstream censored, Chinese titles/community scores, amateur (SIRO/LUXU/GANA/MIUM),
 FC2-PPV, uncensored (1Pondo/Caribbeancom/10musume/Pacopacomama/Muramura/Heyzo/Tokyo-Hot),
@@ -8,8 +8,14 @@ Tier-2 brand-routed GIGA Official, and optional self-hosted MetaTube acceleratio
 from __future__ import annotations
 
 import html as html_lib
+import json
 import re
+import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import date
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote, urljoin
 
@@ -25,12 +31,13 @@ BROWSER_UA = (
 
 
 class SourceBlockedError(RuntimeError):
-    """HTTP 403 / 429 / Cloudflare challenge — triggers immediate source circuit-breaker trip."""
+    """A source block. Cloudflare challenges stop all retries immediately."""
 
-    def __init__(self, source_id: str, status_code: int, message: str) -> None:
+    def __init__(self, source_id: str, status_code: int, message: str, *, is_cloudflare: bool = False) -> None:
         super().__init__(message)
         self.source_id = source_id
         self.status_code = status_code
+        self.is_cloudflare = is_cloudflare
 
 
 class SourceUnavailableError(RuntimeError):
@@ -199,17 +206,44 @@ class BaseScraperAdapter:
         return httpx.Client(**kwargs)
 
     def _check_response(self, resp: httpx.Response) -> httpx.Response:
-        if resp.status_code in (403, 429, 503):
-            body_low = resp.text[:500].lower()
-            cf = "cloudflare" in body_low or "just a moment" in body_low or "cf-browser-verification" in body_low
+        mitigation = resp.headers.get("cf-mitigated", "").lower()
+        body_low = resp.text.lower()
+        cf = "challenge" in mitigation or "managed" in mitigation or any(
+            marker in body_low for marker in ("cloudflare", "just a moment", "cf-browser-verification")
+        )
+        if cf or resp.status_code in (403, 429, 503):
             raise SourceBlockedError(
                 self.source_id,
                 resp.status_code,
                 f"{self.source_id} blocked (HTTP {resp.status_code}{', Cloudflare' if cf else ''})",
+                is_cloudflare=cf,
             )
         if resp.status_code >= 500:
             raise SourceUnavailableError(f"{self.source_id} HTTP {resp.status_code}")
         return resp
+
+    def _fetch_from_domains(
+        self,
+        canonical_key: str,
+        default_domain: str,
+        fetch_domain: Callable[[str, str], ScrapedRawRecord | None],
+    ) -> ScrapedRawRecord | None:
+        """Fail over on ordinary source failures. A miss or a challenge is final."""
+        last_error = None
+        for domain in self.source_config().get("domains") or [default_domain]:
+            try:
+                return fetch_domain(domain.rstrip("/"), canonical_key)
+            except SourceBlockedError as exc:
+                if exc.is_cloudflare:
+                    raise
+                last_error = exc
+            except SourceUnavailableError as exc:
+                last_error = exc
+            except httpx.HTTPError as exc:
+                last_error = SourceUnavailableError(f"{self.source_id} network error: {exc}")
+        if last_error is not None:
+            raise last_error
+        return None
 
     def _get(
         self,
@@ -253,7 +287,7 @@ class BaseScraperAdapter:
 
 class R18DevAdapter(BaseScraperAdapter):
     source_id = "r18dev"
-    tier = 0
+    tier = 1
 
     def fetch(self, canonical_key: str) -> ScrapedRawRecord | None:
         domains = self.source_config().get("domains") or ["https://r18.dev"]
@@ -391,6 +425,37 @@ class JavBusAdapter(BaseScraperAdapter):
 class JavDBAdapter(BaseScraperAdapter):
     source_id = "javdb"
     tier = 0
+    _pace_lock = threading.Lock()
+    _last_req_ts = 0.0
+
+    def _pace(self) -> None:
+        if self._transport is not None:
+            return
+        with self._pace_lock:
+            delay = JavDBAdapter._last_req_ts + 1.8 - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            JavDBAdapter._last_req_ts = time.monotonic()
+
+    def _request_page(self, client: httpx.Client, url: str, *, referer: str = "") -> httpx.Response | None:
+        is_detail = bool(referer)
+        retryable = (403,) if is_detail else (403, 429)
+        for attempt in range(2):
+            self._pace()
+            resp = client.get(url, headers={"Referer": referer} if is_detail else None)
+            try:
+                self._check_response(resp)
+            except SourceBlockedError as exc:
+                if exc.is_cloudflare or exc.status_code not in retryable:
+                    raise
+                if attempt:
+                    if is_detail:
+                        return None  # Login-only detail, not a source-wide block.
+                    raise
+                if not is_detail and self._transport is None:
+                    time.sleep(2.0)
+                continue
+            return resp if resp.status_code == 200 else None
 
     def _query_string(self, canonical_key: str) -> str:
         ck = canonical_key.upper()
@@ -415,24 +480,31 @@ class JavDBAdapter(BaseScraperAdapter):
         return fallback
 
     def fetch(self, canonical_key: str) -> ScrapedRawRecord | None:
-        domains = self.source_config().get("domains") or ["https://javdb.com"]
-        base = domains[0].rstrip("/")
+        return self._fetch_from_domains(canonical_key, "https://javdb.com", self._fetch_domain)
+
+    def _fetch_domain(self, base: str, canonical_key: str) -> ScrapedRawRecord | None:
         q = self._query_string(canonical_key)
         search_url = f"{base}/search?q={quote(q)}&f=all"
-        resp = self._get(search_url, headers={"Accept-Language": "zh-TW,zh;q=0.9"})
-        if resp.status_code == 404:
-            return None
-        html = resp.text
-        final_url = search_url
-
-        # Follow matching detail page link in real JavDB search results
-        detail_href = self._pick_detail_href(html, q)
-        if detail_href:
-            final_url = _abs_url(base, detail_href)
-            dresp = self._get(final_url, headers={"Accept-Language": "zh-TW,zh;q=0.9", "Referer": search_url})
-            if dresp.status_code == 404:
+        with self._build_client(
+            search_url,
+            headers={
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "zh-TW,zh;q=0.9,ja;q=0.8",
+                "Referer": f"{base}/",
+            },
+            cookies={"over18": "1", "locale": "zh"},
+        ) as client:
+            resp = self._request_page(client, search_url)
+            if resp is None:
                 return None
-            html = dresp.text
+            final_url = search_url
+            detail_href = self._pick_detail_href(resp.text, q)
+            if detail_href:
+                final_url = _abs_url(base, detail_href)
+                resp = self._request_page(client, final_url, referer=search_url)
+                if resp is None:
+                    return None
+            html = resp.text
 
         # Parse real JavDB detail page (or synthetic fallback markup)
         cur_title_m = re.search(r'<strong class="current-title"[^>]*>([\s\S]*?)</strong>', html, re.I)
@@ -598,6 +670,94 @@ class Jav321Adapter(BaseScraperAdapter):
             extrafanart=stills[:12],
             community_score=float(score_m.group(1)) if score_m else 0.0,
             source_url=str(resp.url),
+        )
+
+
+class AVBaseAdapter(BaseScraperAdapter):
+    """Structured work and product metadata embedded in AVBase pages."""
+
+    source_id = "avbase"
+    tier = 0
+
+    def fetch(self, canonical_key: str) -> ScrapedRawRecord | None:
+        return self._fetch_from_domains(canonical_key, "https://www.avbase.net", self._fetch_domain)
+
+    @staticmethod
+    def _release_date(value: Any) -> str:
+        raw = str(value or "").strip()
+        try:
+            if re.match(r"^\d{4}-\d{2}-\d{2}", raw):
+                return date.fromisoformat(raw[:10]).isoformat()
+            return parsedate_to_datetime(raw).date().isoformat()
+        except (ValueError, TypeError, OverflowError):
+            return ""
+
+    @staticmethod
+    def _director(value: Any) -> str:
+        entries = value if isinstance(value, list) else [value]
+        names = []
+        for entry in entries:
+            name = entry.get("name") if isinstance(entry, dict) else entry
+            if isinstance(name, str) and name.strip():
+                names.append(name.strip())
+        return ", ".join(names)
+
+    def _fetch_domain(self, base: str, canonical_key: str) -> ScrapedRawRecord | None:
+        url = f"{base}/works/{quote(canonical_key)}"
+        resp = self._get(url, headers={
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            "Accept-Language": "ja,zh-CN;q=0.8,en;q=0.6",
+        })
+        if resp.status_code != 200:
+            return None
+        match = re.search(r'<script\b[^>]*\bid=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', resp.text, re.S)
+        if not match:
+            return None
+        try:
+            work = json.loads(match.group(1))["props"]["pageProps"]["work"]
+        except (json.JSONDecodeError, KeyError, TypeError):
+            return None
+        if not isinstance(work, dict):
+            return None
+
+        products = [p for p in work.get("products") or [] if isinstance(p, dict)]
+        product = next((p for p in products if p.get("source") == "DMM"), None)
+        if product is None:
+            product = next((p for p in products if p.get("image_url")), products[0] if products else {})
+        title = str(work.get("title") or product.get("title") or "").strip()
+        if not title:
+            return None
+        info = product.get("iteminfo") or {}
+        minutes = re.search(r"\d+", str(info.get("volume") or ""))
+        stills = []
+        for image in product.get("sample_image_urls") or []:
+            if isinstance(image, dict):
+                image = image.get("l") or image.get("s")
+            if isinstance(image, str) and image:
+                stills.append(image)
+        return ScrapedRawRecord(
+            source_id=self.source_id,
+            canonical_key=canonical_key,
+            number=str(work.get("work_id") or canonical_key),
+            title=title,
+            original_title=title,
+            plot=str(info.get("description") or "").strip(),
+            actors=[
+                c["actor"]["name"] for c in work.get("casts") or []
+                if isinstance(c, dict) and isinstance(c.get("actor"), dict) and c["actor"].get("name")
+            ],
+            tags=[g["name"] for g in work.get("genres") or [] if isinstance(g, dict) and g.get("name")],
+            studio=str((product.get("maker") or {}).get("name") or ""),
+            publisher=str((product.get("label") or {}).get("name") or ""),
+            series=str((product.get("series") or {}).get("name") or ""),
+            director=self._director(info.get("director")),
+            release_date=self._release_date(work.get("min_date") or product.get("date")),
+            runtime_sec=int(minutes.group()) * 60 if minutes else 0,
+            poster_url=str(product.get("thumbnail_url") or product.get("image_url") or ""),
+            fanart_url=str(product.get("image_url") or product.get("thumbnail_url") or ""),
+            extrafanart=stills,
+            trailer_urls=[str(product["sample_movie_url"])] if product.get("sample_movie_url") else [],
+            source_url=url,
         )
 
 
@@ -1227,11 +1387,12 @@ def build_default_adapters(
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> list[BaseScraperAdapter]:
-    """Instantiate all 17 built-in MIT adapters in deterministic scheduling order."""
+    """Instantiate built-in MIT adapters in deterministic scheduling order."""
     return [
         JavDBAdapter(rules, proxy_router, transport=transport),
         JavBusAdapter(rules, proxy_router, transport=transport),
         Jav321Adapter(rules, proxy_router, transport=transport),
+        AVBaseAdapter(rules, proxy_router, transport=transport),
         R18DevAdapter(rules, proxy_router, transport=transport),
         JavTrailersAdapter(rules, proxy_router, transport=transport),
         MGStageAdapter(rules, proxy_router, transport=transport),

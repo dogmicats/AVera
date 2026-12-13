@@ -81,6 +81,8 @@ def test_403_fault_injection_circuit_breaker_giga_routing_and_hot_reload(tmp_pat
     db = DatabaseManager(tmp_path / "db", tmp_path / "backups")
     db.init_and_migrate()
     rules = RulePackManager(db)
+    # R18.dev is optional T1 disabled by default; explicitly enable it for this mock fault-injection test
+    rules.active["sources"]["r18dev"]["enabled"] = True
     calls: list[str] = []
     engine = ScraperEngine(db, rules, ProxyRouter(), transport=_mock_scraper_transport(calls))
 
@@ -142,22 +144,25 @@ def test_403_fault_injection_circuit_breaker_giga_routing_and_hot_reload(tmp_pat
     assert merged_siro.release_date == "2023-01-29"
 
     bad_pack = {"schema_version": 1, "pack_name": "broken"}  # missing required keys
+    initial_version = rules.active["version"]
     with pytest.raises(RulePackValidationError):
         rules.hot_reload(bad_pack)
-    assert rules.active["version"] == "2026.12.09.1"  # old pack untouched!
+    assert rules.active["version"] == initial_version  # old pack untouched!
 
     good_pack = dict(rules.active)
-    good_pack["version"] = "2026.12.10.2"
+    good_pack["version"] = "2026.12.14.2"
     upd = rules.hot_reload(good_pack)
-    assert upd["ok"] is True and rules.active["version"] == "2026.12.10.2"
+    assert upd["ok"] is True and rules.active["version"] == "2026.12.14.2"
     rb = rules.rollback_previous()
-    assert rb["rolled_back_to"] == "2026.12.09.1"
+    assert rb["rolled_back_to"] == initial_version
 
 
 def test_triage_inbox_affix_self_learning_and_sanitized_diagnostics(tmp_path: Path) -> None:
     db = DatabaseManager(tmp_path / "db", tmp_path / "backups")
     db.init_and_migrate()
     rules = RulePackManager(db)
+    # R18.dev is optional T1 disabled by default; explicitly enable it for this mock fault-injection test
+    rules.active["sources"]["r18dev"]["enabled"] = True
     calls: list[str] = []
     engine = ScraperEngine(db, rules, ProxyRouter(), transport=_mock_scraper_transport(calls))
     triage = TriageInboxService(db, engine)

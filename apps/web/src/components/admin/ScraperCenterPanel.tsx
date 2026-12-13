@@ -336,7 +336,8 @@ export const ScraperCenterPanel: React.FC<{
   const today = ((pipeStatus?.today || {}) as Record<string, number>);
   const recentJobs = (Array.isArray(pipeStatus?.recent_jobs) ? pipeStatus.recent_jobs : []) as RecentPipelineJob[];
   const libMonitors = (Array.isArray(pipeStatus?.library_monitors) ? pipeStatus.library_monitors : []) as LibraryMonitorEntry[];
-  const sourcesMeta = (Array.isArray(healthData?.sources_meta) ? healthData.sources_meta : []) as SourceMetaEntry[];
+  const sourcesMeta: SourceMetaEntry[] = Array.isArray(healthData?.sources_meta) ? [...healthData.sources_meta] : [];
+  sourcesMeta.sort((a, b) => Number(b.enabled) - Number(a.enabled) || a.tier - b.tier);
   const clusters = clusterRes?.clusters || [];
 
   const runningN = Number(queue.running || 0);
@@ -516,7 +517,7 @@ export const ScraperCenterPanel: React.FC<{
         </GlassCapsule>
         <GlassCapsule size="sm" active={activeTab === 'sources'} onClick={() => setActiveTab('sources')}>
           <Settings2 className="w-3.5 h-3.5 text-[var(--ink)]" />
-          数据源 ({sourcesMeta.length || 17})
+          数据源 ({sourcesMeta.length || 18})
         </GlassCapsule>
         <GlassCapsule size="sm" active={activeTab === 'mirrors'} onClick={() => setActiveTab('mirrors')}>
           <Globe className="w-3.5 h-3.5" /> 镜像代理
@@ -1008,7 +1009,7 @@ export const ScraperCenterPanel: React.FC<{
         </div>
       ) : null}
 
-      {/* ==================== 面板 3A：17 个数据源启停、分级、真实健康状态与一键复位 ==================== */}
+      {/* ==================== 面板 3A：数据源启停、分级、真实健康状态与一键复位 ==================== */}
       {activeTab === 'sources' ? (
         <div className="pt-3 border-t border-[var(--stroke)] space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
@@ -1037,7 +1038,7 @@ export const ScraperCenterPanel: React.FC<{
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                 {sourcesMeta.map((src) => {
                   const st = SOURCE_STATE_LABEL[src.state] || SOURCE_STATE_LABEL.healthy;
-                  const needReset = src.state !== 'healthy' && src.state !== 'closed' && src.state !== 'ok';
+                  const needReset = src.enabled && src.state !== 'healthy' && src.state !== 'closed' && src.state !== 'ok';
                   const tierLabel = src.tier === 0 ? 'T0 主源' : src.tier === 1 ? 'T1 备源' : 'T2 专源';
                   return (
                     <div
@@ -1104,7 +1105,7 @@ export const ScraperCenterPanel: React.FC<{
                           <div className="truncate">最近报错：{src.last_error}</div>
                           {/cloudflare/i.test(src.last_error) ? (
                             <div className="text-[var(--text-faint)]">
-                              提示：该站启用了 Cloudflare 人机验证盾，可换干净住宅代理节点或直接关闭此源（其余源不受影响）。
+                              该站要求 Cloudflare 人机验证，已暂停访问。其他可用数据源会继续工作。
                             </div>
                           ) : null}
                         </div>

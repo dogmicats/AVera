@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "pack_name": "avera-official-default",
-  "version": "2026.12.09.1",
+  "version": "2026.12.13.1",
   "sources": {
     "javdb": {
       "enabled": true,
@@ -26,13 +26,21 @@
       "exclude_regex": "^(FC2-|\\d{6}[-_]\\d{2,3}|1PONDO|CARIB|10MUSUME|PACO|MURAMURA|HEYZO|N\\d{4}|K\\d{4})",
       "label": "Jav321（官方/素人SIRO/LUXU）"
     },
-    "r18dev": {
+    "avbase": {
       "enabled": true,
       "tier": 0,
+      "domains": ["https://www.avbase.net"],
+      "channel": "scraper_proxy",
+      "exclude_regex": "^(FC2-|\\d{6}[-_]\\d{2,3}|1PONDO|CARIB|10MUSUME|PACO|MURAMURA|HEYZO|N\\d{4}|K\\d{4})",
+      "label": "AVBase（DMM 结构化数据）"
+    },
+    "r18dev": {
+      "enabled": false,
+      "tier": 1,
       "domains": ["https://r18.dev"],
       "channel": "scraper_proxy",
       "exclude_regex": "^(FC2-|\\d{6}[-_]\\d{2,3}|1PONDO|CARIB|10MUSUME|PACO|MURAMURA|HEYZO|N\\d{4}|K\\d{4})",
-      "label": "R18.dev（结构化JSON）"
+      "label": "R18.dev（结构化JSON · 易触发CF盾，按需开启）"
     },
     "javtrailers": {
       "enabled": true,
@@ -139,23 +147,23 @@
     }
   },
   "field_priority": {
-    "title": ["javdb", "javbus", "r18dev", "jav321", "fc2_market", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "giga", "mgstage", "javtrailers", "metatube"],
-    "original_title": ["r18dev", "jav321", "javbus", "giga", "1pondo", "caribbeancom", "10musume", "fc2_market", "tokyo_hot", "heyzo", "javdb", "metatube"],
-    "plot": ["javdb", "r18dev", "jav321", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "tokyo_hot", "heyzo", "fc2_market", "javbus", "mgstage", "metatube"],
-    "actors": ["r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "giga", "jav321", "fc2ppvdb", "fc2_market", "mgstage", "metatube"],
-    "studio": ["r18dev", "javbus", "javdb", "giga", "jav321", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "fc2_market", "mgstage", "metatube"],
-    "series": ["r18dev", "javbus", "javdb", "giga", "1pondo", "caribbeancom", "10musume", "jav321", "metatube"],
-    "publisher": ["r18dev", "javbus", "javdb", "giga", "jav321", "metatube"],
-    "director": ["r18dev", "javbus", "javdb", "giga", "jav321", "metatube"],
-    "release_date": ["r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "fc2_market", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
-    "runtime_sec": ["r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "tokyo_hot", "heyzo", "jav321", "fc2_market", "mgstage", "metatube"],
-    "poster_url": ["javdb", "javbus", "r18dev", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "giga", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
-    "fanart_url": ["javbus", "r18dev", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "giga", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
-    "extrafanart": ["giga", "r18dev", "javbus", "javdb", "jav321", "1pondo", "caribbeancom", "fc2_market", "metatube"],
-    "tags": ["javdb", "javbus", "r18dev", "giga", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "fc2ppvdb", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
+    "title": ["javdb", "javbus", "avbase", "r18dev", "jav321", "fc2_market", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "giga", "mgstage", "javtrailers", "metatube"],
+    "original_title": ["avbase", "r18dev", "jav321", "javbus", "giga", "1pondo", "caribbeancom", "10musume", "fc2_market", "tokyo_hot", "heyzo", "javdb", "metatube"],
+    "plot": ["javdb", "avbase", "r18dev", "jav321", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "tokyo_hot", "heyzo", "fc2_market", "javbus", "mgstage", "metatube"],
+    "actors": ["avbase", "r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "giga", "jav321", "fc2ppvdb", "fc2_market", "mgstage", "metatube"],
+    "studio": ["avbase", "r18dev", "javbus", "javdb", "giga", "jav321", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "tokyo_hot", "heyzo", "fc2_market", "mgstage", "metatube"],
+    "series": ["avbase", "r18dev", "javbus", "javdb", "giga", "1pondo", "caribbeancom", "10musume", "jav321", "metatube"],
+    "publisher": ["avbase", "r18dev", "javbus", "javdb", "giga", "jav321", "metatube"],
+    "director": ["avbase", "r18dev", "javbus", "javdb", "giga", "jav321", "metatube"],
+    "release_date": ["avbase", "r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "fc2_market", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
+    "runtime_sec": ["avbase", "r18dev", "javbus", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "giga", "tokyo_hot", "heyzo", "jav321", "fc2_market", "mgstage", "metatube"],
+    "poster_url": ["javdb", "javbus", "avbase", "r18dev", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "giga", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
+    "fanart_url": ["javbus", "avbase", "r18dev", "javdb", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "giga", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
+    "extrafanart": ["giga", "avbase", "r18dev", "javbus", "javdb", "jav321", "1pondo", "caribbeancom", "fc2_market", "metatube"],
+    "tags": ["javdb", "javbus", "avbase", "r18dev", "giga", "1pondo", "caribbeancom", "10musume", "pacopacomama", "muramura", "fc2_market", "fc2ppvdb", "tokyo_hot", "heyzo", "jav321", "mgstage", "metatube"],
     "community_score": ["javdb", "r18dev", "jav321"],
     "giga_tags": ["giga"],
-    "trailer_urls": ["javdb", "r18dev", "giga", "1pondo", "caribbeancom", "javbus", "javtrailers"]
+    "trailer_urls": ["javdb", "avbase", "r18dev", "giga", "1pondo", "caribbeancom", "javbus", "javtrailers"]
   },
   "compilation_prefixes": [
     "OFJE", "MIZD", "IDBD", "BBAN", "KAVR", "MDBK", "PBD", "CADV", "REBD", "BEST"

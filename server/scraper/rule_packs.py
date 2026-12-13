@@ -54,22 +54,39 @@ class RulePackManager:
             if row:
                 try:
                     loaded = validate_rule_pack(json.loads(row["payload_json"]))
-                    # Auto-refresh official default pack if newer built-in sources were shipped
-                    if (
-                        loaded.get("pack_name") == builtin.get("pack_name")
-                        and loaded.get("version") == builtin.get("version")
-                        and len(loaded.get("sources") or {}) < len(builtin.get("sources") or {})
+                except (ValueError, TypeError):
+                    pass  # Invalid saved payload. Seed the built-in pack below.
+                else:
+                    sources = loaded["sources"]
+                    if loaded["pack_name"] != builtin["pack_name"] or (
+                        loaded["version"] == builtin["version"] and "avbase" in sources
                     ):
-                        raw = json.dumps(builtin, ensure_ascii=False)
-                        sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+                        return loaded
+
+                    # Preserve user settings, including custom domains and priority order.
+                    for source_id, config in builtin["sources"].items():
+                        sources.setdefault(source_id, config)
+                    for field, chain in loaded["field_priority"].items():
+                        if field != "community_score" and "r18dev" in chain and "avbase" not in chain:
+                            chain.insert(chain.index("r18dev"), "avbase")
+
+                    r18 = sources["r18dev"]
+                    if loaded["version"] == "2026.12.09.1" and r18.get("tier") == 0:
+                        r18.update(tier=1, enabled=False, label=builtin["sources"]["r18dev"]["label"])
                         conn.execute(
-                            "UPDATE rule_pack_versions SET sha256 = ?, payload_json = ?, applied_at = ? WHERE id = ?",
-                            (sha, raw, utc_now_iso(), row["id"]),
+                            "UPDATE scraper_source_health SET state='healthy', consecutive_failures=0, "
+                            "cooldown_until=0, last_error='' WHERE source_id='r18dev'"
                         )
-                        return builtin
+
+                    loaded["version"] = builtin["version"]
+                    raw = json.dumps(loaded, ensure_ascii=False)
+                    sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+                    conn.execute(
+                        "UPDATE rule_pack_versions SET version = ?, sha256 = ?, payload_json = ?, applied_at = ? "
+                        "WHERE id = ?",
+                        (loaded["version"], sha, raw, utc_now_iso(), row["id"]),
+                    )
                     return loaded
-                except Exception:
-                    pass
             raw = json.dumps(builtin, ensure_ascii=False)
             sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
             conn.execute(

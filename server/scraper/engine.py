@@ -206,13 +206,15 @@ class ScraperEngine:
                         "latency_ms": latency_ms,
                     })
             elif isinstance(exc, SourceBlockedError):
-                self.breaker.record_failure(src_id, str(exc), immediate_trip=True)
+                failure = self.breaker.record_failure(
+                    src_id, str(exc), immediate_trip=bool(getattr(exc, "is_cloudflare", False))
+                )
                 errors[src_id] = str(exc)
                 telemetry.append({
                     "source_id": src_id,
                     "tier": adapter.tier,
                     "channel": channel,
-                    "status": "blocked_tripped",
+                    "status": "blocked_tripped" if failure["state"] == "tripped" else "degraded",
                     "from_cache": False,
                     "latency_ms": latency_ms,
                     "error": str(exc),
