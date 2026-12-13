@@ -1708,8 +1708,8 @@ class SearchAndCurateService:
             it["cast_count"] = int(meta.get("cast_count") or 1)
             if it["state"] in ("legit", "promoted_regular") or meta.get("legit"):
                 it.update(is_compilation=False, noise_reason="")
-            it["owned"] = ck in owned
-            it["metadata_id"], number = owned.get(ck, (0, ""))
+            it["owned"] = (ck in owned) or (_norm_number(ck) in owned)
+            it["metadata_id"], number = owned.get(ck) or owned.get(_norm_number(ck), (0, ""))
             it["number"] = number or meta.get("number") or ck
             if it["is_compilation"] and it["state"] != "promoted_regular":
                 folded_compilations.append(it)
@@ -2607,3 +2607,100 @@ class SearchAndCurateService:
             "total": len(final_items),
             "sources_queried": queried,
         }
+
+
+def compute_actor_radar_progress(
+    db: DatabaseManager,
+    *,
+    actor_name: str,
+    actor_id: int = 0,
+    user_id: int = 1,
+    fallback_sync: str = "",
+) -> dict[str, Any]:
+    """Single source of truth for actor radar counts shared by ActorDetailPage & RadarPage.
+
+    Matches `get_radar_feed` + `compat_ai_radar` identically:
+    - Excludes ignored items, tombstones, and folded compilations/VR noise (unless promoted/legit).
+    - Normalizes numbers via `_norm_number` so zero-padded variants never double-count.
+    - Unions local `item_actors` films with matched radar owned items.
+    """
+    nm = str(actor_name or "").strip()
+    aid = int(actor_id or 0)
+    owned_by_key: dict[str, int] = {}
+    owned_ids: set[int] = set()
+    with db.catalog_db() as cconn:
+        for r in cconn.execute("SELECT id, canonical_key, number FROM catalog_items"):
+            iid = int(r["id"])
+            ck = str(r["canonical_key"] or "")
+            num = str(r["number"] or "")
+            if ck:
+                owned_by_key[ck] = iid
+                owned_by_key[_norm_number(ck)] = iid
+            if num:
+                owned_by_key[_norm_number(num)] = iid
+        if aid <= 0 and nm:
+            ar = cconn.execute(
+                "SELECT id FROM actors WHERE lower(canonical_name) = lower(?) LIMIT 1",
+                (nm,),
+            ).fetchone()
+            if ar:
+                aid = int(ar["id"])
+        if aid > 0:
+            for (iid,) in cconn.execute("SELECT item_id FROM item_actors WHERE actor_id = ?", (aid,)):
+                owned_ids.add(int(iid))
+
+    keys_lower = {k.lower() for k in (nm, str(aid) if aid > 0 else "") if k}
+    missing_keys: set[str] = set()
+    latest_sync = str(fallback_sync or "")
+    with db.user_db() as uconn:
+        tombstones = {
+            str(r["canonical_key"])
+            for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,))
+        }
+        tombstones_norm = {_norm_number(k) for k in tombstones}
+        f_row = uconn.execute(
+            "SELECT last_sync, created_at FROM radar_follows WHERE user_id = ? AND lower(actor_key) IN (?, ?) "
+            "ORDER BY created_at DESC LIMIT 1",
+            (user_id, nm.lower(), str(aid)),
+        ).fetchone()
+        if f_row:
+            latest_sync = str(f_row["last_sync"] or f_row["created_at"] or latest_sync)
+        rows = uconn.execute(
+            "SELECT actor_key, canonical_key, state, meta_json, updated_at FROM radar_items "
+            "WHERE lower(actor_key) IN (?, ?) ORDER BY updated_at DESC",
+            (nm.lower(), str(aid)),
+        ).fetchall()
+        for r in rows:
+            if str(r["actor_key"] or "").lower() not in keys_lower:
+                continue
+            ck = str(r["canonical_key"] or "")
+            ck_norm = _norm_number(ck) or ck
+            state = str(r["state"] or "")
+            if not ck or ck in tombstones or ck_norm in tombstones_norm or state == "ignored":
+                continue
+            try:
+                meta = json.loads(r["meta_json"] or "{}")
+            except Exception:
+                meta = {}
+            is_comp = bool(meta.get("is_compilation", state == "folded_compilation"))
+            if state in ("legit", "promoted_regular") or meta.get("legit"):
+                is_comp = False
+            if is_comp and state != "promoted_regular":
+                continue
+            upd = str(r["updated_at"] or "")
+            if upd and upd > latest_sync:
+                latest_sync = upd
+            mid = owned_by_key.get(ck) or owned_by_key.get(ck_norm)
+            if mid:
+                owned_ids.add(int(mid))
+            else:
+                missing_keys.add(ck_norm)
+
+    owned_count = len(owned_ids)
+    missing_count = len(missing_keys)
+    return {
+        "owned_count": owned_count,
+        "missing_count": missing_count,
+        "total_count": owned_count + missing_count,
+        "last_sync": latest_sync,
+    }

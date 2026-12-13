@@ -1473,22 +1473,17 @@ class DiscoveryDomainService:
                 (user_id, nm, str(actor_id), user_id, nm),
             ).fetchone()
             radar_followed = follow is not None
-            if radar_followed:
-                works = dict(uconn.execute(
-                    "SELECT canonical_key, MAX(updated_at) FROM radar_items WHERE actor_key IN (?, ?) GROUP BY canonical_key",
-                    (nm, str(actor_id)),
-                ))
         progress = {}
         if radar_followed:
-            with self.db.catalog_db() as cconn:
-                owned = {key for pair in cconn.execute("SELECT canonical_key, number FROM catalog_items") for key in pair if key}
-            owned_count = len(works.keys() & owned)
-            progress = {
-                "owned_count": owned_count,
-                "missing_count": len(works) - owned_count,
-                "total_count": len(works),
-                "last_sync": max(works.values(), default=follow[0]),
-            }
+            from server.ai.search_and_curate import compute_actor_radar_progress
+
+            progress = compute_actor_radar_progress(
+                self.db,
+                actor_name=nm,
+                actor_id=actor_id,
+                user_id=user_id,
+                fallback_sync=str(follow[0] or "") if follow else "",
+            )
         bust_v = int(bio.get("bust") or 0)
         waist_v = int(bio.get("waist") or 0)
         hip_v = int(bio.get("hip") or 0)
@@ -2272,6 +2267,37 @@ class DiscoveryDomainService:
         except Exception:
             pass
 
+    def _load_live_rotation_state(self) -> dict[str, dict[str, Any]]:
+        try:
+            with self.db.user_db() as conn:
+                row = conn.execute(
+                    "SELECT value_json FROM app_settings WHERE key = 'actor_live_portrait_rotation'"
+                ).fetchone()
+                if row and row["value_json"]:
+                    data = json.loads(row["value_json"])
+                    if isinstance(data, dict):
+                        return data
+        except Exception:
+            pass
+        return {}
+
+    def _save_live_rotation_entry(self, actor_id: int, seed: int) -> None:
+        try:
+            state = self._load_live_rotation_state()
+            state[str(actor_id)] = {"seed": int(seed), "rotated_at": time.time()}
+            # Keep bounded to recent 1500 actors
+            if len(state) > 1500:
+                ordered = sorted(state.items(), key=lambda kv: float((kv[1] or {}).get("rotated_at") or 0.0), reverse=True)
+                state = dict(ordered[:1500])
+            with self.db.user_db() as conn:
+                conn.execute(
+                    "INSERT INTO app_settings(key, value_json, updated_at) VALUES('actor_live_portrait_rotation', ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                    (json.dumps(state, ensure_ascii=False), utc_now_iso()),
+                )
+        except Exception:
+            pass
+
     def generate_live_portrait(self, actor_id: int, regenerate: bool = False) -> dict[str, Any]:
         try:
             actor = self._actor_row(actor_id)
@@ -2285,6 +2311,9 @@ class DiscoveryDomainService:
                 return {"ok": True, "source": src or "local_video", "cached": True, "live_portrait": url}
             if not local_actor_films(self.db, actor_id):
                 return {"ok": False, "error": "没有可用的本地影片，请添加已在线的本地视频后再试。"}
+            if actor_id not in self._live_seeds:
+                saved = self._load_live_rotation_state().get(str(actor_id)) or {}
+                self._live_seeds[actor_id] = int(saved.get("seed") or 0)
             if regenerate:
                 self._live_seeds[actor_id] += 1
             result = generate_actor_live_portrait(
@@ -2293,6 +2322,7 @@ class DiscoveryDomainService:
             )
             result.pop("path", None)  # Never expose server disk paths.
             if result.get("ok"):
+                self._save_live_rotation_entry(actor_id, self._live_seeds[actor_id])
                 url, _ = self._live_portrait(actor_id, "")
                 result["live_portrait"] = url
             return result
@@ -2306,6 +2336,53 @@ class DiscoveryDomainService:
             return {"ok": False, "error": "肖像暂时无法删除，请稍后重试。"}
         self._live_seeds.pop(actor_id, None)
         return {"ok": True, "deleted": removed}
+
+    def rotate_stale_live_portraits(
+        self,
+        *,
+        max_age_days: float | None = None,
+        max_rotate: int = 4,
+    ) -> dict[str, Any]:
+        """Periodically refresh cached actor animated WebPs older than `max_age_days` (default 7d) for freshness."""
+        days = float(
+            max_age_days
+            if max_age_days is not None
+            else os.environ.get("AVERA_LIVE_PORTRAIT_ROTATE_DAYS", "7") or 7
+        )
+        max_age_sec = max(60.0, days * 86400.0)
+        now = time.time()
+        lp_dir = self.assets_dir / "live_portraits"
+        if not lp_dir.is_dir():
+            return {"ok": True, "rotated": 0, "checked": 0}
+        saved_state = self._load_live_rotation_state()
+        stale: list[tuple[float, int]] = []
+        checked = 0
+        for p in lp_dir.glob("actor_*_v*.webp"):
+            m = re.match(r"^actor_(\d+)_v\d+\.webp$", p.name)
+            if not m:
+                continue
+            checked += 1
+            aid = int(m.group(1))
+            try:
+                mtime = float(p.stat().st_mtime)
+            except OSError:
+                continue
+            recorded = float((saved_state.get(str(aid)) or {}).get("rotated_at") or 0.0)
+            last_ts = min(mtime, recorded) if recorded > 0 else mtime
+            age = now - last_ts
+            if age >= max_age_sec:
+                stale.append((last_ts, aid))
+        stale.sort(key=lambda x: x[0])  # Oldest rotated first
+        rotated = 0
+        for _ts, aid in stale:
+            if rotated >= max_rotate or self._prewarm_stop.is_set() or self._gallery_autofill_inflight:
+                break
+            if not local_actor_films(self.db, aid):
+                continue
+            res = self.generate_live_portrait(aid, regenerate=True)
+            if res.get("ok"):
+                rotated += 1
+        return {"ok": True, "rotated": rotated, "checked": checked, "stale_candidates": len(stale)}
 
     def _prewarm_live_portraits(self) -> None:
         with self.db.user_db() as conn:
@@ -2333,6 +2410,8 @@ class DiscoveryDomainService:
             if local_actor_films(self.db, aid):
                 attempted += 1
                 self.generate_live_portrait(aid)
+        if not self._prewarm_stop.is_set() and not self._gallery_autofill_inflight:
+            self.rotate_stale_live_portraits(max_rotate=4)
 
     def start_gallery_prewarm(self) -> None:
         """启动低优先级演员写真后台预热守护线程（仅生产运行态启用，不阻塞启动，遇用户主动访问自动让路）。"""

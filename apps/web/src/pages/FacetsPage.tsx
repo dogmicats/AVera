@@ -1,9 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { Heart, Search, Tag } from 'lucide-react';
 import { transport } from '@/adapters/transport';
-import { fetchFacets, fetchPlotTags, toggleFacetFavorite } from '@/api/client';
+import { fetchFacetsPage, fetchPlotTagsPage, toggleFacetFavorite } from '@/api/client';
 import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, SkeletonBlock } from '@/components/ui/GlassKit';
 import type { FacetItem } from '@/types/amane';
@@ -72,17 +72,87 @@ export const FacetsPage: React.FC = () => {
   const hasTimeSort = kind === 'tag' || kind === 'series';
   const sortOpts = hasTimeSort ? SORT_OPTIONS.time : SORT_OPTIONS.basic;
 
-  const { data: facets = [], isLoading: loadingFacets } = useQuery({
+  const PAGE_SIZE = 120;
+
+  const {
+    data: facetsPages,
+    isLoading: loadingFacets,
+    fetchNextPage: fetchNextFacets,
+    hasNextPage: hasMoreFacets,
+    isFetchingNextPage: loadingMoreFacets,
+  } = useInfiniteQuery({
     queryKey: ['facets-page', kind, q, sortBy, order, onlyFav],
-    queryFn: () => fetchFacets(kind, q, { sort: sortBy, order, favorite: onlyFav, limit: 180 }),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) =>
+      fetchFacetsPage(kind, q, { sort: sortBy, order, favorite: onlyFav, limit: PAGE_SIZE, offset: pageParam }),
+    getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.offset + lastPage.limit : undefined),
     enabled: kind !== 'plot',
   });
 
-  const { data: plotTags = [], isLoading: loadingPlot } = useQuery({
+  const {
+    data: plotPages,
+    isLoading: loadingPlot,
+    fetchNextPage: fetchNextPlot,
+    hasNextPage: hasMorePlot,
+    isFetchingNextPage: loadingMorePlot,
+  } = useInfiniteQuery({
     queryKey: ['facets-plot-tags', q],
-    queryFn: () => fetchPlotTags(q),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => fetchPlotTagsPage(q, { limit: PAGE_SIZE, offset: pageParam }),
+    getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.offset + lastPage.limit : undefined),
     enabled: kind === 'plot',
   });
+
+  const facets = useMemo(() => {
+    const seen = new Set<string>();
+    const out: FacetItem[] = [];
+    for (const pg of facetsPages?.pages ?? []) {
+      for (const it of pg.items) {
+        const k = `${it.id}:${it.name}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push(it);
+        }
+      }
+    }
+    return out;
+  }, [facetsPages]);
+  const facetsTotal = facetsPages?.pages?.[0]?.total ?? facets.length;
+
+  const plotTags = useMemo(() => {
+    const seen = new Set<number>();
+    const out = [];
+    for (const pg of plotPages?.pages ?? []) {
+      for (const it of pg.items) {
+        if (!seen.has(it.id)) {
+          seen.add(it.id);
+          out.push(it);
+        }
+      }
+    }
+    return out;
+  }, [plotPages]);
+  const plotTotal = plotPages?.pages?.[0]?.total ?? plotTags.length;
+
+  const hasMore = kind === 'plot' ? Boolean(hasMorePlot) : Boolean(hasMoreFacets);
+  const loadingMore = kind === 'plot' ? loadingMorePlot : loadingMoreFacets;
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = loadMoreRef.current;
+    if (!el || !hasMore || loadingMore) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          if (kind === 'plot') void fetchNextPlot();
+          else void fetchNextFacets();
+        }
+      },
+      { rootMargin: '320px' },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [fetchNextFacets, fetchNextPlot, hasMore, kind, loadingMore]);
 
   const switchKind = (next: FacetKind) => {
     setKind(next);
@@ -116,7 +186,7 @@ export const FacetsPage: React.FC = () => {
             {KIND_TABS.find((t) => t.key === kind)?.label || '分类'}
           </h1>
           <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[var(--soft)] text-[var(--ink)] tabular-nums">
-            {kind === 'plot' ? plotTags.length : facets.length}
+            {kind === 'plot' ? plotTotal : facetsTotal}
           </span>
         </div>
 
@@ -387,6 +457,24 @@ export const FacetsPage: React.FC = () => {
           })}
         </div>
       )}
+
+      {/* 底部无限滚动哨兵 + 手动兜底加载按钮，确保所有标签都能拉到底 */}
+      {!isLoading && hasMore ? (
+        <div ref={loadMoreRef} className="pt-4 pb-6 flex flex-col items-center gap-2">
+          <GlassCapsule
+            size="sm"
+            disabled={loadingMore}
+            onClick={() => {
+              if (kind === 'plot') void fetchNextPlot();
+              else void fetchNextFacets();
+            }}
+          >
+            {loadingMore
+              ? '正在加载更多…'
+              : `加载更多（已显示 ${kind === 'plot' ? plotTags.length : facets.length} / 共 ${kind === 'plot' ? plotTotal : facetsTotal}）`}
+          </GlassCapsule>
+        </div>
+      ) : null}
     </div>
   );
 };

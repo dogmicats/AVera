@@ -3,7 +3,21 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 22:57
+## [0.3.5-m3.5.1] - 2026-12-13 23:59
+
+> 影响前序版本：① **标签/分类全量分页加载**：`GET /api/v1/facets/top` 新增 `offset`/`total`/`has_more`（上限提至 200），全站标签页、媒体库筛选与高级筛选全部升级为无限滚动+「加载更多」直达最后一条；② **剧情桥段全面修复与零 AI 全库回填演进**：`list_plot_tags_summary` / `list_plot_tag_scenes` 彻底剔除 `LEGACY-ID-*` 幽灵残留、为全部剧情标签解析封面（移除 60 条上限）、统一返回 `tag / scenes / items` 完整封面契约，并复刻自动升格 + 零 LLM Token 万级全库回填（`backfill_plot_tags_zero_ai` / `add_custom_plot_tag`）；③ **管理台批量 AI 控制台全面升级**：修复 `/api/user/chapters/backfill/*` 与 `/api/user/vision/engine/*` 缺失路由，为批量剧情拆解/中文补译/剧照理解提供批次选择、费用预估、触发策略、闲时开关、实时进度条、暂停与滚动日志，并内嵌「剧情标签演进与免 AI 刷新」条；④ **演员动态肖像周期轮换**：后台预热每 7 天自动低优先轮换本地动态肖像片段保持新鲜感；⑤ **追更雷达口径统一与磁力嗅探升级**：演员详情页与追更雷达页共享唯一真相源 `compute_actor_radar_progress()`（剔除合集/忽略/墓碑并规范番号），`ResourceSnifferService` 新增 JavDB `#magnets-content` 与 JavBus AJAX 磁力提取并统一返回 `links / items / top_resources`（含体积与标签徽章），前端预览弹窗自动回显已缓存链接；⑥ **人设衣橱精准度与剧照展示重构**：收紧视觉服装关键词剔除纯剧情词，每套造型每部影片严格只保留最贴合的 1 张穿衣剧照（优先剧照胜过海报），保证卡片件数与展开数 100% 一致；⑦ **演员详情页通用插件挂载点**：前端支持展示任意声明 `mount: "actor_detail"` 的插件批量选择与执行弹窗（个人私有插件独立安装于用户外部 `/plugins/` 目录，绝不合入公开主仓）。
+
+### Upgraded & Fixed (十项全链路体验精磨：标签全量加载、剧情演进与零 AI 回填、批量 AI 控制台、人设衣橱剧照精准化、雷达对齐与磁力升级、肖像轮换、演员详情通用插件挂载)
+- **标签分页与剧情桥段修复 (`server/domains/query_builder.py`, `server/api/v1/m35_router.py`, `server/ai/subtitles.py`, `server/compat/m35_compat.py`, `apps/web/src/pages/FacetsPage.tsx`, `LibraryPage.tsx`, `AdvancedFilterPage.tsx`)**:
+  - 支持 `offset` 分页与 `has_more` 全量加载；`list_plot_tags_summary` 与 `list_plot_tag_scenes` 与真实 `catalog_items` 取交集彻底消除 `LEGACY-ID-*` 幽灵并全量补齐封面；新增 `backfill_plot_tags_zero_ai()` 与 `add_custom_plot_tag()` 实现零模型消耗毫秒级回填。
+- **人设衣橱精准化 (`server/ai/vision.py`, `apps/web/src/pages/ActorDetailPage.tsx`)**:
+  - 剔除相部屋/出差/纯爱/SM 等非造型剧情词；优先检测 `extrafanart_json[:6]` 穿衣剧照并严格按 `(造型, 影片)` 去重保留 1 张最佳剧照，确保 `film_count === count === len(stills)`；展开弹窗直出匹配剧照并支持大图预览与跳转详情。
+- **雷达口径统一、磁力升级与动态肖像轮换 (`server/ai/search_and_curate.py`, `server/domains/discovery.py`, `server/ingest/sniffer.py`, `apps/web/src/pages/RadarPage.tsx`)**:
+  - 抽出 `compute_actor_radar_progress()` 作为演员详情与雷达页共同数据源；`sniffer.py` 新增 JavDB 详情 `#magnets-content` 与 JavBus `/ajax/uncledatoolsbyajax.php` 磁力解析并对齐 `links`/`items` 契约；`discovery.py` 新增 `rotate_stale_live_portraits()` 每 7 天轮换本地演员动态肖像。
+- **批量 AI 控制台与演员页通用插件挂载 (`server/scraper/translator.py`, `server/ai/vision.py`, `server/api/v1/m2_router.py`, `apps/web/src/components/admin/BatchAiBackfillPanels.tsx`, `apps/web/src/components/plugins/ActorPluginBatchModal.tsx`)**:
+  - 补齐后台异步补译与兼容接口，升级管理台三张批量 AI 任务卡；在演员详情页支持任意外部插件挂载 `actor_detail` 批量勾选执行弹窗；`tests/test_wave123_backend.py` 新增全覆盖回归单测（39/39 通过）。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 22:57)
 
 > 影响前序版本：**修复高危存储清理误判 Bug**：此前 `SearchStatsTierService._referenced_resource_keys()` 仅统计 `catalog_items.poster_path/fanart_path`，遗漏了迁入的 `catalog_items.extrafanart_json`（143,540 张本地剧照 ≈ 5.52 GB）与 `actors.avatar_path`（2,159 张演员头像 ≈ 70 MB），导致这 5.6 GB 正在使用中的图片被误标为可清理缓存；现已将剧照、演员头像、写真与喜欢剧照全部纳入受保护引用白名单，仅真正无人引用的残留旧图（约 15.6 MB / 265 张）允许清理。
 

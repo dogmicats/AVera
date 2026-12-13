@@ -481,15 +481,18 @@ class UnifiedQueryBuilder:
         *,
         q: str = "",
         limit: int = 20,
+        offset: int = 0,
         user_id: int = 1,
         allowed_library_keys: set[str] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Return top-N high-frequency facet suggestions (default Top-20) excluding hidden facets."""
+        return_meta: bool = False,
+    ) -> Any:
+        """Return top-N high-frequency facet suggestions (with optional offset pagination) excluding hidden facets."""
         if kind not in ("tag", "actor", "series", "studio", "publisher", "director", "prefix"):
             raise BadFilterError(f"不支持的分类维度：{kind}")
         if allowed_library_keys is not None and len(allowed_library_keys) == 0:
-            return []
-        lim = max(1, min(int(limit or 20), 60))
+            return {"items": [], "total": 0, "offset": 0, "limit": int(limit or 20), "has_more": False} if return_meta else []
+        lim = max(1, min(int(limit or 20), 200))
+        off = max(0, int(offset or 0))
         q_low = norm_query(q).lower() if q else ""
         with self.db.user_db() as uconn:
             hidden = {
@@ -580,16 +583,24 @@ class UnifiedQueryBuilder:
                             if ts:
                                 counts[ts] += 1
 
-        out: list[dict[str, Any]] = []
+        matched_all: list[dict[str, Any]] = []
         for name, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
             if name in hidden:
                 continue
             if q_low and q_low not in norm_query(name).lower() and q_low not in name.lower():
                 continue
-            out.append({"kind": kind, "name": name, "count": int(cnt)})
-            if len(out) >= lim:
-                break
-        return out
+            matched_all.append({"kind": kind, "name": name, "count": int(cnt)})
+        total = len(matched_all)
+        page = matched_all[off : off + lim]
+        if return_meta:
+            return {
+                "items": page,
+                "total": total,
+                "offset": off,
+                "limit": lim,
+                "has_more": (off + len(page)) < total,
+            }
+        return page
 
     # ------------------------------------------------------------------
     # Alias & Pinyin Expansion for Search Tokens

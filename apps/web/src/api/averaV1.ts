@@ -1282,9 +1282,24 @@ export async function restoreTombstone(canonicalKey: string): Promise<void> {
   });
 }
 
+export interface SniffLinkItem {
+  uri: string;
+  kind?: string;
+  protocol?: string;
+  score?: number;
+  quality_score?: number;
+  label?: string;
+  title?: string;
+  size_text?: string;
+  file_size?: number;
+  badges?: string[];
+}
+
 export async function sniffLinksForItem(canonicalKey: string, active = false): Promise<{
-  links?: Array<{ uri: string; kind?: string; score?: number; label?: string; size_text?: string }>;
-  items?: Array<{ uri: string; kind?: string; score?: number; label?: string; size_text?: string }>;
+  links?: SniffLinkItem[];
+  items?: SniffLinkItem[];
+  top_resources?: SniffLinkItem[];
+  skipped_unreleased?: boolean;
 }> {
   if (active) {
     return transport.request(`/api/v1/ingest/sniff/${encodeURIComponent(canonicalKey)}/active`, {
@@ -1715,12 +1730,43 @@ export async function fetchTranslatePlan(): Promise<Record<string, unknown>> {
   return transport.request('/api/v1/translate/plan');
 }
 
+export interface TranslateBackfillStatus {
+  ok?: boolean;
+  running: boolean;
+  total: number;
+  done: number;
+  translated: number;
+  cache_hits: number;
+  failed: number;
+  current_number?: string;
+  stopped_reason?: string;
+  recent_log?: string[];
+}
+
 export async function runTranslateBackfill(limit = 20, ignoreWindow = true): Promise<Record<string, unknown>> {
   return transport.request('/api/v1/translate/backfill', {
     method: 'POST',
     body: JSON.stringify({ limit, ignore_window: ignoreWindow }),
     timeoutMs: 120000,
   });
+}
+
+export async function startTranslateBackfillBg(limit = 30, ignoreWindow = true): Promise<TranslateBackfillStatus> {
+  return transport.request('/api/v1/translate/backfill/start', {
+    method: 'POST',
+    body: JSON.stringify({ limit, ignore_window: ignoreWindow }),
+  });
+}
+
+export async function stopTranslateBackfillBg(): Promise<TranslateBackfillStatus> {
+  return transport.request('/api/v1/translate/backfill/stop', {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+export async function fetchTranslateBackfillStatus(): Promise<TranslateBackfillStatus> {
+  return transport.request('/api/v1/translate/backfill/status');
 }
 
 // --- 11. Hot Backup, Portable Export/Import & Rollback ---
@@ -1927,11 +1973,27 @@ export async function fetchLikedStills(): Promise<Array<Record<string, unknown>>
   return Array.isArray(res.items) ? res.items : [];
 }
 
-export async function fetchTopFacetSuggestions(kind = 'tag', q = '', limit = 20): Promise<Array<{ id?: number; name: string; count: number }>> {
-  const sp = new URLSearchParams({ kind, limit: String(limit) });
+export async function fetchTopFacetSuggestionsPage(
+  kind = 'tag',
+  q = '',
+  limit = 60,
+  offset = 0,
+): Promise<{ items: Array<{ id?: number; name: string; count: number }>; total: number; has_more: boolean }> {
+  const sp = new URLSearchParams({ kind, limit: String(limit), offset: String(offset) });
   if (q.trim()) sp.set('q', q.trim());
-  const res = await transport.request<{ items?: Array<{ id?: number; name: string; count: number }> }>(`/api/v1/facets/top?${sp.toString()}`);
-  return Array.isArray(res.items) ? res.items : [];
+  const res = await transport.request<{
+    items?: Array<{ id?: number; name: string; count: number }>;
+    total?: number;
+    has_more?: boolean;
+  }>(`/api/v1/facets/top?${sp.toString()}`);
+  const items = Array.isArray(res.items) ? res.items : [];
+  const total = typeof res.total === 'number' ? res.total : offset + items.length;
+  return { items, total, has_more: typeof res.has_more === 'boolean' ? res.has_more : offset + items.length < total };
+}
+
+export async function fetchTopFacetSuggestions(kind = 'tag', q = '', limit = 20): Promise<Array<{ id?: number; name: string; count: number }>> {
+  const page = await fetchTopFacetSuggestionsPage(kind, q, limit, 0);
+  return page.items;
 }
 
 export async function fetchSeriesByTags(tags: string[]): Promise<Array<Record<string, unknown>>> {

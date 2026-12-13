@@ -11,6 +11,7 @@ import {
   Layers,
   Pause,
   Play,
+  Puzzle,
   Radar,
   RefreshCw,
   Shirt,
@@ -19,7 +20,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
-import { fetchActorStillsV1 } from '@/api/averaV1';
+import { fetchActorStillsV1, fetchPlugins } from '@/api/averaV1';
+import { ActorPluginBatchModal } from '@/components/plugins/ActorPluginBatchModal';
 import {
   autoFetchActorGallery,
   bindActorSns,
@@ -98,63 +100,82 @@ function ActorSocials({ id, links }: { id: number; links: NonNullable<ActorDetai
   </>;
 }
 
-function OutfitAlbum({ outfit, actor, media, onClose }: {
+function OutfitAlbum({ outfit, actor, onClose }: {
   outfit: Awaited<ReturnType<typeof fetchActorWardrobe>>[number];
   actor: ActorDetail;
-  media: MediaItem[];
+  media?: MediaItem[];
   onClose: () => void;
 }) {
   const navigate = useNavigate();
   const { openLightbox } = useApp();
-  const [filmsOnly, setFilmsOnly] = useState(false);
-  const films = new Map<number, MediaItem>();
-  for (const st of outfit.stills) {
-    if (st.metadata_id <= 0 || films.has(st.metadata_id)) continue;
-    const film = media.find(m => m.id === st.metadata_id);
-    films.set(st.metadata_id, {
-      ...film, id: st.metadata_id, number: st.number || film?.number || '', title: st.title || film?.title || '',
-      // st.score 是剧照构图评分，不能用作作品评分。
-      poster: film?.poster || film?.urls?.poster || st.portrait_url || st.url,
-    });
-  }
-  const list = [...films.values()];
-  const title = `${actor.name} · ${outfit.name}`;
-  const grid = 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3';
+  const items = outfit.stills;
+  const title = `${actor.name} · ${outfit.name}（${items.length} 部）`;
+  const grid = 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5';
   return (
-    <GalleryDialog title={title} onClose={onClose} tools={
-      <div className="flex gap-1 rounded-full bg-black/30 p-1">
-        <GlassCapsule size="sm" active={!filmsOnly} onClick={() => setFilmsOnly(false)}>剧照</GlassCapsule>
-        {outfit.film_count > 0 && <GlassCapsule size="sm" active={filmsOnly} onClick={() => setFilmsOnly(true)}>对应作品</GlassCapsule>}
-      </div>
-    }>
-      {filmsOnly ? <>
-        <GlassCapsule className="mb-4" onClick={() => navigate(
-          `/library?facetKind=actor&facetName=${encodeURIComponent(actor.name)}&tag=${encodeURIComponent(outfit.name)}`,
-          { state: { returnTo: `/actors/${actor.id}`, returnLabel: `返回 ${actor.name}` } },
-        )}>在片库筛选该造型作品</GlassCapsule>
-        <div className={grid}>{list.map(item => <PosterCard key={item.id} item={item} list={list} />)}</div>
-      </> : <div className={grid}>
-        {outfit.stills.map((st, i) => {
-          const image = st.portrait_url || st.url;
+    <GalleryDialog title={title} onClose={onClose}>
+      <div className={grid}>
+        {items.map((st, i) => {
+          const stillSrc = st.url || st.portrait_url || '';
+          const thumbSrc = st.portrait_url || st.url || '';
           return (
-            <button key={st.still_key || i} className="group text-left cursor-pointer" onClick={() => {
-              if (st.metadata_id > 0) navigate(`/item/${st.metadata_id}`);
-              else openLightbox(outfit.stills.map(s => ({ url: s.url || s.portrait_url || '', title: s.number || title })), i);
-            }}>
-              <span className="block aspect-[2/3] overflow-hidden rounded-xl bg-[var(--soft)]">
-                {image && <img loading="lazy" src={transport.resolveMediaUrl(image)} alt={st.title || title}
-                  className="size-full object-cover object-top transition-transform group-hover:scale-105"
-                  onError={e => {
-                    if (st.url && e.currentTarget.getAttribute('src') !== transport.resolveMediaUrl(st.url)) {
-                      e.currentTarget.src = transport.resolveMediaUrl(st.url);
-                    } else e.currentTarget.hidden = true;
-                  }} />}
-              </span>
-              <span className="block mt-1 text-xs text-[var(--ink)] truncate">{st.number || st.title}</span>
-            </button>
+            <div
+              key={st.still_key || `${st.metadata_id}-${i}`}
+              className="group rounded-2xl overflow-hidden bg-white/[0.03] border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] transition-colors flex flex-col"
+            >
+              <button
+                type="button"
+                className="relative block aspect-[3/4] w-full overflow-hidden bg-[var(--soft)] cursor-pointer text-left"
+                onClick={() =>
+                  openLightbox(
+                    items.map((s) => ({
+                      url: s.url || s.portrait_url || '',
+                      title: `${s.number || outfit.name} · ${outfit.name}`,
+                      subtitle: s.title || '',
+                      metadataId: s.metadata_id > 0 ? s.metadata_id : undefined,
+                    })),
+                    i,
+                  )
+                }
+              >
+                {thumbSrc ? (
+                  <img
+                    loading="lazy"
+                    src={transport.resolveMediaUrl(thumbSrc)}
+                    alt={st.title || title}
+                    className="size-full object-cover object-top transition-transform duration-500 group-hover:scale-105"
+                    onError={(e) => {
+                      if (stillSrc && e.currentTarget.getAttribute('src') !== transport.resolveMediaUrl(stillSrc)) {
+                        e.currentTarget.src = transport.resolveMediaUrl(stillSrc);
+                      } else e.currentTarget.hidden = true;
+                    }}
+                  />
+                ) : null}
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                <span className="absolute bottom-2 left-2.5 text-[11px] font-bold text-white pill-shadow-text tabular-nums">
+                  {st.number || outfit.name}
+                </span>
+              </button>
+              <div className="px-2.5 py-2 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-[var(--text-dim)] truncate flex-1" title={st.title || st.number}>
+                  {st.title || st.number}
+                </span>
+                {st.metadata_id > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      navigate(`/item/${st.metadata_id}`);
+                    }}
+                    className="shrink-0 text-[11px] font-semibold text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    详情 →
+                  </button>
+                ) : null}
+              </div>
+            </div>
           );
         })}
-      </div>}
+      </div>
     </GalleryDialog>
   );
 }
@@ -361,6 +382,31 @@ export const ActorDetailPage: React.FC = () => {
     setLiveBroken(false);
   }, [actorId]);
   const [stillsSeed, setStillsSeed] = useState(0);
+  const [activePluginAction, setActivePluginAction] = useState<{
+    pluginId: string;
+    actionId: string;
+    label: string;
+  } | null>(null);
+
+  const { data: pluginsRes } = useQuery({
+    queryKey: ['plugins-actor-mounts'],
+    queryFn: fetchPlugins,
+    enabled: !transport.isDemoMode(),
+    staleTime: 60_000,
+  });
+
+  const actorPluginActions = useMemo(() => {
+    const out: Array<{ pluginId: string; actionId: string; label: string }> = [];
+    for (const p of pluginsRes?.items || []) {
+      if (!p.enabled || (p.status && p.status !== 'loaded')) continue;
+      for (const act of p.actions || []) {
+        if (act.mount === 'actor_detail' || act.placement === 'actor_detail') {
+          out.push({ pluginId: p.id || p.plugin_id || '', actionId: act.id, label: act.label || p.name });
+        }
+      }
+    }
+    return out;
+  }, [pluginsRes]);
 
   const livePortraitMut = useMutation({
     mutationFn: (regenerate: boolean) => generateActorLivePortrait(actorId, regenerate),
@@ -651,6 +697,16 @@ export const ActorDetailPage: React.FC = () => {
                 </GlassCapsule>
               );
             })()}
+            {actorPluginActions.map((pa) => (
+              <GlassCapsule
+                key={`${pa.pluginId}:${pa.actionId}`}
+                size="sm"
+                onClick={() => setActivePluginAction(pa)}
+              >
+                <Puzzle className="w-3.5 h-3.5 text-[var(--ink)]" />
+                {pa.label}
+              </GlassCapsule>
+            ))}
             <ActorSocials key={actorId} id={actorId} links={sns.length ? sns : actor.sns || []} />
             {snsError && <GlassCapsule size="sm" onClick={() => void reloadSns()}>官号加载失败，重试</GlassCapsule>}
           </div>
@@ -904,6 +960,21 @@ export const ActorDetailPage: React.FC = () => {
           </div>
         </section>
       ) : null}
+
+      {activePluginAction && (
+        <ActorPluginBatchModal
+          pluginId={activePluginAction.pluginId}
+          actionId={activePluginAction.actionId}
+          title={activePluginAction.label}
+          actorId={actorId}
+          actorName={actor.name}
+          onClose={() => setActivePluginAction(null)}
+          onCompleted={() => {
+            void qc.invalidateQueries({ queryKey: ['actor', actorId] });
+            void qc.invalidateQueries({ queryKey: ['actor-media', actorId] });
+          }}
+        />
+      )}
     </div>
   );
 };

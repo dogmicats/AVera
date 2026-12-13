@@ -57,31 +57,30 @@ PRESET_VISUAL_CHANNELS: list[dict[str, Any]] = [
 ]
 
 WARDROBE_PROFILES: list[dict] = [
-    {"key": "ol", "name": "职场 OL", "tags": ["OL", "女上司", "秘书", "秘書", "女社长", "女社長", "オフィス", "スーツ", "职业装", "スーツ・制服", "社员", "社員", "女白领", "女职员", "礼仪小姐", "上班族", "办公室", "相部屋", "出差"], "title_kw": ["OL", "女上司", "秘书", "秘書", "女社長", "スーツ", "职场", "出差", "出張", "相部屋", "会社", "上司", "社员", "礼仪小姐"], "visual": "cool_clean"},
-    {"key": "student", "name": "清纯制服", "tags": ["女子校生", "高中女生", "女高中生", "制服", "JK", "水手服", "校服", "学生服", "セーラー服", "ブレザー", "学园", "学園", "女学生", "学生妹", "制服诱惑", "校园"], "title_kw": ["女子校生", "高中女生", "女高中生", "JK", "水手服", "セーラー服", "制服", "校服", "学園", "学园", "学生妹"], "visual": "bright"},
+    {"key": "ol", "name": "职场 OL", "tags": ["OL", "女上司", "秘书", "秘書", "女社长", "女社長", "オフィス", "スーツ", "职业装", "スーツ・制服", "女白领", "女职员", "礼仪小姐", "上班族", "办公室"], "title_kw": ["OL", "女上司", "秘书", "秘書", "女社長", "スーツ", "职业装", "职场", "礼仪小姐"], "visual": "cool_clean"},
+    {"key": "student", "name": "清纯制服", "tags": ["女子校生", "高中女生", "女高中生", "制服", "JK", "水手服", "校服", "学生服", "セーラー服", "ブレザー", "女学生", "学生妹", "制服诱惑"], "title_kw": ["女子校生", "高中女生", "女高中生", "JK", "水手服", "セーラー服", "制服", "校服", "学生服", "学生妹"], "visual": "bright"},
     {"key": "glasses", "name": "眼镜知性", "tags": ["眼镜", "眼鏡", "メガネ", "めがね", "眼镜娘", "眼镜美女"], "title_kw": ["眼镜", "眼鏡", "メガネ", "めがね"], "visual": "clean"},
-    {"key": "kimono", "name": "和服浴衣", "tags": ["和服", "浴衣", "着物", "和装", "振袖", "和服・浴衣"], "title_kw": ["和服", "浴衣", "着物", "和装"], "visual": "warm"},
-    {"key": "stockings", "name": "黑丝高跟", "tags": ["黑丝", "丝袜", "パンスト", "ストッキング", "タイツ", "网袜", "ニーハイ", "美脚", "美腿", "连裤袜", "恋腿癖", "美脚・美尻", "过膝袜", "长筒袜", "白丝", "肉丝", "高跟鞋", "ピンヒール", "足控"], "title_kw": ["黑丝", "パンスト", "ストッキング", "美脚", "美腿", "丝袜", "タイツ", "连裤袜", "过膝袜", "ニーハイ", "高跟"], "visual": "dark_mood"},
-    {"key": "nurse", "name": "白衣护士", "tags": ["护士", "ナース", "白衣", "女医", "女医生", "看護婦", "医院", "病院", "看护", "看护师", "白衣天使"], "title_kw": ["护士", "ナース", "女医", "看護", "白衣", "病院", "医院"], "visual": "bright"},
-    {"key": "teacher", "name": "女教师", "tags": ["女教师", "女教師", "家庭教师", "家庭教師", "老师", "先生", "塾講師", "女老师", "班主任"], "title_kw": ["女教师", "女教師", "家庭教師", "家庭教师", "女老师", "教師"], "visual": "clean"},
-    {"key": "wife", "name": "人妻居家", "tags": ["人妻", "若妻", "新婚", "主妇", "主婦", "家政妇", "家政婦", "围裙", "エプロン", "已婚", "邻家少妇", "白天出轨", "人妻・主婦", "嫂子", "未亡人", "不伦", "不倫", "娇妻", "少妇"], "title_kw": ["人妻", "若妻", "新婚", "家政婦", "家政妇", "主妇", "主婦", "围裙", "白天出轨", "出轨", "不倫", "嫂子", "未亡人"], "visual": "warm"},
-    {"key": "sister", "name": "诱惑御姐", "tags": ["姐姐", "お姉さん", "御姐", "大姐姐", "邻家姐姐", "痴女", "荡妇", "妖艳", "性感大姐姐", "姐弟"], "title_kw": ["お姉さん", "姐姐", "御姐", "痴女", "荡妇", "大姐姐"], "visual": "warm"},
-    {"key": "sport", "name": "运动活力", "tags": ["体操服", "ブルマ", "競泳", "スクール水着", "死库水", "瑜伽", "ヨガ", "运动装", "スポーツウェア", "网球", "健身", "ジム", "体育", "运动少女", "拉拉队", "チアガール"], "title_kw": ["体操服", "ブルマ", "競泳", "スクール水着", "ヨガ", "健身", "运动", "ジム", "体育", "拉拉队"], "visual": "vivid"},
-    {"key": "detective", "name": "搜查特工", "tags": ["搜查官", "捜査官", "潜入捜査官", "女警", "ミニスカポリス", "特工", "女间谍", "スパイ", "警官", "秘密捜査官", "警察"], "title_kw": ["搜查官", "捜査官", "女警", "特工", "潜入", "ポリス"], "visual": "dark_mood"},
-    {"key": "maid", "name": "女仆侍奉", "tags": ["女仆", "メイド", "メイド服", "女佣", "家政", "咖啡厅", "ウェイトレス", "女服务员", "女侍"], "title_kw": ["女仆", "メイド", "ウェイトレス", "咖啡厅"], "visual": "vivid"},
-    {"key": "swim", "name": "泳装假日", "tags": ["泳装", "水着", "比基尼", "ビキニ", "泳池", "プール", "海滩", "ビーチ", "泳衣"], "title_kw": ["泳装", "水着", "比基尼", "ビキニ", "泳池", "泳衣", "ビーチ"], "visual": "bright", "relaxed_skin": True},
-    {"key": "bunny", "name": "兔女郎派对", "tags": ["兔女郎", "バニーガール", "バニー", "陪酒", "キャバ嬢", "夜店", "酒吧", "俱乐部", "派对", "バニーちゃん", "夜总会"], "title_kw": ["兔女郎", "バニー", "キャバ嬢", "夜店", "派对"], "visual": "dark_mood"},
-    {"key": "stewardess", "name": "空姐制服", "tags": ["空姐", "CA", "スチュワーデス", "キャビンアテンダント", "客室乗務員", "航空", "乘务员", "空乘"], "title_kw": ["空姐", "スチュワーデス", "キャビンアテンダント", "客室乗務員", "CA", "空乘"], "visual": "cool_clean"},
-    {"key": "qipao", "name": "旗袍华服", "tags": ["旗袍", "チャイナドレス", "チャイナ", "中国服", "中式", "汉服"], "title_kw": ["旗袍", "チャイナドレス", "チャイナ", "汉服"], "visual": "vivid"},
-    {"key": "dress", "name": "婚纱礼服", "tags": ["婚纱", "ウェディング", "花嫁", "礼服", "ドレス", "晚礼服", "优雅", "千金", "お嬢様", "大小姐"], "title_kw": ["婚纱", "ウェディング", "花嫁", "礼服", "ドレス", "お嬢様", "大小姐"], "visual": "bright"},
-    {"key": "gyaru", "name": "辣妹潮搭", "tags": ["辣妹", "ギャル", "黒ギャル", "白ギャル", "赛车女郎", "レースクイーン", "豹纹", "辣妹装", "ビッチ"], "title_kw": ["辣妹", "ギャル", "レースクイーン", "赛车女郎"], "visual": "vivid"},
-    {"key": "shrine", "name": "巫女修女", "tags": ["巫女", "修女", "シスター", "神社", "教堂", "神职", "尼姑"], "title_kw": ["巫女", "修女", "シスター", "神社"], "visual": "clean"},
-    {"key": "catsuit", "name": "紧身束缚", "tags": ["皮衣", "ボンテージ", "ラバー", "キャットスーツ", "特摄", "ヒロイン", "战衣", "紧身衣", "レオタード", "漆皮", "乳胶", "拘束", "捆绑", "紧缚", "束缚", "SM", "女王", "调教"], "title_kw": ["ボンテージ", "キャットスーツ", "ヒロイン", "战衣", "皮衣", "紧身衣", "特摄", "拘束", "捆绑", "紧缚", "女王", "调教"], "visual": "dark_mood"},
+    {"key": "kimono", "name": "和服浴衣", "tags": ["和服", "浴衣", "着物", "和装", "振袖", "和服・浴衣"], "title_kw": ["和服", "浴衣", "着物", "和装", "振袖"], "visual": "warm"},
+    {"key": "stockings", "name": "黑丝高跟", "tags": ["黑丝", "丝袜", "パンスト", "ストッキング", "タイツ", "网袜", "ニーハイ", "连裤袜", "过膝袜", "长筒袜", "白丝", "肉丝", "高跟鞋", "ピンヒール", "恋腿癖"], "title_kw": ["黑丝", "パンスト", "ストッキング", "丝袜", "タイツ", "连裤袜", "过膝袜", "ニーハイ", "高跟鞋"], "visual": "dark_mood"},
+    {"key": "nurse", "name": "白衣护士", "tags": ["护士", "ナース", "白衣", "女医", "女医生", "看護婦", "看护", "看护师", "白衣天使"], "title_kw": ["护士", "ナース", "女医", "看護婦", "白衣天使"], "visual": "bright"},
+    {"key": "teacher", "name": "女教师", "tags": ["女教师", "女教師", "家庭教师", "家庭教師", "塾講師", "女老师", "班主任"], "title_kw": ["女教师", "女教師", "家庭教師", "家庭教师", "女老师", "班主任"], "visual": "clean"},
+    {"key": "wife", "name": "人妻居家", "tags": ["人妻", "若妻", "新婚", "主妇", "主婦", "家政妇", "家政婦", "围裙", "エプロン", "人妻・主婦", "白天出轨"], "title_kw": ["围裙", "エプロン", "家政婦", "家政妇", "主妇", "主婦", "新婚", "人妻", "若妻"], "visual": "warm"},
+    {"key": "sport", "name": "运动活力", "tags": ["体操服", "ブルマ", "競泳", "スクール水着", "死库水", "瑜伽", "ヨガ", "运动装", "スポーツウェア", "网球", "健身", "ジム", "运动少女", "拉拉队", "チアガール"], "title_kw": ["体操服", "ブルマ", "競泳", "スクール水着", "死库水", "瑜伽", "ヨガ", "运动装", "健身", "拉拉队"], "visual": "vivid"},
+    {"key": "detective", "name": "搜查特工", "tags": ["搜查官", "捜査官", "潜入捜査官", "女警", "ミニスカポリス", "特工", "女间谍", "スパイ", "警官", "秘密捜査官"], "title_kw": ["搜查官", "捜査官", "女警", "特工", "ポリス"], "visual": "dark_mood"},
+    {"key": "maid", "name": "女仆侍奉", "tags": ["女仆", "メイド", "メイド服", "女佣", "ウェイトレス", "女服务员", "女侍"], "title_kw": ["女仆", "メイド", "メイド服", "ウェイトレス"], "visual": "vivid"},
+    {"key": "swim", "name": "泳装假日", "tags": ["泳装", "水着", "比基尼", "ビキニ", "泳池", "プール", "海滩", "ビーチ", "泳衣"], "title_kw": ["泳装", "水着", "比基尼", "ビキニ", "泳衣"], "visual": "bright", "relaxed_skin": True},
+    {"key": "bunny", "name": "兔女郎派对", "tags": ["兔女郎", "バニーガール", "バニー", "陪酒", "キャバ嬢", "バニーちゃん"], "title_kw": ["兔女郎", "バニーガール", "バニー", "キャバ嬢"], "visual": "dark_mood"},
+    {"key": "stewardess", "name": "空姐制服", "tags": ["空姐", "CA", "スチュワーデス", "キャビンアテンダント", "客室乗務員", "乘务员", "空乘"], "title_kw": ["空姐", "スチュワーデス", "キャビンアテンダント", "客室乗務員", "空乘"], "visual": "cool_clean"},
+    {"key": "qipao", "name": "旗袍华服", "tags": ["旗袍", "チャイナドレス", "チャイナ", "中国服", "汉服"], "title_kw": ["旗袍", "チャイナドレス", "チャイナ", "汉服"], "visual": "vivid"},
+    {"key": "dress", "name": "婚纱礼服", "tags": ["婚纱", "ウェディング", "花嫁", "礼服", "ドレス", "晚礼服"], "title_kw": ["婚纱", "ウェディング", "花嫁", "礼服", "ドレス", "晚礼服"], "visual": "bright"},
+    {"key": "gyaru", "name": "辣妹潮搭", "tags": ["辣妹", "ギャル", "黒ギャル", "白ギャル", "赛车女郎", "レースクイーン", "豹纹", "辣妹装"], "title_kw": ["辣妹", "ギャル", "レースクイーン", "赛车女郎", "豹纹"], "visual": "vivid"},
+    {"key": "shrine", "name": "巫女修女", "tags": ["巫女", "修女", "シスター"], "title_kw": ["巫女", "修女", "シスター"], "visual": "clean"},
+    {"key": "catsuit", "name": "紧身战衣", "tags": ["皮衣", "ボンテージ", "ラバー", "キャットスーツ", "特摄", "ヒロイン", "战衣", "紧身衣", "レオタード", "漆皮", "乳胶"], "title_kw": ["ボンテージ", "キャットスーツ", "ヒロイン", "战衣", "皮衣", "紧身衣", "特摄", "乳胶"], "visual": "dark_mood"},
     {"key": "lingerie", "name": "蕾丝居家", "tags": ["ランジェリー", "ネグリジェ", "下着", "内衣", "蕾丝", "睡衣", "情趣内衣", "吊带", "丝质睡衣", "性感内衣", "透视"], "title_kw": ["ランジェリー", "ネグリジェ", "下着", "内衣", "蕾丝", "睡衣"], "visual": "warm", "relaxed_skin": True},
-    {"key": "casual", "name": "约会私服", "tags": ["女大学生", "女子大生", "私服", "约会", "デート", "连衣裙", "ワンピース", "针织", "毛衣", "ニット", "邻家", "清纯少女", "恋人", "女友", "女朋友", "彼女", "青梅竹马", "同居", "纯爱"], "title_kw": ["女子大生", "女大学生", "约会", "デート", "私服", "ワンピース", "恋人", "女友", "彼女", "同居", "青梅竹马"], "visual": "warm"},
-    {"key": "idol", "name": "偶像舞台", "tags": ["偶像", "アイドル", "グラビア", "写真偶像", "模特", "モデル", "艺能人", "芸能人", "女主播", "アナウンサー", "舞台"], "title_kw": ["アイドル", "偶像", "グラビア", "モデル", "芸能人", "アナウンサー", "女主播"], "visual": "bright"},
-    {"key": "onsen", "name": "温泉浴袍", "tags": ["温泉", "旅館", "混浴", "浴袍", "バスローブ", "旅馆", "汤屋", "露天風呂"], "title_kw": ["温泉", "旅館", "混浴", "露天風呂", "浴袍", "旅馆"], "visual": "warm", "relaxed_skin": True},
-    {"key": "cosplay", "name": "幻想角色", "tags": ["コスプレ", "COS", "角色扮演", "ロリータ", "哥特", "ゴスロリ", "军装", "魔法少女", "吸血鬼", "精灵", "动漫"], "title_kw": ["コスプレ", "角色扮演", "ロリータ", "ゴスロリ", "COS"], "visual": "vivid"},
+    {"key": "casual", "name": "约会私服", "tags": ["私服", "连衣裙", "ワンピース", "针织", "毛衣", "ニット"], "title_kw": ["私服", "连衣裙", "ワンピース", "针织", "毛衣", "ニット"], "visual": "warm"},
+    {"key": "idol", "name": "偶像舞台", "tags": ["偶像", "アイドル", "写真偶像", "模特", "モデル", "舞台"], "title_kw": ["アイドル", "偶像", "模特", "舞台"], "visual": "bright"},
+    {"key": "onsen", "name": "温泉浴袍", "tags": ["温泉", "混浴", "浴袍", "バスローブ", "露天風呂"], "title_kw": ["温泉", "混浴", "露天風呂", "浴袍"], "visual": "warm", "relaxed_skin": True},
+    {"key": "cosplay", "name": "幻想角色", "tags": ["コスプレ", "COS", "角色扮演", "ロリータ", "哥特", "ゴスロリ", "军装", "魔法少女", "吸血鬼", "精灵"], "title_kw": ["コスプレ", "角色扮演", "ロリータ", "ゴスロリ", "魔法少女"], "visual": "vivid"},
 ]
 _RELAXED_SKIN_OUTFITS = {p["name"] for p in WARDROBE_PROFILES if p.get("relaxed_skin")}
 
@@ -485,29 +484,25 @@ def _still_outfit_matches(feats: dict, vtags: list[str], film_cues: dict[str, fl
 
 
 def _film_outfit_cues(title: str, tags_str: str, original_title: str = "", series: str = "", plot: str = "") -> dict[str, float]:
-    """影片人设线索打分（融合官方标签 + 中日文标题 + 系列名 + 简介前段）。"""
+    """影片造型线索打分：严格依据官方服装/职业标签与标题关键词，绝不用泛剧情词牵强归类。"""
+    _ = plot  # Never drag unrelated films into outfits because of casual mentions in plot text
     tag_lows = [t.lower() for t in _parse_json_list_str(tags_str)]
     title_low = f"{title or ''} {original_title or ''} {series or ''}".lower()
-    plot_low = (plot or "")[:220].lower()
     out: dict[str, float] = {}
     for prof in WARDROBE_PROFILES:
         sc = 0.0
         for kw in prof["tags"]:
             kl = kw.lower()
             for tl in tag_lows:
-                if tl == kl or (len(kl) >= 2 and kl in tl and len(tl) <= len(kl) + 4):
+                if tl == kl or (len(kl) >= 2 and kl in tl and len(tl) <= len(kl) + 3):
                     sc += 2.5
                     break
         for kw in prof["title_kw"]:
-            if kw.lower() in title_low:
-                sc += 1.5
+            kl = kw.lower()
+            if len(kl) >= 2 and kl in title_low:
+                sc += 2.0
                 break
-        if sc == 0.0 and plot_low:
-            for kw in prof["title_kw"]:
-                if len(kw) >= 2 and kw.lower() in plot_low:
-                    sc += 1.5
-                    break
-        if sc > 0:
+        if sc >= 2.0:
             out[prof["name"]] = sc
     return out
 
@@ -1556,31 +1551,41 @@ class VisionIntelligenceService:
             )
             if not cues:
                 continue
-            covers = (f["poster_path"], f["fanart_path"])
-            urls = [*covers, *json.loads(f["extrafanart_json"] or "[]")[:5]]
-            f["candidates"] = [(url, url in covers) for url in dict.fromkeys(u for u in urls if isinstance(u, str) and u)]
+            covers = tuple(u for u in (f["poster_path"], f["fanart_path"]) if isinstance(u, str) and u)
+            # Prioritize actual scene stills (extrafanart[:6] — early clothed costume shots!) ahead of film covers
+            stills_list = [u for u in json.loads(f["extrafanart_json"] or "[]")[:6] if isinstance(u, str) and u]
+            stills_set = set(stills_list)
+            cover_set = set(covers) - stills_set
+            urls = [*stills_list, *covers]
+            f["candidates"] = [(url, url in cover_set) for url in dict.fromkeys(urls)]
+            f["stills_list"] = stills_list
             f["cues"] = cues
             eligible.append(f)
-        attrs = self._analyze_actor_stills_batch(eligible, max_new=4, time_budget=0.45)
+        attrs = self._analyze_actor_stills_batch(eligible, max_new=8, time_budget=0.65)
         if any((f["canonical_key"], url) not in attrs for f in eligible for url, _ in f["candidates"]):
             self._kick_actor_wardrobe_bg(actor_id, eligible)
-        buckets: dict[str, list[dict[str, Any]]] = {}
+        # Keep ONLY the single best matching STILL per (outfit, film) so film_count === len(stills) ALWAYS!
+        best_per_outfit_film: dict[str, dict[int, dict[str, Any]]] = {}
         for f in eligible:
-            mid, cues = f["id"], f["cues"]
+            mid, cues = int(f["id"]), f["cues"]
             sorted_cues = sorted(cues.items(), key=lambda kv: -kv[1])
             primary_outfit = sorted_cues[0][0]
-            # Keep every film with clear outfit cues (score >= 1.5, up to top 3 personas per film).
-            film_target_outfits = [k for k, v in sorted_cues if v >= 1.5][:3]
+            # Strict top-2 clear wardrobe personas per film (score >= 2.0)
+            film_target_outfits = [k for k, v in sorted_cues if v >= 2.0][:2]
+            if not film_target_outfits:
+                continue
+            has_any_still = bool(f.get("stills_list"))
             film_matched_outfits: set[str] = set()
-            fallback_cover: tuple[str, dict[str, Any] | None] | None = None
+            fallback_still: tuple[str, bool, dict[str, Any] | None] | None = None
 
-            for raw_u, is_cov in f["candidates"]:
+            for idx_cand, (raw_u, is_cov) in enumerate(f["candidates"]):
                 pub = self._pub_url(raw_u)
                 att = attrs.get((f["canonical_key"], raw_u))
-                if is_cov and fallback_cover is None:
-                    fallback_cover = (raw_u, att)
+                # Best fallback prefers first non-cover still over poster cover
+                if fallback_still is None or (fallback_still[1] and not is_cov):
+                    fallback_still = (raw_u, is_cov, att)
                 if att and is_cov and att.get("clean_score") == 0.05 and att.get("skin_ratio", 0) <= 0.42:
-                    att = None  # Official low-detail placeholder, no reliable subject classification.
+                    att = None
                 if att:
                     if att.get("dup_of") or float(att.get("clean_score") or 1.0) < 0.45:
                         continue
@@ -1591,92 +1596,102 @@ class VisionIntelligenceService:
                     except Exception:
                         outfits_hit = []
                     skin_r = float(att.get("skin_ratio") or 0.0)
+                    # Strict clothing-integrity gate: reject high-skin nude stills for clothed outfits!
                     outfits_hit = [
                         n for n in outfits_hit
-                        if cues.get(n, 0.0) >= 1.5
-                        and (skin_r <= (0.58 if n in _RELAXED_SKIN_OUTFITS else 0.42))
+                        if n in film_target_outfits
+                        and (skin_r <= (0.55 if n in _RELAXED_SKIN_OUTFITS else 0.36))
                     ]
-                    if not outfits_hit and is_cov and skin_r <= 0.55:
-                        # An analyzed official poster still represents the film's tagged persona(s)
-                        outfits_hit = [n for n in film_target_outfits if cues.get(n, 0.0) >= 2.0][:2]
+                    if not outfits_hit and not is_cov and skin_r <= (0.48 if primary_outfit in _RELAXED_SKIN_OUTFITS else 0.32):
+                        # Clean clothed early still (0..2) from a strongly tagged film qualifies for its primary outfit
+                        if idx_cand <= 2 and cues.get(primary_outfit, 0.0) >= 2.5:
+                            outfits_hit = [primary_outfit]
                     box_s = str(att.get("crop_box") or "")
                     pscore = float(att.get("person_score") or 0.65)
                     clean = float(att.get("clean_score") or 0.75)
                     mood = float(att.get("mood_score") or 0.55)
+                    verified = True
                 else:
-                    if not is_cov:
+                    # Unanalyzed candidate: prefer early still[0] (or cover only if film has zero stills) while bg warms
+                    if is_cov and has_any_still:
                         continue
-                    outfits_hit = [n for n in film_target_outfits if cues.get(n, 0.0) >= 1.5][:2]
+                    if not is_cov and idx_cand > 0:
+                        continue
+                    if cues.get(primary_outfit, 0.0) < 2.5:
+                        continue
+                    outfits_hit = [primary_outfit]
                     box_s = ""
-                    pscore = 0.62
-                    clean = 0.72
-                    mood = 0.52
-                    skin_r = 0.30
+                    pscore = 0.58
+                    clean = 0.70
+                    mood = 0.50
+                    skin_r = 0.28
+                    verified = False
                 if not outfits_hit:
                     continue
                 p_url = self.portrait_url(raw_u, box_s)
                 for pname in outfits_hit:
-                    # Rank covers strongly toward primary persona + lower skin ratio (clearer outfit visibility)
-                    exclusivity = 0.65 if pname == primary_outfit else 0.0
-                    cue_bonus = min(0.5, cues.get(pname, 0.0) * 0.1)
-                    clothed_bonus = max(0.0, 0.35 * (1.0 - min(1.0, skin_r)))
-                    score = pscore * 1.3 + clean * 0.55 + mood * 0.35 + (0.20 if is_cov else 0.0) + exclusivity + cue_bonus + clothed_bonus
-                    buckets.setdefault(pname, []).append({
+                    exclusivity = 0.55 if pname == primary_outfit else 0.0
+                    cue_bonus = min(0.50, cues.get(pname, 0.0) * 0.10)
+                    clothed_bonus = max(0.0, 0.45 * (1.0 - min(1.0, skin_r)))
+                    # Strictly reward verified non-poster scene stills over film posters!
+                    still_bonus = (0.75 if verified else 0.35) if not is_cov else 0.0
+                    score = round(
+                        pscore * 1.25 + clean * 0.55 + mood * 0.35 + still_bonus + exclusivity + cue_bonus + clothed_bonus,
+                        3,
+                    )
+                    ent = {
                         "still_key": (att or {}).get("still_key") or _still_key(mid, raw_u),
-                        "url": pub, "still_url": pub, "id": mid, "canonical_key": f["canonical_key"],
+                        "url": pub,
+                        "still_url": pub,
+                        "id": mid,
+                        "canonical_key": f["canonical_key"],
                         "portrait_url": p_url,
                         "metadata_id": mid,
                         "number": str(f.get("number") or ""),
                         "title": str(f.get("title") or ""),
-                        "score": round(score, 3),
+                        "score": score,
                         "is_poster": is_cov,
-                    })
+                    }
+                    by_film = best_per_outfit_film.setdefault(pname, {})
+                    prev_ent = by_film.get(mid)
+                    if prev_ent is None or score > prev_ent["score"]:
+                        by_film[mid] = ent
                     film_matched_outfits.add(pname)
 
-            # Film-level recall guarantee: never lose a tagged/matched film just because its stills were high-skin or unanalyzed!
-            if fallback_cover is not None:
-                cov_u, cov_att = fallback_cover
-                pub = self._pub_url(cov_u)
-                box_s = str((cov_att or {}).get("crop_box") or "")
-                p_url = self.portrait_url(cov_u, box_s)
-                for pname in film_target_outfits:
-                    if pname in film_matched_outfits:
-                        continue
-                    exclusivity = 0.45 if pname == primary_outfit else 0.0
-                    buckets.setdefault(pname, []).append({
-                        "still_key": (cov_att or {}).get("still_key") or _still_key(mid, cov_u),
-                        "url": pub, "still_url": pub, "id": mid, "canonical_key": f["canonical_key"],
-                        "portrait_url": p_url,
+            # High-confidence cue fallback (>= 2.5 official tag): only if not matched yet, pick lowest-skin still (or cover if no stills)
+            if fallback_still is not None and primary_outfit not in film_matched_outfits and cues.get(primary_outfit, 0.0) >= 2.5:
+                fb_u, fb_is_cov, fb_att = fallback_still
+                fb_skin = float((fb_att or {}).get("skin_ratio") or 0.28)
+                pub = self._pub_url(fb_u)
+                box_s = str((fb_att or {}).get("crop_box") or "")
+                by_film = best_per_outfit_film.setdefault(primary_outfit, {})
+                if mid not in by_film:
+                    skin_pen = 0.0 if fb_skin <= (0.58 if primary_outfit in _RELAXED_SKIN_OUTFITS else 0.42) else -0.45
+                    by_film[mid] = {
+                        "still_key": (fb_att or {}).get("still_key") or _still_key(mid, fb_u),
+                        "url": pub,
+                        "still_url": pub,
+                        "id": mid,
+                        "canonical_key": f["canonical_key"],
+                        "portrait_url": self.portrait_url(fb_u, box_s),
                         "metadata_id": mid,
                         "number": str(f.get("number") or ""),
                         "title": str(f.get("title") or ""),
-                        "score": round(1.15 + exclusivity + min(0.35, cues.get(pname, 0.0) * 0.08), 3),
-                        "is_poster": True,
-                    })
+                        "score": round(1.10 + (0.25 if not fb_is_cov else 0.0) + skin_pen, 3),
+                        "is_poster": fb_is_cov,
+                    }
 
         outfits = []
-        for pname, slist in buckets.items():
-            if not slist:
+        for pname, by_film in best_per_outfit_film.items():
+            if not by_film:
                 continue
-            slist.sort(key=lambda x: -x["score"])
-            # Guarantee 1 best still per unique film comes first so 「对应作品」 shows ALL film_count works!
-            per_film_first: list[dict[str, Any]] = []
-            extras: list[dict[str, Any]] = []
-            seen_mids: set[int] = set()
-            for entry in slist:
-                emid = int(entry["metadata_id"])
-                if emid not in seen_mids:
-                    seen_mids.add(emid)
-                    per_film_first.append(entry)
-                else:
-                    extras.append(entry)
-            ordered = (per_film_first + extras)[:60]
+            per_film_best = sorted(by_film.values(), key=lambda x: (-x["score"], -int(x["metadata_id"])))
             outfits.append({
                 "name": pname,
-                "count": len(slist),
-                "film_count": len(seen_mids),
-                "cover": ordered[0]["portrait_url"],
-                "stills": ordered,
+                "count": len(per_film_best),
+                "film_count": len(per_film_best),
+                "cover": per_film_best[0]["portrait_url"],
+                "stills": per_film_best,
             })
         outfits.sort(key=lambda x: (-x["film_count"], -x["count"]))
         shelves = []
@@ -1972,24 +1987,66 @@ class VisionIntelligenceService:
     # P0-9: Vision Status, Async Local Backfill & Similar-Still Search
     # ------------------------------------------------------------------
 
+    def get_vision_engine_settings(self) -> dict[str, Any]:
+        default = {"enabled": True, "idle_warmup": True}
+        try:
+            with self.db.user_db() as uconn:
+                row = uconn.execute("SELECT value_json FROM app_settings WHERE key = 'vision_engine_settings'").fetchone()
+                if row and row["value_json"]:
+                    parsed = json.loads(row["value_json"])
+                    if isinstance(parsed, dict):
+                        return {
+                            "enabled": bool(parsed.get("enabled", True)),
+                            "idle_warmup": bool(parsed.get("idle_warmup", True)),
+                        }
+        except Exception:
+            pass
+        return default
+
+    def set_vision_engine_settings(
+        self, *, enabled: bool | None = None, idle_warmup: bool | None = None
+    ) -> dict[str, Any]:
+        cur = self.get_vision_engine_settings()
+        if enabled is not None:
+            cur["enabled"] = bool(enabled)
+        if idle_warmup is not None:
+            cur["idle_warmup"] = bool(idle_warmup)
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO app_settings(key, value_json, updated_at) VALUES('vision_engine_settings', ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                (json.dumps(cur, ensure_ascii=False), utc_now_iso()),
+            )
+        return {"ok": True, **cur, **self.vision_status()}
+
     def vision_status(self) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             emb_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_embeddings").fetchone()[0])
             attr_cnt = int(uconn.execute("SELECT COUNT(*) FROM still_attrs").fetchone()[0])
+            indexed_movies = int(
+                uconn.execute("SELECT COUNT(DISTINCT canonical_key) FROM still_attrs").fetchone()[0]
+            )
         with self.db.catalog_db() as cconn:
             with_stills = int(
                 cconn.execute("SELECT COUNT(*) FROM catalog_items WHERE extrafanart_json != '[]' AND extrafanart_json != ''").fetchone()[0]
             )
         ml_cfg = self.get_ml_config(include_secret=False)
+        cfg = self.get_vision_engine_settings()
         bf = getattr(self, "_vision_bf_state", None) or {
-            "running": False, "total": 0, "done": 0, "indexed": 0, "skipped_cloud": 0, "errors": 0,
+            "running": False, "total": 0, "done": 0, "indexed": 0, "skipped_cloud": 0, "errors": 0, "current_number": "",
         }
         return {
             "ok": True,
+            "enabled": bool(cfg.get("enabled", True)),
+            "idle_warmup": bool(cfg.get("idle_warmup", True)),
+            "ready": True,
+            "backfilling": bool(bf.get("running")),
             "ml_enabled": bool(ml_cfg.get("ml_base_url")),
             "ml_model": ml_cfg.get("model", ""),
             "indexed_embeddings": emb_cnt,
             "indexed_attrs": attr_cnt,
+            "indexed_movies": indexed_movies,
+            "indexed_stills": max(attr_cnt, emb_cnt),
             "catalog_items_with_stills": with_stills,
             "backfill": bf,
         }
@@ -2008,13 +2065,15 @@ class VisionIntelligenceService:
         self._vision_bf_stop = threading.Event()
         self._vision_bf_running = True
         self._vision_bf_state: dict[str, Any] = {
-            "running": True, "total": 0, "done": 0, "indexed": 0, "skipped_cloud": 0, "errors": 0,
+            "running": True, "total": 0, "done": 0, "indexed": 0, "skipped_cloud": 0, "errors": 0, "current_number": "",
         }
         lim = max(1, min(500, int(limit or 50)))
 
         from server.media.cloud_guard import get_cloud_mount_scope
 
         cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
+        with self.db.user_db() as uconn:
+            already_indexed = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM still_attrs")}
         with self.db.catalog_db() as cconn:
             cloud_item_ids: set[int] = set()
             if cloud_keys:
@@ -2024,19 +2083,22 @@ class VisionIntelligenceService:
                     for r in cconn.execute(f"SELECT DISTINCT item_id FROM catalog_sources WHERE library_key IN ({ph})", tuple(cloud_keys))
                 }
             rows = cconn.execute(
-                "SELECT id, canonical_key, extrafanart_json FROM catalog_items "
+                "SELECT id, canonical_key, number, extrafanart_json FROM catalog_items "
                 "WHERE extrafanart_json != '[]' AND extrafanart_json != '' ORDER BY id DESC"
             ).fetchall()
 
-        targets: list[tuple[str, list[str]]] = []
+        targets: list[tuple[str, str, list[str]]] = []
         skipped_cloud = 0
         for r in rows:
+            ck = str(r["canonical_key"])
+            if ck in already_indexed:
+                continue
             if int(r["id"]) in cloud_item_ids:
                 skipped_cloud += 1
                 continue
             stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
             if stills:
-                targets.append((str(r["canonical_key"]), stills[:6]))
+                targets.append((ck, str(r["number"] or ck), stills[:6]))
             if len(targets) >= lim:
                 break
         self._vision_bf_state["total"] = len(targets)
@@ -2044,9 +2106,10 @@ class VisionIntelligenceService:
 
         def _worker() -> None:
             try:
-                for ck, stills in targets:
+                for ck, num, stills in targets:
                     if self._vision_bf_stop.is_set():
                         break
+                    self._vision_bf_state["current_number"] = num
                     try:
                         for su in stills:
                             if self._vision_bf_stop.is_set():
@@ -2061,6 +2124,7 @@ class VisionIntelligenceService:
             finally:
                 self._vision_bf_running = False
                 self._vision_bf_state["running"] = False
+                self._vision_bf_state["current_number"] = ""
 
         threading.Thread(target=_worker, name="avera-vision-backfill", daemon=True).start()
         return {"ok": True, **self.vision_status()}

@@ -556,17 +556,81 @@ export async function fetchAnalyzedFilms(q = '', limit = 30): Promise<AnalyzedFi
   return Array.isArray(res.items) ? res.items : [];
 }
 
-export async function startChaptersBackfill(limit = 20): Promise<{ ok?: boolean; message?: string }> {
-  if (demo()) return { ok: true, message: '离线预览：已模拟启动 20 部后台拆解' };
+export interface ChaptersBackfillEstimate {
+  ok?: boolean;
+  eligible_total: number;
+  done_total: number;
+  pending_total: number;
+  batch_count: number;
+  est_tokens: number;
+  est_cny: number;
+  active_plot_tags: number;
+  candidate_plot_tags: number;
+  policy?: { warm_mode: 'on_demand' | 'new_only' | 'backfill'; offpeak_only: boolean };
+}
+
+export interface ChaptersBackfillStatus {
+  ok?: boolean;
+  running: boolean;
+  total: number;
+  done: number;
+  ok_count: number;
+  skipped: number;
+  errors: number;
+  current_number?: string;
+  current_stage?: string;
+  last_error?: string;
+  recent_log?: string[];
+  policy?: { warm_mode: 'on_demand' | 'new_only' | 'backfill'; offpeak_only: boolean };
+}
+
+export async function fetchChaptersBackfillEstimate(limit = 20): Promise<ChaptersBackfillEstimate> {
+  if (demo()) {
+    return {
+      ok: true,
+      eligible_total: 120,
+      done_total: 80,
+      pending_total: 40,
+      batch_count: Math.min(limit, 40),
+      est_tokens: Math.min(limit, 40) * 1600,
+      est_cny: Number((Math.min(limit, 40) * 0.002).toFixed(3)),
+      active_plot_tags: 42,
+      candidate_plot_tags: 3,
+      policy: { warm_mode: 'on_demand', offpeak_only: false },
+    };
+  }
+  return transport.request(`/api/user/chapters/backfill/estimate?limit=${limit}`);
+}
+
+export async function fetchChaptersBackfillStatus(): Promise<ChaptersBackfillStatus> {
+  if (demo()) {
+    return { ok: true, running: false, total: 0, done: 0, ok_count: 0, skipped: 0, errors: 0, recent_log: [] };
+  }
+  return transport.request('/api/user/chapters/backfill/status');
+}
+
+export async function saveChaptersPolicy(payload: {
+  warm_mode?: 'on_demand' | 'new_only' | 'backfill';
+  offpeak_only?: boolean;
+}): Promise<{ ok?: boolean; warm_mode: 'on_demand' | 'new_only' | 'backfill'; offpeak_only: boolean }> {
+  if (demo()) return { ok: true, warm_mode: payload.warm_mode || 'on_demand', offpeak_only: Boolean(payload.offpeak_only) };
+  return transport.request('/api/user/chapters/policy', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function startChaptersBackfill(limit = 20): Promise<ChaptersBackfillStatus> {
+  if (demo()) return { ok: true, running: false, total: limit, done: 0, ok_count: 0, skipped: 0, errors: 0, recent_log: [] };
   return transport.request('/api/user/chapters/backfill/start', {
     method: 'POST',
     body: JSON.stringify({ limit }),
   });
 }
 
-export async function stopChaptersBackfill(): Promise<void> {
+export async function stopChaptersBackfill(): Promise<ChaptersBackfillStatus | void> {
   if (demo()) return;
-  await transport.request('/api/user/chapters/backfill/stop', { method: 'POST', body: '{}' });
+  return transport.request('/api/user/chapters/backfill/stop', { method: 'POST', body: '{}' });
 }
 
 export async function fetchStoryScript(
@@ -1149,25 +1213,40 @@ export async function fetchActorCoActors(id: number): Promise<ActorItem[]> {
   return Array.isArray(res.items) ? res.items : [];
 }
 
-export async function fetchFacets(
+export async function fetchFacetsPage(
   kind: string,
   q = '',
   opts: { sort?: string; order?: string; favorite?: boolean; limit?: number; offset?: number } = {},
-): Promise<FacetItem[]> {
+): Promise<{ items: FacetItem[]; total: number; offset: number; limit: number; has_more: boolean }> {
+  const lim = opts.limit ?? 120;
+  const off = opts.offset ?? 0;
   if (demo()) {
     const list = DEMO_FACETS[kind] ?? DEMO_FACETS.tag;
-    return q ? list.filter((f) => f.name.includes(q)) : list;
+    const filtered = q ? list.filter((f) => f.name.includes(q)) : list;
+    const page = filtered.slice(off, off + lim);
+    return { items: page, total: filtered.length, offset: off, limit: lim, has_more: off + page.length < filtered.length };
   }
   const sp = new URLSearchParams({
-    limit: String(opts.limit ?? 120),
-    offset: String(opts.offset ?? 0),
+    limit: String(lim),
+    offset: String(off),
     sort_by: opts.sort || 'count',
     order: opts.order || 'desc',
   });
   if (q.trim()) sp.set('search', q.trim());
   if (opts.favorite && kind !== 'user_tag') sp.set('favorite', 'true');
-  const res = await transport.request<{ items?: FacetItem[] }>(`/api/user/facets/${kind}?${sp.toString()}`);
-  return Array.isArray(res.items) ? res.items : [];
+  const res = await transport.request<{ items?: FacetItem[]; total?: number }>(`/api/user/facets/${kind}?${sp.toString()}`);
+  const items = Array.isArray(res.items) ? res.items : [];
+  const total = typeof res.total === 'number' ? res.total : off + items.length;
+  return { items, total, offset: off, limit: lim, has_more: items.length >= lim && off + items.length < total };
+}
+
+export async function fetchFacets(
+  kind: string,
+  q = '',
+  opts: { sort?: string; order?: string; favorite?: boolean; limit?: number; offset?: number } = {},
+): Promise<FacetItem[]> {
+  const page = await fetchFacetsPage(kind, q, opts);
+  return page.items;
 }
 
 export async function toggleFacetFavorite(kind: string, facetId: number, favorite: boolean): Promise<void> {
@@ -1178,11 +1257,59 @@ export async function toggleFacetFavorite(kind: string, facetId: number, favorit
   });
 }
 
+export async function fetchPlotTagsPage(
+  q = '',
+  opts: { limit?: number; offset?: number } = {},
+): Promise<{ items: PlotTagItem[]; total: number; offset: number; limit: number; has_more: boolean }> {
+  const lim = opts.limit ?? 120;
+  const off = opts.offset ?? 0;
+  if (demo()) {
+    const list = q ? DEMO_PLOT_TAGS.filter((t) => t.name.includes(q)) : DEMO_PLOT_TAGS;
+    const page = list.slice(off, off + lim);
+    return { items: page, total: list.length, offset: off, limit: lim, has_more: off + page.length < list.length };
+  }
+  const sp = new URLSearchParams({ limit: String(lim), offset: String(off) });
+  if (q.trim()) sp.set('q', q.trim());
+  const res = await transport.request<{ items?: PlotTagItem[]; total?: number; has_more?: boolean }>(
+    `/api/user/plot-tags?${sp.toString()}`,
+  );
+  const items = Array.isArray(res.items) ? res.items : [];
+  const total = typeof res.total === 'number' ? res.total : off + items.length;
+  return {
+    items,
+    total,
+    offset: off,
+    limit: lim,
+    has_more: typeof res.has_more === 'boolean' ? res.has_more : off + items.length < total,
+  };
+}
+
 export async function fetchPlotTags(q = ''): Promise<PlotTagItem[]> {
-  if (demo()) return q ? DEMO_PLOT_TAGS.filter((t) => t.name.includes(q)) : DEMO_PLOT_TAGS;
-  const qs = `?limit=120${q.trim() ? `&q=${encodeURIComponent(q.trim())}` : ''}`;
-  const res = await transport.request<{ items?: PlotTagItem[] }>(`/api/user/plot-tags${qs}`);
-  return Array.isArray(res.items) ? res.items : [];
+  const page = await fetchPlotTagsPage(q, { limit: 120, offset: 0 });
+  return page.items;
+}
+
+export async function backfillPlotTagsZeroAi(
+  tags?: string[],
+): Promise<{ ok: boolean; tags_scanned: number; films_scanned: number; new_bindings: number; elapsed_ms: number; summary?: string }> {
+  if (demo()) return { ok: true, tags_scanned: 0, films_scanned: 0, new_bindings: 0, elapsed_ms: 0 };
+  return transport.request('/api/user/plot-tags/backfill-zero-ai', {
+    method: 'POST',
+    body: JSON.stringify(tags && tags.length > 0 ? { tags } : {}),
+    timeoutMs: 60000,
+  });
+}
+
+export async function addCustomPlotTag(
+  name: string,
+  aliases: string[] = [],
+): Promise<{ ok: boolean; tag: string; new_bindings: number; summary?: string }> {
+  if (demo()) return { ok: true, tag: name, new_bindings: 0 };
+  return transport.request('/api/user/plot-tags/add', {
+    method: 'POST',
+    body: JSON.stringify({ name, aliases }),
+    timeoutMs: 60000,
+  });
 }
 
 export async function fetchPlotTagMedia(tagId: number): Promise<PlotTagMediaResp> {
@@ -1842,23 +1969,37 @@ export async function cleanStorageBlock(key: string, days = 0): Promise<{ freed_
 export async function fetchVisionEngineStatus(): Promise<{
   ok?: boolean;
   enabled?: boolean;
+  idle_warmup?: boolean;
   ready?: boolean;
   indexed_movies?: number;
   indexed_stills?: number;
+  catalog_items_with_stills?: number;
   device?: string;
   model_installed?: boolean;
   backfilling?: boolean;
+  backfill?: {
+    running?: boolean;
+    total?: number;
+    done?: number;
+    indexed?: number;
+    skipped_cloud?: number;
+    errors?: number;
+    current_number?: string;
+  };
 }> {
   if (demo()) {
     return {
       ok: true,
       enabled: true,
+      idle_warmup: true,
       ready: true,
       indexed_movies: 420,
       indexed_stills: 4820,
+      catalog_items_with_stills: 500,
       device: 'CPU / ONNX',
       model_installed: true,
       backfilling: false,
+      backfill: { running: false, total: 0, done: 0, indexed: 0, skipped_cloud: 0, errors: 0 },
     };
   }
   return transport.request('/api/user/vision/engine');
@@ -1872,11 +2013,19 @@ export async function toggleVisionEngine(enable: boolean): Promise<void> {
   });
 }
 
-export async function triggerVisionBackfill(stop = false): Promise<void> {
+export async function updateVisionEngineSettings(payload: { enabled?: boolean; idle_warmup?: boolean }): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/vision/engine/settings', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function triggerVisionBackfill(stop = false, limit = 100): Promise<void> {
   if (demo()) return;
   await transport.request(stop ? '/api/user/vision/engine/backfill/stop' : '/api/user/vision/engine/backfill', {
     method: 'POST',
-    body: '{}',
+    body: stop ? '{}' : JSON.stringify({ limit }),
   });
 }
 

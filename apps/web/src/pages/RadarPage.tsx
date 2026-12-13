@@ -56,7 +56,7 @@ import {
 type MainMode = 'radar' | 'pool' | 'tombstones';
 type PoolView = 'cards' | 'swipe';
 type PoolDecision = 'wanted' | 'ignored' | 'skipped';
-type PoolLink = NonNullable<PoolItem['links']>[number];
+type PoolLink = NonNullable<PoolItem['links']>[number] & { badges?: string[] };
 
 // 部分来源将海报、链接和版本对比放在导入时的原始资料中。
 type ReviewItem = PoolItem & {
@@ -419,12 +419,25 @@ export const RadarPage: React.FC = () => {
     setSniffing(ck);
     try {
       const res = await sniffLinksForItem(ck, true);
-      const links = (res.links || res.items || []).slice(0, 3);
+      if (res.skipped_unreleased) {
+        setSniffedMap((prev) => ({ ...prev, [ck]: [] }));
+        pushToast(`${ck} 尚未到发售日期，暂不查找资源链接`, 'info');
+        return;
+      }
+      const raw = res.links || res.items || res.top_resources || [];
+      const links = raw.slice(0, 6).map((l) => ({
+        uri: l.uri,
+        kind: l.kind || l.protocol || 'magnet',
+        label: l.label || l.title || l.uri,
+        size_text: l.size_text || '',
+        score: l.score ?? l.quality_score ?? 0,
+        badges: l.badges || [],
+      }));
       setSniffedMap((prev) => ({ ...prev, [ck]: links }));
       if (links.length === 0) {
-        pushToast(`${ck} 暂未嗅探到可用磁力/ED2K 链接`, 'info');
+        pushToast(`${ck} 暂未找到可用磁力/ED2K 链接`, 'info');
       } else {
-        pushToast(`为 ${ck} 找到 ${links.length} 条链接`, 'accent');
+        pushToast(`为 ${ck} 找到 ${links.length} 条可用链接`, 'accent');
       }
     } catch (e) {
       pushToast(`查找链接失败，${radarError(e)}`, 'danger');
@@ -596,6 +609,32 @@ export const RadarPage: React.FC = () => {
   };
   const links = preview && sniffedMap[preview.number];
   const results = React.useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!preview || transport.isDemoMode()) return;
+    const ck = preview.number;
+    if (sniffedMap[ck]) return;
+    let alive = true;
+    sniffLinksForItem(ck, false)
+      .then((res) => {
+        if (!alive) return;
+        const raw = res.links || res.items || res.top_resources || [];
+        if (raw.length > 0) {
+          setSniffedMap((prev) => ({
+            ...prev,
+            [ck]: raw.slice(0, 6).map((l) => ({
+              uri: l.uri,
+              kind: l.kind || l.protocol || 'magnet',
+              label: l.label || l.title || l.uri,
+              size_text: l.size_text || '',
+              score: l.score ?? l.quality_score ?? 0,
+              badges: l.badges || [],
+            })),
+          }));
+        }
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [preview?.number]);
   useEffect(() => {
     if (links) results.current?.scrollIntoView({ block: 'nearest' });
   }, [links]);
@@ -1287,13 +1326,20 @@ export const RadarPage: React.FC = () => {
                   {preview.owned && !!preview.metadata_id && <GlassCapsule size="lg" onClick={() => navigate(`/item/${preview.metadata_id}`)}>查看库内详情</GlassCapsule>}
                 </div>
                 {links && <div ref={results} className="space-y-2 text-xs" aria-live="polite">
-                  {links.length > 0 ? <button className="text-[var(--ink)] cursor-pointer" onClick={() => copyAllLinks(links)}>
-                    优选链接 · 复制全部（{links.length}）
-                  </button> : '暂无可用磁力或 ED2K 链接'}
+                  {links.length > 0 ? <button className="text-[var(--ink)] cursor-pointer font-medium" onClick={() => copyAllLinks(links)}>
+                    优选磁力/ED2K 链接 · 复制全部（{links.length}）
+                  </button> : <span className="text-[var(--text-dim)]">暂无可用磁力或 ED2K 链接（可点击上方「嗅探磁力」实时拉取）</span>}
                   {links.map((link, i) => (
-                    <div key={i} className="flex gap-2 items-center rounded-xl bg-[var(--stroke)] p-2">
-                      <span className="truncate flex-1" title={link.uri}>{i + 1}. {link.label || link.uri}</span>
-                      <span>{link.size_text}</span>
+                    <div key={i} className="flex gap-2 items-center rounded-xl bg-[var(--stroke)] px-2.5 py-2">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="truncate font-medium text-[var(--text-primary)]" title={link.uri}>{i + 1}. {link.label || link.uri}</div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--text-dim)]">
+                          {(link.badges || []).slice(0, 4).map((b) => (
+                            <span key={b} className="rounded-md bg-white/[0.08] px-1.5 py-0.5 text-[var(--text-secondary)]">{b}</span>
+                          ))}
+                          {link.size_text && <span className="tabular-nums font-medium text-[var(--accent)]">{link.size_text}</span>}
+                        </div>
+                      </div>
                       <GlassCapsule size="sm" onClick={() => void copy(link.uri, '已复制资源链接')}>复制</GlassCapsule>
                     </div>
                   ))}

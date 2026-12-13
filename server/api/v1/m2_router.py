@@ -645,6 +645,29 @@ def build_m2_router() -> APIRouter:
         assert_can_use_ai(ctx, principal)
         return ctx.translator.backfill_batch(limit=payload.limit, ignore_window=payload.ignore_window)
 
+    @router.post("/translate/backfill/start")
+    def translate_backfill_start(
+        payload: TranslateBackfillPayload,
+        principal: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        assert_can_use_ai(ctx, principal)
+        return ctx.translator.start_translate_backfill(limit=payload.limit, ignore_window=payload.ignore_window)
+
+    @router.post("/translate/backfill/stop")
+    def translate_backfill_stop(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.translator.stop_translate_backfill()
+
+    @router.get("/translate/backfill/status")
+    def translate_backfill_status(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.translator.get_translate_backfill_status()
+
     # --- Trailer On-Demand Streaming Proxy (Hidden by default via trailers.enabled=false) ---
 
     @router.get("/media/trailer/{canonical_key}")

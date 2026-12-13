@@ -2727,6 +2727,135 @@ def test_storage_clean_protects_extrafanart_stills_and_actor_avatars(client):
     assert not orphan_f.is_file()
 
 
+def test_ten_point_batch_facets_plot_tags_wardrobe_radar_magnets_and_rotation(client, tmp_path, monkeypatch):
+    import os
+    from PIL import Image
+    from server.ingest.sniffer import parse_javbus_ajax_magnets_html, parse_javdb_magnets_html
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+
+    # 1. Seed 5 tags + 1 actor + 2 films + stills
+    poster = ctx.settings.assets_dir / "posters" / "batch10_p.jpg"
+    still = ctx.settings.assets_dir / "stills" / "batch10_s.jpg"
+    poster.parent.mkdir(parents=True, exist_ok=True)
+    still.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (240, 360), color=(20, 40, 80)).save(poster, format="JPEG")
+    Image.new("RGB", (640, 360), color=(30, 60, 90)).save(still, format="JPEG")
+
+    with ctx.db.catalog_db() as cconn:
+        aid = int(cconn.execute(
+            "INSERT INTO actors(canonical_name, gender, avatar_path, updated_at) VALUES('桃乃木テスト', 'female', ?, '2026-12-13')",
+            (str(poster),),
+        ).lastrowid)
+        i1 = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, poster_path, fanart_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('IPX-901', 'IPX-901', '职场女上司的故事', 'jav', '[\"桃乃木テスト\"]', '[\"OL\",\"TagA\",\"TagB\",\"TagC\",\"TagD\"]', ?, ?, ?, '2026-12-13', '2026-12-13')",
+            (str(poster), str(still), json.dumps([str(still)])),
+        ).lastrowid)
+        i2 = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, poster_path, fanart_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('IPX-902', 'IPX-902', '普通剧情测试', 'jav', '[\"桃乃木テスト\"]', '[\"纯爱\",\"TagE\"]', ?, ?, '[]', '2026-12-13', '2026-12-13')",
+            (str(poster), str(still)),
+        ).lastrowid)
+        cconn.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?), (?, ?)", (i1, aid, i2, aid))
+
+    # 1a. Facets /api/v1/facets/top supports offset pagination + total + has_more
+    p1 = client.get("/api/v1/facets/top", params={"kind": "tag", "limit": 2, "offset": 0}, headers=admin).json()
+    p2 = client.get("/api/v1/facets/top", params={"kind": "tag", "limit": 2, "offset": 2}, headers=admin).json()
+    assert p1["total"] >= 5 and p1["has_more"] is True and len(p1["items"]) == 2
+    assert len(p2["items"]) == 2 and {x["name"] for x in p1["items"]}.isdisjoint({x["name"] for x in p2["items"]})
+
+    # 2. Plot tags: zero-AI backfill + LEGACY-ID ghost exclusion + covers + tag/scenes/items contract
+    with ctx.db.user_db() as uconn:
+        uconn.execute(
+            "INSERT INTO media_chapters(canonical_key, chapters_json, summary, status, updated_at) VALUES('IPX-901', ?, '时间停止办公室偷袭剧情', 'ok', '2026-12-13')",
+            (json.dumps([{"idx": 1, "start_ms": 10000, "end_ms": 90000, "title": "时间停止的办公室", "detail": "趁大家静止展开行动", "tags": ["办公室"], "quote_text": "谁也动不了吧"}]),),
+        )
+        uconn.execute(
+            "INSERT INTO media_plot_tags(canonical_key, tag_name, created_at) VALUES('LEGACY-ID-99999', '时间停止', '2026-12-13')"
+        )
+    # Must NOT invoke LLM at all
+    monkeypatch.setattr(ctx.llm, "chat_complete", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("LLM must not be called")))
+    add_res = client.post("/api/user/plot-tags/add", json={"name": "时间停止", "aliases": ["时停"]}, headers=admin).json()
+    assert add_res["ok"] is True and add_res["new_bindings"] >= 1
+    pt_list = client.get("/api/user/plot-tags", params={"limit": 50}, headers=admin).json()
+    ts_row = next(x for x in pt_list["items"] if x["tag"] == "时间停止")
+    assert ts_row["film_count"] == 1 and ts_row["cover"]  # LEGACY-ID-99999 excluded, cover resolved!
+    pt_media = client.get(f"/api/user/plot-tags/{ts_row['id']}/media", headers=admin).json()
+    assert pt_media["tag"]["name"] == "时间停止"
+    assert len(pt_media["items"]) == 1 and pt_media["items"][0]["number"] == "IPX-901"
+    assert pt_media["items"][0]["poster"]
+    assert len(pt_media["scenes"]) == 1 and pt_media["scenes"][0]["metadata_id"] == i1
+
+    # 3. Wardrobe: film_count === len(stills), prefers still over poster, ignores unrelated '纯爱'
+    wd = client.get(f"/api/user/actors/{aid}/wardrobe", headers=admin).json()
+    ol = next(o for o in wd["outfits"] if o["name"] == "职场 OL")
+    assert ol["film_count"] == 1 and len(ol["stills"]) == 1
+    assert ol["stills"][0]["is_poster"] is False  # Still beat poster!
+
+    # 4. Radar counts: ActorDetailPage vs RadarPage MUST match identically (exclude compilations, ignored, tombstones!)
+    with ctx.db.user_db() as uconn:
+        uconn.execute(
+            "INSERT INTO radar_follows(user_id, actor_key, created_at) VALUES(1, '桃乃木テスト', '2026-12-13')"
+        )
+        uconn.execute(
+            "INSERT INTO radar_items(actor_key, canonical_key, state, meta_json, updated_at) VALUES"
+            "('桃乃木テスト', 'IPX-901', 'new', '{\"number\":\"IPX-901\"}', '2026-12-13'),"
+            "('桃乃木テスト', 'IPX-903', 'new', '{\"number\":\"IPX-903\"}', '2026-12-13'),"
+            "('桃乃木テスト', 'IPX-999', 'folded_compilation', '{\"number\":\"IPX-999\",\"is_compilation\":true}', '2026-12-13'),"
+            "('桃乃木テスト', 'IPX-998', 'ignored', '{\"number\":\"IPX-998\"}', '2026-12-13')"
+        )
+    ad = client.get(f"/api/user/actors/{aid}", headers=admin).json()
+    rd = client.get("/api/user/radar", params={"actor_id": aid}, headers=admin).json()
+    f_row = next(f for f in rd["follows"] if f["actor_id"] == aid)
+    assert ad["radar_progress"]["missing_count"] == f_row["missing_count"] == 1
+    assert ad["radar_progress"]["owned_count"] == f_row["owned_count"] == 2
+    assert ad["radar_progress"]["total_count"] == f_row["total_count"] == 3
+
+    # 5. Magnet parsers (JavDB + JavBus AJAX) & unified links/items contract
+    jdb_html = (
+        '<div id="magnets-content"><div class="item columns">'
+        '<a href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567">'
+        '<span class="name">IPX-903-C.mp4</span><span class="tag is-warning">字幕</span>'
+        '<span class="meta">4.85GB, 1個文件</span></a></div></div></div>'
+    )
+    jdb_mags = parse_javdb_magnets_html(jdb_html, "IPX-903")
+    assert len(jdb_mags) == 1 and "xl=" in jdb_mags[0]
+    jb_ajax = (
+        '<tr><td><a href="magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98">IPX-903.mkv</a> '
+        '<span>高清</span> <span>字幕</span></td><td>3.20GB</td></tr>'
+    )
+    jb_mags = parse_javbus_ajax_magnets_html(jb_ajax, "IPX-903")
+    assert len(jb_mags) == 1 and "xl=" in jb_mags[0]
+    ing = ctx.sniffer.ingest_links_for_item("IPX-903", jdb_mags + jb_mags)
+    assert ing["ok"] is True and len(ing["links"]) == 2 and ing["links"][0]["size_text"].endswith("GB")
+
+    # 6. Batch AI backfill compat endpoints
+    assert client.get("/api/user/chapters/backfill/estimate?limit=20", headers=admin).status_code == 200
+    assert client.post("/api/user/chapters/policy", json={"warm_mode": "new_only", "offpeak_only": True}, headers=admin).json()["warm_mode"] == "new_only"
+    assert client.get("/api/user/vision/engine", headers=admin).status_code == 200
+    assert client.get("/api/v1/translate/backfill/status", headers=admin).status_code == 200
+
+    # 7. Actor live portrait 7-day periodic rotation
+    lp_dir = ctx.discovery.assets_dir / "live_portraits"
+    lp_dir.mkdir(parents=True, exist_ok=True)
+    stale_f = lp_dir / f"actor_{aid}_v1.webp"
+    stale_f.write_bytes(b"RIFF" + b"0" * 5000)
+    old_ts = time.time() - 10 * 86400
+    os.utime(stale_f, (old_ts, old_ts))
+    rotated_calls: list[tuple[int, bool]] = []
+    monkeypatch.setattr("server.domains.discovery.local_actor_films", lambda _db, _aid: [(i1, poster, 3600)])
+    monkeypatch.setattr(
+        ctx.discovery,
+        "generate_live_portrait",
+        lambda target_aid, regenerate=False: (rotated_calls.append((target_aid, regenerate)) or {"ok": True}),
+    )
+    rot_res = ctx.discovery.rotate_stale_live_portraits(max_age_days=7, max_rotate=4)
+    assert rot_res["rotated"] == 1 and rotated_calls == [(aid, True)]
+
+
+
 
 
 

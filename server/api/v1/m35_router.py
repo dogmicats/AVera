@@ -105,19 +105,22 @@ def build_m35_router() -> APIRouter:
     def v1_top_facets(
         kind: str = Query(default="tag"),
         q: str = Query(default=""),
-        limit: int = Query(default=20, ge=1, le=60),
+        limit: int = Query(default=20, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
-            items = ctx.query_builder.top_facet_suggestions(
+            page = ctx.query_builder.top_facet_suggestions(
                 kind,
                 q=q,
                 limit=limit,
+                offset=offset,
                 user_id=principal.user_id,
                 allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+                return_meta=True,
             )
-            return {"ok": True, "kind": kind, "items": items}
+            return {"ok": True, "kind": kind, **page}
         except BadFilterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

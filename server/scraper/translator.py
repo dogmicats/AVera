@@ -351,3 +351,134 @@ class MetadataTranslator:
             "stopped_reason": stopped_reason,
             "details": details,
         }
+
+    def get_translate_backfill_status(self) -> dict[str, Any]:
+        st = getattr(self, "_trans_bf_state", None) or {
+            "running": False,
+            "total": 0,
+            "done": 0,
+            "translated": 0,
+            "cache_hits": 0,
+            "failed": 0,
+            "current_number": "",
+            "stopped_reason": "",
+            "recent_log": [],
+        }
+        return {"ok": True, **st}
+
+    def stop_translate_backfill(self) -> dict[str, Any]:
+        ev = getattr(self, "_trans_bf_stop", None)
+        if ev is not None:
+            ev.set()
+        return {"ok": True, "stop_requested": True, **self.get_translate_backfill_status()}
+
+    def start_translate_backfill(self, limit: int = 20, *, ignore_window: bool = True) -> dict[str, Any]:
+        import datetime as dt
+        import threading
+
+        if getattr(self, "_trans_bf_running", False):
+            return {"ok": True, "already_running": True, **self.get_translate_backfill_status()}
+        lim = max(1, min(200, int(limit or 20)))
+        candidates = self.scan_candidates(limit=lim)
+        self._trans_bf_stop = threading.Event()
+        self._trans_bf_running = True
+        self._trans_bf_state: dict[str, Any] = {
+            "running": True,
+            "total": len(candidates),
+            "done": 0,
+            "translated": 0,
+            "cache_hits": 0,
+            "failed": 0,
+            "current_number": "",
+            "stopped_reason": "",
+            "recent_log": [],
+            "started_at": utc_now_iso(),
+        }
+
+        def _append(line: str) -> None:
+            ts = dt.datetime.now().strftime("%H:%M:%S")
+            logs = self._trans_bf_state.setdefault("recent_log", [])
+            logs.append(f"{ts} {line}")
+            if len(logs) > 8:
+                del logs[:-8]
+
+        def _run() -> None:
+            try:
+                for cand in candidates:
+                    if self._trans_bf_stop.is_set():
+                        self._trans_bf_state["stopped_reason"] = "已手动停止"
+                        _append("已停止剩余补译")
+                        break
+                    ck = str(cand["canonical_key"])
+                    self._trans_bf_state["current_number"] = ck
+                    with self.db.catalog_db() as conn:
+                        row = conn.execute(
+                            "SELECT id, title, plot FROM catalog_items WHERE canonical_key = ?", (ck,)
+                        ).fetchone()
+                    if not row:
+                        self._trans_bf_state["done"] += 1
+                        continue
+                    item_ok = 0
+                    item_cached = 0
+                    for f in cand["fields"]:
+                        if self._trans_bf_stop.is_set():
+                            break
+                        try:
+                            res = self.translate_field(
+                                row[f], f, ignore_window=ignore_window, item_key=ck, allow_free_fallback=True
+                            )
+                        except LLMFuseTrippedError as exc:
+                            self._trans_bf_state["stopped_reason"] = str(exc)
+                            _append(f"{ck} · 触发额度保护已暂停")
+                            break
+                        if res.get("ok") and res.get("status") in ("cache_hit", "translated", "translated_retry", "translated_free"):
+                            with self.db.catalog_db() as conn:
+                                conn.execute(
+                                    f"UPDATE catalog_items SET {f} = ?, updated_at = ? WHERE id = ?",
+                                    (res["text"], utc_now_iso(), row["id"]),
+                                )
+                                cur_item = conn.execute(
+                                    "SELECT canonical_key, number, title, plot, actors_json, tags_json, studio, series "
+                                    "FROM catalog_items WHERE id = ?",
+                                    (row["id"],),
+                                ).fetchone()
+                                if cur_item:
+                                    conn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (row["id"],))
+                                    conn.execute(
+                                        "INSERT INTO catalog_fts(rowid, canonical_key, number, title, plot, actors_text, tags_text, studio, series) "
+                                        "VALUES(?,?,?,?,?,?,?,?,?)",
+                                        (
+                                            row["id"],
+                                            cur_item["canonical_key"],
+                                            cur_item["number"],
+                                            cur_item["title"],
+                                            cur_item["plot"],
+                                            " ".join(json.loads(cur_item["actors_json"] or "[]")),
+                                            " ".join(json.loads(cur_item["tags_json"] or "[]")),
+                                            cur_item["studio"],
+                                            cur_item["series"],
+                                        ),
+                                    )
+                            if res.get("cached"):
+                                self._trans_bf_state["cache_hits"] += 1
+                                item_cached += 1
+                            else:
+                                self._trans_bf_state["translated"] += 1
+                                item_ok += 1
+                        else:
+                            self._trans_bf_state["failed"] += 1
+                    if self._trans_bf_state["stopped_reason"]:
+                        break
+                    if item_ok or item_cached:
+                        note = f"新译 {item_ok} 项" if item_ok else f"复用缓存 {item_cached} 项"
+                        _append(f"{ck} · 补译完成（{note}）")
+                    else:
+                        _append(f"{ck} · 保留原文")
+                    self._trans_bf_state["done"] += 1
+            finally:
+                self._trans_bf_running = False
+                self._trans_bf_state["running"] = False
+                self._trans_bf_state["current_number"] = ""
+
+        threading.Thread(target=_run, name="avera-translate-backfill", daemon=True).start()
+        return {"ok": True, **self.get_translate_backfill_status()}

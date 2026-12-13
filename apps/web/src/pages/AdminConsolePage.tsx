@@ -36,7 +36,6 @@ import {
   fetchIncidentDiagnostics,
   fetchLlmProfiles,
   fetchQualityRedundant,
-  fetchTranslatePlan,
   fetchTriageInbox,
   fetchV1Libraries,
   fetchV1LlmConfig,
@@ -45,7 +44,6 @@ import {
   mergeCaretakerActors,
   resetV1LlmBreaker,
   runCaretakerJob,
-  runTranslateBackfill,
   saveV1LlmConfig,
   testV1LlmConfig,
   testV1LlmProfile,
@@ -59,11 +57,8 @@ import {
 import {
   addSearchAlias,
   fetchSearchAliases,
-  fetchVisionEngineStatus,
-  startChaptersBackfill,
-  toggleVisionEngine,
-  triggerVisionBackfill,
 } from '@/api/client';
+import { BatchAiBackfillPanels } from '@/components/admin/BatchAiBackfillPanels';
 import { useApp } from '@/state/appStore';
 import { detectLlmPresetId, mergeLlmPresets } from '@/design/llmPresets';
 import { AmbientBackdrop, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
@@ -574,8 +569,6 @@ const AiModelsTab: React.FC = () => {
   const { data: cfgResp, refetch: refetchCfg, isError: cfgError } = useQuery({ queryKey: ['v1-llm-cfg'], queryFn: fetchV1LlmConfig });
   const { data: usage, refetch: refetchUsage, isError: usageError } = useQuery({ queryKey: ['v1-llm-usage'], queryFn: fetchV1LlmUsage });
   const { data: profiles = [], refetch: refetchProfiles } = useQuery({ queryKey: ['v1-llm-profiles'], queryFn: fetchLlmProfiles });
-  const { data: transPlan, refetch: refetchTrans } = useQuery({ queryKey: ['v1-trans-plan'], queryFn: fetchTranslatePlan });
-  const { data: vision, refetch: refetchVision } = useQuery({ queryKey: ['vision-engine'], queryFn: fetchVisionEngineStatus });
   const { data: aliases = [], refetch: refetchAliases } = useQuery({ queryKey: ['search-aliases'], queryFn: fetchSearchAliases });
 
   const cfg = cfgResp?.config;
@@ -1377,46 +1370,8 @@ const AiModelsTab: React.FC = () => {
         />
       )}
 
-      {/* 剧情拆解、中文补译与剧照视觉理解卡片 */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="glass-card p-5 flex flex-col justify-between gap-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2 text-sm font-bold text-white">
-              <Sparkles className="w-4 h-4 text-[var(--ink)]" /> 剧情拆解与中文补译
-            </div>
-            <p className="text-xs text-[var(--text-dim)] leading-relaxed">
-              待补译影片 {String(transPlan?.total ?? 0)} 部；自动复用历史翻译缓存不重复计费。
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <GlassCapsule size="sm" onClick={async () => { await startChaptersBackfill(20); pushToast('已启动 20 部后台剧情拆解', 'accent'); }}>
-              拆解 20 部
-            </GlassCapsule>
-            <GlassCapsule size="sm" onClick={async () => { await runTranslateBackfill(10, true); pushToast('已启动 10 部补译', 'accent'); await refetchTrans(); }}>
-              补译 10 部
-            </GlassCapsule>
-          </div>
-        </div>
-
-        <div className="glass-card p-5 flex flex-col justify-between gap-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2 text-sm font-bold text-white">
-              <CheckCircle2 className="w-4 h-4 text-[var(--ink)]" /> 剧照视觉理解引擎
-            </div>
-            <p className="text-xs text-[var(--text-dim)] leading-relaxed">
-              已索引 {vision?.indexed_movies ?? 0} 部影片 · {vision?.indexed_stills ?? 0} 张剧照（驱动视觉频道与以图找图）。
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <GlassCapsule size="sm" active={Boolean(vision?.enabled)} onClick={async () => { await toggleVisionEngine(!vision?.enabled); await refetchVision(); }}>
-              {vision?.enabled ? '已启用' : '启用引擎'}
-            </GlassCapsule>
-            <GlassCapsule size="sm" onClick={async () => { await triggerVisionBackfill(Boolean(vision?.backfilling)); pushToast(vision?.backfilling ? '已停止索引' : '已启动后台索引', 'accent'); await refetchVision(); }}>
-              {vision?.backfilling ? '停止索引' : '增量索引'}
-            </GlassCapsule>
-          </div>
-        </div>
-      </div>
+      {/* 批量剧情拆解、中文补译、剧照视觉理解与剧情标签演进 */}
+      <BatchAiBackfillPanels />
 
       {/* 底部折叠：自定义搜索别名 */}
       <AdvancedFold title="高级：自定义搜索别名字典" subtitle="把你的习惯叫法映射到片库标签或演员名" badge={`${aliases.length} 条`}>

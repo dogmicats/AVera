@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { BookmarkPlus, RotateCcw, Search, SlidersHorizontal, Sparkles, Users, X } from 'lucide-react';
 import { transport, TransportError } from '@/adapters/transport';
 import { fetchActors, fetchBrowse, fetchClientConfig, type BrowseQueryParams } from '@/api/client';
-import { createSmartGroupV1, fetchTopFacetSuggestions } from '@/api/averaV1';
+import { createSmartGroupV1, fetchTopFacetSuggestionsPage } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
 import {
   AmbientBackdrop, EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader, SkeletonBlock,
@@ -172,11 +172,18 @@ export const AdvancedFilterPage: React.FC = () => {
   const excludeTerm = useDebounced(exclude);
   const config = useQuery({ queryKey: ['client-config'], queryFn: fetchClientConfig });
   const cfg = config.data;
-  const tags = useQuery({
-    queryKey: ['v1-top-facets-tag', tagTerm, 24],
-    queryFn: () => fetchTopFacetSuggestions('tag', tagTerm, 24),
+  const tags = useInfiniteQuery({
+    queryKey: ['v1-top-facets-tag', tagTerm],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => fetchTopFacetSuggestionsPage('tag', tagTerm, 60, pageParam),
+    getNextPageParam: (last, pages) => (last.has_more ? pages.length * 60 : undefined),
     enabled: more && tagTerm === tagQuery.trim(),
   });
+  const tagList = useMemo(
+    () => (tags.data?.pages ?? []).flatMap((pg) => pg.items),
+    [tags.data],
+  );
+  const tagTotal = tags.data?.pages?.[0]?.total ?? tagList.length;
   const actors = useQuery({
     queryKey: ['adv-actor-search', actorTerm],
     queryFn: () => fetchActors({ q: actorTerm, limit: 12 }),
@@ -472,18 +479,40 @@ export const AdvancedFilterPage: React.FC = () => {
               <h2 className="text-sm font-semibold text-[var(--ink)]">多标签交集</h2>
               <input type="search" className={INPUT} aria-label="筛选标签" placeholder="筛选标签…"
                 value={tagQuery} onChange={(e) => setTagQuery(e.target.value)} />
-              <div className={ROW} aria-live="polite">
+              <div
+                className={`${ROW} max-h-52 overflow-y-auto pr-1`}
+                aria-live="polite"
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  if (el.scrollHeight - el.scrollTop - el.clientHeight < 48 && tags.hasNextPage && !tags.isFetchingNextPage) {
+                    void tags.fetchNextPage();
+                  }
+                }}
+              >
                 {tagTerm !== tagQuery.trim() || tags.isLoading ? '正在查找标签…' : tags.error ? (
                   <GlassCapsule size="sm" onClick={() => void tags.refetch()}>标签加载失败，重试</GlassCapsule>
-                ) : !tags.data?.length ? '没有匹配的标签' : tags.data.map((t) => (
-                  <Pill key={t.name} active={f.tagNames.includes(t.name)} onClick={() => {
-                    const tagNames = toggle(f.tagNames, t.name);
-                    if (tagNames.length > 12) return pushToast('最多同时筛选 12 个标签');
-                    update({ tagNames });
-                  }}>
-                    {t.name} <span className="text-[var(--text-dim)] tabular-nums">{t.count}</span>
-                  </Pill>
-                ))}
+                ) : !tagList.length ? '没有匹配的标签' : (
+                  <>
+                    {tagList.map((t) => (
+                      <Pill key={t.name} active={f.tagNames.includes(t.name)} onClick={() => {
+                        const tagNames = toggle(f.tagNames, t.name);
+                        if (tagNames.length > 12) return pushToast('最多同时筛选 12 个标签');
+                        update({ tagNames });
+                      }}>
+                        {t.name} <span className="text-[var(--text-dim)] tabular-nums">{t.count}</span>
+                      </Pill>
+                    ))}
+                    {tags.hasNextPage ? (
+                      <GlassCapsule
+                        size="sm"
+                        disabled={tags.isFetchingNextPage}
+                        onClick={() => void tags.fetchNextPage()}
+                      >
+                        {tags.isFetchingNextPage ? '加载中…' : `更多标签 (${tagList.length}/${tagTotal})`}
+                      </GlassCapsule>
+                    ) : null}
+                  </>
+                )}
               </div>
             </div>
           </section>

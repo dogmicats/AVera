@@ -33,7 +33,7 @@ import {
   createSmartGroupV1,
   deleteSmartGroupV1,
   fetchSmartGroupsV1,
-  fetchTopFacetSuggestions,
+  fetchTopFacetSuggestionsPage,
   previewSmartGroupV1,
 } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
@@ -458,12 +458,24 @@ export const LibraryPage: React.FC = () => {
     queryFn: fetchClientConfig,
   });
 
-  const { data: hotTags = [] } = useQuery({
+  const {
+    data: hotTagsPages,
+    fetchNextPage: fetchMoreHotTags,
+    hasNextPage: hasMoreHotTags,
+    isFetchingNextPage: loadingMoreHotTags,
+  } = useInfiniteQuery({
     queryKey: ['lib-hot-tags'],
-    queryFn: () => fetchTopFacetSuggestions('tag', '', 14),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => fetchTopFacetSuggestionsPage('tag', '', 40, pageParam),
+    getNextPageParam: (last, pages) => (last.has_more ? pages.length * 40 : undefined),
     enabled: showAdvanced && !creatorKind,
     staleTime: 5 * 60 * 1000,
   });
+  const hotTags = useMemo(
+    () => (hotTagsPages?.pages ?? []).flatMap((pg) => pg.items),
+    [hotTagsPages],
+  );
+  const hotTagsTotal = hotTagsPages?.pages?.[0]?.total ?? hotTags.length;
 
   const activeSwatch = COLOR_MOOD_SWATCHES.find((s) => s.id === colorMood);
   const activeAge = AGE_BANDS.find((a) => a.key === ageBand);
@@ -1412,7 +1424,15 @@ export const LibraryPage: React.FC = () => {
             </div>
 
             {hotTags.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div
+                className="flex flex-wrap items-center gap-1.5 max-h-40 overflow-y-auto pr-1"
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  if (el.scrollHeight - el.scrollTop - el.clientHeight < 40 && hasMoreHotTags && !loadingMoreHotTags) {
+                    void fetchMoreHotTags();
+                  }
+                }}
+              >
                 <span className="text-[var(--text-faint)] shrink-0">多标签叠加：</span>
                 {hotTags.map((t) => {
                   const active = tagNames.includes(t.name);
@@ -1427,6 +1447,15 @@ export const LibraryPage: React.FC = () => {
                     </GlassCapsule>
                   );
                 })}
+                {hasMoreHotTags ? (
+                  <GlassCapsule
+                    size="sm"
+                    disabled={loadingMoreHotTags}
+                    onClick={() => void fetchMoreHotTags()}
+                  >
+                    {loadingMoreHotTags ? '加载中…' : `加载更多 (${hotTags.length}/${hotTagsTotal})`}
+                  </GlassCapsule>
+                ) : null}
               </div>
             ) : null}
 

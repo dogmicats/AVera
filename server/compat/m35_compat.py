@@ -2275,12 +2275,22 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return ctx.subtitles.list_plot_tags_summary(limit=limit, sign_fn=_sign_fn(ctx))
 
     @router.get("/plot-tags")
-    def compat_plot_tags_alias(q: str = "", limit: int = 80, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        res = ctx.subtitles.list_plot_tags_summary(limit=limit, sign_fn=_sign_fn(ctx))
+    def compat_plot_tags_alias(
+        q: str = "",
+        limit: int = 120,
+        offset: int = 0,
+        include_candidates: bool = False,
+        _u: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        res = ctx.subtitles.list_plot_tags_summary(
+            limit=limit,
+            offset=offset,
+            q=q,
+            include_candidates=include_candidates,
+            sign_fn=_sign_fn(ctx),
+        )
         items = list(res.get("items") or [])
-        ql = q.strip().lower()
-        if ql:
-            items = [x for x in items if ql in str(x.get("tag") or "").lower()]
         norm = [
             {
                 "id": stable_facet_id("plot_tag", str(x.get("tag") or "")),
@@ -2296,19 +2306,177 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             }
             for x in items
         ]
-        return {"ok": True, "items": norm, "total": len(norm)}
+        return {
+            "ok": True,
+            "items": norm,
+            "total": int(res.get("total") or len(norm)),
+            "offset": int(res.get("offset") or 0),
+            "limit": int(res.get("limit") or limit),
+            "has_more": bool(res.get("has_more")),
+        }
+
+    @router.post("/plot-tags/backfill-zero-ai")
+    async def compat_plot_tags_backfill_zero_ai(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        tags = body.get("tags") if isinstance(body, dict) and isinstance(body.get("tags"), list) else None
+        return ctx.subtitles.backfill_plot_tags_zero_ai(tag_names=tags)
+
+    @router.post("/plot-tags/add")
+    async def compat_plot_tags_add(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        name = str((body or {}).get("name") or "").strip()
+        raw_al = (body or {}).get("aliases") or []
+        if isinstance(raw_al, str):
+            aliases = [x.strip() for x in re.split(r"[,，、/\s]+", raw_al) if x.strip()]
+        else:
+            aliases = [str(x).strip() for x in raw_al if str(x).strip()]
+        try:
+            return ctx.subtitles.add_custom_plot_tag(name, aliases=aliases)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # --- Batch Chapters Backfill, Policy & Vision Engine Compat ---
+
+    @router.get("/chapters/backfill/estimate")
+    def compat_chapters_bf_estimate(
+        limit: int = Query(default=20, ge=1, le=200),
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.subtitles.estimate_chapters_backfill(limit=limit)
+
+    @router.get("/chapters/backfill/status")
+    def compat_chapters_bf_status(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.subtitles.get_chapters_backfill_status()
+
+    @router.post("/chapters/backfill/start")
+    async def compat_chapters_bf_start(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        return ctx.subtitles.start_chapters_backfill(
+            limit=int((body or {}).get("limit") or 20),
+            force=bool((body or {}).get("force", False)),
+        )
+
+    @router.post("/chapters/backfill/stop")
+    def compat_chapters_bf_stop(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.subtitles.stop_chapters_backfill()
+
+    @router.get("/chapters/policy")
+    def compat_chapters_policy_get(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, **ctx.subtitles.get_chapters_policy()}
+
+    @router.post("/chapters/policy")
+    async def compat_chapters_policy_set(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.subtitles.save_chapters_policy(
+            warm_mode=body.get("warm_mode") if isinstance(body, dict) else None,
+            offpeak_only=body.get("offpeak_only") if isinstance(body, dict) and "offpeak_only" in body else None,
+        )
+
+    @router.get("/vision/engine")
+    @router.get("/vision/engine/status")
+    def compat_vision_engine_status(
+        _user: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.vision.vision_status()
+
+    @router.post("/vision/engine/enable")
+    def compat_vision_engine_enable(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.vision.set_vision_engine_settings(enabled=True)
+
+    @router.post("/vision/engine/disable")
+    def compat_vision_engine_disable(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.vision.set_vision_engine_settings(enabled=False)
+
+    @router.post("/vision/engine/settings")
+    async def compat_vision_engine_settings(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        return ctx.vision.set_vision_engine_settings(
+            enabled=body.get("enabled") if isinstance(body, dict) and "enabled" in body else None,
+            idle_warmup=body.get("idle_warmup") if isinstance(body, dict) and "idle_warmup" in body else None,
+        )
+
+    @router.post("/vision/engine/backfill")
+    async def compat_vision_engine_backfill(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        return ctx.vision.start_vision_backfill(limit=int((body or {}).get("limit") or 100), stop=False)
+
+    @router.post("/vision/engine/backfill/stop")
+    def compat_vision_engine_backfill_stop(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.vision.start_vision_backfill(stop=True)
 
     @router.get("/plot-tags/{tag_key}/media")
-    def compat_plot_tag_media(tag_key: str, limit: int = 40, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_plot_tag_media(
+        tag_key: str,
+        page: int = 1,
+        page_size: int = 40,
+        limit: int = 0,
+        _u: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
         want = tag_key.strip()
         if want.isdigit():
             fid = int(want)
-            for t in (ctx.subtitles.list_plot_tags_summary(limit=200).get("items") or []):
+            for t in (ctx.subtitles.list_plot_tags_summary(limit=500, include_candidates=True).get("items") or []):
                 tname = str(t.get("tag") or "")
                 if stable_facet_id("plot_tag", tname) == fid:
                     want = tname
                     break
-        return ctx.subtitles.list_plot_tag_scenes(want, limit=limit, sign_fn=_sign_fn(ctx))
+        eff_lim = max(1, min(100, int(limit or page_size or 40)))
+        eff_off = max(0, (max(1, int(page or 1)) - 1) * eff_lim)
+        return ctx.subtitles.list_plot_tag_scenes(want, limit=eff_lim, offset=eff_off, sign_fn=_sign_fn(ctx))
 
     @router.get("/visual-channels")
     def compat_visual_channels_list(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -2421,7 +2589,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 if it["owned"]:
                     owned_by_actor.setdefault(key, set()).add(it["metadata_id"])
                 else:
-                    missing_by_actor.setdefault(key, set()).add(it["canonical_key"])
+                    from server.db.canonical import normalize_number
+                    missing_by_actor.setdefault(key, set()).add(
+                        normalize_number(it["canonical_key"]) or it["canonical_key"]
+                    )
 
         follows_objs = []
         for nm in followed_names:

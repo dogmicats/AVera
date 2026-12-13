@@ -613,15 +613,114 @@ class SubtitlePlotService:
                     "VALUES(?, 'seed', 0, ?)",
                     (name, now),
                 )
+            # Self-heal legacy threshold: auto-promote any candidate with >= 2 film hits (legacy parity)
+            uconn.execute(
+                "UPDATE plot_tags SET status = 'promoted' WHERE status = 'candidate' AND hit_count >= 2"
+            )
 
-    def _record_plot_tags(self, tags: list[str], *, canonical_key: str = "") -> None:
-        """Persist controlled plot tags & auto-promote candidate tags once hit_count reaches >= 3 films."""
+    @staticmethod
+    def _clean_plot_tag_name(raw: Any) -> str:
+        s = re.sub(r"[#\[\]《》「」\s]+", "", str(raw or "").strip())
+        if not s or len(s) < 2 or len(s) > 16:
+            return ""
+        return s
+
+    @staticmethod
+    def _score_chapter_for_tag(ch: dict[str, Any], tag: str, aliases: list[str] | None = None) -> float:
+        """Zero-AI chapter relevance scorer ported from legacy `_score_chapter_for_tag`."""
+        terms = [t.strip().lower() for t in [tag, *(aliases or [])] if str(t or "").strip()]
+        if not terms:
+            return 0.0
+        title = str(ch.get("title") or "").lower()
+        detail = str(ch.get("detail") or ch.get("summary") or "").lower()
+        quote = str(ch.get("quote_text") or "").lower()
+        ch_tags = {str(t).strip().lower() for t in (ch.get("tags") or []) if str(t or "").strip()}
+        body = f"{title} {detail} {quote}"
+        best = 0.0
+        for term in terms:
+            sc = 0.0
+            if term in ch_tags:
+                sc += 8.0
+            if term in title:
+                sc += 6.0
+            elif term in body:
+                sc += 4.0
+            elif len(term) >= 4:
+                # 2-char bigram decomposition for 4+ char Chinese tropes (legacy rule)
+                grams = [term[i : i + 2] for i in range(0, len(term) - 1, 2) if len(term[i : i + 2]) == 2]
+                hits_t = sum(1 for g in grams if g in title)
+                hits_b = sum(1 for g in grams if g in body)
+                if hits_b >= 2:
+                    sc += hits_t * 1.6 + hits_b * 1.0
+            elif len(term) == 3:
+                grams = [term[:2], term[1:]]
+                if sum(1 for g in grams if g in body) >= 2:
+                    sc += 2.4
+            if sc > best:
+                best = sc
+        if best <= 0.0:
+            return 0.0
+        if str(ch.get("kind") or "") == "plot":
+            best += 0.9
+        if quote:
+            best += 0.45
+        if detail:
+            best += 0.25
+        return best
+
+    def _record_plot_tags(
+        self,
+        tags: list[str],
+        *,
+        canonical_key: str = "",
+        replace_existing: bool = False,
+    ) -> list[str]:
+        """Persist controlled plot tags via alias normalization & auto-promote candidates at >= 2 hits.
+
+        Returns the list of newly promoted tag names so callers can zero-AI retro-backfill existing films.
+        """
         now = utc_now_iso()
+        newly_promoted: list[str] = []
         with self.db.user_db() as uconn:
-            for tag_name in tags:
-                tn = str(tag_name or "").strip()
-                if not tn:
+            alias_map = {
+                str(r["alias"]).strip().lower(): str(r["target"]).strip()
+                for r in uconn.execute("SELECT alias, target FROM plot_tag_aliases").fetchall()
+                if str(r["alias"] or "").strip() and str(r["target"] or "").strip()
+            }
+            active_vocab = [
+                str(r["name"])
+                for r in uconn.execute("SELECT name FROM plot_tags WHERE status IN ('seed', 'promoted')").fetchall()
+            ]
+            active_lower = {n.lower(): n for n in active_vocab}
+            if replace_existing and canonical_key:
+                uconn.execute("DELETE FROM media_plot_tags WHERE canonical_key = ?", (canonical_key,))
+
+            resolved_tags: list[str] = []
+            for raw_tag in tags:
+                cleaned = self._clean_plot_tag_name(raw_tag)
+                if not cleaned:
                     continue
+                low = cleaned.lower()
+                # 1. Alias canonicalization
+                if low in alias_map:
+                    cleaned = alias_map[low]
+                    low = cleaned.lower()
+                # 2. Exact active vocab match
+                if low in active_lower:
+                    cleaned = active_lower[low]
+                else:
+                    # 3. Controlled substring merge onto existing seed/promoted vocab (avoid near-dup tag explosion)
+                    for v in active_vocab:
+                        vl = v.lower()
+                        if len(vl) >= 2 and len(low) >= 2 and (vl == low or (len(vl) >= 3 and vl in low)):
+                            cleaned = v
+                            break
+                if cleaned not in resolved_tags:
+                    resolved_tags.append(cleaned)
+
+            for tn in resolved_tags:
+                prev = uconn.execute("SELECT status FROM plot_tags WHERE name = ?", (tn,)).fetchone()
+                prev_status = str(prev["status"]) if prev else ""
                 uconn.execute(
                     "INSERT OR IGNORE INTO plot_tags(name, status, hit_count, created_at) "
                     "VALUES(?, 'candidate', 0, ?)",
@@ -633,17 +732,180 @@ class SubtitlePlotService:
                         (canonical_key, tn, now),
                     )
                     cnt = int(
-                        uconn.execute("SELECT COUNT(*) FROM media_plot_tags WHERE tag_name = ?", (tn,)).fetchone()[0]
+                        uconn.execute(
+                            "SELECT COUNT(DISTINCT canonical_key) FROM media_plot_tags WHERE tag_name = ?",
+                            (tn,),
+                        ).fetchone()[0]
                     )
                 else:
                     row = uconn.execute("SELECT hit_count FROM plot_tags WHERE name = ?", (tn,)).fetchone()
                     cnt = int(row["hit_count"]) + 1 if row else 1
+                next_status = "seed" if prev_status == "seed" else ("promoted" if cnt >= 2 else "candidate")
                 uconn.execute(
-                    "UPDATE plot_tags SET hit_count = ?, "
-                    "status = CASE WHEN status = 'seed' THEN 'seed' WHEN ? >= 3 THEN 'promoted' ELSE 'candidate' END "
-                    "WHERE name = ?",
-                    (cnt, cnt, tn),
+                    "UPDATE plot_tags SET hit_count = ?, status = ? WHERE name = ?",
+                    (cnt, next_status, tn),
                 )
+                if prev_status != "promoted" and next_status == "promoted":
+                    newly_promoted.append(tn)
+
+        self._plot_tags_summary_cache = None
+        if newly_promoted:
+            # Zero-AI retro-match newly promoted tags across all already-split films immediately (<1s, 0 LLM tokens)
+            try:
+                self.backfill_plot_tags_zero_ai(tag_names=newly_promoted)
+            except Exception:
+                pass
+        return newly_promoted
+
+    def add_custom_plot_tag(self, name: str, aliases: list[str] | None = None) -> dict[str, Any]:
+        """Add or promote a plot tag with optional synonym aliases, then zero-AI match all existing split films."""
+        tn = self._clean_plot_tag_name(name)
+        if not tn:
+            raise ValueError("剧情标签名称长度需为 2–16 个字")
+        now = utc_now_iso()
+        clean_aliases = [
+            a for a in (self._clean_plot_tag_name(x) for x in (aliases or [])) if a and a.lower() != tn.lower()
+        ]
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO plot_tags(name, status, hit_count, created_at) VALUES(?, 'promoted', 0, ?) "
+                "ON CONFLICT(name) DO UPDATE SET status = CASE WHEN status='seed' THEN 'seed' ELSE 'promoted' END",
+                (tn, now),
+            )
+            for al in clean_aliases:
+                uconn.execute(
+                    "INSERT INTO plot_tag_aliases(alias, target, created_at) VALUES(?, ?, ?) "
+                    "ON CONFLICT(alias) DO UPDATE SET target = excluded.target",
+                    (al, tn, now),
+                )
+        self._plot_tags_summary_cache = None
+        bf = self.backfill_plot_tags_zero_ai(tag_names=[tn])
+        return {"ok": True, "tag": tn, "aliases": clean_aliases, **bf}
+
+    def backfill_plot_tags_zero_ai(self, *, tag_names: list[str] | None = None) -> dict[str, Any]:
+        """Zero-LLM-token retro-matcher: binds newly added/promoted plot tags onto ALL already-split films
+        by scanning existing media_chapters (`chapters_json` + `summary`) and catalog metadata in <1s.
+        """
+        t0 = time.monotonic()
+        now = utc_now_iso()
+        with self.db.user_db() as uconn:
+            # Promote any candidate with >= 2 real hits first
+            uconn.execute("UPDATE plot_tags SET status='promoted' WHERE status='candidate' AND hit_count >= 2")
+            if tag_names:
+                want = [self._clean_plot_tag_name(t) for t in tag_names if self._clean_plot_tag_name(t)]
+                if not want:
+                    return {"ok": True, "tags_scanned": 0, "films_scanned": 0, "new_bindings": 0, "elapsed_ms": 0}
+                target_tags = want
+            else:
+                target_tags = [
+                    str(r["name"])
+                    for r in uconn.execute(
+                        "SELECT name FROM plot_tags WHERE status IN ('seed', 'promoted') ORDER BY hit_count DESC"
+                    ).fetchall()
+                ]
+            aliases_by_tag: dict[str, list[str]] = {}
+            for r in uconn.execute("SELECT alias, target FROM plot_tag_aliases").fetchall():
+                aliases_by_tag.setdefault(str(r["target"]), []).append(str(r["alias"]))
+
+            chap_rows = uconn.execute(
+                "SELECT canonical_key, summary, chapters_json FROM media_chapters WHERE status = 'ok'"
+            ).fetchall()
+
+        # Restrict strictly to real catalog_items (never bind LEGACY-ID ghosts)
+        with self.db.catalog_db() as cconn:
+            real_catalog = {
+                str(r["canonical_key"]): f"{r['title'] or ''} {r['plot'] or ''} {r['tags_json'] or ''}".lower()
+                for r in cconn.execute("SELECT canonical_key, title, plot, tags_json FROM catalog_items").fetchall()
+            }
+
+        # Precompile search terms per tag
+        tag_terms: list[tuple[str, list[str], list[list[str]]]] = []
+        for tn in target_tags:
+            all_t = list(dict.fromkeys([tn.lower(), *(a.lower() for a in aliases_by_tag.get(tn, []))]))
+            # 2-char bigram sets for 4+ char tropes
+            bigrams = [
+                [t[i : i + 2] for i in range(0, len(t) - 1, 2) if len(t[i : i + 2]) == 2]
+                for t in all_t
+                if len(t) >= 4
+            ]
+            tag_terms.append((tn, all_t, [bg for bg in bigrams if len(bg) >= 2]))
+
+        new_pairs: list[tuple[str, str, float, str]] = []
+        films_scanned = 0
+        for r in chap_rows:
+            ck = str(r["canonical_key"])
+            if ck not in real_catalog:
+                continue
+            films_scanned += 1
+            summary_low = str(r["summary"] or "").lower()
+            cat_low = real_catalog[ck]
+            try:
+                chs = json.loads(r["chapters_json"] or "[]")
+            except Exception:
+                chs = []
+            # Build compact searchable text from structured chapters (already paid LLM once!)
+            title_blob = " ".join(str(ch.get("title") or "") for ch in chs).lower()
+            body_blob = " ".join(
+                f"{ch.get('title', '')} {ch.get('detail', '')} {ch.get('summary', '')} {ch.get('quote_text', '')}"
+                for ch in chs
+            ).lower()
+            full_blob = f"{summary_low} {body_blob}"
+            for tn, terms, bigram_sets in tag_terms:
+                matched = False
+                conf = 0.0
+                for term in terms:
+                    if term in title_blob or term in summary_low:
+                        matched = True
+                        conf = 0.95
+                        break
+                    if term in body_blob:
+                        matched = True
+                        conf = 0.85
+                        break
+                    if len(term) >= 3 and term in cat_low:
+                        matched = True
+                        conf = 0.78
+                        break
+                if not matched and bigram_sets:
+                    for bg in bigram_sets:
+                        if all(g in full_blob for g in bg):
+                            matched = True
+                            conf = 0.75
+                            break
+                if matched:
+                    new_pairs.append((ck, tn, conf, now))
+
+        inserted = 0
+        with self.db.user_db() as uconn:
+            for i in range(0, len(new_pairs), 1000):
+                chunk = new_pairs[i : i + 1000]
+                cur = uconn.executemany(
+                    "INSERT OR IGNORE INTO media_plot_tags(canonical_key, tag_name, confidence, created_at) VALUES(?,?,?,?)",
+                    chunk,
+                )
+                inserted += max(0, int(cur.rowcount or 0))
+            # Refresh hit_count for touched tags
+            if target_tags:
+                ph = ",".join("?" * len(target_tags))
+                cnts = dict(
+                    uconn.execute(
+                        f"SELECT tag_name, COUNT(DISTINCT canonical_key) FROM media_plot_tags "
+                        f"WHERE tag_name IN ({ph}) GROUP BY tag_name",
+                        tuple(target_tags),
+                    ).fetchall()
+                )
+                for tn in target_tags:
+                    uconn.execute("UPDATE plot_tags SET hit_count = ? WHERE name = ?", (int(cnts.get(tn, 0)), tn))
+        self._plot_tags_summary_cache = None
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+        return {
+            "ok": True,
+            "tags_scanned": len(target_tags),
+            "films_scanned": films_scanned,
+            "new_bindings": inserted,
+            "elapsed_ms": elapsed_ms,
+            "summary": f"零 AI 消耗扫描 {films_scanned} 部已拆解影片、核对 {len(target_tags)} 个剧情标签，新增归属 {inserted} 条（耗时 {elapsed_ms}ms）",
+        }
 
     def discover_subtitles(self, canonical_key: str, *, include_cloud: bool = False) -> list[dict[str, Any]]:
         """Non-recursive 3-tier discovery: (1) local sidecar (os.scandir, skips cloud mounts unless manual), (2) AVera cached."""
@@ -1293,10 +1555,11 @@ class SubtitlePlotService:
             # Invalidate stale story scripts when chapters are re-analyzed so novel chapters stay aligned
             if force:
                 uconn.execute("DELETE FROM story_scripts WHERE canonical_key = ?", (canonical_key,))
-        # Persist controlled plot tags & auto-promote candidates hitting >= 3 films
+        # Persist controlled plot tags via alias normalization & auto-promote at >= 2 films (with zero-AI backfill)
         self._record_plot_tags(
             list(parsed_data.get("ai_tags") or []) + list(parsed_data.get("candidate_tags") or []),
             canonical_key=canonical_key,
+            replace_existing=bool(force),
         )
         with self._plot_tags_lock:
             self._plot_tags_summary_cache = None
@@ -3109,120 +3372,112 @@ class SubtitlePlotService:
     # P0-9: Cross-Film Plot-Tag Scenes, Analyzed Chapters Wall & Batch Backfill
     # ==================================================================
 
-    def list_plot_tags_summary(self, *, limit: int = 80, sign_fn: Any = None) -> dict[str, Any]:
+    def list_plot_tags_summary(
+        self,
+        *,
+        limit: int = 80,
+        offset: int = 0,
+        q: str = "",
+        include_candidates: bool = False,
+        sign_fn: Any = None,
+    ) -> dict[str, Any]:
         with self._plot_tags_lock:
             cached = self._plot_tags_summary_cache
             if not cached or time.monotonic() >= cached[0]:
+                # Load real catalog_items art map once so LEGACY-ID ghosts are NEVER counted or sampled!
+                with self.db.catalog_db() as cconn:
+                    art_by_ck: dict[str, tuple[int, bool, bool]] = {
+                        str(cr["canonical_key"]): (
+                            int(cr["id"]),
+                            bool(cr["fanart_path"]),
+                            bool(cr["poster_path"]),
+                        )
+                        for cr in cconn.execute(
+                            "SELECT id, canonical_key, fanart_path, poster_path FROM catalog_items"
+                        )
+                    }
                 with self.db.user_db() as uconn:
-                    rows = uconn.execute(
-                        "SELECT m.tag_name, m.film_cnt, m.scene_cnt, p.status, p.hit_count FROM "
-                        "(SELECT tag_name, COUNT(DISTINCT canonical_key) AS film_cnt, COUNT(*) AS scene_cnt "
-                        "FROM media_plot_tags GROUP BY tag_name) m LEFT JOIN plot_tags p ON p.name=m.tag_name"
-                    ).fetchall()
-                    summary = [
-                        {"tag": r["tag_name"], "status": r["status"] or "seed", "film_count": r["film_cnt"],
-                         "scene_count": max(r["hit_count"] or 0, r["scene_cnt"])}
-                        for r in rows if str(r["tag_name"] or "").strip()
-                    ]
-                    if not rows:
-                        statuses = dict(uconn.execute("SELECT name, status FROM plot_tags"))
-                        counts: dict[str, int] = {}
-                        films: dict[str, set[str]] = {}
-                        for ck, blob in uconn.execute("SELECT canonical_key, chapters_json FROM media_chapters WHERE status='ok'"):
-                            for chapter in json.loads(blob or "[]"):
-                                for tag in chapter.get("tags") or []:
-                                    tag = str(tag).strip()
-                                    if tag:
-                                        counts[tag] = counts.get(tag, 0) + 1
-                                        films.setdefault(tag, set()).add(ck)
-                        summary = [{"tag": t, "status": statuses.get(t, "seed"), "scene_count": n,
-                                    "film_count": len(films[t])} for t, n in counts.items()]
-                summary.sort(key=lambda x: (-x["scene_count"], x["tag"]))
+                    tag_status = {
+                        str(r["name"]): str(r["status"] or "seed")
+                        for r in uconn.execute("SELECT name, status FROM plot_tags").fetchall()
+                    }
+                    # Aggregate ONLY real catalog canonical_keys & collect art-bearing sample cks for EVERY tag
+                    tag_films: dict[str, set[str]] = {}
+                    tag_art_cks: dict[str, list[str]] = {}
+                    for r in uconn.execute("SELECT tag_name, canonical_key FROM media_plot_tags"):
+                        tn = str(r["tag_name"] or "").strip()
+                        ck = str(r["canonical_key"] or "").strip()
+                        if not tn or ck not in art_by_ck:
+                            continue
+                        tag_films.setdefault(tn, set()).add(ck)
+                        _iid, has_fan, has_pos = art_by_ck[ck]
+                        if has_fan or has_pos:
+                            lst = tag_art_cks.setdefault(tn, [])
+                            if len(lst) < 12 and ck not in lst:
+                                lst.append(ck)
 
-                # Enrich top 60 plot tags with real sample canonical_keys & hook_quotes (batched, zero N+1!)
-                top_tags = [str(x["tag"]) for x in summary[:60]]
-                tag_cks: dict[str, list[str]] = {}
-                quote_by_tag: dict[str, str] = {}
-                if top_tags:
-                    with self.db.user_db() as uconn:
-                        ph = ",".join("?" * len(top_tags))
-                        for r in uconn.execute(
-                            f"SELECT tag_name, canonical_key FROM media_plot_tags WHERE tag_name IN ({ph})",
-                            tuple(top_tags),
-                        ):
-                            tn = str(r["tag_name"])
-                            lst = tag_cks.setdefault(tn, [])
-                            ck_s = str(r["canonical_key"])
-                            if len(lst) < 8 and ck_s not in lst:
-                                lst.append(ck_s)
-                        # Sample hook quotes from up to 4 representative films per top 24 tags (deduplicated, >=6 chars)
-                        sample_cks = list({ck_s for tn in top_tags[:24] for ck_s in (tag_cks.get(tn) or [])[:4]})
-                        if sample_cks:
-                            ph2 = ",".join("?" * len(sample_cks))
-                            ch_by_ck = {
-                                str(r["canonical_key"]): str(r["chapters_json"] or "[]")
-                                for r in uconn.execute(
-                                    f"SELECT canonical_key, chapters_json FROM media_chapters WHERE canonical_key IN ({ph2}) AND status='ok'",
-                                    tuple(sample_cks),
-                                )
-                            }
-                            used_quotes: set[str] = set()
-                            for tn in top_tags[:24]:
-                                tlow = tn.lower()
-                                best_q = ""
-                                best_score = -1
-                                for ck_s in (tag_cks.get(tn) or [])[:4]:
-                                    blob = ch_by_ck.get(ck_s)
-                                    if not blob:
-                                        continue
-                                    try:
-                                        for ch in json.loads(blob):
-                                            ctags = {str(t).lower() for t in (ch.get("tags") or [])}
-                                            qtxt = str(ch.get("quote_text") or "").strip()
-                                            if len(qtxt) < 6 or qtxt[:48] in used_quotes:
-                                                continue
-                                            sc = 0
-                                            if tlow in ctags:
-                                                sc += 10
-                                            if 8 <= len(qtxt) <= 34:
-                                                sc += 4
-                                            elif len(qtxt) >= 6:
-                                                sc += 1
-                                            if sc > best_score:
-                                                best_score = sc
-                                                best_q = qtxt[:48]
-                                                if sc >= 14:
-                                                    break
-                                    except Exception:
-                                        continue
-                                    if best_score >= 14:
-                                        break
-                                if best_q:
-                                    quote_by_tag[tn] = best_q
-                                    used_quotes.add(best_q)
-                # Resolve catalog_items id/fanart/poster for sample cks once
-                all_scks = list({ck for cks in tag_cks.values() for ck in cks})
-                art_by_ck: dict[str, tuple[int, bool, bool]] = {}
-                if all_scks:
-                    with self.db.catalog_db() as cconn:
-                        for start in range(0, len(all_scks), 500):
-                            batch = all_scks[start:start + 500]
-                            ph = ",".join("?" * len(batch))
-                            for cr in cconn.execute(
-                                f"SELECT id, canonical_key, fanart_path, poster_path FROM catalog_items "
-                                f"WHERE canonical_key IN ({ph}) AND (fanart_path != '' OR poster_path != '')",
-                                tuple(batch),
+                    summary: list[dict[str, Any]] = []
+                    for tn, fset in tag_films.items():
+                        st = tag_status.get(tn, "promoted")
+                        if st == "candidate" and len(fset) >= 2:
+                            st = "promoted"
+                        summary.append({
+                            "tag": tn,
+                            "status": st,
+                            "film_count": len(fset),
+                            "scene_count": len(fset),
+                        })
+                    summary.sort(key=lambda x: (-x["film_count"], x["tag"]))
+
+                    # Sample hook quotes for top 40 active tags
+                    top_for_quotes = [
+                        str(x["tag"]) for x in summary if x["status"] in ("seed", "promoted")
+                    ][:40]
+                    quote_by_tag: dict[str, str] = {}
+                    sample_cks = list({ck_s for tn in top_for_quotes for ck_s in (tag_art_cks.get(tn) or [])[:3]})
+                    if sample_cks:
+                        ch_by_ck: dict[str, str] = {}
+                        for start in range(0, len(sample_cks), 500):
+                            chunk = sample_cks[start : start + 500]
+                            ph2 = ",".join("?" * len(chunk))
+                            for r in uconn.execute(
+                                f"SELECT canonical_key, chapters_json FROM media_chapters WHERE canonical_key IN ({ph2}) AND status='ok'",
+                                tuple(chunk),
                             ):
-                                art_by_ck[str(cr["canonical_key"])] = (
-                                    int(cr["id"]),
-                                    bool(cr["fanart_path"]),
-                                    bool(cr["poster_path"]),
-                                )
+                                ch_by_ck[str(r["canonical_key"])] = str(r["chapters_json"] or "[]")
+                        used_quotes: set[str] = set()
+                        for tn in top_for_quotes:
+                            tlow = tn.lower()
+                            best_q = ""
+                            best_score = -1
+                            for ck_s in (tag_art_cks.get(tn) or [])[:3]:
+                                blob = ch_by_ck.get(ck_s)
+                                if not blob:
+                                    continue
+                                try:
+                                    for ch in json.loads(blob):
+                                        ctags = {str(t).lower() for t in (ch.get("tags") or [])}
+                                        qtxt = str(ch.get("quote_text") or "").strip()
+                                        if len(qtxt) < 6 or qtxt[:48] in used_quotes:
+                                            continue
+                                        sc = 10 if tlow in ctags else 0
+                                        sc += 4 if 8 <= len(qtxt) <= 34 else 1
+                                        if sc > best_score:
+                                            best_score, best_q = sc, qtxt[:48]
+                                            if sc >= 14:
+                                                break
+                                except Exception:
+                                    continue
+                                if best_score >= 14:
+                                    break
+                            if best_q:
+                                quote_by_tag[tn] = best_q
+                                used_quotes.add(best_q)
+
                 used_art_ids: set[int] = set()
                 for item in summary:
                     tn = str(item["tag"])
-                    cands = [art_by_ck[ck] for ck in tag_cks.get(tn, []) if ck in art_by_ck]
-                    # Prefer landscape fanart & distinct film not yet used by an earlier top tag
+                    cands = [art_by_ck[ck] for ck in tag_art_cks.get(tn, []) if ck in art_by_ck]
                     cands.sort(key=lambda x: (1 if x[0] in used_art_ids else 0, 0 if x[1] else 1))
                     picked = cands[:3]
                     if picked:
@@ -3231,8 +3486,19 @@ class SubtitlePlotService:
                     item["hook_quote"] = quote_by_tag.get(tn, "")
 
                 cached = self._plot_tags_summary_cache = (time.monotonic() + 120, summary)
+
+            ql = (q or "").strip().lower()
+            filtered = [
+                raw_item
+                for raw_item in cached[1]
+                if (include_candidates or raw_item.get("status") in ("seed", "promoted"))
+                and (not ql or ql in str(raw_item.get("tag") or "").lower())
+            ]
+            total = len(filtered)
+            off = max(0, int(offset or 0))
+            lim = max(1, min(500, int(limit or 80)))
             items = []
-            for raw_item in cached[1][:max(1, min(200, int(limit or 80)))]:
+            for raw_item in filtered[off : off + lim]:
                 d = {k: v for k, v in raw_item.items() if k != "_art_ids"}
                 covers: list[str] = []
                 if callable(sign_fn):
@@ -3244,74 +3510,209 @@ class SubtitlePlotService:
                 d["covers"] = covers
                 d["cover"] = covers[0] if covers else ""
                 items.append(d)
-        return {"ok": True, "items": items, "total": len(items)}
+        return {
+            "ok": True,
+            "items": items,
+            "total": total,
+            "offset": off,
+            "limit": lim,
+            "has_more": (off + len(items)) < total,
+        }
 
     def list_plot_tag_scenes(
         self,
         tag: str,
         *,
         limit: int = 40,
+        offset: int = 0,
         sign_fn: Any = None,
     ) -> dict[str, Any]:
-        """Return second-level jumpable scenes across films matching a plot tag (P0-9)."""
-        want = (tag or "").strip().lower()
+        """Return PlotTagMediaResp (`tag` object, best jumpable `scenes`, and deduplicated real film `items`)."""
+        from server.domains.discovery import stable_facet_id
+        from server.providers.base import compute_marks
+
+        want_raw = (tag or "").strip()
+        want = want_raw.lower()
+        tag_obj = {
+            "id": stable_facet_id("plot_tag", want_raw),
+            "name": want_raw,
+            "tag": want_raw,
+            "count": 0,
+        }
         if not want:
-            return {"ok": True, "tag": tag, "items": [], "total": 0}
+            return {"ok": True, "tag": tag_obj, "scenes": [], "items": [], "total": 0}
+
         with self.db.user_db() as uconn:
-            rows = uconn.execute(
-                "SELECT canonical_key, chapters_json, updated_at FROM media_chapters "
-                "WHERE status = 'ok' ORDER BY updated_at DESC"
-            ).fetchall()
-            mpt_by_ck: dict[str, set[str]] = {}
-            for mr in uconn.execute("SELECT canonical_key, tag_name FROM media_plot_tags").fetchall():
-                mpt_by_ck.setdefault(str(mr["canonical_key"]), set()).add(str(mr["tag_name"]).lower())
-        matched_raw: list[tuple[str, dict[str, Any]]] = []
-        cks: set[str] = set()
-        for r in rows:
-            ck = str(r["canonical_key"])
-            film_tags = mpt_by_ck.get(ck, set())
-            chapters = json.loads(r["chapters_json"] or "[]")
-            for ch in chapters:
-                ch_tags = {str(t).lower() for t in (ch.get("tags") or [])}
-                hay = f"{ch.get('title','')} {ch.get('summary','')} {ch.get('quote_text','')}".lower()
-                if want in ch_tags or want in film_tags or want in hay:
-                    matched_raw.append((ck, ch))
-                    cks.add(ck)
-                    if len(matched_raw) >= max(1, min(100, int(limit or 40))):
-                        break
-            if len(matched_raw) >= max(1, min(100, int(limit or 40))):
-                break
+            aliases = [
+                str(r["alias"])
+                for r in uconn.execute(
+                    "SELECT alias FROM plot_tag_aliases WHERE lower(target) = ?",
+                    (want,),
+                ).fetchall()
+            ]
+            tagged_cks = [
+                str(r["canonical_key"])
+                for r in uconn.execute(
+                    "SELECT DISTINCT canonical_key FROM media_plot_tags WHERE lower(tag_name) = ? ORDER BY created_at DESC",
+                    (want,),
+                ).fetchall()
+            ]
+            ch_by_ck: dict[str, list[dict[str, Any]]] = {}
+            if tagged_cks:
+                for start in range(0, len(tagged_cks), 500):
+                    chunk = tagged_cks[start : start + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for r in uconn.execute(
+                        f"SELECT canonical_key, chapters_json FROM media_chapters WHERE canonical_key IN ({ph}) AND status = 'ok'",
+                        tuple(chunk),
+                    ):
+                        try:
+                            ch_by_ck[str(r["canonical_key"])] = json.loads(r["chapters_json"] or "[]")
+                        except Exception:
+                            ch_by_ck[str(r["canonical_key"])] = []
+            else:
+                # Fallback scan chapters if media_plot_tags has no binding yet
+                for r in uconn.execute(
+                    "SELECT canonical_key, chapters_json FROM media_chapters WHERE status = 'ok' ORDER BY updated_at DESC LIMIT 800"
+                ):
+                    ck = str(r["canonical_key"])
+                    try:
+                        chs = json.loads(r["chapters_json"] or "[]")
+                    except Exception:
+                        continue
+                    if any(self._score_chapter_for_tag(ch, want_raw, aliases) >= 4.0 for ch in chs):
+                        tagged_cks.append(ck)
+                        ch_by_ck[ck] = chs
+
+        if not tagged_cks:
+            return {"ok": True, "tag": tag_obj, "scenes": [], "items": [], "total": 0}
+
+        # Resolve ONLY real catalog_items (strictly drop LEGACY-ID-* ghosts!)
         meta_map: dict[str, dict[str, Any]] = {}
-        if cks:
-            with self.db.catalog_db() as cconn:
-                ph = ",".join("?" * len(cks))
-                for cr in cconn.execute(
-                    f"SELECT id, canonical_key, number, title, actors_json, poster_path FROM catalog_items WHERE canonical_key IN ({ph})",
-                    tuple(cks),
-                ).fetchall():
+        marks_by_id: dict[int, list[str]] = {}
+        with self.db.catalog_db() as cconn:
+            for start in range(0, len(tagged_cks), 500):
+                chunk = tagged_cks[start : start + 500]
+                ph = ",".join("?" * len(chunk))
+                rows = cconn.execute(
+                    f"SELECT id, canonical_key, number, title, actors_json, tags_json, studio, release_date, "
+                    f"runtime_sec, scores_json, poster_path, fanart_path, updated_at "
+                    f"FROM catalog_items WHERE canonical_key IN ({ph})",
+                    tuple(chunk),
+                ).fetchall()
+                ids = [int(cr["id"]) for cr in rows]
+                for cr in rows:
                     meta_map[str(cr["canonical_key"])] = dict(cr)
-        scenes = []
-        for ck, ch in matched_raw:
-            m = meta_map.get(ck) or {}
-            iid = int(m.get("id") or 0)
-            s_ms = int(ch.get("quote_ms") or ch.get("start_ms") or 0)
-            e_ms = int(ch.get("end_ms") or (s_ms + 30000))
-            thumb = sign_fn(iid).get("thumb_md", "") if (callable(sign_fn) and iid and m.get("poster_path")) else ""
-            scenes.append({
+                if ids:
+                    ph_i = ",".join("?" * len(ids))
+                    by_tags: dict[int, set[str]] = {}
+                    by_sub: dict[int, bool] = {}
+                    for sr in cconn.execute(
+                        f"SELECT item_id, version_tags_json, has_external_sub FROM catalog_sources WHERE item_id IN ({ph_i})",
+                        tuple(ids),
+                    ):
+                        sid = int(sr["item_id"])
+                        by_tags.setdefault(sid, set()).update(json.loads(sr["version_tags_json"] or "[]"))
+                        if sr["has_external_sub"]:
+                            by_sub[sid] = True
+                    for iid in ids:
+                        marks_by_id[iid] = compute_marks(by_tags.get(iid, set()), has_external_sub=by_sub.get(iid, False))
+
+        valid_cks = [ck for ck in tagged_cks if ck in meta_map]
+        # Prefer items with cover artwork first
+        valid_cks.sort(
+            key=lambda ck: (
+                0 if (meta_map[ck].get("poster_path") or meta_map[ck].get("fanart_path")) else 1,
+                str(meta_map[ck].get("updated_at") or ""),
+            ),
+            reverse=False,
+        )
+        total_films = len(valid_cks)
+        tag_obj["count"] = total_films
+        off = max(0, int(offset or 0))
+        lim = max(1, min(100, int(limit or 40)))
+        page_cks = valid_cks[off : off + lim]
+
+        from server.media.live_portrait import get_live_cover_path
+
+        items: list[dict[str, Any]] = []
+        scenes: list[dict[str, Any]] = []
+        for ck in page_cks:
+            m = meta_map[ck]
+            iid = int(m["id"])
+            urls = sign_fn(iid) if callable(sign_fn) else {}
+            poster_u = urls.get("thumb_md", "") if m.get("poster_path") else (urls.get("thumb_orig", "") if m.get("fanart_path") else "")
+            fanart_u = urls.get("thumb_orig", "") if m.get("fanart_path") else poster_u
+            scores = json.loads(m.get("scores_json") or "{}")
+            score = 0.0
+            for sk in ("javdb", "r18dev", "javbus", "emby", "nfo", "avg"):
+                try:
+                    val = float(scores.get(sk) or 0)
+                    if val:
+                        score = round(val, 2)
+                        break
+                except (TypeError, ValueError):
+                    pass
+            card: dict[str, Any] = {
                 "id": iid,
                 "canonical_key": ck,
                 "number": str(m.get("number") or ck),
                 "title": str(m.get("title") or ""),
-                "actors": json.loads(m.get("actors_json") or "[]")[:3],
-                "chapter_title": str(ch.get("title") or ""),
-                "kind": str(ch.get("kind") or "plot"),
-                "quote_text": str(ch.get("quote_text") or ch.get("summary") or ""),
-                "start_ms": s_ms,
-                "end_ms": e_ms,
-                "start_sec": int(round(s_ms / 1000.0)),
-                "thumb": thumb,
-            })
-        return {"ok": True, "tag": tag, "items": scenes, "total": len(scenes)}
+                "actors": json.loads(m.get("actors_json") or "[]")[:6],
+                "tags": json.loads(m.get("tags_json") or "[]")[:8],
+                "studio": str(m.get("studio") or ""),
+                "release": str(m.get("release_date") or ""),
+                "runtime": int(m.get("runtime_sec") or 0),
+                "score": score,
+                "poster": poster_u,
+                "fanart": fanart_u,
+                "marks": marks_by_id.get(iid, []),
+            }
+            lc_p = get_live_cover_path(self.subtitles_dir.parent, iid, wide=False)
+            pub_fn = getattr(self, "image_url_fn", None)
+            if lc_p and callable(pub_fn):
+                card["live_cover"] = pub_fn(
+                    f"/api/user/items/{iid}/live-cover?v={int(lc_p.stat().st_mtime)}"
+                )
+            items.append(card)
+
+            # Pick top 1 best-scoring jumpable scene for this film
+            chs = ch_by_ck.get(ck) or []
+            if chs and len(scenes) < 24:
+                scored_chs = [
+                    (self._score_chapter_for_tag(ch, want_raw, aliases), idx, ch)
+                    for idx, ch in enumerate(chs)
+                ]
+                scored_chs.sort(key=lambda x: x[0], reverse=True)
+                best_sc, best_idx, best_ch = scored_chs[0]
+                if best_sc > 0 or len(scenes) < 12:
+                    s_ms = int(best_ch.get("quote_ms") or best_ch.get("start_ms") or 0)
+                    e_ms = int(best_ch.get("end_ms") or (s_ms + 30000))
+                    scenes.append({
+                        "metadata_id": iid,
+                        "id": iid,
+                        "canonical_key": ck,
+                        "number": card["number"],
+                        "title": card["title"],
+                        "poster": poster_u,
+                        "fanart": fanart_u,
+                        "thumb": fanart_u or poster_u,
+                        "chapter_idx": int(best_ch.get("idx") or (best_idx + 1)),
+                        "chapter_title": str(best_ch.get("title") or ""),
+                        "kind": str(best_ch.get("kind") or "plot"),
+                        "quote_text": str(best_ch.get("quote_text") or best_ch.get("detail") or best_ch.get("summary") or ""),
+                        "start_ms": s_ms,
+                        "end_ms": e_ms,
+                        "start_sec": int(round(s_ms / 1000.0)),
+                    })
+
+        return {
+            "ok": True,
+            "tag": tag_obj,
+            "scenes": scenes,
+            "items": items,
+            "total": total_films,
+        }
 
     def list_chapter_items(self, **kwargs: Any) -> dict[str, Any]:
         return self.list_analyzed_films(**kwargs)
@@ -3405,43 +3806,141 @@ class SubtitlePlotService:
             })
         return {"ok": True, "items": items, "total": total, "type_counts": counts, "limit": lim, "offset": off}
 
+    def get_chapters_policy(self) -> dict[str, Any]:
+        default = {"warm_mode": "on_demand", "offpeak_only": False}
+        try:
+            with self.db.user_db() as uconn:
+                row = uconn.execute("SELECT value_json FROM app_settings WHERE key = 'chapters_backfill_policy'").fetchone()
+                if row and row["value_json"]:
+                    parsed = json.loads(row["value_json"])
+                    if isinstance(parsed, dict):
+                        wm = str(parsed.get("warm_mode") or "on_demand")
+                        if wm not in ("on_demand", "new_only", "backfill"):
+                            wm = "on_demand"
+                        return {"warm_mode": wm, "offpeak_only": bool(parsed.get("offpeak_only", False))}
+        except Exception:
+            pass
+        return default
+
+    def save_chapters_policy(self, *, warm_mode: str | None = None, offpeak_only: bool | None = None) -> dict[str, Any]:
+        cur = self.get_chapters_policy()
+        if warm_mode is not None and warm_mode in ("on_demand", "new_only", "backfill"):
+            cur["warm_mode"] = warm_mode
+        if offpeak_only is not None:
+            cur["offpeak_only"] = bool(offpeak_only)
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT INTO app_settings(key, value_json, updated_at) VALUES('chapters_backfill_policy', ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                (json.dumps(cur, ensure_ascii=False), utc_now_iso()),
+            )
+        return {"ok": True, **cur}
+
+    def estimate_chapters_backfill(self, *, limit: int = 20) -> dict[str, Any]:
+        lim = max(1, min(200, int(limit or 20)))
+        with self.db.user_db() as uconn:
+            done_cks = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status = 'ok'")}
+            active_tags = int(
+                uconn.execute("SELECT COUNT(*) FROM plot_tags WHERE status IN ('seed', 'promoted')").fetchone()[0]
+            )
+            cand_tags = int(
+                uconn.execute("SELECT COUNT(*) FROM plot_tags WHERE status = 'candidate'").fetchone()[0]
+            )
+        with self.db.catalog_db() as cconn:
+            eligible_cks = [
+                str(ck) for ck, ct in cconn.execute("SELECT canonical_key, content_type FROM catalog_items ORDER BY id DESC")
+                if is_auto_plot_split_eligible(ct)
+            ]
+        eligible_set = set(eligible_cks)
+        done_eligible = len(eligible_set & done_cks)
+        pending_total = max(0, len(eligible_cks) - done_eligible)
+        batch_count = min(lim, pending_total)
+        # Typical chapter split consumes ~1,600 tokens (~¥0.002 on DeepSeek/Gemini Flash)
+        est_tokens = batch_count * 1600
+        est_cny = round(batch_count * 0.002, 3)
+        return {
+            "ok": True,
+            "eligible_total": len(eligible_cks),
+            "done_total": done_eligible,
+            "pending_total": pending_total,
+            "batch_count": batch_count,
+            "est_tokens": est_tokens,
+            "est_cny": est_cny,
+            "active_plot_tags": active_tags,
+            "candidate_plot_tags": cand_tags,
+            "policy": self.get_chapters_policy(),
+        }
+
     def start_chapters_backfill(self, *, limit: int = 20, force: bool = False) -> dict[str, Any]:
-        """Background batch chapter analysis with cancel switch & live progress (P0-9)."""
+        """Background batch chapter analysis with cancel switch, rolling log & live progress."""
         if getattr(self, "_chap_bf_running", False):
             return {"ok": True, "already_running": True, **self.get_chapters_backfill_status()}
         self._chap_bf_stop = threading.Event()
         self._chap_bf_running = True
-        self._chap_bf_state: dict[str, Any] = {"running": True, "total": 0, "done": 0, "ok_count": 0, "skipped": 0, "errors": 0, "last_error": ""}
+        self._chap_bf_state: dict[str, Any] = {
+            "running": True,
+            "total": 0,
+            "done": 0,
+            "ok_count": 0,
+            "skipped": 0,
+            "errors": 0,
+            "current_number": "",
+            "current_stage": "准备待拆列表",
+            "last_error": "",
+            "recent_log": [],
+            "started_at": utc_now_iso(),
+        }
         lim = max(1, min(200, int(limit or 20)))
 
         with self.db.user_db() as uconn:
             done_cks = set() if force else {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status = 'ok'")}
         with self.db.catalog_db() as cconn:
-            all_cks = [
-                ck for ck, ct in cconn.execute("SELECT canonical_key, content_type FROM catalog_items ORDER BY id DESC")
+            all_rows = [
+                (str(ck), str(num or ck))
+                for ck, num, ct in cconn.execute("SELECT canonical_key, number, content_type FROM catalog_items ORDER BY id DESC")
                 if is_auto_plot_split_eligible(ct)
             ]
-        targets = [ck for ck in all_cks if ck not in done_cks][:lim]
+        targets = [(ck, num) for ck, num in all_rows if ck not in done_cks][:lim]
         self._chap_bf_state["total"] = len(targets)
+
+        def _append_log(line: str) -> None:
+            import datetime as _dt
+            ts = _dt.datetime.now().strftime("%H:%M:%S")
+            logs = self._chap_bf_state.setdefault("recent_log", [])
+            logs.append(f"{ts} {line}")
+            if len(logs) > 8:
+                del logs[:-8]
 
         def _run() -> None:
             try:
-                for ck in targets:
+                for ck, num in targets:
                     if self._chap_bf_stop.is_set():
+                        self._chap_bf_state["current_stage"] = "已手动停止"
+                        _append_log("已停止剩余任务")
                         break
+                    self._chap_bf_state["current_number"] = num
+                    self._chap_bf_state["current_stage"] = "读取字幕并拆解章节"
                     try:
                         res = self.analyze_chapters(ck, force=force)
                         if res.get("ok") and res.get("status") == "ok":
                             self._chap_bf_state["ok_count"] += 1
+                            chap_n = len(res.get("chapters") or [])
+                            _append_log(f"{num} · 拆解完成（{chap_n} 个章节）")
                         else:
                             self._chap_bf_state["skipped"] += 1
+                            reason = str(res.get("reason") or res.get("message") or "暂无可用字幕")[:32]
+                            _append_log(f"{num} · 跳过（{reason}）")
                     except Exception as exc:
                         self._chap_bf_state["errors"] += 1
-                        self._chap_bf_state["last_error"] = str(exc)
+                        self._chap_bf_state["last_error"] = str(exc)[:160]
+                        _append_log(f"{num} · 失败（{str(exc)[:40]}）")
                     self._chap_bf_state["done"] += 1
+                if not self._chap_bf_stop.is_set():
+                    self._chap_bf_state["current_stage"] = "本批完成"
             finally:
                 self._chap_bf_running = False
                 self._chap_bf_state["running"] = False
+                self._chap_bf_state["current_number"] = ""
 
         threading.Thread(target=_run, name="avera-chapters-backfill", daemon=True).start()
         return {"ok": True, **self.get_chapters_backfill_status()}
@@ -3454,6 +3953,15 @@ class SubtitlePlotService:
 
     def get_chapters_backfill_status(self) -> dict[str, Any]:
         st = getattr(self, "_chap_bf_state", None) or {
-            "running": False, "total": 0, "done": 0, "ok_count": 0, "skipped": 0, "errors": 0, "last_error": ""
+            "running": False,
+            "total": 0,
+            "done": 0,
+            "ok_count": 0,
+            "skipped": 0,
+            "errors": 0,
+            "current_number": "",
+            "current_stage": "",
+            "last_error": "",
+            "recent_log": [],
         }
-        return {"ok": True, **st}
+        return {"ok": True, **st, "policy": self.get_chapters_policy()}
