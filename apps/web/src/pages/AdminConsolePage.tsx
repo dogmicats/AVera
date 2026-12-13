@@ -51,6 +51,8 @@ import {
   toggleV1LlmPause,
   updateCaretakerJob,
   upsertLlmProfile,
+  type V1LlmConfigPatch,
+  type V1LlmConfigState,
   type V1LlmProfileItem,
 } from '@/api/averaV1';
 import {
@@ -448,10 +450,118 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoCleanup: () => void; 
 /* =========================================================================
  * AI 模型
  * ========================================================================= */
+const taskNames: Record<string, string> = {
+  metadata_translate: '补译', translate_meta: '补译', plot_split: '剧情拆解', story_novel: '视觉小说',
+  smart_search: '智能搜索', translate_subtitle: '字幕翻译', creator_norm: '创作者归一',
+};
+
+const defaultLimits = {
+  daily_backfill_item_limit: 20,
+  daily_backfill_token_limit: 200000,
+  daily_light_token_limit: 100000,
+};
+
+const QuotaBar: React.FC<{ label: string; used: number; limit: number; items?: boolean }> = ({
+  label, used, limit, items = false,
+}) => {
+  const unlimited = items && limit >= 99999;
+  const reached = used >= limit;
+  const percent = reached ? 100 : Math.max(0, used / limit * 100);
+  const amount = unlimited ? '不限' : `${limit.toLocaleString()} ${items ? '部' : 'tok'}`;
+  const valueText = `${used.toLocaleString()} / ${amount}`;
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-medium">{label}</span>
+        {reached && (
+          <span className="rounded-full bg-amber-400/15 px-2 py-0.5 text-[11px] text-amber-200">已达今日上限</span>
+        )}
+        <span className="ml-auto tabular-nums text-[var(--text-dim)]">{valueText}</span>
+      </div>
+      <div role="progressbar" aria-label={label} aria-valuenow={Math.round(percent)} aria-valuetext={valueText}
+        className="h-1.5 rounded-full overflow-hidden bg-white/10">
+        <div className={`h-full rounded-full transition-[width] ${reached ? 'bg-amber-400' : 'bg-gradient-to-r from-[var(--accent)] to-[var(--ink)]'}`}
+          style={{ width: `${percent}%` }} />
+      </div>
+    </div>
+  );
+};
+
+const limitFields = [
+  { key: 'daily_backfill_item_limit', label: '每日后台最多处理部数', presets: [20, 50, 200, 99999] },
+  { key: 'daily_backfill_token_limit', label: '每日后台 Token 上限', presets: [200000, 1000000, 5000000] },
+  { key: 'daily_light_token_limit', label: '每日交互 Token 上限', presets: [100000, 500000, 2000000] },
+] as const;
+
+const LimitEditor: React.FC<{
+  cfg: V1LlmConfigState;
+  saving: boolean;
+  onSave: (patch: V1LlmConfigPatch) => Promise<void>;
+}> = ({ cfg, saving, onSave }) => {
+  const [limits, setLimits] = useState(() => ({
+    daily_backfill_item_limit: String(cfg.daily_backfill_item_limit ?? defaultLimits.daily_backfill_item_limit),
+    daily_backfill_token_limit: String(cfg.daily_backfill_token_limit ?? defaultLimits.daily_backfill_token_limit),
+    daily_light_token_limit: String(cfg.daily_light_token_limit ?? defaultLimits.daily_light_token_limit),
+  }));
+  const [start, setStart] = useState(cfg.window_start_hour ?? 0);
+  const [end, setEnd] = useState(cfg.window_end_hour ?? 0);
+  const [weekdays, setWeekdays] = useState(cfg.window_weekday_all ?? false);
+  const inputClass = 'rounded-xl bg-white/[0.06] border border-[var(--stroke)] px-3 py-2 tabular-nums focus:border-[var(--accent)]';
+  const hours = Array.from({ length: 24 }, (_, h) => (
+    <option key={h} value={h} className="bg-[var(--card)]">{String(h).padStart(2, '0')}:00</option>
+  ));
+  return (
+    <form className="border-t border-[var(--stroke)] pt-4" onSubmit={(event) => {
+      event.preventDefault();
+      if (saving) return;
+      void onSave({
+        daily_backfill_item_limit: Number(limits.daily_backfill_item_limit),
+        daily_backfill_token_limit: Number(limits.daily_backfill_token_limit),
+        daily_light_token_limit: Number(limits.daily_light_token_limit),
+        window_start_hour: start, window_end_hour: end, window_weekday_all: weekdays,
+      });
+    }}>
+      <fieldset className="min-w-0 space-y-4" disabled={saving}>
+        {limitFields.map(({ key, label, presets }) => (
+          <div key={key} className="flex flex-wrap items-center gap-2">
+            <label htmlFor={key} className="w-full sm:w-40 text-[var(--text-dim)]">{label}</label>
+            <input id={key} type="number" required min={0} max={Number.MAX_SAFE_INTEGER} step={1}
+              className={`w-32 ${inputClass}`} value={limits[key]}
+              onChange={(e) => setLimits({ ...limits, [key]: e.target.value })} />
+            {presets.map((value) => (
+              <GlassCapsule key={value} size="sm" active={Number(limits[key]) === value}
+                onClick={() => setLimits({ ...limits, [key]: String(value) })}>
+                {value === 99999 ? '不限(99999)' : key === 'daily_backfill_item_limit' ? `${value} 部` : `${value / 10000} 万`}
+              </GlassCapsule>
+            ))}
+          </div>
+        ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="w-full sm:w-40 text-[var(--text-dim)]">后台运行时段</span>
+          <select aria-label="开始时间" className={inputClass} value={start} onChange={(e) => setStart(Number(e.target.value))}>{hours}</select>
+          至
+          <select aria-label="结束时间" className={inputClass} value={end} onChange={(e) => setEnd(Number(e.target.value))}>{hours}</select>
+          <GlassCapsule size="sm" active={start === end} onClick={() => { setStart(0); setEnd(0); }}>全天允许</GlassCapsule>
+          <span className="text-[var(--text-faint)]">起止相同表示全天允许</span>
+          {start !== end && (
+            <label className="inline-flex items-center gap-1.5">
+              <input type="checkbox" className="accent-[var(--accent)]" checked={weekdays} onChange={(e) => setWeekdays(e.target.checked)} />
+              工作日全天允许
+            </label>
+          )}
+        </div>
+        <div className="flex justify-end">
+          <PrimaryCta type="submit" size="sm" disabled={saving}>{saving ? '保存中…' : '保存限额'}</PrimaryCta>
+        </div>
+      </fieldset>
+    </form>
+  );
+};
+
 const AiModelsTab: React.FC = () => {
   const { pushToast } = useApp();
-  const { data: cfgResp, refetch: refetchCfg } = useQuery({ queryKey: ['v1-llm-cfg'], queryFn: fetchV1LlmConfig });
-  const { data: usage, refetch: refetchUsage } = useQuery({ queryKey: ['v1-llm-usage'], queryFn: fetchV1LlmUsage });
+  const { data: cfgResp, refetch: refetchCfg, isError: cfgError } = useQuery({ queryKey: ['v1-llm-cfg'], queryFn: fetchV1LlmConfig });
+  const { data: usage, refetch: refetchUsage, isError: usageError } = useQuery({ queryKey: ['v1-llm-usage'], queryFn: fetchV1LlmUsage });
   const { data: profiles = [], refetch: refetchProfiles } = useQuery({ queryKey: ['v1-llm-profiles'], queryFn: fetchLlmProfiles });
   const { data: transPlan, refetch: refetchTrans } = useQuery({ queryKey: ['v1-trans-plan'], queryFn: fetchTranslatePlan });
   const { data: vision, refetch: refetchVision } = useQuery({ queryKey: ['vision-engine'], queryFn: fetchVisionEngineStatus });
@@ -461,6 +571,9 @@ const AiModelsTab: React.FC = () => {
   const presets = useMemo(() => mergeLlmPresets(cfgResp?.presets), [cfgResp?.presets]);
 
   const [configOpen, setConfigOpen] = useState(false);
+  const [limitsOpen, setLimitsOpen] = useState(false);
+  const [savingLimits, setSavingLimits] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const autoOpenedRef = useRef(false);
   const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
   const [presetId, setPresetId] = useState('');
@@ -560,8 +673,46 @@ const AiModelsTab: React.FC = () => {
     }
   };
 
-  const lightPool = (usage?.today_light_pool || {}) as Record<string, number>;
-  const backPool = (usage?.today_backfill_pool || {}) as Record<string, number>;
+  const saveLimits = async (patch: V1LlmConfigPatch) => {
+    setSavingLimits(true);
+    try {
+      const res = await saveV1LlmConfig(patch);
+      if (!res.ok) throw new Error('保存失败');
+      pushToast('已更新 AI 用量限额', 'accent');
+      await Promise.all([refetchCfg(), refetchUsage()]);
+      setLimitsOpen(false);
+    } catch {
+      pushToast('保存限额失败，请检查连接后重试', 'danger');
+    } finally {
+      setSavingLimits(false);
+    }
+  };
+
+  const resetBreaker = async () => {
+    setResetting(true);
+    try {
+      const res = await resetV1LlmBreaker();
+      if (!res.ok || res.circuit_tripped) throw new Error('复位失败');
+      pushToast('已复位熔断器', 'accent');
+      await refetchUsage();
+    } catch {
+      pushToast('复位失败，请检查模型配置后重试', 'danger');
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  const lightPool = usage?.today_light_pool ?? {};
+  const backPool = usage?.today_backfill_pool ?? {};
+  const lightTok = lightPool.tok_total ?? lightPool.tokens ?? 0;
+  const backTok = backPool.tok_total ?? backPool.tokens ?? 0;
+  const backItems = backPool.items_count ?? 0;
+  const backItemLimit = backPool.item_limit ?? cfg?.daily_backfill_item_limit ?? defaultLimits.daily_backfill_item_limit;
+  const backTokLimit = backPool.token_limit ?? cfg?.daily_backfill_token_limit ?? defaultLimits.daily_backfill_token_limit;
+  const lightTokLimit = lightPool.token_limit ?? cfg?.daily_light_token_limit ?? defaultLimits.daily_light_token_limit;
+  const totalCost = (lightPool.cost_usd ?? lightPool.cost ?? 0) + (backPool.cost_usd ?? backPool.cost ?? 0);
+  const totalCalls = (lightPool.calls ?? 0) + (backPool.calls ?? 0);
+  const tripped = usage?.circuit_tripped;
   const paused = Boolean(usage?.paused);
   const useModelSelect = Boolean(activePreset && activePreset.models.length > 0 && !customModelMode);
 
@@ -590,12 +741,12 @@ const AiModelsTab: React.FC = () => {
               </span>
             ) : null}
           </div>
-          <div className="text-sm text-white">
-            今日开销 <strong className="tabular-nums">¥{((lightPool.cost ?? 0) + (backPool.cost ?? 0)).toFixed(4)}</strong>
-            <span className="text-xs text-[var(--text-dim)] ml-2">
-              （搜索交互 {(lightPool.tokens ?? 0).toLocaleString()} tok · 后台回填 {(backPool.tokens ?? 0).toLocaleString()} tok）
-            </span>
-          </div>
+          {usage && (
+            <div className="text-sm text-white tabular-nums">
+              今日估算费用 <strong>${totalCost.toFixed(4)}</strong>
+              <span className="text-xs text-[var(--text-dim)]"> · 共 {totalCalls} 次调用 · {(lightTok + backTok).toLocaleString()} tokens</span>
+            </div>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {(() => {
@@ -696,6 +847,53 @@ const AiModelsTab: React.FC = () => {
           </PrimaryCta>
         </div>
       </div>
+
+      <section className="glass-card p-5 sm:p-6 space-y-5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-base font-bold">今日用量</h2>
+          {usage && (
+            <span className={`rounded-full px-2 py-0.5 text-[11px] ${tripped ? 'bg-rose-500/15 text-rose-300' : 'bg-emerald-500/15 text-emerald-300'}`}>
+              {tripped ? '已熔断' : '正常'}
+            </span>
+          )}
+          {tripped && (
+            <GlassCapsule size="sm" disabled={resetting} onClick={resetBreaker}>
+              <RefreshCw className={`w-3.5 h-3.5 ${resetting ? 'animate-spin' : ''}`} />复位熔断
+            </GlassCapsule>
+          )}
+          <GlassCapsule className="ml-auto" size="sm" active={limitsOpen} aria-expanded={limitsOpen}
+            disabled={!cfg || savingLimits} onClick={() => setLimitsOpen(!limitsOpen)}>
+            {limitsOpen ? '收起限额' : '调整限额'}
+          </GlassCapsule>
+        </div>
+        {(usageError || cfgError) && (
+          <div className="flex items-center gap-2 text-amber-200">
+            {usageError ? '用量读取失败' : '限额读取失败'}
+            <GlassCapsule size="sm" onClick={() => void Promise.all([refetchCfg(), refetchUsage()])}>重试</GlassCapsule>
+          </div>
+        )}
+        {usage ? (
+          <>
+            <div className="space-y-4">
+              <QuotaBar label="后台处理部数" used={backItems} limit={backItemLimit} items />
+              <QuotaBar label="后台回填额度" used={backTok} limit={backTokLimit} />
+              <QuotaBar label="日常交互额度" used={lightTok} limit={lightTokLimit} />
+            </div>
+            {!!usage.by_task_type?.length && (
+              <div className="flex flex-wrap items-center gap-2 text-[var(--text-dim)]">
+                <span>任务累计</span>
+                {usage.by_task_type.map((task) => (
+                  <span key={task.task_type} className="rounded-full border border-[var(--stroke)] bg-white/[0.04] px-3 py-1 tabular-nums">
+                    <span className="text-white">{taskNames[task.task_type] ?? task.task_type}</span>
+                    {' · '}{task.calls ?? 0} 次 · {(task.tok_total ?? task.tokens ?? ((task.tok_in ?? 0) + (task.tok_out ?? 0))).toLocaleString()} tok
+                  </span>
+                ))}
+              </div>
+            )}
+          </>
+        ) : !usageError && <p className="text-[var(--text-dim)]">正在读取今日用量…</p>}
+        {limitsOpen && cfg && <LimitEditor cfg={cfg} saving={savingLimits} onSave={saveLimits} />}
+      </section>
 
       {/* 按需展开的唯一模型配置表单 */}
       {configOpen ? (
@@ -991,7 +1189,7 @@ const AiModelsTab: React.FC = () => {
                       setSaving(true);
                       try {
                         const { id, autoName, nextPool } = buildPoolEntry(cleanUrl, cleanModel);
-                        const payload: Record<string, unknown> = {
+                        const payload: V1LlmConfigPatch = {
                           base_url: cleanUrl,
                           model: cleanModel,
                           ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
@@ -1117,9 +1315,6 @@ const AiModelsTab: React.FC = () => {
               }}
             >
               测试连通
-            </GlassCapsule>
-            <GlassCapsule size="sm" onClick={async () => { await resetV1LlmBreaker(); pushToast('已复位熔断器', 'accent'); await refetchUsage(); }}>
-              复位熔断
             </GlassCapsule>
             {testState.msg ? (
               <span

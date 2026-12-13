@@ -1351,7 +1351,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     async def compat_sub_captcha_post(request: Request, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
         try:
-            return ctx.subtitles.javzimu_provider().verify_captcha(str(body.get("captchaId") or ""), str(body.get("answer") or ""))
+            prov = ctx.subtitles.javzimu_provider()
+            answer = str(body.get("answer") or body.get("code") or "").strip()
+            cid = str(body.get("captchaId") or body.get("captcha_id") or "").strip()
+            return prov.verify_captcha(cid or getattr(prov, "_last_captcha_id", ""), answer)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 

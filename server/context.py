@@ -119,16 +119,17 @@ class AppContext:
 
         # M2 Anti-Fragile Scraper, Triage Inbox, LLM Backfill Translator, Trailers, Quality Manager
         self.rule_packs = RulePackManager(self.db)
+        self.llm = LLMCore(self.db, self.proxy_router)
+        self.translator = MetadataTranslator(self.db, self.llm, proxy_router=self.proxy_router)
         self.scraper = ScraperEngine(
             self.db,
             self.rule_packs,
             self.proxy_router,
             assets_dir=settings.assets_dir,
+            translator=self.translator,
         )
         self.task_logs = TaskLogService(self.db)
         self.triage = TriageInboxService(self.db, self.scraper, task_logs=self.task_logs)
-        self.llm = LLMCore(self.db, self.proxy_router)
-        self.translator = MetadataTranslator(self.db, self.llm)
         self.trailers = TrailerProxyService(self.db, self.proxy_router, enabled=settings.trailers_enabled)
         self.quality = QualityVersionManager(self.db, settings.assets_dir)
 

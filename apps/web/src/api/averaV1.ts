@@ -1600,7 +1600,11 @@ export async function fetchV1LlmConfig(): Promise<V1LlmConfigResponse> {
   return { config: nested || {}, presets };
 }
 
-export async function saveV1LlmConfig(payload: Record<string, unknown>): Promise<{ ok: boolean; config: V1LlmConfigState }> {
+export type V1LlmConfigPatch = Omit<V1LlmConfigState, 'api_key_masked' | 'has_api_key' | 'paused' | 'task_slots'> & {
+  api_key?: string;
+};
+
+export async function saveV1LlmConfig(payload: V1LlmConfigPatch): Promise<{ ok: boolean; config: V1LlmConfigState }> {
   return transport.request('/api/v1/llm/config', { method: 'PUT', body: JSON.stringify(payload) });
 }
 
@@ -1619,7 +1623,33 @@ export async function testV1LlmProfile(payload: { profile_id?: string; draft?: R
   });
 }
 
-export async function fetchV1LlmUsage(): Promise<Record<string, unknown>> {
+interface V1LlmUsageCounts {
+  calls?: number;
+  tok_total?: number;
+  tok_in?: number;
+  tok_out?: number;
+  cost_usd?: number;
+  tokens?: number;
+  cost?: number;
+}
+
+type V1LlmUsagePool = V1LlmUsageCounts & {
+  items_count?: number;
+  item_limit?: number;
+  token_limit?: number;
+};
+
+export interface V1LlmUsage {
+  paused: boolean;
+  circuit_tripped: boolean;
+  trip_reason?: string;
+  in_time_window?: boolean;
+  today_light_pool: V1LlmUsagePool;
+  today_backfill_pool: V1LlmUsagePool;
+  by_task_type?: Array<V1LlmUsageCounts & { task_type: string }>;
+}
+
+export async function fetchV1LlmUsage(): Promise<V1LlmUsage> {
   return transport.request('/api/v1/llm/usage');
 }
 
@@ -1627,7 +1657,7 @@ export async function toggleV1LlmPause(paused: boolean): Promise<Record<string, 
   return transport.request(`/api/v1/llm/pause?paused=${paused ? 'true' : 'false'}`, { method: 'POST', body: '{}' });
 }
 
-export async function resetV1LlmBreaker(): Promise<Record<string, unknown>> {
+export async function resetV1LlmBreaker(): Promise<{ ok: boolean; circuit_tripped: boolean }> {
   return transport.request('/api/v1/llm/reset-breaker', { method: 'POST', body: '{}' });
 }
 
@@ -1649,6 +1679,17 @@ export async function activateLlmProfile(name: string): Promise<Record<string, u
 
 export async function deleteLlmProfile(name: string): Promise<void> {
   await transport.request(`/api/v1/llm/profiles/${encodeURIComponent(name)}`, { method: 'DELETE' });
+}
+
+export function translateItemV1(itemId: number): Promise<{
+  ok: boolean;
+  title?: string;
+  plot?: string;
+  translated_fields?: string[];
+  providers?: string[];
+  detail?: string;
+}> {
+  return transport.request(`/api/v1/items/${itemId}/translate`, { method: 'POST', body: '{}', timeoutMs: 120000 });
 }
 
 export async function fetchTranslatePlan(): Promise<Record<string, unknown>> {

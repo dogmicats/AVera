@@ -435,35 +435,59 @@ class XunleiSubtitleProvider(SubtitleProvider):
     enabled_by_default = True
 
     def search(self, query: str) -> list[SubtitleCandidate]:
-        url = f"https://api-shoulei-ssl.xunlei.com/oracle/subtitle?name={quote(query)}"
-        with self._client(url, timeout=SEARCH_TIMEOUT) as client:
-            resp = client.get(url, headers={"Referer": "https://api-shoulei-ssl.xunlei.com/"})
-            resp.raise_for_status()
-            data = resp.json()
+        query = query.strip()
+        if not query:
+            return []
+        compact = re.sub(r"[-\s]+", "", query)
+        variants = [query]
+        if compact and compact != query:
+            variants.append(compact)
+        fc2 = re.fullmatch(r"FC2PPV(\d+)", compact, re.I)
+        if fc2:
+            variants.extend([f"FC2-{fc2[1]}", fc2[1]])
+        lower = query.lower()
+        if lower not in variants:
+            variants.append(lower)
+
+        url = "https://api-shoulei-ssl.xunlei.com/oracle/subtitle"
+        seen: set[str] = set()
         out: list[SubtitleCandidate] = []
-        for it in (data.get("data") or [])[:24]:
-            link = str(it.get("url") or "").strip()
-            if not link.startswith("http"):
-                continue
-            ext = str(it.get("ext") or "").lower().lstrip(".")
-            if ext not in ("srt", "ass", "ssa", "vtt"):
-                ext = link.rsplit(".", 1)[-1].lower() if "." in link else ""
-            if ext not in ("srt", "ass", "ssa", "vtt"):
-                continue
-            langs = it.get("languages") or []
-            lang = "/".join(str(x) for x in langs if x) if isinstance(langs, list) else str(langs or "")
-            name = str(it.get("simple_name") or it.get("name") or query)
-            note = str(it.get("extra_name") or "")
-            out.append(
-                SubtitleCandidate(
-                    provider=self.provider_id,
-                    name=name,
-                    lang=lang or "未知",
-                    ext=ext,
-                    note=note,
-                    ref_payload={"url": link},
-                )
-            )
+        with self._client(url, timeout=SEARCH_TIMEOUT) as client:
+            for index, variant in enumerate(variants):
+                if index and variant == lower and out:
+                    break
+                try:
+                    resp = client.get(url, params={"name": variant}, headers={"Referer": "https://api-shoulei-ssl.xunlei.com/"})
+                    resp.raise_for_status()
+                    data = resp.json()
+                except (httpx.HTTPError, ValueError):
+                    if out:
+                        break
+                    raise
+                for it in data.get("data") or []:
+                    link = str(it.get("url") or "").strip()
+                    if not link.startswith("http") or link in seen:
+                        continue
+                    ext = str(it.get("ext") or "").lower().lstrip(".")
+                    if ext not in ("srt", "ass", "ssa", "vtt"):
+                        ext = link.split("?", 1)[0].rsplit(".", 1)[-1].lower()
+                    if ext not in ("srt", "ass", "ssa", "vtt"):
+                        continue
+                    seen.add(link)
+                    langs = it.get("languages") or []
+                    lang = "/".join(str(x) for x in langs if x) if isinstance(langs, list) else str(langs or "")
+                    out.append(SubtitleCandidate(
+                        provider=self.provider_id,
+                        name=str(it.get("simple_name") or it.get("name") or query),
+                        lang=lang or "未知",
+                        ext=ext,
+                        note=str(it.get("extra_name") or ""),
+                        ref_payload={"url": link},
+                    ))
+                    if len(out) >= 24:
+                        return out
+                if len(out) >= (3 if index == 0 else 5):
+                    break
         return out
 
     def download(self, ref_payload: dict[str, Any]) -> bytes:
@@ -727,7 +751,7 @@ class AvsubtitlesSubtitleProvider(SubtitleProvider):
                 last_err = str(exc)[:140]
                 continue
         if not out and not saw_ok and last_err:
-            raise RuntimeError(f"avsubtitles.com 连接受阻（{last_err}），可在「系统与安全 → 代理通道」配置刮削代理")
+            raise RuntimeError(f"avsubtitles.com 连接受阻（{last_err}），可在「系统 → 代理通道」配置刮削代理")
         return out
 
     def download(self, ref_payload: dict[str, Any]) -> bytes:

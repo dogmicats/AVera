@@ -366,16 +366,20 @@ class LLMCore:
             else:
                 distinct_items.add(f"call:{r['id']}")
         tok_total = int(row["tok_in"]) + int(row["tok_out"])
+        cost = round(float(row["cost"]), 6)
         limit = self.cfg.daily_backfill_token_limit if pool == "backfill" else self.cfg.daily_light_token_limit
         return {
             "pool": pool,
             "calls": int(row["calls"]),
             "items_count": len(distinct_items),
+            "item_limit": self.cfg.daily_backfill_item_limit if pool == "backfill" else 0,
             "tok_in": int(row["tok_in"]),
             "tok_out": int(row["tok_out"]),
             "tok_total": tok_total,
+            "tokens": tok_total,
             "token_limit": limit,
-            "cost_usd": round(float(row["cost"]), 6),
+            "cost_usd": cost,
+            "cost": cost,
         }
 
     def usage_summary(self) -> dict[str, Any]:

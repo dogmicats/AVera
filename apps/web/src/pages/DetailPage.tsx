@@ -16,6 +16,7 @@ import {
   HardDrive,
   Heart,
   Image as ImageIcon,
+  Languages,
   Loader2,
   MessageSquare,
   MoreHorizontal,
@@ -48,6 +49,7 @@ import {
   recomputeItemMetadata,
   rescrapeItemV1,
   runPluginAction,
+  translateItemV1,
   uploadCustomCover,
 } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
@@ -265,6 +267,35 @@ export const DetailPage: React.FC = () => {
   const [analyzing, setAnalyzing] = useState(false);
   const [rescrapeOpen, setRescrapeOpen] = useState<boolean | null>(null);
   const rescrapeBusy = useIsMutating({ mutationKey: ['item-rescrape', metaId] }) > 0;
+  const translation = useMutation({
+    mutationKey: ['item-translate', metaId],
+    mutationFn: translateItemV1,
+    onSuccess: async (res) => {
+      if (!res.ok) {
+        pushToast(res.detail || '翻译失败，请检查 AI 模型设置后重试', 'danger');
+        return;
+      }
+      if (res.translated_fields?.length === 0) {
+        pushToast(res.detail || '未更新标题或梗概，请检查字段是否锁定，或稍后重试', 'info');
+      } else {
+        pushToast('已翻译为中文', 'accent');
+      }
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['item', metaId] }),
+        qc.invalidateQueries({ queryKey: ['home'] }),
+        qc.invalidateQueries({ queryKey: ['browse'] }),
+      ]);
+    },
+    onError: (err) => {
+      if (err instanceof TransportError && err.status === 403) {
+        pushToast('当前服务仅允许管理员翻译，请切换管理员账号', 'danger');
+      } else if (err instanceof TransportError && err.status === 404 && /^(Not Found|HTTP 404)$/i.test(err.message)) {
+        pushToast('当前服务未提供单片翻译，请检查服务端版本', 'danger');
+      } else {
+        pushToast(err.message || '翻译失败，请稍后重试', 'danger');
+      }
+    },
+  });
   const [posterBroken, setPosterBroken] = useState(false);
   const [fanartBroken, setFanartBroken] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
@@ -380,6 +411,8 @@ export const DetailPage: React.FC = () => {
   const needsScrape = Boolean(detail.needs_scrape || canonicalKey.startsWith('NONSTD-') ||
     (!posterUrl && !detail.plot && !detail.actors?.length));
   const canRescrape = canEditMeta && !transport.isDemoMode();
+  const canTranslate = canEditMeta && !transport.isDemoMode()
+    && /[\u3041-\u3096\u30a1-\u30fa]/.test((detail.title || '') + (detail.plot || ''));
   const showRescrape = canRescrape && (rescrapeOpen ?? needsScrape);
   const canResume = (detail.position || 0) > 10;
   const resolveSignedExternalUrl = (st?: { key?: string; file_id?: number; url?: string }) => {
@@ -760,7 +793,17 @@ export const DetailPage: React.FC = () => {
         <div className="space-y-8">
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
             <div className="lg:col-span-2 glass-card p-6 space-y-4">
-              <SectionHeader title="剧情梗概" />
+              <SectionHeader
+                title="剧情梗概"
+                action={canTranslate && (
+                  <GlassCapsule size="sm" disabled={translation.isPending} onClick={() => translation.mutate(detail.id)}>
+                    {translation.isPending
+                      ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      : <Languages className="w-3.5 h-3.5 text-[var(--ink)]" />}
+                    {translation.isPending ? '翻译中…' : '译为中文'}
+                  </GlassCapsule>
+                )}
+              />
               <p className="text-sm text-[var(--text-primary)]/90 leading-7 whitespace-pre-wrap">
                 {detail.plot || detail.plot_summary || '暂无剧情简介'}
               </p>
@@ -1731,33 +1774,52 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
   const [scoring, setScoring] = useState(false);
   const [results, setResults] = useState<SubtitleSearchResult[]>([]);
   const [searchErrors, setSearchErrors] = useState<Array<{ provider: string; error: string; captcha?: boolean }>>([]);
-  const [captchaSvg, setCaptchaSvg] = useState('');
+  const [captchaId, setCaptchaId] = useState('');
+  const [captchaImg, setCaptchaImg] = useState('');
+  const [captchaLoading, setCaptchaLoading] = useState(false);
   const [captchaCode, setCaptchaCode] = useState('');
   const [captchaSubmitting, setCaptchaSubmitting] = useState(false);
 
   const loadInlineCaptcha = async () => {
+    setCaptchaLoading(true);
+    setCaptchaImg('');
+    setCaptchaId('');
+    setCaptchaCode('');
     try {
-      const resp = await transport.request<{ svg?: string; image?: string; data?: { svg?: string } }>('/api/user/subtitles/captcha');
-      setCaptchaSvg(resp.svg || resp.data?.svg || resp.image || '');
+      const resp = await transport.request<{
+        captchaId?: string; image?: string; captcha?: string; svg?: string; data?: { svg?: string };
+      }>('/api/user/subtitles/captcha', { cache: 'no-store' });
+      const img = (resp.image || resp.captcha || resp.svg || resp.data?.svg || '').trim();
+      if (!img.startsWith('data:') && !img.startsWith('http') && !img.startsWith('<svg')) {
+        pushToast('验证码图片不可用，请重新获取', 'danger');
+        return;
+      }
+      setCaptchaId(resp.captchaId || '');
+      setCaptchaImg(img);
     } catch {
       pushToast('获取验证码失败，请稍后重试', 'danger');
+    } finally {
+      setCaptchaLoading(false);
     }
   };
 
   const submitInlineCaptcha = async () => {
-    if (!captchaCode.trim()) return;
+    const answer = captchaCode.trim();
+    if (!answer || !captchaImg || captchaSubmitting || captchaLoading || searching) return;
     setCaptchaSubmitting(true);
     try {
-      await transport.request('/api/user/subtitles/captcha', {
+      const res = await transport.request<{ ok?: boolean }>('/api/user/subtitles/captcha', {
         method: 'POST',
-        body: JSON.stringify({ code: captchaCode.trim() }),
+        body: JSON.stringify({ captchaId, answer, code: answer }),
       });
-      setCaptchaSvg('');
+      if (res?.ok === false) throw new Error('验证码未通过');
+      setCaptchaId('');
+      setCaptchaImg('');
       setCaptchaCode('');
       pushToast('验证通过，正在重新搜索字幕…', 'accent');
       await doSearch();
     } catch {
-      pushToast('验证码校验失败，已刷新验证码', 'danger');
+      pushToast('验证码校验失败，请输入新验证码', 'danger');
       await loadInlineCaptcha();
     } finally {
       setCaptchaSubmitting(false);
@@ -1785,6 +1847,7 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
       const res = await searchOnlineSubtitlesWithMeta(itemId, q);
       setResults(res.items);
       setSearchErrors(res.errors);
+      if (res.errors.some((err) => err.captcha)) await loadInlineCaptcha();
       if (res.items.length > 0) {
         setScoring(true);
         try {
@@ -1918,7 +1981,7 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
                 placeholder="输入番号搜索字幕站…"
                 className="flex-1 px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
               />
-              <PrimaryCta size="sm" onClick={() => void doSearch()} disabled={searching}>
+              <PrimaryCta size="sm" onClick={() => void doSearch()} disabled={searching || captchaLoading || captchaSubmitting}>
                 <Search className="w-3.5 h-3.5" /> {searching ? '搜索中…' : '搜字幕'}
               </PrimaryCta>
             </div>
@@ -1929,29 +1992,37 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
                     <span>
                       <strong className="uppercase">{err.provider}</strong>：{err.error}
                     </span>
-                    {err.captcha ? (
-                      <GlassCapsule size="sm" onClick={() => void loadInlineCaptcha()}>
-                        当页输入验证码
+                    {err.captcha && !captchaImg ? (
+                      <GlassCapsule size="sm" disabled={captchaLoading} onClick={() => void loadInlineCaptcha()}>
+                        {captchaLoading ? '获取中…' : '当页输入验证码'}
                       </GlassCapsule>
                     ) : null}
                   </div>
                 ))}
-                {captchaSvg ? (
+                {captchaImg ? (
                   <div className="pt-2 border-t border-amber-400/20 flex flex-wrap items-center gap-2">
-                    <div
-                      className="rounded-lg overflow-hidden bg-white px-2 py-1 cursor-pointer"
-                      title="点击刷新验证码"
-                      onClick={() => void loadInlineCaptcha()}
-                      dangerouslySetInnerHTML={{ __html: captchaSvg.startsWith('<svg') ? captchaSvg : '' }}
-                    />
+                    <button type="button" aria-label="点击刷新验证码" title="点击刷新验证码"
+                      disabled={captchaSubmitting} onClick={() => void loadInlineCaptcha()}>
+                      {captchaImg.startsWith('data:') || captchaImg.startsWith('http') ? (
+                        <img src={captchaImg} alt="验证码" title="点击刷新验证码"
+                          className="h-10 min-w-[96px] rounded-lg bg-white p-1 cursor-pointer object-contain" />
+                      ) : captchaImg.trim().startsWith('<svg') ? (
+                        // 第三方 SVG 仅作为图片加载，避免将其脚本或事件属性插入页面。
+                        <div
+                          className="h-10 min-w-[96px] rounded-lg bg-white p-1 cursor-pointer"
+                          dangerouslySetInnerHTML={{ __html: '<img alt="验证码" class="h-full mx-auto" src="data:image/svg+xml,' + encodeURIComponent(captchaImg) + '">' }}
+                        />
+                      ) : null}
+                    </button>
                     <input
                       value={captchaCode}
+                      disabled={captchaSubmitting}
                       onChange={(e) => setCaptchaCode(e.target.value)}
                       onKeyDown={(e) => e.key === 'Enter' && void submitInlineCaptcha()}
                       placeholder="输入图中验证码"
                       className="w-32 px-2.5 py-1.5 rounded-xl bg-black/40 border border-white/15 text-xs text-white"
                     />
-                    <PrimaryCta size="sm" disabled={captchaSubmitting} onClick={() => void submitInlineCaptcha()}>
+                    <PrimaryCta size="sm" disabled={!captchaCode.trim() || captchaSubmitting || searching} onClick={() => void submitInlineCaptcha()}>
                       {captchaSubmitting ? '校验中…' : '验证并重搜'}
                     </PrimaryCta>
                   </div>

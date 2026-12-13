@@ -1890,6 +1890,154 @@ def test_task_logs_background_filter_retention_and_clear(client):
 
 
 
+def test_xunlei_compact_fallback_zh_first_translate_and_llm_quota(client):
+    from server.ai.llm_core import LLMFuseTrippedError
+    from server.ai.subtitle_providers import XunleiSubtitleProvider
+    from server.providers.base import upsert_catalog_item
+    from server.scraper.adapters import ScrapedRawRecord
+
+    searches = []
+    link = "https://example.test/movie.SRT?token=test.ass"
+
+    def oracle(request):
+        searches.append(request.url.params["name"])
+        hits = [{"url": link}] * 2 if searches[-1] == "MIDE001" else []
+        return httpx.Response(200, json={"data": hits})
+
+    hits = XunleiSubtitleProvider(transport=httpx.MockTransport(oracle)).search(" MIDE-001 ")
+    assert searches == ["MIDE-001", "MIDE001"]
+    assert len(hits) == 1 and hits[0].ext == "srt" and hits[0].ref_payload["url"] == link
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    ck = "MIDE-001"
+    title, plot = "夏の日に出会ったふたり", "ふたりは海辺の小さな町を訪れました。"
+    zh_title, zh_plot = "夏日相遇的两人", "两人来到海边的小镇。"
+    merged = ctx.scraper.normalizer.merge_records(ck, {
+        "r18dev": ScrapedRawRecord("r18dev", ck, title="另一个标题", plot="另一个简介"),
+        "javdb": ScrapedRawRecord("javdb", ck, title=title, plot=plot),
+        "avbase": ScrapedRawRecord("avbase", ck, title=zh_title, original_title=zh_title, plot=zh_plot),
+    })
+    assert (merged.title, merged.plot, merged.original_title) == (zh_title, zh_plot, title)
+    assert merged.field_sources == {"title": "avbase", "plot": "avbase", "original_title": "javdb"}
+
+    requests = []
+
+    def gtx(request):
+        requests.append(request)
+        translated = {title: zh_title, plot: zh_plot}[request.url.params["q"]]
+        return httpx.Response(200, json=[[[translated[:2]], [translated[2:]]]])
+
+    ctx.translator._free_transport = httpx.MockTransport(gtx)
+    with ctx.db.catalog_db() as conn:
+        iid = upsert_catalog_item(conn, canonical_key=ck, number=ck, title=title, plot=plot)
+        conn.execute("UPDATE catalog_items SET locked_fields_json = ? WHERE id = ?", ('["plot"]', iid))
+    url = f"/api/v1/items/{iid}/translate"
+    assert client.post(url, headers=viewer(client, admin)).status_code == 403
+    assert client.post("/api/v1/items/99999/translate", headers=admin).status_code == 404
+    assert not ctx.llm.is_configured("metadata_translate")
+    ctx._home_snapshot_cache[("old",)] = ()
+    assert client.post(url, headers=admin).json() == {
+        "ok": True, "item_id": iid, "canonical_key": ck, "title": zh_title, "plot": plot,
+        "translated_fields": ["title"], "providers": ["gtx_free"],
+    }
+    assert not ctx._home_snapshot_cache
+    assert len(requests) == 1 and requests[0].url.host == "translate.googleapis.com"
+    assert dict(requests[0].url.params) == {"client": "gtx", "sl": "ja", "tl": "zh-CN", "dt": "t", "q": title}
+    assert ctx.translator.translate_field(title)["status"] == "cache_hit"
+    with ctx.db.catalog_db() as conn:
+        assert conn.execute("SELECT original_title FROM catalog_items WHERE id = ?", (iid,)).fetchone()[0] == title
+        assert conn.execute("SELECT provider FROM translation_cache").fetchone()[0] == "gtx_free"
+        assert conn.execute("SELECT 1 FROM task_logs WHERE category='scrape' AND action='item_translate' AND item_id=?", (iid,)).fetchone()
+        conn.execute("UPDATE catalog_items SET locked_fields_json = '[]' WHERE id = ?", (iid,))
+
+    ctx.llm.cfg = LLMConfig(base_url="https://llm.test", model="mock", daily_backfill_item_limit=1,
+                            daily_backfill_token_limit=100, price_in_per_m=1, price_out_per_m=2)
+    ctx.llm._transport = httpx.MockTransport(lambda request: pytest.fail("quota should block LLM requests"))
+    ctx.llm._log_usage("metadata_translate", 30, 10, "ok", "ck:OTHER-001")
+    with pytest.raises(LLMFuseTrippedError, match="影片数"):
+        ctx.translator.translate_field(plot, "plot", ignore_window=True, item_key=ck)
+    result = ctx.translator.translate_item_now(iid)
+    assert result["translated_fields"] == ["plot"] and result["providers"] == ["gtx_free"]
+    assert result["plot"] == zh_plot and len(requests) == 2
+    with ctx.db.catalog_db() as conn:
+        assert tuple(conn.execute("SELECT title, plot FROM catalog_fts WHERE rowid=?", (iid,)).fetchone()) == (zh_title, zh_plot)
+    usage = ctx.llm.usage_summary()
+    pool = usage["today_backfill_pool"]
+    assert pool["item_limit"] == pool["items_count"] == 1
+    assert pool["tok_total"] == pool["tokens"] == 40 and pool["token_limit"] == 100
+    assert pool["cost_usd"] == pool["cost"] == 0.00005
+    assert usage["today_light_pool"]["item_limit"] == 0
+
+
+def test_xunlei_variant_limits_and_javzimu_captcha_compat(client, monkeypatch):
+    from server.ai.subtitle_providers import XunleiSubtitleProvider
+
+    calls = []
+    counts = {"FC2-PPV-1234567": 2, "FC2PPV1234567": 3, "FC2-1234567": 4, "1234567": 6,
+              "ABC-123": 3, "def-456": 30}
+
+    def oracle(request):
+        variant = request.url.params["name"]
+        calls.append(variant)
+        hits = [{"url": f"https://example.test/{i}.srt"} for i in range(counts.get(variant, 0))]
+        return httpx.Response(200, json={"data": hits})
+
+    provider = XunleiSubtitleProvider(transport=httpx.MockTransport(oracle))
+    assert len(provider.search("FC2-PPV-1234567")) == 6
+    assert calls == ["FC2-PPV-1234567", "FC2PPV1234567", "FC2-1234567", "1234567"]
+    calls.clear()
+    assert len(provider.search("ABC-123")) == 3 and calls == ["ABC-123"]
+    calls.clear()
+    assert len(provider.search("DEF-456")) == 24 and calls == ["DEF-456", "DEF456", "def-456"]
+
+    admin = login(client, "admin")
+    prov = client.app.state.ctx.subtitles.javzimu_provider()
+    monkeypatch.setattr(prov, "_last_captcha_id", "last")
+    monkeypatch.setattr(prov, "verify_captcha", lambda cid, answer: {"id": cid, "answer": answer})
+    for payload, expected in [
+        ({"captchaId": " A ", "answer": " 123 "}, "A"),
+        ({"captcha_id": " B ", "code": " 123 "}, "B"),
+        ({"code": 123}, "last"),
+    ]:
+        response = client.post("/api/user/subtitles/captcha", headers=admin, json=payload)
+        assert response.json() == {"id": expected, "answer": "123"}
+
+
+def test_scrape_translation_persist_cache_and_failure(client, monkeypatch):
+    from server.scraper.engine import ScraperEngine
+
+    ctx = client.app.state.ctx
+    assert ctx.scraper.translator is ctx.translator and ctx.translator.proxy_router is ctx.proxy_router
+    ck, title, plot = "MIDE-002", "いつかまた会いましょう", "ふたりはいつかまた会えると信じていた。"
+    ctx.rule_packs.active["sources"]["r18dev"]["enabled"] = True
+    source = httpx.MockTransport(lambda request: httpx.Response(200, json={
+        "dvd_id": ck, "title_ja": title, "comment_ja": plot,
+    }))
+    engine = ScraperEngine(ctx.db, ctx.rule_packs, ctx.proxy_router, transport=source, translator=ctx.translator)
+    calls = []
+
+    def gtx(request):
+        calls.append(request.url.params["q"])
+        if calls[-1] == plot:
+            return httpx.Response(503)
+        return httpx.Response(200, json=[[["后会有期"]]])
+
+    ctx.translator._free_transport = httpx.MockTransport(gtx)
+    assert engine.scrape_number(ck, persist=False, only_sources=["r18dev"])["metadata"]["title"] == title and not calls
+    result = engine.scrape_number(ck, only_sources=["r18dev"])
+    assert result["ok"] and calls == [title, plot]
+    assert result["metadata"]["title"] == "后会有期" and result["metadata"]["plot"] == plot
+    with ctx.db.catalog_db() as conn:
+        row = conn.execute("SELECT original_title, title, plot FROM catalog_items WHERE id=?", (result["item_id"],)).fetchone()
+        assert tuple(row) == (title, "后会有期", plot)
+
+    ctx.translator._free_transport = None
+    monkeypatch.setattr(ctx.translator, "translate_field", lambda *a, **kw: pytest.fail("expected cache-only lookup"))
+    cached = engine.scrape_number(ck, only_sources=["r18dev"])["metadata"]
+    assert cached["title"] == "后会有期" and cached["plot"] == plot
+
+
 def test_detail_item_rescrape_and_nonstd_merge(client, tmp_path):
     from server.providers.base import upsert_catalog_item, upsert_catalog_source
     from server.scraper.engine import ScraperEngine

@@ -3,7 +3,20 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 20:40
+## [0.3.5-m3.5.1] - 2026-12-13 20:54
+
+> 影响前序版本：① **字幕搜索与 JavZimu 验证码修复**：迅雷字幕接入多变体补搜（`MIDE-001` 无果自动补查 `MIDE001` / FC2 简码等并去重）且兼容带签名参数的下载链接；彻底修复影片详情页字幕弹窗把 base64 验证码图当纯 `<svg` 渲染导致只显示小白条且提交漏传 `captchaId` 的缺陷，弹窗遇需验证自动拉图并支持点击换图；② **中文优先刮削与自动翻译**：合并多源元数据时真中文标题/简介优先于日文假名，落库刮削自动优先查翻译缓存 → LLM 精译 → 免费公网翻译兜底（保留 `original_title`），并在影片详情页「剧情梗概」旁新增一键「译为中文」；③ **AI 今日用量与可编辑限额面板**：修复「AI 模型」页读错用量字段导致一直显示 `0 tok` 的问题，新增实时三项额度进度条（每日后台处理部数 / 后台 Token / 交互 Token + 分功能统计 + 熔断复位）与内联「调整限额」表单（部数、Token 与运行时段随时可改）。
+
+### Upgraded & Fixed (迅雷字幕多变体补搜 & JavZimu 验证码修复 + 中文优先刮削与单片翻译 + AI 今日用量与限额面板)
+- **字幕搜索与验证码闭环 (`server/ai/subtitle_providers.py`, `server/compat/m35_compat.py`, `apps/web/src/pages/DetailPage.tsx`)**:
+  - `XunleiSubtitleProvider.search()` 新增无横杠/小写/FC2 简码变体自动补搜与 URL 去重，剥离查询串提取字幕后缀；修正 `avsubtitles.com` 过时引导文案；
+  - `DetailPage.tsx` `ItemSubtitleModal` 完整支持 `data:image/*` / `http*` 验证码图片渲染与 `captchaId` + `answer` 提交（失败自动刷新新图），`m35_compat.py` 兼容 `answer` / `code` 字段与 `_last_captcha_id` 兜底。
+- **中文优先合并、自动翻译与单片一键翻译 (`server/scraper/normalizer.py`, `server/scraper/translator.py`, `server/scraper/engine.py`, `server/context.py`, `server/api/v1/m2_router.py`, `apps/web/src/api/averaV1.ts`, `apps/web/src/pages/DetailPage.tsx`)**:
+  - `normalizer.py` 对 `title` / `plot` 优先选用真中文候选；`translator.py` 接入免费 GTX 日译中兜底（写入 `translation_cache`）与 `translate_item_now()`；`engine.py` 落库刮削自动补译残留日文标题/简介并保留 `original_title`；新增 `POST /api/v1/items/{item_id}/translate` 与详情页「译为中文」按钮。
+- **AI 今日用量看板与限额配置 (`server/ai/llm_core.py`, `apps/web/src/pages/AdminConsolePage.tsx`, `apps/web/src/api/averaV1.ts`, `tests/test_wave123_backend.py`)**:
+  - `LLMCore.today_usage()` 补充 `item_limit` 与 `tokens` / `cost` 别名；`AdminConsolePage.tsx` 修复读错字段导致的 `0 tok` 假象，新增「今日用量」三项进度条（后台部数 / 后台 Token / 交互 Token）、分任务统计、熔断复位与一键展开的「调整限额」预设/自定义表单。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 20:40)
 
 > 影响前序版本：① **彻底修复「纠偏重刮成功后元数据未刷新、旧错号空壳残留」缺陷**：收件箱单条纠偏、批量重刮、整组重刮与详情页重刮在命中正确番号后，现自动把原视频文件从旧错号空壳（如 `SONE-2001 / HMN-7880 / GVH-8520 / NONSTD-*`）改挂到正式影片、无损迁移用户收藏/进度/评分/笔记并清理已无片源的旧空壳条目（绝不删硬盘文件），同步新增「修复历史空壳」一键对账；② **管理工作台新增独立「任务日志」中心**（刮削中心与详情页重刮条均可一键直达），聚合刮削、收件箱、自动入库、字幕与后台维护任务，支持按分类/状态/关键词筛选、展开完整分步明细（解析番号 → 逐源命中/耗时/报错 → 封面剧照 → 文件归并与空壳清理）、直跳影片及一键复制详情，日志表自带 1,000 条滚动上限清理。
 

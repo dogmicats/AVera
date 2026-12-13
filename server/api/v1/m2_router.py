@@ -242,6 +242,19 @@ def build_m2_router() -> APIRouter:
             _refresh_catalog(ctx, [res["canonical_key"]])
         return res
 
+    @router.post("/items/{item_id}/translate")
+    def translate_item(
+        item_id: int,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            result = ctx.translator.translate_item_now(item_id, task_logs=ctx.task_logs)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        ctx._home_snapshot_cache.clear()
+        return result
+
     @router.post("/scraper/recompute/{canonical_key}")
     def scraper_recompute(
         canonical_key: str,

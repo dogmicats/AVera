@@ -10,6 +10,7 @@ from typing import Any, Callable
 from server.scraper.adapters import ScrapedRawRecord
 from server.scraper.cropper import select_best_image_url
 from server.scraper.rule_packs import RulePackManager
+from server.scraper.translator import HAN_RE, needs_translation
 
 _ISO_DATE_RE = re.compile(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
 
@@ -141,10 +142,39 @@ class CanonicalNormalizer:
         raw_actors = pick_scalar("actors", [])
         actors, actor_map = self.canonicalize_actors(raw_actors)
 
-        raw_title = str(pick_scalar("title", ""))
-        title = clean_title(raw_title, canonical_key, actors)
-        original_title = str(pick_scalar("original_title", ""))
-        plot = str(pick_scalar("plot", "")).strip()
+        def text_candidates(field_name: str) -> list[tuple[str, str]]:
+            chain = dict.fromkeys([*prio.get(field_name, []), *records_by_source])
+            values = []
+            for src in chain:
+                if src not in records_by_source:
+                    continue
+                value = (getattr(records_by_source[src], field_name) or "").strip()
+                if field_name == "title":
+                    value = clean_title(value, canonical_key, actors)
+                if value:
+                    values.append((src, value))
+            return values
+
+        def pick_text(field_name: str, values: list[tuple[str, str]]) -> str:
+            if not values:
+                return ""
+            # Stable selection keeps the rule-pack order within each language.
+            if field_name == "original_title":
+                preferred = ((s, v) for s, v in values if needs_translation(v, "title"))
+            else:
+                preferred = ((s, v) for s, v in values if HAN_RE.search(v) and not needs_translation(v, field_name))
+            src, value = next(preferred, values[0])
+            field_sources[field_name] = src
+            head = (prio.get(field_name) or list(records_by_source))[0]
+            if src != head:
+                fallback_sub[field_name] = {"preferred": head, "used": src}
+            return value
+
+        titles = text_candidates("title")
+        title = pick_text("title", titles)
+        originals = text_candidates("original_title")
+        original_title = pick_text("original_title", originals + [(s, v) for s, v in titles if needs_translation(v)])
+        plot = pick_text("plot", text_candidates("plot"))
         studio = str(pick_scalar("studio", "")).strip()
         series = str(pick_scalar("series", "")).strip()
         publisher = str(pick_scalar("publisher", "")).strip()

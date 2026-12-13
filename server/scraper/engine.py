@@ -31,6 +31,7 @@ from server.scraper.cropper import smart_crop_poster
 from server.scraper.field_registry import FieldRegistry
 from server.scraper.normalizer import CanonicalNormalizer, NormalizedMetadata
 from server.scraper.rule_packs import RulePackManager
+from server.scraper.translator import needs_translation
 
 RAW_CACHE_TTL_DAYS = 14
 
@@ -45,12 +46,14 @@ class ScraperEngine:
         adapters: list[BaseScraperAdapter] | None = None,
         transport: httpx.BaseTransport | None = None,
         assets_dir: Path | None = None,
+        translator: Any = None,
     ) -> None:
         self.db = db
         self.rules = rules
         self.proxy_router = proxy_router
         self.assets_dir = Path(assets_dir) if assets_dir else None
         self._transport = transport
+        self.translator = translator
         self.registry = FieldRegistry()
         self.breaker = SourceCircuitBreaker(db)
         self.affix = AffixLearner(db)
@@ -452,6 +455,26 @@ class ScraperEngine:
             return res_triage
 
         merged = self.normalizer.merge_records(ck, records)
+        if persist and self.translator is not None:
+            cache_only = self._transport is not None and getattr(self.translator, "_free_transport", None) is None
+            for field in ("title", "plot"):
+                text = getattr(merged, field)
+                if not needs_translation(text, field):
+                    continue
+                if field == "title":
+                    merged.original_title = merged.original_title or text
+                try:
+                    if cache_only:
+                        translated = self.translator.lookup_cache(text, field)
+                    else:
+                        result = self.translator.translate_field(
+                            text, field, ignore_window=True, item_key=ck, allow_free_fallback=True,
+                        )
+                        translated = result.get("text") if result.get("ok") else None
+                    if translated:
+                        setattr(merged, field, translated)
+                except Exception:
+                    continue  # Translation failures must never prevent catalog ingestion.
         tier0_status, tier1, tier2 = self._compute_completeness(merged, ck)
         triage_state = "yellow" if merged.fallback_substituted else "green"
 

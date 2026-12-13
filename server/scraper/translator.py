@@ -7,7 +7,10 @@ import json
 import re
 from typing import Any
 
+import httpx
+
 from server.ai.llm_core import LLMCore, LLMFuseTrippedError
+from server.config import ProxyRouter
 from server.db.connection import DatabaseManager, utc_now_iso
 
 KANA_RE = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30ff\uff66-\uff9d]")
@@ -62,10 +65,39 @@ def looks_untranslated(output: str, source: str) -> bool:
     return k >= 6 and ratio >= 0.15
 
 
+def _free_translate_ja_to_zh(
+    text: str, *, proxy_router: ProxyRouter | None = None, transport: httpx.BaseTransport | None = None,
+) -> str:
+    url = "https://translate.googleapis.com/translate_a/single"
+    params = {"client": "gtx", "sl": "ja", "tl": "zh-CN", "dt": "t", "q": text[:2800]}
+    try:
+        proxy = None
+        if proxy_router is not None:
+            _, proxy = proxy_router.resolve(url, channel="scraper_proxy")
+        with httpx.Client(
+            timeout=6.0, transport=transport, proxy=proxy if transport is None else None,
+            trust_env=proxy_router is None and transport is None,
+        ) as client:
+            response = client.get(url, params=params)
+            response.raise_for_status()
+            data = response.json()
+        out = "".join(part[0] for part in data[0] if part and part[0]).strip()
+        if HAN_RE.search(out) and not looks_untranslated(out, text):
+            return out
+    except Exception:
+        return ""
+    return ""
+
+
 class MetadataTranslator:
-    def __init__(self, db: DatabaseManager, llm: LLMCore) -> None:
+    def __init__(
+        self, db: DatabaseManager, llm: LLMCore, *, proxy_router: ProxyRouter | None = None,
+        free_transport: httpx.BaseTransport | None = None,
+    ) -> None:
         self.db = db
         self.llm = llm
+        self.proxy_router = proxy_router
+        self._free_transport = free_transport
 
     def _hash_src(self, text: str) -> str:
         return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
@@ -98,6 +130,7 @@ class MetadataTranslator:
         *,
         ignore_window: bool = False,
         item_key: str = "",
+        allow_free_fallback: bool = False,
     ) -> dict[str, Any]:
         src = (text or "").strip()
         if not needs_translation(src, field_type):
@@ -107,6 +140,28 @@ class MetadataTranslator:
         if cached:
             return {"ok": True, "status": "cache_hit", "text": cached, "cached": True}
 
+        failure = {"ok": False, "status": "unavailable", "text": src, "detail": "翻译服务暂不可用，已保留原文。"}
+        if not allow_free_fallback or self.llm.is_configured("metadata_translate"):
+            try:
+                result = self._translate_with_llm(src, field_type, ignore_window, item_key)
+                if result["ok"] or not allow_free_fallback:
+                    return result
+                failure = result
+            except Exception:
+                # Batch backfill must still stop on LLMFuseTrippedError.
+                if not allow_free_fallback:
+                    raise
+
+        if allow_free_fallback and (self.llm._transport is None or self._free_transport is not None):
+            out = _free_translate_ja_to_zh(src, proxy_router=self.proxy_router, transport=self._free_transport)
+            if out:
+                self.save_cache(src, out, field_type, provider="gtx_free")
+                return {"ok": True, "status": "translated_free", "text": out, "cached": False, "provider": "gtx_free"}
+        return failure
+
+    def _translate_with_llm(
+        self, src: str, field_type: str, ignore_window: bool, item_key: str,
+    ) -> dict[str, Any]:
         # Attempt 1: Primary metadata prompt; Attempt 2 (on repetition/untranslated): Sakura fallback prompt
         prompts = [PRIMARY_PROMPTS.get(field_type, PRIMARY_PROMPTS["title"]), SAKURA_RETRY_PROMPT]
         last_out = ""
@@ -121,10 +176,12 @@ class MetadataTranslator:
                 item_key=item_key,
             )
             last_out = res["text"]
-            if not looks_untranslated(last_out, src):
-                self.save_cache(src, last_out, field_type, provider=res.get("model") or self.llm.cfg.model)
+            if HAN_RE.search(last_out) and not looks_untranslated(last_out, src):
+                provider = res.get("model") or self.llm.cfg.model
+                self.save_cache(src, last_out, field_type, provider=provider)
                 return {
                     "ok": True,
+                    "provider": provider,
                     "status": "translated" if idx == 0 else "translated_retry",
                     "text": last_out,
                     "cached": False,
@@ -138,6 +195,67 @@ class MetadataTranslator:
             "text": src,
             "rejected_output": last_out,
             "detail": "两次翻译结果均未通过防复读与假名残留验收，已拒绝写入脏译文。",
+        }
+
+    def translate_item_now(self, item_id: int, *, task_logs: Any = None) -> dict[str, Any]:
+        def load_item(conn):
+            row = conn.execute(
+                "SELECT canonical_key, title, original_title, plot, locked_fields_json FROM catalog_items WHERE id = ?",
+                (item_id,),
+            ).fetchone()
+            if not row:
+                raise FileNotFoundError("影片不存在或已移除。")
+            return row
+
+        with self.db.catalog_db() as conn:
+            item = load_item(conn)
+        ck = item["canonical_key"]
+        locked = set(json.loads(item["locked_fields_json"] or "[]"))
+        results = {}
+        for field in ("title", "plot"):
+            if field not in locked and needs_translation(item[field], field):
+                results[field] = self.translate_field(
+                    item[field], field, ignore_window=True, item_key=ck, allow_free_fallback=True,
+                )
+
+        # Don't hold a write lock across HTTP calls or overwrite edits made while waiting.
+        translated_fields = []
+        providers = []
+        with self.db.catalog_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = load_item(conn)
+            locked = set(json.loads(current["locked_fields_json"] or "[]"))
+            values = dict(current)
+            for field, result in results.items():
+                if not result["ok"] or field in locked or current[field] != item[field]:
+                    continue
+                values[field] = result["text"]
+                translated_fields.append(field)
+                provider = result.get("provider") or "cache"
+                if provider not in providers:
+                    providers.append(provider)
+            if translated_fields:
+                if "title" in translated_fields and "original_title" not in locked and not values["original_title"]:
+                    values["original_title"] = item["title"]
+                conn.execute(
+                    "UPDATE catalog_items SET title = ?, original_title = ?, plot = ?, updated_at = ? WHERE id = ?",
+                    (values["title"], values["original_title"], values["plot"], utc_now_iso(), item_id),
+                )
+                conn.execute(
+                    "UPDATE catalog_fts SET title = ?, plot = ? WHERE rowid = ?",
+                    (values["title"], values["plot"], item_id),
+                )
+
+        if task_logs is not None:
+            skipped = len(results) - len(translated_fields)
+            summary = f"已翻译 {len(translated_fields)} 项" if results else "没有需要翻译的未锁定字段"
+            if skipped:
+                summary += f"，{skipped} 项未更新，已保留当前内容，可稍后重试"
+            task_logs.record("scrape", "item_translate", ck, "warn" if skipped else "ok", summary, item_id=item_id)
+        return {
+            "ok": True, "item_id": item_id, "canonical_key": ck,
+            "title": values["title"], "plot": values["plot"],
+            "translated_fields": translated_fields, "providers": providers,
         }
 
     def scan_candidates(self, limit: int = 50) -> list[dict[str, Any]]:

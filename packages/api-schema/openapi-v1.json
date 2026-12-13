@@ -5457,6 +5457,50 @@
         }
       }
     },
+    "/api/v1/items/{item_id}/translate": {
+      "post": {
+        "tags": [
+          "v1-m2-scraper"
+        ],
+        "summary": "Translate Item",
+        "operationId": "translate_item_api_v1_items__item_id__translate_post",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Translate Item Api V1 Items  Item Id  Translate Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/scraper/recompute/{canonical_key}": {
       "post": {
         "tags": [
