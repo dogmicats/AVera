@@ -35,6 +35,7 @@ import {
   SectionHeader,
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
+import { CategoryCoverCard } from '@/components/media/CategoryCoverCard';
 import { PosterCard } from '@/components/media/PosterCard';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
@@ -487,53 +488,18 @@ export const HomePage: React.FC = () => {
                   {/* 内容大类卡片（各自独立真封面） */}
                   {categories.length > 0 ? (
                     <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                      {categories.map((cat) => {
-                        const cover = cat.cover || cat.posters?.[0] ? transport.resolveMediaUrl(cat.cover || cat.posters?.[0]) : '';
-                        return (
-                          <div
-                            key={cat.key}
-                            onClick={() => navigate(`/library?ct=${encodeURIComponent(cat.key)}`)}
-                            className="group cursor-pointer select-none"
-                          >
-                            <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] group-hover:border-[var(--accent)] transition-all shadow-lg">
-                              {cover ? (
-                                <img
-                                  src={cover}
-                                  alt={cat.label}
-                                  loading="lazy"
-                                  className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-                                />
-                              ) : (
-                                <div className="w-full h-full bg-gradient-to-br from-[var(--card)] via-white/[0.04] to-black/60 flex items-center justify-center text-2xl font-bold text-white/15">
-                                  {cat.label.slice(0, 2)}
-                                </div>
-                              )}
-                              <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
-                              <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
-                                <div className="min-w-0">
-                                  <div className="text-sm font-bold text-white pill-shadow-text truncate">
-                                    {cat.label}
-                                  </div>
-                                  <div className="text-[11px] text-white/80 tabular-nums">
-                                    {cat.count.toLocaleString()} 部
-                                  </div>
-                                </div>
-                                <ChevronRight className="w-4 h-4 text-white/80 group-hover:translate-x-0.5 transition-transform shrink-0" />
-                              </div>
-                            </div>
-                            {cover ? (
-                              <div className="h-7 overflow-hidden rounded-b-2xl pointer-events-none -mt-0.5">
-                                <img
-                                  src={cover}
-                                  alt=""
-                                  aria-hidden="true"
-                                  className="w-full aspect-[16/9] object-cover object-[50%_18%] -scale-y-100 lib-reflection-mask opacity-75"
-                                />
-                              </div>
-                            ) : null}
-                          </div>
-                        );
-                      })}
+                      {categories.map((cat) => (
+                        <CategoryCoverCard
+                          key={cat.key}
+                          themeKey={cat.key}
+                          title={cat.label}
+                          countLabel={`${cat.count.toLocaleString()} 部`}
+                          posters={cat.posters?.map((url) => transport.resolveMediaUrl(url))}
+                          hasCustomCover={cat.has_custom_cover}
+                          customCover={cat.cover ? transport.resolveMediaUrl(cat.cover) : ''}
+                          onClick={() => navigate(`/library?ct=${encodeURIComponent(cat.key)}`)}
+                        />
+                      ))}
                     </div>
                   ) : null}
 
@@ -551,52 +517,17 @@ export const HomePage: React.FC = () => {
                         </button>
                       </div>
                       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                        {homeGroups.map((g) => {
-                          const cover = g.preview_posters?.[0] ? transport.resolveMediaUrl(g.preview_posters[0]) : '';
-                          return (
-                            <div
-                              key={g.group_key}
-                              onClick={() => navigate(`/library?group=${encodeURIComponent(g.group_key)}`)}
-                              className="group cursor-pointer select-none"
-                            >
-                              <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[rgba(var(--ink-rgb),0.45)] group-hover:border-[var(--accent)] transition-all shadow-lg">
-                                {cover ? (
-                                  <img
-                                    src={cover}
-                                    alt={g.name}
-                                    loading="lazy"
-                                    className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-                                  />
-                                ) : (
-                                  <div className="w-full h-full bg-gradient-to-br from-[var(--soft)] via-[var(--card)] to-black/60 flex items-center justify-center text-2xl font-bold text-white/20">
-                                    {g.name.slice(0, 2)}
-                                  </div>
-                                )}
-                                <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
-                                <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
-                                  <div className="min-w-0">
-                                    <div className="text-sm font-bold text-white pill-shadow-text truncate">
-                                      {g.icon ? `${g.icon} ` : ''}
-                                      {g.name}
-                                    </div>
-                                    <div className="text-[11px] text-white/80 tabular-nums">{g.item_count} 部</div>
-                                  </div>
-                                  <ChevronRight className="w-4 h-4 text-white/80 group-hover:translate-x-0.5 transition-transform shrink-0" />
-                                </div>
-                              </div>
-                              {cover ? (
-                                <div className="h-7 overflow-hidden rounded-b-2xl pointer-events-none -mt-0.5">
-                                  <img
-                                    src={cover}
-                                    alt=""
-                                    aria-hidden="true"
-                                    className="w-full aspect-[16/9] object-cover object-[50%_18%] -scale-y-100 lib-reflection-mask opacity-75"
-                                  />
-                                </div>
-                              ) : null}
-                            </div>
-                          );
-                        })}
+                        {homeGroups.map((g) => (
+                          <CategoryCoverCard
+                            key={g.group_key}
+                            themeKey="group"
+                            badgeText="GROUP"
+                            title={g.icon ? `${g.icon} ${g.name}` : g.name}
+                            countLabel={`${g.item_count.toLocaleString()} 部`}
+                            posters={g.preview_posters?.map((url) => transport.resolveMediaUrl(url))}
+                            onClick={() => navigate(`/library?group=${encodeURIComponent(g.group_key)}`)}
+                          />
+                        ))}
                       </div>
                     </div>
                   ) : null}
@@ -626,33 +557,22 @@ export const HomePage: React.FC = () => {
                     }}
                   />
                   {(home?.libraries ?? []).map((lib) => {
-                    const rawCover = lib.cover || lib.posters?.[0] || '';
-                    const cover = rawCover ? transport.resolveMediaUrl(rawCover) : '';
                     const displayName = lib.disambiguator ? `${lib.name} · ${lib.disambiguator}` : lib.name;
                     const libCoverKey = `lib-${lib.id}`;
                     const menuOpen = libCoverMenuId === lib.id;
                     const isBusy = libCoverBusy === lib.id;
                     return (
-                      <div
+                      <CategoryCoverCard
                         key={lib.id}
+                        themeKey="folder"
+                        title={displayName}
+                        countLabel={`${lib.count.toLocaleString()} 部`}
+                        posters={lib.posters?.map((url) => transport.resolveMediaUrl(url))}
+                        hasCustomCover={lib.has_custom_cover}
+                        customCover={lib.cover ? transport.resolveMediaUrl(lib.cover) : ''}
                         onClick={() => navigate(`/library?lib=${lib.id}`)}
-                        className="group relative cursor-pointer select-none"
-                      >
-                        <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] group-hover:border-[rgba(var(--ink-rgb),0.5)] transition-all">
-                          {cover ? (
-                            <img
-                              src={cover}
-                              alt={displayName}
-                              loading="lazy"
-                              className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-                            />
-                          ) : (
-                            <div className="w-full h-full bg-gradient-to-br from-[var(--card)] via-white/[0.04] to-black/60 flex items-center justify-center text-xl font-bold text-white/15">
-                              {lib.name.slice(0, 3)}
-                            </div>
-                          )}
-                          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
-                          {isAdmin && !transport.isDemoMode() ? (
+                        topRightOverlay={
+                          isAdmin && !transport.isDemoMode() ? (
                             <div
                               className="absolute top-2 right-2 z-20"
                               onClick={(e) => e.stopPropagation()}
@@ -714,26 +634,9 @@ export const HomePage: React.FC = () => {
                                 </div>
                               ) : null}
                             </div>
-                          ) : null}
-                          <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
-                            <div className="min-w-0">
-                              <div className="text-sm font-bold text-white pill-shadow-text truncate">{displayName}</div>
-                              <div className="text-[11px] text-white/75 tabular-nums">{lib.count} 部</div>
-                            </div>
-                            <ChevronRight className="w-4 h-4 text-white/70 group-hover:translate-x-0.5 transition-transform shrink-0" />
-                          </div>
-                        </div>
-                        {cover ? (
-                          <div className="h-7 overflow-hidden rounded-b-2xl pointer-events-none -mt-0.5">
-                            <img
-                              src={cover}
-                              alt=""
-                              aria-hidden="true"
-                              className="w-full aspect-[16/9] object-cover object-[50%_18%] -scale-y-100 lib-reflection-mask opacity-75"
-                            />
-                          </div>
-                        ) : null}
-                      </div>
+                          ) : null
+                        }
+                      />
                     );
                   })}
                 </div>

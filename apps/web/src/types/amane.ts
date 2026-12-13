@@ -250,6 +250,16 @@ export interface LibraryInfo {
   name: string;
   count: number;
   cover?: string;
+  has_custom_cover?: boolean;
+  posters?: string[];
+}
+
+export interface HomeContentCategory {
+  key: string;
+  label: string;
+  count: number;
+  cover?: string;
+  has_custom_cover?: boolean;
   posters?: string[];
 }
 
@@ -274,13 +284,7 @@ export interface HomeData {
   rows: HomeRow[];
   category_rows?: HomeRow[];
   libraries: LibraryInfo[];
-  content_categories?: Array<{
-    key: string;
-    label: string;
-    count: number;
-    cover?: string;
-    posters?: string[];
-  }>;
+  content_categories?: HomeContentCategory[];
   generated_at: string;
   home_date?: string;
 }

@@ -3,7 +3,17 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 19:53
+## [0.3.5-m3.5.1] - 2026-12-13 20:09
+
+> 影响前序版本：首页「片库」区域的大类卡片、我的分组卡片与经典文件夹卡片全面升级为**杂志风暗夜玻璃三联海报扇面卡**：① 后端取图改优先挑选带竖版海报与评分/演员资料的精选作品（每张卡最多 3 张且跨大类自动去重，不再拿随机横图大脸或白底 Logo 糊满整卡）；② 前端按 10 套大类主题光晕色系呈现「左侧主题徽标与标题 + 右侧 3 张竖版海报斜角叠放扇面（悬停轻舒展）+ 底部玻璃倒影」，无海报类目（如小视频）自动展示精致暗夜玻璃徽章舞台，用户手动上传的自定义封面与海报动图仍保持整卡优先展示。
+
+### Upgraded (首页大类、分组与文件夹封面视觉重构与后端精选海报取图)
+- **后端精选竖版海报与去重 (`server/compat/router.py`, `tests/test_wave123_backend.py`)**:
+  - `compat_home` 对 `libraries` 与 `content_categories` 扩大候选采样池至每类最新 120 部，按「跨卡去重 → 有竖版海报 → 有评分/演员」精选最多 3 张竖版 `thumb_md` 海报（仅在无竖版海报时回退 `fanart`），并透传 `has_custom_cover`（支持 `cat-<key>` 与 `lib-<id>` 自定义封面覆盖）。
+- **首页杂志风三联扇面倒影卡片 (`apps/web/src/components/media/CategoryCoverCard.tsx`, `apps/web/src/pages/HomePage.tsx`, `apps/web/src/types/amane.ts`)**:
+  - 新增 `CategoryCoverCard` 组件，内置 10 套大类/分组/文件夹暗夜主题光晕基因，支持 3/2/1 张海报渐进斜角扇面、0 海报双层玻璃图标徽章、自定义整卡封面与底部倒影，统一接入首页内容大类、我的分组与经典文件夹网格并保留管理员悬停改封面菜单。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 19:53)
 
 > 影响前序版本：首页顶部英雄横幅升级为**横竖图自适应零裁切舞台**：① 废除原先把所有图片强塞进 `aspect-video` + `object-cover` 居中导致上下双重裁切的做法，横图（16:9 剧照与 3:2/1.49:1 横版全封套）改按真实自然比例贴右完整展示并左缘柔光羽化；② 遇到竖版海报或方图（宽高比 `< 1.25`）时自动切换为「氛围光柔焦底 + 右侧完整无裁切浮雕立卡」，彻底杜绝砍头切底，同时为右上角「挑片范围 / 换一批」胶囊加暗色磨砂底提升亮图可读性。
 

@@ -23,7 +23,7 @@ from server.config import FINISH_RATIO, VERSION
 from server.context import AppContext
 from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
-from server.domains.query_builder import BadFilterError, visible_categories
+from server.domains.query_builder import BadFilterError, _best_score_of, visible_categories
 from server.media.classifier import catalog_content_type, get_all_content_type_meta
 from server.media.cloud_guard import looks_like_cloud_mount
 from server.providers.base import compute_marks, source_filename
@@ -115,6 +115,39 @@ def _resolve_item_row(conn: sqlite3.Connection, item_id: int) -> sqlite3.Row | N
             (item_id,),
         ).fetchone()
     return row
+
+
+def _home_posters(
+    ctx: AppContext, rows: list[sqlite3.Row], used_ids: set[int], *, allow_reuse: bool = False,
+) -> list[str]:
+    """Prefer fresh, well-described portrait art. Only overlapping libraries may reuse titles."""
+    cover_candidates = [
+        r for r in rows if (r["poster_path"] or r["fanart_path"]) and (allow_reuse or r["id"] not in used_ids)
+    ]
+    # Stable ties within each priority tier go to the most recently updated title.
+    cover_candidates.sort(key=lambda r: (r["updated_at"] or "", r["id"]), reverse=True)
+
+    def priority(row: sqlite3.Row) -> tuple[bool, bool, bool]:
+        has_actors = (row["actors_json"] or "").strip() not in ("", "[]", "null")
+        has_metadata = has_actors or _best_score_of(row["scores_json"]) > 0
+        return row["id"] in used_ids, not row["poster_path"], not has_metadata
+
+    cover_candidates.sort(key=priority)
+    posters: list[str] = []
+    picked: set[int] = set()
+    for row in cover_candidates:
+        cid = int(row["id"])
+        if cid in picked:
+            continue
+        urls = ctx.sign_media_urls(cid)
+        url = urls["thumb_md"] if row["poster_path"] else urls["thumb_orig"]
+        if url and url not in posters:
+            posters.append(url)
+            picked.add(cid)
+            if len(posters) == 3:
+                break
+    used_ids.update(picked)
+    return posters
 
 
 def build_compat_router() -> APIRouter:
@@ -258,7 +291,8 @@ def build_compat_router() -> APIRouter:
                     "ranked AS (SELECT l.library_key AS shelf_key, ci.id AS iid, "
                     "ROW_NUMBER() OVER (PARTITION BY l.library_key ORDER BY ci.updated_at DESC, ci.id DESC) AS pos, "
                     "ROW_NUMBER() OVER (PARTITION BY l.library_key ORDER BY "
-                    "(ci.fanart_path != '' OR ci.poster_path != '') DESC, ci.id DESC) AS cover_pos "
+                    "(ci.poster_path != '') DESC, (ci.poster_path != '' OR ci.fanart_path != '') DESC, "
+                    "ci.updated_at DESC, ci.id DESC) AS cover_pos "
                     "FROM links l JOIN catalog_items ci ON ci.id=l.item_id) "
                     "SELECT ranked.*, ci.* FROM ranked JOIN catalog_items ci ON ci.id=ranked.iid "
                     "WHERE pos <= 12 OR cover_pos <= 12 ORDER BY shelf_key, pos", keys,
@@ -286,31 +320,9 @@ def build_compat_router() -> APIRouter:
                     "count": lib["count"],
                     "items": l_cards,
                 })
-                # Pick a distinct real cover from THIS library's own items (prefer landscape fanart for 16:9 card)
-                cover_candidates = [
-                    (int(r["id"]), str(r["fanart_path"] or ""), str(r["poster_path"] or ""))
-                    for r in l_items
-                    if (r["fanart_path"] or r["poster_path"])
-                ]
-                if not cover_candidates:
-                    extra_rows = sorted(extras.get(lib["key"], []), key=lambda r: r["id"], reverse=True)
-                    cover_candidates = [
-                        (int(r["id"]), str(r["fanart_path"] or ""), str(r["poster_path"] or ""))
-                        for r in extra_rows
-                    ]
-                # Prefer an item with fanart not yet used by another library card
-                ordered_cands = sorted(
-                    cover_candidates,
-                    key=lambda x: (1 if x[0] in used_lib_cover_ids else 0, 0 if x[1] else 1),
+                lib_posters = _home_posters(
+                    ctx, l_items + extras.get(lib["key"], []), used_lib_cover_ids, allow_reuse=True,
                 )
-                lib_posters: list[str] = []
-                for cid, fpath, ppath in ordered_cands[:3]:
-                    urls = ctx.sign_media_urls(cid)
-                    u = urls["thumb_orig"] if fpath else (urls["thumb_md"] if ppath else "")
-                    if u:
-                        if not lib_posters:
-                            used_lib_cover_ids.add(cid)
-                        lib_posters.append(u)
                 custom = overrides.get(f"lib-{lib['id']}") or overrides.get(lib["key"])
                 lib["has_custom_cover"] = bool(custom)
                 lib["cover"] = ctx.public_image_url(custom) if custom else next(iter(lib_posters), "")
@@ -341,7 +353,7 @@ def build_compat_router() -> APIRouter:
             content_categories: list[dict[str, Any]] = []
             category_rows: list[dict[str, Any]] = []
             used_cat_cover_ids: set[int] = set()
-            samples = list({ck for values in cat_cks_map.values() for ck in values[-60:]})
+            samples = list({ck for values in cat_cks_map.values() for ck in values[-120:]})
             covers = {}
             for start in range(0, len(samples), 800):
                 batch = samples[start:start + 800]
@@ -363,29 +375,21 @@ def build_compat_router() -> APIRouter:
                 cks_list = cat_cks_map.get(ct_key) or []
                 if not cks_list:
                     continue
+                c_posters = _home_posters(
+                    ctx, [covers[ck] for ck in cks_list[-120:] if ck in covers], used_cat_cover_ids,
+                )
+                custom_cat = overrides.get(f"cat-{ct_key}")
+                # Keep the wider cover pool independent of the existing recent shelf.
                 all_cat_rows = sorted(
                     (covers[ck] for ck in cks_list[-60:] if ck in covers),
                     key=lambda r: (r["updated_at"] or "", r["id"]), reverse=True,
                 )
-                c_rows = [r for r in all_cat_rows if r["fanart_path"] or r["poster_path"]][:12]
-                c_sorted = sorted(
-                    c_rows,
-                    key=lambda r: (1 if int(r["id"]) in used_cat_cover_ids else 0, 0 if r["fanart_path"] else 1),
-                )
-                c_posters: list[str] = []
-                for cr in c_sorted[:3]:
-                    cid = int(cr["id"])
-                    urls = ctx.sign_media_urls(cid)
-                    u = urls["thumb_orig"] if cr["fanart_path"] else urls["thumb_md"]
-                    if u:
-                        if not c_posters:
-                            used_cat_cover_ids.add(cid)
-                        c_posters.append(u)
                 content_categories.append({
                     "key": ct_key,
                     "label": ct_lbl,
                     "count": len(cks_list),
-                    "cover": c_posters[0] if c_posters else "",
+                    "has_custom_cover": bool(custom_cat),
+                    "cover": ctx.public_image_url(custom_cat) if custom_cat else (c_posters[0] if c_posters else ""),
                     "posters": c_posters,
                 })
                 shelf_items = all_cat_rows[:12]
@@ -993,4 +997,8 @@ def build_compat_router() -> APIRouter:
     # Mount full M3.5a / M3.5b / M3.5c `/api/user/*` compat routes
     mount_m35_compat_routes(router)
 
-    return router
+    # Both Home URLs share the same user dependency, visibility scope and snapshot.
+    routes = APIRouter()
+    routes.include_router(router)
+    routes.add_api_route("/api/home", compat_home, methods=["GET"], tags=["compat-legacy"])
+    return routes

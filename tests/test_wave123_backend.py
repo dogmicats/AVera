@@ -4,6 +4,7 @@ import json
 import sqlite3
 import time
 from contextlib import closing
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -641,6 +642,46 @@ def test_compat_item_detail_returns_director_series_publisher_and_legacy_plural_
     assert facets["prefix"] == "SSIS"
     assert facets["prefix_block"]["name"] == "SSIS" and facets["prefix_block"]["count"] == 2
     assert facets["director"]["name"] == "松嶋クロス" and facets["director"]["count"] == 1
+
+
+def test_home_curates_vertical_posters_and_keeps_custom_cover_separate(client):
+    ctx = client.app.state.ctx
+    admin = login(client, "admin")
+    seed(ctx, ["western", "anime", "clip"])
+    with ctx.db.catalog_db() as db:
+        # Four portraits outside the latest 60. Newer fanart must not displace them.
+        db.executemany(
+            "INSERT INTO catalog_items(id, canonical_key, content_type, poster_path, fanart_path, "
+            "created_at, updated_at) VALUES(?, ?, 'western', ?, ?, 't', 't')",
+            [(i, f"film-{i}", f"p{i}.jpg" if i <= 7 else "", f"f{i}.jpg") for i in range(4, 75)],
+        )
+        db.executemany(
+            "INSERT INTO catalog_sources(item_id, provider, library_key, file_path, created_at, updated_at) "
+            "VALUES(?, 'local', 'local', ?, 't', 't')", [(i, f"{i}.mp4") for i in range(4, 75)],
+        )
+        db.execute("""UPDATE catalog_items SET scores_json='{"javdb":8}' WHERE id=4""")
+        db.execute("""UPDATE catalog_items SET actors_json='["Actor"]' WHERE id=5""")
+        db.execute("""UPDATE catalog_items SET scores_json='{"javdb":0}' WHERE id=7""")
+        db.execute("UPDATE catalog_items SET fanart_path='anime.jpg' WHERE id=2")
+    with ctx.db.user_db() as db:
+        db.execute("INSERT INTO cover_override(kind, key, url) VALUES('library', 'cat-anime', '/img/art.jpg')")
+
+    response = client.get("/api/home", headers=admin)
+    assert response.status_code == 200
+    home = response.json()
+    categories = {c["key"]: c for c in home["content_categories"]}
+    posters = categories["western"]["posters"]
+    assert [urlsplit(url).path for url in posters] == [f"/api/v1/media/thumb/{i}" for i in (5, 4, 7)]
+    assert all(parse_qs(urlsplit(url).query)["tier"] == ["thumb_md"] for url in posters)
+    assert categories["western"]["cover"] == posters[0]
+    assert categories["western"]["has_custom_cover"] is False
+    assert next(lib for lib in home["libraries"] if lib["key"] == "local")["posters"] == posters
+    assert categories["anime"]["has_custom_cover"] is True
+    assert categories["anime"]["cover"].startswith("/img/art.jpg?") and "sig=" in categories["anime"]["cover"]
+    assert len(categories["anime"]["posters"]) == 1
+    assert parse_qs(urlsplit(categories["anime"]["posters"][0]).query)["tier"] == ["fanart"]
+    assert categories["clip"]["posters"] == [] and categories["clip"]["cover"] == ""
+    assert client.get("/api/user/home", headers=admin).json()["content_categories"] == home["content_categories"]
 
 
 def test_home_distinct_covers_and_local_cloud_archive_plugin(client, tmp_path):
