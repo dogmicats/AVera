@@ -3,7 +3,16 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 19:45
+## [0.3.5-m3.5.1] - 2026-12-13 19:53
+
+> 影响前序版本：首页顶部英雄横幅升级为**横竖图自适应零裁切舞台**：① 废除原先把所有图片强塞进 `aspect-video` + `object-cover` 居中导致上下双重裁切的做法，横图（16:9 剧照与 3:2/1.49:1 横版全封套）改按真实自然比例贴右完整展示并左缘柔光羽化；② 遇到竖版海报或方图（宽高比 `< 1.25`）时自动切换为「氛围光柔焦底 + 右侧完整无裁切浮雕立卡」，彻底杜绝砍头切底，同时为右上角「挑片范围 / 换一批」胶囊加暗色磨砂底提升亮图可读性。
+
+### Refined (首页英雄横幅横竖图自适应零裁切)
+- **首页英雄横幅零裁切适配 (`apps/web/src/pages/HomePage.tsx`)**:
+  - 实时读取并缓存每张横幅图的自然宽高比 `naturalWidth / naturalHeight`，固定桌面端影院高度（`380px/410px`）避免轮播跳动；
+  - 横图走 `h-full w-auto object-contain object-right` + 左侧羽化蒙版；竖图/方图自动切换右侧居中浮雕立卡（避开右上角按钮、零裁切、光学描边与投影）；移动端同步做横竖图完整自适应。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 19:45)
 
 > 影响前序版本：① 新增 **AVBase（DMM/FANZA 结构化数据）** 作为默认开启的 T0 主源（实测无 Cloudflare 拦截、稳定返回标题/演员/厂牌/封面/高清剧照/预告片），并将频繁触发 Cloudflare 人机验证盾的 **R18.dev** 默认降级为关闭的 T1 可选源（保留一键按需开启，不尝试绕过人机验证，已有库升级自动平滑迁移并清除旧熔断红灯）；② 全面加固 **JavDB** 稳定性（会话与 `over18=1` Cookie 复用、1.8s 线程安全节流、多域名自动故障切换、偶发限流自动退避、单条登录受限详情页不再连累全源熔断）；③ 区分偶发 403/429 限流与硬 Cloudflare 盾（非 CF 403 不再一碰即熔断，熔断退避缩短至 30s/2m/5m/15m），且数据源页已停用源不再显示陈旧报错与复位按钮。
 

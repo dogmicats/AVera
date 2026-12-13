@@ -66,6 +66,7 @@ export const HomePage: React.FC = () => {
   };
   const [libCoverMenuId, setLibCoverMenuId] = useState<number | null>(null);
   const [libCoverBusy, setLibCoverBusy] = useState<number | null>(null);
+  const [heroRatios, setHeroRatios] = useState<Record<string, number>>({});
   const coverFileRef = useRef<HTMLInputElement | null>(null);
   const uploadTargetKeyRef = useRef<string>('');
   const [catalogMode, setCatalogModeState] = useState<'modern' | 'classic'>(() => {
@@ -111,6 +112,14 @@ export const HomePage: React.FC = () => {
   const activeHero = heroes[heroIdx % Math.max(1, heroes.length)];
 
   const artwork = transport.resolveMediaUrl(activeHero?.fanart || activeHero?.poster);
+  const artworkRatio = artwork ? heroRatios[artwork] : undefined;
+  const heroIsPortrait = typeof artworkRatio === 'number' && artworkRatio < 1.25;
+  const handleHeroImgLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
+    const { naturalWidth, naturalHeight } = e.currentTarget;
+    if (!artwork || !naturalWidth || !naturalHeight) return;
+    const ratio = naturalWidth / naturalHeight;
+    setHeroRatios((prev) => (prev[artwork] === ratio ? prev : { ...prev, [artwork]: ratio }));
+  };
   const heroRuntimeMin = activeHero?.runtime ? Math.round(activeHero.runtime / 60) : activeHero?.duration ? Math.round(activeHero.duration / 60) : 0;
   const heroMeta = [
     activeHero?.studio,
@@ -165,20 +174,60 @@ export const HomePage: React.FC = () => {
 
   const sections: Record<string, React.ReactNode> = {
     hero: activeHero ? (
-      <section className="min-h-[340px] md:min-h-[380px] lg:min-h-[420px] rounded-3xl overflow-hidden border border-[var(--stroke)] relative bg-[#0B0B0F] flex items-center">
-        <img src={artwork} alt="" className="absolute inset-0 w-full h-full object-cover opacity-35 blur-2xl scale-110" />
-        <div className="absolute inset-0 opacity-30 pointer-events-none" style={{
-          background: `radial-gradient(ellipse at 32% 85%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 64%)`,
-        }} />
+      <section className="min-h-[340px] md:h-[380px] lg:h-[410px] rounded-3xl overflow-hidden border border-[var(--stroke)] relative bg-[#0B0B0F] flex flex-col md:flex-row md:items-center">
         <img
-          key={activeHero.id}
           src={artwork}
           alt=""
-          onClick={() => navigate(`/item/${activeHero.id}`)}
-          className="cursor-pointer absolute top-0 right-0 w-full md:w-[58%] md:top-1/2 md:-translate-y-1/2 aspect-video object-cover object-[50%_20%] [--fade:linear-gradient(to_bottom,black_58%,transparent_100%)] md:[--fade:linear-gradient(to_right,transparent_0%,black_24%,black_100%)]"
-          style={{ maskImage: 'var(--fade)', WebkitMaskImage: 'var(--fade)' }}
+          aria-hidden="true"
+          className="absolute inset-0 w-full h-full object-cover opacity-35 blur-2xl scale-110 pointer-events-none"
         />
-        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 to-transparent md:bg-gradient-to-r md:from-black/65 md:via-black/25 md:to-transparent" />
+        <div className="absolute inset-0 opacity-35 pointer-events-none" style={{
+          background: `radial-gradient(ellipse at 28% 82%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 66%)`,
+        }} />
+        {/* 桌面端右侧视觉舞台：横图按真实比例完整贴右羽化（零裁切），竖图/方图自动切换浮雕海报卡（绝不砍头） */}
+        {heroIsPortrait ? (
+          <div className="hidden md:flex absolute inset-y-0 right-0 w-[44%] items-center justify-center pt-14 pb-6 pr-8 pointer-events-none z-10">
+            <img
+              key={`${activeHero.id}-port`}
+              src={artwork}
+              alt={activeHero.title || activeHero.number || ''}
+              onLoad={handleHeroImgLoad}
+              onClick={() => navigate(`/item/${activeHero.id}`)}
+              className="pointer-events-auto cursor-pointer h-full max-h-[324px] w-auto max-w-full object-contain rounded-2xl shadow-[0_24px_60px_rgba(0,0,0,0.75)] ring-1 ring-white/20 hover:scale-[1.03] transition-transform duration-300"
+            />
+          </div>
+        ) : (
+          <div className="hidden md:flex absolute inset-y-0 right-0 w-[66%] items-center justify-end pointer-events-none">
+            <img
+              key={`${activeHero.id}-land`}
+              src={artwork}
+              alt={activeHero.title || activeHero.number || ''}
+              onLoad={handleHeroImgLoad}
+              onClick={() => navigate(`/item/${activeHero.id}`)}
+              className="pointer-events-auto cursor-pointer h-full w-auto max-w-full object-contain object-right"
+              style={{
+                maskImage: 'linear-gradient(to right, transparent 0%, black 18%, black 100%)',
+                WebkitMaskImage: 'linear-gradient(to right, transparent 0%, black 18%, black 100%)',
+              }}
+            />
+          </div>
+        )}
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent md:bg-gradient-to-r md:from-black/75 md:via-black/30 md:to-transparent" />
+        {/* 移动端完整展示区 */}
+        <div className="md:hidden relative z-10 w-full flex justify-center pt-14 px-5">
+          <img
+            key={`${activeHero.id}-mob`}
+            src={artwork}
+            alt={activeHero.title || activeHero.number || ''}
+            onLoad={handleHeroImgLoad}
+            onClick={() => navigate(`/item/${activeHero.id}`)}
+            className={
+              heroIsPortrait
+                ? 'cursor-pointer h-[220px] w-auto max-w-full object-contain rounded-2xl shadow-2xl ring-1 ring-white/20'
+                : 'cursor-pointer w-full max-h-[220px] object-contain rounded-2xl shadow-xl ring-1 ring-white/15'
+            }
+          />
+        </div>
         <div className="absolute top-4 right-4 z-20 flex items-center gap-2">
           <div className="relative">
             <GlassCapsule
@@ -186,6 +235,7 @@ export const HomePage: React.FC = () => {
               active={poolOpen || heroPoolActive}
               onClick={() => setPoolOpen((v) => !v)}
               title="自定义顶部随手翻到挑片范围"
+              className="!bg-black/45 backdrop-blur-md"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" /> 挑片范围
             </GlassCapsule>
@@ -248,12 +298,13 @@ export const HomePage: React.FC = () => {
             edgeLight
             onClick={() => void handleRefreshHero()}
             title="刷新随机推荐池"
+            className="!bg-black/45 backdrop-blur-md"
           >
             <Wand2 className={`w-3.5 h-3.5 text-[var(--ink)] ${isFetching ? 'animate-spin' : ''}`} />
             随手翻到 · 换一批
           </GlassCapsule>
         </div>
-        <div className="relative max-w-xl md:w-[55%] p-5 pt-[42%] md:p-7 lg:p-9 space-y-3.5">
+        <div className="relative z-10 max-w-xl md:w-[54%] p-5 md:p-7 lg:p-9 space-y-3.5">
           <div className="flex flex-wrap items-center gap-2">
             {activeHero.number && <span className="px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] tabular-nums">
               {activeHero.number}
