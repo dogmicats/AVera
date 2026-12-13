@@ -500,7 +500,7 @@ class DiscoveryDomainService:
                     "color_json=CASE WHEN excluded.color_json != '[]' THEN excluded.color_json ELSE actor_photo_fingerprints.color_json END, "
                     "width=CASE WHEN excluded.width > 0 THEN excluded.width ELSE actor_photo_fingerprints.width END, "
                     "height=CASE WHEN excluded.height > 0 THEN excluded.height ELSE actor_photo_fingerprints.height END, "
-                    "bad=excluded.bad, updated_at=excluded.updated_at",
+                    "bad=MAX(actor_photo_fingerprints.bad, excluded.bad), updated_at=excluded.updated_at",
                     (
                         url_key,
                         local_url,
@@ -1232,6 +1232,21 @@ class DiscoveryDomainService:
         order: str = "desc",
         search: str = "",
         gender: str = "",
+        has_image: bool | None = None,
+        has_person: bool | None = None,
+        birthday_min: str = "",
+        birthday_max: str = "",
+        height_min: int | None = None,
+        height_max: int | None = None,
+        bust_min: int | None = None,
+        bust_max: int | None = None,
+        waist_min: int | None = None,
+        waist_max: int | None = None,
+        hip_min: int | None = None,
+        hip_max: int | None = None,
+        cup_min: str = "",
+        cup_max: str = "",
+        birthplace: str = "",
         favorite: bool = False,
         rating: str = "",
         content_type: str = "",
@@ -1291,6 +1306,7 @@ class DiscoveryDomainService:
         q_low = norm_query(search).lower() if search else ""
         out: list[dict[str, Any]] = []
 
+        relevance: dict[int, int] = {}
         for a in actors:
             aid = int(a["id"])
             if ct_allowed and counts.get(aid, 0) <= 0:
@@ -1311,11 +1327,35 @@ class DiscoveryDomainService:
                 elif rating.isdigit() and my_r != int(rating):
                     continue
             if q_low:
-                hay = norm_query(f"{nm} {' '.join(str(x) for x in aliases)}").lower()
-                if q_low not in hay and q_low not in nm.lower():
+                names = [norm_query(str(x)).lower() for x in (nm, *aliases)]
+                if not any(q_low in x for x in names):
                     continue
+                relevance[aid] = 0 if q_low in names else 1 if any(x.startswith(q_low) for x in names) else 2
 
             raw_avatar = gallery_first.get(nm) or gallery_first.get(str(aid)) or str(a["avatar_path"] or "")
+            if has_image is not None and bool(raw_avatar.strip()) != has_image:
+                continue
+            if has_person is not None and bool(a["birthday"] or bio or json.loads(a["external_ids_json"] or "{}")) != has_person:
+                continue
+            if birthplace and birthplace.casefold() not in str(bio.get("birthplace") or "").casefold():
+                continue
+            birthday = str(a["birthday"] or "")
+            cup = str(bio.get("cup") or "").strip().upper()
+            if (birthday_min or birthday_max) and (
+                not birthday or birthday < birthday_min or (birthday_max and birthday > birthday_max)
+            ):
+                continue
+            if (cup_min or cup_max) and (not cup or cup < cup_min.upper() or (cup_max and cup > cup_max.upper())):
+                continue
+            measures = {k: int(bio.get(k) or 0) for k in ("height", "bust", "waist", "hip")}
+            if any(
+                not measures[key] or (lo is not None and measures[key] < lo) or (hi is not None and measures[key] > hi)
+                for key, lo, hi in (
+                    ("height", height_min, height_max), ("bust", bust_min, bust_max),
+                    ("waist", waist_min, waist_max), ("hip", hip_min, hip_max),
+                ) if lo is not None or hi is not None
+            ):
+                continue
             avatar = self._pub_url(raw_avatar) if raw_avatar else ""
             card: dict[str, Any] = {
                 "id": aid,
@@ -1324,10 +1364,7 @@ class DiscoveryDomainService:
                 "gender": ag,
                 "birthday": str(a["birthday"] or ""),
                 "birthplace": str(bio.get("birthplace") or ""),
-                "height": int(bio.get("height") or 0),
-                "bust": int(bio.get("bust") or 0),
-                "waist": int(bio.get("waist") or 0),
-                "hip": int(bio.get("hip") or 0),
+                **measures,
                 "cup": str(bio.get("cup") or ""),
                 "avatar": avatar,
                 "aliases": aliases,
@@ -1355,6 +1392,8 @@ class DiscoveryDomainService:
         else:
             out.sort(key=lambda x: (x["count"], x["name"]), reverse=rev)
 
+        if q_low:
+            out.sort(key=lambda x: relevance[x["id"]])
         return {"items": out[off : off + lim], "total": len(out), "offset": off, "limit": lim}
 
     def lookup_actor(self, name: str) -> dict[str, Any]:
@@ -1396,17 +1435,29 @@ class DiscoveryDomainService:
                 "SELECT stars FROM facet_rating WHERE user_id = ? AND kind = 'actor' AND facet_key IN (?, ?)",
                 (user_id, nm, str(actor_id)),
             ).fetchone()
-            radar_followed = bool(
-                uconn.execute(
-                    "SELECT 1 FROM radar_follows WHERE user_id = ? AND actor_key IN (?, ?)",
-                    (user_id, nm, str(actor_id)),
-                ).fetchone()
-            )
-            if not radar_followed:
-                radar_followed = bool(uconn.execute(
-                    "SELECT 1 FROM radar_subscriptions WHERE user_id = ? AND kind = 'actor' AND lower(target_value) = lower(?)",
-                    (user_id, nm),
-                ).fetchone())
+            follow = uconn.execute(
+                "SELECT created_at FROM radar_follows WHERE user_id = ? AND actor_key IN (?, ?) "
+                "UNION ALL SELECT updated_at FROM radar_subscriptions WHERE user_id = ? AND kind = 'actor' "
+                "AND lower(target_value) = lower(?) ORDER BY 1 DESC LIMIT 1",
+                (user_id, nm, str(actor_id), user_id, nm),
+            ).fetchone()
+            radar_followed = follow is not None
+            if radar_followed:
+                works = dict(uconn.execute(
+                    "SELECT canonical_key, MAX(updated_at) FROM radar_items WHERE actor_key IN (?, ?) GROUP BY canonical_key",
+                    (nm, str(actor_id)),
+                ))
+        progress = {}
+        if radar_followed:
+            with self.db.catalog_db() as cconn:
+                owned = {key for pair in cconn.execute("SELECT canonical_key, number FROM catalog_items") for key in pair if key}
+            owned_count = len(works.keys() & owned)
+            progress = {
+                "owned_count": owned_count,
+                "missing_count": len(works) - owned_count,
+                "total_count": len(works),
+                "last_sync": max(works.values(), default=follow[0]),
+            }
         bust_v = int(bio.get("bust") or 0)
         waist_v = int(bio.get("waist") or 0)
         hip_v = int(bio.get("hip") or 0)
@@ -1434,6 +1485,7 @@ class DiscoveryDomainService:
             "favorite": is_fav,
             "isFavorite": is_fav,
             "radar_followed": radar_followed,
+            **({"radar_progress": progress} if radar_followed else {}),
             "myRating": int(r_row["stars"]) if r_row else 0,
         }
 
@@ -1975,12 +2027,8 @@ class DiscoveryDomainService:
         gf_hits = self._gf_urls_for_actor(name, aliases, limit=60)
         gf_live = self._filter_live_gf_urls(gf_hits, max_keep=48)
 
-        remote_keys = [
-            self._canonical_photo_key(u)
-            for u in [*actor_imgs, *gf_live]
-            if isinstance(u, str) and u.startswith(("http://", "https://"))
-        ]
-        fp_store = self._load_photo_fps(list(dict.fromkeys(remote_keys)))
+        keys = [self._canonical_photo_key(u) for u in [*actor_imgs, *gf_live, *(item[0] for item in local_entries)]]
+        fp_store = self._load_photo_fps(list(dict.fromkeys(keys)))
 
         photos: list[dict[str, Any]] = []
         fps: list[dict[str, Any]] = []
@@ -1990,15 +2038,13 @@ class DiscoveryDomainService:
 
         def add(raw: str, source: str, path: Path | None = None) -> None:
             key = self._canonical_photo_key(raw)
-            if key in seen:
+            if key in seen or fp_store.get(key, {}).get("bad"):
                 return
             remote = raw.startswith(("http://", "https://"))
             fp: dict[str, Any] | None = None
             if remote:
                 rec = fp_store.get(key)
                 if rec:
-                    if rec.get("bad"):
-                        return
                     if rec.get("local_url") and rec["local_url"] in seen_local_urls:
                         return
                     fp = rec.get("fp")
@@ -2360,10 +2406,43 @@ class DiscoveryDomainService:
 
     def delete_actor_gallery_url(self, actor_id: int, url: str, *, user_id: int = 1) -> dict[str, Any]:
         nm = self._resolve_actor_name_by_id(actor_id) or str(actor_id)
+        raw = url.strip()
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.path == "/api/user/vision/portrait":
+            raw = urllib.parse.parse_qs(parsed.query).get("src", [raw])[0]
+        elif parsed.path.startswith("/api/user/photo/"):
+            raw = parsed.path
+        key = self._canonical_photo_key(raw)
+        if not key:
+            raise ValueError("图片地址不能为空")
         with self.db.user_db() as uconn:
-            uconn.execute(
+            # A cached photo and its remote origin must stay dismissed together.
+            keys = {key}
+            paths = {raw, url.strip()}
+            for origin, local in uconn.execute(
+                "SELECT url_key, local_url FROM actor_photo_fingerprints WHERE url_key = ? OR local_url = ?",
+                (key, raw),
+            ):
+                keys.add(origin)
+                if local:
+                    paths.add(local)
+            for path, in uconn.execute(
+                "SELECT file_path FROM actor_photos WHERE actor_key IN (?, ?)", (nm, str(actor_id)),
+            ):
+                if self._canonical_photo_key(path) in keys:
+                    paths.add(path)
+            uconn.executemany(
                 "DELETE FROM actor_gallery WHERE user_id = ? AND actor_key IN (?, ?) AND url = ?",
-                (user_id, nm, str(actor_id), url.strip()),
+                [(user_id, nm, str(actor_id), path) for path in paths],
+            )
+            uconn.executemany(
+                "DELETE FROM actor_photos WHERE actor_key IN (?, ?) AND file_path = ?",
+                [(nm, str(actor_id), path) for path in paths],
+            )
+            uconn.executemany(
+                "INSERT INTO actor_photo_fingerprints(url_key, bad, updated_at) VALUES(?,1,?) "
+                "ON CONFLICT(url_key) DO UPDATE SET bad=1, updated_at=excluded.updated_at",
+                [(k, utc_now_iso()) for k in keys | paths],
             )
         return {"ok": True, "items": self.list_actor_gallery(actor_id, user_id=user_id)["items"]}
 
@@ -3123,6 +3202,26 @@ class DiscoveryDomainService:
 
         return {"day": day_s, "items": (verified + plain)[:lim]}
 
+    def clear_history(self, *, user_id: int = 1) -> dict[str, Any]:
+        with self.db.user_db() as uconn:
+            removed = uconn.execute("DELETE FROM history WHERE user_id = ?", (user_id,)).rowcount
+        return {"ok": True, "removed": removed}
+
+    def attach_history_progress(self, cards: list[dict[str, Any]], *, user_id: int) -> None:
+        if not cards:
+            return
+        keys = [card["canonical_key"] for card in cards]
+        ph = ",".join("?" * len(keys))
+        with self.db.user_db() as uconn:
+            progress = {
+                ck: (pos, dur) for ck, pos, dur in uconn.execute(
+                    f"SELECT canonical_key, position, duration FROM history WHERE user_id = ? AND canonical_key IN ({ph})",
+                    (user_id, *keys),
+                )
+            }
+        for card in cards:
+            card["position"], card["duration"] = progress.get(card["canonical_key"], (0.0, 0.0))
+
     def build_hero_free_pool(
         self,
         params: dict[str, Any],
@@ -3246,6 +3345,7 @@ class DiscoveryDomainService:
             card["has_chapters"] = str(r["canonical_key"]) in chap_cks
             card["has_story"] = str(r["canonical_key"]) in story_cks
             out_cards.append(card)
+        self.attach_history_progress(out_cards, user_id=user_id)
         return out_cards
 
     def _row_to_simple_card(

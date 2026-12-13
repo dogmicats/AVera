@@ -171,8 +171,36 @@ def classify_palette_mood(dominant_hex: str) -> str:
 class PaletteService:
     """Extracts, caches, and batch-warms OKLCH palettes in user.db.media_palettes."""
 
-    def __init__(self, db: DatabaseManager) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        *,
+        assets_dir: Path | None = None,
+        local_resolver: Any = None,
+    ) -> None:
         self.db = db
+        self.assets_dir = Path(assets_dir) if assets_dir else None
+        self.local_resolver = local_resolver
+
+    def _resolve_img_path(self, raw: str) -> Path | None:
+        s = str(raw or "").strip()
+        if not s or s.startswith(("http://", "https://")):
+            return None
+        if callable(self.local_resolver):
+            try:
+                p = Path(self.local_resolver(s))
+                if p.is_file():
+                    return p
+            except Exception:
+                pass
+        p = Path(s)
+        if p.is_file():
+            return p
+        if self.assets_dir:
+            rel = self.assets_dir / s.lstrip("/\\")
+            if rel.is_file():
+                return rel
+        return None
 
     def get_or_extract(self, canonical_key: str, *, force: bool = False) -> dict[str, Any]:
         if not force:
@@ -201,9 +229,18 @@ class PaletteService:
                     # Anti-ban guard: NEVER pull raw poster/fanart bytes directly from a cloud FUSE mount during warmup
                     if is_path_on_cloud_mount(str(raw), cloud_roots):
                         continue
-                    p = Path(str(raw))
-                    if p.is_file():
+                    p = self._resolve_img_path(str(raw))
+                    if p is not None:
                         img_paths.append(p)
+
+        if not img_paths:
+            # Do NOT poison media_palettes with fallback DEFAULT_PALETTE when image isn't local yet
+            return {
+                **DEFAULT_PALETTE,
+                "mood": classify_palette_mood(DEFAULT_PALETTE["dominant"]),
+                "updated_at": "",
+                "cached": False,
+            }
 
         pal = extract_oklch_palette(img_paths)
         now = utc_now_iso()

@@ -80,9 +80,29 @@ export async function fetchClientConfig(): Promise<ClientConfig> {
   return cfg;
 }
 
-export async function fetchHome(fresh = false): Promise<HomeData> {
+export interface HeroPoolFilter {
+  plib?: number[];
+  pstate?: '' | 'unwatched' | 'watched' | 'fav' | 'rated';
+  pyear_from?: number;
+  pyear_to?: number;
+  ptag?: string;
+  pactor?: string;
+  pmin_score?: number;
+}
+
+export async function fetchHome(fresh = false, pool?: HeroPoolFilter): Promise<HomeData> {
   if (demo()) return DEMO_HOME;
-  const raw = await transport.request<Record<string, unknown>>(`/api/user/home${fresh ? '?fresh=1' : ''}`);
+  const sp = new URLSearchParams();
+  if (fresh) sp.set('fresh', '1');
+  if (pool?.plib?.length) sp.set('plib', pool.plib.join(','));
+  if (pool?.pstate) sp.set('pstate', pool.pstate);
+  if (pool?.pyear_from) sp.set('pyear_from', String(pool.pyear_from));
+  if (pool?.pyear_to) sp.set('pyear_to', String(pool.pyear_to));
+  if (pool?.ptag?.trim()) sp.set('ptag', pool.ptag.trim());
+  if (pool?.pactor?.trim()) sp.set('pactor', pool.pactor.trim());
+  if (pool?.pmin_score && pool.pmin_score > 0) sp.set('pmin_score', String(pool.pmin_score));
+  const qs = sp.toString();
+  const raw = await transport.request<Record<string, unknown>>(`/api/user/home${qs ? `?${qs}` : ''}`);
   const cont = (raw.continue ?? raw.continue_watching ?? []) as MediaItem[];
   const rec = (raw.recommend ?? raw.daily ?? []) as MediaItem[];
   const hero = (raw.hero ?? []) as MediaItem[];
@@ -158,6 +178,9 @@ export interface BrowseQueryParams {
   femaleMin?: number;
   maleN?: number[];
   maleMin?: number;
+  excludeDirector?: string;
+  myRatingNone?: boolean;
+  singleVersion?: boolean;
 }
 
 /** 严格对齐 amane-user/core/filters.py 与各扩展 browse_where 钩子的真实参数名 */
@@ -227,6 +250,9 @@ export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResu
 
   // ratings 扩展钩子: myrating=4|5
   if (params.minRating && params.minRating > 0) sp.set('myrating', String(params.minRating));
+  else if (params.myRatingNone) sp.set('myrating', 'none');
+  if (params.singleVersion) sp.set('multi', '0');
+  if (params.excludeDirector?.trim()) sp.set('exclude_director', params.excludeDirector.trim());
   if (params.minScore && params.minScore > 0) sp.set('min_score', String(params.minScore));
   if (params.yearFrom) sp.set('year_from', params.yearFrom);
   if (params.yearTo) sp.set('year_to', params.yearTo);
@@ -352,6 +378,8 @@ export async function reportHistory(
   finished = false,
 ): Promise<void> {
   if (demo()) return;
+  const now = new Date();
+  const localDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   await transport.request('/api/user/history', {
     method: 'POST',
     body: JSON.stringify({
@@ -359,7 +387,9 @@ export async function reportHistory(
       position: Math.floor(position),
       duration: Math.floor(duration),
       finished,
-      client_ts: Math.floor(Date.now() / 1000),
+      client_ts: Math.floor(now.getTime() / 1000),
+      local_date: localDate,
+      local_hour: now.getHours(),
     }),
   });
 }
@@ -370,6 +400,80 @@ export async function postItemComment(id: number, body: string): Promise<void> {
     method: 'POST',
     body: JSON.stringify({ body }),
   });
+}
+
+export async function updateItemComment(itemId: number, commentId: number, body: string): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/item/${itemId}/comment/${commentId}`, {
+    method: 'PUT',
+    body: JSON.stringify({ body }),
+  });
+}
+
+export async function deleteItemComment(itemId: number, commentId: number): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/item/${itemId}/comment/${commentId}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function deleteHighlightSnap(itemId: number, ms: number): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/highlights/${itemId}/snap/${Math.floor(ms)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function fetchStreamChoice(itemId: number): Promise<string> {
+  if (demo()) return '';
+  try {
+    const res = await transport.request<{ key?: string; data?: { key?: string } }>(
+      `/api/user/stream-choice?item_id=${itemId}`,
+    );
+    return String(res.key ?? res.data?.key ?? '');
+  } catch {
+    return '';
+  }
+}
+
+export async function saveStreamChoice(itemId: number, key: string): Promise<void> {
+  if (demo() || !key) return;
+  try {
+    await transport.request('/api/user/stream-choice', {
+      method: 'PUT',
+      body: JSON.stringify({ item_id: itemId, key }),
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
+export interface CompatCastLinkData {
+  mid: number;
+  number: string;
+  title: string;
+  source: string;
+  key: string;
+  token: string;
+  expires_at: string;
+  url: string;
+  cover_url: string;
+  subtitles_url: string;
+  hint?: string;
+}
+
+export async function createCompatCastLink(
+  mid: number,
+  key = '',
+  hours = 12,
+  regenerate = false,
+): Promise<CompatCastLinkData> {
+  const res = await transport.request<{ ok?: boolean; data?: CompatCastLinkData }>('/api/user/cast/link', {
+    method: 'POST',
+    body: JSON.stringify({ mid, key, hours, regenerate }),
+  });
+  if (!res.data) throw new Error('未能生成投屏直链');
+  return res.data;
 }
 
 export async function fetchAnnotations(id: number, fileKey = ''): Promise<AnnotationItem[]> {
@@ -469,10 +573,23 @@ export async function fetchStoryScript(
   id: number,
   style = 'ultimate',
   regen = false,
+  autoPreferCached = false,
 ): Promise<StoryScriptResp> {
   if (demo()) return getDemoStory(id, style);
-  const qs = `?style=${encodeURIComponent(style)}&regen=${regen ? 1 : 0}&auto=0`;
+  const qs = `?style=${encodeURIComponent(style)}&regen=${regen ? 1 : 0}&auto=${autoPreferCached ? 1 : 0}`;
   return transport.request<StoryScriptResp>(`/api/user/story/${id}${qs}`, { timeoutMs: 90000 });
+}
+
+export async function exportStoryText(
+  id: number,
+  style = 'ultimate',
+  format: 'html' | 'md' | 'txt' = 'html',
+  plotOnly = false,
+): Promise<string> {
+  if (demo()) return '';
+  const qs = `?style=${encodeURIComponent(style)}&format=${encodeURIComponent(format)}&plot_only=${plotOnly ? 1 : 0}`;
+  const res = await transport.request<string>(`/api/user/story/${id}/export${qs}`, { timeoutMs: 30000 });
+  return typeof res === 'string' ? res : '';
 }
 
 export async function fetchHighlights(id: number): Promise<HighlightsPayload> {
@@ -514,8 +631,56 @@ export async function fetchSubtitles(itemId: number): Promise<SubtitleItem[]> {
     local?: SubtitleItem[];
     cached?: SubtitleItem[];
   }>(`/api/user/subtitles?item_id=${itemId}`);
-  const merged = res.items ?? [...(res.local ?? []), ...(res.cached ?? [])];
-  return merged.map((s) => ({ ...s, label: s.label || s.name || s.id }));
+  if (Array.isArray(res.items)) {
+    return res.items.map((s) => ({ ...s, label: s.label || s.name || s.id }));
+  }
+  const locals = (res.local ?? []).map((s) => ({
+    ...s,
+    id: s.id || `local:${s.name || ''}`,
+    source: 'local',
+    label: s.label || s.name || s.id,
+  }));
+  const cached = (res.cached ?? []).map((s) => ({
+    ...s,
+    source: s.source || 'cache',
+    label: s.label || s.name || s.id,
+  }));
+  return [...locals, ...cached];
+}
+
+export async function loadLocalSubtitle(itemId: number, name: string): Promise<string> {
+  if (demo()) return '';
+  const res = await transport.request<{ id?: string; data?: { id?: string } }>('/api/user/subtitles/local', {
+    method: 'POST',
+    body: JSON.stringify({ item_id: itemId, name }),
+  });
+  return String(res.id ?? res.data?.id ?? '');
+}
+
+export async function fetchSubtitleText(subId: string, explicitUrl?: string): Promise<string> {
+  if (demo()) return '';
+  const path = explicitUrl || `/api/user/subtitle/${encodeURIComponent(subId)}`;
+  const res = await transport.request<string>(path, { timeoutMs: 15000 });
+  return typeof res === 'string' ? res : '';
+}
+
+export async function saveSubtitleChoice(itemId: number, subId: string): Promise<void> {
+  if (demo()) return;
+  try {
+    await transport.request('/api/user/subtitles/choice', {
+      method: 'PUT',
+      body: JSON.stringify({ item_id: itemId, sid: subId }),
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function deleteOwnedSubtitle(itemId: number, subId: string): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/subtitles/owned?item_id=${itemId}&sid=${encodeURIComponent(subId)}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function searchOnlineSubtitlesWithMeta(
@@ -662,7 +827,20 @@ export async function fetchActors(params: {
   gender?: string;
   favorite?: boolean;
   sort?: string;
+  order?: 'asc' | 'desc';
+  rating?: string;
   contentType?: string;
+  hasImage?: boolean;
+  hasPerson?: boolean;
+  birthdayMin?: string;
+  birthdayMax?: string;
+  heightMin?: number;
+  heightMax?: number;
+  bustMin?: number;
+  bustMax?: number;
+  cupMin?: string;
+  cupMax?: string;
+  birthplace?: string;
   limit?: number;
   offset?: number;
 }): Promise<{ items: ActorItem[]; total: number }> {
@@ -683,6 +861,19 @@ export async function fetchActors(params: {
   if (params.contentType && params.contentType !== 'all') sp.set('content_type', params.contentType);
   if (params.favorite) sp.set('favorite', '1');
   if (params.sort) sp.set('sort', params.sort);
+  if (params.order) sp.set('order', params.order);
+  if (params.rating) sp.set('rating', params.rating);
+  if (params.hasImage !== undefined) sp.set('has_image', params.hasImage ? '1' : '0');
+  if (params.hasPerson !== undefined) sp.set('has_person', params.hasPerson ? '1' : '0');
+  if (params.birthdayMin) sp.set('birthday_min', params.birthdayMin);
+  if (params.birthdayMax) sp.set('birthday_max', params.birthdayMax);
+  if (params.heightMin) sp.set('height_min', String(params.heightMin));
+  if (params.heightMax) sp.set('height_max', String(params.heightMax));
+  if (params.bustMin) sp.set('bust_min', String(params.bustMin));
+  if (params.bustMax) sp.set('bust_max', String(params.bustMax));
+  if (params.cupMin) sp.set('cup_min', params.cupMin);
+  if (params.cupMax) sp.set('cup_max', params.cupMax);
+  if (params.birthplace?.trim()) sp.set('birthplace', params.birthplace.trim());
   const res = await transport.request<{ items?: ActorItem[]; total?: number }>(`/api/user/actors?${sp.toString()}`);
   return { items: Array.isArray(res.items) ? res.items : [], total: res.total ?? 0 };
 }
@@ -698,6 +889,27 @@ export async function toggleActorFavorite(id: number, favorite = true): Promise<
   return transport.request(`/api/user/actors/${id}/favorite`, { method: 'POST', body: JSON.stringify({ favorite }) });
 }
 
+export async function setActorRating(id: number, stars: number): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/facets/actor/${id}/rating`, {
+    method: 'POST',
+    body: JSON.stringify({ stars: Math.max(0, Math.min(5, Math.floor(stars))) }),
+  });
+}
+
+export interface ActorSeriesItem {
+  id: number;
+  name: string;
+  count: number;
+  poster?: string;
+}
+
+export async function fetchActorSeries(id: number, limit = 24): Promise<ActorSeriesItem[]> {
+  if (demo()) return [];
+  const res = await transport.request<{ items?: ActorSeriesItem[] }>(`/api/user/actors/${id}/series?limit=${limit}`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
 export async function fetchActorMedia(id: number): Promise<MediaItem[]> {
   if (demo()) {
     const actor = DEMO_ACTORS.find((a) => a.id === id);
@@ -705,6 +917,73 @@ export async function fetchActorMedia(id: number): Promise<MediaItem[]> {
   }
   const res = await transport.request<{ items?: MediaItem[] }>(`/api/user/actors/${id}/media?limit=80`);
   return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function fetchActorMediaPage(
+  id: number,
+  params: {
+    offset?: number;
+    limit?: number;
+    sort?: string;
+    order?: 'asc' | 'desc';
+    q?: string;
+    marks?: string[];
+    minRating?: number;
+    coActorId?: number;
+  } = {},
+): Promise<{ items: MediaItem[]; total: number; offset: number }> {
+  if (demo()) {
+    const all = await fetchActorMedia(id);
+    return { items: all, total: all.length, offset: 0 };
+  }
+  const sp = new URLSearchParams();
+  sp.set('limit', String(params.limit ?? 36));
+  sp.set('offset', String(params.offset ?? 0));
+  if (params.sort) sp.set('sort_by', params.sort);
+  if (params.order) sp.set('order', params.order);
+  if (params.q?.trim()) sp.set('q', params.q.trim());
+  if (params.marks?.length) sp.set('marks', params.marks.join(','));
+  if (params.minRating && params.minRating > 0) sp.set('myrating', String(params.minRating));
+  if (params.coActorId && params.coActorId > 0) sp.set('co_actor_id', String(params.coActorId));
+  const res = await transport.request<{ items?: MediaItem[]; total?: number; offset?: number }>(
+    `/api/user/actors/${id}/media?${sp.toString()}`,
+  );
+  return {
+    items: Array.isArray(res.items) ? res.items : [],
+    total: Number(res.total ?? (res.items?.length || 0)),
+    offset: Number(res.offset ?? params.offset ?? 0),
+  };
+}
+
+export async function uploadCoverAny(kind: string, key: string, file: File): Promise<void> {
+  if (demo()) return;
+  const data = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+    reader.onerror = () => reject(new Error('无法读取封面图片'));
+    reader.readAsDataURL(file);
+  });
+  const ext = file.name.split('.').pop()?.toLowerCase() || 'jpg';
+  await transport.request(`/api/user/cover-any/${encodeURIComponent(kind)}/${encodeURIComponent(key)}`, {
+    method: 'POST',
+    body: JSON.stringify({ data, ext }),
+  });
+}
+
+export async function buildFacetCoverGif(kind: string, key: string): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/facet-gif/${encodeURIComponent(kind)}/${encodeURIComponent(key)}`, {
+    method: 'POST',
+    body: JSON.stringify({ count: 6, duration: 900, width: 320 }),
+    timeoutMs: 45000,
+  });
+}
+
+export async function deleteCoverAny(kind: string, key: string): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/cover-any/${encodeURIComponent(kind)}/${encodeURIComponent(key)}`, {
+    method: 'DELETE',
+  });
 }
 
 function normalizeOutfit(outfit: WardrobeTag) {
@@ -941,12 +1220,15 @@ export interface SearchSuggestItem {
   poster?: string;
   thumb?: string;
   avatar?: string;
+  via_alias?: string;
+  alias?: string;
 }
 
 export interface SearchSuggestResult {
   items: SearchSuggestItem[];
   totals: Record<string, number>;
   supported: string[];
+  q_pinyin?: string;
 }
 
 export interface SearchExpandNearRow {
@@ -1085,12 +1367,15 @@ export async function fetchSearchSuggest(
         poster: poster || undefined,
         thumb: poster || undefined,
         avatar: it.avatar ? String(it.avatar) : undefined,
+        via_alias: it.via_alias ? String(it.via_alias) : undefined,
+        alias: it.alias ? String(it.alias) : undefined,
       };
     });
     return {
       items,
       totals: (raw.totals && typeof raw.totals === 'object' ? (raw.totals as Record<string, number>) : {}) || {},
       supported: Array.isArray(raw.supported) ? raw.supported.map(String) : t,
+      q_pinyin: raw.q_pinyin ? String(raw.q_pinyin) : undefined,
     };
   };
   try {
@@ -1255,21 +1540,46 @@ export async function fetchShorts(limit = 24): Promise<ShortsItem[]> {
   const list = Array.isArray(res.items) ? res.items : [];
   return list.map((it) => ({
     meta_id: Number(it.meta_id ?? it.item_id ?? it.id ?? 0),
+    canonical_key: typeof it.canonical_key === 'string' ? it.canonical_key : undefined,
     file_id: typeof it.file_id === 'number' ? it.file_id : undefined,
     file_key: typeof it.file_key === 'string' ? it.file_key : undefined,
     number: String(it.number || it.canonical_key || ''),
     title: String(it.title || it.number || ''),
+    chapter_title: typeof it.chapter_title === 'string' ? it.chapter_title : undefined,
     start: Number(it.start ?? it.start_sec ?? 0),
     dur: Number(it.dur ?? it.duration_sec ?? 25),
+    runtime: typeof it.runtime === 'number' ? it.runtime : undefined,
     score: typeof it.score === 'number' ? it.score : undefined,
     poster: typeof it.poster === 'string' ? it.poster : undefined,
-    thumb: typeof it.thumb === 'string' ? it.thumb : undefined,
+    thumb: typeof it.thumb === 'string' ? it.thumb : (typeof it.cover === 'string' ? it.cover : undefined),
+    cover: typeof it.cover === 'string' ? it.cover : undefined,
+    play_direct: typeof it.play_direct === 'string' ? it.play_direct : undefined,
+    play_remux: typeof it.play_remux === 'string' ? it.play_remux : undefined,
+    hardsub: Boolean(it.hardsub),
+    wave_slot: typeof it.wave_slot === 'string' ? it.wave_slot : undefined,
     actor: typeof it.actor === 'string' ? it.actor : undefined,
     actor_img: typeof it.actor_img === 'string' ? it.actor_img : undefined,
     actor_id: typeof it.actor_id === 'number' ? it.actor_id : undefined,
     palette: it.palette as ShortsItem['palette'],
     cues: Array.isArray(it.cues) ? (it.cues as ShortsItem['cues']) : undefined,
   }));
+}
+
+export async function sendShortsFeedback(payload: {
+  canonical_key: string;
+  event: 'skip_fast' | 'complete' | 'like' | 'jump_full';
+  watch_ms?: number;
+  heat_level?: string;
+}): Promise<void> {
+  if (demo() || !payload.canonical_key) return;
+  try {
+    await transport.request('/api/v1/ai/shorts/feedback', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // non-fatal telemetry
+  }
 }
 
 export async function fetchFavorites(): Promise<MediaItem[]> {
@@ -1285,10 +1595,20 @@ export async function fetchWatchLater(): Promise<MediaItem[]> {
   return res.items ?? [];
 }
 
-export async function fetchHistory(): Promise<MediaItem[]> {
+export async function fetchHistory(order: 'recent' | 'plays' = 'recent'): Promise<MediaItem[]> {
   if (demo()) return DEMO_ITEMS.filter((m) => (m.position || 0) > 0);
-  const res = await transport.request<{ items?: MediaItem[] }>('/api/user/history?limit=120');
+  const res = await transport.request<{ items?: MediaItem[] }>(`/api/user/history?limit=120&order=${order}`);
   return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function deleteHistoryItem(itemId: number): Promise<void> {
+  if (demo()) return;
+  await transport.request(`/api/user/history/${itemId}`, { method: 'DELETE' });
+}
+
+export async function clearHistory(): Promise<void> {
+  if (demo()) return;
+  await transport.request('/api/user/history', { method: 'DELETE' });
 }
 
 export async function fetchCollections(): Promise<CollectionItem[]> {
@@ -1332,11 +1652,11 @@ export async function fetchTaste(): Promise<TasteResponse> {
   return transport.request<TasteResponse>('/api/user/taste?limit=12');
 }
 
-export async function setDailyPreset(preset: string): Promise<void> {
+export async function setDailyPreset(preset: string, exploreRatio?: number): Promise<void> {
   if (demo()) return;
   await transport.request('/api/user/daily', {
     method: 'PUT',
-    body: JSON.stringify({ preset }),
+    body: JSON.stringify(exploreRatio !== undefined ? { preset, explore_ratio: exploreRatio } : { preset }),
   });
 }
 

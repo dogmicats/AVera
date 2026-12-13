@@ -1628,6 +1628,25 @@ export async function createSmartCollection(name: string, description: string, r
   });
 }
 
+export async function fetchSmartCollectionItems(collectionId: number): Promise<Array<Record<string, unknown>>> {
+  const res = await transport.request<{ items?: Array<Record<string, unknown>> }>(`/api/v1/collections/smart/${collectionId}/items`);
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+export async function updateSmartCollection(
+  collectionId: number,
+  patch: { name?: string; rules?: Record<string, unknown> },
+): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/collections/smart/${collectionId}`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function deleteSmartCollection(collectionId: number): Promise<void> {
+  await transport.request(`/api/v1/collections/smart/${collectionId}`, { method: 'DELETE' });
+}
+
 export async function fetchMomentPlaylists(): Promise<Array<Record<string, unknown>>> {
   const res = await transport.request<{ items?: Array<Record<string, unknown>> }>('/api/v1/collections/moments');
   return Array.isArray(res.items) ? res.items : [];
@@ -1640,6 +1659,20 @@ export async function createMomentPlaylist(name: string, description = ''): Prom
   });
 }
 
+export async function updateMomentPlaylist(
+  playlistId: number,
+  patch: { name?: string; description?: string },
+): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/collections/moments/${playlistId}`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function deleteMomentPlaylist(playlistId: number): Promise<void> {
+  await transport.request(`/api/v1/collections/moments/${playlistId}`, { method: 'DELETE' });
+}
+
 export async function addMomentPlaylistItem(
   playlistId: number,
   payload: { canonical_key: string; start_ms: number; end_ms: number; label: string; quote_text?: string },
@@ -1648,6 +1681,21 @@ export async function addMomentPlaylistItem(
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export async function deleteMomentPlaylistItem(playlistId: number, entryId: number): Promise<void> {
+  await transport.request(`/api/v1/collections/moments/${playlistId}/items/${entryId}`, { method: 'DELETE' });
+}
+
+export async function hideFacetTagV1(tagName: string): Promise<void> {
+  await transport.request(`/api/user/facets/tag/${encodeURIComponent(tagName)}/hide`, {
+    method: 'POST',
+    body: JSON.stringify({ hidden: true }),
+  });
+}
+
+export async function fetchTierSnapshotDetailV1(sid: number): Promise<Record<string, unknown>> {
+  return transport.request(`/api/v1/tier/snapshots/${sid}`);
 }
 
 // --- 13. Full 14-Report Stats, Annual Report, Cast Tokens, Virtual Facets, Update Manifest ---

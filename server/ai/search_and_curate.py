@@ -14,12 +14,13 @@ import httpx
 from server.ai.vision import public_fetch
 import re
 from collections import Counter
-from typing import Any
+from typing import Any, Callable
 
 from server.ai.palette import PaletteService, classify_palette_mood
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.text_norm import norm_query, rel_score
+from server.media.classifier import catalog_content_type, content_type_filter
 from server.providers.base import compute_marks
 from server.scraper.rule_packs import RulePackManager
 
@@ -54,6 +55,33 @@ _KNOWN_FORMER_NAMES: list[tuple[str, ...]] = [
 
 
 _UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
+
+def watch_weight(row: Any, today: dt.date) -> float:
+    duration = float(row["duration"] or 0)
+    ratio = float(row["position"] or 0) / duration if duration > 0 else 0
+    weight = 0.0
+    if row["finished"] or ratio >= 0.85:
+        weight = 0.8
+    elif ratio >= 0.4:
+        weight = 0.35
+    elif 0 < ratio < 0.15:
+        weight = -0.5
+    plays = int(row["plays"] or 0)
+    if plays >= 2:
+        weight += min(0.5, 0.15 * (plays - 1))
+    try:
+        age = (today - dt.date.fromisoformat(str(row["played_at"])[:10])).days
+    except ValueError:
+        age = 0
+    return weight * (1.0 if age <= 30 else 0.6 if age <= 90 else 0.25)
+
+
+def era_and_prefix(release: str, number: str) -> tuple[str, str]:
+    year = (release or "")[:4]
+    era = f"{int(year) // 10 * 10}s" if year.isdecimal() else ""
+    prefix = re.match(r"[A-Z]+", (number or "").strip().upper())
+    return era, prefix.group() if prefix else ""
+
 
 def _norm_number(num: str) -> str:
     s = re.sub(r"[^A-Za-z0-9\-]", "", str(num or "").upper()).strip("-")
@@ -481,6 +509,7 @@ class SearchAndCurateService:
             "films": films_out,
             "stills": stills_out[:limit],
             "total": len(fused),
+            "strict_hits": sum(1 for score, _, _ in text_scored if score > 0 or not qspec["keywords"]),
         }
 
     smart_search = search_3d
@@ -575,7 +604,7 @@ class SearchAndCurateService:
         day = date_iso or dt.date.today().isoformat()
         with self.db.user_db() as uconn:
             favs = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,)).fetchall()}
-            hist_rows = uconn.execute("SELECT canonical_key, plays, played_at FROM history WHERE user_id = ?", (user_id,)).fetchall()
+            hist_rows = uconn.execute("SELECT canonical_key, position, duration, finished, plays, played_at FROM history WHERE user_id = ?", (user_id,)).fetchall()
             ratings = {r["canonical_key"]: int(r["score"]) for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,)).fetchall()}
             tombstones = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,)).fetchall()}
             pal_map = {r["canonical_key"]: r["dominant"] for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()}
@@ -587,11 +616,12 @@ class SearchAndCurateService:
         disliked = {ck for ck, sc in ratings.items() if sc <= 2} | tombstones
         exclude = seen | disliked
 
+        as_of = dt.date.fromisoformat(day)
         ck_weight: Counter[str] = Counter()
         for ck in favs:
             ck_weight[ck] += 3.0
         for h in hist_rows:
-            ck_weight[h["canonical_key"]] += 1.0 + min(3.0, int(h["plays"] or 1) * 0.5)
+            ck_weight[h["canonical_key"]] += watch_weight(h, as_of)
         for ck, sc in ratings.items():
             if sc >= 4:
                 ck_weight[ck] += float(sc)
@@ -619,7 +649,7 @@ class SearchAndCurateService:
                 dict(r)
                 for r in cconn.execute(
                     "SELECT id, canonical_key, number, title, content_type, actors_json, tags_json, studio, series, "
-                    "release_date, scores_json, poster_path, fanart_path, extrafanart_json, updated_at "
+                    "release_date, scores_json, poster_path, fanart_path, extrafanart_json, created_at, updated_at "
                     "FROM catalog_items ORDER BY id DESC"
                 ).fetchall()
                 if (allowed_item_ids is None or int(r["id"]) in allowed_item_ids)
@@ -634,6 +664,10 @@ class SearchAndCurateService:
         mood_w: Counter[str] = Counter()
         plot_w: Counter[str] = Counter()
         known_actors: set[str] = set()
+        era_w: Counter[str] = Counter()
+        prefix_w: Counter[str] = Counter()
+        actor_views: Counter[str] = Counter()
+        actor_ratings: dict[str, tuple[int, str, str]] = {}
 
         parsed_rows: list[dict[str, Any]] = []
         for r in all_rows:
@@ -645,7 +679,18 @@ class SearchAndCurateService:
             mood = classify_palette_mood(pal_map[ck]) if ck in pal_map else ""
             ptags = plot_map.get(ck, [])
             w = ck_weight.get(ck, 0.0)
-            if w > 0:
+            era, prefix = era_and_prefix(r["release_date"], r["number"])
+            if ck in seen:
+                actor_views.update(set(actors))
+            if ratings.get(ck, 0) >= 4:
+                for a in actors:
+                    evidence = (ratings[ck], r["title"] or r["number"] or ck, ck)
+                    actor_ratings[a] = max(actor_ratings.get(a, evidence), evidence)
+            if w:
+                if era:
+                    era_w[era] += w
+                if prefix:
+                    prefix_w[prefix] += w
                 for a in actors:
                     actor_w[a] += w
                     known_actors.add(a)
@@ -670,6 +715,8 @@ class SearchAndCurateService:
                 **r,
                 "actors": actors,
                 "tags": tags,
+                "era": era,
+                "prefix": prefix,
                 "ptags": ptags,
                 "mood": mood,
                 "rating_val": rating_val,
@@ -678,7 +725,7 @@ class SearchAndCurateService:
 
         candidates = [r for r in parsed_rows if r["canonical_key"] not in exclude]
         if not candidates:
-            candidates = list(parsed_rows)
+            return []
 
         def _det_shuffle(pool: list[dict[str, Any]], salt: str) -> list[dict[str, Any]]:
             seed_int = int(hashlib.sha256(f"{day}:{user_id}:{preset}:{salt}".encode("utf-8")).hexdigest()[:12], 16)
@@ -692,6 +739,7 @@ class SearchAndCurateService:
             s += sum(plot_w.get(pt, 0.0) * 1.5 for pt in item["ptags"])
             if item["mood"]:
                 s += mood_w.get(item["mood"], 0.0) * 0.8
+            s += era_w[item["era"]] * 0.3 + prefix_w[item["prefix"]] * 0.6
             s += item["rating_val"] * 0.5
             return s
 
@@ -699,7 +747,38 @@ class SearchAndCurateService:
         picked: list[dict[str, Any]] = []
         picked_cks: set[str] = set()
 
-        def _take(pool: list[dict[str, Any]], reason: str, text_fn, n: int) -> int:
+        actor_hits: Counter[str] = Counter()
+        series_hits: Counter[str] = Counter()
+        prefix_hits: Counter[str] = Counter()
+
+        def fresh_reason(item: dict[str, Any]) -> str:
+            try:
+                days = max(0, (as_of - dt.date.fromisoformat(item["created_at"][:10])).days)
+                label = f"新入库 {days} 天" if days <= 30 else f"入库 {days} 天"
+            except ValueError:
+                label = "尚未看过"
+            return f"{label} · {item['rating_val']:g} 分" if item["rating_val"] else label
+
+        def taste_reason(item: dict[str, Any]) -> str:
+            for actor in item["actors"]:
+                if actor in actor_ratings:
+                    stars, title, source = actor_ratings[actor]
+                    if source != item["canonical_key"]:
+                        return f"你给《{title}》打了 {stars} 星 · 同演员"
+            for actor in item["actors"]:
+                if actor_views[actor]:
+                    return f"你看过 {actor} 的 {actor_views[actor]} 部"
+            for tag in item["tags"]:
+                if tag_w[tag] > 0:
+                    return f"偏好题材 · {tag}"
+            if prefix_w[item["prefix"]] > 0:
+                return f"同番号前缀 · {item['prefix']}"
+            if era_w[item["era"]] > 0:
+                return f"偏好年代 · {item['era']}"
+            return fresh_reason(item)
+
+        def _take(pool: list[dict[str, Any]], reason: str, text_fn: Callable[[dict[str, Any]], str],
+                  n: int, *, diversify: bool = True) -> int:
             got = 0
             for item in pool:
                 if got >= n or len(picked) >= limit:
@@ -707,6 +786,15 @@ class SearchAndCurateService:
                 ck = item["canonical_key"]
                 if ck in picked_cks:
                     continue
+                series, prefix = item["series"], item["prefix"]
+                if diversify and (
+                    (series and series_hits[series] >= 1) or (prefix and prefix_hits[prefix] >= 2)
+                    or any(actor_hits[a] >= 2 for a in item["actors"])
+                ):
+                    continue
+                actor_hits.update(set(item["actors"]))
+                series_hits[series] += 1
+                prefix_hits[prefix] += 1
                 picked_cks.add(ck)
                 picked.append({
                     "id": int(item["id"]),
@@ -729,24 +817,24 @@ class SearchAndCurateService:
             _take(
                 taste_pool,
                 "taste",
-                lambda x: f"符合你的双维口味 · {x['actors'][0]}" if x["actors"] else "符合你的剧情与视觉偏好",
+                taste_reason,
                 quotas["taste"],
             )
         if quotas.get("similar", 0):
-            top_tags = {t for t, _ in tag_w.most_common(6)}
+            top_tags = {t for t, w in tag_w.most_common(6) if w > 0}
             sim_pool = [x for x in taste_pool if set(x["tags"]) & top_tags] or taste_pool
-            _take(sim_pool, "similar", lambda x: "与你常看的题材高度契合", quotas["similar"])
+            _take(sim_pool, "similar", taste_reason, quotas["similar"])
         if quotas.get("series", 0):
-            top_ser = {s for s, _ in series_w.most_common(4)}
+            top_ser = {s for s, w in series_w.most_common(4) if w > 0}
             ser_pool = _det_shuffle([x for x in candidates if x["series"] in top_ser], "series")
             _take(ser_pool, "series", lambda x: f"《{x['series']}》同一系列", quotas["series"])
         if quotas.get("studio", 0):
-            top_st = {s for s, _ in studio_w.most_common(3)}
+            top_st = {s for s, w in studio_w.most_common(3) if w > 0}
             st_pool = _det_shuffle([x for x in candidates if x["studio"] in top_st], "studio")
-            _take(st_pool, "studio", lambda x: f"你常看 {x['studio']}", quotas["studio"])
+            _take(st_pool, "studio", lambda x: f"同片商 · {x['studio']}", quotas["studio"])
         if quotas.get("fresh", 0):
-            fresh_pool = sorted(candidates, key=lambda x: str(x["updated_at"] or ""), reverse=True)[: max(30, limit * 3)]
-            _take(_det_shuffle(fresh_pool, "fresh"), "fresh", lambda _x: "近期新入库 · 尚未看过", quotas["fresh"])
+            fresh_pool = sorted(candidates, key=lambda x: x["created_at"], reverse=True)[: max(30, limit * 3)]
+            _take(_det_shuffle(fresh_pool, "fresh"), "fresh", fresh_reason, quotas["fresh"])
         if quotas.get("top", 0):
             top_pool = sorted([x for x in candidates if x["rating_val"] > 0], key=lambda x: -x["rating_val"])
             _take(_det_shuffle(top_pool[: max(30, limit * 3)], "top"), "top", lambda x: f"库内高分 {x['rating_val']:.1f} · 你还没看", quotas["top"])
@@ -756,12 +844,16 @@ class SearchAndCurateService:
             _take(
                 exp_pool,
                 "explore",
-                lambda x: f"换换口味 · 没看过的 {x['actors'][0]}" if x["actors"] else "换换口味 · 探索新片",
+                fresh_reason,
                 quotas["explore"],
             )
 
         if len(picked) < limit:
-            _take(_det_shuffle(candidates, "fallback"), "explore", lambda _x: "库内精选 · 你还没看", limit - len(picked))
+            fallback = _det_shuffle(candidates, "fallback")
+            _take(fallback, "explore", fresh_reason, limit - len(picked))
+            # Preserve the requested shelf size for catalogs with too few distinct credits.
+            if len(picked) < limit:
+                _take(fallback, "explore", fresh_reason, limit - len(picked), diversify=False)
 
         return picked
 
@@ -771,10 +863,11 @@ class SearchAndCurateService:
         user_id: int = 1,
         preset: str = "balanced",
         explore_ratio: float | None = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             favs = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,)).fetchall()}
-            hist = uconn.execute("SELECT canonical_key, position, plays FROM history WHERE user_id = ?", (user_id,)).fetchall()
+            hist = uconn.execute("SELECT canonical_key, position, duration, finished, plays, played_at FROM history WHERE user_id = ?", (user_id,)).fetchall()
             ratings = {r["canonical_key"]: int(r["score"]) for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,)).fetchall()}
             pal_map = {r["canonical_key"]: r["dominant"] for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()}
             plot_tags = uconn.execute(
@@ -785,7 +878,7 @@ class SearchAndCurateService:
         for ck in favs:
             weights[ck] += 3.0
         for h in hist:
-            weights[h["canonical_key"]] += 1.0 + min(3.0, int(h["plays"] or 1) * 0.5)
+            weights[h["canonical_key"]] += watch_weight(h, dt.date.today())
         for ck, sc in ratings.items():
             if sc >= 4:
                 weights[ck] += float(sc)
@@ -814,7 +907,7 @@ class SearchAndCurateService:
             plot_axis[pt["name"]] += weights.get(pt["canonical_key"], 1.0)
 
         daily_films = self.build_daily_recommendations(
-            limit=12, preset=preset, explore_ratio=explore_ratio, user_id=user_id
+            limit=12, preset=preset, explore_ratio=explore_ratio, user_id=user_id, allowed_library_keys=allowed_library_keys
         )
 
         return {
@@ -857,7 +950,46 @@ class SearchAndCurateService:
             sid = int(cur.lastrowid)
         return {"ok": True, "id": sid, "name": name.strip(), "rules": rules}
 
-    def list_smart_collections(self, *, user_id: int = 1) -> list[dict[str, Any]]:
+    def update_smart_collection(
+        self, collection_id: int, *, user_id: int, name: str | None = None, rules: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self.db.user_db() as conn:
+            row = conn.execute(
+                "UPDATE smart_collections SET name=COALESCE(?,name), rules_json=COALESCE(?,rules_json), updated_at=? "
+                "WHERE id=? AND user_id=? RETURNING name, rules_json",
+                (name.strip() if name is not None else None, json.dumps(rules, ensure_ascii=False) if rules is not None else None,
+                 utc_now_iso(), collection_id, user_id),
+            ).fetchone()
+        if not row:
+            raise FileNotFoundError("智能片单不存在")
+        return {"ok": True, "id": collection_id, "name": row["name"], "rules": json.loads(row["rules_json"])}
+
+    def delete_smart_collection(self, collection_id: int, *, user_id: int) -> dict[str, Any]:
+        with self.db.user_db() as conn:
+            removed = conn.execute("DELETE FROM smart_collections WHERE id=? AND user_id=?", (collection_id, user_id)).rowcount
+        if not removed:
+            raise FileNotFoundError("智能片单不存在")
+        return {"ok": True, "removed": removed}
+
+    def smart_collection_items(
+        self, collection_id: int, *, user_id: int, sign_fn: Callable[[int], dict[str, Any]],
+        allowed_library_keys: set[str] | None, private_hidden_ids: set[int],
+    ) -> dict[str, Any]:
+        with self.db.user_db() as conn:
+            row = conn.execute(
+                "SELECT rules_json FROM smart_collections WHERE id=? AND user_id=?", (collection_id, user_id),
+            ).fetchone()
+        if not row:
+            raise FileNotFoundError("智能片单不存在")
+        items = self.evaluate_smart_collection(
+            json.loads(row[0]), user_id=user_id, sign_fn=sign_fn,
+            allowed_library_keys=allowed_library_keys, private_hidden_ids=private_hidden_ids,
+        )
+        return {"ok": True, "items": items, "total": len(items), "match_count": len(items), "matched_count": len(items)}
+
+    def list_smart_collections(
+        self, *, user_id: int = 1, allowed_library_keys: set[str] | None = None, private_hidden_ids: set[int] | None = None,
+    ) -> list[dict[str, Any]]:
         with self.db.user_db() as uconn:
             rows = uconn.execute(
                 "SELECT * FROM smart_collections WHERE user_id = ? ORDER BY id DESC",
@@ -867,29 +999,49 @@ class SearchAndCurateService:
         for r in rows:
             d = dict(r)
             d["rules"] = json.loads(d.pop("rules_json", "{}") or "{}")
-            d["matched_count"] = len(self.evaluate_smart_collection(d["rules"], user_id=user_id))
+            d["match_count"] = d["matched_count"] = len(self.evaluate_smart_collection(
+                d["rules"], user_id=user_id, allowed_library_keys=allowed_library_keys, private_hidden_ids=private_hidden_ids,
+            ))
             out.append(d)
         return out
 
-    def evaluate_smart_collection(self, rules: dict[str, Any], *, user_id: int = 1) -> list[dict[str, Any]]:
+    def evaluate_smart_collection(
+        self, rules: dict[str, Any], *, user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None, private_hidden_ids: set[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        if allowed_library_keys is not None and not allowed_library_keys:
+            return []
+        if private_hidden_ids is None and getattr(self, "smart_groups", None):
+            private_hidden_ids = self.smart_groups.get_hidden_item_ids(scope="catalog")
+        min_rating = float(rules.get("min_rating") or 0)
+        types = content_type_filter(str(rules.get("content_type") or ""))
         min_score = float(rules.get("min_score") or 0)
         actor = str(rules.get("actor") or "").strip()
         tag = str(rules.get("tag") or "").strip()
-        req_marks = list(rules.get("marks") or [])
+        req_marks = rules.get("marks") or []
+        if isinstance(req_marks, str):
+            req_marks = [m.strip() for m in req_marks.split(",") if m.strip()]
         mood_want = str(rules.get("mood") or "").strip()
         unwatched = bool(rules.get("unwatched", False))
         min_year = int(rules.get("min_year") or 0)
 
         with self.db.user_db() as uconn:
+            ratings = dict(uconn.execute(
+                "SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,),
+            )) if min_rating else {}
             watched = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM history WHERE user_id = ?", (user_id,)).fetchall()}
             pal_map = {r["canonical_key"]: r["dominant"] for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()}
 
         with self.db.catalog_db() as cconn:
             items = cconn.execute(
-                "SELECT id, canonical_key, number, title, actors_json, tags_json, release_date, scores_json FROM catalog_items ORDER BY updated_at DESC"
+                "SELECT id, canonical_key, number, title, actors_json, tags_json, release_date, scores_json, "
+                "content_type, poster_path FROM catalog_items ORDER BY updated_at DESC"
             ).fetchall()
             vmap: dict[int, tuple[list[str], bool]] = {}
-            for s in cconn.execute("SELECT item_id, version_tags_json, has_external_sub FROM catalog_sources").fetchall():
+            for s in cconn.execute("SELECT item_id, library_key, version_tags_json, has_external_sub FROM catalog_sources"):
+                if allowed_library_keys is not None and s["library_key"] not in allowed_library_keys:
+                    continue
                 iid = int(s["item_id"])
                 pt, ps = vmap.get(iid, ([], False))
                 pt.extend(json.loads(s["version_tags_json"] or "[]"))
@@ -898,6 +1050,13 @@ class SearchAndCurateService:
         matched = []
         for r in items:
             ck = r["canonical_key"]
+            iid = int(r["id"])
+            if (private_hidden_ids and iid in private_hidden_ids) or (allowed_library_keys is not None and iid not in vmap):
+                continue
+            if min_rating and ratings.get(ck, 0) < min_rating:
+                continue
+            if types and catalog_content_type(r["content_type"]) not in types:
+                continue
             if unwatched and ck in watched:
                 continue
             rel = str(r["release_date"] or "")
@@ -910,7 +1069,12 @@ class SearchAndCurateService:
             if tag and tag not in tags:
                 continue
             scores = json.loads(r["scores_json"] or "{}")
-            top_sc = max((float(v) for v in scores.values() if v), default=0.0)
+            top_sc = 0.0
+            for score in scores.values():
+                try:
+                    top_sc = max(top_sc, float(score))
+                except (ValueError, TypeError):
+                    continue
             if min_score > 0 and top_sc < min_score:
                 continue
             vt, hs = vmap.get(int(r["id"]), ([], False))
@@ -920,6 +1084,8 @@ class SearchAndCurateService:
             if mood_want and classify_palette_mood(pal_map.get(ck, "")) != mood_want:
                 continue
             matched.append({
+                "id": iid,
+                "poster": sign_fn(iid).get("thumb_md", "") if sign_fn and r["poster_path"] else "",
                 "canonical_key": ck,
                 "number": r["number"],
                 "title": r["title"],
@@ -964,7 +1130,42 @@ class SearchAndCurateService:
             mid = int(cur.lastrowid)
         return {"ok": True, "id": mid, "playlist_id": playlist_id, "canonical_key": canonical_key}
 
-    def list_moment_playlists(self, *, user_id: int = 1) -> list[dict[str, Any]]:
+    def update_moment_playlist(
+        self, playlist_id: int, *, user_id: int, name: str | None = None, description: str | None = None,
+    ) -> dict[str, Any]:
+        with self.db.user_db() as conn:
+            row = conn.execute(
+                "UPDATE moment_playlists SET name=COALESCE(?,name), description=COALESCE(?,description), updated_at=? "
+                "WHERE id=? AND user_id=? RETURNING name, description",
+                (name.strip() if name is not None else None, description.strip() if description is not None else None,
+                 utc_now_iso(), playlist_id, user_id),
+            ).fetchone()
+        if not row:
+            raise FileNotFoundError("片段合辑不存在")
+        return {"ok": True, "id": playlist_id, **dict(row)}
+
+    def delete_moment_playlist(self, playlist_id: int, *, user_id: int) -> dict[str, Any]:
+        with self.db.user_db() as conn:
+            removed = conn.execute("DELETE FROM moment_playlists WHERE id=? AND user_id=?", (playlist_id, user_id)).rowcount
+        if not removed:
+            raise FileNotFoundError("片段合辑不存在")
+        return {"ok": True, "removed": removed}
+
+    def remove_moment_playlist_item(self, playlist_id: int, item_id: int, *, user_id: int) -> dict[str, Any]:
+        with self.db.user_db() as conn:
+            removed = conn.execute(
+                "DELETE FROM moment_playlist_items WHERE id=? AND playlist_id=? "
+                "AND EXISTS (SELECT 1 FROM moment_playlists WHERE id=? AND user_id=?)",
+                (item_id, playlist_id, playlist_id, user_id),
+            ).rowcount
+        if not removed:
+            raise FileNotFoundError("片段不存在")
+        return {"ok": True, "removed": removed}
+
+    def list_moment_playlists(
+        self, *, user_id: int = 1, sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        allowed_library_keys: set[str] | None = None, private_hidden_ids: set[int] | None = None,
+    ) -> list[dict[str, Any]]:
         with self.db.user_db() as uconn:
             pls = [dict(r) for r in uconn.execute("SELECT * FROM moment_playlists WHERE user_id = ? ORDER BY id DESC", (user_id,)).fetchall()]
             for pl in pls:
@@ -975,6 +1176,32 @@ class SearchAndCurateService:
                         (pl["id"],),
                     ).fetchall()
                 ]
+        keys = list({item["canonical_key"] for pl in pls for item in pl["items"]})
+        films: dict[str, dict[str, Any]] = {}
+        with self.db.catalog_db() as conn:
+            for i in range(0, len(keys), 500):
+                batch = keys[i:i + 500]
+                ph = ",".join("?" * len(batch))
+                sql = f"SELECT id, canonical_key, number, title, poster_path FROM catalog_items WHERE canonical_key IN ({ph})"
+                if allowed_library_keys is not None:
+                    sql += " AND id IN (SELECT item_id FROM catalog_sources WHERE library_key IN (SELECT value FROM json_each(?)))"
+                    batch.append(json.dumps(sorted(allowed_library_keys)))
+                for iid, ck, number, title, poster in conn.execute(sql, batch):
+                    if private_hidden_ids and iid in private_hidden_ids:
+                        continue
+                    films[ck] = {
+                        "item_id": iid, "number": number, "title": title,
+                        "poster": sign_fn(iid).get("thumb_md", "") if sign_fn and poster else "",
+                    }
+        for pl in pls:
+            visible = []
+            for item in pl["items"]:
+                film = films.get(item["canonical_key"])
+                if not film and (allowed_library_keys is not None or private_hidden_ids):
+                    continue
+                item.update(film or {"item_id": 0, "number": "", "title": "", "poster": ""})
+                visible.append(item)
+            pl["items"] = visible
         return pls
 
     # ------------------------------------------------------------------

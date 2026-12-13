@@ -4,6 +4,7 @@ import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-q
 import {
   BarChart3,
   Cast,
+  Edit3,
   Flame,
   FolderHeart,
   Heart,
@@ -14,14 +15,18 @@ import {
   Palette,
   Play,
   Plus,
+  Search,
   Sparkles,
   Trash2,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { formatMs, formatTime } from '@/adapters/player';
 import {
+  clearHistory,
   createCollection,
   deleteCollection,
+  deleteHistoryItem,
+  deleteItemComment,
   fetchActors,
   fetchCollections,
   fetchFacets,
@@ -32,16 +37,21 @@ import {
   fetchStatsOverview,
   fetchTaste,
   fetchWatchLater,
+  renameCollection,
   setDailyPreset,
 } from '@/api/client';
 import {
   createMomentPlaylist,
   createSmartCollection,
+  deleteMomentPlaylist,
+  deleteMomentPlaylistItem,
+  deleteSmartCollection,
   fetchAllAnnotations,
   fetchCastTokens,
   fetchLikedStills,
   fetchMomentPlaylists,
   fetchMyComments,
+  fetchSmartCollectionItems,
   fetchSmartCollections,
   fetchUpdateManifest,
   revokeCastToken,
@@ -199,7 +209,7 @@ export const MinePage: React.FC = () => {
 
   const favorites = useQuery({ queryKey: ['favorites'], queryFn: fetchFavorites });
   const watchLater = useQuery({ queryKey: ['watch-later'], queryFn: fetchWatchLater });
-  const history = useQuery({ queryKey: ['history'], queryFn: fetchHistory });
+  const history = useQuery({ queryKey: ['history'], queryFn: () => fetchHistory('recent') });
   const { data: stats } = useQuery({ queryKey: ['stats-overview'], queryFn: fetchStatsOverview });
   const { data: calendar = [] } = useQuery({ queryKey: ['stats-calendar'], queryFn: fetchStatsCalendar });
   const favoriteCount = stats?.favorites ?? favorites.data?.length;
@@ -262,9 +272,7 @@ export const MinePage: React.FC = () => {
       {route.tab === 'footprint' && (
         <>
           <SubPills label="足迹" options={footprintTabs} active={route.sub} onChange={(sub) => go('footprint', sub)} />
-          {route.sub === 'history' && (queryNotice(history) ?? (
-            <PosterGrid items={history.data ?? []} title="还没有观看记录" desc="播放影片后，可以在这里继续看。" />
-          ))}
+          {route.sub === 'history' && <WatchHistoryView />}
           {route.sub === 'watch_later' && (queryNotice(watchLater) ?? (
             <PosterGrid items={watchLater.data ?? []} title="还没有待看影片" desc="在影片详情点「稍后再看」，就能放进这里。" />
           ))}
@@ -301,6 +309,149 @@ export const MinePage: React.FC = () => {
     </div>
   );
 };
+
+function WatchHistoryView() {
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const { pushToast } = useApp();
+  const [order, setOrder] = useState<'recent' | 'plays'>('recent');
+  const [kw, setKw] = useState('');
+  const [unfinishedOnly, setUnfinishedOnly] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  const q = useQuery({
+    queryKey: ['history', order],
+    queryFn: () => fetchHistory(order),
+  });
+
+  const filtered = (q.data ?? []).filter((m) => {
+    if (unfinishedOnly && m.duration && m.position && m.position / m.duration >= 0.95) return false;
+    if (kw.trim()) {
+      const low = kw.trim().toLowerCase();
+      return (
+        String(m.number || '').toLowerCase().includes(low) ||
+        String(m.title || '').toLowerCase().includes(low) ||
+        (m.actors || []).some((a) => a.toLowerCase().includes(low))
+      );
+    }
+    return true;
+  });
+
+  if (q.isLoading) return queryNotice(q);
+  if (q.isError) return queryNotice(q);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[var(--text-dim)] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              value={kw}
+              onChange={(e) => setKw(e.target.value)}
+              placeholder="搜番号、片名或演员…"
+              className="pl-8 pr-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-48 focus:outline-none focus:border-[var(--ink)]"
+            />
+          </div>
+          <GlassCapsule size="sm" active={order === 'recent'} onClick={() => setOrder('recent')}>最近观看</GlassCapsule>
+          <GlassCapsule size="sm" active={order === 'plays'} onClick={() => setOrder('plays')}>看得最多</GlassCapsule>
+          <GlassCapsule size="sm" active={unfinishedOnly} onClick={() => setUnfinishedOnly((v) => !v)}>仅未看完</GlassCapsule>
+        </div>
+        {(q.data?.length ?? 0) > 0 ? (
+          <GlassCapsule
+            size="sm"
+            active={confirmClear}
+            onClick={async () => {
+              if (!confirmClear) {
+                setConfirmClear(true);
+                window.setTimeout(() => setConfirmClear(false), 3500);
+                return;
+              }
+              await clearHistory();
+              setConfirmClear(false);
+              pushToast('已清空全部观影历史', 'info');
+              void qc.invalidateQueries({ queryKey: ['history'] });
+            }}
+          >
+            <Trash2 className="w-3.5 h-3.5" /> {confirmClear ? '再点确认清空' : '清空记录'}
+          </GlassCapsule>
+        ) : null}
+      </div>
+
+      {filtered.length === 0 ? (
+        <EmptyGlassState title="还没有符合条件的观看记录" desc="播放影片后，可以在这里按进度续播或管理记录。" />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {filtered.map((m) => {
+            const dur = m.duration || 0;
+            const pos = m.position || 0;
+            const pct = dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : 0;
+            const done = pct >= 95;
+            return (
+              <div key={m.id} className="glass-card p-3 flex items-center gap-3 text-xs group">
+                <button
+                  type="button"
+                  onClick={() => navigate(`/play/${m.id}?t=${Math.floor(pos)}`)}
+                  className="relative w-28 aspect-video rounded-xl overflow-hidden bg-black/50 shrink-0 cursor-pointer"
+                >
+                  {(m.fanart || m.poster) ? (
+                    <img
+                      src={transport.resolveMediaUrl(m.fanart || m.poster)}
+                      alt={m.number}
+                      className="w-full h-full object-cover object-[50%_20%]"
+                    />
+                  ) : null}
+                  <div className="absolute inset-x-0 bottom-0 h-1 bg-white/15">
+                    <div className="h-full bg-[var(--accent)]" style={{ width: `${Math.max(4, pct)}%` }} />
+                  </div>
+                </button>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/item/${m.id}`)}
+                    className="block text-left font-semibold text-white hover:text-[var(--ink)] truncate w-full cursor-pointer"
+                  >
+                    <span className="font-mono text-[var(--ink)] mr-1.5">{m.number}</span>
+                    {m.title}
+                  </button>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-dim)] tabular-nums">
+                    {done ? (
+                      <span className="text-emerald-300 font-medium">✓ 已看完 · 100%</span>
+                    ) : (
+                      <span>看到 {formatTime(pos)}{dur > 0 ? ` · ${pct}%` : ''}</span>
+                    )}
+                    {(() => {
+                      const playsCount = Number((m as MediaItem & { plays?: number }).plays || 0);
+                      return playsCount > 1 ? <span>· 播过 {playsCount} 次</span> : null;
+                    })()}
+                    {m.my_rating ? <span className="text-[var(--gold)]">· ★{m.my_rating}</span> : null}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <GlassCapsule size="sm" onClick={() => navigate(`/play/${m.id}?t=${Math.floor(pos)}`)}>
+                    <Play className="w-3 h-3 fill-current" /> 续播
+                  </GlassCapsule>
+                  <button
+                    type="button"
+                    title="移除该条记录"
+                    onClick={async () => {
+                      await deleteHistoryItem(m.id);
+                      pushToast(`已移除 ${m.number} 的观看记录`, 'info');
+                      void qc.invalidateQueries({ queryKey: ['history'] });
+                    }}
+                    className="p-1.5 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function facetUrl(kind: string, name: string) {
   return `/library?facetKind=${kind}&facetName=${encodeURIComponent(name)}`;
@@ -433,12 +584,21 @@ function Collections() {
   const [smartMinRating, setSmartMinRating] = useState(4);
   const [smartMark, setSmartMark] = useState('中字');
   const [saving, setSaving] = useState(false);
+  const [renamingFolderId, setRenamingFolderId] = useState<number | null>(null);
+  const [renamingFolderName, setRenamingFolderName] = useState('');
+  const [openSmartId, setOpenSmartId] = useState<number | null>(null);
+  const [openMomentId, setOpenMomentId] = useState<number | null>(null);
 
   const folders = useQuery({ queryKey: ['collections'], queryFn: fetchCollections });
   const smart = useQuery({
     queryKey: ['v1-smart-cols'],
     queryFn: fetchSmartCollections,
     enabled: !transport.isDemoMode(),
+  });
+  const smartItems = useQuery({
+    queryKey: ['v1-smart-col-items', openSmartId],
+    queryFn: () => fetchSmartCollectionItems(openSmartId!),
+    enabled: openSmartId != null && !transport.isDemoMode(),
   });
   const moments = useQuery({
     queryKey: ['v1-moment-lists'],
@@ -547,73 +707,275 @@ function Collections() {
       )}
 
       <section>
-        <SectionHeader title="收藏夹" badge={folders.data?.length.toString()} />
+        <SectionHeader
+          title="收藏夹"
+          badge={folders.data?.length.toString()}
+          action={
+            <GlassCapsule size="sm" onClick={() => navigate('/library?collection=none')}>
+              查看未归类收藏
+            </GlassCapsule>
+          }
+        />
         {queryNotice(folders) ?? (folders.data?.length ? (
           <div className={cardGrid}>
             {folders.data.map((c) => (
               <div key={c.id} className="group glass-card relative flex items-center">
-                <button
-                  type="button"
-                  onClick={() => navigate(`/library?collection=${c.id}`)}
-                  className="flex w-full min-w-0 gap-3 items-center p-4 pr-14 text-left cursor-pointer"
-                >
-                  <span className="grid size-12 shrink-0 place-items-center rounded-xl bg-[var(--soft)] text-[var(--ink)] overflow-hidden">
-                    {c.covers?.[0] ? (
-                      <img src={transport.resolveMediaUrl(c.covers[0])} loading="lazy" alt="" className="w-full h-full object-cover" />
-                    ) : <FolderHeart className="size-6" />}
-                  </span>
-                  <span className="min-w-0">
-                    <span className="block font-semibold truncate">{c.name}</span>
-                    <span className="text-xs text-[var(--text-dim)] tabular-nums">{c.count ?? c.n ?? 0} 部影片</span>
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  aria-label={`删除收藏夹「${c.name}」`}
-                  onClick={() => void remove(c.id, c.name)}
-                  className="absolute right-3 p-2 cursor-pointer text-[var(--text-dim)] hover:text-[var(--danger)] [@media(hover:hover)]:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity"
-                >
-                  <Trash2 className="size-4" />
-                </button>
+                {renamingFolderId === c.id ? (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!renamingFolderName.trim()) return;
+                      await renameCollection(c.id, renamingFolderName.trim());
+                      setRenamingFolderId(null);
+                      pushToast('收藏夹已重命名', 'accent');
+                      await folders.refetch();
+                    }}
+                    className="flex items-center gap-2 p-3 w-full"
+                  >
+                    <input
+                      autoFocus
+                      value={renamingFolderName}
+                      onChange={(e) => setRenamingFolderName(e.target.value)}
+                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-black/30 border border-[var(--stroke)] text-xs text-white"
+                    />
+                    <PrimaryCta size="sm" type="submit">保存</PrimaryCta>
+                    <GlassCapsule size="sm" onClick={() => setRenamingFolderId(null)}>取消</GlassCapsule>
+                  </form>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/library?collection=${c.id}`)}
+                      className="flex w-full min-w-0 gap-3 items-center p-4 pr-20 text-left cursor-pointer"
+                    >
+                      <span className="grid size-12 shrink-0 place-items-center rounded-xl bg-[var(--soft)] text-[var(--ink)] overflow-hidden">
+                        {c.covers?.[0] ? (
+                          <img src={transport.resolveMediaUrl(c.covers[0])} loading="lazy" alt="" className="w-full h-full object-cover" />
+                        ) : <FolderHeart className="size-6" />}
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block font-semibold truncate">{c.name}</span>
+                        <span className="text-xs text-[var(--text-dim)] tabular-nums">{c.count ?? c.n ?? 0} 部影片</span>
+                      </span>
+                    </button>
+                    <div className="absolute right-2.5 flex items-center gap-0.5 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
+                      <button
+                        type="button"
+                        aria-label={`重命名收藏夹「${c.name}」`}
+                        onClick={() => {
+                          setRenamingFolderId(c.id);
+                          setRenamingFolderName(c.name);
+                        }}
+                        className="p-1.5 cursor-pointer text-[var(--text-dim)] hover:text-white"
+                      >
+                        <Edit3 className="size-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`删除收藏夹「${c.name}」`}
+                        onClick={() => void remove(c.id, c.name)}
+                        className="p-1.5 cursor-pointer text-[var(--text-dim)] hover:text-[var(--danger)]"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             ))}
           </div>
         ) : <p className="text-xs text-[var(--text-dim)]">还没有收藏夹</p>)}
       </section>
 
-      <section>
-        <SectionHeader title="智能片单" badge={smart.data?.length.toString()} />
+      <section className="space-y-3">
+        <SectionHeader title="智能片单" badge={smart.data?.length.toString()} subtitle="点击展开查看命中影片" />
         {queryNotice(smart) ?? (smart.data?.length ? (
           <div className={cardGrid}>
-            {smart.data.map((sc, i) => (
-              <div key={String(sc.id ?? i)} className="glass-card p-4 flex items-center gap-3">
-                <Sparkles className="size-6 shrink-0 text-[var(--gold)]" />
-                <div className="min-w-0 flex-1">
-                  <div className="font-semibold truncate">{String(sc.name)}</div>
-                  <div className="text-xs text-[var(--text-dim)] truncate">{String(sc.description || '按规则更新')}</div>
+            {smart.data.map((sc, i) => {
+              const sid = Number(sc.id ?? i);
+              const active = openSmartId === sid;
+              return (
+                <div
+                  key={sid}
+                  className={`group glass-card p-4 flex items-center gap-3 transition-colors ${active ? 'border-[var(--ink)] bg-[var(--soft)]' : ''}`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setOpenSmartId(active ? null : sid)}
+                    className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <Sparkles className="size-6 shrink-0 text-[var(--gold)]" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold truncate">{String(sc.name)}</div>
+                      <div className="text-xs text-[var(--text-dim)] truncate">{String(sc.description || '按规则更新')}</div>
+                    </div>
+                    <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">
+                      {String(sc.matched_count ?? sc.match_count ?? sc.count ?? 0)} 部
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    title="删除智能片单"
+                    onClick={async () => {
+                      if (!window.confirm(`确定删除智能片单「${String(sc.name)}」吗？`)) return;
+                      await deleteSmartCollection(sid);
+                      if (openSmartId === sid) setOpenSmartId(null);
+                      pushToast('已删除智能片单', 'info');
+                      await smart.refetch();
+                    }}
+                    className="p-1.5 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
                 </div>
-                <span className="text-xs text-[var(--ink)] tabular-nums">{String(sc.match_count ?? sc.count ?? 0)} 部</span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         ) : <p className="text-xs text-[var(--text-dim)]">按星级和标记自动选片</p>)}
+
+        {openSmartId != null ? (
+          <div className="glass-card p-4 space-y-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-white">片单内影片 ({smartItems.data?.length ?? 0} 部)</span>
+              <button type="button" onClick={() => setOpenSmartId(null)} className="text-[var(--text-dim)] hover:text-white cursor-pointer">
+                收起
+              </button>
+            </div>
+            {smartItems.isLoading ? (
+              <div className="text-xs text-[var(--text-dim)]">正在评估规则…</div>
+            ) : (smartItems.data?.length ?? 0) === 0 ? (
+              <div className="text-xs text-[var(--text-faint)]">当前片库暂无符合该规则的影片。</div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+                {(smartItems.data ?? []).slice(0, 24).map((raw, idx) => {
+                  const mid = Number(raw.id || 0);
+                  return (
+                    <button
+                      key={mid || idx}
+                      type="button"
+                      onClick={() => mid && navigate(`/item/${mid}`)}
+                      className="glass-card overflow-hidden text-left cursor-pointer group"
+                    >
+                      <div className="aspect-[2/3] bg-black/50 overflow-hidden">
+                        {raw.poster ? (
+                          <img
+                            src={transport.resolveMediaUrl(String(raw.poster))}
+                            alt={String(raw.number || '')}
+                            className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform"
+                          />
+                        ) : null}
+                      </div>
+                      <div className="p-2 text-[11px]">
+                        <div className="font-mono font-bold text-[var(--ink)] truncate">{String(raw.number || raw.canonical_key || '')}</div>
+                        <div className="text-white/85 truncate">{String(raw.title || '')}</div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : null}
       </section>
 
-      <section>
-        <SectionHeader title="片段精选" badge={moments.data?.length.toString()} />
+      <section className="space-y-3">
+        <SectionHeader title="片段精选" badge={moments.data?.length.toString()} subtitle="点击展开片段列表，一键直达对应秒数连播" />
         {queryNotice(moments) ?? (moments.data?.length ? (
           <div className={cardGrid}>
-            {moments.data.map((mp, i) => (
-              <div key={String(mp.id ?? i)} className="glass-card p-4 flex items-center gap-3">
-                <Play className="size-6 shrink-0 text-[var(--ink)]" />
-                <span className="font-semibold truncate flex-1">{String(mp.name)}</span>
-                <span className="text-xs text-[var(--ink)] tabular-nums">
-                  {Array.isArray(mp.items) ? mp.items.length : Number(mp.count ?? 0)} 段
-                </span>
-              </div>
-            ))}
+            {moments.data.map((mp, i) => {
+              const pid = Number(mp.id ?? i);
+              const segs = Array.isArray(mp.items) ? (mp.items as Array<Record<string, unknown>>) : [];
+              const active = openMomentId === pid;
+              return (
+                <div
+                  key={pid}
+                  className={`group glass-card p-4 flex items-center gap-3 transition-colors ${active ? 'border-[var(--ink)] bg-[var(--soft)]' : ''}`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setOpenMomentId(active ? null : pid)}
+                    className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <Play className="size-6 shrink-0 text-[var(--ink)]" />
+                    <span className="font-semibold truncate flex-1">{String(mp.name)}</span>
+                    <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">{segs.length} 段</span>
+                  </button>
+                  <button
+                    type="button"
+                    title="删除片段精选"
+                    onClick={async () => {
+                      if (!window.confirm(`确定删除片段精选「${String(mp.name)}」吗？`)) return;
+                      await deleteMomentPlaylist(pid);
+                      if (openMomentId === pid) setOpenMomentId(null);
+                      pushToast('已删除片段精选', 'info');
+                      await moments.refetch();
+                    }}
+                    className="p-1.5 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         ) : <p className="text-xs text-[var(--text-dim)]">还没有片段精选</p>)}
+
+        {openMomentId != null ? (() => {
+          const activePl = (moments.data ?? []).find((m) => Number(m.id) === openMomentId);
+          const segs = Array.isArray(activePl?.items) ? (activePl.items as Array<Record<string, unknown>>) : [];
+          return (
+            <div className="glass-card p-4 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-white">{String(activePl?.name || '')} · {segs.length} 段精选</span>
+                <button type="button" onClick={() => setOpenMomentId(null)} className="text-[var(--text-dim)] hover:text-white cursor-pointer">
+                  收起
+                </button>
+              </div>
+              {segs.length === 0 ? (
+                <div className="text-[var(--text-faint)]">该合辑尚未加入片段。</div>
+              ) : (
+                <div className="space-y-2">
+                  {segs.map((seg, idx) => {
+                    const mid = Number(seg.item_id || 0);
+                    const startMs = Number(seg.start_ms || 0);
+                    const entryId = Number(seg.id || 0);
+                    return (
+                      <div key={entryId || idx} className="p-2.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          disabled={!mid}
+                          onClick={() => mid && navigate(`/play/${mid}?t=${Math.floor(startMs / 1000)}`)}
+                          className="min-w-0 flex-1 text-left enabled:cursor-pointer flex items-center gap-2.5"
+                        >
+                          <span className="px-2 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] font-mono tabular-nums shrink-0">
+                            {formatMs(startMs)}
+                          </span>
+                          <span className="font-semibold text-white truncate">
+                            {String(seg.number || seg.canonical_key || '')} · {String(seg.label || seg.title || '')}
+                          </span>
+                        </button>
+                        {entryId > 0 ? (
+                          <button
+                            type="button"
+                            title="移出片段"
+                            onClick={async () => {
+                              await deleteMomentPlaylistItem(openMomentId, entryId);
+                              pushToast('已移出该片段', 'info');
+                              await moments.refetch();
+                            }}
+                            className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                          >
+                            <Trash2 className="size-3.5" />
+                          </button>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })() : null}
       </section>
     </div>
   );
@@ -751,17 +1113,42 @@ function Assets({ active, onChange }: { active: AssetTab; onChange: (tab: AssetT
 
       {active === 'comments' && (queryNotice(comments) ?? (comments.data?.length ? (
         <div className="space-y-3">
-          {comments.data.map((c, idx) => (
-            <article key={String(c.id ?? idx)} className="glass-card p-4 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-bold text-[var(--ink)] flex items-center gap-1.5">
-                  <MessageSquare className="size-3.5" /> {String(c.number || c.canonical_key || '')}
-                </span>
-                <span className="text-[var(--text-faint)]">{String(c.created_at || '').slice(0, 16).replace('T', ' ')}</span>
-              </div>
-              <p className="text-sm whitespace-pre-wrap break-words">{String(c.body || '')}</p>
-            </article>
-          ))}
+          {comments.data.map((c, idx) => {
+            const mid = Number(c.item_id || c.metadata_id || 0);
+            const cid = Number(c.id || 0);
+            return (
+              <article key={String(c.id ?? idx)} className="glass-card p-4 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <button
+                    type="button"
+                    disabled={!mid}
+                    onClick={() => mid && navigate(`/item/${mid}`)}
+                    className="font-bold text-[var(--ink)] hover:underline flex items-center gap-1.5 enabled:cursor-pointer"
+                  >
+                    <MessageSquare className="size-3.5" /> {String(c.number || c.canonical_key || '')}
+                  </button>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[var(--text-faint)]">{String(c.created_at || '').slice(0, 16).replace('T', ' ')}</span>
+                    {mid > 0 && cid > 0 ? (
+                      <button
+                        type="button"
+                        title="删除影评"
+                        onClick={async () => {
+                          await deleteItemComment(mid, cid);
+                          pushToast('已删除这条影评', 'info');
+                          await comments.refetch();
+                        }}
+                        className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+                <p className="text-sm whitespace-pre-wrap break-words">{String(c.body || '')}</p>
+              </article>
+            );
+          })}
         </div>
       ) : <EmptyGlassState title="还没有影评" />))}
     </section>
@@ -776,6 +1163,9 @@ function Taste() {
   const taste = query.data;
   if (!taste) return queryNotice(query);
 
+  const extraTaste = taste as typeof taste & {
+    prefixes?: Array<{ name: string; count: number; ratio: number }>;
+  };
   const blocks = [
     { title: '最爱演员', kind: 'actor', list: taste.actors },
     { title: '高频标签', kind: 'tag', list: taste.tags },
@@ -783,14 +1173,17 @@ function Taste() {
     taste.plot_tags?.length
       ? { title: '剧情偏好', kind: 'tag', list: taste.plot_tags }
       : { title: '偏爱系列', kind: 'series', list: taste.series },
+    ...(taste.eras?.length ? [{ title: '偏爱年代', kind: 'era', list: taste.eras }] : []),
+    ...(extraTaste.prefixes?.length ? [{ title: '常看番号前缀', kind: 'prefix', list: extraTaste.prefixes }] : []),
   ].filter((block) => block.list?.length);
+  const ratioPct = Math.round(Number(taste.explore_ratio ?? 0.25) * 100);
 
   return (
     <div className="space-y-5">
-      <section className="glass-card p-5">
+      <section className="glass-card p-5 space-y-4">
         <SectionHeader
           title="每日推荐"
-          subtitle={`收藏 ${taste.samples.favorites} 部 · 评分 ${taste.samples.rated} 条`}
+          subtitle={`收藏 ${taste.samples.favorites} 部 · 评分 ${taste.samples.rated} 条 · 隐式观看 ${taste.samples.watched} 部`}
         />
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           {taste.presets.map((p) => {
@@ -822,6 +1215,29 @@ function Taste() {
             );
           })}
         </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--stroke)] text-xs">
+          <span className="text-[var(--text-dim)]">探索惊喜比例（越高越常出现新演员与新厂牌）</span>
+          <div className="flex items-center gap-2.5">
+            <input
+              type="range"
+              min={0}
+              max={50}
+              step={5}
+              value={ratioPct}
+              onChange={async (e) => {
+                const nextRatio = Number(e.target.value) / 100;
+                try {
+                  await setDailyPreset(taste.preset, nextRatio);
+                  void qc.invalidateQueries({ queryKey: ['taste'] });
+                } catch {
+                  pushToast('保存探索比例失败', 'danger');
+                }
+              }}
+              className="w-36 accent-[var(--accent)] cursor-pointer"
+            />
+            <span className="w-10 text-right font-mono text-[var(--ink)] tabular-nums">{ratioPct}%</span>
+          </div>
+        </div>
       </section>
 
       {blocks.length ? (
@@ -835,7 +1251,11 @@ function Taste() {
                   <button
                     key={row.name}
                     type="button"
-                    onClick={() => navigate(facetUrl(block.kind, row.name))}
+                    onClick={() => {
+                      if (block.kind === 'prefix') navigate(`/library?q=${encodeURIComponent(row.name)}`);
+                      else if (block.kind === 'era') navigate(`/library?q=${encodeURIComponent(row.name.replace(/s$/i, ''))}`);
+                      else navigate(facetUrl(block.kind, row.name));
+                    }}
                     className="block w-full py-2 space-y-1.5 cursor-pointer hover:text-[var(--ink)]"
                   >
                     <span className="flex justify-between gap-3 text-xs">

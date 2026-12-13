@@ -1,19 +1,30 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BookOpen,
   ChevronRight,
   FolderOpen,
+  Image as ImageIcon,
   Info,
   Layers,
   Play,
+  RotateCcw,
+  SlidersHorizontal,
   Sparkles,
+  Upload,
   Wand2,
   X,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
-import { fetchHome, fetchPlotTags } from '@/api/client';
+import {
+  buildFacetCoverGif,
+  deleteCoverAny,
+  fetchHome,
+  fetchPlotTags,
+  uploadCoverAny,
+  type HeroPoolFilter,
+} from '@/api/client';
 import { fetchSmartGroupsV1, normalizeHomeModules } from '@/api/averaV1';
 import { formatTime } from '@/adapters/player';
 import {
@@ -30,10 +41,33 @@ import { useApp } from '@/state/appStore';
 
 export const HomePage: React.FC = () => {
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const { cloudPrefs, authUser, pushToast } = useApp();
+  const isAdmin = !authUser || authUser.role === 'admin';
   const [heroIdx, setHeroIdx] = useState(0);
   const [deckTab, setDeckTab] = useState<'recommend' | 'plot'>('recommend');
   const [reasonsOpen, setReasonsOpen] = useState(false);
+  const [poolOpen, setPoolOpen] = useState(false);
+  const [heroPool, setHeroPoolState] = useState<HeroPoolFilter>(() => {
+    try {
+      const raw = localStorage.getItem('avera_hero_pool_filter');
+      return raw ? (JSON.parse(raw) as HeroPoolFilter) : {};
+    } catch {
+      return {};
+    }
+  });
+  const setHeroPool = (next: HeroPoolFilter) => {
+    setHeroPoolState(next);
+    try {
+      localStorage.setItem('avera_hero_pool_filter', JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
+  const [libCoverMenuId, setLibCoverMenuId] = useState<number | null>(null);
+  const [libCoverBusy, setLibCoverBusy] = useState<number | null>(null);
+  const coverFileRef = useRef<HTMLInputElement | null>(null);
+  const uploadTargetKeyRef = useRef<string>('');
   const [catalogMode, setCatalogModeState] = useState<'modern' | 'classic'>(() => {
     try {
       const saved = localStorage.getItem('avera_home_catalog_mode');
@@ -58,8 +92,8 @@ export const HomePage: React.FC = () => {
   );
 
   const { data: home, isLoading, isError, refetch, isFetching } = useQuery({
-    queryKey: ['home'],
-    queryFn: () => fetchHome(false),
+    queryKey: ['home', heroPool],
+    queryFn: () => fetchHome(false, heroPool),
   });
 
   const { data: smartGroups = [] } = useQuery({
@@ -77,7 +111,13 @@ export const HomePage: React.FC = () => {
   const activeHero = heroes[heroIdx % Math.max(1, heroes.length)];
 
   const artwork = transport.resolveMediaUrl(activeHero?.fanart || activeHero?.poster);
-  const heroMeta = [activeHero?.studio, (activeHero?.release_date || activeHero?.release)?.slice(0, 4)].filter(Boolean);
+  const heroRuntimeMin = activeHero?.runtime ? Math.round(activeHero.runtime / 60) : activeHero?.duration ? Math.round(activeHero.duration / 60) : 0;
+  const heroMeta = [
+    activeHero?.studio,
+    (activeHero?.release_date || activeHero?.release)?.slice(0, 4),
+    heroRuntimeMin > 0 ? `${heroRuntimeMin} 分钟` : '',
+  ].filter(Boolean);
+  const heroPoolActive = Boolean(heroPool.pstate || heroPool.pyear_from || heroPool.ptag || heroPool.pmin_score);
   const emptySetup = home && (home.is_empty_setup || (
     !home.libraries?.length && !home.content_categories?.length && !heroes.length && !home.latest?.length
     && !home.continue?.length && !home.recommend?.length && !home.rows?.some(row => row.items.length)
@@ -93,8 +133,8 @@ export const HomePage: React.FC = () => {
 
   const handleRefreshHero = async () => {
     try {
-      await fetchHome(true);
-      await refetch();
+      const fresh = await fetchHome(true, heroPool);
+      qc.setQueryData(['home', heroPool], fresh);
       setHeroIdx(0);
     } catch {
       pushToast('暂时无法更换推荐，请稍后再试', 'danger');
@@ -134,11 +174,75 @@ export const HomePage: React.FC = () => {
           key={activeHero.id}
           src={artwork}
           alt=""
-          className="absolute top-0 right-0 w-full md:w-[58%] md:top-1/2 md:-translate-y-1/2 aspect-video object-cover object-[50%_20%] [--fade:linear-gradient(to_bottom,black_58%,transparent_100%)] md:[--fade:linear-gradient(to_right,transparent_0%,black_24%,black_100%)]"
+          onClick={() => navigate(`/item/${activeHero.id}`)}
+          className="cursor-pointer absolute top-0 right-0 w-full md:w-[58%] md:top-1/2 md:-translate-y-1/2 aspect-video object-cover object-[50%_20%] [--fade:linear-gradient(to_bottom,black_58%,transparent_100%)] md:[--fade:linear-gradient(to_right,transparent_0%,black_24%,black_100%)]"
           style={{ maskImage: 'var(--fade)', WebkitMaskImage: 'var(--fade)' }}
         />
-        <div className="absolute inset-0 bg-gradient-to-t from-black/70 to-transparent md:bg-gradient-to-r md:from-black/65 md:via-black/25 md:to-transparent" />
-        <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 to-transparent md:bg-gradient-to-r md:from-black/65 md:via-black/25 md:to-transparent" />
+        <div className="absolute top-4 right-4 z-20 flex items-center gap-2">
+          <div className="relative">
+            <GlassCapsule
+              size="sm"
+              active={poolOpen || heroPoolActive}
+              onClick={() => setPoolOpen((v) => !v)}
+              title="自定义顶部随手翻到挑片范围"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" /> 挑片范围
+            </GlassCapsule>
+            {poolOpen ? (
+              <div className="absolute right-0 mt-2 w-72 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-3.5 shadow-2xl space-y-3 text-xs z-30">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-white">横幅自由挑片范围</span>
+                  {heroPoolActive ? (
+                    <button
+                      type="button"
+                      onClick={() => setHeroPool({})}
+                      className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                    >
+                      重置
+                    </button>
+                  ) : null}
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {([
+                    { k: '', l: '全部' },
+                    { k: 'unwatched', l: '未看' },
+                    { k: 'fav', l: '收藏' },
+                    { k: 'rated', l: '已评分' },
+                  ] as const).map((st) => (
+                    <GlassCapsule
+                      key={st.k || 'all'}
+                      size="sm"
+                      active={(heroPool.pstate || '') === st.k}
+                      onClick={() => setHeroPool({ ...heroPool, pstate: st.k })}
+                    >
+                      {st.l}
+                    </GlassCapsule>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    min={1990}
+                    max={2030}
+                    placeholder="起始年份"
+                    value={heroPool.pyear_from || ''}
+                    onChange={(e) => setHeroPool({ ...heroPool, pyear_from: Number(e.target.value) || undefined })}
+                    className="w-28 px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                  />
+                  <input
+                    placeholder="指定标签…"
+                    value={heroPool.ptag || ''}
+                    onChange={(e) => setHeroPool({ ...heroPool, ptag: e.target.value })}
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <PrimaryCta size="sm" onClick={() => setPoolOpen(false)}>应用范围</PrimaryCta>
+                </div>
+              </div>
+            ) : null}
+          </div>
           <GlassCapsule
             size="sm"
             edgeLight
@@ -173,8 +277,17 @@ export const HomePage: React.FC = () => {
             </p>
           ) : null}
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
-            <PrimaryCta size="lg" onClick={() => navigate(`/play/${activeHero.id}`)}>
-              <Play className="w-4 h-4 fill-current" /> 立即播放
+            <PrimaryCta
+              size="lg"
+              onClick={() =>
+                navigate(
+                  (activeHero.position || 0) > 10
+                    ? `/play/${activeHero.id}?t=${Math.floor(activeHero.position || 0)}`
+                    : `/play/${activeHero.id}`,
+                )
+              }
+            >
+              <Play className="w-4 h-4 fill-current" /> {(activeHero.position || 0) > 10 ? '继续播放' : '立即播放'}
             </PrimaryCta>
             <GlassCapsule size="lg" edgeLight onClick={() => navigate(`/item/${activeHero.id}`)}>
               <Info className="w-4 h-4" /> 详情与章节
@@ -438,17 +551,41 @@ export const HomePage: React.FC = () => {
                   ) : null}
                 </div>
               ) : (
-                /* 经典 Emby 文件夹视图（每库各自独立真封面，无封面走优雅暗纹占位、绝不全部重复贴图） */
+                /* 经典 Emby 文件夹视图（支持自定义封面/海报动图/恢复默认 + 倒影） */
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  <input
+                    ref={coverFileRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      const key = uploadTargetKeyRef.current;
+                      if (!f || !key) return;
+                      try {
+                        await uploadCoverAny('library', key, f);
+                        pushToast('已更新文件夹封面', 'accent');
+                        await refetch();
+                      } catch {
+                        pushToast('上传封面失败', 'danger');
+                      } finally {
+                        setLibCoverMenuId(null);
+                      }
+                    }}
+                  />
                   {(home?.libraries ?? []).map((lib) => {
                     const rawCover = lib.cover || lib.posters?.[0] || '';
                     const cover = rawCover ? transport.resolveMediaUrl(rawCover) : '';
                     const displayName = lib.disambiguator ? `${lib.name} · ${lib.disambiguator}` : lib.name;
+                    const libCoverKey = `lib-${lib.id}`;
+                    const menuOpen = libCoverMenuId === lib.id;
+                    const isBusy = libCoverBusy === lib.id;
                     return (
                       <div
                         key={lib.id}
                         onClick={() => navigate(`/library?lib=${lib.id}`)}
-                        className="group cursor-pointer select-none"
+                        className="group relative cursor-pointer select-none"
                       >
                         <div className="relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] group-hover:border-[rgba(var(--ink-rgb),0.5)] transition-all">
                           {cover ? (
@@ -464,6 +601,69 @@ export const HomePage: React.FC = () => {
                             </div>
                           )}
                           <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
+                          {isAdmin && !transport.isDemoMode() ? (
+                            <div
+                              className="absolute top-2 right-2 z-20"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                title="自定义封面 / 生成动图"
+                                onClick={() => setLibCoverMenuId(menuOpen ? null : lib.id)}
+                                className="p-1.5 rounded-full bg-black/55 hover:bg-black/80 text-white/85 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                              >
+                                <ImageIcon className="w-3.5 h-3.5" />
+                              </button>
+                              {menuOpen ? (
+                                <div className="absolute right-0 mt-1.5 w-40 rounded-xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-1.5 shadow-2xl space-y-1 text-[11px] z-30">
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => {
+                                      uploadTargetKeyRef.current = libCoverKey;
+                                      coverFileRef.current?.click();
+                                    }}
+                                    className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/10 text-left text-white flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <Upload className="w-3 h-3" /> 上传封面 / GIF
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={async () => {
+                                      setLibCoverBusy(lib.id);
+                                      try {
+                                        await buildFacetCoverGif('library', libCoverKey);
+                                        pushToast(`已为「${lib.name}」合成海报动图封面`, 'accent');
+                                        await refetch();
+                                      } catch {
+                                        pushToast('合成海报动图失败', 'danger');
+                                      } finally {
+                                        setLibCoverBusy(null);
+                                        setLibCoverMenuId(null);
+                                      }
+                                    }}
+                                    className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/10 text-left text-white flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <Sparkles className="w-3 h-3 text-[var(--gold)]" /> {isBusy ? '合成中…' : '海报做动图'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={async () => {
+                                      await deleteCoverAny('library', libCoverKey);
+                                      pushToast('已恢复默认封面', 'info');
+                                      setLibCoverMenuId(null);
+                                      await refetch();
+                                    }}
+                                    className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/10 text-left text-[var(--text-dim)] flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3 h-3" /> 恢复默认封面
+                                  </button>
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : null}
                           <div className="absolute bottom-3 left-3.5 right-3.5 flex items-end justify-between">
                             <div className="min-w-0">
                               <div className="text-sm font-bold text-white pill-shadow-text truncate">{displayName}</div>

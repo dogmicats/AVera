@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { formatMs } from '@/adapters/player';
-import { fetchItemDetail, fetchStoryScript } from '@/api/client';
+import { exportStoryText, fetchItemDetail, fetchStoryScript } from '@/api/client';
 import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, GlassIconButton, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
 import type { StoryPage } from '@/types/amane';
@@ -71,12 +71,31 @@ function pageFrames(pg: StoryPage): string[] {
 }
 
 function parseFrameMs(url: string, fallbackMs: number): number {
+  const qm = url.match(/[?&]t=(\d+)/i);
+  if (qm) {
+    const v = Number(qm[1]);
+    if (Number.isFinite(v) && v >= 0) return v;
+  }
   const m = url.match(/\/(\d{3,8})\.jpg/i);
   if (m) {
     const v = Number(m[1]);
     if (Number.isFinite(v) && v >= 0) return v;
   }
   return fallbackMs;
+}
+
+function escapeHtmlText(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function chapterWeight(pg: StoryPage): number {
+  const durSec = Math.max(0, Math.round(((pg.end_ms || 0) - (pg.start_ms || 0)) / 1000));
+  return Math.max(45, Math.min(3600, durSec || 120));
 }
 
 function fmtSceneNum(n: number): string {
@@ -109,13 +128,16 @@ export const StoryModePage: React.FC = () => {
     return 'ultimate';
   });
   const queryClient = useQueryClient();
+  const [autoPreferCached, setAutoPreferCached] = useState(true);
   const [plotOnly, setPlotOnly] = useState(false);
   const [curIdx, setCurIdx] = useState(0);
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [tocOpen, setTocOpen] = useState(false);
   const [confirmRegen, setConfirmRegen] = useState(false);
 
   const styleMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const regenTimerRef = useRef<number | null>(null);
 
   const isBookMode = style === 'ultimate';
@@ -127,15 +149,24 @@ export const StoryModePage: React.FC = () => {
     enabled: metaId > 0,
   });
 
-  const storyKey = ['story', metaId, style];
+  const storyKey = ['story', metaId, style, autoPreferCached];
   const { data: story, isLoading, isFetching: loadingStory } = useQuery({
     queryKey: storyKey,
-    queryFn: () => fetchStoryScript(metaId, style),
+    queryFn: () => fetchStoryScript(metaId, style, false, autoPreferCached),
     enabled: metaId > 0,
   });
+  useEffect(() => {
+    if (autoPreferCached && story?.style && STORY_STYLE_OPTIONS.some((o) => o.id === story.style) && story.style !== style) {
+      setStyle(story.style);
+    }
+  }, [autoPreferCached, story?.style, style]);
   const regenerate = useMutation({
-    mutationFn: ({ id, style }: { id: number; style: string }) => fetchStoryScript(id, style, true),
-    onSuccess: (data, args) => queryClient.setQueryData(['story', args.id, args.style], data),
+    mutationFn: ({ id, style: st }: { id: number; style: string }) => fetchStoryScript(id, st, true, false),
+    onSuccess: (data, args) => {
+      setAutoPreferCached(false);
+      queryClient.setQueryData(['story', args.id, args.style, false], data);
+      queryClient.setQueryData(['story', args.id, args.style, true], data);
+    },
     onError: () => pushToast('重新生成失败，请检查模型配置后重试', 'danger'),
   });
   const isFetching = loadingStory || regenerate.isPending;
@@ -143,22 +174,47 @@ export const StoryModePage: React.FC = () => {
     <span className="rounded-full px-2 py-0.5 text-[10px] bg-emerald-400/10 text-emerald-200">已永久缓存 · 零额度秒开</span>
   ) : null;
 
-  const pages = useMemo(
-    () => (story?.pages ?? []).filter((p) => !plotOnly || p.kind === 'plot'),
-    [story?.pages, plotOnly],
-  );
+  const allPages = story?.pages ?? [];
+  const pages = useMemo(() => {
+    if (!plotOnly) return allPages;
+    const filtered = allPages.filter((p) => p.kind === 'plot');
+    return filtered.length > 0 ? filtered : allPages;
+  }, [allPages, plotOnly]);
 
-  // 点击空白处自动收起文风菜单
+  // 完整小说模式：滚动时实时追踪当前章节进度
   useEffect(() => {
-    if (!styleMenuOpen) return;
+    if (!isBookMode || pages.length <= 1) return;
+    const els = pages.map((_, idx) => document.getElementById(`story-ch-${idx}`)).filter((el): el is HTMLElement => Boolean(el));
+    if (els.length === 0) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.filter((e) => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+        if (visible.length > 0) {
+          const idxStr = visible[0].target.id.replace('story-ch-', '');
+          const n = Number(idxStr);
+          if (Number.isFinite(n) && n >= 0) setCurIdx(n);
+        }
+      },
+      { rootMargin: '-18% 0px -65% 0px', threshold: 0.01 },
+    );
+    els.forEach((el) => io.observe(el));
+    return () => io.disconnect();
+  }, [isBookMode, pages]);
+
+  // 点击空白处自动收起文风与导出菜单
+  useEffect(() => {
+    if (!styleMenuOpen && !exportMenuOpen) return;
     const onDown = (ev: PointerEvent) => {
-      if (styleMenuRef.current && !styleMenuRef.current.contains(ev.target as Node)) {
+      if (styleMenuOpen && styleMenuRef.current && !styleMenuRef.current.contains(ev.target as Node)) {
         setStyleMenuOpen(false);
+      }
+      if (exportMenuOpen && exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
+        setExportMenuOpen(false);
       }
     };
     document.addEventListener('pointerdown', onDown, true);
     return () => document.removeEventListener('pointerdown', onDown, true);
-  }, [styleMenuOpen]);
+  }, [styleMenuOpen, exportMenuOpen]);
 
   // 切文风或筛选重置到第一幕
   useEffect(() => {
@@ -188,6 +244,7 @@ export const StoryModePage: React.FC = () => {
   }, []);
 
   const pickStyle = (next: string) => {
+    setAutoPreferCached(false);
     setStyle(next);
     setStyleMenuOpen(false);
     try {
@@ -252,21 +309,48 @@ export const StoryModePage: React.FC = () => {
     }
   };
 
-  const handleExportHtml = () => {
+  const handleExport = async (fmt: 'html' | 'md' | 'txt') => {
     if (!story) return;
-    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${displayTitle}</title><style>body{background:#0B0B0F;color:#ECE7DF;font-family:system-ui,sans-serif;max-width:740px;margin:40px auto;padding:0 24px;line-height:1.95}h1{color:#FAF6EE}h2{color:#FF9EBF;margin-top:36px}blockquote{border-left:3px solid #D95382;padding-left:14px;color:#F5EFE6;font-style:italic;margin:16px 0}</style></head><body><h1>${displayTitle}</h1>${story.epigraph ? `<p><em>${story.epigraph}</em></p>` : ''}${pages
-      .map(
-        (p, i) =>
-          `<section><h2>第 ${fmtSceneNum(i + 1)} 章 · ${p.title}</h2>${narrationLines(p.narration).map((l) => `<p>${l}</p>`).join('')}${cleanQuote(p.quote) ? `<blockquote>「${cleanQuote(p.quote)}」</blockquote>` : ''}</section>`,
-      )
-      .join('')}</body></html>`;
-    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    setExportMenuOpen(false);
+    const ext = fmt;
+    const mime =
+      fmt === 'md'
+        ? 'text/markdown;charset=utf-8'
+        : fmt === 'txt'
+          ? 'text/plain;charset=utf-8'
+          : 'text/html;charset=utf-8';
+    let content = '';
+    try {
+      content = await exportStoryText(metaId, style, fmt, plotOnly);
+    } catch {
+      // Escaped local fallback
+    }
+    if (!content) {
+      if (fmt === 'md') {
+        content = `# ${displayTitle}\n\n${story.epigraph ? `> ${story.epigraph}\n\n` : ''}${pages
+          .map((p, i) => `## 第 ${fmtSceneNum(i + 1)} 章 · ${p.title}\n\n${p.narration || ''}${cleanQuote(p.quote) ? `\n\n> 「${cleanQuote(p.quote)}」` : ''}`)
+          .join('\n\n')}`;
+      } else if (fmt === 'txt') {
+        content = `${displayTitle}\n\n${story.epigraph ? `题记：${story.epigraph}\n\n` : ''}${pages
+          .map((p, i) => `【第 ${fmtSceneNum(i + 1)} 章】${p.title}\n${p.narration || ''}${cleanQuote(p.quote) ? `\n「${cleanQuote(p.quote)}」` : ''}`)
+          .join('\n\n')}`;
+      } else {
+        content = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtmlText(displayTitle)}</title><style>body{background:#0B0B0F;color:#ECE7DF;font-family:system-ui,sans-serif;max-width:740px;margin:40px auto;padding:0 24px;line-height:1.95}h1{color:#FAF6EE}h2{color:#FF9EBF;margin-top:36px}blockquote{border-left:3px solid #D95382;padding-left:14px;color:#F5EFE6;font-style:italic;margin:16px 0}</style></head><body><h1>${escapeHtmlText(displayTitle)}</h1>${story.epigraph ? `<p><em>${escapeHtmlText(story.epigraph)}</em></p>` : ''}${pages
+          .map(
+            (p, i) =>
+              `<section><h2>第 ${fmtSceneNum(i + 1)} 章 · ${escapeHtmlText(p.title)}</h2>${narrationLines(p.narration).map((l) => `<p>${escapeHtmlText(l)}</p>`).join('')}${cleanQuote(p.quote) ? `<blockquote>「${escapeHtmlText(cleanQuote(p.quote))}」</blockquote>` : ''}</section>`,
+          )
+          .join('')}</body></html>`;
+      }
+    }
+    const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${detail?.number || metaId}-${style}.html`;
+    a.download = `${detail?.number || metaId}-${style}.${ext}`;
     a.click();
     URL.revokeObjectURL(url);
+    pushToast(`已导出 ${fmt.toUpperCase()} 文件`, 'accent');
   };
 
   const activeStyleMeta = STORY_STYLE_OPTIONS.find((s) => s.id === style) || STORY_STYLE_OPTIONS[0];
@@ -288,7 +372,8 @@ export const StoryModePage: React.FC = () => {
                 type="button"
                 onClick={() => jumpToChapter(i)}
                 title={`第 ${i + 1} 章：${pg.title}`}
-                className="flex-1 py-1 cursor-pointer group"
+                style={{ flexGrow: chapterWeight(pg), flexBasis: 0 }}
+                className="min-w-[6px] py-1 cursor-pointer group"
               >
                 <div
                   className="rounded-full transition-all"
@@ -373,9 +458,29 @@ export const StoryModePage: React.FC = () => {
               {confirmRegen ? '再点确认重写' : '重写'}
             </GlassCapsule>
 
-            <GlassCapsule size="sm" onClick={handleExportHtml}>
-              <Download className="w-3.5 h-3.5" /> 导出
-            </GlassCapsule>
+            <div ref={exportMenuRef} className="relative">
+              <GlassCapsule size="sm" active={exportMenuOpen} onClick={() => setExportMenuOpen((v) => !v)}>
+                <Download className="w-3.5 h-3.5" /> 导出
+              </GlassCapsule>
+              {exportMenuOpen ? (
+                <div className="absolute right-0 mt-2 w-44 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-1.5 shadow-2xl z-50 space-y-1">
+                  {([
+                    { fmt: 'html', label: 'HTML 精排网页' },
+                    { fmt: 'md', label: 'Markdown (.md)' },
+                    { fmt: 'txt', label: '纯文本 (.txt)' },
+                  ] as const).map((o) => (
+                    <button
+                      key={o.fmt}
+                      type="button"
+                      onClick={() => void handleExport(o.fmt)}
+                      className="w-full px-3 py-2 rounded-xl text-left text-xs text-white/90 hover:bg-white/[0.08] cursor-pointer"
+                    >
+                      {o.label}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
           </div>
         </div>
       </header>
@@ -399,6 +504,14 @@ export const StoryModePage: React.FC = () => {
       {/* 正文内容 */}
       {isLoading ? (
         <div className="relative z-10 max-w-3xl mx-auto px-5 pt-10 space-y-6">
+          <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-5 py-4 text-xs text-white/75 flex items-center gap-3">
+            <RefreshCw className="w-4 h-4 text-[var(--ink)] animate-spin shrink-0" />
+            <span>
+              {isBookMode
+                ? '正在策划并撰写完整插画小说… 先构建人物与伏笔蓝图，再分段精写，完成后永久缓存秒开'
+                : '正在加载视觉轻小说章节…'}
+            </span>
+          </div>
           <SkeletonBlock className="h-64 rounded-3xl" />
           <SkeletonBlock className="h-44 rounded-3xl" />
         </div>

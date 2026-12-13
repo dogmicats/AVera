@@ -279,6 +279,21 @@ def build_m35_router() -> APIRouter:
         search: str = "",
         q: str = "",
         gender: str = "",
+        has_image: bool | None = None,
+        has_person: bool | None = None,
+        birthday_min: str = "",
+        birthday_max: str = "",
+        height_min: int | None = None,
+        height_max: int | None = None,
+        bust_min: int | None = None,
+        bust_max: int | None = None,
+        waist_min: int | None = None,
+        waist_max: int | None = None,
+        hip_min: int | None = None,
+        hip_max: int | None = None,
+        cup_min: str = "",
+        cup_max: str = "",
+        birthplace: str = "",
         favorite: bool = False,
         rating: str = "",
         content_type: str = "",
@@ -288,6 +303,10 @@ def build_m35_router() -> APIRouter:
     ) -> dict[str, Any]:
         return ctx.discovery.list_actors(
             offset=offset, limit=limit, sort_by=(sort_by or sort or "count"), order=order, search=(search or q),
+            has_image=has_image, has_person=has_person, birthday_min=birthday_min, birthday_max=birthday_max,
+            height_min=height_min, height_max=height_max, bust_min=bust_min, bust_max=bust_max,
+            waist_min=waist_min, waist_max=waist_max, hip_min=hip_min, hip_max=hip_max,
+            cup_min=cup_min, cup_max=cup_max, birthplace=birthplace,
             gender=gender, favorite=favorite, rating=rating, content_type=(content_type or ct),
             user_id=principal.user_id, sign_fn=_sign_fn(ctx),
         )
@@ -909,10 +928,10 @@ def build_m35_router() -> APIRouter:
         return {"ok": True, "version": 2, "data": ctx.search_stats_tier.rebuild_stats(user_id=principal.user_id)}
 
     @router.post("/stats/purge")
-    async def v1_stats_purge(request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    async def v1_stats_purge(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
         try:
-            return ctx.search_stats_tier.stats_purge(date_from=str(body.get("from") or ""), date_to=str(body.get("to") or ""), scope=str(body.get("scope") or "test"), user_id=_admin.user_id)
+            return ctx.search_stats_tier.stats_purge(date_from=str(body.get("from") or ""), date_to=str(body.get("to") or ""), scope=str(body.get("scope") or "test"), user_id=principal.user_id)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -941,7 +960,7 @@ def build_m35_router() -> APIRouter:
     @router.get("/tier/snapshots/{sid}")
     def v1_tier_snap_detail(sid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         try:
-            return ctx.search_stats_tier.tier_snapshot_detail(sid, user_id=principal.user_id)
+            return ctx.search_stats_tier.tier_snapshot_detail(sid, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
@@ -130,6 +130,7 @@ function StatusBanner({ data, selected, syncing }: {
   syncing: boolean;
 }) {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const state = data?.sync_state;
   if (syncing) return (
     <div role="status" className="flex items-center gap-2 rounded-2xl bg-[var(--soft)] border border-[var(--stroke-hi)] px-4 py-3 text-sm text-[var(--ink)]">
@@ -231,6 +232,7 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
 
 export const RadarPage: React.FC = () => {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { pushToast, authUser, capabilities, openLightbox } = useApp();
   const isAdmin = !authUser || authUser.role === 'admin';
   const [drawer, setDrawer] = useState<'subscribe' | 'import' | null>(null);
@@ -265,9 +267,9 @@ export const RadarPage: React.FC = () => {
   const [policyMaxPerRun, setPolicyMaxPerRun] = useState('20');
   const [savingPolicy, setSavingPolicy] = useState(false);
 
-  // Actor radar state
+  // Actor radar state (support ?actor_id= deep-link from Actor Detail)
   const [radarTab, setRadarTab] = useState('all');
-  const [actorId, setActorId] = useState(0);
+  const [actorId, setActorId] = useState(() => Number(searchParams.get('actor_id') || 0) || 0);
   const [startingSync, setStartingSync] = useState(false);
   const [showNoise, setShowNoise] = useState(false);
   const [preview, setPreview] = useState<RadarItem | null>(null);

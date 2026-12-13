@@ -7,7 +7,9 @@ Immersion invariant:
 
 from __future__ import annotations
 
+import heapq
 import json
+from collections import Counter
 import random
 from typing import Any
 
@@ -143,7 +145,7 @@ class ShortsWaveEngine:
                 ph = ",".join("?" for _ in chunk)
                 for r in cconn.execute(
                     f"SELECT id, canonical_key, number, title, actors_json, tags_json, release_date, "
-                    f"scores_json, runtime_sec, poster_path, fanart_path FROM catalog_items WHERE id IN ({ph})",
+                    f"studio, scores_json, runtime_sec, poster_path, fanart_path FROM catalog_items WHERE id IN ({ph})",
                     tuple(chunk),
                 ).fetchall():
                     all_items.append(dict(r))
@@ -159,6 +161,13 @@ class ShortsWaveEngine:
                 for r in uconn.execute("SELECT canonical_key, chapters_json FROM media_chapters WHERE status = 'ok'").fetchall()
             }
             fav_cks = {str(r["canonical_key"]) for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,))}
+            liked = fav_cks | {
+                str(r[0]) for r in uconn.execute(
+                    "SELECT canonical_key FROM user_ratings WHERE user_id = ? AND score >= 4 "
+                    "UNION SELECT canonical_key FROM shorts_feedback WHERE user_id = ? AND action = 'like'",
+                    (user_id, user_id),
+                )
+            }
             hist_fin = {
                 str(r["canonical_key"]): bool(r["finished"])
                 for r in uconn.execute("SELECT canonical_key, finished FROM history WHERE user_id = ?", (user_id,))
@@ -209,8 +218,27 @@ class ShortsWaveEngine:
         if not filtered_items:
             return {"ok": True, "items": [], "pace": pace, "show_heat_ui": False}
 
-        if len(filtered_items) > max(120, limit * 12):
-            items = rng.sample(filtered_items, max(120, limit * 12))
+        actor_hits: Counter[str] = Counter()
+        studio_hits: Counter[str] = Counter()
+        for it in all_items:
+            if it["canonical_key"] in liked:
+                actor_hits.update(json.loads(it["actors_json"] or "[]"))
+                if it["studio"]:
+                    studio_hits[it["studio"]] += 1
+
+        def affinity(item: dict[str, Any]) -> float:
+            actors = json.loads(item["actors_json"] or "[]")
+            return 1.0 + 2 * sum(actor_hits[a] for a in actors) + studio_hits[item["studio"]]
+
+        # Exponential races sample without replacement. Reserve uniform draws even
+        # when the heat schedule consumes only the first few clips in a pool.
+        size = max(120, limit * 12)
+        if len(filtered_items) > size:
+            rng.shuffle(filtered_items)
+            explore = (size * 3 + 9) // 10
+            items = filtered_items[:explore] + heapq.nsmallest(
+                size - explore, filtered_items[explore:], key=lambda it: rng.expovariate(affinity(it)),
+            )
         else:
             items = filtered_items
 
@@ -262,8 +290,11 @@ class ShortsWaveEngine:
                         "heat_internal": heat,
                     })
 
-        for h in pools:
-            rng.shuffle(pools[h])
+        weights = {it["id"]: affinity(it) for it in items}
+        for clips in pools.values():
+            # Combine uniform and affinity probabilities within each heat level.
+            mean = sum(weights[c["item"]["id"]] for c in clips) / max(1, len(clips))
+            clips.sort(key=lambda c: rng.expovariate(0.3 * mean + 0.7 * weights[c["item"]["id"]]), reverse=True)
 
         feed: list[dict[str, Any]] = []
         used_keys: set[tuple[str, int]] = set()

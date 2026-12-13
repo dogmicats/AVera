@@ -1770,6 +1770,10 @@ def build_v1_router() -> APIRouter:
                 "DELETE FROM favorites WHERE user_id = ? AND canonical_key = ?",
                 (principal.user_id, canonical_key),
             )
+            conn.execute(
+                "DELETE FROM collection_items WHERE user_id = ? AND canonical_key = ?",
+                (principal.user_id, canonical_key),
+            )
             total = int(conn.execute("SELECT COUNT(*) FROM favorites WHERE user_id = ?", (principal.user_id,)).fetchone()[0])
         return {"ok": True, "favorite": False, "total": total}
 

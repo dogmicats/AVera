@@ -3,7 +3,28 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 11:00
+## [0.3.5-m3.5.1] - 2026-12-13 12:19
+
+> 影响前序版本：本次面向「旧版已打磨细节全量回溯补齐」覆盖全站 12 大模块，带来以下行为与界面升级：① **播放页**支持 `?key=` 精确选版、记住各片所选版本/字幕与画面比例切换（适应/铺满/16:9），桌面端 `libmpv` 静音/音量/倍速/字幕与定时进度上报全链路接通，本地盘自动后台生成进度条悬浮预览雪碧图（云盘零扫描）；② **详情页**彻底修复「投屏直链 404」与「外部播放器 401」，字幕弹窗支持设为默认/删除及当页直接输入 JAV字幕验证码，剧照支持爱心收藏与「找相似」，影评支持行内编辑/删除与链接自动识别；③ **视觉小说**修复三联截帧时间戳始终相同的问题、默认优先秒开已缓存正文，并补齐书页滚动章节追踪与 HTML/Markdown/TXT 导出；④ **短视频刷一刷**修复演员 ID/实时滚动字幕/跳过与完整观看升温反馈/拖动进度条与无限续刷；⑤ **首页 / 片库 / 搜索 / 演员**补齐首页片库封面上传与海报做动图、英雄横幅挑片范围与续播、片库三档列数缩放、搜索拼音/别名高亮、演员无限翻页与全套体态资料筛选、演员详情评分/参演系列/雷达收齐进度条与全来源写真删除；⑥ **我的 / 统计报告 / 梯队排行**补全观影热力日历、片内热度/弃看留存曲线/吃灰与冷落三份失落报告、完整观影历史（搜/排/续播/清空）、智能片单与片段精选点开浏览与删除、标签一键隐藏，以及梯队排行多类型混搭、真实头像/海报渲染与一键导出 PNG 分享图。
+
+### Upgraded & Fixed (旧项目已打磨细节全量回溯对账与三波全栈补齐)
+- **Wave 1 后端底座、算法与接口补齐 (`server/ai/palette.py`, `server/ai/subtitles.py`, `server/ai/search_and_curate.py`, `server/ai/shorts.py`, `server/domains/media_experience.py`, `server/domains/discovery.py`, `server/domains/search_stats_tier.py`, `server/domains/query_builder.py`, `server/compat/m35_compat.py`, `server/compat/router.py`, `server/api/v1/{router,m3_router,m35_router}.py`, `server/context.py`, `tests/test_wave123_backend.py`)**:
+  - **主色调与本地路径注入**：`PaletteExtractor` 注入 `assets_dir` 与 `local_resolver`，本地无图时不再以 fallback 粉色污染 `media_palettes`；`Home` 英雄横幅同步下发 `palette` 与用户续播 `position/duration`；
+  - **预览雪碧图与抽卡/动图修复**：`media_experience.py` 注入 `local_resolver` 并补齐本地盘限速异步 ffmpeg 预览雪碧图生成（`PREVIEW_VERSION=3`，云盘跳过）；修复 `get_stills_gacha` 按 `scope` 先过滤再随机且兼容 dict/list 剧照格式；修复 `build_facet_cover_gif(kind="library")` 精准关联目标库影片，上传/生成/恢复封面后即时清理首页快照缓存；
+  - **字幕解包与视觉小说**：移植 `unwrap_subtitle_archive()`（自动解压 ZIP 压缩包字幕）及 MicroDVD `.sub` / SAMI `.smi` 解析；补齐 `auto=1` 优先读缓存、`has_cached_story` 与服务端 `GET /api/user/story/{item_id}/export`（`html/md/txt` + `plot_only`）；
+  - **投屏直链、历史与演员筛选**：修复 `compat_cast_link` 跨片误复用旧 token 与 `compat_cast_cover` 封面字段（`meta_override.cover`）；补齐 `DELETE /api/user/history` 全清空及历史 `my_rating / collection_ids`；扩展 `list_actors` 全套体态/生日/出身地/有图筛选及主名/前缀/别名相关性排序；`get_actor_detail` 下发 `radar_progress`；`delete_actor_gallery_url` 支持全来源写真删除拉黑；
+  - **推荐、片单、短视频、统计与梯队排行**：每日推荐加入演员/系列/前缀多样性上限与具体证据理由；口味画像与 `/api/v1/ai/taste` 改读真实保存的每日配置与隐式衰减信号；短视频修复重复 `actor_id: 0` 并透传 `cues/palette/wave_slot/hardsub/chapter_title/file_key` + 70/30 亲和力加权采样；统计报告修复日期范围、分片查询消除 `[:500]` 截断、补齐真实 `actor_id` 与无感重建权限；梯队排行补齐非影片实体真实头像/海报、性别/日期/收藏/厂牌/标签/系列条件与排除未评分计数；搜索未命中补齐真实词干候选；`UnifiedQueryBuilder` 补齐原生 SQL `exclude_director`；智能片单/片段精选补齐完整 CRUD、条目详情与权限校验。
+- **Wave 2 播放、短视频、详情与视觉小说前端对齐 (`apps/web/src/pages/{PlayerPage,ShortsPage,DetailPage,StoryModePage}.tsx`, `apps/web/src/api/{client,averaV1}.ts`, `apps/web/src/types/amane.ts`)**:
+  - **播放页**：打通 `?key=f<id>` / `stream-choice` 版本切换、桌面 `libmpv` 全指令与定时进度回传、本地外挂字幕加载与记忆、画面比例切换与预览雪碧图生成中自动轮询；
+  - **短视频**：签名播放/封面 URL、随播放进度滚动的字幕（自动避让硬字幕）、快滑/看完/喜欢/跳正片升温回传、可拖进度条、双击比心、滚轮切条与无限续刷；
+  - **影片详情页**：投屏直链改走 `POST /api/user/cast/link`（支持直链/封面/字幕与重新生成）、外部播放器用签名直链、高光轮询与自选删除、剧照单张收藏与找相似、影评行内编辑/删除/自动链接、版本选择记忆、字幕弹窗默认设置/删除与内嵌 JAV字幕验证码；
+  - **视觉小说**：修复 `parseFrameMs` 正则使三联帧时间准确独立并可点跳、首开自动秒读缓存、书页滚动自动同步章节进度、顶部按章节时长加权分段条与 HTML/Markdown/TXT 导出菜单。
+- **Wave 3 演员、首页、片库/搜索、统计与榜单前端对齐 (`apps/web/src/pages/{ActorsPage,ActorDetailPage,HomePage,LibraryPage,MinePage,RadarPage,AdvancedFilterPage}.tsx`, `apps/web/src/components/mine/{StatsAndReportView,TierListView}.tsx`, `apps/web/src/components/overlays/GlobalOverlays.tsx`)**:
+  - **统计与榜单**：修复 53×7 观影热力日历与连续天数汇总，补回「片内热度 / 弃看留存曲线 / 吃灰与冷落」三份报告、全局时间窗与标签一键隐藏；梯队排行补齐多类型混搭、性别/发行日期条件、真实头像与海报卡片、演员直跳及 Canvas 一键导出 PNG 分享图；
+  - **我的与历史**：补全可搜/可排/可续播/可清空的「观影历史」，智能片单与片段精选支持展开看片与删除，收藏夹支持行内改名与「未归类收藏」，影评支持跳转与删除，口味区补齐探索比例滑杆与年代/番号前缀偏好；
+  - **演员、首页、片库与搜索**：演员列表改无限加载 + 10 项排序 + 折叠体态筛选；演员详情补星级评分、参演系列、分页搜索作品、雷达进度胶囊跳追更与全来源写真删除；首页补片库封面上传/海报做动图/恢复默认与英雄挑片范围；片库补三档列数缩放与完整排序；全局搜索补拼音/别名高亮与一键跳片库全量结果。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 11:00)
 
 > 影响前序版本：① 「发现」页视觉画廊入口文案告别陈旧的「按光影画风逛片 / 霓虹雨夜、暖光胶片 / 氛围频道」，准确同步为「视觉画廊 / 主题频道 / 按画面题材、穿搭造型与场景氛围逛剧照」；同时为 `/api/user/plot-tags`（及 `/api/user/ai/plot-tags`）补齐去重实景 16:9 封面 `cover` / `covers` 与真实台词引语 `hook_quote`，彻底消除发现页「热门剧情桥段」4 张黑底无图卡片；② 按「第一性原理 + 任天堂式低门槛高上限」彻底重构 `我的`（`MinePage.tsx`）、`订阅池与追更`（`RadarPage.tsx`）与 `高级筛选`（`AdvancedFilterPage.tsx`）三页：我的页由 9 拥挤标签收敛为个人档案顶栏 + 5 清晰支柱并保留全部旧 `?tab=` 深链；订阅池由 5 层堆叠工具栏收敛为 3 清爽视图（`追更雷达 | 待审池 | 已忽略`）+ 卡片/滑卡内切换 + 16:9 视觉卡片 + 全中文化文案；高级筛选修通「多演员/阵容人数与其他筛选条件互斥丢条件」的长期缺陷，统一走全维交集查询并新增 5 个一键场景配方与极简 3 字段「保存为分组」。
 

@@ -569,15 +569,23 @@ export interface PreviewMeta {
 
 export interface ShortsItem {
   meta_id: number;
+  canonical_key?: string;
   file_id?: number;
   file_key?: string;
   number: string;
   title: string;
+  chapter_title?: string;
   start: number;
   dur: number;
+  runtime?: number;
   score?: number;
   poster?: string;
   thumb?: string;
+  cover?: string;
+  play_direct?: string;
+  play_remux?: string;
+  hardsub?: boolean;
+  wave_slot?: string;
   actor?: string;
   actor_img?: string;
   actor_id?: number;

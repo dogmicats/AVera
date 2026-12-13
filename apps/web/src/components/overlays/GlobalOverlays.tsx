@@ -166,6 +166,7 @@ const SmartSearchModal: React.FC = () => {
   const [nearMuted, setNearMuted] = useState('');
   const [sugs, setSugs] = useState<SearchSuggestItem[]>([]);
   const [sugTotals, setSugTotals] = useState<Record<string, number>>({});
+  const [sugPinyin, setSugPinyin] = useState('');
   const [sugLoading, setSugLoading] = useState(false);
   const [sugError, setSugError] = useState('');
   const [confirmClearHist, setConfirmClearHist] = useState(false);
@@ -221,6 +222,7 @@ const SmartSearchModal: React.FC = () => {
         if (seq !== sugSeqRef.current) return;
         setSugs(res.items);
         setSugTotals(res.totals);
+        setSugPinyin(res.q_pinyin || '');
       } catch (e) {
         if (seq !== sugSeqRef.current) return;
         setSugs([]);
@@ -557,6 +559,11 @@ const SmartSearchModal: React.FC = () => {
                 </div>
               ) : groupedSugs.length > 0 ? (
                 <>
+                  {sugPinyin ? (
+                    <div className="px-3 py-1.5 rounded-xl bg-[var(--soft)] text-[11px] text-[var(--ink)]">
+                      拼音联想：{sugPinyin}
+                    </div>
+                  ) : null}
                   {groupedSugs.map((grp) => (
                     <div key={grp.key} className="space-y-2">
                       <div className="flex items-center justify-between text-[11px] text-[var(--text-faint)]">
@@ -618,6 +625,11 @@ const SmartSearchModal: React.FC = () => {
                             >
                               {grp.key === 'actor' ? <Users className="w-3.5 h-3.5 text-[var(--ink)]" /> : null}
                               <span>{it.name}</span>
+                              {it.via_alias || it.alias ? (
+                                <span className="px-1.5 py-0.2 rounded bg-white/10 text-[10px] text-[var(--gold)]">
+                                  别名: {it.via_alias || it.alias}
+                                </span>
+                              ) : null}
                               {it.count ? <span className="text-[11px] text-[var(--text-faint)] tabular-nums">{it.count} 部</span> : null}
                             </button>
                           ))}
@@ -625,8 +637,19 @@ const SmartSearchModal: React.FC = () => {
                       )}
                     </div>
                   ))}
-                  <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between text-xs text-[var(--text-dim)]">
+                  <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-dim)]">
                     <span>按 Enter 执行完整大白话搜全库（含剧照画风与剧情桥段）</span>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchOpen(false);
+                          navigate(`/library?q=${encodeURIComponent(query.trim())}`);
+                        }}
+                        className="text-white/80 hover:text-[var(--ink)] cursor-pointer"
+                      >
+                        在片库筛选全部 →
+                      </button>
                     <button
                       type="button"
                       onClick={() => void executeSearch(query, [], false)}
@@ -634,6 +657,7 @@ const SmartSearchModal: React.FC = () => {
                     >
                       搜「{query.trim()}」→
                     </button>
+                    </div>
                   </div>
                 </>
               ) : (

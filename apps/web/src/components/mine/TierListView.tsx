@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Check, History, RefreshCw, Sparkles, Trash2, Trophy } from 'lucide-react';
+import { Check, Download, History, RefreshCw, Sparkles, Trash2, Trophy } from 'lucide-react';
 import {
   deleteTierSnapshotV1,
   fetchTierCurrentV1,
+  fetchTierSnapshotDetailV1,
   fetchTierSnapshotsV1,
   generateTierV1,
   pickTierSnapshotV1,
@@ -38,16 +39,154 @@ const RANGE_OPTIONS = [
   { days: 365, label: '近一年' },
 ];
 
+const RELEASE_PRESETS = [
+  { key: '', label: '发行不限' },
+  { key: '30d', label: '近 30 天新作' },
+  { key: '90d', label: '近 90 天新作' },
+  { key: 'year', label: '今年新作' },
+];
+
+interface TierSlotData {
+  score: number;
+  title: string;
+  items: Array<{ id: number; kind: string; name: string; number?: string; image?: string; score?: number }>;
+  more?: number;
+}
+
+function resolveReleaseBounds(preset: string): { date_from?: string; date_to?: string } {
+  if (!preset) return {};
+  const now = new Date();
+  const fmt = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  if (preset === 'year') return { date_from: `${now.getFullYear()}-01-01`, date_to: fmt(now) };
+  const days = preset === '30d' ? 30 : 90;
+  return { date_from: fmt(new Date(now.getTime() - days * 86400000)), date_to: fmt(now) };
+}
+
+async function loadImageSafe(src: string): Promise<HTMLImageElement | null> {
+  if (!src) return null;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
+async function exportTierBoardPng(
+  title: string,
+  tiers: TierSlotData[],
+  withTitle: boolean,
+): Promise<void> {
+  const cols = 8;
+  const labelW = 136;
+  const cardW = 112;
+  const cardH = 148;
+  const gap = 10;
+  const pad = 16;
+  const boardW = labelW + cols * (cardW + gap) + pad * 2;
+  const headerH = withTitle ? 72 : 18;
+  const rowHeights = tiers.map((t) => {
+    const rows = Math.max(1, Math.ceil(Math.min(t.items.length, 24) / cols));
+    return rows * (cardH + gap) + pad * 2;
+  });
+  const boardH = headerH + rowHeights.reduce((a, b) => a + b, 0) + 32;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = boardW;
+  canvas.height = boardH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  ctx.fillStyle = '#F2F2F2';
+  ctx.fillRect(0, 0, boardW, boardH);
+
+  if (withTitle) {
+    ctx.fillStyle = '#18181F';
+    ctx.font = 'bold 28px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(title || 'AVera 座次天梯榜', boardW / 2, 46);
+  }
+
+  let y = headerH;
+  for (let rIdx = 0; rIdx < tiers.length; rIdx++) {
+    const slot = tiers[rIdx];
+    const rh = rowHeights[rIdx];
+    const color = TIER_COLORS[slot.score] || '#6D7A91';
+
+    // Row container
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(12, y, boardW - 24, rh - 6);
+    ctx.fillStyle = color;
+    ctx.fillRect(12, y, labelW, rh - 6);
+
+    // Tier label
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = 'bold 22px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(slot.title, 12 + labelW / 2, y + rh / 2 - 4);
+    ctx.font = '13px system-ui, -apple-system, sans-serif';
+    ctx.fillText(slot.score > 0 ? '★'.repeat(slot.score) : '未评', 12 + labelW / 2, y + rh / 2 + 18);
+
+    const shown = slot.items.slice(0, 24);
+    const loaded = await Promise.all(
+      shown.map((it) => (it.image ? loadImageSafe(transport.resolveMediaUrl(it.image)) : Promise.resolve(null))),
+    );
+    shown.forEach((it, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      const cx = 12 + labelW + pad + col * (cardW + gap);
+      const cy = y + pad + row * (cardH + gap);
+      ctx.fillStyle = '#1E1C26';
+      ctx.fillRect(cx, cy, cardW, cardH - 20);
+      const img = loaded[idx];
+      if (img && img.naturalWidth > 0) {
+        const ratio = Math.max(cardW / img.naturalWidth, (cardH - 20) / img.naturalHeight);
+        const dw = img.naturalWidth * ratio;
+        const dh = img.naturalHeight * ratio;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(cx, cy, cardW, cardH - 20);
+        ctx.clip();
+        ctx.drawImage(img, cx - (dw - cardW) / 2, cy - (dh - (cardH - 20)) * 0.15, dw, dh);
+        ctx.restore();
+      } else {
+        ctx.fillStyle = '#D95382';
+        ctx.font = 'bold 12px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText((it.name || it.number || '').slice(0, 8), cx + cardW / 2, cy + (cardH - 20) / 2);
+      }
+      ctx.fillStyle = '#22222A';
+      ctx.font = '11px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText((it.number || it.name || '').slice(0, 12), cx + cardW / 2, cy + cardH - 5);
+    });
+    y += rh;
+  }
+
+  const now = new Date();
+  const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
+  const a = document.createElement('a');
+  a.href = canvas.toDataURL('image/png');
+  a.download = `AVera_Tier_${stamp}.png`;
+  a.click();
+}
+
 export const TierListView: React.FC = () => {
   const navigate = useNavigate();
   const { pushToast } = useApp();
 
-  const [kind, setKind] = useState('film');
+  const [kinds, setKinds] = useState<string[]>(['film']);
+  const [actorGender, setActorGender] = useState<'' | 'female' | 'male'>('');
   const [ratedDays, setRatedDays] = useState(0);
+  const [releasePreset, setReleasePreset] = useState('');
   const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [includeUnrated, setIncludeUnrated] = useState(false);
   const [customTitle, setCustomTitle] = useState('');
+  const [exportWithTitle, setExportWithTitle] = useState(true);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   const { data: currentRes, refetch: refetchCurrent } = useQuery({
     queryKey: ['v1-tier-current'],
@@ -62,18 +201,30 @@ export const TierListView: React.FC = () => {
   });
 
   const current = currentRes?.data;
-  const tiers = current?.tiers || [];
+  const tiers = (current?.tiers || []) as TierSlotData[];
+
+  const toggleKind = (k: string) => {
+    setKinds((prev) => {
+      if (prev.includes(k)) {
+        return prev.length > 1 ? prev.filter((x) => x !== k) : prev;
+      }
+      return [...prev, k];
+    });
+  };
 
   const handleGenerate = async () => {
     setBusy(true);
     try {
+      const rel = resolveReleaseBounds(releasePreset);
       const res = await generateTierV1({
-        kinds: [kind],
+        kinds,
         rated_days: ratedDays,
         favorite_only: favoriteOnly,
         include_unrated: includeUnrated,
+        ...(kinds.includes('actor') && actorGender ? { actor_gender: actorGender } : {}),
+        ...rel,
         title: customTitle.trim() || undefined,
-      });
+      } as Parameters<typeof generateTierV1>[0]);
       if (res.data?.id) {
         await pickTierSnapshotV1(res.data.id);
       }
@@ -87,27 +238,78 @@ export const TierListView: React.FC = () => {
     }
   };
 
+  const handleExportCurrent = async () => {
+    if (!current || tiers.length === 0) return;
+    setExporting(true);
+    try {
+      await exportTierBoardPng(String(current.title || 'AVera 座次榜'), tiers, exportWithTitle);
+      pushToast('已导出天梯分享图 (PNG)', 'accent');
+    } catch {
+      pushToast('导出分享图失败', 'danger');
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleExportSnapshot = async (sid: number, fallbackTitle: string) => {
+    setExporting(true);
+    try {
+      const res = await fetchTierSnapshotDetailV1(sid);
+      const d = (res.data || res) as { title?: string; tiers?: TierSlotData[] };
+      if (!d.tiers || d.tiers.length === 0) {
+        pushToast('该历史快照没有可导出条目', 'info');
+        return;
+      }
+      await exportTierBoardPng(d.title || fallbackTitle, d.tiers, exportWithTitle);
+      pushToast(`已导出「${d.title || fallbackTitle}」分享图`, 'accent');
+    } catch {
+      pushToast('导出历史快照失败', 'danger');
+    } finally {
+      setExporting(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      {/* 1. 条件配置 + 一键生成（对照鸿蒙 TierPage 顶部配置段） */}
+      {/* 1. 条件配置 + 一键生成（支持多类型混搭） */}
       <div className="glass-card p-5 space-y-4">
         <SectionHeader
           title="从夯到拉 · 个人座次天梯榜"
-          subtitle="按你的真实评分自动分档（夯 / 顶级 / 人上人 / NPC / 拉完了），支持多维度定制与历史快照"
+          subtitle="按你的真实评分自动分档（夯 / 顶级 / 人上人 / NPC / 拉完了），支持多类型混搭、历史快照与一键出图分享"
         />
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="text-[var(--text-dim)]">对象：</span>
+          <span className="text-[var(--text-dim)]">对象（可多选混搭）：</span>
           {KIND_OPTIONS.map((k) => (
-            <GlassCapsule key={k.key} size="sm" active={kind === k.key} onClick={() => setKind(k.key)}>
+            <GlassCapsule key={k.key} size="sm" active={kinds.includes(k.key)} onClick={() => toggleKind(k.key)}>
               {k.label}
             </GlassCapsule>
           ))}
+          {kinds.includes('actor') ? (
+            <div className="flex items-center gap-1 pl-2 border-l border-[var(--stroke)]">
+              <span className="text-[var(--text-dim)]">演员性别：</span>
+              {([
+                { key: '', label: '不限' },
+                { key: 'female', label: '女' },
+                { key: 'male', label: '男' },
+              ] as const).map((g) => (
+                <GlassCapsule key={g.key || 'all'} size="sm" active={actorGender === g.key} onClick={() => setActorGender(g.key)}>
+                  {g.label}
+                </GlassCapsule>
+              ))}
+            </div>
+          ) : null}
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="text-[var(--text-dim)]">范围：</span>
+          <span className="text-[var(--text-dim)]">评分时间：</span>
           {RANGE_OPTIONS.map((r) => (
             <GlassCapsule key={r.days} size="sm" active={ratedDays === r.days} onClick={() => setRatedDays(r.days)}>
               {r.label}
+            </GlassCapsule>
+          ))}
+          <span className="text-[var(--text-dim)] pl-1">发行：</span>
+          {RELEASE_PRESETS.map((rp) => (
+            <GlassCapsule key={rp.key || 'all'} size="sm" active={releasePreset === rp.key} onClick={() => setReleasePreset(rp.key)}>
+              {rp.label}
             </GlassCapsule>
           ))}
           <GlassCapsule size="sm" active={favoriteOnly} onClick={() => setFavoriteOnly((v) => !v)}>
@@ -149,6 +351,20 @@ export const TierListView: React.FC = () => {
                 {current.summary} · 共 {current.total} 项 · {String(current.created_at || '').slice(0, 16).replace('T', ' ')}
               </div>
             </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <label className="inline-flex items-center gap-1.5 text-[var(--text-dim)] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={exportWithTitle}
+                  onChange={(e) => setExportWithTitle(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                导出时带上标题
+              </label>
+              <GlassCapsule size="sm" disabled={exporting} onClick={() => void handleExportCurrent()}>
+                <Download className="w-3.5 h-3.5" /> {exporting ? '生成中…' : '导出分享图'}
+              </GlassCapsule>
+            </div>
           </div>
 
           <div className="space-y-2.5">
@@ -169,35 +385,47 @@ export const TierListView: React.FC = () => {
                     {slot.items.length === 0 ? (
                       <span className="text-xs text-[var(--text-faint)] px-2">暂无条目</span>
                     ) : (
-                      slot.items.map((entry) => (
-                        <button
-                          key={`${entry.kind}-${entry.id}-${entry.name}`}
-                          type="button"
-                          onClick={() => {
-                            if (entry.kind === 'film') navigate(`/item/${entry.id}`);
-                            else if (entry.kind === 'actor') navigate(`/library?facetKind=actor&facetName=${encodeURIComponent(entry.name)}`);
-                            else navigate(`/library?facetKind=${entry.kind}&facetName=${encodeURIComponent(entry.name)}`);
-                          }}
-                          className="group w-20 text-left cursor-pointer"
-                        >
-                          <div className="aspect-[116/164] rounded-lg overflow-hidden border border-[var(--stroke)] group-hover:border-[var(--ink)] bg-black/50 flex items-center justify-center">
-                            {entry.image ? (
-                              <img
-                                src={transport.resolveMediaUrl(entry.image)}
-                                alt={entry.number || entry.name}
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              <span className="text-xs font-bold text-[var(--ink)] px-1 text-center line-clamp-3">
-                                {entry.name}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[10px] font-semibold text-white/90 truncate mt-1 tabular-nums">
-                            {entry.number || entry.name}
-                          </div>
-                        </button>
-                      ))
+                      slot.items.map((entry) => {
+                        const isFilm = entry.kind === 'film';
+                        return (
+                          <button
+                            key={`${entry.kind}-${entry.id}-${entry.name}`}
+                            type="button"
+                            onClick={() => {
+                              if (isFilm) navigate(`/item/${entry.id}`);
+                              else if (entry.kind === 'actor' && entry.id > 0) navigate(`/actors/${entry.id}`);
+                              else navigate(`/library?facetKind=${entry.kind}&facetName=${encodeURIComponent(entry.name)}`);
+                            }}
+                            className="group w-20 text-left cursor-pointer"
+                          >
+                            <div
+                              className={`relative rounded-lg overflow-hidden border border-[var(--stroke)] group-hover:border-[var(--ink)] bg-black/50 flex items-center justify-center ${
+                                isFilm ? 'aspect-[116/164]' : 'aspect-square'
+                              }`}
+                            >
+                              {entry.image ? (
+                                <img
+                                  src={transport.resolveMediaUrl(entry.image)}
+                                  alt={entry.number || entry.name}
+                                  className="w-full h-full object-cover object-top"
+                                />
+                              ) : (
+                                <span className="text-xs font-bold text-[var(--ink)] px-1 text-center line-clamp-3">
+                                  {entry.name}
+                                </span>
+                              )}
+                              {isFilm && entry.number ? (
+                                <span className="absolute inset-x-0 bottom-0 px-1 py-0.5 bg-black/70 text-[9px] font-mono text-white/95 truncate text-center">
+                                  {entry.number}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="text-[10px] font-semibold text-white/90 truncate mt-1 tabular-nums">
+                              {isFilm ? (entry.number || entry.name) : entry.name}
+                            </div>
+                          </button>
+                        );
+                      })
                     )}
                     {(slot.more || 0) > 0 ? (
                       <span className="px-2.5 py-1 rounded-full bg-white/[0.06] text-[11px] text-[var(--text-dim)]">
@@ -212,10 +440,10 @@ export const TierListView: React.FC = () => {
         </div>
       )}
 
-      {/* 3. 历史生成快照（切换展示 / 删除） */}
+      {/* 3. 历史生成快照（切换展示 / 导出 / 确认删除） */}
       {snapshots.length > 0 ? (
         <div className="glass-card p-5 space-y-3">
-          <SectionHeader title="历史天梯快照" badge={`${snapshots.length} 张`} subtitle="可随时回看、设为当前展示或清理旧记录" />
+          <SectionHeader title="历史天梯快照" badge={`${snapshots.length} 张`} subtitle="可随时回看、直接导出分享图、设为展示或清理" />
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {snapshots.map((snap) => (
               <div
@@ -234,7 +462,7 @@ export const TierListView: React.FC = () => {
                         key={`${th}-${i}`}
                         src={transport.resolveMediaUrl(th)}
                         alt=""
-                        className="w-8 h-11 rounded object-cover border border-black/60"
+                        className="w-8 h-11 rounded object-cover object-top border border-black/60"
                       />
                     ))}
                     {(!snap.thumbs || snap.thumbs.length === 0) ? (
@@ -252,6 +480,15 @@ export const TierListView: React.FC = () => {
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    title="导出此快照分享图"
+                    disabled={exporting}
+                    onClick={() => void handleExportSnapshot(snap.id, snap.title)}
+                    className="p-1.5 rounded-full bg-white/[0.06] hover:bg-white/15 text-white/80 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                  </button>
                   {snap.picked ? (
                     <span className="px-2 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] flex items-center gap-1">
                       <Check className="w-3 h-3" /> 展示中
@@ -268,18 +505,29 @@ export const TierListView: React.FC = () => {
                       设为展示
                     </GlassCapsule>
                   )}
-                  <button
-                    type="button"
-                    title="删除快照"
-                    onClick={async () => {
-                      await deleteTierSnapshotV1(snap.id);
-                      pushToast('已删除该历史快照', 'info');
-                      await Promise.all([refetchCurrent(), refetchSnaps()]);
-                    }}
-                    className="p-1.5 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  {confirmDeleteId === snap.id ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await deleteTierSnapshotV1(snap.id);
+                        setConfirmDeleteId(null);
+                        pushToast('已删除该历史快照', 'info');
+                        await Promise.all([refetchCurrent(), refetchSnaps()]);
+                      }}
+                      className="px-2 py-1 rounded-full bg-rose-500/80 text-white text-[10px] font-semibold cursor-pointer"
+                    >
+                      确认删
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      title="删除快照"
+                      onClick={() => setConfirmDeleteId(snap.id)}
+                      className="p-1.5 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}

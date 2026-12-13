@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { BookmarkPlus, RotateCcw, Search, SlidersHorizontal, Sparkles, Users, X } from 'lucide-react';
 import { transport, TransportError } from '@/adapters/transport';
@@ -184,25 +184,19 @@ export const AdvancedFilterPage: React.FC = () => {
   });
   const suggestions = actors.data?.items.filter((a) => !f.actors.some((picked) => picked.id === a.id)) ?? [];
 
-  const params = browseParams(f);
+  const params = useMemo(
+    () => ({ ...browseParams(f), ...(exclude ? { excludeDirector: exclude } : {}) }),
+    [f, exclude],
+  );
   const page = history.length + 1;
   const offset = history.at(-1)?.nextOffset ?? 0;
   const previousIds = f.sort === 'random' ? history.flatMap((entry) => entry.ids) : [];
-  const exclusions = useQuery({
-    queryKey: ['advanced-filter-exclusions', params, exclude],
-    queryFn: ({ signal }) => collectMatches(
-      { ...params, facetKind: 'director', facetName: exclude }, (item) => item.id, signal,
-    ),
-    enabled: !!exclude && exclude === excludeTerm,
-  });
-  const excluded = exclude ? exclusions.data : undefined;
   const results = useQuery({
-    queryKey: ['advanced-filter', params, exclude, exclusions.dataUpdatedAt, offset, previousIds],
-    queryFn: ({ signal }) => browsePage(params, offset, excluded ?? new Set(), signal, previousIds),
-    enabled: !exclude || !!excluded,
+    queryKey: ['advanced-filter', params, offset, previousIds],
+    queryFn: ({ signal }) => browsePage(params, offset, new Set(), signal, previousIds),
     staleTime: f.sort === 'random' ? Infinity : 0,
   });
-  const error = (exclude && exclusions.error) || results.error;
+  const error = results.error;
   const items = results.data?.items ?? [];
   const total = results.data?.total;
   const pages = Math.max(1, Math.ceil((total ?? 0) / pageSize));
@@ -277,7 +271,7 @@ export const AdvancedFilterPage: React.FC = () => {
       if (snapshot) {
         const keys = page === 1 && items.length === total
           ? new Set(items.map((item) => item.canonical_key))
-          : await collectMatches(params, (item) => excluded?.has(item.id) ? undefined : item.canonical_key);
+          : await collectMatches(params, (item) => item.canonical_key);
         const members = Array.from(keys).filter((key): key is string => !!key);
         if (members.length !== total) {
           setSaveError('片库内容有变化或影片信息不完整，请刷新筛选结果后再保存');
@@ -510,10 +504,7 @@ export const AdvancedFilterPage: React.FC = () => {
         <div aria-live="polite"><SectionHeader title={hitLabel} /></div>
         {error ? (
           <EmptyGlassState title="未能加载影片" desc={errorText(error, '请检查连接后重试，已选条件会保留')}
-            action={<PrimaryCta size="sm" onClick={() => {
-              if (exclusions.error) void exclusions.refetch();
-              else void results.refetch();
-            }}>重试</PrimaryCta>} />
+            action={<PrimaryCta size="sm" onClick={() => void results.refetch()}>重试</PrimaryCta>} />
         ) : !results.data ? (
           <div className={GRID}>
             {Array.from({ length: 6 }, (_, i) => <SkeletonBlock key={i} className="aspect-[2/3]" />)}

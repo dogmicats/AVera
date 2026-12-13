@@ -570,19 +570,54 @@ class SearchStatsTierService:
             ).fetchall()
             user_aliases = {str(r["alias"]).lower() for r in uconn.execute("SELECT alias FROM search_alias WHERE user_id = ?", (user_id,))}
         items = []
+        with self.db.catalog_db() as cconn:
+            actor_rows = cconn.execute(
+                "SELECT a.canonical_name, COUNT(ia.item_id) AS n FROM actors a "
+                "LEFT JOIN item_actors ia ON ia.actor_id = a.id GROUP BY a.id"
+            ).fetchall()
+            series_rows = cconn.execute(
+                "SELECT series, COUNT(*) AS n FROM catalog_items WHERE series != '' GROUP BY series"
+            ).fetchall()
+            studio_rows = cconn.execute(
+                "SELECT studio, COUNT(*) AS n FROM catalog_items WHERE studio != '' GROUP BY studio"
+            ).fetchall()
+            tag_cnt: Counter[str] = Counter()
+            for tr in cconn.execute("SELECT tags_json FROM catalog_items WHERE tags_json != '[]'"):
+                for tg in json.loads(tr[0] or "[]"):
+                    ts = str(tg).strip()
+                    if ts:
+                        tag_cnt[ts] += 1
+
         for r in rows:
             if looks_like_number(str(r["raw"])) or looks_like_number(str(r["q"])):
                 continue
-            handled = str(r["q"]).lower() in user_aliases
+            ql = str(r["q"]).lower()
+            handled = ql in user_aliases
             if todo and handled:
                 continue
+            cands: list[dict[str, Any]] = []
+            if len(ql) >= 2:
+                for an, n in actor_rows:
+                    if ql in str(an).lower():
+                        cands.append({"kind": "actor", "target": str(an), "films": int(n or 0)})
+                for tg, n in tag_cnt.items():
+                    if ql in tg.lower():
+                        cands.append({"kind": "tag", "target": tg, "films": int(n)})
+                for sr, n in series_rows:
+                    if ql in str(sr).lower():
+                        cands.append({"kind": "series", "target": str(sr), "films": int(n or 0)})
+                for st, n in studio_rows:
+                    if ql in str(st).lower():
+                        cands.append({"kind": "studio", "target": str(st), "films": int(n or 0)})
+                cands.sort(key=lambda c: (-c["films"], c["target"]))
+                cands = cands[:5]
             items.append({
                 "q": str(r["q"]),
                 "raw": str(r["raw"]),
                 "hits": int(r["hits"]),
                 "times": int(r["times"]),
                 "last_at": str(r["last_at"]),
-                "candidates": [],
+                "candidates": cands,
                 "handled": handled,
             })
             if len(items) >= lim:
@@ -960,8 +995,8 @@ class SearchStatsTierService:
             "streak": cur_streak,
             "longest_streak": long_streak,
             "finished": len(finished),
-            "from": f,
-            "to": t,
+            "from": active_days[0] if active_days else f,
+            "to": active_days[-1] if active_days else t,
             "available_from": avail["a"] if avail else None,
             "available_to": avail["b"] if avail else None,
             "samples": int(qmeta.get("samples", 0)) if full_real else sum(int(r["samples"] or 0) for r in rows),
@@ -996,8 +1031,16 @@ class SearchStatsTierService:
             slot["secs"] += float(r["secs"] or 0)
 
         today = dt.date.today()
-        last_mon = today - dt.timedelta(days=today.weekday())
-        first_mon = last_mon - dt.timedelta(weeks=wk - 1)
+        end_d = dt.date.fromisoformat(t) if t else today
+        last_mon = end_d - dt.timedelta(days=end_d.weekday())
+        if f:
+            start_d = dt.date.fromisoformat(f)
+            first_mon = start_d - dt.timedelta(days=start_d.weekday())
+            min_allowed = last_mon - dt.timedelta(weeks=51)
+            if first_mon < min_allowed:
+                first_mon = min_allowed
+        else:
+            first_mon = last_mon - dt.timedelta(weeks=wk - 1)
         out_weeks = []
         cur = first_mon
         while cur <= last_mon:
@@ -1182,10 +1225,17 @@ class SearchStatsTierService:
                                 ent_secs[vs] += s
                                 ent_films[vs].add(ck)
         ranked = sorted(ent_secs.items(), key=lambda kv: (-kv[1], -len(ent_films[kv[0]]), kv[0]))[:lim]
+        actor_id_map: dict[str, int] = {}
+        if kind == "actor" and ranked:
+            names = [nm for nm, _ in ranked]
+            with self.db.catalog_db() as cconn:
+                ph = ",".join("?" * len(names))
+                for ar in cconn.execute(f"SELECT id, canonical_name FROM actors WHERE canonical_name IN ({ph})", tuple(names)):
+                    actor_id_map[str(ar["canonical_name"])] = int(ar["id"])
         items = [
             {
                 "name": nm,
-                "id": stable_facet_id(kind, nm),
+                "id": actor_id_map.get(nm, stable_facet_id(kind, nm)) if kind == "actor" else stable_facet_id(kind, nm),
                 "films": len(ent_films[nm]),
                 "seconds": int(round(sec)),
                 "hours": round(sec / 3600.0, 1),
@@ -1316,8 +1366,9 @@ class SearchStatsTierService:
             for idx, ck in enumerate(cks):
                 day = (today - dt.timedelta(days=(idx * max(1, n_days // max(1, len(cks)))) % n_days)).isoformat()
                 dur = 3600.0
+                finish_this = (idx % 3 == 0)
                 for step in range(6):
-                    pos = step * 500.0 + 30.0
+                    pos = round(dur * 0.99, 1) if (finish_this and step == 5) else (step * 500.0 + 30.0)
                     at_iso = f"{day}T{(20 + (idx % 3)):02d}:{step * 8:02d}:00Z"
                     uconn.execute(
                         "INSERT INTO play_progress(user_id, canonical_key, at, local_date, local_hour, position, duration, src, trusted) "
@@ -1409,8 +1460,18 @@ class SearchStatsTierService:
                                 ent_open[vs] += 1
                                 if ck in dropped:
                                     ent_drop[vs] += 1
+        actor_id_map: dict[str, int] = {}
+        if kind == "actor" and ent_open:
+            names = [nm for nm, op in ent_open.items() if op >= min_sample]
+            if names:
+                with self.db.catalog_db() as cconn:
+                    for i in range(0, len(names), 500):
+                        chunk = names[i : i + 500]
+                        ph = ",".join("?" * len(chunk))
+                        for ar in cconn.execute(f"SELECT id, canonical_name FROM actors WHERE canonical_name IN ({ph})", tuple(chunk)):
+                            actor_id_map[str(ar["canonical_name"])] = int(ar["id"])
         items = [
-            {"name": nm, "id": stable_facet_id(kind, nm), "opened": op, "dropped": ent_drop[nm], "rate": round(ent_drop[nm] / op, 3)}
+            {"name": nm, "id": actor_id_map.get(nm, stable_facet_id(kind, nm)) if kind == "actor" else stable_facet_id(kind, nm), "opened": op, "dropped": ent_drop[nm], "rate": round(ent_drop[nm] / op, 3)}
             for nm, op in ent_open.items()
             if op >= min_sample
         ]
@@ -1432,9 +1493,12 @@ class SearchStatsTierService:
         avg_rt = 0
         if opened:
             cks = list(opened.keys())
+            rts: list[int] = []
             with self.db.catalog_db() as cconn:
-                ph = ",".join("?" * len(cks[:500]))
-                rts = [int(r[0]) for r in cconn.execute(f"SELECT runtime_sec FROM catalog_items WHERE runtime_sec > 0 AND canonical_key IN ({ph})", tuple(cks[:500]))]
+                for i in range(0, len(cks), 500):
+                    chunk = cks[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    rts.extend(int(r[0]) for r in cconn.execute(f"SELECT runtime_sec FROM catalog_items WHERE runtime_sec > 0 AND canonical_key IN ({ph})", tuple(chunk)))
             if rts:
                 avg_rt = int(round(sum(rts) / len(rts)))
         return _stats_env(tot > 0, "full" if tot >= 10 else ("sparse" if tot else "estimate"), {"buckets": buckets, "reached": reached, "films": tot, "avg_runtime_secs": avg_rt}, date_from=f, date_to=t, scope=sc)
@@ -1454,10 +1518,12 @@ class SearchStatsTierService:
         cold_studio_cnt: Counter[str] = Counter()
         with self.db.catalog_db() as cconn:
             if watched_cks:
-                wl = list(watched_cks)[:500]
-                ph = ",".join("?" * len(wl))
-                for r in cconn.execute(f"SELECT actors_json FROM catalog_items WHERE canonical_key IN ({ph})", tuple(wl)):
-                    watched_actors.update(str(a) for a in json.loads(r["actors_json"] or "[]"))
+                wl = list(watched_cks)
+                for i in range(0, len(wl), 500):
+                    chunk = wl[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for r in cconn.execute(f"SELECT actors_json FROM catalog_items WHERE canonical_key IN ({ph})", tuple(chunk)):
+                        watched_actors.update(str(a) for a in json.loads(r["actors_json"] or "[]"))
             if all_fav_cks:
                 for i in range(0, len(all_fav_cks), 500):
                     chunk = all_fav_cks[i : i + 500]
@@ -1471,11 +1537,17 @@ class SearchStatsTierService:
                             for a in json.loads(r["actors_json"] or "[]"):
                                 if str(a) not in watched_actors:
                                     cold_actor_cnt[str(a)] += 1
+            top_cold_names = [a for a, _ in cold_actor_cnt.most_common(10)]
+            cold_actor_ids: dict[str, int] = {}
+            if top_cold_names:
+                ph = ",".join("?" * len(top_cold_names))
+                for ar in cconn.execute(f"SELECT id, canonical_name FROM actors WHERE canonical_name IN ({ph})", tuple(top_cold_names)):
+                    cold_actor_ids[str(ar["canonical_name"])] = int(ar["id"])
         items = [
             {"id": int((meta.get(ck) or {}).get("id") or 0), "canonical_key": ck, "number": str((meta.get(ck) or {}).get("number") or ck), "title": str((meta.get(ck) or {}).get("title") or ""), "fav_at": cat}
             for ck, cat in idle_pairs[:50]
         ]
-        cold_actors = [{"id": stable_facet_id("actor", a), "name": a, "films": c} for a, c in cold_actor_cnt.most_common(10)]
+        cold_actors = [{"id": cold_actor_ids.get(a, stable_facet_id("actor", a)), "name": a, "films": c} for a, c in cold_actor_cnt.most_common(10)]
         cold_studios = [{"name": s, "films": c} for s, c in cold_studio_cnt.most_common(10)]
         return _stats_env(bool(favs), "full" if len(favs) >= 10 else "sparse", {"items": items, "total": len(idle_pairs), "days": d_n, "cold_actors": cold_actors, "cold_studios": cold_studios}, include_range=False)
 
@@ -1509,11 +1581,13 @@ class SearchStatsTierService:
             ratings = {str(r["canonical_key"]): int(r["score"]) for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,))}
         meta: dict[str, dict[str, Any]] = {}
         if opened:
-            cks = list(opened.keys())[:500]
+            cks = list(opened.keys())
             with self.db.catalog_db() as cconn:
-                ph = ",".join("?" * len(cks))
-                for r in cconn.execute(f"SELECT id, canonical_key, number, title, scores_json FROM catalog_items WHERE canonical_key IN ({ph})", tuple(cks)):
-                    meta[str(r["canonical_key"])] = dict(r)
+                for i in range(0, len(cks), 500):
+                    chunk = cks[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for r in cconn.execute(f"SELECT id, canonical_key, number, title, scores_json FROM catalog_items WHERE canonical_key IN ({ph})", tuple(chunk)):
+                        meta[str(r["canonical_key"])] = dict(r)
         high_low = []
         repeats = []
         diffs = []
@@ -1615,18 +1689,74 @@ class SearchStatsTierService:
                 for r in uconn.execute("SELECT kind, facet_key, stars, updated_at FROM facet_rating WHERE user_id = ?", (user_id,))
             ]
 
-        if "film" in kinds:
-            with self.db.catalog_db() as cconn:
-                for r in cconn.execute("SELECT id, canonical_key, number, title, poster_path, release_date FROM catalog_items ORDER BY id DESC"):
-                    ck = str(r["canonical_key"])
-                    if fav_only and ck not in favs:
-                        continue
-                    rel = str(r["release_date"] or "")
-                    if body.get("date_from") and rel and rel < str(body["date_from"]):
-                        continue
-                    if body.get("date_to") and rel and rel > str(body["date_to"]):
-                        continue
+        date_from = str(body.get("date_from") or "").strip()
+        date_to = str(body.get("date_to") or "").strip()
+        actor_gender = str(body.get("actor_gender") or "").strip().lower()
+        studio_filter = str(body.get("studio") or body.get("studio_name") or "").strip()
+        tag_filter = str(body.get("tag") or body.get("tag_name") or "").strip()
+        series_filter = str(body.get("series") or body.get("series_name") or "").strip()
+
+        actor_meta: dict[str, dict[str, Any]] = {}
+        facet_latest_item: dict[tuple[str, str], int] = {}
+        eligible_entities: dict[str, set[str]] = {k: set() for k in ("actor", "director", "studio", "tag", "series")}
+        has_film_scope = bool(fav_only or date_from or date_to or studio_filter or tag_filter or series_filter)
+
+        with self.db.catalog_db() as cconn:
+            for ar in cconn.execute("SELECT id, canonical_name, gender, avatar_path FROM actors"):
+                actor_meta[str(ar["canonical_name"])] = {
+                    "id": int(ar["id"]),
+                    "gender": str(ar["gender"] or "").lower(),
+                    "avatar_path": str(ar["avatar_path"] or ""),
+                }
+            for r in cconn.execute(
+                "SELECT id, canonical_key, number, title, poster_path, fanart_path, release_date, actors_json, tags_json, studio, series, director "
+                "FROM catalog_items ORDER BY release_date DESC, id DESC"
+            ):
+                ck = str(r["canonical_key"])
+                iid = int(r["id"])
+                rel = str(r["release_date"] or "")
+                in_scope = True
+                if fav_only and ck not in favs:
+                    in_scope = False
+                if date_from and (not rel or rel < date_from):
+                    in_scope = False
+                if date_to and (not rel or rel > date_to):
+                    in_scope = False
+                if studio_filter and str(r["studio"] or "") != studio_filter:
+                    in_scope = False
+                if series_filter and str(r["series"] or "") != series_filter:
+                    in_scope = False
+                tags_list = [str(x) for x in json.loads(r["tags_json"] or "[]") if str(x).strip()]
+                if tag_filter and tag_filter not in tags_list:
+                    in_scope = False
+                acts_list = [str(x) for x in json.loads(r["actors_json"] or "[]") if str(x).strip()]
+                has_art = bool(r["poster_path"] or r["fanart_path"])
+                if has_art:
+                    for a in acts_list:
+                        facet_latest_item.setdefault(("actor", a), iid)
+                    for tg in tags_list:
+                        facet_latest_item.setdefault(("tag", tg), iid)
+                    if r["director"]:
+                        facet_latest_item.setdefault(("director", str(r["director"])), iid)
+                    if r["studio"]:
+                        facet_latest_item.setdefault(("studio", str(r["studio"])), iid)
+                    if r["series"]:
+                        facet_latest_item.setdefault(("series", str(r["series"])), iid)
+                if not in_scope:
+                    continue
+                for a in acts_list:
+                    eligible_entities["actor"].add(a)
+                for tg in tags_list:
+                    eligible_entities["tag"].add(tg)
+                if r["director"]:
+                    eligible_entities["director"].add(str(r["director"]))
+                if r["studio"]:
+                    eligible_entities["studio"].add(str(r["studio"]))
+                if r["series"]:
+                    eligible_entities["series"].add(str(r["series"]))
+                if "film" in kinds:
                     rating_info = film_ratings.get(ck)
+                    img_u = sign_fn(iid).get("thumb_sm", "") if (sign_fn and has_art) else ""
                     if rating_info:
                         sc, rat_at = rating_info
                         if sc < sc_min or sc > sc_max:
@@ -1634,21 +1764,21 @@ class SearchStatsTierService:
                         if cutoff_rated and rat_at < cutoff_rated:
                             continue
                         groups[sc].append({
-                            "id": int(r["id"]),
+                            "id": iid,
                             "kind": "film",
                             "name": str(r["title"] or r["number"] or ck),
                             "number": str(r["number"] or ck),
-                            "image": sign_fn(int(r["id"])).get("thumb_sm", "") if (sign_fn and r["poster_path"]) else "",
+                            "image": img_u,
                             "score": sc,
                             "rated_at": rat_at,
                         })
                     elif include_unrated and len(groups[0]) < 900:
                         groups[0].append({
-                            "id": int(r["id"]),
+                            "id": iid,
                             "kind": "film",
                             "name": str(r["title"] or r["number"] or ck),
                             "number": str(r["number"] or ck),
-                            "image": sign_fn(int(r["id"])).get("thumb_sm", "") if (sign_fn and r["poster_path"]) else "",
+                            "image": img_u,
                             "score": 0,
                             "rated_at": "",
                         })
@@ -1657,18 +1787,37 @@ class SearchStatsTierService:
             fk = str(fr["kind"])
             if fk not in kinds:
                 continue
+            fname = str(fr["facet_key"])
+            if fk == "actor" and actor_gender:
+                ag = (actor_meta.get(fname) or {}).get("gender", "")
+                if ag and ag != actor_gender:
+                    continue
+            if has_film_scope and fname not in eligible_entities.get(fk, set()):
+                continue
             sc = int(fr["stars"])
             rat_at = str(fr["updated_at"])
             if sc < sc_min or sc > sc_max:
                 continue
             if cutoff_rated and rat_at < cutoff_rated:
                 continue
+            ent_id = int((actor_meta.get(fname) or {}).get("id") or 0) if fk == "actor" else 0
+            if not ent_id:
+                ent_id = stable_facet_id(fk, fname)
+            img_u = ""
+            if fk == "actor":
+                ap = (actor_meta.get(fname) or {}).get("avatar_path", "")
+                if ap and ent_id > 0:
+                    img_u = self._pub_url(f"/api/user/actors/{ent_id}/avatar")
+            if not img_u:
+                fallback_iid = facet_latest_item.get((fk, fname))
+                if fallback_iid and sign_fn:
+                    img_u = sign_fn(fallback_iid).get("thumb_sm", "")
             groups[sc].append({
-                "id": stable_facet_id(fk, str(fr["facet_key"])),
+                "id": ent_id,
                 "kind": fk,
-                "name": str(fr["facet_key"]),
+                "name": fname,
                 "number": "",
-                "image": "",
+                "image": img_u,
                 "score": sc,
                 "rated_at": rat_at,
             })
@@ -1686,7 +1835,7 @@ class SearchStatsTierService:
                     thumbs.append(it["image"])
             tiers_out.append({"score": sc, "title": label, "items": shown, "more": max(0, len(arr) - lim)})
 
-        total = sum(true_counts.values())
+        total = sum(cnt for sc, cnt in true_counts.items() if sc > 0)
         title = str(body.get("title") or "").strip()[:40] or self._auto_tier_title({**body, "kinds": kinds}, true_counts)
         summary = " · ".join(f"{label} {true_counts.get(sc, 0)}" for sc, label in TIER_SLOTS if true_counts.get(sc, 0)) or "暂无评分"
         now = utc_now_iso()
@@ -1752,12 +1901,24 @@ class SearchStatsTierService:
         ]
         return {"ok": True, "version": TIER_VERSION, "data": {"items": items, "total": total}}
 
-    def tier_snapshot_detail(self, sid: int, *, user_id: int = 1) -> dict[str, Any]:
+    def tier_snapshot_detail(
+        self,
+        sid: int,
+        *,
+        user_id: int = 1,
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             row = uconn.execute("SELECT * FROM tier_snapshot WHERE id = ? AND user_id = ?", (sid, user_id)).fetchone()
         if not row:
             raise FileNotFoundError(f"天梯快照 #{sid} 不存在")
-        return {"ok": True, "version": TIER_VERSION, "data": self._row_to_tier(row)}
+        data = self._row_to_tier(row)
+        if sign_fn:
+            for tier in data.get("tiers") or []:
+                for it in tier.get("items") or []:
+                    if it.get("kind") == "film" and int(it.get("id") or 0) > 0:
+                        it["image"] = sign_fn(int(it["id"])).get("thumb_sm", "") or it.get("image", "")
+        return {"ok": True, "version": TIER_VERSION, "data": data}
 
     def tier_snapshot_delete(self, sid: int, *, user_id: int = 1) -> dict[str, Any]:
         with self.db.user_db() as uconn:

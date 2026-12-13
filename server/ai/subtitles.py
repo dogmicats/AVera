@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
+import io
 import json
 import os
 import re
@@ -16,6 +18,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -360,10 +363,45 @@ def _score_decoded_text(text: str, *, allow_kana_bonus: bool = True) -> float:
     return score / float(len(text))
 
 
+_ARCHIVE_SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub", ".smi", ".txt")
+
+
+def unwrap_subtitle_archive(raw: bytes) -> bytes:
+    """Unwrap ZIP subtitle archives (PK\\x03\\x04) skipping __MACOSX & directories (legacy parity)."""
+    if not raw or not raw.startswith(b"PK\x03\x04"):
+        return raw
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            cands = []
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                nm = info.filename.replace("\\", "/")
+                base = nm.rsplit("/", 1)[-1]
+                if "__MACOSX/" in nm or base.startswith("."):
+                    continue
+                low = base.lower()
+                if any(low.endswith(ext) for ext in _ARCHIVE_SUB_EXTS) and 0 < info.file_size <= MAX_SUB_BYTES:
+                    # Prefer Chinese / srt / ass / vtt
+                    prio = 0
+                    if any(k in low for k in ("chs", "zh", "cn", "gb", "sc", "中文", "简")):
+                        prio -= 2
+                    if low.endswith((".srt", ".ass", ".vtt")):
+                        prio -= 1
+                    cands.append((prio, -info.file_size, info))
+            cands.sort(key=lambda x: (x[0], x[1]))
+            if cands:
+                return zf.read(cands[0][2])
+    except Exception:
+        pass
+    return raw
+
+
 def decode_subtitle_bytes(raw: bytes) -> tuple[str, str]:
-    """Decode raw subtitle bytes reliably: BOM -> UTF-16 -> UTF-8 -> scored GBK/Big5/Shift-JIS."""
+    """Decode raw subtitle bytes reliably: ZIP unwrap -> BOM -> UTF-16 -> UTF-8 -> scored GBK/Big5/Shift-JIS."""
     if not raw:
         return "", "empty"
+    raw = unwrap_subtitle_archive(raw)
     if raw.startswith(b"\xef\xbb\xbf"):
         return raw.decode("utf-8-sig", errors="replace"), "UTF-8-BOM"
     if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
@@ -446,11 +484,53 @@ def _parse_ass_cues(text: str) -> list[SubtitleCue]:
     return cues
 
 
-def parse_subtitle_cues(text: str) -> list[SubtitleCue]:
-    """Parse SRT / VTT / ASS text into clean numbered SubtitleCues."""
+_MICRODVD_RE = re.compile(r"^\{(\d+)\}\{(\d+)\}(.+)$")
+_SAMI_SYNC_RE = re.compile(r"<SYNC\s+Start\s*=\s*(\d+)[^>]*>(.*?)(?=<SYNC\s+Start|\Z)", re.I | re.S)
+
+
+def _parse_microdvd_cues(text: str, fps: float = 23.976) -> list[SubtitleCue]:
     cues: list[SubtitleCue] = []
-    if "[events]" in text.lower() and "dialogue:" in text.lower():
+    for raw_line in text.splitlines():
+        m = _MICRODVD_RE.match(raw_line.strip())
+        if not m:
+            continue
+        s_ms = int(round(int(m.group(1)) * 1000.0 / fps))
+        e_ms = int(round(int(m.group(2)) * 1000.0 / fps))
+        body = re.sub(r"\{[^}]*\}", "", m.group(3)).replace("|", " ").strip()
+        if body:
+            cues.append(SubtitleCue(len(cues) + 1, s_ms, max(s_ms + 500, e_ms), body))
+    return cues
+
+
+def _parse_sami_cues(text: str) -> list[SubtitleCue]:
+    raw_hits: list[tuple[int, str]] = []
+    for m in _SAMI_SYNC_RE.finditer(text):
+        s_ms = int(m.group(1))
+        chunk = re.sub(r"<br\s*/?>", " ", m.group(2), flags=re.I)
+        chunk = re.sub(r"<[^>]+>", "", chunk)
+        chunk = html.unescape(chunk).replace("\xa0", " ")
+        chunk = re.sub(r"\s+", " ", chunk).strip()
+        raw_hits.append((s_ms, chunk))
+    cues: list[SubtitleCue] = []
+    for i, (s_ms, body) in enumerate(raw_hits):
+        if not body:
+            continue
+        next_ms = raw_hits[i + 1][0] if i + 1 < len(raw_hits) else (s_ms + 4000)
+        e_ms = max(s_ms + 500, min(next_ms, s_ms + 12000))
+        cues.append(SubtitleCue(len(cues) + 1, s_ms, e_ms, body))
+    return cues
+
+
+def parse_subtitle_cues(text: str) -> list[SubtitleCue]:
+    """Parse SRT / VTT / ASS / MicroDVD(.sub) / SAMI(.smi) text into clean numbered SubtitleCues."""
+    cues: list[SubtitleCue] = []
+    low = text.lower()
+    if "[events]" in low and "dialogue:" in low:
         return _parse_ass_cues(text)
+    if "<sami" in low or "<sync " in low:
+        smi = _parse_sami_cues(text)
+        if smi:
+            return smi
 
     blocks = re.split(r"\r?\n\r?\n+", text.strip())
     for blk in blocks:
@@ -472,6 +552,10 @@ def parse_subtitle_cues(text: str) -> list[SubtitleCue]:
         body = re.sub(r"<[^>]+>", "", body).strip()
         if body:
             cues.append(SubtitleCue(len(cues) + 1, s_ms, max(s_ms + 500, e_ms), body))
+    if not cues:
+        mdvd = _parse_microdvd_cues(text)
+        if mdvd:
+            return mdvd
     return cues
 
 
@@ -1594,16 +1678,104 @@ class SubtitlePlotService:
 
         return story_title, epigraph, pages, novelized
 
+    def has_cached_story(self, canonical_key: str, *, style: str = "ultimate", auto_prefer_cached: bool = False) -> bool:
+        store_style, _ = _normalize_story_style(style)
+        with self.db.user_db() as uconn:
+            if auto_prefer_cached:
+                r = uconn.execute(
+                    "SELECT 1 FROM story_scripts WHERE canonical_key = ? AND pages_json != '' AND pages_json != '[]' LIMIT 1",
+                    (canonical_key,),
+                ).fetchone()
+                return bool(r)
+            r = uconn.execute(
+                "SELECT 1 FROM story_scripts WHERE canonical_key = ? AND style = ? AND pages_json != '' AND pages_json != '[]' LIMIT 1",
+                (canonical_key, store_style),
+            ).fetchone()
+            return bool(r)
+
+    def export_story(
+        self,
+        canonical_key: str,
+        *,
+        style: str = "ultimate",
+        fmt: str = "html",
+        plot_only: bool = False,
+        user_id: int = 1,
+    ) -> tuple[str, str, str]:
+        """Export cached/generated visual novel story as safe HTML, Markdown, or TXT."""
+        res = self.get_or_generate_story(canonical_key, style=style, auto_prefer_cached=True, user_id=user_id)
+        if not res.get("ok"):
+            raise ValueError(str(res.get("detail") or "暂无可导出的视觉小说"))
+        meta = self._full_item_meta(canonical_key)
+        num = str(meta.get("number") or canonical_key)
+        title = str(res.get("story_title") or meta.get("title") or num)
+        epigraph = str(res.get("epigraph") or "")
+        pages = list(res.get("pages") or [])
+        if plot_only:
+            filtered = [p for p in pages if str(p.get("kind") or "plot") == "plot"]
+            if filtered:
+                pages = filtered
+        safe_fn = re.sub(r"[^A-Za-z0-9._-]+", "_", num).strip("_") or "story"
+        kind = (fmt or "html").strip().lower()
+        if kind == "md":
+            lines = [f"# {title}", ""]
+            if epigraph:
+                lines += [f"> {epigraph}", ""]
+            for i, p in enumerate(pages, 1):
+                lines.append(f"## 第 {i} 章 · {p.get('title') or f'第 {i} 幕'}")
+                if p.get("quote") or p.get("quote_text"):
+                    lines.append(f"> 「{p.get('quote') or p.get('quote_text')}」")
+                    lines.append("")
+                if p.get("narration"):
+                    lines.append(str(p.get("narration")))
+                    lines.append("")
+            return "\n".join(lines), "text/markdown; charset=utf-8", f"{safe_fn}.md"
+        if kind == "txt":
+            lines = [title, "=" * min(40, len(title) * 2), ""]
+            if epigraph:
+                lines += [f"题记：{epigraph}", ""]
+            for i, p in enumerate(pages, 1):
+                lines.append(f"【第 {i} 章】{p.get('title') or f'第 {i} 幕'}")
+                if p.get("quote") or p.get("quote_text"):
+                    lines.append(f"「{p.get('quote') or p.get('quote_text')}」")
+                if p.get("narration"):
+                    lines.append(str(p.get("narration")))
+                lines.append("")
+            return "\n".join(lines), "text/plain; charset=utf-8", f"{safe_fn}.txt"
+        # Default: standalone safe escaped HTML
+        blocks = []
+        for i, p in enumerate(pages, 1):
+            ch_t = html.escape(str(p.get("title") or f"第 {i} 幕"))
+            qt = html.escape(str(p.get("quote") or p.get("quote_text") or ""))
+            narr = html.escape(str(p.get("narration") or "")).replace("\n", "<br/>")
+            q_html = f'<blockquote style="border-left:3px solid #D95382;padding-left:12px;color:#F3C677;margin:10px 0;">「{qt}」</blockquote>' if qt else ""
+            blocks.append(f'<section style="margin:28px 0;padding:20px;border-radius:14px;background:#171522;border:1px solid #2A2638;"><h2 style="margin:0 0 10px;color:#fff;font-size:18px;">第 {i} 章 · {ch_t}</h2>{q_html}<p style="line-height:1.95;color:#E6E1EC;font-size:15px;">{narr}</p></section>')
+        ep_html = f'<p style="color:#B9AEC7;font-style:italic;margin-bottom:24px;">{html.escape(epigraph)}</p>' if epigraph else ""
+        doc = (
+            f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/>'
+            f'<title>{html.escape(title)}</title></head>'
+            f'<body style="background:#0B0A10;color:#F2EFF6;font-family:system-ui,-apple-system,sans-serif;max-width:780px;margin:0 auto;padding:36px 20px;">'
+            f'<div style="font-size:12px;color:#D95382;letter-spacing:1px;">{html.escape(num)}</div>'
+            f'<h1 style="margin:6px 0 12px;font-size:28px;">{html.escape(title)}</h1>{ep_html}'
+            f'{"".join(blocks)}</body></html>'
+        )
+        return doc, "text/html; charset=utf-8", f"{safe_fn}.html"
+
     def get_or_generate_story(
         self,
         canonical_key: str,
         *,
         style: str = "ultimate",
         regenerate: bool = False,
+        auto_prefer_cached: bool = False,
         user_id: int = 1,
     ) -> dict[str, Any]:
         """Full 6-style Visual Novel Story Engine (1:1 legacy parity: ultimate v4_novel + 5 distinct literary styles)."""
         store_style, prompt_style = _normalize_story_style(style)
+        if auto_prefer_cached and not regenerate:
+            avail_pre = self._list_cached_story_styles(canonical_key)
+            if avail_pre and store_style not in avail_pre:
+                store_style, prompt_style = _normalize_story_style(avail_pre[0])
         meta_info = self._full_item_meta(canonical_key)
         film_number = str(meta_info.get("number") or canonical_key).strip()
 

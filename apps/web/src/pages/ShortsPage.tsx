@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -7,12 +7,15 @@ import {
   ExternalLink,
   Flame,
   Heart,
+  Pause,
+  Play,
+  RefreshCw,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { formatTime } from '@/adapters/player';
-import { fetchShorts } from '@/api/client';
+import { fetchShorts, sendShortsFeedback } from '@/api/client';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, GlassIconButton } from '@/components/ui/GlassKit';
 
 const LIKED_KEY = 'amane.web.shorts.liked';
@@ -30,8 +33,13 @@ export interface LikedShortRecord {
 
 export const ShortsPage: React.FC = () => {
   const navigate = useNavigate();
+  const [batchSeed, setBatchSeed] = useState(0);
   const [index, setIndex] = useState(0);
   const [muted, setMuted] = useState(true);
+  const [paused, setPaused] = useState(false);
+  const [clipElapsedSec, setClipElapsedSec] = useState(0);
+  const [heartBurst, setHeartBurst] = useState(false);
+  const [actorImgFailed, setActorImgFailed] = useState<Record<number, boolean>>({});
   const [likedIds, setLikedIds] = useState<number[]>(() => {
     try {
       return JSON.parse(localStorage.getItem(LIKED_KEY) || '[]') as number[];
@@ -41,28 +49,83 @@ export const ShortsPage: React.FC = () => {
   });
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const { data: items = [], isLoading } = useQuery({
-    queryKey: ['shorts'],
+  const enteredAtRef = useRef<number>(Date.now());
+  const lastWheelAtRef = useRef<number>(0);
+  const clickTimerRef = useRef<number | null>(null);
+  const burstTimerRef = useRef<number | null>(null);
+
+  const { data: items = [], isLoading, isFetching } = useQuery({
+    queryKey: ['shorts', batchSeed],
     queryFn: () => fetchShorts(24),
   });
 
   const current = items[index];
 
+  const reportSkipIfFast = useCallback(() => {
+    if (!current) return;
+    const ck = current.canonical_key || current.number;
+    const watchMs = Math.max(0, Date.now() - enteredAtRef.current);
+    if (ck && watchMs < 3000) {
+      void sendShortsFeedback({
+        canonical_key: ck,
+        event: 'skip_fast',
+        watch_ms: watchMs,
+        heat_level: current.wave_slot || 'mid',
+      });
+    }
+  }, [current]);
+
+  const goNext = useCallback(
+    (fromComplete = false) => {
+      if (!fromComplete) reportSkipIfFast();
+      if (index + 1 < items.length) {
+        setIndex((i) => i + 1);
+      } else {
+        setIndex(0);
+        setBatchSeed((s) => s + 1);
+      }
+    },
+    [index, items.length, reportSkipIfFast],
+  );
+
+  const goPrev = useCallback(() => {
+    reportSkipIfFast();
+    setIndex((i) => Math.max(0, i - 1));
+  }, [reportSkipIfFast]);
+
+  useEffect(() => {
+    enteredAtRef.current = Date.now();
+    setClipElapsedSec(0);
+    setPaused(false);
+  }, [current?.meta_id, current?.start]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === 'ArrowDown' || e.key === 'j') {
         e.preventDefault();
-        setIndex((i) => Math.min(items.length - 1, i + 1));
+        goNext(false);
       } else if (e.key === 'ArrowUp' || e.key === 'k') {
         e.preventDefault();
-        setIndex((i) => Math.max(0, i - 1));
+        goPrev();
       } else if (e.key === 'm') {
         setMuted((v) => !v);
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        const v = videoRef.current;
+        if (!v) return;
+        if (v.paused) {
+          void v.play().catch(() => {});
+          setPaused(false);
+        } else {
+          v.pause();
+          setPaused(true);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [items.length]);
+  }, [goNext, goPrev]);
 
   useEffect(() => {
     const v = videoRef.current;
@@ -72,8 +135,19 @@ export const ShortsPage: React.FC = () => {
       void v.play().catch(() => {});
     };
     const onTime = () => {
+      const rel = Math.max(0, v.currentTime - current.start);
+      setClipElapsedSec(rel);
       if (current.dur > 0 && v.currentTime >= current.start + current.dur) {
-        setIndex((i) => (i + 1 < items.length ? i + 1 : 0));
+        const ck = current.canonical_key || current.number;
+        if (ck) {
+          void sendShortsFeedback({
+            canonical_key: ck,
+            event: 'complete',
+            watch_ms: Math.round(current.dur * 1000),
+            heat_level: current.wave_slot || 'mid',
+          });
+        }
+        goNext(true);
       }
     };
     v.addEventListener('loadedmetadata', onLoaded);
@@ -82,34 +156,55 @@ export const ShortsPage: React.FC = () => {
       v.removeEventListener('loadedmetadata', onLoaded);
       v.removeEventListener('timeupdate', onTime);
     };
-  }, [current, items.length]);
+  }, [current, goNext]);
 
-  const toggleLike = (mid: number) => {
-    setLikedIds((prev) => {
-      const removing = prev.includes(mid);
-      const next = removing ? prev.filter((x) => x !== mid) : [...prev, mid];
-      try {
-        localStorage.setItem(LIKED_KEY, JSON.stringify(next));
-        const rawMeta = JSON.parse(localStorage.getItem(LIKED_SHORTS_META_KEY) || '[]') as LikedShortRecord[];
-        const filtered = Array.isArray(rawMeta) ? rawMeta.filter((r) => r.meta_id !== mid) : [];
-        if (!removing && current && current.meta_id === mid) {
-          filtered.unshift({
-            meta_id: mid,
-            number: current.number,
-            title: current.title,
-            poster: current.thumb || current.poster,
-            start: current.start,
-            dur: current.dur,
-            liked_at: new Date().toISOString(),
-          });
+  const toggleLike = useCallback(
+    (mid: number, forceLike = false) => {
+      setLikedIds((prev) => {
+        const already = prev.includes(mid);
+        if (forceLike && already) return prev;
+        const removing = already && !forceLike;
+        const next = removing ? prev.filter((x) => x !== mid) : already ? prev : [...prev, mid];
+        try {
+          localStorage.setItem(LIKED_KEY, JSON.stringify(next));
+          const rawMeta = JSON.parse(localStorage.getItem(LIKED_SHORTS_META_KEY) || '[]') as LikedShortRecord[];
+          const filtered = Array.isArray(rawMeta) ? rawMeta.filter((r) => r.meta_id !== mid) : [];
+          if (!removing && current && current.meta_id === mid) {
+            filtered.unshift({
+              meta_id: mid,
+              number: current.number,
+              title: current.title,
+              poster: current.cover || current.thumb || current.poster,
+              start: current.start,
+              dur: current.dur,
+              liked_at: new Date().toISOString(),
+            });
+            const ck = current.canonical_key || current.number;
+            if (ck) {
+              void sendShortsFeedback({
+                canonical_key: ck,
+                event: 'like',
+                watch_ms: Math.max(0, Date.now() - enteredAtRef.current),
+                heat_level: current.wave_slot || 'mid',
+              });
+            }
+          }
+          localStorage.setItem(LIKED_SHORTS_META_KEY, JSON.stringify(filtered.slice(0, 120)));
+        } catch {
+          // ignore
         }
-        localStorage.setItem(LIKED_SHORTS_META_KEY, JSON.stringify(filtered.slice(0, 120)));
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  };
+        return next;
+      });
+    },
+    [current],
+  );
+
+  const activeCueText = useMemo(() => {
+    if (!current || current.hardsub || !current.cues || current.cues.length === 0) return '';
+    const relMs = clipElapsedSec * 1000;
+    const hit = current.cues.find((c) => relMs >= c.s && relMs <= c.e);
+    return hit ? hit.t : '';
+  }, [current, clipElapsedSec]);
 
   if (!isLoading && items.length === 0) {
     return (
@@ -122,18 +217,60 @@ export const ShortsPage: React.FC = () => {
   }
 
   const liked = current ? likedIds.includes(current.meta_id) : false;
-  const posterUrl = transport.resolveMediaUrl(current?.thumb || current?.poster);
-  const streamUrl = current && !transport.isDemoMode() ? transport.resolvePlayUrl(current.meta_id, current.file_key) : '';
+  const posterUrl = transport.resolveMediaUrl(current?.cover || current?.thumb || current?.poster);
+  const rawSignedStream = current
+    ? current.play_direct || current.play_remux || transport.resolvePlayUrl(current.meta_id, current.file_key)
+    : '';
+  const streamUrl = current && !transport.isDemoMode() ? transport.resolveMediaUrl(rawSignedStream) : '';
+  const durMax = Math.max(1, current?.dur || 25);
+  const curProgress = Math.min(durMax, clipElapsedSec);
+
+  const handleCanvasClick = () => {
+    if (!current) return;
+    if (clickTimerRef.current) {
+      window.clearTimeout(clickTimerRef.current);
+      clickTimerRef.current = null;
+      // Double-click: like + heart burst
+      toggleLike(current.meta_id, true);
+      setHeartBurst(true);
+      if (burstTimerRef.current) window.clearTimeout(burstTimerRef.current);
+      burstTimerRef.current = window.setTimeout(() => setHeartBurst(false), 680);
+      return;
+    }
+    clickTimerRef.current = window.setTimeout(() => {
+      clickTimerRef.current = null;
+      const v = videoRef.current;
+      if (!v) return;
+      if (v.paused) {
+        void v.play().catch(() => {});
+        setPaused(false);
+      } else {
+        v.pause();
+        setPaused(true);
+      }
+    }, 220);
+  };
+
+  const handleWheel: React.WheelEventHandler<HTMLDivElement> = (e) => {
+    const now = Date.now();
+    if (now - lastWheelAtRef.current < 420 || Math.abs(e.deltaY) < 28) return;
+    lastWheelAtRef.current = now;
+    if (e.deltaY > 0) goNext(false);
+    else goPrev();
+  };
 
   return (
-    <div className="relative h-[calc(100vh-110px)] min-h-[540px] flex items-center justify-center">
+    <div
+      onWheel={handleWheel}
+      className="relative h-[calc(100vh-110px)] min-h-[540px] flex items-center justify-center"
+    >
       <AmbientBackdrop
         dominant={current?.palette?.dominant}
         secondary={current?.palette?.secondary}
       />
 
       {current ? (
-        <div className="relative w-full max-w-[440px] h-full max-h-[760px] rounded-[28px] overflow-hidden border border-[var(--stroke-hi)] shadow-[0_28px_80px_rgba(0,0,0,0.75)] bg-black">
+        <div className="relative w-full max-w-[440px] h-full max-h-[760px] rounded-[28px] overflow-hidden border border-[var(--stroke-hi)] shadow-[0_28px_80px_rgba(0,0,0,0.75)] bg-black select-none">
           {/* 模糊封面氛围底 */}
           {posterUrl ? (
             <img
@@ -143,34 +280,68 @@ export const ShortsPage: React.FC = () => {
             />
           ) : null}
 
-          {/* 媒体层 */}
-          {streamUrl ? (
-            <video
-              key={`${current.meta_id}-${current.start}`}
-              ref={videoRef}
-              src={streamUrl}
-              muted={muted}
-              playsInline
-              autoPlay
-              className="relative z-10 w-full h-full object-contain"
-            />
-          ) : (
-            <div className="relative z-10 w-full h-full flex items-center justify-center p-4">
-              <img
-                src={posterUrl}
-                alt={current.title}
-                className="w-full rounded-2xl shadow-2xl object-cover aspect-video"
+          {/* 媒体层（单击暂停/继续 · 双击爱心爆发） */}
+          <div onClick={handleCanvasClick} className="relative z-10 w-full h-full cursor-pointer">
+            {streamUrl ? (
+              <video
+                key={`${current.meta_id}-${current.start}-${batchSeed}`}
+                ref={videoRef}
+                src={streamUrl}
+                muted={muted}
+                playsInline
+                autoPlay
+                className="w-full h-full object-contain"
               />
-            </div>
-          )}
+            ) : (
+              <div className="w-full h-full flex items-center justify-center p-4">
+                <img
+                  src={posterUrl}
+                  alt={current.title}
+                  className="w-full rounded-2xl shadow-2xl object-cover aspect-video"
+                />
+              </div>
+            )}
 
-          {/* 底部暗角 + 字幕台词 + 片名信息 */}
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-56 bg-gradient-to-t from-black/95 via-black/55 to-transparent z-20" />
+            {paused ? (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <div className="w-16 h-16 rounded-full bg-black/55 backdrop-blur-md border border-white/20 flex items-center justify-center">
+                  <Play className="w-7 h-7 text-white fill-white ml-0.5" />
+                </div>
+              </div>
+            ) : null}
+
+            {heartBurst ? (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center animate-ping">
+                <Heart className="w-20 h-20 fill-[var(--accent)] text-[var(--accent)] drop-shadow-[0_0_24px_rgba(217,83,130,0.85)]" />
+              </div>
+            ) : null}
+          </div>
+
+          {/* 顶部进度提示 & 换一批 */}
+          <div className="absolute top-3 inset-x-4 z-30 flex items-center justify-between gap-2 text-[11px] text-white/80">
+            <span className="px-2.5 py-0.5 rounded-full bg-black/50 backdrop-blur-md border border-white/10 tabular-nums">
+              {index + 1} / {items.length}
+              {current.chapter_title ? ` · ${current.chapter_title}` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setIndex(0);
+                setBatchSeed((s) => s + 1);
+              }}
+              className="px-2.5 py-0.5 rounded-full bg-black/50 hover:bg-black/70 backdrop-blur-md border border-white/10 inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${isFetching ? 'animate-spin' : ''}`} /> 换一批
+            </button>
+          </div>
+
+          {/* 底部暗角 + 实时滚动字幕 + 片段进度条 + 片名信息 */}
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-64 bg-gradient-to-t from-black/95 via-black/60 to-transparent z-20" />
 
           <div className="absolute left-4 right-16 bottom-5 z-30 space-y-2">
-            {current.cues && current.cues.length > 0 ? (
-              <div className="px-3 py-1.5 rounded-xl bg-black/55 backdrop-blur-md border border-white/15 text-xs text-[var(--gold)]">
-                {current.cues[0].t}
+            {activeCueText ? (
+              <div className="px-3 py-1.5 rounded-xl bg-black/65 backdrop-blur-md border border-white/15 text-xs text-[var(--gold)] leading-snug">
+                {activeCueText}
               </div>
             ) : null}
 
@@ -179,7 +350,7 @@ export const ShortsPage: React.FC = () => {
                 {current.number}
               </span>
               <span className="text-[11px] text-white/80 tabular-nums">
-                从 {formatTime(current.start)} 起 · {current.dur}s
+                原片 {formatTime(current.start + curProgress)} · {Math.floor(curProgress)}s / {Math.floor(durMax)}s
               </span>
             </div>
 
@@ -187,10 +358,40 @@ export const ShortsPage: React.FC = () => {
               {current.title}
             </div>
 
-            <div className="flex items-center gap-2 pt-1">
+            {/* 片段内可拖动进度滑块 */}
+            <input
+              type="range"
+              min={0}
+              max={durMax}
+              step={0.2}
+              value={curProgress}
+              aria-label="片段进度"
+              onChange={(e) => {
+                const nextRel = Number(e.target.value);
+                setClipElapsedSec(nextRel);
+                if (videoRef.current) {
+                  videoRef.current.currentTime = current.start + nextRel;
+                }
+              }}
+              className="w-full h-1 accent-[var(--accent)] cursor-pointer"
+            />
+
+            <div className="flex items-center gap-2 pt-0.5">
               <GlassCapsule
                 size="sm"
-                onClick={() => navigate(`/play/${current.meta_id}?t=${Math.floor(current.start)}`)}
+                onClick={() => {
+                  const ck = current.canonical_key || current.number;
+                  if (ck) {
+                    void sendShortsFeedback({
+                      canonical_key: ck,
+                      event: 'jump_full',
+                      watch_ms: Math.max(0, Date.now() - enteredAtRef.current),
+                      heat_level: current.wave_slot || 'mid',
+                    });
+                  }
+                  const keyParam = current.file_key ? `&key=${encodeURIComponent(current.file_key)}` : '';
+                  navigate(`/play/${current.meta_id}?t=${Math.floor(current.start + curProgress)}${keyParam}`);
+                }}
               >
                 <ExternalLink className="w-3 h-3" /> 接着看正片
               </GlassCapsule>
@@ -200,27 +401,55 @@ export const ShortsPage: React.FC = () => {
             </div>
           </div>
 
-          {/* 右侧液态玻璃悬浮操作列（与鸿蒙端 ShortsView 1:1 对齐） */}
+          {/* 右侧液态玻璃悬浮操作列 */}
           <div className="absolute right-3 bottom-6 z-30 flex flex-col items-center gap-3">
-            {current.actor_img ? (
+            {current.actor ? (
               <button
                 type="button"
                 title={current.actor}
                 onClick={() => current.actor_id && navigate(`/actors/${current.actor_id}`)}
-                className="w-11 h-11 rounded-full overflow-hidden border-2 border-[var(--accent-2)] shadow-lg cursor-pointer"
+                className="w-11 h-11 rounded-full overflow-hidden border-2 border-[var(--accent-2)] shadow-lg cursor-pointer bg-[#221A2B] flex items-center justify-center text-xs font-bold text-white"
               >
-                <img src={transport.resolveMediaUrl(current.actor_img)} alt={current.actor} className="w-full h-full object-cover" />
+                {current.actor_img && !actorImgFailed[current.meta_id] ? (
+                  <img
+                    src={transport.resolveMediaUrl(current.actor_img)}
+                    alt={current.actor}
+                    onError={() => setActorImgFailed((prev) => ({ ...prev, [current.meta_id]: true }))}
+                    className="w-full h-full object-cover object-top"
+                  />
+                ) : (
+                  <span>{current.actor.slice(0, 1)}</span>
+                )}
               </button>
             ) : null}
 
             <GlassIconButton
               round
               active={liked}
-              title="本机点赞"
+              title="点赞升温"
               onClick={() => toggleLike(current.meta_id)}
               className="!w-11 !h-11"
             >
               <Heart className={`w-5 h-5 ${liked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
+            </GlassIconButton>
+
+            <GlassIconButton
+              round
+              title={paused ? '继续 (Space)' : '暂停 (Space)'}
+              onClick={() => {
+                const v = videoRef.current;
+                if (!v) return;
+                if (v.paused) {
+                  void v.play().catch(() => {});
+                  setPaused(false);
+                } else {
+                  v.pause();
+                  setPaused(true);
+                }
+              }}
+              className="!w-11 !h-11"
+            >
+              {paused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
             </GlassIconButton>
 
             <GlassIconButton
@@ -232,27 +461,22 @@ export const ShortsPage: React.FC = () => {
               {muted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
             </GlassIconButton>
 
-            <div className="flex flex-col gap-1.5 pt-2">
+            <div className="flex flex-col gap-1.5 pt-1">
               <GlassIconButton
                 round
                 title="上一条 (↑)"
                 disabled={index === 0}
-                onClick={() => setIndex((i) => Math.max(0, i - 1))}
+                onClick={goPrev}
               >
                 <ChevronUp className="w-4 h-4" />
               </GlassIconButton>
               <GlassIconButton
                 round
                 title="下一条 (↓)"
-                disabled={index >= items.length - 1}
-                onClick={() => setIndex((i) => Math.min(items.length - 1, i + 1))}
+                onClick={() => goNext(false)}
               >
                 <ChevronDown className="w-4 h-4" />
               </GlassIconButton>
-            </div>
-
-            <div className="text-[11px] text-white/70 tabular-nums">
-              {index + 1}/{items.length}
             </div>
           </div>
         </div>

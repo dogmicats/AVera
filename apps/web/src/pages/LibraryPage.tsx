@@ -54,6 +54,10 @@ const SORT_OPTIONS = [
   { key: 'recent', label: '最近更新' },
   { key: 'release', label: '发行日期' },
   { key: 'score', label: '作品评分' },
+  { key: 'myrating', label: '我的评分' },
+  { key: 'runtime', label: '片长' },
+  { key: 'number', label: '番号' },
+  { key: 'versions', label: '多版本数' },
   { key: 'cast_age', label: '出演年龄' },
   { key: 'random', label: '随机漫游' },
 ];
@@ -116,7 +120,7 @@ export const LibraryPage: React.FC = () => {
   const location = useLocation();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs, authUser } = useApp();
+  const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs, updateCloudPrefs, authUser } = useApp();
   const isAdmin = authUser?.role === 'admin';
   const navState = (location.state as { returnTo?: string; returnLabel?: string } | null) || null;
 
@@ -854,6 +858,29 @@ export const LibraryPage: React.FC = () => {
 
         {!customWallActive ? (
         <div className="flex flex-wrap items-center gap-2">
+          {/* 内联列数密度缩放（宽大 / 标准 / 紧凑） */}
+          <div className="flex items-center gap-0.5 p-1 rounded-2xl glass-bar edge-light-subtle text-[11px]">
+            {([
+              { cols: 2, label: '宽大' },
+              { cols: 3, label: '标准' },
+              { cols: 4, label: '紧凑' },
+            ] as const).map((d) => {
+              const curCols = Number(cloudPrefs.grid_columns || 3);
+              const active = curCols === d.cols;
+              return (
+                <button
+                  key={d.cols}
+                  type="button"
+                  onClick={() => void updateCloudPrefs({ grid_columns: d.cols })}
+                  className={`px-2 py-1 rounded-xl transition-colors cursor-pointer ${
+                    active ? 'bg-[var(--soft)] text-[var(--ink)] font-semibold' : 'text-[var(--text-dim)] hover:text-white'
+                  }`}
+                >
+                  {d.label}
+                </button>
+              );
+            })}
+          </div>
           <div className="flex items-center gap-1 p-1 rounded-2xl glass-bar edge-light-subtle edge-light">
             <GlassIconButton
               className="!w-8 !h-8 !rounded-xl"

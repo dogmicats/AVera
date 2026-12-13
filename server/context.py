@@ -117,7 +117,11 @@ class AppContext:
         self.quality = QualityVersionManager(self.db, settings.assets_dir)
 
         # M3 Full-Scenario AI Experience, Library Caretaker, Subscription Pool, 6-Slot Plugins & Native MCP
-        self.palettes = PaletteService(self.db)
+        self.palettes = PaletteService(
+            self.db,
+            assets_dir=settings.assets_dir,
+            local_resolver=self.resolve_local_media_path,
+        )
         self.subtitles = SubtitlePlotService(self.db, self.llm, settings.subtitles_dir, proxy_router=self.proxy_router)
         self.shorts = ShortsWaveEngine(self.db, self.subtitles, self.palettes)
         self.vision = VisionIntelligenceService(
@@ -198,6 +202,7 @@ class AppContext:
             settings.assets_dir,
             self.vision,
             self.play_cache,
+            local_resolver=self.resolve_local_media_path,
         )
         self.search_stats_tier = SearchStatsTierService(
             self.db,

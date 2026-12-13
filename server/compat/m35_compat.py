@@ -212,34 +212,44 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         items = []
         for it in feed.get("items") or []:
             iid = int(it.get("id") or 0)
+            sid = int(it.get("source_id") or 0)
             start_sec = int(it.get("start_sec") if it.get("start_sec") is not None else round(int(it.get("start_ms") or 0) / 1000.0))
             items.append({
                 "meta_id": iid,
                 "canonical_key": it.get("canonical_key", ""),
-                "file_id": int(it.get("source_id") or 0),
+                "file_id": sid,
+                "file_key": f"f{sid}" if sid > 0 else "",
                 "start": start_sec,
                 "dur": dur_sec,
                 "play_direct": it.get("play_direct", ""),
                 "play_remux": it.get("play_remux", ""),
                 "cover": it.get("cover", ""),
-                "score": 0.8,
+                "score": float(it.get("score") or 0.8),
                 "skin": 0.0,
                 "scored": 1,
-                "pref": 0.5,
+                "pref": float(it.get("pref") or 0.5),
                 "number": it.get("number", ""),
                 "title": it.get("title", ""),
+                "chapter_title": it.get("chapter_title", ""),
                 "runtime": int(it.get("runtime_sec") or 0),
                 "poster": it.get("poster", ""),
                 "actor": it.get("actor", ""),
                 "actor_id": int(it.get("actor_id") or 0),
                 "actor_img": it.get("actor_img", ""),
-                "actor_id": 0,
+                "cues": it.get("cues") or [],
+                "palette": it.get("palette") or None,
+                "wave_slot": it.get("wave_slot", "mid"),
+                "hardsub": bool(it.get("hardsub", False)),
             })
         return {"ok": True, "items": items, "pending": 0, "scan_version": 2}
 
     # ==================================================================
     # M3.5a: History Delete, Item Relations, Meta Override, Facets, Virtual Facets, Actors, Curation
     # ==================================================================
+
+    @router.delete("/history")
+    def compat_history_clear(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.discovery.clear_history(user_id=principal.user_id)
 
     @router.delete("/history/{item_id}")
     def compat_history_del(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -432,7 +442,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             ch_idx = int(ch.get("idx") or pos)
             ch["idx"] = ch_idx
             tms = int(ch.get("thumb_ms") or ch.get("quote_ms") or ch.get("start_ms") or 0)
-            ch["thumb"] = f"/api/user/chapters/{cid}/thumb/{ch_idx}?t={tms}"
+            ch["thumb"] = ctx.public_image_url(f"/api/user/chapters/{cid}/thumb/{ch_idx}?t={tms}")
             enriched_chapters.append(ch)
         return {
             "ok": True,
@@ -453,15 +463,21 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         item_id: int,
         style: str = "ultimate",
         regen: int = 0,
+        auto: int = 0,
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         cid, ck = resolve_ck_by_id(ctx, item_id)
         assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
-        if regen:
+        eff_style = style.strip() or "ultimate"
+        if regen or not ctx.subtitles.has_cached_story(ck, style=eff_style, auto_prefer_cached=bool(auto)):
             assert_can_use_ai(ctx, principal)
         res = ctx.subtitles.get_or_generate_story(
-            ck, style=style.strip() or "ultimate", regenerate=bool(regen), user_id=principal.user_id
+            ck,
+            style=eff_style,
+            regenerate=bool(regen),
+            auto_prefer_cached=bool(auto),
+            user_id=principal.user_id,
         )
         if not res.get("ok"):
             return {
@@ -499,11 +515,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             pg["end_ms"] = e_ms
             pg["title"] = str(pg.get("title") or f"第 {p_idx} 幕")
             pg["quote"] = str(pg.get("quote") or pg.get("quote_text") or "")
-            pg["thumb"] = f"/api/user/chapters/{cid}/thumb/{p_idx}?t={t0}"
+            pg["thumb"] = ctx.public_image_url(f"/api/user/chapters/{cid}/thumb/{p_idx}?t={t0}")
             pg["frames"] = [
-                f"/api/user/chapters/{cid}/frame/{p_idx}?slot=0&t={t0}",
-                f"/api/user/chapters/{cid}/frame/{p_idx}?slot=1&t={t1}",
-                f"/api/user/chapters/{cid}/frame/{p_idx}?slot=2&t={t2}",
+                ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=0&t={t0}"),
+                ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=1&t={t1}"),
+                ctx.public_image_url(f"/api/user/chapters/{cid}/frame/{p_idx}?slot=2&t={t2}"),
             ]
             norm_pages.append(pg)
         return {
@@ -523,6 +539,33 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             "updated_at": str(res.get("updated_at") or ""),
             "llm_configured": ctx.llm.is_configured("story"),
         }
+
+    @router.get("/story/{item_id}/export")
+    def compat_export_story(
+        item_id: int,
+        style: str = "ultimate",
+        format: str = "html",
+        plot_only: int = 0,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+        try:
+            body, mime, filename = ctx.subtitles.export_story(
+                ck,
+                style=style.strip() or "ultimate",
+                fmt=format,
+                plot_only=bool(plot_only),
+                user_id=principal.user_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return Response(
+            content=body.encode("utf-8"),
+            media_type=mime,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     @router.post("/chapters/analyze")
     async def compat_analyze_chapters(
@@ -708,11 +751,22 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         offset: int = 0, limit: int = 30, sort_by: str = "", sort: str = "", order: str = "desc",
         search: str = "", q: str = "", gender: str = "", favorite: bool = False, rating: str = "",
         content_type: str = "", ct: str = "",
+        has_image: bool | None = None, has_person: bool | None = None,
+        birthday_min: str = "", birthday_max: str = "",
+        height_min: int | None = None, height_max: int | None = None,
+        bust_min: int | None = None, bust_max: int | None = None,
+        waist_min: int | None = None, waist_max: int | None = None,
+        hip_min: int | None = None, hip_max: int | None = None,
+        cup_min: str = "", cup_max: str = "", birthplace: str = "",
         principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.discovery.list_actors(
             offset=offset, limit=limit, sort_by=(sort_by or sort or "count"), order=order, search=(search or q),
             gender=gender, favorite=favorite, rating=rating, content_type=(content_type or ct),
+            has_image=has_image, has_person=has_person, birthday_min=birthday_min, birthday_max=birthday_max,
+            height_min=height_min, height_max=height_max, bust_min=bust_min, bust_max=bust_max,
+            waist_min=waist_min, waist_max=waist_max, hip_min=hip_min, hip_max=hip_max,
+            cup_min=cup_min, cup_max=cup_max, birthplace=birthplace,
             user_id=principal.user_id, sign_fn=_sign_fn(ctx),
         )
 
@@ -1150,7 +1204,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         except Exception:
             body = {}
         try:
-            return {"ok": True, "data": ctx.media_exp.build_facet_cover_gif(kind, unquote(key), count=int(body.get("count") or 6), duration=int(body.get("duration") or 900), width=int(body.get("width") or 320), user_id=_admin.user_id)}
+            data = ctx.media_exp.build_facet_cover_gif(kind, unquote(key), count=int(body.get("count") or 6), duration=int(body.get("duration") or 900), width=int(body.get("width") or 320), user_id=_admin.user_id)
+            if hasattr(ctx, "_home_snapshot_cache") and isinstance(ctx._home_snapshot_cache, dict):
+                ctx._home_snapshot_cache.clear()
+            return {"ok": True, "data": data}
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -1165,14 +1222,20 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     async def compat_cover_any_post(kind: str, key: str, request: Request, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
         try:
-            return {"ok": True, "data": ctx.media_exp.upload_cover_any(kind, unquote(key), str(body.get("data") or ""), str(body.get("ext") or ""), user_id=_admin.user_id)}
+            data = ctx.media_exp.upload_cover_any(kind, unquote(key), str(body.get("data") or ""), str(body.get("ext") or ""), user_id=_admin.user_id)
+            if hasattr(ctx, "_home_snapshot_cache") and isinstance(ctx._home_snapshot_cache, dict):
+                ctx._home_snapshot_cache.clear()
+            return {"ok": True, "data": data}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.delete("/cover-any/{kind}/{key:path}")
     def compat_cover_any_del(kind: str, key: str, _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         try:
-            return {"ok": True, "data": ctx.media_exp.delete_cover_any(kind, unquote(key), user_id=_admin.user_id)}
+            data = ctx.media_exp.delete_cover_any(kind, unquote(key), user_id=_admin.user_id)
+            if hasattr(ctx, "_home_snapshot_cache") and isinstance(ctx._home_snapshot_cache, dict):
+                ctx._home_snapshot_cache.clear()
+            return {"ok": True, "data": data}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1756,8 +1819,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         source = str(body.get("source") or "avera.local")[:32]
         key = str(body.get("key") or "")[:64]
         base = f"{request.url.scheme}://{request.headers.get('host', '127.0.0.1:8780')}"
-        existing = ctx.search_stats_tier.list_cast_tokens(user_id=principal.user_id)
-        if existing:
+        existing = [
+            t for t in ctx.search_stats_tier.list_cast_tokens(user_id=principal.user_id)
+            if str(t.get("canonical_key") or "*") in ("*", ck)
+        ]
+        if existing and not body.get("regenerate"):
             tok_info = existing[0]
         else:
             tok_info = ctx.search_stats_tier.create_cast_token(hours=int(body.get("hours") or 12), user_id=principal.user_id, base_url=base)
@@ -1784,15 +1850,35 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/cast/cover/{item_id}")
     def compat_cast_cover(item_id: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
-        cid, _ = resolve_ck_by_id(ctx, item_id)
-        assert_item_allowed(ctx, _user, item_id=cid)
-        with ctx.db.catalog_db() as cconn:
-            row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE id = ?", (cid,)).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Item not found")
-        raw = str(row["poster_path"] or row["fanart_path"] or "")
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        if _user.auth_mode not in ("signed", "cast"):
+            assert_item_allowed(ctx, _user, item_id=cid, canonical_key=ck)
+        raw = ""
+        with ctx.db.user_db() as uconn:
+            ov = uconn.execute(
+                "SELECT cover FROM meta_override WHERE user_id = ? AND canonical_key = ? AND cover != ''",
+                (_user.user_id, ck),
+            ).fetchone()
+            if ov:
+                raw = str(ov["cover"])
+        if not raw:
+            with ctx.db.catalog_db() as cconn:
+                row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE id = ?", (cid,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Item not found")
+            raw = str(row["poster_path"] or row["fanart_path"] or "")
         if not raw:
             raise HTTPException(status_code=404, detail="No cover image")
+        if raw.startswith("/api/user/photo/"):
+            p = ctx.media_exp.resolve_photo_path(raw.rsplit("/", 1)[-1].split("?")[0])
+            if p and p.is_file():
+                return FileResponse(p, headers={"Cache-Control": "public, max-age=604800"})
+        if raw.startswith(("http://", "https://")):
+            from server.media.image_proxy import fetch_remote_image_cached
+            cached_p, ctype = fetch_remote_image_cached(raw, ctx)
+            if cached_p and cached_p.is_file():
+                return FileResponse(cached_p, media_type=ctype or "image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
+            raise HTTPException(status_code=404, detail="Remote cover unavailable")
         p = ctx.resolve_local_media_path(raw)
         if not p.is_file():
             raise HTTPException(status_code=404, detail="Cover file not found")

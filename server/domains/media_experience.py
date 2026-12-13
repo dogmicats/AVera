@@ -7,6 +7,7 @@ guard (`is_cloud_mount`) and short-lived HMAC signed URLs (NEVER query `?token=`
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import io
 import json
@@ -16,6 +17,7 @@ import random
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
@@ -164,6 +166,8 @@ class MediaExperienceDomainService:
         assets_dir: Path,
         vision: VisionIntelligenceService,
         play_cache: CloudBlockCache,
+        *,
+        local_resolver: Callable[[str], Path] | None = None,
     ) -> None:
         self.db = db
         self.assets_dir = Path(assets_dir)
@@ -175,7 +179,20 @@ class MediaExperienceDomainService:
             d.mkdir(parents=True, exist_ok=True)
         self.vision = vision
         self.play_cache = play_cache
+        self.local_resolver = local_resolver
         self.image_url_fn: Callable[[str], str] | None = None
+        self._sprite_lock = threading.Lock()
+        self._sprite_inflight: set[int] = set()
+        self._sprite_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="avera-sprite")
+
+    def _resolve_local(self, raw: str) -> Path:
+        s = str(raw or "").strip()
+        if callable(self.local_resolver):
+            try:
+                return Path(self.local_resolver(s))
+            except Exception:
+                pass
+        return Path(s)
 
     def _pub_url(self, raw: str) -> str:
         s = (raw or "").strip()
@@ -287,7 +304,7 @@ class MediaExperienceDomainService:
             for ms in ms_list:
                 fp = self.frames_dir / str(fid) / f"{ms}.jpg"
                 if not fp.is_file() and not is_cloud:
-                    self._extract_frame(Path(src["file_path"]), ms, fp, width=320)
+                    self._extract_frame(self._resolve_local(src["file_path"]), ms, fp, width=320)
                 if fp.is_file():
                     items.append({"t": round(ms / 1000.0, 1), "ms": ms, "url": self._pub_url(f"/api/user/highlights/{fid}/{ms}.jpg"), "picked": False})
                 else:
@@ -343,7 +360,7 @@ class MediaExperienceDomainService:
         t_clamped = max(0.0, min(float(t_sec), max(0.0, dur - 0.5))) if dur > 0 else max(0.0, float(t_sec))
         ms = int(round(t_clamped * 1000))
         dst = self.picks_dir / str(fid) / f"{ms}.jpg"
-        extracted = self._extract_frame(Path(src["file_path"]), ms, dst, width=1280)
+        extracted = self._extract_frame(self._resolve_local(src["file_path"]), ms, dst, width=1280)
         luma = 120.0
         strong = 0
         if extracted and dst.is_file():
@@ -479,7 +496,85 @@ class MediaExperienceDomainService:
                 pass
         if bool(src.get("is_strm")) or is_library_cloud_mount(self.db, str(src.get("library_key") or "")):
             return {"ok": False, "pending": False, "file_id": fid, "reason": "网盘防风控模式不自动生成进度条雪碧图"}
+        local_src = self._resolve_local(src["file_path"])
+        dur = float(src.get("duration_sec") or src.get("runtime_sec") or 0)
+        if not local_src.is_file() or dur <= 0:
+            return {"ok": False, "pending": False, "file_id": fid, "reason": "本地视频不可读或时长未知"}
+        self._kick_preview_sprite(fid, local_src, dur)
         return {"ok": False, "pending": True, "file_id": fid, "reason": "预览图生成中"}
+
+    def _kick_preview_sprite(self, fid: int, src_path: Path, dur_sec: float) -> None:
+        with self._sprite_lock:
+            if fid in self._sprite_inflight:
+                return
+            self._sprite_inflight.add(fid)
+
+        def _worker() -> None:
+            try:
+                self._build_preview_sprite(fid, src_path, dur_sec)
+            except Exception:
+                pass
+            finally:
+                with self._sprite_lock:
+                    self._sprite_inflight.discard(fid)
+
+        try:
+            self._sprite_pool.submit(_worker)
+        except Exception:
+            with self._sprite_lock:
+                self._sprite_inflight.discard(fid)
+
+    def _build_preview_sprite(self, fid: int, src_path: Path, dur_sec: float) -> bool:
+        if not shutil.which("ffmpeg") or not src_path.is_file() or dur_sec <= 5:
+            return False
+        tile_w, tile_h = 160, 90
+        interval = max(10, min(120, int(round(dur_sec / 60.0))))
+        count = max(1, min(100, int(dur_sec // interval)))
+        cols = 10
+        rows = max(1, math.ceil(count / cols))
+        out_dir = self.preview_dir / str(fid)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        sprite_tmp = out_dir / "sprite.tmp.jpg"
+        sprite_dst = out_dir / "sprite.jpg"
+        meta_dst = out_dir / "meta.json"
+        vf = (
+            f"fps=1/{interval},"
+            f"scale={tile_w}:{tile_h}:force_original_aspect_ratio=decrease,"
+            f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2:black,"
+            f"tile={cols}x{rows}"
+        )
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(src_path),
+            "-vf", vf,
+            "-frames:v", "1",
+            "-q:v", "6",
+            str(sprite_tmp),
+        ]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+            if proc.returncode == 0 and sprite_tmp.is_file() and sprite_tmp.stat().st_size > 1000:
+                os.replace(sprite_tmp, sprite_dst)
+                meta = {
+                    "v": PREVIEW_VERSION,
+                    "file_id": fid,
+                    "duration": round(dur_sec, 1),
+                    "interval": interval,
+                    "count": count,
+                    "cols": cols,
+                    "rows": rows,
+                    "w": tile_w,
+                    "h": tile_h,
+                    "updated_at": utc_now_iso(),
+                }
+                meta_tmp = out_dir / "meta.tmp.json"
+                meta_tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+                os.replace(meta_tmp, meta_dst)
+                return True
+        except Exception:
+            pass
+        sprite_tmp.unlink(missing_ok=True)
+        return False
 
     def get_preview_settings(self) -> dict[str, Any]:
         with self.db.user_db() as uconn:
@@ -821,6 +916,29 @@ class MediaExperienceDomainService:
     # 3. Stills Gacha Wall & Liked Stills
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _extract_extrafanart_urls(raw_json: str) -> list[str]:
+        try:
+            parsed = json.loads(raw_json or "[]")
+        except Exception:
+            return []
+        urls: list[str] = []
+        if isinstance(parsed, list):
+            for u in parsed:
+                if isinstance(u, str) and u.strip():
+                    urls.append(u.strip())
+                elif isinstance(u, dict) and u.get("url"):
+                    urls.append(str(u["url"]).strip())
+        elif isinstance(parsed, dict):
+            for v in parsed.values():
+                if isinstance(v, list):
+                    for u in v:
+                        if isinstance(u, str) and u.strip():
+                            urls.append(u.strip())
+                elif isinstance(v, str) and v.strip():
+                    urls.append(v.strip())
+        return urls
+
     def get_stills_gacha(
         self,
         *,
@@ -832,31 +950,77 @@ class MediaExperienceDomainService:
     ) -> dict[str, Any]:
         lim = max(1, min(36, int(limit or 10)))
         want = min(96, max(lim * 3, 24))
-        fav_cks: set[str] | None = None
+        allowed_cks: set[str] | None = None
         if scope == "favorite":
             with self.db.user_db() as uconn:
-                fav_cks = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,))}
+                allowed_cks = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (user_id,))}
+        elif scope == "watchlater":
+            with self.db.user_db() as uconn:
+                allowed_cks = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM watch_later WHERE user_id = ?", (user_id,))}
+        elif scope == "collection" and scope_id > 0:
+            with self.db.user_db() as uconn:
+                allowed_cks = {
+                    str(r[0])
+                    for r in uconn.execute(
+                        "SELECT canonical_key FROM collection_items WHERE user_id = ? AND collection_id = ?",
+                        (user_id, int(scope_id)),
+                    )
+                }
 
+        where = ["ci.extrafanart_json != ''", "ci.extrafanart_json != '[]'", "ci.extrafanart_json != '{}'"]
+        params: list[Any] = []
+        joins = ""
+        if scope == "library":
+            lib_key = scope_name.strip()
+            if not lib_key and scope_id > 0:
+                with self.db.catalog_db() as cconn:
+                    lr = cconn.execute("SELECT library_key FROM libraries WHERE id = ?", (int(scope_id),)).fetchone()
+                    if lr:
+                        lib_key = str(lr["library_key"])
+            if lib_key:
+                joins = " JOIN catalog_sources cs ON cs.item_id = ci.id AND cs.library_key = ?"
+                params.append(lib_key)
+        elif scope == "actor":
+            if scope_id > 0:
+                joins = " JOIN item_actors ia ON ia.item_id = ci.id AND ia.actor_id = ?"
+                params.append(int(scope_id))
+            elif scope_name:
+                where.append("ci.actors_json LIKE ?")
+                params.append(f'%"{scope_name}"%')
+        elif scope == "tag" and scope_name:
+            where.append("ci.tags_json LIKE ?")
+            params.append(f'%"{scope_name}"%')
+        elif scope in ("series", "studio", "publisher", "director") and scope_name:
+            where.append(f"ci.{scope} = ?")
+            params.append(scope_name)
+
+        if allowed_cks is not None:
+            if not allowed_cks:
+                return {"scope": scope, "id": scope_id, "items": [], "candidates": 0}
+            ck_list = list(allowed_cks)
+            if len(ck_list) > 500:
+                random.shuffle(ck_list)
+                ck_list = ck_list[:500]
+            ph = ",".join("?" * len(ck_list))
+            where.append(f"ci.canonical_key IN ({ph})")
+            params.extend(ck_list)
+
+        sql = (
+            f"SELECT DISTINCT ci.id, ci.canonical_key, ci.number, ci.actors_json, ci.tags_json, ci.extrafanart_json "
+            f"FROM catalog_items ci{joins} WHERE {' AND '.join(where)} ORDER BY RANDOM() LIMIT ?"
+        )
+        params.append(want * 2)
         with self.db.catalog_db() as cconn:
-            rows = cconn.execute(
-                "SELECT id, canonical_key, number, actors_json, tags_json, series, studio, publisher, director, extrafanart_json "
-                "FROM catalog_items WHERE extrafanart_json != '[]' ORDER BY RANDOM() LIMIT ?",
-                (want * 2,),
-            ).fetchall()
+            rows = cconn.execute(sql, tuple(params)).fetchall()
 
         lanes: list[tuple[int, str, list[str]]] = []
         for r in rows:
             ck = str(r["canonical_key"])
-            if fav_cks is not None and ck not in fav_cks:
+            if scope == "tag" and scope_name and scope_name not in json.loads(r["tags_json"] or "[]"):
                 continue
-            if scope_name:
-                if scope == "tag" and scope_name not in json.loads(r["tags_json"] or "[]"):
-                    continue
-                if scope == "actor" and scope_name not in json.loads(r["actors_json"] or "[]"):
-                    continue
-                if scope in ("series", "studio", "publisher", "director") and str(r[scope] or "") != scope_name:
-                    continue
-            urls = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
+            if scope == "actor" and not scope_id and scope_name and scope_name not in json.loads(r["actors_json"] or "[]"):
+                continue
+            urls = self._extract_extrafanart_urls(str(r["extrafanart_json"] or "[]"))
             if urls:
                 random.shuffle(urls)
                 lanes.append((int(r["id"]), str(r["number"] or ck), urls))
@@ -1120,20 +1284,34 @@ class MediaExperienceDomainService:
         cnt = max(2, min(8, int(count or 6)))
         cands: list[str] = []
         with self.db.catalog_db() as cconn:
-            for r in cconn.execute(
-                "SELECT poster_path, actors_json, tags_json, series, studio FROM catalog_items ORDER BY release_date DESC, id DESC"
-            ):
-                hit = (
-                    (kind == "series" and str(r["series"] or "") == key)
-                    or (kind == "studio" and str(r["studio"] or "") == key)
-                    or (kind == "tag" and key in json.loads(r["tags_json"] or "[]"))
-                    or (kind == "actor" and any(key in str(a) for a in json.loads(r["actors_json"] or "[]")))
-                    or (kind == "library")
-                )
-                if hit and r["poster_path"]:
+            if kind == "library":
+                lib_key = key
+                if key.startswith("lib-") and key[4:].isdigit():
+                    lr = cconn.execute("SELECT library_key FROM libraries WHERE id = ?", (int(key[4:]),)).fetchone()
+                    if lr:
+                        lib_key = str(lr["library_key"])
+                for r in cconn.execute(
+                    "SELECT DISTINCT ci.poster_path FROM catalog_items ci "
+                    "JOIN catalog_sources cs ON cs.item_id = ci.id "
+                    "WHERE cs.library_key = ? AND ci.poster_path != '' "
+                    "ORDER BY ci.release_date DESC, ci.id DESC LIMIT ?",
+                    (lib_key, cnt + 8),
+                ):
                     cands.append(str(r["poster_path"]))
-                if len(cands) >= cnt + 4:
-                    break
+            else:
+                for r in cconn.execute(
+                    "SELECT poster_path, actors_json, tags_json, series, studio FROM catalog_items ORDER BY release_date DESC, id DESC"
+                ):
+                    hit = (
+                        (kind == "series" and str(r["series"] or "") == key)
+                        or (kind == "studio" and str(r["studio"] or "") == key)
+                        or (kind == "tag" and key in json.loads(r["tags_json"] or "[]"))
+                        or (kind == "actor" and any(key in str(a) for a in json.loads(r["actors_json"] or "[]")))
+                    )
+                    if hit and r["poster_path"]:
+                        cands.append(str(r["poster_path"]))
+                    if len(cands) >= cnt + 4:
+                        break
         imgs = self._load_local_images(cands, cnt)
         if not imgs:
             raise ValueError(f"分类 {kind}:{key} 暂无可用于合成动态封面的本地封面")

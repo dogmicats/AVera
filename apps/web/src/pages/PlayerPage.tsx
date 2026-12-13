@@ -37,8 +37,13 @@ import {
   fetchChapters,
   fetchItemDetail,
   fetchPreviewMeta,
+  fetchStreamChoice,
   fetchSubtitles,
+  fetchSubtitleText,
+  loadLocalSubtitle,
   reportHistory,
+  saveStreamChoice,
+  saveSubtitleChoice,
   snapHighlightFrame,
 } from '@/api/client';
 import { useApp } from '@/state/appStore';
@@ -80,8 +85,11 @@ export const PlayerPage: React.FC = () => {
   const [rawVtt, setRawVtt] = useState('');
   const [subOffset, setSubOffset] = useState(0);
   const [subBlobUrl, setSubBlobUrl] = useState('');
+  const [aspectMode, setAspectMode] = useState<'contain' | 'cover' | '16:9'>('contain');
+  const [activeKeyOverride, setActiveKeyOverride] = useState(fileKey);
   const [noteInput, setNoteInput] = useState('');
   const [hoverBar, setHoverBar] = useState<{ pct: number; sec: number; chapter?: MediaChapter } | null>(null);
+  const nativeStateRef = useRef<NativeMpvState | null>(null);
 
   const hideTimerRef = useRef<number | null>(null);
   const hudTimerRef = useRef<number | null>(null);
@@ -117,10 +125,17 @@ export const PlayerPage: React.FC = () => {
     enabled: metaId > 0,
   });
 
+  const { data: savedStreamKey = '' } = useQuery({
+    queryKey: ['stream-choice', metaId],
+    queryFn: () => fetchStreamChoice(metaId),
+    enabled: metaId > 0 && !fileKey,
+  });
+
   const { data: previewMeta } = useQuery({
     queryKey: ['preview-meta', metaId],
     queryFn: () => fetchPreviewMeta(metaId),
     enabled: metaId > 0,
+    refetchInterval: (q) => (q.state.data?.pending ? 4000 : false),
   });
 
   const { data: annotations = [], refetch: refetchAnns } = useQuery({
@@ -138,8 +153,13 @@ export const PlayerPage: React.FC = () => {
     desktop_smb_path?: string;
     play_direct?: string;
     play_remux?: string;
+    version_tags?: string[];
   }> | undefined) ?? detail?.sources ?? [];
-  const primarySource = v1Sources[0];
+  const effectiveKey = activeKeyOverride || fileKey || savedStreamKey;
+  const primarySource =
+    (effectiveKey
+      ? v1Sources.find((s) => `f${s.id}` === effectiveKey || String(s.id) === effectiveKey)
+      : undefined) ?? v1Sources[0];
   const needsRemuxInWeb = !useNativeMpv && mayNeedExternalPlayer(primarySource?.file_path || detail?.files?.[0]?.path);
   const effectiveRemux = remuxMode === 'remux' || (remuxMode === 'auto' && needsRemuxInWeb);
 
@@ -185,6 +205,7 @@ export const PlayerPage: React.FC = () => {
     const poll = window.setInterval(async () => {
       const st = await desktopBridge.mpvGetState();
       if (!alive || !st) return;
+      nativeStateRef.current = st;
       setNativeState(st);
       setPlaying(st.playing && !st.paused);
       if (st.duration > 0) setDuration(st.duration);
@@ -231,13 +252,19 @@ export const PlayerPage: React.FC = () => {
         return;
       }
       const sub = subtitles.find((s) => s.id === selectedSubId);
-      const url = sub?.url
-        ? transport.resolveMediaUrl(sub.url)
-        : transport.resolveMediaUrl(`/api/user/subtitle/${selectedSubId}`);
+      let resolvedId = selectedSubId;
       try {
-        const resp = await fetch(url, { credentials: 'same-origin' });
-        if (!resp.ok || !active) return;
-        const text = await resp.text();
+        if (sub?.source === 'local' && selectedSubId.startsWith('local:')) {
+          const sid = await loadLocalSubtitle(metaId, sub.name || selectedSubId.slice(6));
+          if (!active || !sid) return;
+          resolvedId = sid;
+        }
+        const explicitUrl = sub?.url && !selectedSubId.startsWith('local:') ? sub.url : undefined;
+        if (useNativeMpv) {
+          const subAbs = transport.resolveAbsoluteUrl(explicitUrl || `/api/user/subtitle/${encodeURIComponent(resolvedId)}`);
+          void desktopBridge.mpvCommand('sub_add', subAbs);
+        }
+        const text = await fetchSubtitleText(resolvedId, explicitUrl);
         if (active) setRawVtt(convertSubtitleToVtt(text));
       } catch {
         if (active) setRawVtt('');
@@ -247,10 +274,13 @@ export const PlayerPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [selectedSubId, subtitles]);
+  }, [selectedSubId, subtitles, metaId, useNativeMpv]);
 
-  // 字幕偏移实时生效
+  // 字幕偏移实时生效（Web + libmpv 双向同步）
   useEffect(() => {
+    if (useNativeMpv) {
+      void desktopBridge.mpvCommand('sub_delay', subOffset);
+    }
     if (!rawVtt) {
       setSubBlobUrl('');
       return;
@@ -260,12 +290,19 @@ export const PlayerPage: React.FC = () => {
     const url = URL.createObjectURL(blob);
     setSubBlobUrl(url);
     return () => URL.revokeObjectURL(url);
-  }, [rawVtt, subOffset]);
+  }, [rawVtt, subOffset, useNativeMpv]);
 
-  // 定期上报播放进度
+  // 定期上报播放进度（支持 Web HTML5 与桌面原生 libmpv 双模式）
   useEffect(() => {
     if (!metaId || transport.isDemoMode()) return;
     const idTimer = window.setInterval(() => {
+      if (useNativeMpv) {
+        const st = nativeStateRef.current;
+        if (st && st.playing && !st.paused && st.position > 5) {
+          void reportHistory(metaId, st.position, st.duration || totalSec, false);
+        }
+        return;
+      }
       const v = videoRef.current;
       if (v && !v.paused && v.currentTime > 5) {
         void reportHistory(metaId, v.currentTime, v.duration || totalSec, false);
@@ -273,12 +310,20 @@ export const PlayerPage: React.FC = () => {
     }, 15000);
     return () => {
       window.clearInterval(idTimer);
+      if (useNativeMpv) {
+        const st = nativeStateRef.current;
+        if (st && st.position > 5) {
+          const done = st.duration > 0 && st.position / st.duration >= 0.95;
+          void reportHistory(metaId, st.position, st.duration || totalSec, done);
+        }
+        return;
+      }
       const v = videoRef.current;
       if (v && v.currentTime > 5) {
         void reportHistory(metaId, v.currentTime, v.duration || totalSec, v.ended);
       }
     };
-  }, [metaId, totalSec]);
+  }, [metaId, totalSec, useNativeMpv]);
 
   // 「只看剧情」自动跳过非剧情幕（带 1.5s 回看胶囊）
   useEffect(() => {
@@ -370,7 +415,9 @@ export const PlayerPage: React.FC = () => {
         seekTo(currentTime - seekStep);
         flashHud(`-${seekStep}s`);
       } else if (e.key.toLowerCase() === 'm') {
-        setMuted((v) => !v);
+        const nextMuted = !muted;
+        setMuted(nextMuted);
+        if (useNativeMpv) void desktopBridge.mpvCommand('mute', nextMuted);
       } else if (e.key.toLowerCase() === 's') {
         e.preventDefault();
         void handleSnap();
@@ -436,7 +483,11 @@ export const PlayerPage: React.FC = () => {
         if (Math.abs(e.deltaY) < 4) return;
         const nextVol = Math.max(0, Math.min(1, volume + (e.deltaY < 0 ? 0.05 : -0.05)));
         setVolume(nextVol);
-        if (videoRef.current) videoRef.current.volume = nextVol;
+        if (useNativeMpv) {
+          void desktopBridge.mpvCommand('volume', Math.round(nextVol * 100));
+        } else if (videoRef.current) {
+          videoRef.current.volume = nextVol;
+        }
         flashHud(`音量 ${Math.round(nextVol * 100)}%`);
       }}
     >
@@ -573,7 +624,13 @@ export const PlayerPage: React.FC = () => {
               onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
               onPlay={() => setPlaying(true)}
               onPause={() => setPlaying(false)}
-              className="w-full h-full object-contain"
+              className={
+                aspectMode === 'cover'
+                  ? 'w-full h-full object-cover'
+                  : aspectMode === '16:9'
+                    ? 'w-full aspect-video max-h-full my-auto object-fill'
+                    : 'w-full h-full object-contain'
+              }
             >
               {subBlobUrl ? (
                 <track kind="subtitles" src={subBlobUrl} srcLang="zh" label="外挂字幕" default />
@@ -692,7 +749,15 @@ export const PlayerPage: React.FC = () => {
                 {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current" />}
               </GlassIconButton>
 
-              <GlassIconButton round onClick={() => setMuted((v) => !v)} title="静音 (M)">
+              <GlassIconButton
+                round
+                onClick={() => {
+                  const nextMuted = !muted;
+                  setMuted(nextMuted);
+                  if (useNativeMpv) void desktopBridge.mpvCommand('mute', nextMuted);
+                }}
+                title="静音 (M)"
+              >
                 {muted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </GlassIconButton>
 
@@ -702,11 +767,45 @@ export const PlayerPage: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-2">
+              {v1Sources.length > 1 ? (
+                <select
+                  aria-label="切换片源版本"
+                  value={primarySource?.id ? `f${primarySource.id}` : ''}
+                  onChange={(e) => {
+                    const nextKey = e.target.value;
+                    setActiveKeyOverride(nextKey);
+                    void saveStreamChoice(metaId, nextKey);
+                    flashHud('已切换片源版本');
+                  }}
+                  className="px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-xs text-white cursor-pointer"
+                >
+                  {v1Sources.map((s, idx) => (
+                    <option key={s.id ?? idx} value={s.id ? `f${s.id}` : ''} className="bg-[#141219] text-white">
+                      版本 {idx + 1}{s.version_tags?.length ? ` · ${s.version_tags.join('/')}` : ''}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  const modes: Array<'contain' | 'cover' | '16:9'> = ['contain', 'cover', '16:9'];
+                  const next = modes[(modes.indexOf(aspectMode) + 1) % modes.length];
+                  setAspectMode(next);
+                  flashHud(next === 'contain' ? '画面：适应' : next === 'cover' ? '画面：铺满' : '画面：16:9');
+                }}
+                title="切换画面比例"
+              >
+                {aspectMode === 'contain' ? '适应' : aspectMode === 'cover' ? '铺满' : '16:9'}
+              </GlassCapsule>
+
               <GlassCapsule
                 size="sm"
                 onClick={() => {
                   const next = RATES[(RATES.indexOf(rate) + 1) % RATES.length];
                   setRate(next);
+                  if (useNativeMpv) void desktopBridge.mpvCommand('speed', next);
                   if (videoRef.current) videoRef.current.playbackRate = next;
                   flashHud(`${next}x 倍速`);
                 }}
@@ -743,7 +842,10 @@ export const PlayerPage: React.FC = () => {
             <div className="space-y-1">
               <button
                 type="button"
-                onClick={() => setSelectedSubId('')}
+                onClick={() => {
+                  setSelectedSubId('');
+                  void saveSubtitleChoice(metaId, '');
+                }}
                 className={`w-full px-3 py-1.5 rounded-xl text-left text-xs cursor-pointer ${
                   selectedSubId === '' ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-white/[0.04] text-[var(--text-dim)]'
                 }`}
@@ -754,7 +856,10 @@ export const PlayerPage: React.FC = () => {
                 <button
                   key={s.id}
                   type="button"
-                  onClick={() => setSelectedSubId(s.id)}
+                  onClick={() => {
+                    setSelectedSubId(s.id);
+                    if (!s.id.startsWith('local:')) void saveSubtitleChoice(metaId, s.id);
+                  }}
                   className={`w-full px-3 py-1.5 rounded-xl text-left text-xs truncate cursor-pointer ${
                     selectedSubId === s.id
                       ? 'bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)]'
@@ -802,7 +907,10 @@ export const PlayerPage: React.FC = () => {
                     <button
                       key={sz}
                       type="button"
-                      onClick={() => updatePrefs({ subStyle: { ...prefs.subStyle, fontSize: sz } })}
+                      onClick={() => {
+                        updatePrefs({ subStyle: { ...prefs.subStyle, fontSize: sz } });
+                        if (useNativeMpv) void desktopBridge.mpvCommand('sub_scale', Number((sz / 20).toFixed(2)));
+                      }}
                       className={`px-1.5 py-0.5 rounded cursor-pointer ${
                         prefs.subStyle.fontSize === sz ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-white/10 text-white/70'
                       }`}

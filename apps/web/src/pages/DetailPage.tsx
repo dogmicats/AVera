@@ -50,26 +50,36 @@ import {
 import { MarkBadges } from '@/components/media/MarkBadges';
 import {
   clearMetaOverride,
+  compareSubtitleScores,
+  createCompatCastLink,
   deleteAnnotation,
+  deleteHighlightSnap,
+  deleteItemComment,
+  deleteOwnedSubtitle,
   fetchAnnotations,
   fetchChapters,
   fetchHighlights,
   fetchItemDetail,
   fetchItemSimilar,
   fetchItemStreams,
+  fetchStreamChoice,
   fetchSubtitles,
   importSubtitleUrl,
   postItemComment,
   saveMetaOverride,
   saveOnlineSubtitle,
-  compareSubtitleScores,
+  saveStreamChoice,
+  saveSubtitleChoice,
   scoreOnlineSubtitles,
   searchOnlineSubtitlesWithMeta,
   setMyRating,
   toggleFavorite,
+  toggleLikeStill,
   toggleWatchLater,
   triggerAutoSubtitle,
   triggerChapterAnalyze,
+  updateItemComment,
+  type CompatCastLinkData,
 } from '@/api/client';
 import { useApp } from '@/state/appStore';
 import {
@@ -86,6 +96,34 @@ import type { SubtitleSearchResult } from '@/types/amane';
 
 type DetailTab = 'overview' | 'chapters' | 'stills' | 'files';
 
+const LINKIFY_RE = /(https?:\/\/[^\s<>]+|magnet:\?xt=urn:btih:[^\s<>]+)/gi;
+
+function renderLinkifiedText(text: string): React.ReactNode {
+  const parts = text.split(LINKIFY_RE);
+  if (parts.length <= 1) return text;
+  return parts.map((part, i) => {
+    if (!part) return null;
+    if (/^(https?:\/\/|magnet:\?xt=urn:btih:)/i.test(part)) {
+      const cleaned = part.replace(/[，。！？；：、）》」』”’.,!?;:)\]]+$/, '');
+      const trail = part.slice(cleaned.length);
+      return (
+        <React.Fragment key={i}>
+          <a
+            href={cleaned}
+            target={cleaned.startsWith('http') ? '_blank' : undefined}
+            rel="noreferrer"
+            className="text-[var(--ink)] underline hover:text-white break-all"
+          >
+            {cleaned}
+          </a>
+          {trail}
+        </React.Fragment>
+      );
+    }
+    return <React.Fragment key={i}>{part}</React.Fragment>;
+  });
+}
+
 export const DetailPage: React.FC = () => {
   const { id } = useParams();
   const metaId = Number(id || 0);
@@ -99,11 +137,14 @@ export const DetailPage: React.FC = () => {
 
   const [tab, setTab] = useState<DetailTab>('overview');
   const [commentText, setCommentText] = useState('');
+  const [editingCommentId, setEditingCommentId] = useState<number | null>(null);
+  const [editingCommentBody, setEditingCommentBody] = useState('');
+  const [likedStillsMap, setLikedStillsMap] = useState<Record<string, boolean>>({});
   const [analyzing, setAnalyzing] = useState(false);
   const [rescrapeLoading, setRescrapeLoading] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [subModalOpen, setSubModalOpen] = useState(false);
-  const [castModal, setCastModal] = useState<{ url: string; expiresAt?: string; token: string } | null>(null);
+  const [castModal, setCastModal] = useState<CompatCastLinkData | null>(null);
   const [castLoading, setCastLoading] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
@@ -131,16 +172,23 @@ export const DetailPage: React.FC = () => {
     enabled: metaId > 0,
   });
 
-  const { data: highlights } = useQuery({
+  const { data: highlights, refetch: refetchHighlights } = useQuery({
     queryKey: ['highlights', metaId],
     queryFn: () => fetchHighlights(metaId),
     enabled: metaId > 0,
+    refetchInterval: (q) => ((q.state.data?.pending ?? 0) > 0 ? 2000 : false),
   });
 
   const { data: streams = [] } = useQuery({
     queryKey: ['streams', metaId],
     queryFn: () => fetchItemStreams(metaId),
     enabled: metaId > 0,
+  });
+
+  const { data: savedStreamKey = '' } = useQuery({
+    queryKey: ['stream-choice', metaId],
+    queryFn: () => fetchStreamChoice(metaId),
+    enabled: metaId > 0 && !transport.isDemoMode(),
   });
 
   const { data: annotations = [], refetch: refetchAnns } = useQuery({
@@ -169,15 +217,16 @@ export const DetailPage: React.FC = () => {
     enabled: Boolean(canonicalKey) && !transport.isDemoMode(),
   });
 
-  const handleCreateCastLink = async () => {
+  const preferredStream =
+    (savedStreamKey ? streams.find((s) => s.key === savedStreamKey) : undefined) ?? streams[0];
+
+  const handleCreateCastLink = async (regenerate = false) => {
     if (!detail || transport.isDemoMode()) return;
     setCastLoading(true);
     try {
-      const res = await createCastToken(12);
-      const base = (res.base || transport.getRuntimeMeta().activeBase || window.location.origin).replace(/\/+$/, '');
-      const keyParam = streams[0]?.key ? `&key=${encodeURIComponent(streams[0].key)}` : '';
-      const playUrl = `${base}/api/user/play/${detail.id}?ct=${encodeURIComponent(res.token)}${keyParam}`;
-      setCastModal({ url: playUrl, expiresAt: res.expires_at, token: res.token });
+      const data = await createCompatCastLink(detail.id, preferredStream?.key || '', 12, regenerate);
+      setCastModal(data);
+      if (regenerate) pushToast('已重新生成投屏直链', 'accent');
     } catch (e) {
       pushToast(e instanceof Error ? e.message : '生成投屏直链失败', 'danger');
     } finally {
@@ -201,7 +250,13 @@ export const DetailPage: React.FC = () => {
   const fanartUrl = transport.resolveMediaUrl(detail.fanart || detail.poster);
   const posterUrl = transport.resolveMediaUrl(detail.poster || detail.fanart);
   const canResume = (detail.position || 0) > 10;
-  const absPlayUrl = transport.resolveAbsolutePlayUrl(detail.id, streams[0]?.key || '');
+  const resolveSignedExternalUrl = (st?: { key?: string; file_id?: number; url?: string }) => {
+    const matchedSrc = detail.sources?.find((s) => (st?.file_id ? s.id === st.file_id : `f${s.id}` === st?.key)) ?? detail.sources?.[0];
+    const signedPath = st?.url || matchedSrc?.play_direct || matchedSrc?.play_remux;
+    if (signedPath) return transport.resolveAbsoluteUrl(signedPath);
+    return transport.resolveAbsolutePlayUrl(detail.id, st?.key || '');
+  };
+  const absPlayUrl = resolveSignedExternalUrl(preferredStream);
 
   const handleAnalyze = async () => {
     setAnalyzing(true);
@@ -936,9 +991,13 @@ export const DetailPage: React.FC = () => {
       {/* Tab 3: 剧照与高光时间点（支持高清灯箱浏览） */}
       {tab === 'stills' ? (
         <div className="space-y-8">
-          {highlights && highlights.items.length > 0 ? (
+          {highlights && (highlights.items.length > 0 || (highlights.pending ?? 0) > 0) ? (
             <section>
-              <SectionHeader title="时间点高光截帧" subtitle="点击关键帧进入灯箱大图或直达对应秒数播放" />
+              <SectionHeader
+                title="时间点高光截帧"
+                badge={(highlights.pending ?? 0) > 0 ? `抽帧中 (${highlights.items.length}/${highlights.items.length + (highlights.pending ?? 0)})` : `${highlights.items.length} 帧`}
+                subtitle="点击关键帧进入灯箱大图或直达对应秒数播放"
+              />
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                 {highlights.items.map((h, i) => (
                   <div
@@ -963,6 +1022,30 @@ export const DetailPage: React.FC = () => {
                         alt={formatTime(h.t)}
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform"
                       />
+                      {h.picked ? (
+                        <div className="absolute top-1.5 left-1.5 flex items-center gap-1">
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--accent)]/85 text-[10px] font-semibold text-white">
+                            我选的
+                          </span>
+                          <button
+                            type="button"
+                            title="删除自截帧"
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              try {
+                                await deleteHighlightSnap(detail.id, h.ms);
+                                pushToast('已删除自截高光帧', 'info');
+                                await refetchHighlights();
+                              } catch {
+                                pushToast('删除截帧失败', 'danger');
+                              }
+                            }}
+                            className="p-0.5 rounded bg-black/70 text-white/80 hover:text-rose-300 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ) : null}
                       <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-bold text-[var(--ink)] tabular-nums">
                         {formatTime(h.t)}
                       </span>
@@ -974,22 +1057,56 @@ export const DetailPage: React.FC = () => {
           ) : null}
 
           <section>
-            <SectionHeader title="官方与自截剧照" badge={`${detail.stills?.length || 0} 张`} subtitle="点击任意剧照放大查看（支持 ←/→ 切换，列数联动你的剧照偏好）" />
+            <SectionHeader title="官方与自截剧照" badge={`${detail.stills?.length || 0} 张`} subtitle="点击任意剧照放大查看（支持 ←/→ 切换，悬停可赞或找相似画面）" />
             <div
               className="gap-3.5 space-y-3.5"
               style={{
                 columnCount: Math.max(1, Math.min(4, Number(cloudPrefs.still_columns || 3))),
               }}
             >
-              {(detail.stills || []).map((url, idx) => (
-                <div
-                  key={`${url}-${idx}`}
-                  onClick={() => openLightbox(stillLightboxList, idx)}
-                  className="break-inside-avoid rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[var(--ink)] cursor-zoom-in transition-colors"
-                >
-                  <img src={transport.resolveMediaUrl(url)} alt={`剧照 ${idx + 1}`} className="w-full block" />
-                </div>
-              ))}
+              {(detail.stills || []).map((url, idx) => {
+                const isLiked = Boolean(likedStillsMap[url]);
+                return (
+                  <div
+                    key={`${url}-${idx}`}
+                    onClick={() => openLightbox(stillLightboxList, idx)}
+                    className="relative group break-inside-avoid rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[var(--ink)] cursor-zoom-in transition-colors"
+                  >
+                    <img src={transport.resolveMediaUrl(url)} alt={`剧照 ${idx + 1}`} className="w-full block" />
+                    <div className="absolute top-2 right-2 flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <button
+                        type="button"
+                        title={isLiked ? '取消点赞剧照' : '点赞收藏剧照'}
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          const next = !isLiked;
+                          setLikedStillsMap((prev) => ({ ...prev, [url]: next }));
+                          try {
+                            await toggleLikeStill(url, detail.id, next);
+                            pushToast(next ? '已收藏这张剧照' : '已取消收藏剧照', 'accent');
+                          } catch {
+                            setLikedStillsMap((prev) => ({ ...prev, [url]: !next }));
+                          }
+                        }}
+                        className="p-1.5 rounded-full bg-black/65 backdrop-blur-md text-white hover:bg-black/85 cursor-pointer"
+                      >
+                        <Heart className={`w-3.5 h-3.5 ${isLiked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
+                      </button>
+                      <button
+                        type="button"
+                        title="按这张剧照找相似画面"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          navigate(`/discover?view=gallery&similar=${encodeURIComponent(url)}&mid=${detail.id}`);
+                        }}
+                        className="px-2 py-1 rounded-full bg-black/65 backdrop-blur-md text-[10px] text-white hover:bg-black/85 cursor-pointer"
+                      >
+                        找相似
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </section>
         </div>
@@ -1024,7 +1141,7 @@ export const DetailPage: React.FC = () => {
                     detail.files.find((f) => f.id === st.file_id),
                     authUser?.role === 'admin',
                   );
-                  const streamAbs = transport.resolveAbsolutePlayUrl(detail.id, st.key);
+                  const streamAbs = resolveSignedExternalUrl(st);
                   return (
                     <div
                       key={st.key}
@@ -1058,7 +1175,10 @@ export const DetailPage: React.FC = () => {
                           )}
                           <GlassCapsule
                             size="sm"
-                            onClick={() => navigate(`/play/${detail.id}?key=${encodeURIComponent(st.key)}`)}
+                            onClick={() => {
+                              void saveStreamChoice(detail.id, st.key);
+                              navigate(`/play/${detail.id}?key=${encodeURIComponent(st.key)}`);
+                            }}
                           >
                             <Play className="w-3 h-3" /> 播放此版
                           </GlassCapsule>
@@ -1129,17 +1249,83 @@ export const DetailPage: React.FC = () => {
               </PrimaryCta>
             </form>
             <div className="space-y-2.5">
-              {(detail.comments || []).map((c) => (
-                <div key={c.id} className="p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-1">
-                  <div className="flex items-center justify-between text-[11px] text-[var(--text-faint)]">
-                    <span className="inline-flex items-center gap-1 text-[var(--ink)]">
-                      <MessageSquare className="w-3 h-3" /> {c.mine ? '我的笔记' : '摘录评价'}
-                    </span>
-                    <span className="tabular-nums">{c.created_at}</span>
+              {(detail.comments || []).map((c) => {
+                const isEditing = editingCommentId === c.id;
+                return (
+                  <div key={c.id} className="p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-[var(--text-faint)]">
+                      <span className="inline-flex items-center gap-1 text-[var(--ink)]">
+                        <MessageSquare className="w-3 h-3" /> {c.mine ? '我的笔记' : '摘录评价'}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="tabular-nums">{c.created_at}</span>
+                        {c.mine ? (
+                          <>
+                            <button
+                              type="button"
+                              title="编辑笔记"
+                              onClick={() => {
+                                setEditingCommentId(c.id);
+                                setEditingCommentBody(c.body);
+                              }}
+                              className="text-white/60 hover:text-white cursor-pointer"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title="删除笔记"
+                              onClick={async () => {
+                                try {
+                                  await deleteItemComment(detail.id, c.id);
+                                  pushToast('已删除这条笔记', 'info');
+                                  void qc.invalidateQueries({ queryKey: ['item', metaId] });
+                                } catch {
+                                  pushToast('删除笔记失败', 'danger');
+                                }
+                              }}
+                              className="text-white/60 hover:text-rose-300 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </>
+                        ) : null}
+                      </div>
+                    </div>
+                    {isEditing ? (
+                      <div className="space-y-2 pt-1">
+                        <textarea
+                          rows={2}
+                          value={editingCommentBody}
+                          onChange={(e) => setEditingCommentBody(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl bg-black/30 border border-[var(--stroke)] text-xs text-white focus:outline-none focus:border-[var(--ink)]"
+                        />
+                        <div className="flex justify-end gap-1.5">
+                          <GlassCapsule size="sm" onClick={() => setEditingCommentId(null)}>取消</GlassCapsule>
+                          <PrimaryCta
+                            size="sm"
+                            onClick={async () => {
+                              if (!editingCommentBody.trim()) return;
+                              try {
+                                await updateItemComment(detail.id, c.id, editingCommentBody.trim());
+                                setEditingCommentId(null);
+                                pushToast('笔记已更新', 'accent');
+                                void qc.invalidateQueries({ queryKey: ['item', metaId] });
+                              } catch {
+                                pushToast('更新笔记失败', 'danger');
+                              }
+                            }}
+                          >
+                            保存
+                          </PrimaryCta>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-white/90 leading-relaxed whitespace-pre-wrap">{renderLinkifiedText(c.body)}</p>
+                    )}
                   </div>
-                  <p className="text-xs text-white/90 leading-relaxed whitespace-pre-wrap">{c.body}</p>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
@@ -1189,24 +1375,64 @@ export const DetailPage: React.FC = () => {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-3 rounded-2xl bg-black/40 border border-[var(--stroke)] font-mono text-[11px] text-[var(--ink)] break-all select-all">
-              {castModal.url}
+            <div className="space-y-2.5">
+              <div className="space-y-1">
+                <div className="text-[11px] text-[var(--text-dim)]">视频播放直链</div>
+                <div className="p-3 rounded-2xl bg-black/40 border border-[var(--stroke)] font-mono text-[11px] text-[var(--ink)] break-all select-all">
+                  {castModal.url}
+                </div>
+              </div>
+              {castModal.cover_url ? (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/[0.04] border border-[var(--stroke)]">
+                  <span className="truncate font-mono text-[10px] text-[var(--text-dim)]">封面：{castModal.cover_url}</span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(castModal.cover_url).catch(() => {});
+                      pushToast('封面直链已复制', 'accent');
+                    }}
+                    className="shrink-0 text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    复制
+                  </button>
+                </div>
+              ) : null}
+              {castModal.subtitles_url ? (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/[0.04] border border-[var(--stroke)]">
+                  <span className="truncate font-mono text-[10px] text-[var(--text-dim)]">字幕：{castModal.subtitles_url}</span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(castModal.subtitles_url).catch(() => {});
+                      pushToast('字幕直链已复制', 'accent');
+                    }}
+                    className="shrink-0 text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    复制
+                  </button>
+                </div>
+              ) : null}
             </div>
-            <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-faint)]">
-              <span>有效期至：{castModal.expiresAt ? castModal.expiresAt.slice(0, 16).replace('T', ' ') : '12 小时后'}</span>
-              <PrimaryCta
-                size="sm"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(castModal.url);
-                    pushToast('投屏直链已复制到剪贴板', 'accent');
-                  } catch {
-                    pushToast('请手动选中上方链接复制', 'info');
-                  }
-                }}
-              >
-                <Copy className="w-3.5 h-3.5" /> 复制直链
-              </PrimaryCta>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-faint)]">
+              <span>有效期至：{castModal.expires_at ? castModal.expires_at.slice(0, 16).replace('T', ' ') : '12 小时后'}</span>
+              <div className="flex items-center gap-2">
+                <GlassCapsule size="sm" disabled={castLoading} onClick={() => void handleCreateCastLink(true)}>
+                  <RefreshCw className={`w-3 h-3 ${castLoading ? 'animate-spin' : ''}`} /> 重新生成
+                </GlassCapsule>
+                <PrimaryCta
+                  size="sm"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(castModal.url);
+                      pushToast('投屏直链已复制到剪贴板', 'accent');
+                    } catch {
+                      pushToast('请手动选中上方链接复制', 'info');
+                    }
+                  }}
+                >
+                  <Copy className="w-3.5 h-3.5" /> 复制直链
+                </PrimaryCta>
+              </div>
             </div>
           </div>
         </div>
@@ -1351,6 +1577,38 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
   const [scoring, setScoring] = useState(false);
   const [results, setResults] = useState<SubtitleSearchResult[]>([]);
   const [searchErrors, setSearchErrors] = useState<Array<{ provider: string; error: string; captcha?: boolean }>>([]);
+  const [captchaSvg, setCaptchaSvg] = useState('');
+  const [captchaCode, setCaptchaCode] = useState('');
+  const [captchaSubmitting, setCaptchaSubmitting] = useState(false);
+
+  const loadInlineCaptcha = async () => {
+    try {
+      const resp = await transport.request<{ svg?: string; image?: string; data?: { svg?: string } }>('/api/user/subtitles/captcha');
+      setCaptchaSvg(resp.svg || resp.data?.svg || resp.image || '');
+    } catch {
+      pushToast('获取验证码失败，请稍后重试', 'danger');
+    }
+  };
+
+  const submitInlineCaptcha = async () => {
+    if (!captchaCode.trim()) return;
+    setCaptchaSubmitting(true);
+    try {
+      await transport.request('/api/user/subtitles/captcha', {
+        method: 'POST',
+        body: JSON.stringify({ code: captchaCode.trim() }),
+      });
+      setCaptchaSvg('');
+      setCaptchaCode('');
+      pushToast('验证通过，正在重新搜索字幕…', 'accent');
+      await doSearch();
+    } catch {
+      pushToast('验证码校验失败，已刷新验证码', 'danger');
+      await loadInlineCaptcha();
+    } finally {
+      setCaptchaSubmitting(false);
+    }
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1446,10 +1704,50 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
                 {owned.map((s) => (
                   <div
                     key={s.id}
-                    className="px-3.5 py-2 rounded-xl bg-white/[0.05] border border-[var(--stroke)] flex items-center justify-between"
+                    className={`px-3.5 py-2 rounded-xl border flex items-center justify-between gap-2 ${
+                      s.selected ? 'bg-[var(--soft)] border-[rgba(var(--ink-rgb),0.45)]' : 'bg-white/[0.05] border-[var(--stroke)]'
+                    }`}
                   >
-                    <span className="text-white truncate">{s.label || s.name}</span>
-                    <span className="text-[11px] text-[var(--ink)] shrink-0 ml-2">{s.source || s.format || 'SUB'}</span>
+                    <div className="min-w-0 flex-1">
+                      <span className="text-white truncate block">{s.label || s.name}</span>
+                      <span className="text-[10px] text-[var(--text-dim)]">
+                        {s.source === 'local' ? '同目录旁挂' : '已入库缓存'}
+                        {s.selected ? ' · 当前首选' : ''}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {!s.id.startsWith('local:') && !s.selected ? (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await saveSubtitleChoice(itemId, s.id);
+                            pushToast('已设为默认字幕', 'accent');
+                            await refetch();
+                          }}
+                          className="px-2 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[10px] text-white cursor-pointer"
+                        >
+                          设为首选
+                        </button>
+                      ) : null}
+                      {!s.id.startsWith('local:') ? (
+                        <button
+                          type="button"
+                          title="删除已缓存字幕"
+                          onClick={async () => {
+                            try {
+                              await deleteOwnedSubtitle(itemId, s.id);
+                              pushToast('已删除该条缓存字幕', 'info');
+                              await refetch();
+                            } catch {
+                              pushToast('删除字幕失败', 'danger');
+                            }
+                          }}
+                          className="p-1 text-white/60 hover:text-rose-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1478,18 +1776,32 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
                       <strong className="uppercase">{err.provider}</strong>：{err.error}
                     </span>
                     {err.captcha ? (
-                      <GlassCapsule
-                        size="sm"
-                        onClick={() => {
-                          onClose();
-                          navigate('/admin');
-                        }}
-                      >
-                        去字幕工作台验证
+                      <GlassCapsule size="sm" onClick={() => void loadInlineCaptcha()}>
+                        当页输入验证码
                       </GlassCapsule>
                     ) : null}
                   </div>
                 ))}
+                {captchaSvg ? (
+                  <div className="pt-2 border-t border-amber-400/20 flex flex-wrap items-center gap-2">
+                    <div
+                      className="rounded-lg overflow-hidden bg-white px-2 py-1 cursor-pointer"
+                      title="点击刷新验证码"
+                      onClick={() => void loadInlineCaptcha()}
+                      dangerouslySetInnerHTML={{ __html: captchaSvg.startsWith('<svg') ? captchaSvg : '' }}
+                    />
+                    <input
+                      value={captchaCode}
+                      onChange={(e) => setCaptchaCode(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && void submitInlineCaptcha()}
+                      placeholder="输入图中验证码"
+                      className="w-32 px-2.5 py-1.5 rounded-xl bg-black/40 border border-white/15 text-xs text-white"
+                    />
+                    <PrimaryCta size="sm" disabled={captchaSubmitting} onClick={() => void submitInlineCaptcha()}>
+                      {captchaSubmitting ? '校验中…' : '验证并重搜'}
+                    </PrimaryCta>
+                  </div>
+                ) : null}
               </div>
             ) : null}
             {scoring ? (

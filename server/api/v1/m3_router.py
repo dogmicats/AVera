@@ -476,13 +476,16 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         dropped = [x.strip() for x in drop_chips.split(",") if x.strip()]
-        return ctx.search_curate.search_3d(
+        res = ctx.search_curate.search_3d(
             q,
             limit=limit,
             user_id=principal.user_id,
             drop_chips=dropped,
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
         )
+        if q.strip() and len(res.get("items") or res.get("films") or []) <= 2:
+            ctx.search_stats_tier.record_search_miss(q, len(res.get("items") or res.get("films") or []), user_id=principal.user_id)
+        return res
 
     @router.post("/search/smart")
     async def search_smart_post(
@@ -498,13 +501,17 @@ def build_m3_router() -> APIRouter:
             dropped = [str(x).strip() for x in raw_drop if str(x).strip()]
         else:
             dropped = []
-        return ctx.search_curate.search_3d(
-            str(body.get("q") or ""),
+        q_str = str(body.get("q") or "")
+        res = ctx.search_curate.search_3d(
+            q_str,
             limit=max(1, min(100, int(body.get("limit") or 30))),
             user_id=principal.user_id,
             drop_chips=dropped,
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
         )
+        if q_str.strip() and len(res.get("items") or res.get("films") or []) <= 2:
+            ctx.search_stats_tier.record_search_miss(q_str, len(res.get("items") or res.get("films") or []), user_id=principal.user_id)
+        return res
 
     @router.get("/search/recommendations")
     def search_recommendations(
@@ -630,14 +637,29 @@ def build_m3_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.search_curate.build_taste_profile(user_id=principal.user_id)
+        prof = ctx.search_curate.build_taste_profile(user_id=principal.user_id)
+        dcfg = ctx.discovery.get_daily_config(user_id=principal.user_id)
+        prof["preset"] = dcfg["preset"]
+        prof["explore_ratio"] = dcfg["explore_ratio"]
+        return prof
+
+    def _m3_sign_fn(ctx: AppContext):
+        from server.compat.m35_compat import _sign_fn
+        return _sign_fn(ctx)
 
     @router.get("/collections/smart")
     def list_smart_collections(
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return {"ok": True, "items": ctx.search_curate.list_smart_collections(user_id=principal.user_id)}
+        return {
+            "ok": True,
+            "items": ctx.search_curate.list_smart_collections(
+                user_id=principal.user_id,
+                allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+                private_hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog"),
+            ),
+        }
 
     @router.post("/collections/smart")
     def create_smart_collection(
@@ -649,12 +671,66 @@ def build_m3_router() -> APIRouter:
             payload.name, payload.rules, description=payload.description, user_id=principal.user_id
         )
 
+    @router.get("/collections/smart/{collection_id}/items")
+    def get_smart_collection_items(
+        collection_id: int,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.search_curate.smart_collection_items(
+                collection_id,
+                user_id=principal.user_id,
+                sign_fn=_m3_sign_fn(ctx),
+                allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+                private_hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog"),
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.put("/collections/smart/{collection_id}")
+    async def update_smart_collection(
+        collection_id: int,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_curate.update_smart_collection(
+                collection_id,
+                user_id=principal.user_id,
+                name=body.get("name") if "name" in body else None,
+                rules=body.get("rules") if "rules" in body else None,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.delete("/collections/smart/{collection_id}")
+    def delete_smart_collection(
+        collection_id: int,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.search_curate.delete_smart_collection(collection_id, user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @router.get("/collections/moments")
     def list_moment_playlists(
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return {"ok": True, "items": ctx.search_curate.list_moment_playlists(user_id=principal.user_id)}
+        return {
+            "ok": True,
+            "items": ctx.search_curate.list_moment_playlists(
+                user_id=principal.user_id,
+                sign_fn=_m3_sign_fn(ctx),
+                allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+                private_hidden_ids=ctx.smart_groups.get_hidden_item_ids(scope="catalog"),
+            ),
+        }
 
     @router.post("/collections/moments")
     def create_moment_playlist(
@@ -665,6 +741,35 @@ def build_m3_router() -> APIRouter:
         return ctx.search_curate.create_moment_playlist(
             payload.name, payload.description, user_id=principal.user_id
         )
+
+    @router.put("/collections/moments/{playlist_id}")
+    async def update_moment_playlist(
+        playlist_id: int,
+        request: Request,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        try:
+            return ctx.search_curate.update_moment_playlist(
+                playlist_id,
+                user_id=principal.user_id,
+                name=body.get("name") if "name" in body else None,
+                description=body.get("description") if "description" in body else None,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.delete("/collections/moments/{playlist_id}")
+    def delete_moment_playlist(
+        playlist_id: int,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.search_curate.delete_moment_playlist(playlist_id, user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.post("/collections/moments/{playlist_id}/items")
     def add_moment_playlist_item(
@@ -686,6 +791,18 @@ def build_m3_router() -> APIRouter:
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @router.delete("/collections/moments/{playlist_id}/items/{entry_id}")
+    def delete_moment_playlist_item(
+        playlist_id: int,
+        entry_id: int,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            return ctx.search_curate.remove_moment_playlist_item(playlist_id, entry_id, user_id=principal.user_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/radar")
     def get_actor_radar(

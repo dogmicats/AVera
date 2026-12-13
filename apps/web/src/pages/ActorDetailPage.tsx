@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   BadgeCheck,
@@ -8,9 +8,11 @@ import {
   ExternalLink,
   Heart,
   Image as ImageIcon,
+  Layers,
   Radar,
   RefreshCw,
   Shirt,
+  Star,
   Trash2,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
@@ -20,10 +22,12 @@ import {
   bindActorSns,
   fetchActorCoActors,
   fetchActorGalleryState,
+  fetchActorMediaPage,
+  fetchActorSeries,
+  setActorRating,
   updateActorGallery,
   type GalleryPhoto,
   fetchActorDetail,
-  fetchActorMedia,
   fetchActorSns,
   fetchActorWardrobe,
   toggleActorFavorite,
@@ -288,13 +292,11 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
                     onError={() => setBroken(prev => new Set(prev).add(p.url))}
                   />
                 </button>
-                {p.source === 'gallery' && (
-                  <button aria-label="删除写真" disabled={busy}
-                    onClick={() => { if (window.confirm('移除这张写真？')) edit.mutate({ remove: p.raw_url || p.url }); }}
-                    className="absolute top-2 right-2 rounded-full bg-black/70 p-2 cursor-pointer md:opacity-0 group-hover:opacity-100 focus:opacity-100">
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                )}
+                <button aria-label="移除写真" disabled={busy}
+                  onClick={() => { if (window.confirm('移除这张写真（自动抓取的杂图将永久屏蔽）？')) edit.mutate({ remove: p.raw_url || p.url }); }}
+                  className="absolute top-2 right-2 rounded-full bg-black/70 p-2 cursor-pointer md:opacity-0 group-hover:opacity-100 focus:opacity-100">
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
               </div>
             ))}
           </div>
@@ -318,7 +320,18 @@ export const ActorDetailPage: React.FC = () => {
   const qc = useQueryClient();
   const { pushToast, openLightbox } = useApp();
   const [outfit, setOutfit] = useState('');
-  React.useEffect(() => setOutfit(''), [actorId]);
+  const [aliasesExpanded, setAliasesExpanded] = useState(false);
+  const [workQ, setWorkQ] = useState('');
+  const [workSort, setWorkSort] = useState('release');
+  const [workMark, setWorkMark] = useState('');
+  const [workCoActor, setWorkCoActor] = useState<{ id: number; name: string } | null>(null);
+  React.useEffect(() => {
+    setOutfit('');
+    setAliasesExpanded(false);
+    setWorkQ('');
+    setWorkMark('');
+    setWorkCoActor(null);
+  }, [actorId]);
   const [stillsSeed, setStillsSeed] = useState(0);
 
   const { data: actor, isLoading } = useQuery({
@@ -327,9 +340,36 @@ export const ActorDetailPage: React.FC = () => {
     enabled: actorId > 0,
   });
 
-  const { data: media = [] } = useQuery({
-    queryKey: ['actor-media', actorId],
-    queryFn: () => fetchActorMedia(actorId),
+  const {
+    data: mediaPages,
+    fetchNextPage: fetchMoreWorks,
+    hasNextPage: hasMoreWorks,
+    isFetchingNextPage: loadingMoreWorks,
+  } = useInfiniteQuery({
+    queryKey: ['actor-media', actorId, workQ, workSort, workMark, workCoActor?.id],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) =>
+      fetchActorMediaPage(actorId, {
+        offset: pageParam,
+        limit: 36,
+        sort: workSort,
+        order: 'desc',
+        q: workQ || undefined,
+        marks: workMark ? [workMark] : undefined,
+        coActorId: workCoActor?.id,
+      }),
+    getNextPageParam: (last, all) => {
+      const loaded = all.reduce((s, p) => s + p.items.length, 0);
+      return loaded < last.total ? loaded : undefined;
+    },
+    enabled: actorId > 0,
+  });
+  const media = useMemo(() => (mediaPages?.pages ?? []).flatMap((p) => p.items), [mediaPages]);
+  const worksTotal = mediaPages?.pages?.[0]?.total ?? media.length;
+
+  const { data: actorSeries = [] } = useQuery({
+    queryKey: ['actor-series', actorId],
+    queryFn: () => fetchActorSeries(actorId, 24),
     enabled: actorId > 0,
   });
 
@@ -412,17 +452,56 @@ export const ActorDetailPage: React.FC = () => {
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-2xl md:text-3xl font-bold text-white">{actor?.name}</h1>
             {actor?.aliases && actor.aliases.length > 0 ? (
-              <span className="text-xs text-[var(--text-dim)]">{actor.aliases.slice(0, 3).join(' / ')}</span>
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-dim)]">
+                <span>{(aliasesExpanded ? actor.aliases : actor.aliases.slice(0, 3)).join(' / ')}</span>
+                {actor.aliases.length > 3 ? (
+                  <button
+                    type="button"
+                    onClick={() => setAliasesExpanded((v) => !v)}
+                    className="text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    {aliasesExpanded ? '收起' : `+${actor.aliases.length - 3}`}
+                  </button>
+                ) : null}
+              </div>
             ) : null}
           </div>
 
           <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--text-dim)]">
-            <span>库内 {actor?.count ?? media.length} 部</span>
+            <span>库内 {actor?.count ?? worksTotal} 部</span>
             {actor?.birthday ? <span>生日 {actor.birthday}</span> : null}
             {actor.birthplace && <span>出生地 {actor.birthplace}</span>}
             {actor?.height ? <span>身高 {actor.height} cm</span> : null}
             {measurements ? <span>三围 {measurements}</span> : null}
             {actor?.cup ? <span className="text-[var(--ink)]">罩杯 {actor.cup}</span> : null}
+            {/* 1–5 星评分（再次点击当前星级清零） */}
+            {(() => {
+              const curStars = Number((actor as ActorDetail & { myRating?: number }).myRating || 0);
+              return (
+                <span className="inline-flex items-center gap-0.5 pl-1" title="点击为演员打分（再次点当前星级清除）">
+                  {[1, 2, 3, 4, 5].map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={async () => {
+                        const next = curStars === st ? 0 : st;
+                        try {
+                          await setActorRating(actorId, next);
+                          pushToast(next > 0 ? `已为 ${actor.name} 打出 ${next} 星` : '已清除演员评分', 'accent');
+                          void qc.invalidateQueries({ queryKey: ['actor', actorId] });
+                          void qc.invalidateQueries({ queryKey: ['actors'] });
+                        } catch {
+                          pushToast('保存评分失败', 'danger');
+                        }
+                      }}
+                      className="p-0.5 cursor-pointer hover:scale-110 transition-transform"
+                    >
+                      <Star className={`w-3.5 h-3.5 ${st <= curStars ? 'fill-[var(--gold)] text-[var(--gold)]' : 'text-white/30'}`} />
+                    </button>
+                  ))}
+                </span>
+              );
+            })()}
           </div>
 
           {actor.tagline && <p className="font-medium text-[var(--ink)]">{actor.tagline}</p>}
@@ -468,6 +547,16 @@ export const ActorDetailPage: React.FC = () => {
               <Radar className="w-3.5 h-3.5 text-[var(--ink)]" />
               {actor?.radar_followed ? '已雷达追更' : '雷达追更'}
             </GlassCapsule>
+            {(() => {
+              const rp = (actor as ActorDetail & { radar_progress?: { owned_count: number; missing_count: number; total_count: number } }).radar_progress;
+              if (!actor?.radar_followed || !rp || rp.total_count <= 0) return null;
+              return (
+                <GlassCapsule size="sm" onClick={() => navigate(`/radar?actor_id=${actorId}`)}>
+                  正片已收 {rp.owned_count}/{rp.total_count}
+                  {rp.missing_count > 0 ? ` · 缺 ${rp.missing_count} 部` : ' · 已收齐'}
+                </GlassCapsule>
+              );
+            })()}
             <ActorSocials key={actorId} id={actorId} links={sns.length ? sns : actor.sns || []} />
             {snsError && <GlassCapsule size="sm" onClick={() => void reloadSns()}>官号加载失败，重试</GlassCapsule>}
           </div>
@@ -584,37 +673,139 @@ export const ActorDetailPage: React.FC = () => {
         </section>
       ) : null}
 
-      {/* 3. 参演作品 */}
-      <section>
-        <SectionHeader title="参演作品" badge={`${media.length} 部`} />
+      {/* 参演系列横轨 */}
+      {actorSeries.length > 0 ? (
+        <section>
+          <SectionHeader title="参演系列" badge={`${actorSeries.length} 个`} />
+          <div className="flex gap-3 overflow-x-auto pb-2">
+            {actorSeries.map((sr) => (
+              <button
+                key={sr.id || sr.name}
+                type="button"
+                onClick={() => navigate(`/library?facetKind=series&facetName=${encodeURIComponent(sr.name)}`)}
+                className="w-44 shrink-0 glass-card overflow-hidden text-left cursor-pointer group"
+              >
+                <div className="aspect-video bg-black/40 overflow-hidden relative">
+                  {sr.poster ? (
+                    <img
+                      src={transport.resolveMediaUrl(sr.poster)}
+                      alt={sr.name}
+                      loading="lazy"
+                      className="w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center text-[var(--text-faint)]">
+                      <Layers className="w-5 h-5" />
+                    </div>
+                  )}
+                  <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-[10px] text-[var(--ink)] tabular-nums">
+                    {sr.count} 部
+                  </span>
+                </div>
+                <div className="px-2.5 py-2 text-xs font-medium text-white truncate group-hover:text-[var(--ink)]">
+                  {sr.name}
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      {/* 3. 参演作品（支持分页加载、搜片、排序、角标与共演过滤） */}
+      <section className="space-y-3">
+        <SectionHeader
+          title="参演作品"
+          badge={`${worksTotal} 部`}
+          action={
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  value={workQ}
+                  onChange={(e) => setWorkQ(e.target.value)}
+                  placeholder="在作品中搜索…"
+                  className="pl-7 pr-2.5 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-36"
+                />
+              </div>
+              {(['中字', '破解', '4K'] as const).map((mk) => (
+                <GlassCapsule key={mk} size="sm" active={workMark === mk} onClick={() => setWorkMark((v) => (v === mk ? '' : mk))}>
+                  {mk}
+                </GlassCapsule>
+              ))}
+              <select
+                aria-label="作品排序"
+                value={workSort}
+                onChange={(e) => setWorkSort(e.target.value)}
+                className="px-2.5 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
+              >
+                <option value="release" className="bg-[#141219]">按发售日</option>
+                <option value="score" className="bg-[#141219]">按评分</option>
+                <option value="myrating" className="bg-[#141219]">按我的评分</option>
+                <option value="number" className="bg-[#141219]">按番号</option>
+              </select>
+              <GlassCapsule size="sm" onClick={() => navigate(`/advanced-filter?actor_id=${actorId}`)}>
+                高级筛选 →
+              </GlassCapsule>
+            </div>
+          }
+        />
+        {workCoActor ? (
+          <div className="flex items-center gap-2 text-xs">
+            <span className="px-2.5 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)]">
+              仅看与「{workCoActor.name}」共演作品
+            </span>
+            <button type="button" onClick={() => setWorkCoActor(null)} className="text-[var(--text-dim)] hover:text-white cursor-pointer">
+              清除
+            </button>
+          </div>
+        ) : null}
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
           {media.map((item) => (
             <PosterCard key={item.id} item={item} list={media} />
           ))}
         </div>
+        {hasMoreWorks ? (
+          <div className="flex justify-center pt-2">
+            <GlassCapsule onClick={() => void fetchMoreWorks()} disabled={loadingMoreWorks}>
+              {loadingMoreWorks ? '加载中…' : `加载更多作品 (${media.length} / ${worksTotal})`}
+            </GlassCapsule>
+          </div>
+        ) : null}
       </section>
 
       {/* 4. 常合作共演 */}
       {coActors.length > 0 ? (
         <section>
-          <SectionHeader title="常合作共演" />
+          <SectionHeader title="常合作共演" subtitle="点击姓名进档案，点合作次数直接筛选共演作品" />
           <div className="flex flex-wrap gap-3">
             {coActors.map((ca) => (
-              <button
+              <div
                 key={ca.id}
-                type="button"
-                onClick={() => navigate(`/actors/${ca.id}`)}
-                className="glass-card px-3.5 py-2 flex items-center gap-2.5 cursor-pointer"
+                className="glass-card px-3.5 py-2 flex items-center gap-2.5"
               >
-                <span className="relative w-9 h-9 rounded-full overflow-hidden bg-[var(--soft)] grid place-items-center text-sm">
-                  {ca.name.slice(0, 1)}
-                  {(ca.avatar || ca.image) && <img src={transport.resolveMediaUrl(ca.avatar || ca.image)} alt="" loading="lazy"
-                    className="absolute inset-0 w-full h-full object-cover object-top" onError={e => { e.currentTarget.hidden = true; }} />}
-                </span>
-                <span className="text-left text-xs font-medium text-white">{ca.name}
-                  {ca.count != null && <span className="block text-[11px] text-[var(--text-dim)]">合作 {ca.count} 次</span>}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => navigate(`/actors/${ca.id}`)}
+                  className="flex items-center gap-2.5 cursor-pointer text-left"
+                >
+                  <span className="relative w-9 h-9 rounded-full overflow-hidden bg-[var(--soft)] grid place-items-center text-sm shrink-0">
+                    {ca.name.slice(0, 1)}
+                    {(ca.avatar || ca.image) && <img src={transport.resolveMediaUrl(ca.avatar || ca.image)} alt="" loading="lazy"
+                      className="absolute inset-0 w-full h-full object-cover object-top" onError={e => { e.currentTarget.hidden = true; }} />}
+                  </span>
+                  <span className="text-xs font-medium text-white hover:text-[var(--ink)]">{ca.name}</span>
+                </button>
+                {ca.count != null ? (
+                  <button
+                    type="button"
+                    title={`查看与 ${ca.name} 的全部共演作品`}
+                    onClick={() => setWorkCoActor({ id: ca.id, name: ca.name })}
+                    className="px-2 py-0.5 rounded-full bg-white/[0.06] hover:bg-[var(--soft)] text-[10px] text-[var(--text-dim)] hover:text-[var(--ink)] cursor-pointer tabular-nums"
+                  >
+                    合作 {ca.count} 次
+                  </button>
+                ) : null}
+              </div>
             ))}
           </div>
         </section>

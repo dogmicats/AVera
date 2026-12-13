@@ -231,7 +231,7 @@ class UnifiedQueryBuilder:
         # Multiple edits can share a second-resolution updated_at value.
         self._snap_sig = None
 
-    def _catalog_snapshot(self) -> dict[str, Any]:
+    def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = ()) -> dict[str, Any]:
         """P2-1: Version-stamped in-process snapshot avoiding redundant 10k-row SQL+JSON scans on repeated queries."""
         with self.db.catalog_db() as cconn:
             s1 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),''), COALESCE(MAX(id),0) FROM catalog_items").fetchone()
@@ -239,7 +239,7 @@ class UnifiedQueryBuilder:
             s3 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM actors").fetchone()
             s4 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(MAX(updated_at),'') FROM libraries").fetchone()
             sig = (int(s1[0]), str(s1[1]), int(s1[2]), int(s2[0]), int(s2[1]), int(s3[0]), str(s3[1]), int(s4[0]), int(s4[1]), str(s4[2]))
-            if self._snap_sig == sig and self._snap_cache is not None:
+            if not excluded_directors and self._snap_sig == sig and self._snap_cache is not None:
                 return self._snap_cache
 
             lib_rows = [dict(r) for r in cconn.execute("SELECT id, library_key, provider, root_path, config_json FROM libraries")]
@@ -317,7 +317,16 @@ class UnifiedQueryBuilder:
             for ia in cconn.execute("SELECT item_id, actor_id FROM item_actors"):
                 item_actor_ids.setdefault(int(ia["item_id"]), []).append(int(ia["actor_id"]))
 
-            rows = [dict(r) for r in cconn.execute("SELECT * FROM catalog_items").fetchall()]
+            sql = "SELECT * FROM catalog_items"
+            if excluded_directors:
+                # Split multi-director credits without treating SQL wildcards as patterns.
+                placeholders = ",".join("?" for _ in excluded_directors)
+                sql += (
+                    " WHERE NOT EXISTS (SELECT 1 FROM json_each('[' || "
+                    """replace(json_quote(replace(replace(director, '/', ','), '、', ',')), ',', '","')"""
+                    f" || ']') WHERE trim(value) IN ({placeholders}))"
+                )
+            rows = [dict(r) for r in cconn.execute(sql, excluded_directors)]
 
         # Attach matching custom/virtual Media Library keys onto each item's `libs` set
         if virtual_libs:
@@ -350,8 +359,9 @@ class UnifiedQueryBuilder:
             "item_actor_ids": item_actor_ids,
             "rows": rows,
         }
-        self._snap_sig = sig
-        self._snap_cache = snap
+        if not excluded_directors:
+            self._snap_sig = sig
+            self._snap_cache = snap
         return snap
 
     def library_item_counts(self) -> dict[str, int]:
@@ -635,6 +645,7 @@ class UnifiedQueryBuilder:
         params: dict[str, Any],
         *,
         user_id: int = 1,
+        exclude_director: str = "",
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
         card_style: str = "compat",  # "compat" | "v1"
         allowed_library_keys: set[str] | None = None,
@@ -756,7 +767,9 @@ class UnifiedQueryBuilder:
             }
 
         # 2. Load catalog base pool + source stats + actor metadata in bulk (fast & avoids N+1!)
-        snap = self._catalog_snapshot()
+        excluded = exclude_director or str(params.get("exclude_director") or "")
+        directors = tuple(dict.fromkeys(name.strip() for name in excluded.split(",") if name.strip()))
+        snap = self._catalog_snapshot(directors)
         lib_id_to_key = snap["lib_id_to_key"]
         actor_by_id = snap["actor_by_id"]
         actor_by_name = snap["actor_by_name"]

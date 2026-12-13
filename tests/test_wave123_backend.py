@@ -1500,6 +1500,99 @@ def test_plot_tags_covers_and_unified_actor_browse(client, tmp_path):
     assert keys == ["TEST-101"]
 
 
+def test_legacy_parity_sweep_wave123(client, tmp_path):
+    """Regression for full legacy parity sweep: ZIP/SMI/SUB subs, taste config persistence, clear history,
+    story export, tier non-film actor images/real IDs, smart collection CRUD, native exclude_director, scoped stills."""
+    import io
+    import zipfile
+    from server.ai.subtitles import decode_subtitle_bytes, parse_subtitle_cues
+
+    # 1. ZIP archive unwrapping + MicroDVD (.sub) + SAMI (.smi) parsing
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("__MACOSX/._junk.srt", "junk")
+        zf.writestr("TEST-999.chs.srt", "1\n00:00:01,000 --> 00:00:04,000\n你好世界\n")
+    dec_txt, _ = decode_subtitle_bytes(zbuf.getvalue())
+    cues_zip = parse_subtitle_cues(dec_txt)
+    assert len(cues_zip) == 1 and cues_zip[0].text == "你好世界"
+
+    cues_sub = parse_subtitle_cues("{24}{96}MicroDVD line one\n{120}{240}Second|line")
+    assert len(cues_sub) == 2 and "MicroDVD" in cues_sub[0].text
+
+    cues_smi = parse_subtitle_cues("<SAMI><BODY><SYNC Start=1000><P>第一句字幕<SYNC Start=4000><P>&nbsp;</BODY></SAMI>")
+    assert len(cues_smi) == 1 and cues_smi[0].text == "第一句字幕"
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    img = tmp_path / "p1.jpg"
+    img.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 64 + b"\xff\xd9")
+
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO actors(canonical_name, gender, avatar_path, updated_at) VALUES('Actor Parity', 'female', ?, '2026-12-13')",
+            (str(img),),
+        )
+        aid = int(cconn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, content_type, title, director, studio, actors_json, poster_path, extrafanart_json, release_date, created_at, updated_at) "
+            "VALUES('PAR-001', 'PAR-001', 'jav', 'Parity Film 1', 'Dir Keep', 'S1', '[\"Actor Parity\"]', ?, ?, '2026-05-01', '2026-12-13', '2026-12-13')",
+            (str(img), json.dumps([str(img)])),
+        )
+        i1 = int(cconn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, content_type, title, director, studio, actors_json, poster_path, extrafanart_json, release_date, created_at, updated_at) "
+            "VALUES('PAR-002', 'PAR-002', 'jav', 'Parity Film 2', 'Dir Drop', 'S1', '[]', ?, '[]', '2026-05-02', '2026-12-13', '2026-12-13')",
+            (str(img),),
+        )
+        cconn.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?)", (i1, aid))
+
+    # 2. Taste config persists preset & explore_ratio (not hardcoded balanced/0.25)
+    assert client.put("/api/user/daily", headers=admin, json={"preset": "explore", "explore_ratio": 0.4}).status_code == 200
+    t_resp = client.get("/api/user/taste", headers=admin).json()
+    assert t_resp["preset"] == "explore" and abs(float(t_resp["explore_ratio"]) - 0.4) < 0.01
+
+    # 3. Native SQL exclude_director on /api/user/browse
+    br = client.get("/api/user/browse?exclude_director=Dir+Drop", headers=admin).json()
+    assert [x["number"] for x in br["items"]] == ["PAR-001"]
+
+    # 4. Scoped stills gacha filters BEFORE random sampling
+    st = client.get("/api/user/stills?scope=actor&scope_name=Actor+Parity&limit=5", headers=admin).json()
+    assert len(st["items"]) == 1 and st["items"][0]["number"] == "PAR-001"
+
+    # 5. Tier list non-film actor uses real actors.id + non-empty image
+    assert client.post(f"/api/user/facets/actor/{aid}/rating", headers=admin, json={"stars": 5}).status_code == 200
+    tier = client.post("/api/v1/tier/generate", headers=admin, json={"kinds": ["actor"]}).json()
+    top_tier = next(t for t in tier["data"]["tiers"] if t["score"] == 5)
+    assert len(top_tier["items"]) == 1
+    assert top_tier["items"][0]["id"] == aid
+    assert top_tier["items"][0]["image"] != ""
+
+    # 6. Smart collection items & DELETE CRUD
+    assert client.put(f"/api/user/ratings/{i1}", headers=admin, json={"score": 5}).status_code == 200
+    sc_new = client.post("/api/v1/collections/smart", headers=admin, json={"name": "五星精选", "rules": {"min_rating": 5}}).json()
+    sc_id = sc_new["id"]
+    sc_items = client.get(f"/api/v1/collections/smart/{sc_id}/items", headers=admin).json()
+    assert sc_items["matched_count"] == 1 and sc_items["items"][0]["id"] == i1
+    assert client.delete(f"/api/v1/collections/smart/{sc_id}", headers=admin).status_code == 200
+
+    # 7. Clear watch history DELETE /api/user/history
+    assert client.post("/api/user/history", headers=admin, json={"metadata_id": i1, "position": 120, "duration": 3600}).status_code == 200
+    assert client.delete("/api/user/history", headers=admin).status_code == 200
+    assert client.get("/api/user/history", headers=admin).json()["items"] == []
+
+    # 8. Story export endpoint (Markdown & HTML escaped)
+    with ctx.db.user_db() as uconn:
+        uconn.execute(
+            "INSERT INTO story_scripts(canonical_key, style, pages_json, updated_at) VALUES('PAR-001', 'ultimate', ?, '2026-12-13')",
+            (json.dumps([{"idx": 1, "title": "第一幕<script>", "narration": "正文内容", "quote": "台词", "_story_title": "测试小说", "_novelized": True}]),),
+        )
+    exp_md = client.get(f"/api/user/story/{i1}/export?format=md", headers=admin)
+    assert exp_md.status_code == 200 and "测试小说" in exp_md.text
+    exp_html = client.get(f"/api/user/story/{i1}/export?format=html", headers=admin)
+    assert exp_html.status_code == 200 and "&lt;script&gt;" in exp_html.text
+
+
+
 
 
 

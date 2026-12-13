@@ -6,6 +6,7 @@ dual-DB canonical_key brain so existing clients & Golden regressions pass with z
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import sqlite3
 import time
@@ -14,6 +15,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from server.ai.search_and_curate import era_and_prefix, watch_weight
 from server.api.v1.router import get_ctx, require_user
 from server.auth import AuthPrincipal
 from server.compat.m35_compat import mount_m35_compat_routes, resolve_ck_by_id
@@ -220,6 +222,11 @@ def build_compat_router() -> APIRouter:
         entry = cache.get(cache_key)
         if not refresh and entry and entry[0] > time.monotonic() and entry[1] == qp:
             return entry[2]
+        with ctx.db.user_db() as uconn:
+            overrides = dict(uconn.execute(
+                "SELECT key, url FROM cover_override WHERE user_id = ? AND kind = 'library' AND url != ''",
+                (principal.user_id,),
+            ))
         with ctx.db.catalog_db() as cconn:
             libs = _list_libraries_with_counts(cconn, allowed_libs)
             if allowed_libs is None:
@@ -304,7 +311,9 @@ def build_compat_router() -> APIRouter:
                         if not lib_posters:
                             used_lib_cover_ids.add(cid)
                         lib_posters.append(u)
-                lib["cover"] = lib_posters[0] if lib_posters else ""
+                custom = overrides.get(f"lib-{lib['id']}") or overrides.get(lib["key"])
+                lib["has_custom_cover"] = bool(custom)
+                lib["cover"] = ctx.public_image_url(custom) if custom else next(iter(lib_posters), "")
                 lib["posters"] = lib_posters
 
             # Modern Home View: Non-empty Content Categories with distinct real covers
@@ -476,6 +485,12 @@ def build_compat_router() -> APIRouter:
             allowed_library_keys=allowed_libs,
         )
 
+        if not hero_pool:
+            hero_pool = [dict(card) for card in cards[:5]]
+            ctx.discovery.attach_history_progress(hero_pool, user_id=principal.user_id)
+        for hero in hero_pool:
+            hero["palette"] = ctx.palettes.get_or_extract(hero["canonical_key"])
+
         daily_recs = ctx.search_curate.build_daily_recommendations(
             user_id=principal.user_id,
             limit=12,
@@ -503,7 +518,7 @@ def build_compat_router() -> APIRouter:
         snapshot = {
             "total_items": total_items,
             "is_empty_setup": len(libs) == 0 and total_items == 0,
-            "hero": hero_pool or cards[:5],
+            "hero": hero_pool,
             "continue": cw_items,
             "continue_watching": cw_items,
             "banners": banners,
@@ -769,7 +784,21 @@ def build_compat_router() -> APIRouter:
                 f"ORDER BY {order_sql} LIMIT ? OFFSET ?",
                 (principal.user_id, limit, offset),
             ).fetchall()
-        cks = [r["canonical_key"] for r in rows]
+            cks = [r["canonical_key"] for r in rows]
+            ratings: dict[str, int] = {}
+            collections: dict[str, list[int]] = {}
+            if cks:
+                ph = ",".join("?" * len(cks))
+                ratings = dict(uconn.execute(
+                    f"SELECT canonical_key, score FROM user_ratings WHERE user_id = ? AND canonical_key IN ({ph})",
+                    (principal.user_id, *cks),
+                ))
+                for ck, cid in uconn.execute(
+                    "SELECT DISTINCT canonical_key, collection_id FROM collection_items "
+                    f"WHERE user_id = ? AND canonical_key IN ({ph}) ORDER BY collection_id",
+                    (principal.user_id, *cks),
+                ):
+                    collections.setdefault(ck, []).append(cid)
         by_ck: dict[str, dict[str, Any]] = {}
         if cks:
             with ctx.db.catalog_db() as cconn:
@@ -787,6 +816,8 @@ def build_compat_router() -> APIRouter:
                 "client_ts": int(r["client_ts"] or 0),
                 "finished": bool(r["finished"]),
                 "plays": int(r["plays"] or 0),
+                "my_rating": ratings.get(r["canonical_key"], 0),
+                "collection_ids": collections.get(r["canonical_key"], []),
             })
         return {"items": items, "total": total}
 
@@ -907,50 +938,56 @@ def build_compat_router() -> APIRouter:
         with ctx.db.user_db() as uconn:
             fav_cks = [r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM favorites WHERE user_id = ?", (principal.user_id,))]
             rated_rows = uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (principal.user_id,)).fetchall()
-            watched_n = int(uconn.execute("SELECT COUNT(*) FROM history WHERE user_id = ?", (principal.user_id,)).fetchone()[0])
-        seed_cks = list(set(fav_cks) | {r["canonical_key"] for r in rated_rows if int(r["score"]) >= 4})
-        counts: dict[str, dict[str, float]] = {"actors": {}, "tags": {}, "series": {}, "studios": {}}
-        if seed_cks:
-            with ctx.db.catalog_db() as cconn:
-                for i in range(0, len(seed_cks), _SQLITE_IN_BATCH):
-                    chunk = seed_cks[i : i + _SQLITE_IN_BATCH]
-                    ph = ",".join("?" * len(chunk))
-                    for r in cconn.execute(
-                        f"SELECT actors_json, tags_json, series, studio FROM catalog_items WHERE canonical_key IN ({ph})",
-                        tuple(chunk),
+            history = uconn.execute(
+                "SELECT canonical_key, position, duration, finished, plays, played_at FROM history WHERE user_id = ?",
+                (principal.user_id,),
+            ).fetchall()
+        today = dt.date.today()
+        implicit = {r["canonical_key"]: watch_weight(r, today) for r in history}
+        disliked = {r["canonical_key"] for r in rated_rows if r["score"] <= 2}
+        seeds = (set(fav_cks) | {r["canonical_key"] for r in rated_rows if r["score"] >= 4}) - disliked
+        weights = Counter(implicit)
+        weights.update(seeds)
+        for ck in disliked:
+            weights[ck] = -1.0
+        counts: dict[str, Counter[str]] = {
+            key: Counter() for key in ("actors", "tags", "series", "studios", "eras", "prefixes")
+        }
+        keys = [ck for ck, w in weights.items() if w]
+        with ctx.db.catalog_db() as cconn:
+            for i in range(0, len(keys), _SQLITE_IN_BATCH):
+                chunk = keys[i:i + _SQLITE_IN_BATCH]
+                ph = ",".join("?" * len(chunk))
+                for r in cconn.execute(
+                    "SELECT canonical_key, actors_json, tags_json, series, studio, release_date, number "
+                    f"FROM catalog_items WHERE canonical_key IN ({ph})", chunk,
+                ):
+                    w = weights[r["canonical_key"]]
+                    era, prefix = era_and_prefix(r["release_date"], r["number"])
+                    for key, values in (
+                        ("actors", json.loads(r["actors_json"])), ("tags", json.loads(r["tags_json"])),
+                        ("series", [r["series"]]), ("studios", [r["studio"]]), ("eras", [era]), ("prefixes", [prefix]),
                     ):
-                        for a in json.loads(r["actors_json"] or "[]"):
-                            counts["actors"][a] = counts["actors"].get(a, 0.0) + 1.0
-                        for t in json.loads(r["tags_json"] or "[]"):
-                            counts["tags"][t] = counts["tags"].get(t, 0.0) + 1.0
-                        if r["series"]:
-                            counts["series"][r["series"]] = counts["series"].get(r["series"], 0.0) + 1.0
-                        if r["studio"]:
-                            counts["studios"][r["studio"]] = counts["studios"].get(r["studio"], 0.0) + 1.0
+                        for name in values:
+                            if name:
+                                counts[key][name] += w
 
-        def rank(d: dict[str, float]) -> list[dict[str, Any]]:
-            pairs = sorted(d.items(), key=lambda kv: -kv[1])[:limit]
+        def rank(d: Counter[str]) -> list[dict[str, Any]]:
+            pairs = [(k, v) for k, v in d.most_common(limit) if v > 0]
             total = sum(v for _, v in pairs) or 1.0
-            return [{"name": k, "count": v, "ratio": round(v / total, 3)} for k, v in pairs]
+            return [{"name": k, "count": round(v, 4), "ratio": round(v / total, 3)} for k, v in pairs]
 
         return {
-            "preset": "balanced",
-            "explore_ratio": 0.25,
-            "presets": [
-                {"key": "taste", "label": "更懂我", "desc": "多一点你熟悉的口味"},
-                {"key": "balanced", "label": "均衡", "desc": "老口味和新发现各来一些"},
-                {"key": "explore", "label": "多惊喜", "desc": "多推你还没碰过的"},
-            ],
+            **ctx.discovery.get_daily_config(user_id=principal.user_id),
             "samples": {
                 "rated": len(rated_rows),
                 "favorites": len(fav_cks),
-                "watched": watched_n,
-                "seeds": len(seed_cks),
+                "watched": len(history),
+                "seeds": len(seeds),
+                "implicit": sum(w != 0 for w in implicit.values()),
+                "disliked": len(disliked),
             },
-            "actors": rank(counts["actors"]),
-            "tags": rank(counts["tags"]),
-            "series": rank(counts["series"]),
-            "studios": rank(counts["studios"]),
+            **{key: rank(d) for key, d in counts.items()},
         }
 
     # Mount full M3.5a / M3.5b / M3.5c `/api/user/*` compat routes
