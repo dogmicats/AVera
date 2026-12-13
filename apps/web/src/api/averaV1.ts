@@ -1299,10 +1299,15 @@ export async function sniffLinksForItem(canonicalKey: string, active = false): P
 // --- 9. Plugins Marketplace (Schema-driven Form Rendering) & Native MCP & Sessions ---
 export interface PluginDescriptor {
   id: string;
+  plugin_id?: string;
   name: string;
   version: string;
   slot: string;
   description?: string;
+  author?: string;
+  status?: string;
+  last_error?: string;
+  source_type?: string;
   enabled: boolean;
   healthy?: boolean;
   error?: string;
@@ -1321,7 +1326,8 @@ export interface PluginDescriptor {
       }
     >;
   };
-  actions?: Array<{ id: string; label: string; placement?: string; requires_admin?: boolean }>;
+  actions?: Array<{ id: string; label: string; placement?: string; mount?: string; requires_admin?: boolean }>;
+  manifest?: Record<string, unknown>;
 }
 
 export async function fetchPlugins(): Promise<{ items: PluginDescriptor[]; summary?: Record<string, unknown> }> {
@@ -1358,6 +1364,19 @@ export async function runPluginAction(
 
 export async function fetchMcpInfo(): Promise<Record<string, unknown>> {
   return transport.request('/mcp/info');
+}
+
+export async function fetchMcpSettings(): Promise<{ ok: boolean; allow_plugin_write: boolean; env_locked: boolean }> {
+  return transport.request('/api/v1/mcp/settings');
+}
+
+export async function updateMcpSettings(
+  allow_plugin_write: boolean,
+): Promise<{ ok: boolean; allow_plugin_write: boolean; env_locked: boolean }> {
+  return transport.request('/api/v1/mcp/settings', {
+    method: 'PUT',
+    body: JSON.stringify({ allow_plugin_write }),
+  });
 }
 
 export interface DeviceSessionItem {

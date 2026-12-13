@@ -66,12 +66,16 @@ def build_mcp_router() -> APIRouter:
 
     @router.get("/mcp/info")
     def mcp_info(ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        from server.mcp.server import is_mcp_plugin_write_enabled
+
         return {
             "ok": True,
             "endpoint": "/mcp",
             "protocol": "MCP JSON-RPC 2.0 (Streamable HTTP + stdio `python -m server.mcp`)",
             "scopes": ["read", "curate", "admin"],
             "tools_count": len(ctx.mcp.allowed_tools("admin")),
+            "plugin_write_enabled": is_mcp_plugin_write_enabled(ctx),
+            "plugin_write_env_locked": bool(ctx.settings.mcp_allow_plugin_write),
         }
 
     return router

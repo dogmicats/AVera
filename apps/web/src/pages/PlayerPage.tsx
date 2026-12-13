@@ -4,8 +4,11 @@ import { useQuery } from '@tanstack/react-query';
 import {
   ArrowLeft,
   Camera,
+  Download,
   ExternalLink,
+  Film,
   HardDrive,
+  Image as ImageIcon,
   ListVideo,
   Maximize,
   MessageSquarePlus,
@@ -16,8 +19,10 @@ import {
   RotateCcw,
   Sparkles,
   Subtitles,
+  UserCheck,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { isTauriRuntime, transport } from '@/adapters/transport';
 import { desktopBridge, type NativeMpvState } from '@/adapters/desktop';
@@ -32,7 +37,9 @@ import {
 } from '@/adapters/player';
 import { fetchItemCatalogDetailV1 } from '@/api/averaV1';
 import {
+  applyClipAction,
   createAnnotation,
+  exportClipGif,
   fetchAnnotations,
   fetchChapters,
   fetchItemDetail,
@@ -89,6 +96,12 @@ export const PlayerPage: React.FC = () => {
   const [subBlobUrl, setSubBlobUrl] = useState('');
   const [aspectMode, setAspectMode] = useState<'contain' | 'cover' | '16:9'>('contain');
   const [activeKeyOverride, setActiveKeyOverride] = useState(fileKey);
+  const [clipPanelOpen, setClipPanelOpen] = useState(false);
+  const [clipStartSec, setClipStartSec] = useState(0);
+  const [clipDurSec, setClipDurSec] = useState<3 | 5>(3);
+  const [clipBusy, setClipBusy] = useState('');
+  const [clipActorId, setClipActorId] = useState<number>(0);
+  const [exportedGif, setExportedGif] = useState<{ url: string; downloadUrl: string; filename: string; sizeKb: number } | null>(null);
   const [noteInput, setNoteInput] = useState('');
   const [hoverBar, setHoverBar] = useState<{ pct: number; sec: number; chapter?: MediaChapter } | null>(null);
   const nativeStateRef = useRef<NativeMpvState | null>(null);
@@ -880,6 +893,204 @@ export const PlayerPage: React.FC = () => {
               <GlassCapsule size="sm" onClick={() => void handleSnap()} title="截当前高清帧加入亮点 (S)">
                 <Camera className="w-3.5 h-3.5 text-[var(--ink)]" /> 截帧 (S)
               </GlassCapsule>
+
+              <div className="relative">
+                <GlassCapsule
+                  size="sm"
+                  active={clipPanelOpen}
+                  onClick={() => {
+                    if (!clipPanelOpen) {
+                      setClipStartSec(Math.max(0, Math.floor(currentTime)));
+                      setExportedGif(null);
+                    }
+                    setClipPanelOpen((v) => !v);
+                  }}
+                  title="截取当前画面为高清 GIF、动态封面、演员动态肖像或高光片段"
+                >
+                  <Film className="w-3.5 h-3.5 text-[var(--ink)]" /> 截动图
+                </GlassCapsule>
+
+                {clipPanelOpen ? (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute bottom-11 right-0 w-80 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-4 shadow-2xl space-y-3 text-xs z-40"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-semibold text-white flex items-center gap-1.5">
+                        <Film className="w-3.5 h-3.5 text-[var(--ink)]" /> 截取动图 · {formatTime(clipStartSec)}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setClipStartSec(Math.max(0, Math.floor(currentTime)))}
+                          className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
+                        >
+                          同步当前秒
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setClipPanelOpen(false)}
+                          className="p-0.5 text-white/60 hover:text-white cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-dim)]">片段时长</span>
+                      <div className="flex items-center gap-1.5">
+                        {([3, 5] as const).map((sec) => (
+                          <GlassCapsule key={sec} size="sm" active={clipDurSec === sec} onClick={() => setClipDurSec(sec)}>
+                            {sec} 秒
+                          </GlassCapsule>
+                        ))}
+                      </div>
+                    </div>
+
+                    {Array.isArray(detail?.actor_details) && detail.actor_details.length > 1 ? (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[var(--text-dim)] shrink-0">目标演员</span>
+                        <select
+                          value={clipActorId}
+                          onChange={(e) => setClipActorId(Number(e.target.value) || 0)}
+                          className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white text-[11px]"
+                        >
+                          <option value={0} className="bg-[#161215]">默认主演（自动识别）</option>
+                          {detail.actor_details.map((a) => (
+                            <option key={a.id} value={a.id} className="bg-[#161215]">{a.name}</option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : null}
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <GlassCapsule
+                        size="sm"
+                        disabled={Boolean(clipBusy)}
+                        onClick={async () => {
+                          setClipBusy('gif');
+                          try {
+                            const res = await exportClipGif(metaId, {
+                              start_sec: clipStartSec,
+                              duration_sec: clipDurSec,
+                              height: 720,
+                              source_id: primarySource?.id || 0,
+                            });
+                            const previewUrl = transport.resolveMediaUrl(res.url);
+                            const downloadUrl = transport.resolveMediaUrl(res.download_url);
+                            setExportedGif({
+                              url: previewUrl,
+                              downloadUrl,
+                              filename: res.filename,
+                              sizeKb: Math.round((res.size_bytes || 0) / 1024),
+                            });
+                            const a = document.createElement('a');
+                            a.href = downloadUrl;
+                            a.download = res.filename;
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            pushToast(`已导出 ${clipDurSec}s 高清 GIF (${Math.round((res.size_bytes || 0) / 1024)} KB)`, 'accent');
+                          } catch (e) {
+                            pushToast(e instanceof Error ? e.message : '导出 GIF 失败', 'danger');
+                          } finally {
+                            setClipBusy('');
+                          }
+                        }}
+                      >
+                        <Download className="w-3.5 h-3.5 text-[var(--ink)]" />
+                        {clipBusy === 'gif' ? '导出中…' : '下载 GIF'}
+                      </GlassCapsule>
+
+                      <GlassCapsule
+                        size="sm"
+                        disabled={Boolean(clipBusy)}
+                        onClick={async () => {
+                          setClipBusy('cover');
+                          try {
+                            await applyClipAction(metaId, {
+                              target: 'item_cover',
+                              start_sec: clipStartSec,
+                              duration_sec: clipDurSec,
+                              source_id: primarySource?.id || 0,
+                            });
+                            pushToast('已设为本片动态封面（首页横幅与悬停预览生效）', 'accent');
+                          } catch (e) {
+                            pushToast(e instanceof Error ? e.message : '设置动态封面失败', 'danger');
+                          } finally {
+                            setClipBusy('');
+                          }
+                        }}
+                      >
+                        <ImageIcon className="w-3.5 h-3.5 text-[var(--ink)]" />
+                        {clipBusy === 'cover' ? '生成中…' : '本片动态封面'}
+                      </GlassCapsule>
+
+                      <GlassCapsule
+                        size="sm"
+                        disabled={Boolean(clipBusy)}
+                        onClick={async () => {
+                          setClipBusy('actor');
+                          try {
+                            await applyClipAction(metaId, {
+                              target: 'actor_portrait',
+                              start_sec: clipStartSec,
+                              duration_sec: Math.min(3, clipDurSec),
+                              actor_id: clipActorId || undefined,
+                              source_id: primarySource?.id || 0,
+                            });
+                            pushToast('已更新演员动态肖像', 'accent');
+                          } catch (e) {
+                            pushToast(e instanceof Error ? e.message : '更新演员动态肖像失败', 'danger');
+                          } finally {
+                            setClipBusy('');
+                          }
+                        }}
+                      >
+                        <UserCheck className="w-3.5 h-3.5 text-[var(--ink)]" />
+                        {clipBusy === 'actor' ? '生成中…' : '演员动态肖像'}
+                      </GlassCapsule>
+
+                      <GlassCapsule
+                        size="sm"
+                        disabled={Boolean(clipBusy)}
+                        onClick={async () => {
+                          setClipBusy('highlight');
+                          try {
+                            await applyClipAction(metaId, {
+                              target: 'highlight',
+                              start_sec: clipStartSec,
+                              duration_sec: Math.min(3, clipDurSec),
+                              source_id: primarySource?.id || 0,
+                            });
+                            pushToast('已存入高光片段墙（含悬停动图）', 'accent');
+                          } catch (e) {
+                            pushToast(e instanceof Error ? e.message : '存入高光片段墙失败', 'danger');
+                          } finally {
+                            setClipBusy('');
+                          }
+                        }}
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
+                        {clipBusy === 'highlight' ? '保存中…' : '存入高光墙'}
+                      </GlassCapsule>
+                    </div>
+
+                    {exportedGif ? (
+                      <div className="rounded-xl overflow-hidden border border-white/15 bg-black/50 space-y-1.5 p-2">
+                        <img src={exportedGif.url} alt={exportedGif.filename} className="w-full rounded-lg object-cover max-h-36" />
+                        <div className="flex items-center justify-between text-[11px] text-[var(--text-dim)]">
+                          <span>{exportedGif.sizeKb} KB</span>
+                          <a href={exportedGif.downloadUrl} download={exportedGif.filename} className="text-[var(--ink)] hover:underline">
+                            重新下载
+                          </a>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
 
               {caps.supportsPip ? (
                 <GlassIconButton round onClick={() => void togglePip()} title="系统画中画">

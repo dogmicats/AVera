@@ -44,7 +44,11 @@ def _item_card(row: sqlite3.Row, ctx: AppContext, marks: list[str] | None = None
             score = val
             break
     urls = ctx.sign_media_urls(iid)
-    return {
+    from server.media.live_portrait import get_live_cover_path
+
+    lc_p = get_live_cover_path(ctx.discovery.assets_dir, iid, wide=False)
+    lc_w = get_live_cover_path(ctx.discovery.assets_dir, iid, wide=True)
+    card = {
         "id": iid,
         "canonical_key": row["canonical_key"],
         "number": row["number"] or row["canonical_key"],
@@ -65,6 +69,15 @@ def _item_card(row: sqlite3.Row, ctx: AppContext, marks: list[str] | None = None
         "updated_at": row["updated_at"] or "",
         "marks": marks or [],
     }
+    if lc_p:
+        card["live_cover"] = ctx.signer.signed_image_url(
+            f"/api/user/items/{iid}/live-cover?v={int(lc_p.stat().st_mtime)}"
+        )
+    if lc_w:
+        card["live_cover_wide"] = ctx.signer.signed_image_url(
+            f"/api/user/items/{iid}/live-cover?variant=wide&v={int(lc_w.stat().st_mtime)}"
+        )
+    return card
 
 
 _SQLITE_IN_BATCH = 500

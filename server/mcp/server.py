@@ -324,9 +324,80 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "list_plugins",
+        "scope": "read",
+        "description": "List installed plugins with status, slot, actions, config_schema, and secret-masked config.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "configure_plugin",
+        "scope": "admin",
+        "description": "Enable/disable an installed plugin or update non-secret config fields (password/secret fields are rejected for security).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "plugin_id": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "config": {"type": "object"},
+            },
+            "required": ["plugin_id"],
+        },
+    },
+    {
+        "name": "invoke_plugin_action",
+        "scope": "admin",
+        "description": "Invoke a registered action on an enabled plugin and return its structured result.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "plugin_id": {"type": "string"},
+                "action_id": {"type": "string"},
+                "payload": {"type": "object", "default": {}},
+            },
+            "required": ["plugin_id", "action_id"],
+        },
+    },
 ]
 
 _TOOL_BY_NAME = {t["name"]: t for t in MCP_TOOLS}
+
+
+def is_mcp_plugin_write_enabled(ctx: Any) -> bool:
+    """Allow MCP plugin draft writing via env var OR explicit Admin UI toggle in user.db app_settings."""
+    if bool(getattr(getattr(ctx, "settings", None), "mcp_allow_plugin_write", False)):
+        return True
+    try:
+        with ctx.db.user_db() as uconn:
+            row = uconn.execute(
+                "SELECT value_json FROM app_settings WHERE key = 'mcp_allow_plugin_write'"
+            ).fetchone()
+            if row:
+                raw = str(row["value_json"] or "").strip().lower()
+                if raw in ("1", "true", "yes", "on"):
+                    return True
+                try:
+                    parsed = json.loads(raw)
+                    if parsed is True or (isinstance(parsed, dict) and parsed.get("enabled") is True):
+                        return True
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return False
+
+
+def set_mcp_plugin_write_enabled(ctx: Any, enabled: bool) -> bool:
+    from server.db.connection import utc_now_iso
+
+    val = json.dumps({"enabled": bool(enabled)})
+    with ctx.db.user_db() as uconn:
+        uconn.execute(
+            "INSERT INTO app_settings(key, value_json, updated_at) VALUES('mcp_allow_plugin_write', ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+            (val, utc_now_iso()),
+        )
+    return is_mcp_plugin_write_enabled(ctx)
 
 
 class AveraMCPServer:
@@ -538,6 +609,38 @@ class AveraMCPServer:
                     for p in self.ctx.plugins.list_plugins()
                 ],
             }
+
+        if name == "list_plugins":
+            return {"ok": True, "items": self.ctx.plugins.list_plugins()}
+
+        if name == "configure_plugin":
+            pid = str(args.get("plugin_id") or "").strip()
+            if not pid:
+                raise ValueError("缺少 plugin_id")
+            cfg_in = args.get("config") if isinstance(args.get("config"), dict) else None
+            if cfg_in:
+                # Reject password/secret fields over MCP to preserve write-only credential hygiene
+                existing = next((p for p in self.ctx.plugins.list_plugins() if p["plugin_id"] == pid), None)
+                props = ((existing or {}).get("config_schema") or {}).get("properties") or {}
+                for k, v in cfg_in.items():
+                    if str(v or "") and (
+                        (isinstance(props.get(k), dict) and props[k].get("format") == "password")
+                        or _SECRET_PROP_RE.search(str(k))
+                    ):
+                        raise PermissionError(
+                            f"安全规范拦截：敏感字段 {k!r} 禁止经 MCP 对话传递，请引导用户在 AVera 前端插件设置密码框自行填写。"
+                        )
+            enabled_arg = args.get("enabled") if isinstance(args.get("enabled"), bool) else None
+            return self.ctx.plugins.update_plugin(pid, enabled=enabled_arg, config=cfg_in)
+
+        if name == "invoke_plugin_action":
+            pid = str(args.get("plugin_id") or "").strip()
+            aid = str(args.get("action_id") or "").strip()
+            if not pid or not aid:
+                raise ValueError("缺少 plugin_id 或 action_id")
+            act_payload = dict(args.get("payload") or {}) if isinstance(args.get("payload"), dict) else {}
+            act_payload.setdefault("user_id", int(user_id))
+            return self.ctx.plugins.invoke_action(pid, aid, act_payload)
 
         if name == "query_catalog_advanced":
             q = str(args.get("query") or "").strip().lower()
@@ -789,12 +892,12 @@ class AveraMCPServer:
         return {
             "ok": True,
             "sdk_version": "avera.plugin.sdk.v1",
-            "plugin_write_enabled": bool(self.ctx.settings.mcp_allow_plugin_write),
+            "plugin_write_enabled": is_mcp_plugin_write_enabled(self.ctx),
             "valid_slots": list(VALID_SLOTS),
             "security_rules": [
                 "所有敏感凭据字段（Cookie / Token / API Key / Password）必须在 manifest.json 的 config_schema.properties 中显式声明 \"format\": \"password\"。",
                 "用户凭据只能由用户在 AVera 前端密码框自行填写，严禁经 AI 对话传递明文，严禁硬编码进 plugin.py。",
-                "MCP 写插件默认关闭，仅当服务端显式设置环境变量 AVERA_MCP_ALLOW_PLUGIN_WRITE=1 且完成 dry_run=true 预览确认后才可写入外部 plugins 目录。",
+                "MCP 写插件默认关闭，可在 AVera 管理台「系统 → 插件与 MCP」开启「允许 AI 通过 MCP 编写私有插件」，或设置环境变量 AVERA_MCP_ALLOW_PLUGIN_WRITE=1，并经 dry_run=true 预览确认后写入外部 plugins 目录。",
                 "严禁向主仓代码目录写入或使用路径穿越字符（..）。",
             ],
             "manifest_schema": {
@@ -848,9 +951,29 @@ class AveraMCPServer:
                     "description": "一键读取该影片已嗅探到的优选磁力/ED2K 资源列表。",
                 },
                 {
+                    "name": "api.get_config",
+                    "signature": "api.get_config(key: str | None = None, default: Any = None) -> Any",
+                    "description": "实时读取插件在 AVera 管理台保存的最新配置项（热修改后无需重启立即生效）。",
+                },
+                {
+                    "name": "api.fetch_rss_items",
+                    "signature": "api.fetch_rss_items(url: str, *, number_regex: str = '', channel: str = 'scraper_proxy', timeout: float = 20.0) -> list[dict]",
+                    "description": "抓取任意 RSS/Atom 源并自动提取标题、链接、番号与磁力/ED2K 链接。",
+                },
+                {
+                    "name": "api.query_catalog_status",
+                    "signature": "api.query_catalog_status(canonical_keys: list[str]) -> dict[str, dict]",
+                    "description": "批量查询番号的入库状态（exists / has_file / is_cracked / is_uncensored / version_tags）。",
+                },
+                {
                     "name": "api.register_content_type",
                     "signature": "api.register_content_type(spec: dict) -> dict",
                     "description": "注册自定义内容大类（如 asmr/cos_video），自动接入分类器、建库大类卡片选择器、片库筛选与智能分组；禁止覆盖内置 8 大类。",
+                },
+                {
+                    "name": "api.register_wash_filter",
+                    "signature": "api.register_wash_filter(fn: Callable[[list[dict]], set[str] | dict[str, str]]) -> None",
+                    "description": "注册洗版豁免过滤器，返回需要免于洗版清理的 canonical_key 集合或 {canonical_key: 理由} 映射。",
                 },
             ],
             "example_sources_and_actions_plugin": {
@@ -860,10 +983,11 @@ class AveraMCPServer:
         }
 
     def _write_plugin_draft(self, args: dict[str, Any]) -> dict[str, Any]:
-        if not self.ctx.settings.mcp_allow_plugin_write:
+        if not is_mcp_plugin_write_enabled(self.ctx):
             raise PermissionError(
-                "MCP 插件写入已由安全总闸默认关闭（AVERA_MCP_ALLOW_PLUGIN_WRITE 未开启）。"
-                "如需允许 AI 写入外部插件目录，请在服务端设置环境变量 AVERA_MCP_ALLOW_PLUGIN_WRITE=1 后重试。"
+                "MCP 插件写入已由安全总闸默认关闭。"
+                "如需允许 AI 写入外部插件目录，请在 AVera 管理台「系统 → 插件与 MCP」开启「允许 AI 通过 MCP 编写私有插件」，"
+                "或在服务端设置环境变量 AVERA_MCP_ALLOW_PLUGIN_WRITE=1 后重试。"
             )
         slug, target_dir = self._resolve_external_plugin_dir(str(args.get("plugin_id") or ""))
         manifest_raw = args.get("manifest")

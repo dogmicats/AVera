@@ -2348,6 +2348,10 @@ class DiscoveryDomainService:
                 return
             while not self._prewarm_stop.is_set():
                 try:
+                    # 优先预热首页/最新/高热本地影片的防砍头动态封面（绝不碰网盘）
+                    from server.media.live_portrait import prewarm_local_live_covers
+
+                    prewarm_local_live_covers(self.db, self.assets_dir, limit=24, include_wide_top=10)
                     # 先后台热身 gfriends 索引
                     self._gf_index(blocking=True)
                     queue = self._pick_prewarm_actor_ids(max_actors=80)

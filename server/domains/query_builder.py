@@ -1409,6 +1409,21 @@ class UnifiedQueryBuilder:
                 card["poster"] = self._pub_url(cov_ov[0], cache_v=cv_tag)
                 card["fanart"] = self._pub_url(cov_ov[1] or cov_ov[0], cache_v=cv_tag)
                 card["poster_is_custom"] = True
+            from server.media.live_portrait import get_live_cover_path
+
+            _assets_dir = self.db.db_dir.parent / "assets"
+            lc_p = get_live_cover_path(_assets_dir, iid, wide=False)
+            lc_w = get_live_cover_path(_assets_dir, iid, wide=True)
+            if lc_p:
+                card["live_cover"] = self._pub_url(
+                    f"/api/user/items/{iid}/live-cover",
+                    cache_v=str(int(lc_p.stat().st_mtime)),
+                )
+            if lc_w:
+                card["live_cover_wide"] = self._pub_url(
+                    f"/api/user/items/{iid}/live-cover?variant=wide",
+                    cache_v=str(int(lc_w.stat().st_mtime)),
+                )
             items_out.append(card)
 
         return {

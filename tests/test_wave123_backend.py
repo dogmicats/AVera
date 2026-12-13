@@ -2544,6 +2544,155 @@ def test_cloud_streaming_instant_ttfb_and_plugin_rss_catalog_helpers(client, tmp
     assert host.get_config()["feed_url"] == "http://example.local/rss.xml"
 
 
+def test_mcp_plugin_cocreation_full_loop_and_ui_contract(client):
+    admin = login(client, "admin")
+    # 1. Mint a real mcp:admin scoped token
+    tok_res = client.post(
+        "/api/v1/auth/tokens",
+        headers=admin,
+        json={"name": "mcp-cocreate-test", "scope": "mcp:admin"},
+    )
+    assert tok_res.status_code == 200
+    mcp_headers = {"Authorization": f"Bearer {tok_res.json()['token']}"}
+
+    def _mcp(tool_name: str, args: dict | None = None):
+        r = client.post(
+            "/mcp",
+            headers=mcp_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": args or {}},
+            },
+        )
+        assert r.status_code == 200
+        return r.json()
+
+    # 2. By default write_plugin_draft is blocked until Admin enables the toggle
+    s0 = client.get("/api/v1/mcp/settings", headers=admin).json()
+    assert s0["ok"] is True and s0["allow_plugin_write"] is False
+    blocked = _mcp("write_plugin_draft", {"plugin_id": "demo-mcp-plug", "manifest": {}, "plugin_py": "def setup(api): pass"})
+    assert "error" in blocked
+
+    # 3. Enable via Admin UI setting API
+    s1 = client.put("/api/v1/mcp/settings", headers=admin, json={"allow_plugin_write": True}).json()
+    assert s1["ok"] is True and s1["allow_plugin_write"] is True
+    info = client.get("/mcp/info").json()
+    assert info["plugin_write_enabled"] is True
+
+    manifest = {
+        "id": "demo-mcp-plug",
+        "name": "MCP Demo Plugin",
+        "version": "1.0.0",
+        "slot": "actions",
+        "description": "Created via MCP",
+        "entry": "plugin.py",
+        "config_schema": {
+            "type": "object",
+            "properties": {
+                "tag_prefix": {"type": "string", "title": "前缀", "default": "OK"},
+                "api_token": {"type": "string", "title": "令牌", "format": "password"},
+            },
+        },
+        "actions": [{"id": "ping", "label": "立即测试"}],
+    }
+    plugin_py = (
+        "def setup(api):\n"
+        "    def ping(payload):\n"
+        "        pref = api.get_config('tag_prefix', 'OK')\n"
+        "        return {'ok': True, 'summary': f'{pref}:pong', 'echo': payload.get('msg', '')}\n"
+        "    api.register_action('ping', ping)\n"
+    )
+
+    # Dry-run preview
+    dr = _mcp("write_plugin_draft", {"plugin_id": "demo-mcp-plug", "manifest": manifest, "plugin_py": plugin_py})
+    assert dr["result"]["structuredContent"]["dry_run"] is True
+
+    # Confirm write -> sandbox test -> reload -> list -> configure -> invoke
+    wr = _mcp(
+        "write_plugin_draft",
+        {"plugin_id": "demo-mcp-plug", "manifest": manifest, "plugin_py": plugin_py, "dry_run": False, "confirm": True},
+    )
+    assert wr["result"]["structuredContent"]["written"] is True
+
+    sb = _mcp("test_plugin_sandbox", {"plugin_id": "demo-mcp-plug", "action_id": "ping", "action_payload": {"msg": "hi"}})
+    assert sb["result"]["structuredContent"]["ok"] is True
+    assert sb["result"]["structuredContent"]["callback_output"]["summary"] == "OK:pong"
+
+    rl = _mcp("reload_plugins")
+    assert rl["result"]["structuredContent"]["ok"] is True
+
+    # Verify UI /api/v1/plugins exposes flattened top-level id, actions, config_schema.properties
+    ui_list = client.get("/api/v1/plugins", headers=admin).json()
+    plug = next((p for p in ui_list["items"] if p["id"] == "demo-mcp-plug"), None)
+    assert plug is not None
+    assert plug["actions"][0]["id"] == "ping"
+    assert "tag_prefix" in plug["config_schema"]["properties"]
+
+    # configure_plugin rejects secret/password fields over MCP, accepts non-secret fields
+    sec_rej = _mcp("configure_plugin", {"plugin_id": "demo-mcp-plug", "config": {"api_token": "plain-secret"}})
+    assert "error" in sec_rej
+    cfg_ok = _mcp("configure_plugin", {"plugin_id": "demo-mcp-plug", "config": {"tag_prefix": "LIVE"}})
+    assert cfg_ok["result"]["structuredContent"]["ok"] is True
+
+    # invoke_plugin_action returns structured output with updated config!
+    inv = _mcp("invoke_plugin_action", {"plugin_id": "demo-mcp-plug", "action_id": "ping", "payload": {"msg": "mcp"}})
+    assert inv["result"]["structuredContent"]["ok"] is True
+    assert inv["result"]["structuredContent"]["result"]["summary"] == "LIVE:pong"
+
+
+def test_living_cover_and_clip_cloud_guard_and_cache(client, tmp_path):
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    # Cloud-mounted item must fail closed (never touch ffmpeg / cloud disk)
+    cloud_root = tmp_path / "cloud_115"
+    cloud_root.mkdir()
+    cloud_vid = cloud_root / "CLD-001.mp4"
+    cloud_vid.write_bytes(b"\x00" * 1024)
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, read_only, config_json, created_at, updated_at) "
+            "VALUES('lib-cloud-test', '网盘测试', 'local', ?, 1, '{\"is_cloud_mount\": true}', '2026-12-13', '2026-12-13')",
+            (str(cloud_root),),
+        )
+        iid = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('CLD-001', 'CLD-001', 'Cloud Guard Check', 'jav', '2026-12-13', '2026-12-13')"
+        ).lastrowid)
+        cconn.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, is_online, is_strm, created_at, updated_at) "
+            "VALUES(?, 'lib-cloud-test', 'local', ?, 1, 0, '2026-12-13', '2026-12-13')",
+            (iid, str(cloud_vid)),
+        )
+
+    ens = client.post(f"/api/user/items/{iid}/live-cover/ensure", headers=admin, json={"variant": "poster"}).json()
+    assert ens["ok"] is False and ens["reason"] == "cloud_skip"
+
+    gif_res = client.post(f"/api/user/clips/{iid}/export-gif", headers=admin, json={"start_sec": 10, "duration_sec": 3})
+    assert gif_res.status_code == 400
+
+    # Pre-cached live cover files surface cleanly on item detail & browse cards and serve image/webp
+    from server.media.live_portrait import live_cover_dir
+
+    lc_dir = live_cover_dir(ctx.discovery.assets_dir)
+    lc_dir.mkdir(parents=True, exist_ok=True)
+    fake_webp = b"RIFF" + b"\x00" * 5000
+    (lc_dir / f"item_{iid}_v1.webp").write_bytes(fake_webp)
+    (lc_dir / f"item_{iid}_wide_v1.webp").write_bytes(fake_webp)
+
+    det = client.get(f"/api/user/item/{iid}", headers=admin).json()
+    assert "/live-cover" in det.get("live_cover", "")
+    assert "variant=wide" in det.get("live_cover_wide", "")
+
+    br = client.get("/api/user/browse", headers=admin, params={"q": "CLD-001"}).json()
+    assert br["items"] and "/live-cover" in br["items"][0].get("live_cover", "")
+
+    img_r = client.get(det["live_cover"])
+    assert img_r.status_code == 200 and img_r.headers["content-type"].startswith("image/webp")
+
+
+
 
 
 

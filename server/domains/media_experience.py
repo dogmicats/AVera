@@ -316,19 +316,28 @@ class MediaExperienceDomainService:
                 "SELECT file_id, ms, strong FROM frame_picks WHERE user_id = ? AND canonical_key = ? ORDER BY ms ASC",
                 (user_id, canonical_key),
             ).fetchall()
+        from server.media.live_portrait import get_live_highlight_path
+
         by_ms = {it["ms"]: it for it in items}
         for pk in picks:
             pms = int(pk["ms"])
             pfid = int(pk["file_id"]) or fid
+            lc_path = get_live_highlight_path(self.assets_dir, pfid, pms)
+            lc_url = self._pub_url(f"/api/user/highlights/live/{pfid}/{pms}.webp") if lc_path else ""
             if pms in by_ms:
                 by_ms[pms]["picked"] = True
+                if lc_url:
+                    by_ms[pms]["live_clip"] = lc_url
             else:
-                items.append({
+                entry = {
                     "t": round(pms / 1000.0, 1),
                     "ms": pms,
                     "url": self._pub_url(f"/api/user/highlights/pick/{pfid}/{pms}.jpg"),
                     "picked": True,
-                })
+                }
+                if lc_url:
+                    entry["live_clip"] = lc_url
+                items.append(entry)
         items.sort(key=lambda x: x["ms"])
         return {
             "ok": True,
@@ -349,9 +358,12 @@ class MediaExperienceDomainService:
         canonical_key: str,
         *,
         t_sec: float = 0.0,
+        duration_sec: float = 2.5,
         source_id: int = 0,
         user_id: int = 1,
     ) -> dict[str, Any]:
+        from server.media.live_portrait import generate_live_highlight_clip, resolve_local_item_video
+
         src = self._pick_source_for_item(canonical_key, source_id=source_id)
         if not src:
             return {"ok": False, "reason": "未找到可用片源"}
@@ -367,6 +379,19 @@ class MediaExperienceDomainService:
             sc = score_image_frame(dst)
             luma = sc["luma"]
             strong = 1 if (25.0 <= luma <= 240.0 and dst.stat().st_size >= 40000) else 0
+        live_clip_url = ""
+        resolved_local = resolve_local_item_video(self.db, int(src["cid"]), source_id=fid)
+        if resolved_local:
+            _sid, local_path, _ldur = resolved_local
+            lc_res = generate_live_highlight_clip(
+                local_path,
+                self.assets_dir,
+                fid,
+                ms,
+                duration_sec=max(1.5, min(5.0, float(duration_sec or 2.5))),
+            )
+            if lc_res.get("ok"):
+                live_clip_url = self._pub_url(f"/api/user/highlights/live/{fid}/{ms}.webp")
         url = f"/api/user/highlights/pick/{fid}/{ms}.jpg"
         now = utc_now_iso()
         with self.db.user_db() as uconn:
@@ -380,7 +405,7 @@ class MediaExperienceDomainService:
                     "INSERT OR IGNORE INTO still_likes(user_id, canonical_key, url, ratio, created_at) VALUES(?,?,?,0.0,?)",
                     (user_id, canonical_key, url, now),
                 )
-        return {
+        out = {
             "ok": True,
             "id": int(src["cid"]),
             "canonical_key": canonical_key,
@@ -392,6 +417,9 @@ class MediaExperienceDomainService:
             "still": bool(strong),
             "luma": luma,
         }
+        if live_clip_url:
+            out["live_clip"] = live_clip_url
+        return out
 
     def set_snap_still(self, canonical_key: str, ms: int, still: bool, *, user_id: int = 1) -> dict[str, Any]:
         strong = 1 if still is True else 0
@@ -421,6 +449,8 @@ class MediaExperienceDomainService:
         return {"ok": True, "still": bool(strong)}
 
     def delete_snap(self, canonical_key: str, ms: int, *, user_id: int = 1) -> dict[str, Any]:
+        from server.media.live_portrait import delete_live_highlight_clip
+
         with self.db.user_db() as uconn:
             rows = uconn.execute(
                 "SELECT file_id FROM frame_picks WHERE user_id = ? AND canonical_key = ? AND ms = ?",
@@ -431,11 +461,13 @@ class MediaExperienceDomainService:
                 (user_id, canonical_key, int(ms)),
             )
             for r in rows:
-                url = f"/api/user/highlights/pick/{int(r['file_id'])}/{int(ms)}.jpg"
+                fid = int(r["file_id"])
+                url = f"/api/user/highlights/pick/{fid}/{int(ms)}.jpg"
                 uconn.execute(
                     "DELETE FROM still_likes WHERE user_id = ? AND canonical_key = ? AND url = ?",
                     (user_id, canonical_key, url),
                 )
+                delete_live_highlight_clip(self.assets_dir, fid, int(ms))
         return {"ok": True}
 
     def list_picks(self, *, limit: int = 200, user_id: int = 1, sign_fn: Callable[[int], dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -459,24 +491,32 @@ class MediaExperienceDomainService:
                         tuple(chunk),
                     ):
                         meta[str(cr["canonical_key"])] = dict(cr)
+        from server.media.live_portrait import get_live_highlight_path
+
         items = []
         for r in rows:
             ck = str(r["canonical_key"])
             m = meta.get(ck) or {}
             iid = int(m.get("id") or 0)
-            items.append({
+            fid = int(r["file_id"])
+            pms = int(r["ms"])
+            lc_path = get_live_highlight_path(self.assets_dir, fid, pms)
+            entry: dict[str, Any] = {
                 "metadata_id": iid,
                 "canonical_key": ck,
-                "file_id": int(r["file_id"]),
-                "ms": int(r["ms"]),
-                "t": round(int(r["ms"]) / 1000.0, 1),
+                "file_id": fid,
+                "ms": pms,
+                "t": round(pms / 1000.0, 1),
                 "still": bool(r["strong"]),
                 "created_at": str(r["created_at"]),
-                "url": self._pub_url(f"/api/user/highlights/pick/{int(r['file_id'])}/{int(r['ms'])}.jpg"),
+                "url": self._pub_url(f"/api/user/highlights/pick/{fid}/{pms}.jpg"),
                 "number": str(m.get("number") or ck),
                 "title": str(m.get("title") or ""),
                 "poster": sign_fn(iid).get("thumb_md", "") if (sign_fn and iid and m.get("poster_path")) else "",
-            })
+            }
+            if lc_path:
+                entry["live_clip"] = self._pub_url(f"/api/user/highlights/live/{fid}/{pms}.webp")
+            items.append(entry)
         return {"items": items, "total": total}
 
     def get_preview_meta(self, canonical_key: str, *, source_id: int = 0) -> dict[str, Any]:

@@ -943,6 +943,257 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     ) -> dict[str, Any]:
         return ctx.discovery.delete_live_portrait(aid)
 
+    # --- Living Motion: Item Living Covers, Live Highlights & Player GIF/Clip 4-Way Capture ---
+
+    @router.get("/items/{item_id}/live-cover")
+    @router.head("/items/{item_id}/live-cover", include_in_schema=False)
+    def compat_item_live_cover(
+        item_id: int,
+        variant: str = Query(default="poster"),
+        _user: AuthPrincipal = Depends(require_user_or_cast),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        from server.media.live_portrait import get_live_cover_path
+
+        cid, _ck = resolve_ck_by_id(ctx, item_id)
+        is_wide = variant.strip().lower() == "wide"
+        p = get_live_cover_path(ctx.discovery.assets_dir, cid, wide=is_wide)
+        if not p and is_wide:
+            p = get_live_cover_path(ctx.discovery.assets_dir, cid, wide=False)
+        if not p:
+            raise HTTPException(status_code=404, detail="Live cover not found")
+        return FileResponse(
+            path=str(p),
+            media_type="image/webp",
+            headers={"Cache-Control": "private, max-age=604800"},
+        )
+
+    @router.post("/items/{item_id}/live-cover/ensure")
+    def compat_item_live_cover_ensure(
+        item_id: int,
+        payload: dict[str, Any] | None = None,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        from server.media.live_portrait import generate_item_live_cover, get_live_cover_path
+        from server.rbac import assert_item_allowed
+
+        cid, _ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, item_id=cid)
+        body = payload or {}
+        is_wide = str(body.get("variant") or "poster").strip().lower() == "wide"
+        regen = bool(body.get("regenerate"))
+        seed_offset = int(body.get("seed_offset") or 0)
+        res = generate_item_live_cover(
+            ctx.db,
+            ctx.discovery.assets_dir,
+            cid,
+            wide=is_wide,
+            regenerate=regen,
+            seed_offset=seed_offset,
+        )
+        if res.get("ok"):
+            p = get_live_cover_path(ctx.discovery.assets_dir, cid, wide=is_wide)
+            if p:
+                qs = f"variant=wide&v={int(p.stat().st_mtime)}" if is_wide else f"v={int(p.stat().st_mtime)}"
+                res["url"] = ctx.signer.signed_image_url(f"/api/user/items/{cid}/live-cover?{qs}")
+        return res
+
+    @router.delete("/items/{item_id}/live-cover")
+    def compat_item_live_cover_delete(
+        item_id: int,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        from server.media.live_portrait import delete_item_live_cover
+        from server.rbac import assert_item_allowed
+
+        cid, _ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, item_id=cid)
+        return {"ok": True, "deleted": delete_item_live_cover(ctx.discovery.assets_dir, cid)}
+
+    @router.get("/highlights/live/{fid}/{ms}.webp")
+    @router.head("/highlights/live/{fid}/{ms}.webp", include_in_schema=False)
+    def compat_highlight_live_clip(
+        fid: int,
+        ms: int,
+        _user: AuthPrincipal = Depends(require_user_or_cast),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        from server.media.live_portrait import get_live_highlight_path
+
+        p = get_live_highlight_path(ctx.discovery.assets_dir, fid, ms)
+        if not p:
+            raise HTTPException(status_code=404, detail="Live highlight clip not found")
+        return FileResponse(
+            path=str(p),
+            media_type="image/webp",
+            headers={"Cache-Control": "private, max-age=604800"},
+        )
+
+    @router.post("/clips/{item_id}/export-gif")
+    def compat_clip_export_gif(
+        item_id: int,
+        payload: dict[str, Any] | None = None,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        from server.media.live_portrait import resolve_local_item_video
+        from server.media.streaming import export_gif_clip
+        from server.rbac import assert_item_allowed
+
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, item_id=cid)
+        body = payload or {}
+        source_id = int(body.get("source_id") or 0)
+        resolved = resolve_local_item_video(ctx.db, cid, source_id=source_id)
+        if not resolved:
+            raise HTTPException(
+                status_code=400,
+                detail="仅支持本地在线影片导出高清 GIF（网盘片源已自动拦截防风控）。",
+            )
+        _sid, local_path, _dur = resolved
+        start_sec = max(0.0, float(body.get("start_sec") or 0.0))
+        duration_sec = max(2, min(8, int(body.get("duration_sec") or 3)))
+        height = max(360, min(720, int(body.get("height") or 720)))
+        gifs_dir = ctx.discovery.assets_dir / "gifs"
+        try:
+            res = export_gif_clip(
+                local_path,
+                gifs_dir,
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+                height=height,
+                fps=14,
+                max_cached_gifs=50,
+                tag=ck,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        fname = str(res["filename"])
+        preview_url = ctx.signer.signed_image_url(f"/api/user/clips/gif/{fname}")
+        download_url = ctx.signer.signed_image_url(f"/api/user/clips/gif/{fname}?download=1")
+        return {
+            **res,
+            "url": preview_url,
+            "download_url": download_url,
+        }
+
+    @router.get("/clips/gif/{filename}")
+    def compat_clip_serve_gif(
+        filename: str,
+        download: int = Query(default=0),
+        _user: AuthPrincipal = Depends(require_user_or_cast),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        safe = Path(filename).name
+        if not safe.startswith("gif_") or not safe.endswith(".gif") or "/" in filename or "\\" in filename:
+            raise HTTPException(status_code=400, detail="非法 GIF 文件名")
+        target = (ctx.discovery.assets_dir / "gifs" / safe).resolve()
+        root = (ctx.discovery.assets_dir / "gifs").resolve()
+        if root not in target.parents or not target.is_file():
+            raise HTTPException(status_code=404, detail="GIF 文件不存在或已过期")
+        headers = {"Cache-Control": "private, max-age=3600"}
+        if download:
+            headers["Content-Disposition"] = f'attachment; filename="{safe}"'
+        return FileResponse(path=str(target), media_type="image/gif", headers=headers)
+
+    @router.post("/clips/{item_id}/apply")
+    def compat_clip_apply(
+        item_id: int,
+        payload: dict[str, Any] | None = None,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        from server.media.live_portrait import (
+            generate_actor_live_portrait_at,
+            generate_item_live_cover,
+            get_live_cover_path,
+            get_live_portrait_path,
+        )
+        from server.rbac import assert_item_allowed
+
+        cid, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, item_id=cid)
+        body = payload or {}
+        target = str(body.get("target") or "").strip().lower()
+        start_sec = max(0.0, float(body.get("start_sec") or 0.0))
+        duration_sec = max(2.0, min(6.0, float(body.get("duration_sec") or 3.0)))
+        source_id = int(body.get("source_id") or 0)
+
+        if target == "item_cover":
+            res = generate_item_live_cover(
+                ctx.db,
+                ctx.discovery.assets_dir,
+                cid,
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+                both=True,
+                source_id=source_id,
+            )
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=str(res.get("error") or "生成动态封面失败"))
+            p = get_live_cover_path(ctx.discovery.assets_dir, cid, wide=False)
+            pw = get_live_cover_path(ctx.discovery.assets_dir, cid, wide=True)
+            v_p = int(p.stat().st_mtime) if p else 1
+            v_w = int(pw.stat().st_mtime) if pw else 1
+            return {
+                "ok": True,
+                "target": "item_cover",
+                "item_id": cid,
+                "url": ctx.signer.signed_image_url(f"/api/user/items/{cid}/live-cover?v={v_p}"),
+                "wide_url": ctx.signer.signed_image_url(
+                    f"/api/user/items/{cid}/live-cover?variant=wide&v={v_w}"
+                ),
+            }
+
+        if target == "actor_portrait":
+            actor_id = int(body.get("actor_id") or 0)
+            if actor_id <= 0:
+                with ctx.db.catalog_db() as cconn:
+                    arow = cconn.execute(
+                        "SELECT a.id FROM item_actors ia JOIN actors a ON a.id=ia.actor_id "
+                        "WHERE ia.item_id=? ORDER BY (lower(coalesce(a.gender,''))!='male') DESC, ia.ord ASC LIMIT 1",
+                        (cid,),
+                    ).fetchone()
+                    if arow:
+                        actor_id = int(arow["id"])
+            if actor_id <= 0:
+                raise HTTPException(status_code=400, detail="本片暂无关联演员，请先刮削或指定演员。")
+            res = generate_actor_live_portrait_at(
+                ctx.db,
+                ctx.discovery.assets_dir,
+                cid,
+                actor_id,
+                start_sec=start_sec,
+                duration_sec=min(3.5, duration_sec),
+                source_id=source_id,
+            )
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=str(res.get("error") or "设为演员动态肖像失败"))
+            lp = get_live_portrait_path(ctx.discovery.assets_dir, actor_id)
+            v_lp = int(lp.stat().st_mtime) if lp else 1
+            return {
+                "ok": True,
+                "target": "actor_portrait",
+                "actor_id": actor_id,
+                "url": ctx.signer.signed_image_url(f"/api/user/actors/{actor_id}/live-portrait?v={v_lp}"),
+            }
+
+        if target == "highlight":
+            res = ctx.media_exp.snap_highlight(
+                ck,
+                t_sec=start_sec,
+                duration_sec=duration_sec,
+                source_id=source_id,
+                user_id=principal.user_id,
+            )
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=str(res.get("reason") or "存入高光片段墙失败"))
+            return {"ok": True, "target": "highlight", **res}
+
+        raise HTTPException(status_code=400, detail=f"未知目标类型：{target}")
+
     @router.get("/cast/find")
     def compat_cast_find(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         qp = dict(request.query_params)

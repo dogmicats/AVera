@@ -20,6 +20,7 @@ import { transport } from '@/adapters/transport';
 import {
   buildFacetCoverGif,
   deleteCoverAny,
+  ensureItemLiveCover,
   fetchHome,
   fetchPlotTags,
   uploadCoverAny,
@@ -68,6 +69,25 @@ export const HomePage: React.FC = () => {
   const [libCoverMenuId, setLibCoverMenuId] = useState<number | null>(null);
   const [libCoverBusy, setLibCoverBusy] = useState<number | null>(null);
   const [heroRatios, setHeroRatios] = useState<Record<string, number>>({});
+  const [heroLiveUrls, setHeroLiveUrls] = useState<Record<number, string>>({});
+  const [heroLiveEnabled, setHeroLiveEnabledState] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('avera_hero_live_motion');
+      if (saved === '0') return false;
+      if (saved === '1') return true;
+      return !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch {
+      return true;
+    }
+  });
+  const setHeroLiveEnabled = (next: boolean) => {
+    setHeroLiveEnabledState(next);
+    try {
+      localStorage.setItem('avera_hero_live_motion', next ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  };
   const coverFileRef = useRef<HTMLInputElement | null>(null);
   const uploadTargetKeyRef = useRef<string>('');
   const [catalogMode, setCatalogModeState] = useState<'modern' | 'classic'>(() => {
@@ -113,8 +133,32 @@ export const HomePage: React.FC = () => {
   const activeHero = heroes[heroIdx % Math.max(1, heroes.length)];
 
   const artwork = transport.resolveMediaUrl(activeHero?.fanart || activeHero?.poster);
+  const heroServerLive = activeHero?.live_cover_wide || activeHero?.live_cover || '';
+  const heroLiveSrc = activeHero
+    ? heroLiveUrls[activeHero.id] || (heroServerLive ? transport.resolveMediaUrl(heroServerLive) : '')
+    : '';
+  const showHeroLive = Boolean(heroLiveEnabled && heroLiveSrc);
   const artworkRatio = artwork ? heroRatios[artwork] : undefined;
-  const heroIsPortrait = typeof artworkRatio === 'number' && artworkRatio < 1.25;
+  const heroIsPortrait = !showHeroLive && typeof artworkRatio === 'number' && artworkRatio < 1.25;
+
+  useEffect(() => {
+    if (!heroLiveEnabled || !activeHero?.id || heroLiveSrc || transport.isDemoMode()) return;
+    let cancelled = false;
+    const tid = window.setTimeout(async () => {
+      try {
+        const res = await ensureItemLiveCover(activeHero.id, 'wide');
+        if (!cancelled && res.ok && res.url) {
+          setHeroLiveUrls((prev) => ({ ...prev, [activeHero.id]: transport.resolveMediaUrl(res.url!) }));
+        }
+      } catch {
+        // ignore cloud/unavailable hero
+      }
+    }, 600);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(tid);
+    };
+  }, [activeHero?.id, heroLiveEnabled, heroLiveSrc]);
   const handleHeroImgLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
     const { naturalWidth, naturalHeight } = e.currentTarget;
     if (!artwork || !naturalWidth || !naturalHeight) return;
@@ -215,10 +259,10 @@ export const HomePage: React.FC = () => {
         ) : (
           <div className="hidden md:block absolute inset-y-0 right-0 w-[82%] overflow-hidden pointer-events-none">
             <img
-              key={`${activeHero.id}-land`}
-              src={artwork}
+              key={`${activeHero.id}-${showHeroLive ? 'live' : 'land'}`}
+              src={showHeroLive ? heroLiveSrc : artwork}
               alt={activeHero.title || activeHero.number || ''}
-              onLoad={handleHeroImgLoad}
+              onLoad={showHeroLive ? undefined : handleHeroImgLoad}
               onClick={() => navigate(`/item/${activeHero.id}`)}
               className="pointer-events-auto cursor-pointer w-full h-full object-cover object-[50%_20%] group-hover/hero:scale-[1.03] transition-transform duration-700"
               style={{
@@ -246,6 +290,17 @@ export const HomePage: React.FC = () => {
           />
         </div>
         <div className="absolute top-4 right-4 z-20 flex items-center gap-2">
+          {heroLiveSrc ? (
+            <GlassCapsule
+              size="sm"
+              active={heroLiveEnabled}
+              onClick={() => setHeroLiveEnabled(!heroLiveEnabled)}
+              title={heroLiveEnabled ? '切换为静态横幅' : '开启横幅动态画幅'}
+              className="!bg-black/45 backdrop-blur-md"
+            >
+              {heroLiveEnabled ? '动态' : '静态'}
+            </GlassCapsule>
+          ) : null}
           <div className="relative">
             <GlassCapsule
               size="sm"

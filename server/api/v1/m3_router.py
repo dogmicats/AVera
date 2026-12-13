@@ -1237,6 +1237,36 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         return ctx.plugins.reload_all()
 
+    @router.get("/mcp/settings")
+    def mcp_settings_get(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        from server.mcp.server import is_mcp_plugin_write_enabled
+
+        return {
+            "ok": True,
+            "allow_plugin_write": is_mcp_plugin_write_enabled(ctx),
+            "env_locked": bool(ctx.settings.mcp_allow_plugin_write),
+        }
+
+    @router.put("/mcp/settings")
+    async def mcp_settings_put(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        from server.mcp.server import set_mcp_plugin_write_enabled
+
+        body = await request.json()
+        allow = bool((body or {}).get("allow_plugin_write", False))
+        effective = set_mcp_plugin_write_enabled(ctx, allow)
+        return {
+            "ok": True,
+            "allow_plugin_write": effective,
+            "env_locked": bool(ctx.settings.mcp_allow_plugin_write),
+        }
+
     @router.put("/plugins/{plugin_id}")
     def plugins_update(
         plugin_id: str,

@@ -222,20 +222,24 @@ class PluginManager:
             if callable(fn):
                 self._wash_filters.append((plugin_id, fn))
 
-        def get_config() -> dict[str, Any]:
+        def get_config(key: str | None = None, default: Any = None) -> Any:
             """Read the latest persisted plugin config_json from user.db without requiring reload."""
+            cfg_dict = dict(config)
             with self.db.user_db() as uconn:
                 r = uconn.execute(
                     "SELECT config_json FROM plugin_registry WHERE plugin_id = ?",
                     (plugin_id,),
                 ).fetchone()
-            if not r:
-                return dict(config)
-            try:
-                loaded = json.loads(r["config_json"] or "{}")
-                return loaded if isinstance(loaded, dict) else dict(config)
-            except Exception:
-                return dict(config)
+            if r:
+                try:
+                    loaded = json.loads(r["config_json"] or "{}")
+                    if isinstance(loaded, dict):
+                        cfg_dict = loaded
+                except Exception:
+                    pass
+            if key is None:
+                return cfg_dict
+            return cfg_dict.get(key, default)
 
         def fetch_rss_items(
             url: str,
@@ -587,17 +591,23 @@ class PluginManager:
                 return []
             return self.sniffer.list_resources(canonical_key, limit=limit)
 
+        sb_cfg = dict(config_override or {})
+        host_proto = self._host_api(pid, sb_cfg)
         sb_api = SimpleNamespace(
             plugin_id=pid,
-            config=dict(config_override or {}),
+            config=sb_cfg,
             db=self.db,
             now_iso=utc_now_iso,
+            get_config=lambda key=None, default=None: (dict(sb_cfg) if key is None else sb_cfg.get(key, default)),
+            fetch_rss_items=host_proto.fetch_rss_items,
+            query_catalog_status=host_proto.query_catalog_status,
             register_action=_sb_register_action,
             on_event=_sb_on_event,
             ingest_pool=_sb_ingest_pool,
             register_schedule=_sb_register_schedule,
             get_http_client=lambda channel="scraper_proxy", **kw: self._make_http_client(channel=channel, **kw),
             get_resources=_sb_get_resources,
+            register_content_type=lambda spec: {"ok": True, "sandbox": True, "spec": spec},
             register_wash_filter=lambda _fn: None,
         )
 
@@ -650,18 +660,37 @@ class PluginManager:
         finally:
             sys.modules.pop(mod_name, None)
 
+    @staticmethod
+    def _normalize_config_schema(raw: Any) -> dict[str, Any]:
+        """Accept both JSON Schema `{properties: {...}}` and shorthand flat `{field: {...}}` dicts."""
+        if not isinstance(raw, dict) or not raw:
+            return {"type": "object", "properties": {}}
+        props = raw.get("properties")
+        if isinstance(props, dict):
+            return raw
+        flat_props = {k: v for k, v in raw.items() if isinstance(v, dict)}
+        if flat_props:
+            return {"type": "object", "properties": flat_props}
+        return {"type": "object", "properties": {}}
+
     def list_plugins(self) -> list[dict[str, Any]]:
         with self.db.user_db() as uconn:
             rows = uconn.execute(
                 "SELECT * FROM plugin_registry ORDER BY slot ASC, plugin_id ASC"
             ).fetchall()
+        sched_by_pid: dict[str, list[dict[str, Any]]] = {}
+        for sc in self.list_schedules():
+            sched_by_pid.setdefault(str(sc.get("plugin_id") or ""), []).append(sc)
         out = []
         for r in rows:
             d = dict(r)
+            pid = str(d["plugin_id"])
+            d["id"] = pid
             d["enabled"] = bool(d["enabled"])
             manifest = json.loads(d.pop("manifest_json", "{}") or "{}")
             cfg = json.loads(d.pop("config_json", "{}") or "{}")
-            props = (manifest.get("config_schema") or {}).get("properties") or {}
+            norm_schema = self._normalize_config_schema(manifest.get("config_schema"))
+            props = norm_schema.get("properties") or {}
             safe_cfg: dict[str, Any] = {}
             for k, v in cfg.items():
                 if isinstance(props.get(k), dict) and props[k].get("format") == "password" and str(v):
@@ -669,6 +698,12 @@ class PluginManager:
                     safe_cfg[f"_has_{k}"] = True
                 else:
                     safe_cfg[k] = v
+            d["description"] = str(manifest.get("description") or "")
+            d["author"] = str(manifest.get("author") or "")
+            d["actions"] = list(manifest.get("actions") or [])
+            d["hooks"] = list(manifest.get("hooks") or [])
+            d["config_schema"] = norm_schema
+            d["schedules"] = sched_by_pid.get(pid, [])
             d["manifest"] = manifest
             d["config"] = safe_cfg
             out.append(d)
@@ -694,7 +729,7 @@ class PluginManager:
                 ).fetchone()
             merged_cfg = json.loads(ex["config_json"] or "{}") if ex else {}
             manifest = json.loads(ex["manifest_json"] or "{}") if ex else {}
-            props = (manifest.get("config_schema") or {}).get("properties") or {}
+            props = self._normalize_config_schema(manifest.get("config_schema")).get("properties") or {}
             for k, v in config.items():
                 if k.startswith("_has_"):
                     continue

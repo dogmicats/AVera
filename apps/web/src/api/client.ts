@@ -1037,6 +1037,46 @@ export async function deleteActorLivePortrait(id: number) {
   );
 }
 
+export async function ensureItemLiveCover(
+  id: number,
+  variant: 'poster' | 'wide' = 'poster',
+  regenerate = false,
+): Promise<{ ok: boolean; url?: string; cached?: boolean; reason?: string; busy?: boolean; error?: string }> {
+  if (demo()) return { ok: false, reason: 'demo' };
+  return transport.request(
+    `/api/user/items/${id}/live-cover/ensure`,
+    { method: 'POST', body: JSON.stringify({ variant, regenerate }), timeoutMs: 35000 },
+  );
+}
+
+export async function exportClipGif(
+  id: number,
+  opts: { start_sec: number; duration_sec: number; height?: number; source_id?: number },
+): Promise<{ ok: boolean; filename: string; url: string; download_url: string; size_bytes: number; duration_sec: number }> {
+  if (demo()) throw new Error('离线预览模式不支持导出 GIF');
+  return transport.request(
+    `/api/user/clips/${id}/export-gif`,
+    { method: 'POST', body: JSON.stringify(opts), timeoutMs: 75000 },
+  );
+}
+
+export async function applyClipAction(
+  id: number,
+  opts: {
+    target: 'item_cover' | 'actor_portrait' | 'highlight';
+    start_sec: number;
+    duration_sec?: number;
+    actor_id?: number;
+    source_id?: number;
+  },
+): Promise<{ ok: boolean; target: string; url?: string; wide_url?: string; live_clip?: string; actor_id?: number }> {
+  if (demo()) throw new Error('离线预览模式不支持该操作');
+  return transport.request(
+    `/api/user/clips/${id}/apply`,
+    { method: 'POST', body: JSON.stringify(opts), timeoutMs: 45000 },
+  );
+}
+
 export interface GalleryPhoto {
   url: string;
   raw_url?: string;

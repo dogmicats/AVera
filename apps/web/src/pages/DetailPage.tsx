@@ -53,6 +53,7 @@ import {
   uploadCustomCover,
 } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
+import { copyToClipboard } from '@/utils/clipboard';
 import {
   clearMetaOverride,
   compareSubtitleScores,
@@ -1266,13 +1267,29 @@ export const DetailPage: React.FC = () => {
                       <img
                         src={transport.resolveMediaUrl(h.url)}
                         alt={formatTime(h.t)}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                        className={[
+                          'w-full h-full object-cover group-hover:scale-105 transition-transform',
+                          h.live_clip ? 'group-hover:opacity-0 transition-opacity duration-200' : '',
+                        ].join(' ')}
                       />
+                      {h.live_clip ? (
+                        <img
+                          src={transport.resolveMediaUrl(h.live_clip)}
+                          alt=""
+                          loading="lazy"
+                          className="absolute inset-0 w-full h-full object-cover opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-none"
+                        />
+                      ) : null}
                       {h.picked ? (
-                        <div className="absolute top-1.5 left-1.5 flex items-center gap-1">
+                        <div className="absolute top-1.5 left-1.5 flex items-center gap-1 z-10">
                           <span className="px-1.5 py-0.5 rounded bg-[var(--accent)]/85 text-[10px] font-semibold text-white">
                             我选的
                           </span>
+                          {h.live_clip ? (
+                            <span className="px-1.5 py-0.5 rounded bg-black/65 border border-white/15 text-[9px] font-semibold text-white/90">
+                              LIVE
+                            </span>
+                          ) : null}
                           <button
                             type="button"
                             title="删除自截帧"
@@ -1292,7 +1309,7 @@ export const DetailPage: React.FC = () => {
                           </button>
                         </div>
                       ) : null}
-                      <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-bold text-[var(--ink)] tabular-nums">
+                      <span className="absolute bottom-1.5 right-1.5 z-10 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-bold text-[var(--ink)] tabular-nums">
                         {formatTime(h.t)}
                       </span>
                     </div>
@@ -1359,12 +1376,8 @@ export const DetailPage: React.FC = () => {
                     <div className="flex items-center gap-1.5">
                       {copyPath && (
                         <GlassCapsule size="sm" onClick={async () => {
-                          try {
-                            await navigator.clipboard.writeText(copyPath);
-                            pushToast('路径已复制', 'accent');
-                          } catch {
-                            pushToast('请手动选择上方路径复制', 'info');
-                          }
+                          const ok = await copyToClipboard(copyPath);
+                          pushToast(ok ? '路径已复制' : '请手动选择上方路径复制', ok ? 'accent' : 'info');
                         }}>
                           <Copy className="w-3 h-3" /> 复制路径
                         </GlassCapsule>
@@ -1585,8 +1598,8 @@ export const DetailPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={async () => {
-                      await navigator.clipboard.writeText(castModal.cover_url).catch(() => {});
-                      pushToast('封面直链已复制', 'accent');
+                      const ok = await copyToClipboard(castModal.cover_url);
+                      pushToast(ok ? '封面直链已复制' : '请手动选中复制', ok ? 'accent' : 'info');
                     }}
                     className="shrink-0 text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
                   >
@@ -1600,8 +1613,8 @@ export const DetailPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={async () => {
-                      await navigator.clipboard.writeText(castModal.subtitles_url).catch(() => {});
-                      pushToast('字幕直链已复制', 'accent');
+                      const ok = await copyToClipboard(castModal.subtitles_url);
+                      pushToast(ok ? '字幕直链已复制' : '请手动选中复制', ok ? 'accent' : 'info');
                     }}
                     className="shrink-0 text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
                   >
@@ -1619,12 +1632,8 @@ export const DetailPage: React.FC = () => {
                 <PrimaryCta
                   size="sm"
                   onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(castModal.url);
-                      pushToast('投屏直链已复制到剪贴板', 'accent');
-                    } catch {
-                      pushToast('请手动选中上方链接复制', 'info');
-                    }
+                    const ok = await copyToClipboard(castModal.url);
+                    pushToast(ok ? '投屏直链已复制到剪贴板' : '请手动选中上方链接复制', ok ? 'accent' : 'info');
                   }}
                 >
                   <Copy className="w-3.5 h-3.5" /> 复制直链

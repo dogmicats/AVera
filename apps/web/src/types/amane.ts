@@ -30,6 +30,8 @@ export interface MediaItem {
   score?: number;
   poster?: string;
   fanart?: string;
+  live_cover?: string;
+  live_cover_wide?: string;
   updated_at?: string;
   position?: number;
   duration?: number;
@@ -545,6 +547,7 @@ export interface HighlightItem {
   t: number;
   ms: number;
   url: string;
+  live_clip?: string;
   picked?: boolean;
   metadata_id?: number;
   number?: string;

@@ -43,6 +43,7 @@ import {
 } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
+import { copyToClipboard } from '@/utils/clipboard';
 import {
   AmbientBackdrop,
   EmptyGlassState,
@@ -433,10 +434,10 @@ export const RadarPage: React.FC = () => {
   };
 
   const copy = async (value: string, message = `已复制 ${value}`) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    const ok = await copyToClipboard(value);
+    if (ok) {
       pushToast(message, 'accent');
-    } catch {
+    } else {
       window.prompt('浏览器未允许自动复制，请手动复制', value);
     }
   };

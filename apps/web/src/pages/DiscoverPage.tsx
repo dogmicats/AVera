@@ -1332,14 +1332,30 @@ export const DiscoverPage: React.FC = () => {
                       <img
                         src={transport.resolveMediaUrl(p.url)}
                         alt={p.number || ''}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                        className={[
+                          'w-full h-full object-cover group-hover:scale-105 transition-transform duration-500',
+                          p.live_clip ? 'group-hover:opacity-0 transition-opacity duration-200' : '',
+                        ].join(' ')}
                       />
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
-                      <span className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-bold tabular-nums inline-flex items-center gap-1">
+                      {p.live_clip ? (
+                        <img
+                          src={transport.resolveMediaUrl(p.live_clip)}
+                          alt=""
+                          loading="lazy"
+                          className="absolute inset-0 w-full h-full object-cover opacity-0 group-hover:opacity-100 transition-opacity duration-200 pointer-events-none"
+                        />
+                      ) : null}
+                      {p.live_clip ? (
+                        <span className="absolute top-2 left-2 z-10 px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-sm border border-white/15 text-[9px] font-semibold tracking-wider text-white/90 group-hover:opacity-0 transition-opacity">
+                          LIVE
+                        </span>
+                      ) : null}
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent pointer-events-none" />
+                      <span className="absolute bottom-2.5 left-2.5 z-10 px-2 py-0.5 rounded bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-bold tabular-nums inline-flex items-center gap-1">
                         <Play className="w-3 h-3 fill-current" /> {formatMs(p.ms)}
                       </span>
                       {p.number ? (
-                        <span className="absolute bottom-2.5 right-2.5 text-xs font-bold text-white pill-shadow-text">
+                        <span className="absolute bottom-2.5 right-2.5 z-10 text-xs font-bold text-white pill-shadow-text">
                           {p.number}
                         </span>
                       ) : null}

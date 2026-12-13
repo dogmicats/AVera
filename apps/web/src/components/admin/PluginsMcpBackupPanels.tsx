@@ -26,6 +26,7 @@ import {
   fetchBackupList,
   fetchBackupRollbackInfo,
   fetchMcpInfo,
+  fetchMcpSettings,
   fetchPlugins,
   fetchTranslatePlan,
   fetchUpdateManifest,
@@ -45,6 +46,7 @@ import {
   type V1LlmProfileItem,
   toggleV1LlmPause,
   triggerHotBackup,
+  updateMcpSettings,
   updatePluginConfig,
   type PluginDescriptor,
 } from '@/api/averaV1';
@@ -52,6 +54,7 @@ import { cleanStorageBlock, fetchStorageReport } from '@/api/client';
 import { useApp } from '@/state/appStore';
 import { detectLlmPresetId, mergeLlmPresets } from '@/design/llmPresets';
 import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
+import { copyToClipboard } from '@/utils/clipboard';
 
 /* =========================================================================
  * 插件市场（按 config_schema 自动渲染设置表单）+ 原生 MCP + 设备会话与作用域令牌
@@ -59,16 +62,46 @@ import { GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKi
 export const PluginsAndMcpPanel: React.FC = () => {
   const { pushToast } = useApp();
   const { data: pluginsRes, refetch: refetchPlugins } = useQuery({ queryKey: ['v1-plugins'], queryFn: fetchPlugins });
-  const { data: mcpInfo } = useQuery({ queryKey: ['v1-mcp-info'], queryFn: fetchMcpInfo });
+  const { data: mcpInfo, refetch: refetchMcpInfo } = useQuery({ queryKey: ['v1-mcp-info'], queryFn: fetchMcpInfo });
+  const { data: mcpSettings, refetch: refetchMcpSettings } = useQuery({ queryKey: ['v1-mcp-settings'], queryFn: fetchMcpSettings });
   const { data: sessions = [], refetch: refetchSessions } = useQuery({ queryKey: ['v1-sessions'], queryFn: fetchAuthSessions });
 
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
   const [expandedPluginId, setExpandedPluginId] = useState('');
+  const [runningActionKey, setRunningActionKey] = useState('');
+  const [actionResults, setActionResults] = useState<Record<string, { label: string; data: Record<string, unknown> }>>({});
+  const [pickedNums, setPickedNums] = useState<Record<string, string[]>>({});
   const [tokName, setTokName] = useState('Tampermonkey 伴侣');
-  const [tokScope, setTokScope] = useState<'userscript' | 'mcp:read' | 'mcp:curate' | 'mcp:admin'>('userscript');
+  const [tokScope, setTokScope] = useState<'userscript' | 'mcp:read' | 'mcp:curate' | 'mcp:admin'>('mcp:admin');
   const [mintedToken, setMintedToken] = useState('');
+  const [tokenCopied, setTokenCopied] = useState(false);
 
-  const plugins = Array.isArray(pluginsRes?.items) ? pluginsRes.items : [];
+  const plugins = useMemo(() => {
+    const raw = Array.isArray(pluginsRes?.items) ? pluginsRes.items : [];
+    return raw.map((item) => {
+      const m = (item.manifest || {}) as Record<string, unknown>;
+      const pid = String(item.id || item.plugin_id || m.id || '');
+      const actions = Array.isArray(item.actions)
+        ? item.actions
+        : Array.isArray(m.actions)
+          ? (m.actions as PluginDescriptor['actions'])
+          : [];
+      const rawSchema = (item.config_schema || m.config_schema || {}) as Record<string, unknown>;
+      const props = (rawSchema.properties && typeof rawSchema.properties === 'object'
+        ? rawSchema.properties
+        : Object.fromEntries(
+            Object.entries(rawSchema).filter(([, v]) => v && typeof v === 'object' && !Array.isArray(v)),
+          )) as NonNullable<PluginDescriptor['config_schema']>['properties'];
+      return {
+        ...item,
+        id: pid,
+        description: item.description || String(m.description || ''),
+        error: item.error || item.last_error || '',
+        actions,
+        config_schema: { type: 'object', properties: props || {} },
+      };
+    });
+  }, [pluginsRes]);
 
   const getDraft = (p: PluginDescriptor) => drafts[p.id] ?? p.config ?? {};
   const patchDraft = (pid: string, key: string, val: unknown, base: Record<string, unknown>) => {
@@ -78,14 +111,44 @@ export const PluginsAndMcpPanel: React.FC = () => {
     }));
   };
 
+  const togglePickedNum = (pid: string, num: string) => {
+    setPickedNums((prev) => {
+      const cur = new Set(prev[pid] ?? []);
+      if (cur.has(num)) cur.delete(num);
+      else cur.add(num);
+      return { ...prev, [pid]: Array.from(cur) };
+    });
+  };
+
+  const executePluginAction = async (
+    pid: string,
+    actionId: string,
+    label: string,
+    payload: Record<string, unknown> = {},
+  ) => {
+    const key = `${pid}:${actionId}`;
+    setRunningActionKey(key);
+    try {
+      const r = await runPluginAction(pid, actionId, payload);
+      const inner = (r.result && typeof r.result === 'object' ? r.result : r) as Record<string, unknown>;
+      setActionResults((prev) => ({ ...prev, [pid]: { label, data: inner } }));
+      const msg = String(inner.summary || inner.message || r.message || r.summary || (r.ok === false ? r.error : '执行完成'));
+      pushToast(`${label}：${msg}`, r.ok === false || inner.ok === false ? 'danger' : 'accent');
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '动作执行失败', 'danger');
+    } finally {
+      setRunningActionKey('');
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* 六槽位插件市场（Schema 驱动自动表单） */}
       <div className="glass-card p-6 space-y-4">
         <SectionHeader
-          title="六槽位插件生态（Schema 自动渲染表单）"
-          badge={`${plugins.length} 款已加载`}
-          subtitle="放入外部 /plugins 目录热重载即生效，客户端按 config_schema 自动长出配置项与动作按钮"
+          title="插件与扩展"
+          badge={`${plugins.length} 款`}
+          subtitle="放入外部 /plugins 目录或交由 AI 经 MCP 编写热重载生效，卡片自动展示配置项与动作按钮"
           action={
             <GlassCapsule
               size="sm"
@@ -104,16 +167,32 @@ export const PluginsAndMcpPanel: React.FC = () => {
           {plugins.map((p) => {
             const props = p.config_schema?.properties ?? {};
             const cfg = getDraft(p);
+            const actRes = actionResults[p.id];
+            const resData = actRes?.data;
+            const upgradeList = Array.isArray(resData?.need_upgrade)
+              ? (resData.need_upgrade as Array<Record<string, unknown>>)
+              : [];
+            const brandNewList = Array.isArray(resData?.brand_new)
+              ? (resData.brand_new as Array<Record<string, unknown>>)
+              : [];
+            const selectableList = [...upgradeList, ...brandNewList].filter((x) => typeof x?.number === 'string' && x.number);
+            const hasPickAction = Boolean(p.actions?.some((a) => a.id === 'pick_numbers'));
+            const curPicked = pickedNums[p.id] ?? [];
             return (
               <div key={p.id} className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3">
                 <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <Puzzle className="w-4 h-4 text-[var(--ink)]" />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Puzzle className="w-4 h-4 text-[var(--ink)] shrink-0" />
                       <span className="text-sm font-bold text-white">{p.name}</span>
                       <span className="px-2 py-0.5 rounded-full text-[10px] bg-[var(--soft)] text-[var(--ink)]">
                         {p.slot}
                       </span>
+                      {p.source_type === 'local' ? (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-white/80">
+                          私有
+                        </span>
+                      ) : null}
                       <span className="text-[10px] text-[var(--text-faint)]">v{p.version}</span>
                     </div>
                     {p.description ? <p className="text-xs text-[var(--text-dim)] mt-1">{p.description}</p> : null}
@@ -145,7 +224,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
 
                 {/* Schema 自动渲染表单（渐进披露：点「配置」才展开，平时零表单噪音） */}
                 {Object.keys(props).length > 0 && expandedPluginId === p.id ? (
-                  <div className="space-y-2 pt-2 border-t border-[var(--stroke)] text-xs">
+                  <div className="space-y-2.5 pt-2 border-t border-[var(--stroke)] text-xs">
                     {Object.entries(props).map(([k, spec]) => {
                       const val = cfg[k] ?? spec.default ?? '';
                       if (spec.type === 'boolean') {
@@ -177,23 +256,42 @@ export const PluginsAndMcpPanel: React.FC = () => {
                           </div>
                         );
                       }
+                      const isLongText =
+                        spec.format === 'textarea' ||
+                        k.endsWith('_json') ||
+                        String(val).length > 80 ||
+                        String(val).includes('\n');
                       return (
                         <div key={k}>
                           <label className="block text-[11px] text-[var(--text-dim)] mb-1">{spec.title || k}</label>
-                          <input
-                            type={spec.format === 'password' ? 'password' : spec.type === 'integer' || spec.type === 'number' ? 'number' : 'text'}
-                            value={String(val)}
-                            onChange={(e) =>
-                              patchDraft(
-                                p.id,
-                                k,
-                                spec.type === 'integer' || spec.type === 'number' ? Number(e.target.value) : e.target.value,
-                                p.config ?? {},
-                              )
-                            }
-                            placeholder={spec.description || ''}
-                            className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-                          />
+                          {isLongText && spec.format !== 'password' ? (
+                            <textarea
+                              rows={4}
+                              value={typeof val === 'string' ? val : JSON.stringify(val, null, 2)}
+                              onChange={(e) => patchDraft(p.id, k, e.target.value, p.config ?? {})}
+                              placeholder={spec.description || ''}
+                              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white font-mono text-[11px]"
+                            />
+                          ) : (
+                            <input
+                              type={spec.format === 'password' ? 'password' : spec.type === 'integer' || spec.type === 'number' ? 'number' : 'text'}
+                              value={String(val)}
+                              onChange={(e) =>
+                                patchDraft(
+                                  p.id,
+                                  k,
+                                  spec.type === 'integer' || spec.type === 'number' ? Number(e.target.value) : e.target.value,
+                                  p.config ?? {},
+                                )
+                              }
+                              placeholder={
+                                spec.format === 'password' && cfg[`_has_${k}`]
+                                  ? '已保存（留空则保持不变）'
+                                  : spec.description || ''
+                              }
+                              className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                            />
+                          )}
                         </div>
                       );
                     })}
@@ -214,23 +312,99 @@ export const PluginsAndMcpPanel: React.FC = () => {
 
                 {/* 插件动作按钮 */}
                 {p.actions && p.actions.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5 pt-2 border-t border-[var(--stroke)]">
-                    {p.actions.map((a) => (
-                      <GlassCapsule
-                        key={a.id}
-                        size="sm"
-                        onClick={async () => {
-                          try {
-                            const r = await runPluginAction(p.id, a.id, {});
-                            pushToast(`${a.label}：${String(r.message || r.summary || '完成')}`, 'accent');
-                          } catch (e) {
-                            pushToast(e instanceof Error ? e.message : '动作执行失败', 'danger');
-                          }
-                        }}
+                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--stroke)]">
+                    {p.actions.map((a) => {
+                      const busy = runningActionKey === `${p.id}:${a.id}`;
+                      return (
+                        <GlassCapsule
+                          key={a.id}
+                          size="sm"
+                          edgeLight={p.enabled}
+                          onClick={() => {
+                            if (!p.enabled) {
+                              pushToast('请先启用该插件再执行动作', 'info');
+                              return;
+                            }
+                            if (a.id === 'pick_numbers' && curPicked.length > 0) {
+                              void executePluginAction(p.id, a.id, a.label, { numbers: curPicked });
+                            } else {
+                              void executePluginAction(p.id, a.id, a.label, {});
+                            }
+                          }}
+                        >
+                          {busy ? <RefreshCw className="w-3 h-3 animate-spin" /> : <PlayCircle className="w-3.5 h-3.5 text-[var(--ink)]" />}
+                          {a.label}
+                          {a.id === 'pick_numbers' && curPicked.length > 0 ? ` (${curPicked.length})` : ''}
+                        </GlassCapsule>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {/* 动作执行结果回显区 */}
+                {actRes && resData ? (
+                  <div className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[var(--ink)]">
+                        {actRes.label} · {String(resData.summary || resData.message || (resData.ok === false ? resData.error : '已完成'))}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setActionResults((prev) => {
+                            const next = { ...prev };
+                            delete next[p.id];
+                            return next;
+                          })
+                        }
+                        className="text-[11px] text-[var(--text-faint)] hover:text-white cursor-pointer"
                       >
-                        {a.label}
-                      </GlassCapsule>
-                    ))}
+                        收起
+                      </button>
+                    </div>
+                    {selectableList.length > 0 ? (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto">
+                          {selectableList.slice(0, 40).map((it) => {
+                            const num = String(it.number);
+                            const selected = curPicked.includes(num);
+                            const isUpgrade = upgradeList.includes(it);
+                            return (
+                              <button
+                                key={num}
+                                type="button"
+                                onClick={() => togglePickedNum(p.id, num)}
+                                title={String(it.title || num)}
+                                className={[
+                                  'px-2 py-1 rounded-lg border text-[11px] tabular-nums cursor-pointer transition-colors',
+                                  selected
+                                    ? 'bg-[var(--accent)]/25 border-[var(--accent)] text-white'
+                                    : 'bg-white/[0.04] border-white/10 text-white/80 hover:border-white/30',
+                                ].join(' ')}
+                              >
+                                {num}
+                                <span className="ml-1 text-[10px] opacity-75">{isUpgrade ? '洗版' : '新片'}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {hasPickAction && curPicked.length > 0 ? (
+                          <div className="flex items-center justify-between pt-1">
+                            <span className="text-[11px] text-[var(--text-dim)]">已勾选 {curPicked.length} 部</span>
+                            <PrimaryCta
+                              size="sm"
+                              onClick={() => void executePluginAction(p.id, 'pick_numbers', '选片入库', { numbers: curPicked })}
+                            >
+                              选片入池 ({curPicked.length})
+                            </PrimaryCta>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <pre className="text-[11px] text-[var(--text-dim)] whitespace-pre-wrap break-all max-h-36 overflow-y-auto">
+                        {JSON.stringify(resData, null, 2)}
+                      </pre>
+                    )}
                   </div>
                 ) : null}
               </div>
@@ -243,13 +417,35 @@ export const PluginsAndMcpPanel: React.FC = () => {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="glass-card p-6 space-y-4">
           <SectionHeader
-            title="原生 MCP 接入与最小权限令牌"
-            badge={`${String(mcpInfo?.tools_count ?? 13)} 工具`}
-            subtitle="油猴伴侣与外部 AI 客户端均使用最小权限作用域令牌（只显示一次）"
+            title="原生 MCP 接入与令牌"
+            badge={`${String(mcpInfo?.tools_count ?? 28)} 工具`}
+            subtitle="外部 AI 客户端凭最小权限令牌接入，令牌仅在签发时显示一次"
           />
-          <div className="p-3 rounded-xl bg-black/40 text-xs text-[var(--text-dim)] space-y-1">
-            <div>Streamable HTTP 端点：<code className="text-[var(--ink)]">{String(mcpInfo?.endpoint || './mcp')}</code></div>
-            <div>高危写操作门禁：强制 Dry-Run 预览确认后方可执行</div>
+          <div className="p-3 rounded-xl bg-black/40 text-xs text-[var(--text-dim)] space-y-2">
+            <div>Streamable HTTP 端点：<code className="text-[var(--ink)]">{String(mcpInfo?.endpoint || '/mcp')}</code></div>
+            <label className="flex items-center justify-between gap-3 pt-1 border-t border-white/10 cursor-pointer">
+              <div>
+                <div className="text-white font-medium">允许外部 AI 通过 MCP 编写私有插件</div>
+                <div className="text-[11px] text-[var(--text-faint)]">
+                  开启后 AI 可在外部 /plugins 目录预览确认并写入你的私有插件，不触碰主程序代码
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={Boolean(mcpSettings?.allow_plugin_write ?? mcpInfo?.plugin_write_enabled)}
+                disabled={Boolean(mcpSettings?.env_locked)}
+                onChange={async (e) => {
+                  try {
+                    const next = await updateMcpSettings(e.target.checked);
+                    pushToast(next.allow_plugin_write ? '已允许 AI 经 MCP 编写私有插件' : '已关闭 MCP 插件写入', 'accent');
+                    await Promise.all([refetchMcpSettings(), refetchMcpInfo()]);
+                  } catch (err) {
+                    pushToast(err instanceof Error ? err.message : '保存设置失败', 'danger');
+                  }
+                }}
+                className="w-4 h-4 accent-[var(--accent)] shrink-0"
+              />
+            </label>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
             <input
@@ -273,6 +469,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
               onClick={async () => {
                 const res = await createScopedToken(tokName.trim() || 'AVera Token', tokScope);
                 setMintedToken(res.token);
+                setTokenCopied(false);
                 pushToast(`已签发 ${tokScope} 令牌，请立即复制保存`, 'accent');
               }}
             >
@@ -281,15 +478,22 @@ export const PluginsAndMcpPanel: React.FC = () => {
           </div>
           {mintedToken ? (
             <div className="p-3 rounded-xl bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.45)] flex items-center justify-between gap-2 text-xs">
-              <code className="text-[var(--ink)] break-all">{mintedToken}</code>
+              <code className="text-[var(--ink)] break-all select-all">{mintedToken}</code>
               <GlassCapsule
                 size="sm"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(mintedToken);
-                  pushToast('令牌已复制（页面刷新后不再回显明文）', 'accent');
+                onClick={async () => {
+                  const ok = await copyToClipboard(mintedToken);
+                  if (ok) {
+                    setTokenCopied(true);
+                    pushToast('令牌已复制到剪贴板（页面刷新后不再回显）', 'accent');
+                    window.setTimeout(() => setTokenCopied(false), 2500);
+                  } else {
+                    pushToast('浏览器限制自动复制，请直接双击上方令牌按 Ctrl+C 复制', 'info');
+                  }
                 }}
               >
-                <ClipboardCopy className="w-3.5 h-3.5" /> 复制
+                {tokenCopied ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> : <ClipboardCopy className="w-3.5 h-3.5" />}
+                {tokenCopied ? '已复制' : '复制'}
               </GlassCapsule>
             </div>
           ) : null}

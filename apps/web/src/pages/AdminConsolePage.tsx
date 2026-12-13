@@ -18,6 +18,7 @@ import {
   Play,
   PlayCircle,
   Plus,
+  Puzzle,
   RefreshCw,
   ScrollText,
   Server,
@@ -66,6 +67,7 @@ import {
 import { useApp } from '@/state/appStore';
 import { detectLlmPresetId, mergeLlmPresets } from '@/design/llmPresets';
 import { AmbientBackdrop, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
+import { copyToClipboard } from '@/utils/clipboard';
 import { MigrationWizardPanel } from '@/components/admin/MigrationAndCaretakerPanels';
 import {
   AdvancedFold,
@@ -78,7 +80,7 @@ import { TaskLogsPanel } from '@/components/admin/TaskLogsPanel';
 import { SubtitleWorkbenchPanel } from '@/components/admin/SubtitleWorkbenchPanel';
 import { UsersAndSessionsPanel } from '@/components/admin/UsersAndSessionsPanel';
 
-type AdminTab = 'overview' | 'sources' | 'cleanup' | 'scraper' | 'logs' | 'ai' | 'subtitles' | 'system';
+type AdminTab = 'overview' | 'sources' | 'cleanup' | 'scraper' | 'logs' | 'ai' | 'subtitles' | 'plugins' | 'system';
 
 const TAB_ALIASES: Record<string, AdminTab> = {
   overview: 'overview',
@@ -97,9 +99,10 @@ const TAB_ALIASES: Record<string, AdminTab> = {
   ai: 'ai',
   llm: 'ai',
   subtitles: 'subtitles',
+  plugins: 'plugins',
+  mcp: 'plugins',
   system: 'system',
   users: 'system',
-  plugins: 'system',
   backup: 'system',
 };
 
@@ -111,6 +114,7 @@ const WORKBENCH_TABS: Array<{ key: AdminTab; label: string; icon: React.Componen
   { key: 'logs', label: '任务日志', icon: ScrollText },
   { key: 'ai', label: 'AI 模型', icon: Cpu },
   { key: 'subtitles', label: '字幕', icon: Subtitles },
+  { key: 'plugins', label: '插件', icon: Puzzle },
   { key: 'system', label: '系统', icon: ShieldCheck },
 ];
 
@@ -188,6 +192,7 @@ export const AdminConsolePage: React.FC = () => {
       {tab === 'logs' ? <TaskLogsPanel /> : null}
       {tab === 'ai' ? <AiModelsTab /> : null}
       {tab === 'subtitles' ? <SubtitleWorkbenchPanel /> : null}
+      {tab === 'plugins' ? <PluginsAndMcpPanel /> : null}
       {tab === 'system' ? <SystemAndSecurityTab /> : null}
 
       {/* 无痛数据搬家向导弹窗（外层固定玻璃光边，内层独立滚动，杜绝滚动时边框横切内容） */}
@@ -435,7 +440,13 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoCleanup: () => void; 
           <div className="w-full max-w-2xl rounded-3xl glass-bar edge-light p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
               <div className="text-sm font-bold text-white">脱敏诊断交接包 · {diagModal.title}</div>
-              <GlassCapsule size="sm" onClick={() => { void navigator.clipboard?.writeText(diagModal.json); pushToast('已复制脱敏诊断包', 'accent'); }}>
+              <GlassCapsule
+                size="sm"
+                onClick={async () => {
+                  const ok = await copyToClipboard(diagModal.json);
+                  pushToast(ok ? '已复制脱敏诊断包' : '浏览器限制自动复制，请手动选中复制', ok ? 'accent' : 'info');
+                }}
+              >
                 <ClipboardCopy className="w-3.5 h-3.5" /> 复制
               </GlassCapsule>
             </div>
@@ -1449,7 +1460,6 @@ const SystemAndSecurityTab: React.FC = () => {
   return (
     <div className="space-y-6">
       <UsersAndSessionsPanel />
-      <PluginsAndMcpPanel />
       <BackupAndStoragePanel />
 
       <AdvancedFold title="高级：局域网自动发现与网络代理" subtitle="默认即用；仅在需要为网络出口配置代理或自定义局域网发现地址时展开">

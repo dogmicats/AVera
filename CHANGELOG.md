@@ -3,7 +3,21 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 22:12
+## [0.3.5-m3.5.1] - 2026-12-13 22:36
+
+> 影响前序版本：① **插件卡片动作按钮与配置项修复 + 管理台独立「插件」页签**：修复 `PluginManager.list_plugins()` 未将 `id / actions / config_schema / description` 扁平化暴露导致前端插件卡片完全不显示动作按钮和配置表单的 Bug，将插件生态升级为管理工作台独立「插件」页签，并新增动作执行结果内联展示与候选勾选入池交互；② **MCP 私有插件共创全闭环**：新增管理台一键开关「允许外部 AI 通过 MCP 编写私有插件」（`GET/PUT /api/v1/mcp/settings`）及 `list_plugins` / `configure_plugin`（严禁敏感密码字段经对话传递）/ `invoke_plugin_action` 三个 MCP 工具，并更新 `get_plugin_sdk_spec` 与沙盒宿主 API；③ **全局修复 HTTP 局域网剪贴板复制失效**：新增 `copyToClipboard()`（安全上下文走 `navigator.clipboard`，HTTP 局域网自动降级 `<textarea> + execCommand('copy')`），覆盖令牌复制、脱敏诊断包、文件路径、投屏直链与磁力链接；④ **悬停防砍头动图替代旧 16:9 章节擦洗 + 播放器截动图四合一闭环**（严禁影片详情页主演头像动画）：`PosterCard` 悬停告别易砍头的 16:9 雪碧图裁切，改为展示按人脸/上部权重裁切的 3:4 防砍头无声动图（后台自动预热热门/最新本地影片 + 悬停按需生成 + 严格网盘隔离 + LRU 容量上限）；首页 Hero Banner 支持宽银幕「动态/静态」画幅切换；播放器新增「截动图」四合一浮层（下载 720p GIF / 设为本片动态封面 / 设为演员动态肖像 / 存入高光片段墙）；高光片段墙与详情高光页平时静态、悬停播放 2.5s 无声动图。
+
+### Upgraded & Fixed (插件动作与 MCP 共创闭环 + HTTP 剪贴板修复 + 防砍头悬停动图自动预热 + 截动图四合一)
+- **插件列表契约与 MCP 私有插件共创 (`server/plugins/manager.py`, `server/mcp/server.py`, `server/mcp/router.py`, `server/api/v1/m3_router.py`)**:
+  - `list_plugins()` 顶层输出 `id / actions / description / author / schedules` 并兼容标准 JSON Schema 与扁平字段字典两种 `config_schema`；沙盒测试补充 `get_config / fetch_rss_items / query_catalog_status / register_content_type`；
+  - `is_mcp_plugin_write_enabled()` 支持环境变量或 `user.db app_settings` 管理台开关双通道；新增 `list_plugins`、`configure_plugin`（拒绝 `password`/敏感字段明文）、`invoke_plugin_action` MCP 工具。
+- **防砍头动态封面自动预热与四合一动图接口 (`server/media/live_portrait.py`, `server/domains/media_experience.py`, `server/domains/discovery.py`, `server/domains/query_builder.py`, `server/compat/router.py`, `server/compat/m35_compat.py`)**:
+  - 新增 `generate_item_live_cover`（3:4 人脸居中防砍头 + 16:9 宽银幕双规格）、`generate_actor_live_portrait_at`、`generate_live_highlight_clip` 与 `prewarm_local_live_covers`（接入后台闲时预热守护线程，严格执行 `cloud_guard` 与 LRU 上限）；
+  - 新增 `/api/user/items/{id}/live-cover*`、`/api/user/highlights/live/{fid}/{ms}.webp`、`/api/user/clips/{id}/export-gif`、`/api/user/clips/gif/{filename}` 与 `/api/user/clips/{id}/apply`。
+- **Web 端插件页签、剪贴板工具与动图闭环 (`apps/web/src/utils/clipboard.ts`, `apps/web/src/components/admin/PluginsMcpBackupPanels.tsx`, `apps/web/src/pages/AdminConsolePage.tsx`, `apps/web/src/components/media/PosterCard.tsx`, `apps/web/src/pages/HomePage.tsx`, `apps/web/src/pages/PlayerPage.tsx`, `apps/web/src/pages/DetailPage.tsx`, `apps/web/src/pages/DiscoverPage.tsx`, `apps/web/src/pages/RadarPage.tsx`)**:
+  - 全站切换 `copyToClipboard()`；管理台独立「插件」页签；`PosterCard` 切换为防砍头悬停动图；`HomePage` 英雄横幅支持动态/静态切换；`PlayerPage` 新增「截动图」四合一浮层；高光页支持悬停播放动图；详情页主演头像保持静态。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 22:12)
 
 > 影响前序版本：① **彻底修复网盘挂载视频起播慢/半天加载不出**：重构 `CloudBlockCache.iter_range()` 为「首块 64 KiB 立即吐出 + 单文件句柄连续流式直传 + 头部/尾部被动落盘缓存」，消灭原本每次读满 4 MiB 才吐首字节且每 4 MiB 关闭重开 FUSE 句柄导致的 16s 级冷启动阻塞；同时修复播放器首帧双流碰撞（等片源签发完成再挂流）并新增缓冲提示与一键切换 Remux/外部播放器容错；② **首页 Hero Banner 升级全幅宽银幕视觉舞台**：高度提升至 `440–480px`，横图改为右侧 82% 满幅铺开（焦点锚定上部 20% 不砍头、零黑边浪费），竖图改为满幅氛围底+高定 2:3 独立主视觉大海报；③ **插件宿主能力扩展（保持主仓 100% 通用 MIT 纯净）**：向插件宿主 API 新增通用的 `fetch_rss_items()`、`query_catalog_status()` 与实时 `get_config()`，支撑用户在外部 `/plugins` 卷中独立挂载个人私有订阅源与选片工作流插件（绝不进入公开主仓或作为默认插件）。
 

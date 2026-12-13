@@ -2,18 +2,14 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Eye, Heart, Play, Star } from 'lucide-react';
 import { transport } from '@/adapters/transport';
-import { fetchHighlights, fetchPreviewMeta } from '@/api/client';
-import { formatTime } from '@/adapters/player';
+import { ensureItemLiveCover } from '@/api/client';
 import { useApp } from '@/state/appStore';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
-import type { HighlightItem, MediaItem, PreviewMeta } from '@/types/amane';
+import type { MediaItem } from '@/types/amane';
 
-type ScrubData =
-  | { kind: 'sprite'; meta: PreviewMeta; spriteUrl: string }
-  | { kind: 'frames'; frames: HighlightItem[] }
-  | { kind: 'none' };
-
-const scrubCache = new Map<number, ScrubData>();
+// Session cache for on-demand Living Cover URLs (null = cloud/unavailable, never re-asked)
+const liveCoverCache = new Map<string, string | null>();
+let liveCoverInflightCount = 0;
 
 interface PosterCardProps {
   item: MediaItem;
@@ -33,13 +29,31 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   const navigate = useNavigate();
   const { setHoverContext, openQuickLook, prefs, cardTitleFields } = useApp();
 
+  const liveVariant: 'poster' | 'wide' = variant === 'landscape' ? 'wide' : 'poster';
+  const cacheKey = `${item.id}:${liveVariant}`;
+  const serverLiveRaw = liveVariant === 'wide' ? item.live_cover_wide || item.live_cover : item.live_cover;
+
   const [hovered, setHovered] = useState(false);
-  const [scrubData, setScrubData] = useState<ScrubData | null>(() => scrubCache.get(item.id) ?? null);
-  const [scrubRatio, setScrubRatio] = useState(-1);
+  const [liveActive, setLiveActive] = useState(false);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveUrl, setLiveUrl] = useState<string>(() => {
+    if (serverLiveRaw) return transport.resolveMediaUrl(serverLiveRaw);
+    const cached = liveCoverCache.get(cacheKey);
+    return cached || '';
+  });
   const hoverTimerRef = useRef<number | null>(null);
+  const hoveredRef = useRef(false);
 
   const imgRaw = variant === 'landscape' ? item.fanart || item.poster : item.poster || item.fanart;
   const baseImg = transport.resolveMediaUrl(imgRaw);
+
+  useEffect(() => {
+    if (serverLiveRaw) {
+      const resolved = transport.resolveMediaUrl(serverLiveRaw);
+      liveCoverCache.set(cacheKey, resolved);
+      setLiveUrl(resolved);
+    }
+  }, [cacheKey, serverLiveRaw]);
 
   useEffect(() => {
     return () => {
@@ -49,45 +63,47 @@ export const PosterCard: React.FC<PosterCardProps> = ({
 
   const handleMouseEnter = useCallback(() => {
     setHovered(true);
+    hoveredRef.current = true;
     setHoverContext(item, list);
-    if (!prefs.hoverScrub || scrubCache.has(item.id)) return;
+    if (!prefs.hoverScrub) return;
 
-    // Stash 悬停擦洗预览：悬停 300ms 优先拉取 preview 雪碧图，无雪碧图则优雅回落到 highlights 关键帧
+    // 悬停 320ms 呈现防砍头动图：已有缓存立即播，未预热的本地片源按需静默生成（网盘自动跳过）
     hoverTimerRef.current = window.setTimeout(async () => {
+      if (!hoveredRef.current) return;
+      const existing = liveUrl || liveCoverCache.get(cacheKey);
+      if (existing) {
+        setLiveUrl(existing);
+        setLiveActive(true);
+        return;
+      }
+      if (liveCoverCache.get(cacheKey) === null) return;
+      if (liveCoverInflightCount >= 1) return;
+
+      liveCoverInflightCount += 1;
+      setLiveLoading(true);
       try {
-        const pm = await fetchPreviewMeta(item.id);
-        if (pm.ok && pm.url && (pm.count || 0) > 1 && (pm.cols || 0) > 0 && (pm.rows || 0) > 0) {
-          const entry: ScrubData = {
-            kind: 'sprite',
-            meta: pm,
-            spriteUrl: transport.resolveMediaUrl(pm.url),
-          };
-          scrubCache.set(item.id, entry);
-          setScrubData(entry);
-          return;
+        const res = await ensureItemLiveCover(item.id, liveVariant);
+        if (res.ok && res.url) {
+          const resolved = transport.resolveMediaUrl(res.url);
+          liveCoverCache.set(cacheKey, resolved);
+          setLiveUrl(resolved);
+          if (hoveredRef.current) setLiveActive(true);
+        } else if (!res.busy) {
+          liveCoverCache.set(cacheKey, null);
         }
       } catch {
-        // fallback to highlights
+        liveCoverCache.set(cacheKey, null);
+      } finally {
+        liveCoverInflightCount = Math.max(0, liveCoverInflightCount - 1);
+        setLiveLoading(false);
       }
-      try {
-        const res = await fetchHighlights(item.id);
-        if (res.items && res.items.length > 0) {
-          const entry: ScrubData = { kind: 'frames', frames: res.items };
-          scrubCache.set(item.id, entry);
-          setScrubData(entry);
-          return;
-        }
-      } catch {
-        // ignore
-      }
-      scrubCache.set(item.id, { kind: 'none' });
-      setScrubData({ kind: 'none' });
-    }, 300);
-  }, [item, list, prefs.hoverScrub, setHoverContext]);
+    }, 320);
+  }, [cacheKey, item, list, liveUrl, liveVariant, prefs.hoverScrub, setHoverContext]);
 
   const handleMouseLeave = useCallback(() => {
     setHovered(false);
-    setScrubRatio(-1);
+    hoveredRef.current = false;
+    setLiveActive(false);
     setHoverContext(null);
     if (hoverTimerRef.current) {
       window.clearTimeout(hoverTimerRef.current);
@@ -95,51 +111,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
     }
   }, [setHoverContext]);
 
-  const handleMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    if (!prefs.hoverScrub) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(0.999, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    setScrubRatio(ratio);
-  }, [prefs.hoverScrub]);
-
-  // 计算擦洗态（雪碧图或高光帧）
-  let scrubTimeSec: number | null = null;
-  let activeFrameUrl = '';
-  let spriteStyle: React.CSSProperties | null = null;
-  let frameIndex = -1;
-  let frameCount = 0;
-
-  if (hovered && prefs.hoverScrub && scrubRatio >= 0 && scrubData) {
-    if (scrubData.kind === 'sprite') {
-      const cols = scrubData.meta.cols || 10;
-      const rows = scrubData.meta.rows || 10;
-      const count = scrubData.meta.count || cols * rows;
-      const idx = Math.min(count - 1, Math.floor(scrubRatio * count));
-      const col = idx % cols;
-      const row = Math.floor(idx / cols);
-      const posX = cols > 1 ? (col / (cols - 1)) * 100 : 0;
-      const posY = rows > 1 ? (row / (rows - 1)) * 100 : 0;
-      spriteStyle = {
-        backgroundImage: `url("${scrubData.spriteUrl}")`,
-        backgroundSize: `${cols * 100}% ${rows * 100}%`,
-        backgroundPosition: `${posX}% ${posY}%`,
-        backgroundRepeat: 'no-repeat',
-      };
-      const dur = scrubData.meta.duration || item.duration || count * (scrubData.meta.interval || 10);
-      scrubTimeSec = scrubRatio * dur;
-      frameIndex = idx;
-      frameCount = count;
-    } else if (scrubData.kind === 'frames' && scrubData.frames.length > 0) {
-      const idx = Math.min(scrubData.frames.length - 1, Math.floor(scrubRatio * scrubData.frames.length));
-      const fr = scrubData.frames[idx];
-      activeFrameUrl = transport.resolveMediaUrl(fr.url);
-      scrubTimeSec = fr.t;
-      frameIndex = idx;
-      frameCount = scrubData.frames.length;
-    }
-  }
-
-  const displaySrc = activeFrameUrl || baseImg;
+  const displaySrc = hovered && liveActive && liveUrl ? liveUrl : baseImg;
   const progress =
     item.duration && item.duration > 0 && item.position && item.position > 0
       ? Math.min(100, Math.round((item.position / item.duration) * 100))
@@ -153,7 +125,6 @@ export const PosterCard: React.FC<PosterCardProps> = ({
       className="group relative flex flex-col cursor-pointer select-none"
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
-      onMouseMove={handleMouseMove}
       onClick={() => navigate(`/item/${item.id}`)}
     >
       <div
@@ -164,9 +135,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
           aspectClass,
         ].join(' ')}
       >
-        {spriteStyle ? (
-          <div className="w-full h-full" style={spriteStyle} />
-        ) : displaySrc ? (
+        {displaySrc ? (
           <img
             src={displaySrc}
             alt={item.title || item.number}
@@ -186,7 +155,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/35 to-transparent" />
 
         {/* 左上角统一 Marks 徽标（严格只消费服务端 compute_marks，零前端私推） */}
-        <div className="absolute top-2 left-2 z-10">
+        <div className="absolute top-2 left-2 z-10 flex items-center gap-1">
           <MarkBadges
             marks={item.marks}
             hasChapters={Boolean(item.has_chapters)}
@@ -194,6 +163,20 @@ export const PosterCard: React.FC<PosterCardProps> = ({
             size="xs"
             max={4}
           />
+          {liveUrl && !hovered ? (
+            <span
+              title="悬停播放动态预览"
+              className="px-1.5 py-0.5 rounded-md bg-black/60 backdrop-blur-sm border border-white/15 text-[9px] font-semibold tracking-wider text-white/85"
+            >
+              LIVE
+            </span>
+          ) : null}
+          {hovered && liveLoading ? (
+            <span className="px-1.5 py-0.5 rounded-md bg-black/70 text-[9px] text-[var(--ink)] inline-flex items-center gap-1">
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
+              动图
+            </span>
+          ) : null}
         </div>
 
         {/* 右上角悬停快捷按钮 */}
@@ -240,16 +223,12 @@ export const PosterCard: React.FC<PosterCardProps> = ({
           ) : null}
         </div>
 
-        {/* 左下角番号 + 右下角评分 / 擦洗时间戳 */}
+        {/* 左下角番号 + 右下角评分 */}
         <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-2 z-10">
           <span className="text-[11px] font-bold tracking-wide text-white pill-shadow-text truncate tabular-nums">
             {item.number}
           </span>
-          {scrubTimeSec !== null ? (
-            <span className="px-1.5 py-0.5 rounded bg-[var(--accent)] text-[var(--on-accent)] text-[10px] font-bold tabular-nums">
-              {formatTime(scrubTimeSec)}
-            </span>
-          ) : (item.my_rating || 0) > 0 ? (
+          {(item.my_rating || 0) > 0 ? (
             <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-[var(--gold)] pill-shadow-text tabular-nums">
               <Star className="w-3 h-3 fill-current" />
               {item.my_rating}
@@ -261,29 +240,8 @@ export const PosterCard: React.FC<PosterCardProps> = ({
           ) : null}
         </div>
 
-        {/* 悬停擦洗进度指示条 */}
-        {scrubTimeSec !== null && frameCount > 1 ? (
-          scrubData?.kind === 'sprite' ? (
-            <div className="absolute inset-x-0 bottom-0 h-1 bg-black/60 z-20">
-              <div
-                className="h-full bg-[var(--accent-2)]"
-                style={{ width: `${Math.round(scrubRatio * 100)}%` }}
-              />
-            </div>
-          ) : (
-            <div className="absolute inset-x-0 bottom-0 h-1 bg-black/50 flex gap-0.5 px-0.5 z-20">
-              {Array.from({ length: frameCount }).map((_, idx) => (
-                <div
-                  key={idx}
-                  className="flex-1 h-full rounded-full transition-colors"
-                  style={{
-                    background: idx === frameIndex ? 'var(--accent-2)' : 'rgba(255,255,255,0.25)',
-                  }}
-                />
-              ))}
-            </div>
-          )
-        ) : progress > 0 ? (
+        {/* 观看进度条 */}
+        {progress > 0 ? (
           <div className="absolute inset-x-0 bottom-0 h-1 bg-black/55 z-20">
             <div
               className="h-full rounded-r-full"
