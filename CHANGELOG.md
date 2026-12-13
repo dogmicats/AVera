@@ -3,7 +3,18 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 02:17
+## [0.3.5-m3.5.1] - 2026-12-13 10:24
+
+> 影响前序版本：① 打开任意演员详情页时，若该演员本地高清写真不足 18 张，后台现直接静默自动多源补齐并去重（无需手动点「一键铺满」按钮，前端每 2.5s 自动轮询直至铺满并同步刷新官方 SNS 与衣橱，同时保留 6 小时冷却与最多 2 路并发护栏）；② 演员详情页区块标题精简去冗：「生活化写真墙」改为「写真」，「精选剧照墙」改为「剧照」并移除多余引导副标题。
+
+### Refined (演员写真打开即自动铺满 + 标题极简化)
+- **访问演员页自动后台铺满写真墙 (`server/domains/discovery.py`, `apps/web/src/api/client.ts`, `apps/web/src/pages/ActorDetailPage.tsx`)**:
+  - `list_actor_gallery` 新增 `auto_fill` 与 `warming` 状态返回：本地已存写真 `< 18` 张时自动经 `_kick_gallery_autofill`（2 路并发信号量 + 6 小时冷却）在后台调用 `gallery_fetch(limit=36)` 边下载边去重落盘；
+  - `ActorDetailPage.tsx` 接入 `fetchActorGalleryState`，`warming` 期间每 2.5 秒自动无感刷新画廊，完成后自动同步刷新官方 SNS 与人设衣橱。
+- **标题极简化 (`apps/web/src/pages/ActorDetailPage.tsx`)**:
+  - 区块标题与操作文案统一精简为「写真」（操作：刷新 / 上传 / 链接）与「剧照」（操作：换一批）。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 02:17)
 
 > 影响前序版本：① 首页下方「最新片架」现在与顶部「大类与分组 / 经典文件夹」视图开关实时联动（切「大类与分组」时下方同步按内容大类与已置顶智能分组展示最新片架，切「经典文件夹」时按物理/网盘目录展示）；② 演员「生活化写真墙」彻底改为自然比例多列瀑布流震撼写真墙，默认补图上限从 8 张扩容至 36 张（聚合 gfriends 全别名 + Yahoo Japan / Bing 高清写真与生活照源并自动剔除 DVD 封套），引入全图+中心裁切 dHash 与 HSV 色卡联合持久化去重表并自动清理历史重复记录，同时自动从 AVBase 补齐官方认证 X / Instagram 账号；③ 「人设衣橱」从 12 套扩容至 24 套细分化人设风格（新增兔女郎派对、空姐制服、旗袍华服、婚纱礼服、辣妹潮搭、巫女修女、紧身战衣、蕾丝居家、约会私服、偶像舞台、温泉浴袍、幻想角色），并完整接入零 ML 下的 64 维剧照视觉特征拆解、单张剧照画风标签分类、连拍去重与「视觉画廊 / 找类似画面」全链路修通。
 

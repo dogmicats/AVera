@@ -744,13 +744,20 @@ export interface GalleryPhoto {
   source?: string;
 }
 
-export async function fetchActorGallery(id: number): Promise<GalleryPhoto[]> {
-  if (demo()) return [];
-  const res = await transport.request<{ photos?: GalleryPhoto[]; items?: (string | GalleryPhoto)[] }>(
+export async function fetchActorGalleryState(id: number): Promise<{ photos: GalleryPhoto[]; warming: boolean }> {
+  if (demo()) return { photos: [], warming: false };
+  const res = await transport.request<{ photos?: GalleryPhoto[]; items?: (string | GalleryPhoto)[]; warming?: boolean }>(
     `/api/user/actors/${id}/gallery`,
   );
-  if (res.photos?.length) return res.photos;
-  return (res.items ?? []).map(item => typeof item === 'string' ? { url: item } : item);
+  const photos = res.photos?.length
+    ? res.photos
+    : (res.items ?? []).map(item => typeof item === 'string' ? { url: item } : item);
+  return { photos, warming: Boolean(res.warming) };
+}
+
+export async function fetchActorGallery(id: number): Promise<GalleryPhoto[]> {
+  const { photos } = await fetchActorGalleryState(id);
+  return photos;
 }
 
 export async function updateActorGallery(id: number, change: { add: string } | { upload: File } | { remove: string }) {

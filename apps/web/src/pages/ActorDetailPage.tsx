@@ -19,7 +19,7 @@ import {
   autoFetchActorGallery,
   bindActorSns,
   fetchActorCoActors,
-  fetchActorGallery,
+  fetchActorGalleryState,
   updateActorGallery,
   type GalleryPhoto,
   fetchActorDetail,
@@ -177,14 +177,26 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
   const { openLightbox, pushToast } = useApp();
   const qc = useQueryClient();
   const input = React.useRef<HTMLInputElement>(null);
+  const wasWarming = React.useRef(false);
   const [link, setLink] = useState('');
   const [adding, setAdding] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [broken, setBroken] = useState<Set<string>>(new Set());
-  const { data = [], isError, refetch } = useQuery({
+  const { data: galState, isError, refetch } = useQuery({
     queryKey: ['actor-gallery', id],
-    queryFn: () => fetchActorGallery(id),
+    queryFn: () => fetchActorGalleryState(id),
+    refetchInterval: (q) => (q.state.data?.warming ? 2500 : false),
   });
+  const data = galState?.photos ?? [];
+  const warming = Boolean(galState?.warming);
+
+  React.useEffect(() => {
+    if (wasWarming.current && !warming) {
+      void Promise.all(['actor', 'actor-sns', 'actor-wardrobe'].map(key => qc.invalidateQueries({ queryKey: [key, id] })));
+    }
+    wasWarming.current = warming;
+  }, [warming, id, qc]);
+
   const refresh = () => {
     setBroken(new Set());
     return Promise.all(['actor-gallery', 'actor', 'actor-sns', 'actor-wardrobe'].map(key => qc.invalidateQueries({ queryKey: [key, id] })));
@@ -193,7 +205,7 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
     mutationFn: () => autoFetchActorGallery(id, 36),
     onSuccess: async ({ added, note }) => {
       await refresh();
-      pushToast(note || (added > 0 ? `已补齐 ${added} 张高清写真` : '写真墙已是最新'), added > 0 ? 'accent' : 'info');
+      pushToast(note || (added > 0 ? `已补齐 ${added} 张写真` : '写真已是最新'), added > 0 ? 'accent' : 'info');
     },
     onError: () => pushToast('补图失败，请检查服务连接和代理设置后重试', 'danger'),
   });
@@ -202,7 +214,7 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
     onSuccess: async (_, change) => {
       if ('add' in change) { setAdding(false); setLink(''); }
       await refresh();
-      pushToast('写真画廊已更新', 'accent');
+      pushToast('写真已更新', 'accent');
     },
     onError: (err) => pushToast(err.message || '写真更新失败，请检查图片和操作权限', 'danger'),
   });
@@ -215,10 +227,15 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
     <section className="space-y-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5">
-          <h2 className="font-bold text-lg text-white">生活化写真墙</h2>
+          <h2 className="font-bold text-lg text-white">写真</h2>
           {photos.length > 0 ? (
             <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--soft)] text-[var(--ink)] tabular-nums">
-              {photos.length} 张高清写真
+              {photos.length} 张
+            </span>
+          ) : null}
+          {warming ? (
+            <span className="inline-flex items-center gap-1.5 text-xs text-[var(--text-dim)]">
+              <RefreshCw className="size-3 animate-spin text-[var(--ink)]" /> 自动补齐中…
             </span>
           ) : null}
         </div>
@@ -229,14 +246,14 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
               e.target.value = '';
               if (upload) edit.mutate({ upload });
             }} />
-          <GlassCapsule size="sm" active={photos.length < 16} disabled={busy} onClick={() => autoFetch.mutate()}>
-            <RefreshCw className={`size-3.5 ${autoFetch.isPending ? 'animate-spin' : ''}`} />
-            {autoFetch.isPending ? '正在多源找图并去重…' : photos.length < 16 ? '一键铺满写真墙' : '继续补齐 / 深度去重'}
+          <GlassCapsule size="sm" disabled={busy || warming} onClick={() => autoFetch.mutate()}>
+            <RefreshCw className={`size-3.5 ${autoFetch.isPending || warming ? 'animate-spin' : ''}`} />
+            {autoFetch.isPending || warming ? '补齐中…' : '刷新'}
           </GlassCapsule>
           <GlassCapsule size="sm" disabled={busy} onClick={() => input.current?.click()}>
-            <ImageIcon className="w-3.5 h-3.5" /> 上传本地写真
+            <ImageIcon className="w-3.5 h-3.5" /> 上传
           </GlassCapsule>
-          <GlassCapsule size="sm" active={adding} disabled={busy} onClick={() => setAdding(!adding)}>添加链接</GlassCapsule>
+          <GlassCapsule size="sm" active={adding} disabled={busy} onClick={() => setAdding(!adding)}>链接</GlassCapsule>
         </div>
       </div>
       {isError && <GlassCapsule size="sm" onClick={() => void refetch()}>写真加载失败，点击重试</GlassCapsule>}
@@ -273,7 +290,7 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
                 </button>
                 {p.source === 'gallery' && (
                   <button aria-label="删除写真" disabled={busy}
-                    onClick={() => { if (window.confirm('从写真墙移除这张图片？')) edit.mutate({ remove: p.raw_url || p.url }); }}
+                    onClick={() => { if (window.confirm('移除这张写真？')) edit.mutate({ remove: p.raw_url || p.url }); }}
                     className="absolute top-2 right-2 rounded-full bg-black/70 p-2 cursor-pointer md:opacity-0 group-hover:opacity-100 focus:opacity-100">
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -284,7 +301,7 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
           {photos.length > 24 && (
             <div className="flex justify-center">
               <GlassCapsule size="sm" onClick={() => setExpanded(prev => !prev)}>
-                {expanded ? '收起写真墙' : `展开全部 ${photos.length} 张高清写真`}
+                {expanded ? '收起' : `展开全部 ${photos.length} 张`}
               </GlassCapsule>
             </div>
           )}
@@ -528,12 +545,11 @@ export const ActorDetailPage: React.FC = () => {
       {actorStills.length > 0 ? (
         <section>
           <SectionHeader
-            title="精选剧照墙"
+            title="剧照"
             badge={`${actorStills.length} 张`}
-            subtitle="点击任意剧照直达对应影片详情，支持换一批探索更多作品瞬间"
             action={
               <GlassCapsule size="sm" onClick={() => setStillsSeed((s) => s + 1)}>
-                <RefreshCw className={`w-3.5 h-3.5 ${stillsLoading ? 'animate-spin' : ''}`} /> 换一批剧照
+                <RefreshCw className={`w-3.5 h-3.5 ${stillsLoading ? 'animate-spin' : ''}`} /> 换一批
               </GlassCapsule>
             }
           />

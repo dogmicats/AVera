@@ -315,6 +315,10 @@ class DiscoveryDomainService:
         self._gf_probe_inflight = set()
         self._gallery_bg_inflight: set[int] = set()
         self._gallery_bg_at: dict[int, float] = {}
+        self._gallery_autofill_lock = threading.Lock()
+        self._gallery_autofill_inflight: set[int] = set()
+        self._gallery_autofill_at: dict[int, float] = {}
+        self._gallery_autofill_sem = threading.Semaphore(2)
         self._sns_probe_at: dict[int, float] = {}
         self._save_lock = threading.Lock()
         self.image_url_fn: Callable[[str], str] | None = None
@@ -1277,7 +1281,7 @@ class DiscoveryDomainService:
         nm = str(row["canonical_name"])
         bio = json.loads(row["bio_json"] or "{}")
         aliases = json.loads(row["aliases_json"] or "[]")
-        gallery = self.list_actor_gallery(actor_id, user_id=user_id)
+        gallery = self.list_actor_gallery(actor_id, user_id=user_id, auto_fill=False)
         avatars = gallery["items"]
         with self.db.user_db() as uconn:
             is_fav = bool(
@@ -1782,7 +1786,35 @@ class DiscoveryDomainService:
                 conn.executemany("DELETE FROM actor_gallery WHERE id=?", [(i,) for i in drop_ids])
         return len(drop_ids)
 
-    def list_actor_gallery(self, actor_id: int, *, user_id: int = 1) -> dict[str, Any]:
+    def _kick_gallery_autofill(self, actor_id: int, user_id: int) -> bool:
+        """首次访问写真数量不足的演员页时，后台静默并发多源补齐并深度去重（6 小时防重入冷却，最多 2 路并发）。"""
+        now_ts = time.time()
+        with self._gallery_autofill_lock:
+            if actor_id in self._gallery_autofill_inflight:
+                return True
+            if (now_ts - self._gallery_autofill_at.get(actor_id, 0.0)) < 21600.0:
+                return False
+            self._gallery_autofill_inflight.add(actor_id)
+            self._gallery_autofill_at[actor_id] = now_ts
+
+        def _worker() -> None:
+            acquired = False
+            try:
+                self._gallery_autofill_sem.acquire()
+                acquired = True
+                self.gallery_fetch(actor_id, limit=36, user_id=user_id)
+            except Exception:
+                pass
+            finally:
+                if acquired:
+                    self._gallery_autofill_sem.release()
+                with self._gallery_autofill_lock:
+                    self._gallery_autofill_inflight.discard(actor_id)
+
+        threading.Thread(target=_worker, daemon=True, name=f"gal-fill-{actor_id}").start()
+        return True
+
+    def list_actor_gallery(self, actor_id: int, *, user_id: int = 1, auto_fill: bool = True) -> dict[str, Any]:
         actor = self._actor_row(actor_id)
         name = actor["canonical_name"]
         aliases = json.loads(actor["aliases_json"] or "[]")
@@ -1860,8 +1892,16 @@ class DiscoveryDomainService:
         for raw in gf_live:
             add(raw, "gfriends")
 
-        # Kick off non-blocking fingerprint warmup for uncached remote URLs so cross-studio duplicates vanish automatically
-        if need_bg_fp and self.vision._transport is None:
+        local_saved = sum(1 for p in photos if p.get("source") in ("gallery", "photo"))
+        warming = actor_id in self._gallery_autofill_inflight
+        if (
+            auto_fill
+            and local_saved < 18
+            and self.vision._transport is None
+            and "PYTEST_CURRENT_TEST" not in os.environ
+        ):
+            warming = self._kick_gallery_autofill(actor_id, user_id)
+        elif need_bg_fp and self.vision._transport is None and "PYTEST_CURRENT_TEST" not in os.environ:
             now_ts = time.time()
             if actor_id not in self._gallery_bg_inflight and (now_ts - self._gallery_bg_at.get(actor_id, 0.0)) > 180.0:
                 self._gallery_bg_inflight.add(actor_id)
@@ -1873,7 +1913,13 @@ class DiscoveryDomainService:
                     name=f"gf-fp-{actor_id}",
                 ).start()
 
-        return {"ok": True, "actor_id": actor_id, "items": [p["url"] for p in photos], "photos": photos}
+        return {
+            "ok": True,
+            "actor_id": actor_id,
+            "warming": warming,
+            "items": [p["url"] for p in photos],
+            "photos": photos,
+        }
 
     def gallery_fetch(self, actor_id: int, limit: int = 36, *, user_id: int = 1) -> dict[str, Any]:
         from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1976,7 +2022,7 @@ class DiscoveryDomainService:
                         added += ins
                         sources_hit.add(src_tag)
 
-        gal = self.list_actor_gallery(actor_id, user_id=user_id)
+        gal = self.list_actor_gallery(actor_id, user_id=user_id, auto_fill=False)
         total_now = len(gal["photos"])
         parts: list[str] = []
         if added > 0:
