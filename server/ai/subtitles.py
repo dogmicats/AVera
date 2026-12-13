@@ -784,7 +784,7 @@ class SubtitlePlotService:
 
     def backfill_plot_tags_zero_ai(self, *, tag_names: list[str] | None = None) -> dict[str, Any]:
         """Zero-LLM-token retro-matcher: binds newly added/promoted plot tags onto ALL already-split films
-        by scanning existing media_chapters (`chapters_json` + `summary`) and catalog metadata in <1s.
+        using a single compiled C-level regex pass over existing media_chapters & catalog metadata (~1s for 10k+ films).
         """
         t0 = time.monotonic()
         now = utc_now_iso()
@@ -803,10 +803,20 @@ class SubtitlePlotService:
                         "SELECT name FROM plot_tags WHERE status IN ('seed', 'promoted') ORDER BY hit_count DESC"
                     ).fetchall()
                 ]
+            if not target_tags:
+                return {"ok": True, "tags_scanned": 0, "films_scanned": 0, "new_bindings": 0, "elapsed_ms": 0}
             aliases_by_tag: dict[str, list[str]] = {}
             for r in uconn.execute("SELECT alias, target FROM plot_tag_aliases").fetchall():
                 aliases_by_tag.setdefault(str(r["target"]), []).append(str(r["alias"]))
 
+            ph_ex = ",".join("?" * len(target_tags))
+            existing_pairs = {
+                (str(r[0]), str(r[1]))
+                for r in uconn.execute(
+                    f"SELECT canonical_key, tag_name FROM media_plot_tags WHERE tag_name IN ({ph_ex})",
+                    tuple(target_tags),
+                ).fetchall()
+            }
             chap_rows = uconn.execute(
                 "SELECT canonical_key, summary, chapters_json FROM media_chapters WHERE status = 'ok'"
             ).fetchall()
@@ -818,61 +828,73 @@ class SubtitlePlotService:
                 for r in cconn.execute("SELECT canonical_key, title, plot, tags_json FROM catalog_items").fetchall()
             }
 
-        # Precompile search terms per tag
-        tag_terms: list[tuple[str, list[str], list[list[str]]]] = []
+        # Build term -> tag_names lookup and compile single-pass C-level regexes
+        term_to_tags: dict[str, set[str]] = {}
         for tn in target_tags:
-            all_t = list(dict.fromkeys([tn.lower(), *(a.lower() for a in aliases_by_tag.get(tn, []))]))
-            # 2-char bigram sets for 4+ char tropes
-            bigrams = [
-                [t[i : i + 2] for i in range(0, len(t) - 1, 2) if len(t[i : i + 2]) == 2]
-                for t in all_t
-                if len(t) >= 4
-            ]
-            tag_terms.append((tn, all_t, [bg for bg in bigrams if len(bg) >= 2]))
+            for raw_t in (tn, *aliases_by_tag.get(tn, [])):
+                tl = raw_t.strip().lower()
+                if len(tl) >= 2:
+                    term_to_tags.setdefault(tl, set()).add(tn)
+        if not term_to_tags:
+            return {"ok": True, "tags_scanned": len(target_tags), "films_scanned": 0, "new_bindings": 0, "elapsed_ms": 0}
+
+        sorted_terms = sorted(term_to_tags.keys(), key=len, reverse=True)
+        chap_re = re.compile("|".join(re.escape(t) for t in sorted_terms))
+        cat_terms = [t for t in sorted_terms if len(t) >= 3]
+        cat_re = re.compile("|".join(re.escape(t) for t in cat_terms)) if cat_terms else None
+
+        # Optional 2-char bigram fallback ONLY for targeted 1..10 tags (e.g. newly added/promoted tag)
+        bigram_rules: list[tuple[str, list[list[str]]]] = []
+        if tag_names and len(target_tags) <= 10:
+            for tn in target_tags:
+                bgs = [
+                    [t[i : i + 2] for i in range(0, len(t) - 1, 2) if len(t[i : i + 2]) == 2]
+                    for t in (tn.lower(), *(a.lower() for a in aliases_by_tag.get(tn, [])))
+                    if len(t) >= 4
+                ]
+                bgs = [bg for bg in bgs if len(bg) >= 2]
+                if bgs:
+                    bigram_rules.append((tn, bgs))
 
         new_pairs: list[tuple[str, str, float, str]] = []
         films_scanned = 0
         for r in chap_rows:
             ck = str(r["canonical_key"])
-            if ck not in real_catalog:
+            cat_low = real_catalog.get(ck)
+            if cat_low is None:
                 continue
             films_scanned += 1
+            raw_chap = str(r["chapters_json"] or "")
+            if "\\u" in raw_chap:
+                try:
+                    raw_chap = json.dumps(json.loads(raw_chap), ensure_ascii=False)
+                except Exception:
+                    pass
             summary_low = str(r["summary"] or "").lower()
-            cat_low = real_catalog[ck]
-            try:
-                chs = json.loads(r["chapters_json"] or "[]")
-            except Exception:
-                chs = []
-            # Build compact searchable text from structured chapters (already paid LLM once!)
-            title_blob = " ".join(str(ch.get("title") or "") for ch in chs).lower()
-            body_blob = " ".join(
-                f"{ch.get('title', '')} {ch.get('detail', '')} {ch.get('summary', '')} {ch.get('quote_text', '')}"
-                for ch in chs
-            ).lower()
-            full_blob = f"{summary_low} {body_blob}"
-            for tn, terms, bigram_sets in tag_terms:
-                matched = False
-                conf = 0.0
-                for term in terms:
-                    if term in title_blob or term in summary_low:
-                        matched = True
-                        conf = 0.95
-                        break
-                    if term in body_blob:
-                        matched = True
-                        conf = 0.85
-                        break
-                    if len(term) >= 3 and term in cat_low:
-                        matched = True
-                        conf = 0.78
-                        break
-                if not matched and bigram_sets:
-                    for bg in bigram_sets:
-                        if all(g in full_blob for g in bg):
-                            matched = True
-                            conf = 0.75
+            chap_low = f"{summary_low} {raw_chap.lower()}"
+
+            matched_conf: dict[str, float] = {}
+            for hit in set(chap_re.findall(chap_low)):
+                conf = 0.92 if hit in summary_low else 0.85
+                for tn in term_to_tags[hit]:
+                    if conf > matched_conf.get(tn, 0.0):
+                        matched_conf[tn] = conf
+            if cat_re is not None and cat_low:
+                for hit in set(cat_re.findall(cat_low)):
+                    for tn in term_to_tags[hit]:
+                        if 0.78 > matched_conf.get(tn, 0.0):
+                            matched_conf[tn] = 0.78
+            if bigram_rules:
+                for tn, bgs in bigram_rules:
+                    if tn in matched_conf:
+                        continue
+                    for bg in bgs:
+                        if all(g in chap_low for g in bg):
+                            matched_conf[tn] = 0.75
                             break
-                if matched:
+            for tn, conf in matched_conf.items():
+                if (ck, tn) not in existing_pairs:
+                    existing_pairs.add((ck, tn))
                     new_pairs.append((ck, tn, conf, now))
 
         inserted = 0
@@ -884,7 +906,6 @@ class SubtitlePlotService:
                     chunk,
                 )
                 inserted += max(0, int(cur.rowcount or 0))
-            # Refresh hit_count for touched tags
             if target_tags:
                 ph = ",".join("?" * len(target_tags))
                 cnts = dict(
