@@ -18,7 +18,23 @@ CREATE TABLE IF NOT EXISTS pending_key_migrations (
 );
 """
 
-CATALOG_SCHEMA_V1 = PENDING_KEY_MIGRATIONS + """
+TASK_LOG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS task_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL DEFAULT 'scrape',
+    action TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ok',
+    summary TEXT NOT NULL DEFAULT '',
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    item_id INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_task_logs_created ON task_logs(created_at DESC, id DESC);
+"""
+
+CATALOG_SCHEMA_V1 = PENDING_KEY_MIGRATIONS + TASK_LOG_SCHEMA + """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version    INTEGER PRIMARY KEY,
     applied_at TEXT NOT NULL,

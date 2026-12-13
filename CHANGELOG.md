@@ -3,7 +3,19 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 20:22
+## [0.3.5-m3.5.1] - 2026-12-13 20:40
+
+> 影响前序版本：① **彻底修复「纠偏重刮成功后元数据未刷新、旧错号空壳残留」缺陷**：收件箱单条纠偏、批量重刮、整组重刮与详情页重刮在命中正确番号后，现自动把原视频文件从旧错号空壳（如 `SONE-2001 / HMN-7880 / GVH-8520 / NONSTD-*`）改挂到正式影片、无损迁移用户收藏/进度/评分/笔记并清理已无片源的旧空壳条目（绝不删硬盘文件），同步新增「修复历史空壳」一键对账；② **管理工作台新增独立「任务日志」中心**（刮削中心与详情页重刮条均可一键直达），聚合刮削、收件箱、自动入库、字幕与后台维护任务，支持按分类/状态/关键词筛选、展开完整分步明细（解析番号 → 逐源命中/耗时/报错 → 封面剧照 → 文件归并与空壳清理）、直跳影片及一键复制详情，日志表自带 1,000 条滚动上限清理。
+
+### Upgraded & Fixed (纠偏重刮自动归并片源与清理空壳 + 统一分步「任务日志」中心)
+- **纠偏归并与历史空壳修复 (`server/scraper/triage.py`, `server/api/v1/m2_router.py`, `tests/test_wave123_backend.py`)**:
+  - `TriageInboxService` 新增 `_relink_file_to_item()` 并在 `fix_with_number`、`batch_action('retry')`、`resolve_cluster`、`rescrape_item` 全部接入：自动改挂 `catalog_sources`、无损迁移 `user.db` 个人记录、删除已无片源的旧空壳条目，并刷新分组与首页缓存；
+  - 新增 `reconcile_resolved_triage()` 与 `POST /api/v1/triage/reconcile`，可一键修复此前已标记 `resolved` 但文件仍滞留在旧错号空壳的历史条目。
+- **统一「任务日志」持久化与聚合视图 (`server/domains/task_logs.py`, `server/db/schema.py`, `server/context.py`, `apps/web/src/components/admin/TaskLogsPanel.tsx`, `apps/web/src/pages/AdminConsolePage.tsx`, `apps/web/src/components/admin/ScraperCenterPanel.tsx`, `apps/web/src/pages/DetailPage.tsx`, `apps/web/src/api/averaV1.ts`, `packages/api-schema/openapi-v1.json`)**:
+  - 新增 `task_logs` 表（自动滚动保留最新 1,000 条）与 `TaskLogService`，提供 `GET /api/v1/tasks/logs`（聚合 `task_logs`、`ingest_pipeline_jobs`、`caretaker_runs`、`subtitle_auto_tasks`）与 `DELETE /api/v1/tasks/logs`；
+  - 管理工作台新增「任务日志」独立页签与 `TaskLogsPanel.tsx`，支持分类/状态/搜索筛选、分步时间线展开、一键修复历史空壳、直跳影片与复制日志详情。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 20:22)
 
 > 影响前序版本：① **影片详情页新增「快捷重新刮削与原地纠偏归并」**：遇到未刮削成功或档案缺失的影片时，详情页自动展开内联纠偏重刮条并按最新规则预填猜中番号（如 `SHKD-675`），支持一键「立即刮削」、回车提交、记住站点前缀、实时加载与失败原因行内提示，刮中后自动把原文件、收藏、进度与笔记无损归并到正式影片并清理空壳条目；② 详情页右上角原「刷新信息」整合升级为「重新刮削」（随时可对任意影片展开联网重刮，原零联网缓存重算保留在面板内「仅重算缓存」），并彻底修复无封面/加载失败时的浏览器破图占位。
 

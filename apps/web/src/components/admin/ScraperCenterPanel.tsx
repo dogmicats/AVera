@@ -216,6 +216,7 @@ export const ScraperCenterPanel: React.FC<{
   inboxFailed: boolean;
 }> = ({ libs, inboxItems, refetchInbox, inboxLoading, inboxFailed }) => {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { pushToast } = useApp();
 
   const [params, setParams] = useSearchParams();
@@ -363,7 +364,10 @@ export const ScraperCenterPanel: React.FC<{
     setInboxPage(index);
     setSelectedTriageIds([]);
   };
-  const refreshTriage = () => Promise.all([refetchInbox(), refetchClusters(), refetchPipe()]);
+  const refreshTriage = () => Promise.all([
+    refetchInbox(), refetchClusters(), refetchPipe(),
+    ...['home', 'browse', 'item', 'task-logs'].map(key => queryClient.invalidateQueries({ queryKey: [key] })),
+  ]);
 
   const runBatchTriage = async (action: TriageBatchAction) => {
     if (triageBusy || (action !== 'purge_sidecars' && !selectedIds.length)) return;
@@ -499,6 +503,7 @@ export const ScraperCenterPanel: React.FC<{
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=logs')}>查看任务日志 →</GlassCapsule>
           <GlassCapsule size="sm" title="刷新状态" onClick={() => { void refetchPipe(); void refetchInbox(); }}>
             <RefreshCw className="w-3.5 h-3.5" /> 刷新
           </GlassCapsule>

@@ -39,6 +39,7 @@ from server.domains.preferences_qr import PreferencesAndQRService
 from server.domains.query_builder import UnifiedQueryBuilder
 from server.domains.search_stats_tier import SearchStatsTierService
 from server.domains.smart_groups import SmartGroupService
+from server.domains.task_logs import TaskLogService
 from server.ingest.pipeline import AutoIngestPipeline
 from server.ingest.pool import SubscriptionPoolService
 from server.ingest.sniffer import ResourceSnifferService
@@ -64,6 +65,20 @@ from server.scraper.rule_packs import RulePackManager
 from server.scraper.trailers import TrailerProxyService
 from server.scraper.translator import MetadataTranslator
 from server.scraper.triage import TriageInboxService
+
+
+class _BackgroundScraper:
+    """Keep source telemetry that the background jobs otherwise discard after each lookup."""
+
+    def __init__(self, triage: TriageInboxService, category: str) -> None:
+        self.triage = triage
+        self.category = category
+
+    def scrape_number(self, raw_number: str, **options: Any) -> dict[str, Any]:
+        return self.triage.run_scrape_task(self.category, f"{self.category}_scrape", raw_number, **options)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.triage.engine, name)
 
 
 class AppContext:
@@ -110,7 +125,8 @@ class AppContext:
             self.proxy_router,
             assets_dir=settings.assets_dir,
         )
-        self.triage = TriageInboxService(self.db, self.scraper)
+        self.task_logs = TaskLogService(self.db)
+        self.triage = TriageInboxService(self.db, self.scraper, task_logs=self.task_logs)
         self.llm = LLMCore(self.db, self.proxy_router)
         self.translator = MetadataTranslator(self.db, self.llm)
         self.trailers = TrailerProxyService(self.db, self.proxy_router, enabled=settings.trailers_enabled)
@@ -166,7 +182,7 @@ class AppContext:
         self.ingest_pipeline = AutoIngestPipeline(
             self.db,
             local_provider=self.local_provider,
-            scraper=self.scraper,
+            scraper=_BackgroundScraper(self.triage, "ingest"),
             subtitles=self.subtitles,
             palettes=self.palettes,
             vision=self.vision,
@@ -249,7 +265,7 @@ class AppContext:
         for svc in (self.search_stats_tier, self.search_curate, self.shorts, self.ingest_pipeline):
             setattr(svc, "smart_groups", self.smart_groups)
         # Wire scraper + signer + creator_enrichment into caretaker, search_curate & ingest_pipeline
-        setattr(self.caretaker, "scraper", self.scraper)
+        setattr(self.caretaker, "scraper", _BackgroundScraper(self.triage, "caretaker"))
         setattr(self.caretaker, "creator_enrichment", self.creator_enrichment)
         setattr(self.caretaker, "proxy_router", self.proxy_router)
         setattr(self.caretaker, "assets_dir", settings.assets_dir)

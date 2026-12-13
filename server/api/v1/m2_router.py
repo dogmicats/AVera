@@ -17,6 +17,15 @@ from server.scraper.cropper import smart_crop_poster
 from server.scraper.rule_packs import RulePackValidationError
 
 
+def _refresh_catalog(ctx: AppContext, keys: list[str]) -> None:
+    for key in dict.fromkeys(filter(None, keys)):
+        try:
+            ctx.smart_groups.recompute_item_by_ck(key)
+        except Exception:
+            pass  # Group refresh must not mask a successful scrape.
+    ctx._home_snapshot_cache.clear()
+
+
 class ScrapeRequest(BaseModel):
     number: str
     file_path: str = ""
@@ -204,14 +213,17 @@ def build_m2_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.scraper.scrape_number(
-            payload.number,
+        res = ctx.triage.run_scrape_task(
+            "scrape", "manual_scrape", payload.number, engine=ctx.scraper,
             file_path=payload.file_path,
             library_key=payload.library_key,
             use_cache=payload.use_cache,
             persist=payload.persist,
             only_sources=payload.only_sources,
         )
+        if res.get("ok") and payload.persist:
+            _refresh_catalog(ctx, [res.get("canonical_key", "")])
+        return res
 
     @router.post("/items/{item_id}/rescrape")
     def rescrape_item(
@@ -227,11 +239,7 @@ def build_m2_router() -> APIRouter:
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         if res.get("ok"):
-            try:
-                ctx.smart_groups.recompute_item_by_ck(res["canonical_key"])
-            except Exception:
-                pass  # Group refresh must not mask a successful scrape.
-            ctx._home_snapshot_cache.clear()
+            _refresh_catalog(ctx, [res["canonical_key"]])
         return res
 
     @router.post("/scraper/recompute/{canonical_key}")
@@ -409,6 +417,27 @@ def build_m2_router() -> APIRouter:
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.get("/tasks/logs")
+    def task_logs(
+        category: str = "all", status: str = "all", q: str = "", limit: int = Query(80, ge=1, le=1000),
+        _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.task_logs.list_logs(category=category, status=status, q=q, limit=limit)
+
+    @router.delete("/tasks/logs")
+    def clear_task_logs(
+        _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.task_logs.clear_logs()
+
+    @router.post("/triage/reconcile")
+    def triage_reconcile(
+        _admin: AuthPrincipal = Depends(require_admin), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        res = ctx.triage.reconcile_resolved_triage()
+        _refresh_catalog(ctx, [pair["to"] for pair in res["pairs"]])
+        return res
+
     # --- Triage Inbox (Actionable Fix Quadruple) ---
 
     @router.get("/triage/inbox")
@@ -444,12 +473,8 @@ def build_m2_router() -> APIRouter:
                 set_dir_default=payload.set_dir_default,
                 triage_ids=payload.triage_ids,
             )
-            if hasattr(ctx, "smart_groups") and res.get("resolved_canonical_keys"):
-                for ck in res["resolved_canonical_keys"]:
-                    try:
-                        ctx.smart_groups.recompute_item_by_ck(ck)
-                    except Exception:
-                        pass
+            if res.get("ok"):
+                _refresh_catalog(ctx, res.get("resolved_canonical_keys", []))
             return res
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -462,7 +487,10 @@ def build_m2_router() -> APIRouter:
     ) -> dict[str, Any]:
         """Batch triage actions: ignore, non_standard, retry, or purge_sidecars."""
         try:
-            return ctx.triage.batch_action(payload.ids, payload.action)
+            res = ctx.triage.batch_action(payload.ids, payload.action)
+            if res.get("ok"):
+                _refresh_catalog(ctx, res.get("resolved_canonical_keys", []))
+            return res
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -474,12 +502,15 @@ def build_m2_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         try:
-            return ctx.triage.fix_with_number(
+            res = ctx.triage.fix_with_number(
                 triage_id,
                 payload.manual_number,
                 learn_affix=payload.learn_affix,
                 only_sources=payload.only_sources,
             )
+            if res.get("ok"):
+                _refresh_catalog(ctx, [res["scrape_result"].get("canonical_key", "")])
+            return res
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

@@ -165,7 +165,7 @@ function RescrapePanel({ detail, canonicalKey, needsScrape, onClose }: {
       // The previous ID no longer exists after a merge. Refresh the destination even if it was cached.
       void qc.invalidateQueries({ queryKey: ['item', metaId], refetchType: moved ? 'none' : 'active' });
       if (moved) void qc.invalidateQueries({ queryKey: ['item', res.item_id] });
-      for (const key of ['home', 'browse', 'v1-triage-inbox']) {
+      for (const key of ['home', 'browse', 'v1-triage-inbox', 'task-logs']) {
         void qc.invalidateQueries({ queryKey: [key] });
       }
     },
@@ -198,6 +198,9 @@ function RescrapePanel({ detail, canonicalKey, needsScrape, onClose }: {
           <Sparkles className="w-4 h-4 mt-0.5 shrink-0 text-[var(--ink)]" />
           {needsScrape ? '当前影片尚未匹配档案 · 核对番号即可一键重新刮削' : '重新联网刮削 · 补齐最新封面、演职员与剧照'}
         </span>
+        <GlassCapsule type="button" size="sm" onClick={() => navigate('/admin?tab=logs')}>
+          查看任务日志 →
+        </GlassCapsule>
         {recognized && (
           <span className="rounded-full border border-emerald-400/20 bg-emerald-400/10 px-2.5 py-1 text-xs text-emerald-300">
             自动识别：{detail.suggested_number}

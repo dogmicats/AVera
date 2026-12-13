@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
 from pathlib import Path
 from typing import Any
 
 from server.db.canonical import normalize_number, parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.providers.base import upsert_catalog_item, upsert_catalog_source
+from server.domains.task_logs import TaskLogService
+from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
 from server.scraper.engine import ScraperEngine, sanitize_diagnostics
 
 
@@ -21,9 +24,10 @@ def _suggested_number(fp: str, stored: str) -> str:
 
 
 class TriageInboxService:
-    def __init__(self, db: DatabaseManager, engine: ScraperEngine) -> None:
+    def __init__(self, db: DatabaseManager, engine: ScraperEngine, task_logs: TaskLogService | None = None) -> None:
         self.db = db
         self.engine = engine
+        self.task_logs = task_logs
 
     def list_items(self, status: str = "open") -> list[dict[str, Any]]:
         with self.db.catalog_db() as conn:
@@ -73,6 +77,227 @@ class TriageInboxService:
             "active_rule_pack_version": self.engine.rules.active.get("version", ""),
         })
 
+    def _relink_file_to_item(
+        self, file_path: str, target_item_id: int, target_ck: str, *,
+        source_item_id: int = 0, library_key: str = "", historical: bool = False,
+    ) -> dict[str, Any]:
+        """A triage correction owns one path. Only a detail merge owns the whole original item."""
+        info = {"relinked_sources": 0, "migrated_from": [], "removed_orphan_items": []}
+        now = utc_now_iso()
+        with self.db.catalog_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute(
+                "SELECT 1 FROM catalog_items WHERE id=? AND canonical_key=?", (target_item_id, target_ck),
+            ).fetchone():
+                if historical:
+                    return info
+                raise ValueError("目标影片已变更，请刷新后重试")
+            if historical and not conn.execute(
+                "SELECT 1 FROM scrape_triage_inbox WHERE file_path=? AND status='resolved' AND resolved_canonical_key=?",
+                (file_path, target_ck),
+            ).fetchone():
+                return info
+
+            paths = {file_path} if file_path else set()
+            if file_path.startswith("nonstd://"):
+                # Synthetic inbox references must never turn into playable files.
+                old = conn.execute("SELECT id FROM catalog_items WHERE canonical_key=?",
+                                   (file_path.removeprefix("nonstd://"),)).fetchone()
+                source_item_id = old["id"] if old else 0
+            if source_item_id:
+                paths.update(r[0] for r in conn.execute(
+                    "SELECT file_path FROM catalog_sources WHERE item_id=? AND file_path<>''", (source_item_id,),
+                ))
+                old = conn.execute("SELECT canonical_key FROM catalog_items WHERE id=?", (source_item_id,)).fetchone()
+                if old:
+                    paths.add(f"nonstd://{old[0]}")
+
+            old_ids = {source_item_id} if source_item_id and source_item_id != target_item_id else set()
+            for fp in sorted(paths):
+                if fp.startswith("nonstd://"):
+                    continue
+                # Respect legacy native paths as well as the provider's slash-normalized paths.
+                norm = canonical_source_path(fp)
+                sources = conn.execute(
+                    "SELECT DISTINCT item_id, file_path FROM catalog_sources WHERE file_path IN (?,?)", (fp, norm),
+                ).fetchall()
+                for row in sources:
+                    old_id = row["item_id"]
+                    if old_id == target_item_id:
+                        continue
+                    old_ids.add(old_id)
+                    info["relinked_sources"] += conn.execute(
+                        "UPDATE OR IGNORE catalog_sources SET item_id=?, updated_at=? WHERE item_id=? AND file_path=?",
+                        (target_item_id, now, old_id, row["file_path"]),
+                    ).rowcount
+                    # An ignored update must never discard the only playable copy.
+                    conn.execute(
+                        "DELETE FROM catalog_sources WHERE item_id=? AND file_path=? AND EXISTS "
+                        "(SELECT 1 FROM catalog_sources WHERE item_id=? AND file_path=?)",
+                        (old_id, row["file_path"], target_item_id, row["file_path"]),
+                    )
+                if not sources and not historical:
+                    upsert_catalog_source(
+                        conn, item_id=target_item_id, provider="local", library_key=library_key or "local",
+                        file_path=fp, external_id=norm, version_tags=parse_media_identity(fp).version_tags,
+                    )
+                    info["relinked_sources"] += 1
+
+            if source_item_id and source_item_id != target_item_id:
+                # Remote streams can have an empty file_path. Scope them strictly by original item.
+                info["relinked_sources"] += conn.execute(
+                    "UPDATE catalog_sources SET item_id=?, updated_at=? WHERE item_id=? AND file_path=''",
+                    (target_item_id, now, source_item_id),
+                ).rowcount
+
+            for old_id in sorted(old_ids):
+                old = conn.execute("SELECT canonical_key FROM catalog_items WHERE id=?", (old_id,)).fetchone()
+                if not old or conn.execute("SELECT 1 FROM catalog_sources WHERE item_id=? LIMIT 1", (old_id,)).fetchone():
+                    continue
+                old_ck = old[0]
+                # Journal before deleting. The same idempotent replay runs at startup after interruption.
+                conn.execute(
+                    "INSERT OR IGNORE INTO pending_key_migrations(old_key,new_key,created_at) VALUES(?,?,?)",
+                    (old_ck, target_ck, now),
+                )
+                conn.execute("DELETE FROM item_completeness WHERE item_id=?", (old_id,))
+                conn.execute("DELETE FROM catalog_fts WHERE rowid=?", (old_id,))
+                conn.execute("DELETE FROM catalog_items WHERE id=?", (old_id,))
+                info["migrated_from"].append(old_ck)
+                info["removed_orphan_items"].append(old_id)
+            conn.executemany(
+                "UPDATE scrape_triage_inbox SET status='resolved', resolved_canonical_key=?, updated_at=? WHERE file_path=?",
+                [(target_ck, now, fp) for fp in paths],
+            )
+        if info["migrated_from"]:
+            self.db.replay_key_migrations()
+        return info
+
+    def reconcile_resolved_triage(self) -> dict[str, Any]:
+        started = time.perf_counter()
+        with self.db.catalog_db() as conn:
+            rows = conn.execute(
+                "SELECT t.file_path, dest.id, dest.canonical_key, src.canonical_key AS old_ck "
+                "FROM scrape_triage_inbox t JOIN catalog_items dest ON dest.canonical_key=t.resolved_canonical_key "
+                "JOIN catalog_sources s ON s.file_path=t.file_path AND s.item_id<>dest.id "
+                "JOIN catalog_items src ON src.id=s.item_id "
+                "WHERE t.status='resolved' AND t.resolved_canonical_key<>'' AND t.file_path<>'' ORDER BY t.id"
+            ).fetchall()
+        candidates = {}
+        for row in rows:
+            key = (row["file_path"], row["id"], row["canonical_key"])
+            candidates.setdefault(key, set()).add(row["old_ck"])
+        pairs, steps = [], []
+        removed = 0
+        for (fp, target_id, ck), old_keys in candidates.items():
+            info = self._relink_file_to_item(fp, target_id, ck, historical=True)
+            if not info["relinked_sources"]:
+                continue
+            count = len(info["removed_orphan_items"])
+            removed += count
+            pairs.append({"file_path": fp, "from": sorted(old_keys), "to": ck, "item_id": target_id, **info})
+            steps.append({"step": "文件重挂", "status": "ok",
+                          "detail": f"{', '.join(sorted(old_keys))} → {ck} · {fp} · 清理 {count} 个空壳"})
+        summary = f"修复 {len(pairs)} 个文件，清理 {removed} 个空壳"
+        if self.task_logs:
+            self.task_logs.record("triage", "reconcile", "历史空壳", "ok", summary,
+                                  steps=steps or [{"step": "检查归属", "status": "ok", "detail": "未发现错挂文件"}],
+                                  duration_ms=round((time.perf_counter() - started) * 1000))
+        return {"ok": True, "repaired_files": len(pairs), "removed_orphans": removed, "pairs": pairs}
+
+
+    def _log_scrape_task(
+        self, category: str, action: str, number: str, res: dict[str, Any], *,
+        file_path: str = "", relink_info: dict[str, Any] | None = None, duration_ms: int = 0,
+    ) -> None:
+        if not self.task_logs:
+            return
+        steps = []
+
+        def add(name: str, status: str, detail: str) -> None:
+            steps.append({"step": name, "status": status, "detail": detail})
+
+        ck = res.get("canonical_key") or number
+        iid = int(res.get("item_id") or 0)
+        add("核对番号", "info", f"{ck} · {file_path}" if file_path else ck)
+        errors = res.get("source_errors") or (res.get("diagnostics") or {}).get("source_errors") or {}
+        labels = {"hit": "命中", "cache_hit": "缓存命中", "miss": "未命中", "circuit_skipped": "冷却中，已跳过",
+                  "error": "请求失败", "blocked_tripped": "访问受限，已暂停", "degraded": "访问受限"}
+        seen = set()
+        for event in res.get("telemetry") or []:
+            name = event.get("source_id") or "未知来源"
+            seen.add(name)
+            state = event.get("status", "")
+            level = "ok" if state in ("hit", "cache_hit") else "warn" if state in ("miss", "circuit_skipped") else "error"
+            reason = event.get("error") or errors.get(name)
+            detail = f"{name} · {labels.get(state, state)} · {event.get('latency_ms', 0)} ms"
+            add(name, level, f"{detail} · {reason}" if reason else detail)
+        for name in res.get("sources_hit") or []:
+            if name not in seen:
+                add(name, "ok", f"{name} · 命中")
+        for name, reason in errors.items():
+            if name not in seen:
+                add(name, "error", f"{name} · {reason}")
+
+        meta = res.get("metadata") or {}
+        if res.get("ok"):
+            title = meta.get("title") or ck
+            summary = f"{title} · 命中 {len(res.get('sources_hit') or [])} 个来源"
+            add("影片资料", "ok", f"{title} · {'已保存' if iid else '仅预览'}")
+            if iid:
+                with self.db.catalog_db() as conn:
+                    art = conn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE id=?", (iid,)).fetchone()
+            else:
+                art = None
+            for label, key in (("封面", "poster"), ("背景图", "fanart")):
+                path = art[key + "_path"] if art else meta.get(key + "_url")
+                if path:
+                    add(label, "ok", "已关联远程图片" if path.startswith("http") else "已关联本地图片")
+                elif iid:
+                    add(label, "warn", "未找到图片")
+                else:
+                    add(label, "info", "预览模式未保存图片")
+        else:
+            summary = res.get("reason_human") or res.get("error") or "所有数据源均未命中该番号"
+            add("刮削异常", "error", summary)
+        if relink_info is not None:
+            n = relink_info["relinked_sources"]
+            old = "、".join(relink_info["migrated_from"])
+            removed = relink_info["removed_orphan_items"]
+            add("文件重挂", "ok", f"{file_path} → {ck} · 已关联 {n} 条片源" if n else "无需更改文件归属")
+            add("空壳清理", "ok", f"{old} → {ck} · 已迁移用户记录，移除 {len(removed)} 个空壳" if removed else "没有空壳需要移除")
+            if n:
+                summary += f" · 重挂 {n} 条片源"
+        status = "ok" if res.get("ok") else "warn" if action == "cluster_offline" else "error"
+        self.task_logs.record(category, action, ck, status, summary,
+                              steps=steps, item_id=iid, duration_ms=duration_ms or res.get("elapsed_ms", 0))
+
+    def run_scrape_task(
+        self, category: str, action: str, number: str, *, source_item_id: int = 0,
+        engine: ScraperEngine | None = None, **options: Any,
+    ) -> dict[str, Any]:
+        started = time.perf_counter()
+        fp = options.get("file_path", "")
+        res, relink = {}, None
+        try:
+            res = (engine or self.engine).scrape_number(number, **options)
+            correction = category == "triage" or source_item_id > 0
+            if correction and res.get("ok") and res.get("item_id") and options.get("persist", True):
+                relink = self._relink_file_to_item(
+                    fp, int(res["item_id"]), res.get("canonical_key") or normalize_number(number),
+                    source_item_id=source_item_id, library_key=options.get("library_key", ""),
+                )
+            return res
+        except Exception as exc:
+            res = {**res, "ok": False, "reason_human": str(exc)}
+            raise
+        finally:
+            try:
+                self._log_scrape_task(category, action, number, res, file_path=fp, relink_info=relink,
+                                      duration_ms=round((time.perf_counter() - started) * 1000))
+            except Exception:
+                logging.getLogger(__name__).exception("无法记录本次刮削日志")
+
     def fix_with_number(
         self,
         triage_id: int,
@@ -91,8 +316,8 @@ class TriageInboxService:
         if learn_affix:
             learned_rules = self.engine.affix.learn_from_correction(row["file_path"], manual_number)
 
-        res = self.engine.scrape_number(
-            manual_number,
+        res = self.run_scrape_task(
+            "triage", "triage_fix", manual_number,
             file_path=row["file_path"],
             library_key=row["library_key"],
             use_cache=True,
@@ -129,6 +354,8 @@ class TriageInboxService:
         target_num = normalize_number(target_raw)
         if not target_num or target_num.startswith("NONSTD-") or target_raw.upper().startswith("NONSTD-"):
             reason = "未能识别有效番号，请手动输入正确番号"
+            self._log_scrape_task("scrape", "detail_rescrape", target_raw or old_ck,
+                                  {"ok": False, "item_id": item_id, "error": reason}, file_path=first_fp)
             return {"ok": False, "item_id": item_id, "canonical_key": old_ck, "error": reason, "reason_human": reason}
 
         if learn_affix and manual and first_fp:
@@ -137,8 +364,9 @@ class TriageInboxService:
             except Exception:
                 pass  # An optional learned rule must not block the correction.
 
-        res = self.engine.scrape_number(
-            target_num, file_path=first_fp, library_key=first_lib, use_cache=use_cache, persist=True,
+        res = self.run_scrape_task(
+            "scrape", "detail_rescrape", target_num, source_item_id=item_id,
+            file_path=first_fp, library_key=first_lib, use_cache=use_cache, persist=True,
         )
         if not res.get("ok"):
             reason = res.get("reason_human") or res.get("error") or "所有数据源均未命中该番号"
@@ -150,55 +378,10 @@ class TriageInboxService:
         new_item_id = int(res.get("item_id") or 0) or item_id
         new_ck = str(res.get("canonical_key") or target_num)
         merged = new_item_id != item_id
-        now = utc_now_iso()
-        paths = [s["file_path"] for s in srcs if s["file_path"]]
-        paths.append(f"nonstd://{old_ck}")
-        with self.db.catalog_db() as conn:
-            if merged:
-                conn.execute(
-                    "UPDATE OR IGNORE catalog_sources SET item_id = ?, updated_at = ? WHERE item_id = ?",
-                    (new_item_id, now, item_id),
-                )
-                conn.execute("DELETE FROM catalog_sources WHERE item_id = ?", (item_id,))
-                if not conn.execute("SELECT 1 FROM catalog_sources WHERE item_id = ? LIMIT 1", (item_id,)).fetchone():
-                    conn.execute("DELETE FROM item_completeness WHERE item_id = ?", (item_id,))
-                    conn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (item_id,))
-                    conn.execute("DELETE FROM catalog_items WHERE id = ?", (item_id,))
-            conn.execute(
-                "UPDATE scrape_triage_inbox SET status='resolved', resolved_canonical_key=?, updated_at=? "
-                f"WHERE file_path IN ({','.join('?' for _ in paths)})",
-                (new_ck, now, *paths),
-            )
-            if old_ck and new_ck != old_ck:
-                # Keep the change replayable if the separate user DB is temporarily unavailable.
-                conn.execute(
-                    "INSERT OR IGNORE INTO pending_key_migrations(old_key, new_key, created_at) VALUES(?,?,?)",
-                    (old_ck, new_ck, now),
-                )
-
-        if old_ck and new_ck != old_ck:
-            self._move_user_records(old_ck, new_ck)
-            with self.db.catalog_db() as conn:
-                conn.execute("DELETE FROM pending_key_migrations WHERE old_key=? AND new_key=?", (old_ck, new_ck))
         return {
             "ok": True, "item_id": new_item_id, "canonical_key": new_ck, "merged": merged,
             "sources_hit": res.get("sources_hit") or [], "title": str((res.get("metadata") or {}).get("title") or ""),
         }
-
-    def _move_user_records(self, old_ck: str, new_ck: str) -> None:
-        # Current and legacy table names. On a duplicate, keep the destination user's entry.
-        tables = (
-            "favorites", "watch_later", "history", "user_ratings", "comments", "user_comments",
-            "annotations", "collection_items", "highlights", "frame_picks", "highlight_scores",
-            "subtitles", "subtitle_choice", "subtitle_item", "subtitle_owned", "subtitle_version",
-            "chapters", "media_chapters", "stories", "story_scripts", "meta_override",
-        )
-        with self.db.user_db() as conn:
-            for table in tables:
-                if not any(col["name"] == "canonical_key" for col in conn.execute(f"PRAGMA table_info({table})")):
-                    continue
-                conn.execute(f"UPDATE OR IGNORE {table} SET canonical_key = ? WHERE canonical_key = ?", (new_ck, old_ck))
-                conn.execute(f"DELETE FROM {table} WHERE canonical_key = ?", (old_ck,))
 
     def mark_non_standard(self, triage_id: int, custom_title: str = "") -> dict[str, Any]:
         """Cleanly archive an uncoded/private video under non-standard grouping instead of failing."""
@@ -283,10 +466,11 @@ class TriageInboxService:
         succeeded = 0
         failed = 0
         errors: list[str] = []
+        resolved_keys = []
         for tid in clean_ids:
             try:
                 if act == "non_standard":
-                    self.mark_non_standard(tid)
+                    resolved_keys.append(self.mark_non_standard(tid)["canonical_key"])
                     succeeded += 1
                 elif act == "retry":
                     with self.db.catalog_db() as conn:
@@ -298,8 +482,8 @@ class TriageInboxService:
                         raise FileNotFoundError("收件箱记录不存在")
                     fp = row["file_path"] or ""
                     num = _suggested_number(fp, (row["extracted_number"] or "").strip()) or Path(fp).stem
-                    res = self.engine.scrape_number(
-                        num,
+                    res = self.run_scrape_task(
+                        "triage", "triage_batch_retry", num,
                         file_path=fp,
                         library_key=str(row["library_key"] or ""),
                         use_cache=False,
@@ -307,6 +491,7 @@ class TriageInboxService:
                     )
                     if not res.get("ok"):
                         raise RuntimeError(res.get("reason_human") or res.get("error") or "重刮失败")
+                    resolved_keys.append(res.get("canonical_key") or num)
                     succeeded += 1
             except Exception as exc:
                 failed += 1
@@ -319,6 +504,7 @@ class TriageInboxService:
             "succeeded": succeeded,
             "failed": failed,
             "errors": errors,
+            "resolved_canonical_keys": resolved_keys,
         }
 
     # ------------------------------------------------------------------
@@ -394,7 +580,6 @@ class TriageInboxService:
     ) -> dict[str, Any]:
         """Execute a 1-click clustered batch resolution (`reclassify` | `learn_prefix_and_rescrape` | `ignore`)."""
         from server.media.classifier import build_non_standard_canonical_key, normalize_content_type
-        from server.providers.base import canonical_source_path
 
         act = (action or "").strip().lower()
         if act not in ("reclassify", "learn_prefix_and_rescrape", "ignore"):
@@ -437,14 +622,13 @@ class TriageInboxService:
             succeeded = 0
             failed = 0
             resolved_keys: list[str] = []
-            now = utc_now_iso()
             for t in targets:
                 fp = str(t.get("file_path") or "")
                 lkey = str(t.get("library_key") or "")
                 ident, _hits = self.engine.affix.parse_with_learned_rules(fp)
                 if not ident.is_non_standard and ident.number:
-                    res = self.engine.scrape_number(
-                        ident.number,
+                    res = self.run_scrape_task(
+                        "triage", "cluster_rescrape", ident.number,
                         file_path=fp,
                         library_key=lkey,
                         use_cache=True,
@@ -452,7 +636,7 @@ class TriageInboxService:
                     )
                     if res.get("ok"):
                         succeeded += 1
-                        resolved_keys.append(ident.canonical_key)
+                        resolved_keys.append(res.get("canonical_key") or ident.canonical_key)
                         continue
                     # Even if offline/unscraped, record cleaned canonical identity so user isn't stuck
                     with self.db.catalog_db() as conn:
@@ -465,20 +649,13 @@ class TriageInboxService:
                             is_non_standard=False,
                             tier0_status="pending_scrape",
                         )
-                        norm_p = canonical_source_path(fp)
-                        upsert_catalog_source(
-                            conn,
-                            item_id=iid,
-                            provider="local",
-                            library_key=lkey or "local",
-                            file_path=norm_p,
-                            external_id=norm_p,
-                            is_online=True,
-                            version_tags=ident.version_tags,
-                        )
-                        conn.execute(
-                            "UPDATE scrape_triage_inbox SET status='resolved', resolved_canonical_key=?, updated_at=? WHERE id=?",
-                            (ident.canonical_key, now, int(t["id"])),
+                    info = self._relink_file_to_item(fp, iid, ident.canonical_key, library_key=lkey)
+                    if self.task_logs:
+                        self._log_scrape_task(
+                            "triage", "cluster_offline", ident.number,
+                            {"item_id": iid, "canonical_key": ident.canonical_key, "ok": False,
+                             "reason_human": "暂未刮到资料，已按清洗后的番号归档，等待补刮"},
+                            file_path=fp, relink_info=info,
                         )
                     succeeded += 1
                     resolved_keys.append(ident.canonical_key)

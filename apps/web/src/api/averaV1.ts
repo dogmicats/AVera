@@ -712,6 +712,48 @@ export async function notifyLibrarySubpath(libraryKey: string, subpath = ''): Pr
   });
 }
 
+export interface TaskLogStep {
+  step: string;
+  status: 'ok' | 'warn' | 'error' | 'info';
+  detail: string;
+}
+
+export interface TaskLogEntry {
+  uid: string;
+  id: number;
+  source_table: string;
+  category: string;
+  action: string;
+  target: string;
+  status: 'ok' | 'warn' | 'error';
+  summary: string;
+  steps: TaskLogStep[];
+  item_id: number;
+  duration_ms: number;
+  created_at: string;
+}
+
+export function fetchTaskLogsV1(params: { category?: string; status?: string; q?: string; limit?: number } = {}) {
+  const query = new URLSearchParams();
+  for (const [name, value] of Object.entries(params)) {
+    if (value !== undefined) query.set(name, String(value));
+  }
+  return transport.request<{
+    ok: boolean; items: TaskLogEntry[]; total: number; counts: { all: number; ok: number; error: number };
+  }>(`/api/v1/tasks/logs?${query}`);
+}
+
+export function clearTaskLogsV1() {
+  return transport.request<{ ok: boolean; cleared: number }>('/api/v1/tasks/logs', { method: 'DELETE' });
+}
+
+export function reconcileTriageGhostsV1() {
+  return transport.request<{
+    ok: boolean; repaired_files: number; removed_orphans: number;
+    pairs: Array<{ file_path: string; from: string[]; to: string; item_id: number }>;
+  }>('/api/v1/triage/reconcile', { method: 'POST' });
+}
+
 export interface TriageClusterItem {
   cluster_type: 'prefix' | 'folder' | string;
   cluster_key: string;

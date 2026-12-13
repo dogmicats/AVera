@@ -19,6 +19,7 @@ import {
   PlayCircle,
   Plus,
   RefreshCw,
+  ScrollText,
   Server,
   ShieldCheck,
   Sparkles,
@@ -71,10 +72,11 @@ import {
 } from '@/components/admin/ScraperQualityOrganizerPanels';
 import { BackupAndStoragePanel, LlmProfilePool, PluginsAndMcpPanel } from '@/components/admin/PluginsMcpBackupPanels';
 import { ScraperCenterPanel } from '@/components/admin/ScraperCenterPanel';
+import { TaskLogsPanel } from '@/components/admin/TaskLogsPanel';
 import { SubtitleWorkbenchPanel } from '@/components/admin/SubtitleWorkbenchPanel';
 import { UsersAndSessionsPanel } from '@/components/admin/UsersAndSessionsPanel';
 
-type AdminTab = 'overview' | 'sources' | 'cleanup' | 'scraper' | 'ai' | 'subtitles' | 'system';
+type AdminTab = 'overview' | 'sources' | 'cleanup' | 'scraper' | 'logs' | 'ai' | 'subtitles' | 'system';
 
 const TAB_ALIASES: Record<string, AdminTab> = {
   overview: 'overview',
@@ -86,6 +88,8 @@ const TAB_ALIASES: Record<string, AdminTab> = {
   cleanup: 'cleanup',
   quality: 'cleanup',
   scraper: 'scraper',
+  logs: 'logs',
+  tasks: 'logs',
   triage: 'scraper',
   ingest: 'scraper',
   ai: 'ai',
@@ -102,6 +106,7 @@ const WORKBENCH_TABS: Array<{ key: AdminTab; label: string; icon: React.Componen
   { key: 'sources', label: '片源', icon: FolderOpen },
   { key: 'cleanup', label: '洗版清理', icon: HardDrive },
   { key: 'scraper', label: '刮削', icon: Sparkles },
+  { key: 'logs', label: '任务日志', icon: ScrollText },
   { key: 'ai', label: 'AI 模型', icon: Cpu },
   { key: 'subtitles', label: '字幕', icon: Subtitles },
   { key: 'system', label: '系统', icon: ShieldCheck },
@@ -178,6 +183,7 @@ export const AdminConsolePage: React.FC = () => {
         <LibraryAndCleanupTab mode={tab} onOpenMigration={() => setMigrationDrawerOpen(true)} />
       ) : null}
       {tab === 'scraper' ? <ScraperWorkbenchTab /> : null}
+      {tab === 'logs' ? <TaskLogsPanel /> : null}
       {tab === 'ai' ? <AiModelsTab /> : null}
       {tab === 'subtitles' ? <SubtitleWorkbenchPanel /> : null}
       {tab === 'system' ? <SystemAndSecurityTab /> : null}

@@ -1746,6 +1746,150 @@ def test_canonical_ltx_cjk_and_triage_retry(client, tmp_path):
     assert "查无结果" in batch["errors"][0]
 
 
+def test_triage_fix_relinks_ghost_shell_and_task_logs(client, tmp_path):
+    from server.providers.base import upsert_catalog_item, upsert_catalog_source
+    from server.scraper.engine import ScraperEngine
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    logs, reconcile = "/api/v1/tasks/logs", "/api/v1/triage/reconcile"
+    guest = viewer(client, admin)
+    for method, url in (("GET", logs), ("DELETE", logs), ("POST", reconcile)):
+        assert client.request(method, url, headers=guest).status_code == 403
+
+    def source(request):
+        if request.url.host.endswith("r18.dev"):
+            for ck in ("HMN-788", "GVH-852", "TEAM-073"):
+                if ck in str(request.url):
+                    return httpx.Response(200, json={"dvd_id": ck, "title_ja": "测试影片"})
+        return httpx.Response(404)
+
+    ctx.rule_packs.active["sources"]["r18dev"]["enabled"] = True
+    ctx.scraper = ctx.triage.engine = ScraperEngine(
+        ctx.db, ctx.rule_packs, ctx.proxy_router, transport=httpx.MockTransport(source),
+    )
+
+    def ghost(old, name, resolved=""):
+        path = str(tmp_path / name)
+        with ctx.db.catalog_db() as conn:
+            iid = upsert_catalog_item(conn, canonical_key=old, number=old)
+            sid = upsert_catalog_source(conn, item_id=iid, provider="local", library_key="local", file_path=path)
+            tid = conn.execute(
+                "INSERT INTO scrape_triage_inbox(file_path,library_key,extracted_number,status,resolved_canonical_key,"
+                "created_at,updated_at) VALUES(?,'local',?,?,?,'t','t')",
+                (path, old, "resolved" if resolved else "red", resolved),
+            ).lastrowid
+        return tid, iid, sid
+
+    def check_link(old_id, sid, ck, *, retained=False):
+        with ctx.db.catalog_db() as conn:
+            assert conn.execute(
+                "SELECT i.canonical_key FROM catalog_sources s JOIN catalog_items i ON i.id=s.item_id WHERE s.id=?",
+                (sid,),
+            ).fetchone()[0] == ck
+            assert bool(conn.execute("SELECT 1 FROM catalog_items WHERE id=?", (old_id,)).fetchone()) == retained
+            if not retained:
+                assert not conn.execute("SELECT 1 FROM item_completeness WHERE item_id=?", (old_id,)).fetchone()
+                assert not conn.execute("SELECT 1 FROM catalog_fts WHERE rowid=?", (old_id,)).fetchone()
+
+    tid, old_id, sid = ghost("HMN-7880", "www.98T.la@HMN-7880.11.2LtX.mp4")
+    with ctx.db.user_db() as conn:
+        conn.execute("INSERT INTO favorites(canonical_key, created_at) VALUES('HMN-7880','t')")
+    fixed = ctx.triage.fix_with_number(tid, "HMN-788", only_sources=["r18dev"])
+    assert fixed["ok"]
+    check_link(old_id, sid, "HMN-788")
+    with ctx.db.user_db() as conn:
+        assert [r[0] for r in conn.execute("SELECT canonical_key FROM favorites")] == ["HMN-788"]
+    with ctx.db.catalog_db() as conn:
+        row = conn.execute("SELECT * FROM task_logs WHERE action='triage_fix'").fetchone()
+        assert row["item_id"] == fixed["scrape_result"]["item_id"]
+        steps = json.loads(row["steps_json"])
+        assert any(s["step"] == "r18dev" and "命中" in s["detail"] and "ms" in s["detail"] for s in steps)
+        assert any(s["step"] == "文件重挂" and "HMN-788" in s["detail"] for s in steps)
+        assert any(s["step"] == "空壳清理" and "HMN-7880" in s["detail"] for s in steps)
+        upsert_catalog_item(conn, canonical_key="SONE-200", number="SONE-200")
+
+    _, old_id, sid = ghost("SONE-2001", "SONE-2001.mp4", "SONE-200")
+    ctx._home_snapshot_cache["test"] = {}
+    repair = client.post(reconcile, headers=admin).json()
+    assert repair["ok"] and repair["repaired_files"] == repair["removed_orphans"] == 1
+    assert repair["pairs"][0]["migrated_from"] == ["SONE-2001"]
+    assert not ctx._home_snapshot_cache
+    check_link(old_id, sid, "SONE-200")
+    assert client.post(reconcile, headers=admin).json()["repaired_files"] == 0
+
+    def query(**params):
+        data = client.get(logs, headers=admin, params=params).json()
+        assert data["ok"] and data["counts"]["all"] == data["total"] == len(data["items"])
+        return data["items"]
+
+    assert [it["action"] for it in query(category="triage", status="ok", q="sone-2001")] == ["reconcile"]
+    assert query(q="R18DEV")[0]["target"] == "HMN-788"
+    assert not query(category="scrape") and not query(status="error")
+    tid, old_id, sid = ghost("GVH-8520", "www.98T.la@GVH-8520.11.2LtX.mp4")
+    with ctx.db.catalog_db() as conn:
+        other = upsert_catalog_source(conn, item_id=old_id, provider="local", library_key="local", file_path="other.mp4")
+    retry = client.post("/api/v1/triage/batch", json={"ids": [tid], "action": "retry"}, headers=admin).json()
+    assert retry["succeeded"] == 1 and retry["resolved_canonical_keys"] == ["GVH-852"]
+    check_link(old_id, sid, "GVH-852", retained=True)
+    check_link(old_id, other, "GVH-8520", retained=True)
+    assert query(q="triage_batch_retry")[0]["target"] == "GVH-852"
+    with ctx.db.catalog_db() as conn:
+        missing_tid = conn.execute(
+            "INSERT INTO scrape_triage_inbox(file_path,library_key,status,created_at,updated_at) "
+            "VALUES('missing-source.mp4','library2','red','t','t')"
+        ).lastrowid
+    ctx._home_snapshot_cache["test"] = {}
+    fixed = client.post(f"/api/v1/triage/{missing_tid}/fix", headers=admin, json={
+        "manual_number": "GVH-852", "only_sources": ["r18dev"], "learn_affix": False,
+    }).json()
+    assert fixed["ok"] and not ctx._home_snapshot_cache
+    with ctx.db.catalog_db() as conn:
+        assert conn.execute(
+            "SELECT item_id FROM catalog_sources WHERE file_path='missing-source.mp4' AND library_key='library2'"
+        ).fetchone()[0] == fixed["scrape_result"]["item_id"]
+    tid, old_id, sid = ghost("NONSTD-TEST", "www.98T.la@TEAM-073.mp4")
+    result = ctx.triage.resolve_cluster(cluster_type="prefix", cluster_key="www.98T.la@",
+                                        action="learn_prefix_and_rescrape", triage_ids=[tid])
+    assert result["succeeded"] == 1
+    check_link(old_id, sid, "TEAM-073")
+    miss = client.post("/api/v1/scraper/run", headers=admin, json={
+        "number": "MISS-999", "only_sources": ["r18dev"], "persist": False,
+    }).json()
+    assert not miss["ok"]
+    assert query(category="scrape", status="error", q="未命中")[0]["action"] == "manual_scrape"
+    for category, service in (("ingest", ctx.ingest_pipeline), ("caretaker", ctx.caretaker)):
+        assert service.scraper.scrape_number("HMN-788", persist=False, only_sources=["r18dev"])["ok"]
+        assert query(category=category, q="r18dev")[0]["action"] == f"{category}_scrape"
+
+
+def test_task_logs_background_filter_retention_and_clear(client):
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    with ctx.db.user_db() as conn:
+        conn.execute("INSERT INTO ingest_pipeline_jobs(canonical_key,state,stage_results_json,created_at,updated_at) "
+                     "VALUES('OLD-123','done',?,'2025-01-02','2025-01-02')",
+                     (json.dumps({"stage1": {"triage_routed": True, "scrape_error": "需核对番号"}}),))
+        conn.execute("INSERT INTO caretaker_runs(job_id,status,summary,started_at,finished_at) "
+                     "VALUES('watch','failed','检查失败','2025-01-01','2025-01-01T00:00:01')")
+        conn.execute("INSERT INTO subtitle_auto_tasks(state,results_json,created_at,updated_at) "
+                     "VALUES('done',?,'2025-01-03','2025-01-03')",
+                     (json.dumps([{"canonical_key": "ABC-123", "ok": True}]),))
+    with ctx.db.catalog_db() as conn:
+        conn.executemany("INSERT INTO task_logs(target,created_at) VALUES(?,'2026-01-01')", [(str(i),) for i in range(1000)])
+    ctx.task_logs.record("scrape", "test", "latest", "ok", "完成")
+    with ctx.db.catalog_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM task_logs").fetchone()[0] == 1000
+        assert not conn.execute("SELECT 1 FROM task_logs WHERE target='0'").fetchone()
+    assert ctx.task_logs.list_logs(status="warn", limit=1)["items"][0]["category"] == "ingest"
+    assert ctx.task_logs.list_logs(q="abc-123", limit=1)["items"][0]["category"] == "subtitle"
+    assert client.delete("/api/v1/tasks/logs", headers=admin).json() == {"ok": True, "cleared": 1000}
+    entries = ctx.task_logs.list_logs()["items"]
+    assert [it["category"] for it in entries] == ["subtitle", "ingest", "caretaker"]
+    assert entries[-1]["duration_ms"] == 1000 and entries[-1]["status"] == "error"
+
+
+
 def test_detail_item_rescrape_and_nonstd_merge(client, tmp_path):
     from server.providers.base import upsert_catalog_item, upsert_catalog_source
     from server.scraper.engine import ScraperEngine
