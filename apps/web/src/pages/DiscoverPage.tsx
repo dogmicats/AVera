@@ -27,7 +27,6 @@ import {
 import {
   AnalyzedFilmsPanel,
   PrefixDictPanel,
-  SeriesByTagsPanel,
   SwipeDiscoveryPanel,
   VirtualFacetsPanel,
 } from '@/components/discover/DiscoverParityPanels';
@@ -48,7 +47,7 @@ import {
   toggleLikeStill,
   toggleWatchLater,
 } from '@/api/client';
-import { fetchTopFacetSuggestions, fetchVirtualFacets } from '@/api/averaV1';
+import { fetchVirtualFacets } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
 import {
@@ -69,7 +68,6 @@ type DiscoverView =
   | 'gacha'
   | 'clips'
   | 'prefix'
-  | 'series_by_tag'
   | 'swipe'
   | 'self_facet';
 
@@ -80,7 +78,6 @@ const VIEW_TITLES: Record<Exclude<DiscoverView, 'hub'>, string> = {
   gacha: '沉浸剧照抽卡',
   clips: '高光片段墙',
   prefix: '番号前缀字典',
-  series_by_tag: '按标签找系列',
   swipe: '划卡盲盒',
   self_facet: '自建虚拟分类',
 };
@@ -93,7 +90,6 @@ const VALID_VIEWS = new Set<string>([
   'gacha',
   'clips',
   'prefix',
-  'series_by_tag',
   'swipe',
   'self_facet',
 ]);
@@ -195,12 +191,6 @@ export const DiscoverPage: React.FC = () => {
     enabled: view === 'hub' || view === 'clips',
   });
 
-  const { data: topTags = [] } = useQuery({
-    queryKey: ['discover-hub-top-tags'],
-    queryFn: () => fetchTopFacetSuggestions('tag', '', 6),
-    enabled: view === 'hub' && !transport.isDemoMode(),
-  });
-
   const { data: virtualFacets = [] } = useQuery({
     queryKey: ['v1-virtual-facets'],
     queryFn: fetchVirtualFacets,
@@ -250,22 +240,6 @@ export const DiscoverPage: React.FC = () => {
     }
     return [...map.values()].sort((a, b) => b.count - a.count).slice(0, 4);
   }, [catalogPool]);
-
-  // 标签展示兜底（离线预览模式或空库也保持精致视觉）
-  const displayTopTags = useMemo(() => {
-    if (topTags.length > 0) return topTags.slice(0, 4).map((t) => t.name);
-    const freq = new Map<string, number>();
-    for (const it of catalogPool) {
-      for (const tg of it.tags || []) {
-        freq.set(tg, (freq.get(tg) || 0) + 1);
-      }
-    }
-    const derived = [...freq.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 4)
-      .map(([name]) => name);
-    return derived.length > 0 ? derived : ['剧情', '中字', '高分', '单体'];
-  }, [topTags, catalogPool]);
 
   const visualChannels = channelsRes?.items ?? [];
 
@@ -854,11 +828,11 @@ export const DiscoverPage: React.FC = () => {
                 <h2 className="text-lg font-bold text-white">按线索精准挖宝</h2>
               </div>
               <p className="text-xs text-[var(--text-dim)] mt-0.5">
-                脑子里已经有个模糊方向？用番号厂牌、多标签交集或私人分类层直接锁片
+                用番号厂牌索引或私人分类层直接锁片，多标签组合筛选可直接在媒体库完成
               </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* 视觉卡 1：番号前缀字典（真实前缀海报底 + 杂志感大号等宽字标 + 快捷前缀直达） */}
               <div
                 onClick={() => switchView('prefix')}
@@ -928,69 +902,7 @@ export const DiscoverPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* 视觉卡 2：按标签交叉找系列 */}
-              <div
-                onClick={() => switchView('series_by_tag')}
-                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
-              >
-                <div className="absolute inset-0 grid grid-cols-2 gap-0.5 opacity-35">
-                  {[2, 3].map((i) => {
-                    const art = catalogPool[i]?.fanart || catalogPool[i]?.poster;
-                    return art ? (
-                      <img
-                        key={i}
-                        src={transport.resolveMediaUrl(art)}
-                        alt=""
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
-                      />
-                    ) : (
-                      <div
-                        key={i}
-                        className="w-full h-full"
-                        style={{
-                          background:
-                            i === 2
-                              ? 'linear-gradient(135deg, rgba(78,122,230,0.28), #120F18)'
-                              : 'linear-gradient(135deg, rgba(var(--accent-rgb),0.28), #120F18)',
-                        }}
-                      />
-                    );
-                  })}
-                </div>
-                <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/72 to-[#0B0B0F]/35" />
-
-                <div className="relative z-10 flex items-start justify-between gap-2">
-                  <span className="px-2.5 py-0.5 rounded-full bg-black/50 backdrop-blur-md text-[11px] text-[var(--ink)] border border-white/15">
-                    多标签交集
-                  </span>
-                  <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
-                    <ArrowUpRight className="w-4 h-4" />
-                  </span>
-                </div>
-
-                <div className="relative z-10 space-y-2.5">
-                  <div>
-                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
-                      <Search className="w-4 h-4 text-[var(--ink)]" /> 按标签找系列
-                    </h3>
-                    <p className="text-xs text-white/65 mt-0.5">
-                      勾选 2–3 个喜欢的标签，自动挖出命中率最高的宝藏系列合集
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {displayTopTags.map((tg) => (
-                      <span
-                        key={tg}
-                        className="px-2.5 py-0.5 rounded-full bg-white/[0.10] text-[11px] text-white/90 border border-white/15"
-                      >
-                        + {tg}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* 视觉卡 3：自建虚拟分类（斜切三海报个人私藏感） */}
+              {/* 视觉卡 2：自建虚拟分类（斜切三海报个人私藏感） */}
               <div
                 onClick={() => switchView('self_facet')}
                 className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
@@ -1440,7 +1352,6 @@ export const DiscoverPage: React.FC = () => {
           ) : null}
 
           {view === 'prefix' ? <PrefixDictPanel /> : null}
-          {view === 'series_by_tag' ? <SeriesByTagsPanel /> : null}
           {view === 'swipe' ? <SwipeDiscoveryPanel /> : null}
           {view === 'self_facet' ? <VirtualFacetsPanel /> : null}
         </div>

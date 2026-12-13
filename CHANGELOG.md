@@ -3,7 +3,15 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 21:42
+## [0.3.5-m3.5.1] - 2026-12-13 21:46
+
+> 影响前序版本：下线「发现 → 按线索精准挖宝」中与媒体库高级筛选高度重复且交互冗余的 **「按标签找系列」** 卡片与子视图，Chapter 03 改为干净的双列布局（保留「番号前缀字典」与「自建虚拟分类」），同时减少发现页一次多余的热门标签请求。
+
+### Removed & Refined (精简发现页冗余入口：移除「按标签找系列」)
+- **发现页收敛 (`apps/web/src/pages/DiscoverPage.tsx`)**:
+  - 移除 `series_by_tag` 视图、`SeriesByTagsPanel` 挂载与 Chapter 03「按标签找系列」视觉卡片，移除不再使用的 `discover-hub-top-tags` 请求；将 Chapter 03 调整为 `md:grid-cols-2` 平衡双列。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 21:42)
 
 > 影响前序版本：**大幅修复「人设衣橱」严重漏召回、男优连坐误删与重复写真卡问题**：① 演员人数上限改为仅统计女演员（且带「单体作品 / 単体作品」标签永不因配戏男优多而被误杀）；② 补齐真实高频中文/日文造型标签（「高中女生」「恋腿癖」「白天出轨」「礼仪小姐」「姐姐/御姐/痴女」「拘束/捆绑/SM」等），同时纳入 `original_title`、系列名与简介前段做交叉识别；③ 视觉分析改为负责封面/剧照排序优选（高置信度主造型 + 穿衣完整度优先）而非把已标中标签的整部影片一刀切踢出衣橱，并保证每个造型的剧照列表按「每部作品优先取 1 张最佳图」展开，确保点进「对应作品」与卡片部数完全一致；④ 移除与上方「写真」区完全重复的 `精修写真` 伪造型卡。
 
