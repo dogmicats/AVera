@@ -207,16 +207,30 @@ class BaseScraperAdapter:
 
     def _check_response(self, resp: httpx.Response) -> httpx.Response:
         mitigation = resp.headers.get("cf-mitigated", "").lower()
-        body_low = resp.text.lower()
-        cf = "challenge" in mitigation or "managed" in mitigation or any(
-            marker in body_low for marker in ("cloudflare", "just a moment", "cf-browser-verification")
-        )
-        if cf or resp.status_code in (403, 429, 503):
+        cf_header = "challenge" in mitigation or "managed" in mitigation
+        head_low = resp.text[:2500].lower()
+        if resp.status_code in (403, 429, 503):
+            cf = cf_header or any(
+                marker in head_low
+                for marker in ("cloudflare", "just a moment", "cf-browser-verification", "challenge-platform")
+            )
             raise SourceBlockedError(
                 self.source_id,
                 resp.status_code,
                 f"{self.source_id} blocked (HTTP {resp.status_code}{', Cloudflare' if cf else ''})",
                 is_cloudflare=cf,
+            )
+        # On HTTP 200, NEVER false-positive on normal Cloudflare CDN/analytics script tags;
+        # only treat explicit challenge interstitials or cf-mitigated headers as a block.
+        if cf_header or any(
+            marker in head_low
+            for marker in ("<title>just a moment", "cf-browser-verification", "attention required! | cloudflare")
+        ):
+            raise SourceBlockedError(
+                self.source_id,
+                resp.status_code,
+                f"{self.source_id} blocked (HTTP {resp.status_code}, Cloudflare)",
+                is_cloudflare=True,
             )
         if resp.status_code >= 500:
             raise SourceUnavailableError(f"{self.source_id} HTTP {resp.status_code}")
