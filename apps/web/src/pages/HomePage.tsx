@@ -175,46 +175,62 @@ export const HomePage: React.FC = () => {
 
   const sections: Record<string, React.ReactNode> = {
     hero: activeHero ? (
-      <section className="min-h-[340px] md:h-[380px] lg:h-[410px] rounded-3xl overflow-hidden border border-[var(--stroke)] relative bg-[#0B0B0F] flex flex-col md:flex-row md:items-center">
+      <section className="group/hero min-h-[380px] md:h-[440px] lg:h-[480px] rounded-3xl overflow-hidden border border-[var(--stroke)] relative bg-[#0B0B0F] flex flex-col md:flex-row md:items-end shadow-[0_24px_80px_rgba(0,0,0,0.65)]">
+        {/* 全幅底色氛围光晕 */}
         <img
           src={artwork}
           alt=""
           aria-hidden="true"
-          className="absolute inset-0 w-full h-full object-cover opacity-35 blur-2xl scale-110 pointer-events-none"
+          className="absolute inset-0 w-full h-full object-cover opacity-40 blur-2xl scale-110 pointer-events-none"
         />
-        <div className="absolute inset-0 opacity-35 pointer-events-none" style={{
-          background: `radial-gradient(ellipse at 28% 82%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 66%)`,
+        <div className="absolute inset-0 opacity-45 pointer-events-none" style={{
+          background: `radial-gradient(ellipse at 20% 85%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 62%)`,
         }} />
-        {/* 桌面端右侧视觉舞台：横图按真实比例完整贴右羽化（零裁切），竖图/方图自动切换浮雕海报卡（绝不砍头） */}
+        {/* 桌面端全幅宽银幕视觉舞台：横图铺满右侧 82% 宽银幕（焦点锁定上部 20% 绝不砍头、零黑边），竖图铺满柔光舞台 + 高定 2:3 主视觉大海报 */}
         {heroIsPortrait ? (
-          <div className="hidden md:flex absolute inset-y-0 right-0 w-[44%] items-center justify-center pt-14 pb-6 pr-8 pointer-events-none z-10">
-            <img
-              key={`${activeHero.id}-port`}
-              src={artwork}
-              alt={activeHero.title || activeHero.number || ''}
-              onLoad={handleHeroImgLoad}
-              onClick={() => navigate(`/item/${activeHero.id}`)}
-              className="pointer-events-auto cursor-pointer h-full max-h-[324px] w-auto max-w-full object-contain rounded-2xl shadow-[0_24px_60px_rgba(0,0,0,0.75)] ring-1 ring-white/20 hover:scale-[1.03] transition-transform duration-300"
-            />
-          </div>
+          <>
+            <div className="hidden md:block absolute inset-y-0 right-0 w-[82%] overflow-hidden pointer-events-none">
+              <img
+                src={artwork}
+                alt=""
+                aria-hidden="true"
+                className="w-full h-full object-cover object-[50%_20%] opacity-50 blur-md scale-105"
+                style={{
+                  maskImage: 'linear-gradient(to right, transparent 0%, black 32%, black 100%)',
+                  WebkitMaskImage: 'linear-gradient(to right, transparent 0%, black 32%, black 100%)',
+                }}
+              />
+            </div>
+            <div className="hidden md:flex absolute inset-y-0 right-0 w-[46%] items-center justify-end pt-14 pb-6 pr-8 lg:pr-12 pointer-events-none z-10">
+              <img
+                key={`${activeHero.id}-port`}
+                src={artwork}
+                alt={activeHero.title || activeHero.number || ''}
+                onLoad={handleHeroImgLoad}
+                onClick={() => navigate(`/item/${activeHero.id}`)}
+                className="pointer-events-auto cursor-pointer h-[88%] max-h-[400px] w-auto max-w-full object-contain rounded-2xl shadow-[0_28px_70px_rgba(0,0,0,0.85)] ring-1 ring-white/25 group-hover/hero:scale-[1.02] transition-transform duration-700"
+              />
+            </div>
+          </>
         ) : (
-          <div className="hidden md:flex absolute inset-y-0 right-0 w-[66%] items-center justify-end pointer-events-none">
+          <div className="hidden md:block absolute inset-y-0 right-0 w-[82%] overflow-hidden pointer-events-none">
             <img
               key={`${activeHero.id}-land`}
               src={artwork}
               alt={activeHero.title || activeHero.number || ''}
               onLoad={handleHeroImgLoad}
               onClick={() => navigate(`/item/${activeHero.id}`)}
-              className="pointer-events-auto cursor-pointer h-full w-auto max-w-full object-contain object-right"
+              className="pointer-events-auto cursor-pointer w-full h-full object-cover object-[50%_20%] group-hover/hero:scale-[1.03] transition-transform duration-700"
               style={{
-                maskImage: 'linear-gradient(to right, transparent 0%, black 18%, black 100%)',
-                WebkitMaskImage: 'linear-gradient(to right, transparent 0%, black 18%, black 100%)',
+                maskImage: 'linear-gradient(to right, transparent 0%, rgba(0,0,0,0.75) 18%, black 38%, black 100%)',
+                WebkitMaskImage: 'linear-gradient(to right, transparent 0%, rgba(0,0,0,0.75) 18%, black 38%, black 100%)',
               }}
             />
           </div>
         )}
-        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent md:bg-gradient-to-r md:from-black/75 md:via-black/30 md:to-transparent" />
-        {/* 移动端完整展示区 */}
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/35 to-transparent md:bg-gradient-to-r md:from-[#0B0B0F] md:via-[#0B0B0F]/68 md:via-30% md:to-transparent" />
+        <div className="pointer-events-none hidden md:block absolute inset-x-0 bottom-0 h-32 bg-gradient-to-t from-[#0B0B0F]/85 to-transparent" />
+        {/* 移动端宽幅海报展示 */}
         <div className="md:hidden relative z-10 w-full flex justify-center pt-14 px-5">
           <img
             key={`${activeHero.id}-mob`}
@@ -224,8 +240,8 @@ export const HomePage: React.FC = () => {
             onClick={() => navigate(`/item/${activeHero.id}`)}
             className={
               heroIsPortrait
-                ? 'cursor-pointer h-[220px] w-auto max-w-full object-contain rounded-2xl shadow-2xl ring-1 ring-white/20'
-                : 'cursor-pointer w-full max-h-[220px] object-contain rounded-2xl shadow-xl ring-1 ring-white/15'
+                ? 'cursor-pointer h-[250px] w-auto max-w-full object-contain rounded-2xl shadow-2xl ring-1 ring-white/20'
+                : 'cursor-pointer w-full aspect-[16/10] object-cover object-[50%_20%] rounded-2xl shadow-xl ring-1 ring-white/15'
             }
           />
         </div>

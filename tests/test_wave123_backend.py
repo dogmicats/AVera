@@ -2498,6 +2498,53 @@ def test_actor_wardrobe_recall_male_costars_single_tags_and_no_gallery_dup(clien
     assert "人妻居家" in by_name and by_name["人妻居家"]["film_count"] == 1
 
 
+def test_cloud_streaming_instant_ttfb_and_plugin_rss_catalog_helpers(client, tmp_path):
+    from server.media.streaming import CloudBlockCache
+
+    # 1. CloudBlockCache instant-TTFB: first chunk is <= 64 KiB, streams continuously without 4 MiB wait, and caches head block
+    sample = tmp_path / "cloud_sample.mp4"
+    payload = bytes(range(256)) * 2048  # 512 KiB
+    sample.write_bytes(payload)
+    st = sample.stat()
+    cache = CloudBlockCache(tmp_path / "play_cache", max_cache_mb=16, block_size=128 * 1024)
+
+    # Small bounded probe (64 KiB): returns exact slice in 1 upstream read without caching incomplete head
+    probe_chunks = list(cache.iter_range(sample, st.st_size, st.st_mtime_ns, 0, 65536))
+    assert b"".join(probe_chunks) == payload[:65536]
+    assert len(probe_chunks[0]) == 65536
+    assert cache.upstream_reads == 1
+
+    # Full sequential stream: first chunk 64 KiB, passively caches block 0 (128 KiB)
+    full_chunks = list(cache.iter_range(sample, st.st_size, st.st_mtime_ns, 0, st.st_size))
+    assert len(full_chunks[0]) == 65536
+    assert b"".join(full_chunks) == payload
+    prev_upstream = cache.upstream_reads
+
+    # Re-opening head 64 KiB now hits local SSD block 0 with ZERO upstream reads!
+    reopen = b"".join(cache.iter_range(sample, st.st_size, st.st_mtime_ns, 0, 65536))
+    assert reopen == payload[:65536]
+    assert cache.upstream_reads == prev_upstream and cache.cache_hits >= 1
+
+    # 2. Plugin host query_catalog_status & get_config work cleanly for external plugins
+    ctx = client.app.state.ctx
+    with ctx.db.catalog_db() as cconn:
+        iid = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('PLUG-001', 'PLUG-001', 'Plugin Check', 'jav', '2026-12-13', '2026-12-13')"
+        ).lastrowid)
+        cconn.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, is_online, version_tags_json, created_at, updated_at) "
+            "VALUES(?, 'lib-test', 'local', '/tmp/PLUG-001-cracked.mp4', 1, '[\"破解\"]', '2026-12-13', '2026-12-13')",
+            (iid,),
+        )
+    host = ctx.plugins._host_api("ext-test", {"feed_url": "http://example.local/rss.xml"})
+    st_map = host.query_catalog_status(["PLUG-001", "PLUG-999"])
+    assert st_map["PLUG-001"]["exists"] is True and st_map["PLUG-001"]["has_file"] is True and st_map["PLUG-001"]["is_cracked"] is True
+    assert st_map["PLUG-999"]["exists"] is False and st_map["PLUG-999"]["has_file"] is False
+    assert host.get_config()["feed_url"] == "http://example.local/rss.xml"
+
+
+
 
 
 

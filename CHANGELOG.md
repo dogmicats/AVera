@@ -3,7 +3,20 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 21:46
+## [0.3.5-m3.5.1] - 2026-12-13 22:12
+
+> 影响前序版本：① **彻底修复网盘挂载视频起播慢/半天加载不出**：重构 `CloudBlockCache.iter_range()` 为「首块 64 KiB 立即吐出 + 单文件句柄连续流式直传 + 头部/尾部被动落盘缓存」，消灭原本每次读满 4 MiB 才吐首字节且每 4 MiB 关闭重开 FUSE 句柄导致的 16s 级冷启动阻塞；同时修复播放器首帧双流碰撞（等片源签发完成再挂流）并新增缓冲提示与一键切换 Remux/外部播放器容错；② **首页 Hero Banner 升级全幅宽银幕视觉舞台**：高度提升至 `440–480px`，横图改为右侧 82% 满幅铺开（焦点锚定上部 20% 不砍头、零黑边浪费），竖图改为满幅氛围底+高定 2:3 独立主视觉大海报；③ **插件宿主能力扩展（保持主仓 100% 通用 MIT 纯净）**：向插件宿主 API 新增通用的 `fetch_rss_items()`、`query_catalog_status()` 与实时 `get_config()`，支撑用户在外部 `/plugins` 卷中独立挂载个人私有订阅源与选片工作流插件（绝不进入公开主仓或作为默认插件）。
+
+### Upgraded & Fixed (网盘起播极速化 + 首页全幅宽银幕 Banner + 通用 RSS/片库插件宿主能力)
+- **网盘播放流式加速与播放器容错 (`server/media/streaming.py`, `apps/web/src/pages/PlayerPage.tsx`)**:
+  - `direct_play_response()` 复用 `probe_path` 的 `stat` 消除 FUSE 二次 `stat()`；`CloudBlockCache.iter_range()` 改为首块 64 KiB 即时直吐、单句柄连续 256 KiB 流式传输与头尾块被动落盘；
+  - `PlayerPage.tsx` 增加 `streamReady` 门控避免 `<video>` 挂载瞬间先发旧 compat 流再被 v1 签发流打断碰撞，补充缓冲加载态与 HEVC/流波动一键切换 Remux/外部播放器浮层。
+- **首页全幅宽银幕 Banner (`apps/web/src/pages/HomePage.tsx`)**:
+  - 升级为 `min-h-[380px] md:h-[440px] lg:h-[480px]` 全幅宽银幕，横图右侧 82% `object-cover object-[50%_20%]` 无黑边铺满，竖图配柔光宽幅背景 + 高定大海报。
+- **通用插件宿主能力 (`server/plugins/manager.py`, `tests/test_wave123_backend.py`)**:
+  - 新增通用 `host.fetch_rss_items()`、`host.query_catalog_status()` 与 `host.get_config()`，附完整单测。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 21:46)
 
 > 影响前序版本：下线「发现 → 按线索精准挖宝」中与媒体库高级筛选高度重复且交互冗余的 **「按标签找系列」** 卡片与子视图，Chapter 03 改为干净的双列布局（保留「番号前缀字典」与「自建虚拟分类」），同时减少发现页一次多余的热门标签请求。
 

@@ -80,6 +80,8 @@ export const PlayerPage: React.FC = () => {
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [hudText, setHudText] = useState('');
+  const [buffering, setBuffering] = useState(true);
+  const [playError, setPlayError] = useState('');
 
   const [selectedSubId, setSelectedSubId] = useState('');
   const [rawVtt, setRawVtt] = useState('');
@@ -100,14 +102,14 @@ export const PlayerPage: React.FC = () => {
     hudTimerRef.current = window.setTimeout(() => setHudText(''), 1100);
   };
 
-  const { data: detail } = useQuery({
+  const { data: detail, isLoading: detailLoading } = useQuery({
     queryKey: ['item', metaId],
     queryFn: () => fetchItemDetail(metaId),
     enabled: metaId > 0,
   });
 
   const canonicalKey = detail?.canonical_key || detail?.number || '';
-  const { data: v1Detail } = useQuery({
+  const { data: v1Detail, isLoading: v1Loading } = useQuery({
     queryKey: ['item-v1', canonicalKey],
     queryFn: () => fetchItemCatalogDetailV1(canonicalKey),
     enabled: Boolean(canonicalKey) && !transport.isDemoMode(),
@@ -167,7 +169,9 @@ export const PlayerPage: React.FC = () => {
     ? primarySource?.play_remux || primarySource?.play_direct
     : primarySource?.play_direct || primarySource?.play_remux;
 
-  const streamUrl = !transport.isDemoMode()
+  // Wait until item/source metadata resolves so <video> NEVER fires a throwaway cloud stream that collides on FUSE!
+  const streamReady = !detailLoading && (!canonicalKey || !v1Loading || Boolean(signedStreamPath));
+  const streamUrl = !transport.isDemoMode() && streamReady
     ? signedStreamPath
       ? transport.resolveMediaUrl(signedStreamPath)
       : transport.resolvePlayUrl(metaId, fileKey)
@@ -608,16 +612,39 @@ export const PlayerPage: React.FC = () => {
               </p>
             </div>
           ) : streamUrl ? (
-            <video
-              ref={videoRef}
-              src={streamUrl}
-              muted={muted}
-              playsInline
-              autoPlay
-              onLoadedMetadata={(e) => {
-                const v = e.currentTarget;
-                setDuration(v.duration || 0);
-                v.volume = volume;
+            <>
+              <video
+                ref={videoRef}
+                src={streamUrl}
+                muted={muted}
+                playsInline
+                autoPlay
+                onLoadStart={() => {
+                  setBuffering(true);
+                  setPlayError('');
+                }}
+                onWaiting={() => setBuffering(true)}
+                onCanPlay={() => {
+                  setBuffering(false);
+                  setPlayError('');
+                }}
+                onPlaying={() => {
+                  setBuffering(false);
+                  setPlayError('');
+                  setPlaying(true);
+                }}
+                onError={() => {
+                  setBuffering(false);
+                  setPlayError(
+                    effectiveRemux
+                      ? '流媒体加载失败，网盘挂载可能波动或编码不受浏览器支持，可点右上角唤起外部播放器。'
+                      : '浏览器直出失败（常见于 HEVC/H.265 编码或网盘短暂波动），可切换 Remux 或唤起外部播放器。',
+                  );
+                }}
+                onLoadedMetadata={(e) => {
+                  const v = e.currentTarget;
+                  setDuration(v.duration || 0);
+                  v.volume = volume;
                 v.playbackRate = rate;
                 if (startSec > 0) v.currentTime = startSec;
               }}
@@ -635,7 +662,44 @@ export const PlayerPage: React.FC = () => {
               {subBlobUrl ? (
                 <track kind="subtitles" src={subBlobUrl} srcLang="zh" label="外挂字幕" default />
               ) : null}
-            </video>
+              </video>
+              {buffering && !playError ? (
+                <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
+                  <div className="px-4 py-2.5 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-xs text-white/90 inline-flex items-center gap-2.5 shadow-xl">
+                    <span className="w-3.5 h-3.5 rounded-full border-2 border-[var(--accent)] border-t-transparent animate-spin" />
+                    正在缓冲影片…
+                  </div>
+                </div>
+              ) : null}
+              {playError ? (
+                <div
+                  className="absolute inset-0 z-20 flex items-center justify-center p-6 bg-black/60 backdrop-blur-sm"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="glass-bar edge-light rounded-3xl p-5 max-w-md text-center space-y-3">
+                    <div className="text-sm font-semibold text-white">{playError}</div>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      {!effectiveRemux ? (
+                        <GlassCapsule size="sm" onClick={() => { setPlayError(''); setRemuxMode('remux'); }}>
+                          切换 Remux 重试
+                        </GlassCapsule>
+                      ) : null}
+                      <GlassCapsule
+                        size="sm"
+                        onClick={() => void launchExternalPlayer(prefs.defaultExternalPlayer, primarySource?.desktop_smb_path || absPlayUrl)}
+                      >
+                        {prefs.defaultExternalPlayer} 直播 <ExternalLink className="w-3 h-3" />
+                      </GlassCapsule>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </>
+          ) : !transport.isDemoMode() ? (
+            <div className="flex items-center justify-center text-xs text-white/80 gap-2">
+              <span className="w-3.5 h-3.5 rounded-full border-2 border-[var(--accent)] border-t-transparent animate-spin" />
+              正在准备播放流…
+            </div>
           ) : (
             <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center gap-4">
               {detail?.fanart ? (

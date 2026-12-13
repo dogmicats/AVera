@@ -122,23 +122,94 @@ class CloudBlockCache:
                 tmp.unlink(missing_ok=True)
             return data
 
+    def _persist_block(self, bp: Path, data: bytes) -> None:
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = bp.with_suffix(f".{os.getpid()}.tmp")
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, bp)
+            self._writes_since_prune += 1
+            if self._writes_since_prune >= 32:
+                self._writes_since_prune = 0
+                self.prune()
+        except OSError:
+            tmp.unlink(missing_ok=True)
+
     def iter_range(self, file_path: Path, file_size: int, mtime_ns: int, start: int, length: int) -> Iterator[bytes]:
+        """Instant-TTFB single-FD cloud streaming with SSD head/tail block caching.
+
+        1. Serves cached SSD blocks immediately (1ms hit for head/tail moov reopens).
+        2. On cache miss, opens ONE continuous file descriptor at `start`, yields the first
+           64 KiB immediately (never blocking 4 MiB before byte 0!), then streams 256 KiB
+           chunks continuously so CloudDrive2 / rclone sequential read-ahead runs at full speed
+           without close/reopen seek storms every 4 MiB.
+        3. Passively caches head block (blk 0) and tail block when read cleanly from their
+           boundaries so subsequent opens hit local SSD instantly.
+        """
+        if length <= 0 or start >= file_size:
+            return
+        fkey = self._file_key(file_path, file_size, mtime_ns)
+        end_excl = min(file_size, start + length)
         pos = start
-        end_excl = start + length
+
+        # Fast path: serve any already-cached leading blocks from local SSD
         while pos < end_excl:
             blk_idx = pos // self.block_size
+            bp = self._block_path(fkey, blk_idx)
+            if not bp.is_file():
+                break
+            try:
+                blk_data = bp.read_bytes()
+                os.utime(bp, None)
+                self.cache_hits += 1
+            except OSError:
+                break
             blk_offset = pos % self.block_size
-            blk_data = self.read_block(file_path, file_size, mtime_ns, blk_idx)
-            if not blk_data or blk_offset >= len(blk_data):
+            if blk_offset >= len(blk_data):
                 break
             take = min(len(blk_data) - blk_offset, end_excl - pos)
             view = memoryview(blk_data)[blk_offset : blk_offset + take]
-            # Yield in browser-friendly 256 KB sub-chunks
             sub = 0
             while sub < take:
                 yield bytes(view[sub : sub + CHUNK_SIZE])
                 sub += CHUNK_SIZE
             pos += take
+
+        if pos >= end_excl:
+            return
+
+        # Continuous single-FD stream-through for uncached bytes (zero 4 MiB startup stall!)
+        head_cap = min(self.block_size, file_size)
+        tee_head = bytearray() if pos == 0 else None
+        last_blk = max(0, (file_size - 1) // self.block_size)
+        tail_offset = last_blk * self.block_size
+        tail_cap = max(0, file_size - tail_offset)
+        tee_tail = bytearray() if (pos == tail_offset and last_blk > 0 and tail_cap > 0) else None
+
+        first_chunk = True
+        with file_path.open("rb") as fh:
+            fh.seek(pos)
+            self.upstream_reads += 1
+            while pos < end_excl:
+                want = min(65536 if first_chunk else CHUNK_SIZE, end_excl - pos)
+                first_chunk = False
+                chunk = fh.read(want)
+                if not chunk:
+                    break
+                if tee_head is not None and len(tee_head) < head_cap:
+                    need = head_cap - len(tee_head)
+                    tee_head.extend(chunk[:need])
+                    if len(tee_head) == head_cap:
+                        self._persist_block(self._block_path(fkey, 0), bytes(tee_head))
+                        tee_head = None
+                if tee_tail is not None and len(tee_tail) < tail_cap:
+                    need = tail_cap - len(tee_tail)
+                    tee_tail.extend(chunk[:need])
+                    if len(tee_tail) == tail_cap:
+                        self._persist_block(self._block_path(fkey, last_blk), bytes(tee_tail))
+                        tee_tail = None
+                pos += len(chunk)
+                yield chunk
 
     def prune(self) -> dict[str, Any]:
         """Evict oldest blocks when over max_bytes, prioritizing retention of head block 0 (`moov` faststart)."""
@@ -209,8 +280,8 @@ def _iter_file_range(path: Path, start: int, length: int) -> Iterator[bytes]:
             yield chunk
 
 
-def _ensure_playable_file(file_path: Path) -> None:
-    """Distinguish transient FUSE/SMB ENOTCONN/EIO (503) from confirmed ENOENT (404)."""
+def _ensure_playable_file(file_path: Path) -> os.stat_result:
+    """Distinguish transient FUSE/SMB ENOTCONN/EIO (503) from confirmed ENOENT (404) in a single stat()."""
     pr = probe_path(file_path)
     if pr.state == PathState.MOUNT_UNAVAILABLE:
         raise HTTPException(
@@ -219,6 +290,7 @@ def _ensure_playable_file(file_path: Path) -> None:
         )
     if pr.state != PathState.PRESENT_FILE:
         raise HTTPException(status_code=404, detail="Media file not found or drive offline")
+    return pr.stat if getattr(pr, "stat", None) is not None else file_path.stat()
 
 
 def direct_play_response(
@@ -228,9 +300,7 @@ def direct_play_response(
     cloud_cache: CloudBlockCache | None = None,
     as_attachment: bool = False,
 ) -> Response:
-    _ensure_playable_file(file_path)
-
-    st = file_path.stat()
+    st = _ensure_playable_file(file_path)
     file_size = st.st_size
     mtime_ns = st.st_mtime_ns
     media_type = mimetypes.guess_type(str(file_path))[0] or "video/mp4"

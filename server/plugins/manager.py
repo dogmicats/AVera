@@ -222,11 +222,147 @@ class PluginManager:
             if callable(fn):
                 self._wash_filters.append((plugin_id, fn))
 
+        def get_config() -> dict[str, Any]:
+            """Read the latest persisted plugin config_json from user.db without requiring reload."""
+            with self.db.user_db() as uconn:
+                r = uconn.execute(
+                    "SELECT config_json FROM plugin_registry WHERE plugin_id = ?",
+                    (plugin_id,),
+                ).fetchone()
+            if not r:
+                return dict(config)
+            try:
+                loaded = json.loads(r["config_json"] or "{}")
+                return loaded if isinstance(loaded, dict) else dict(config)
+            except Exception:
+                return dict(config)
+
+        def fetch_rss_items(
+            url: str,
+            *,
+            number_regex: str = "",
+            timeout: float = 15.0,
+            channel: str = "direct",
+        ) -> list[dict[str, Any]]:
+            """Generic RSS 2.0 / Atom XML feed reader for external subscription-source plugins."""
+            import xml.etree.ElementTree as ET
+            from server.db.canonical import normalize_number
+
+            target = (url or "").strip()
+            if not target.startswith(("http://", "https://")):
+                raise ValueError("订阅源地址必须以 http:// 或 https:// 开头")
+            with self._make_http_client(channel=channel, target_url=target, timeout=timeout) as cl:
+                resp = cl.get(target)
+                resp.raise_for_status()
+                raw_xml = resp.text
+
+            root = ET.fromstring(raw_xml.encode("utf-8", errors="ignore"))
+            num_re = re.compile(number_regex, re.I) if (number_regex or "").strip() else None
+            mag_re = re.compile(r"magnet:\?xt=urn:btih:[A-Za-z0-9]+[^\s\"'<>]*", re.I)
+            ed2k_re = re.compile(r"ed2k://\|file\|[^\s\"'<>]+", re.I)
+
+            def _txt(el: Any, *tags: str) -> str:
+                for tg in tags:
+                    child = el.find(tg)
+                    if child is not None and (child.text or "").strip():
+                        return child.text.strip()
+                    for sub in el:
+                        if sub.tag.endswith(f"}}{tg}") and (sub.text or "").strip():
+                            return sub.text.strip()
+                return ""
+
+            nodes = list(root.findall(".//item"))
+            if not nodes:
+                nodes = [el for el in root.iter() if el.tag.endswith("}entry") or el.tag == "entry"]
+
+            items_out: list[dict[str, Any]] = []
+            for el in nodes:
+                title = _txt(el, "title")
+                desc = _txt(el, "description", "summary", "content")
+                link = _txt(el, "link")
+                if not link:
+                    for sub in el:
+                        if (sub.tag == "link" or sub.tag.endswith("}link")) and sub.attrib.get("href"):
+                            link = str(sub.attrib.get("href") or "").strip()
+                            break
+                guid = _txt(el, "guid", "id") or link or title
+                pub = _txt(el, "pubDate", "published", "updated")
+                hay = f"{title} {desc} {link}"
+                matched_num = ""
+                if num_re is not None:
+                    m = num_re.search(hay)
+                    if m:
+                        matched_num = normalize_number(m.group(1) if m.groups() else m.group(0))
+                if not matched_num:
+                    matched_num = normalize_number(title)
+                    if matched_num and not re.search(r"[A-Z]{2,6}-\d{2,5}|FC2-PPV-\d{5,8}", matched_num):
+                        matched_num = ""
+                links_found = list(dict.fromkeys([*mag_re.findall(hay), *ed2k_re.findall(hay)]))
+                items_out.append({
+                    "title": title,
+                    "description": desc,
+                    "link": link,
+                    "guid": guid,
+                    "pub_date": pub,
+                    "number": matched_num,
+                    "links": links_found,
+                })
+            return items_out
+
+        def query_catalog_status(canonical_keys: list[str]) -> dict[str, dict[str, Any]]:
+            """Check catalog & playable-source ownership status for a batch of canonical keys."""
+            from server.db.canonical import normalize_number
+
+            norm_map = {normalize_number(k): k for k in canonical_keys if str(k or "").strip()}
+            keys = [k for k in norm_map if k]
+            if not keys:
+                return {}
+            out: dict[str, dict[str, Any]] = {
+                k: {"exists": False, "has_file": False, "source_count": 0, "version_tags": [], "is_cracked": False, "is_uncensored": False, "item_id": 0, "title": ""}
+                for k in keys
+            }
+            with self.db.catalog_db() as cconn:
+                ph = ",".join("?" * len(keys))
+                item_rows = cconn.execute(
+                    f"SELECT id, canonical_key, title FROM catalog_items WHERE canonical_key IN ({ph})",
+                    tuple(keys),
+                ).fetchall()
+                id_to_ck = {int(r["id"]): str(r["canonical_key"]) for r in item_rows}
+                for r in item_rows:
+                    ck = str(r["canonical_key"])
+                    out[ck].update({"exists": True, "item_id": int(r["id"]), "title": str(r["title"] or "")})
+                if id_to_ck:
+                    ph2 = ",".join("?" * len(id_to_ck))
+                    for sr in cconn.execute(
+                        f"SELECT item_id, version_tags_json, file_path, is_online FROM catalog_sources WHERE item_id IN ({ph2})",
+                        tuple(id_to_ck.keys()),
+                    ).fetchall():
+                        ck = id_to_ck[int(sr["item_id"])]
+                        ent = out[ck]
+                        ent["source_count"] += 1
+                        if int(sr["is_online"] or 0) == 1:
+                            ent["has_file"] = True
+                        try:
+                            vtags = list(json.loads(sr["version_tags_json"] or "[]"))
+                        except Exception:
+                            vtags = []
+                        fp_low = str(sr["file_path"] or "").lower()
+                        merged = sorted(set(ent["version_tags"]) | set(vtags))
+                        ent["version_tags"] = merged
+                        if any(t in merged for t in ("破解", "LTX")) or "cracked" in fp_low or "破解" in fp_low:
+                            ent["is_cracked"] = True
+                        if any(t in merged for t in ("无码", "无码流出")) or "流出" in fp_low:
+                            ent["is_uncensored"] = True
+            return out
+
         return SimpleNamespace(
             plugin_id=plugin_id,
             config=dict(config),
             db=self.db,
             now_iso=utc_now_iso,
+            get_config=get_config,
+            fetch_rss_items=fetch_rss_items,
+            query_catalog_status=query_catalog_status,
             register_action=register_action,
             on_event=on_event,
             ingest_pool=ingest_pool,
