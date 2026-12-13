@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from server.db.canonical import parse_media_identity
+from server.db.canonical import normalize_number, parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.providers.base import upsert_catalog_item, upsert_catalog_source
 from server.scraper.engine import ScraperEngine, sanitize_diagnostics
@@ -108,6 +108,97 @@ class TriageInboxService:
         if not res.get("ok"):
             result["error"] = result["reason_human"] = res.get("reason_human") or res.get("error") or ""
         return result
+
+    def rescrape_item(
+        self, item_id: int, manual_number: str = "", *, learn_affix: bool = True, use_cache: bool = False,
+    ) -> dict[str, Any]:
+        with self.db.catalog_db() as conn:
+            row = conn.execute("SELECT canonical_key, number FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
+            if not row:
+                raise FileNotFoundError("影片不存在")
+            srcs = conn.execute(
+                "SELECT id, library_key, file_path FROM catalog_sources WHERE item_id = ? ORDER BY id", (item_id,),
+            ).fetchall()
+
+        old_ck = str(row["canonical_key"] or "")
+        first_fp = str(srcs[0]["file_path"] or "") if srcs else ""
+        first_lib = str(srcs[0]["library_key"] or "") if srcs else ""
+        manual = manual_number.strip()
+        fallback = "" if old_ck.startswith("NONSTD-") else str(row["number"] or old_ck)
+        target_raw = manual or _suggested_number(first_fp, fallback)
+        target_num = normalize_number(target_raw)
+        if not target_num or target_num.startswith("NONSTD-") or target_raw.upper().startswith("NONSTD-"):
+            reason = "未能识别有效番号，请手动输入正确番号"
+            return {"ok": False, "item_id": item_id, "canonical_key": old_ck, "error": reason, "reason_human": reason}
+
+        if learn_affix and manual and first_fp:
+            try:
+                self.engine.affix.learn_from_correction(first_fp, target_num)
+            except Exception:
+                pass  # An optional learned rule must not block the correction.
+
+        res = self.engine.scrape_number(
+            target_num, file_path=first_fp, library_key=first_lib, use_cache=use_cache, persist=True,
+        )
+        if not res.get("ok"):
+            reason = res.get("reason_human") or res.get("error") or "所有数据源均未命中该番号"
+            return {
+                "ok": False, "item_id": item_id, "canonical_key": old_ck,
+                "error": reason, "reason_human": reason, "scrape_result": res,
+            }
+
+        new_item_id = int(res.get("item_id") or 0) or item_id
+        new_ck = str(res.get("canonical_key") or target_num)
+        merged = new_item_id != item_id
+        now = utc_now_iso()
+        paths = [s["file_path"] for s in srcs if s["file_path"]]
+        paths.append(f"nonstd://{old_ck}")
+        with self.db.catalog_db() as conn:
+            if merged:
+                conn.execute(
+                    "UPDATE OR IGNORE catalog_sources SET item_id = ?, updated_at = ? WHERE item_id = ?",
+                    (new_item_id, now, item_id),
+                )
+                conn.execute("DELETE FROM catalog_sources WHERE item_id = ?", (item_id,))
+                if not conn.execute("SELECT 1 FROM catalog_sources WHERE item_id = ? LIMIT 1", (item_id,)).fetchone():
+                    conn.execute("DELETE FROM item_completeness WHERE item_id = ?", (item_id,))
+                    conn.execute("DELETE FROM catalog_fts WHERE rowid = ?", (item_id,))
+                    conn.execute("DELETE FROM catalog_items WHERE id = ?", (item_id,))
+            conn.execute(
+                "UPDATE scrape_triage_inbox SET status='resolved', resolved_canonical_key=?, updated_at=? "
+                f"WHERE file_path IN ({','.join('?' for _ in paths)})",
+                (new_ck, now, *paths),
+            )
+            if old_ck and new_ck != old_ck:
+                # Keep the change replayable if the separate user DB is temporarily unavailable.
+                conn.execute(
+                    "INSERT OR IGNORE INTO pending_key_migrations(old_key, new_key, created_at) VALUES(?,?,?)",
+                    (old_ck, new_ck, now),
+                )
+
+        if old_ck and new_ck != old_ck:
+            self._move_user_records(old_ck, new_ck)
+            with self.db.catalog_db() as conn:
+                conn.execute("DELETE FROM pending_key_migrations WHERE old_key=? AND new_key=?", (old_ck, new_ck))
+        return {
+            "ok": True, "item_id": new_item_id, "canonical_key": new_ck, "merged": merged,
+            "sources_hit": res.get("sources_hit") or [], "title": str((res.get("metadata") or {}).get("title") or ""),
+        }
+
+    def _move_user_records(self, old_ck: str, new_ck: str) -> None:
+        # Current and legacy table names. On a duplicate, keep the destination user's entry.
+        tables = (
+            "favorites", "watch_later", "history", "user_ratings", "comments", "user_comments",
+            "annotations", "collection_items", "highlights", "frame_picks", "highlight_scores",
+            "subtitles", "subtitle_choice", "subtitle_item", "subtitle_owned", "subtitle_version",
+            "chapters", "media_chapters", "stories", "story_scripts", "meta_override",
+        )
+        with self.db.user_db() as conn:
+            for table in tables:
+                if not any(col["name"] == "canonical_key" for col in conn.execute(f"PRAGMA table_info({table})")):
+                    continue
+                conn.execute(f"UPDATE OR IGNORE {table} SET canonical_key = ? WHERE canonical_key = ?", (new_ck, old_ck))
+                conn.execute(f"DELETE FROM {table} WHERE canonical_key = ?", (old_ck,))
 
     def mark_non_standard(self, triage_id: int, custom_title: str = "") -> dict[str, Any]:
         """Cleanly archive an uncoded/private video under non-standard grouping instead of failing."""

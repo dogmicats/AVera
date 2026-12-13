@@ -3,7 +3,19 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 20:09
+## [0.3.5-m3.5.1] - 2026-12-13 20:22
+
+> 影响前序版本：① **影片详情页新增「快捷重新刮削与原地纠偏归并」**：遇到未刮削成功或档案缺失的影片时，详情页自动展开内联纠偏重刮条并按最新规则预填猜中番号（如 `SHKD-675`），支持一键「立即刮削」、回车提交、记住站点前缀、实时加载与失败原因行内提示，刮中后自动把原文件、收藏、进度与笔记无损归并到正式影片并清理空壳条目；② 详情页右上角原「刷新信息」整合升级为「重新刮削」（随时可对任意影片展开联网重刮，原零联网缓存重算保留在面板内「仅重算缓存」），并彻底修复无封面/加载失败时的浏览器破图占位。
+
+### Upgraded & Fixed (影片详情页一键纠偏重刮、无损归并正式档案与无封面占位修复)
+- **后端详情重刮提示与原地归并 (`server/compat/router.py`, `server/scraper/triage.py`, `server/api/v1/m2_router.py`, `packages/api-schema/openapi-v1.json`, `tests/test_wave123_backend.py`)**:
+  - `GET /api/item/{item_id}` 下发 `needs_scrape`、`suggested_number`（实时套用最新番号解析器自动建议标准番号）与 `triage_reason`；
+  - 新增 `POST /api/v1/items/{item_id}/rescrape` 与 `TriageInboxService.rescrape_item()`：支持手填或自动识别番号联网重刮、可选学习站点广告前缀；命中新正式番号（如 `NONSTD-*` → `SHKD-675`）时自动迁移全部 `catalog_sources` 及用户收藏/进度/评分/影评/批注等个人记录、销账收件箱并清理孤立空壳条目，同步刷新分组与首页缓存。
+- **详情页内联重刮卡片与破图占位修复 (`apps/web/src/pages/DetailPage.tsx`, `apps/web/src/api/averaV1.ts`, `apps/web/src/types/amane.ts`)**:
+  - 未刮削影片自动展示内联纠偏重刮条（带绿色「自动识别」徽标、预填番号、回车提交、旋转加载态、`role="alert"` 行内错误提示与合并自动跳转）；
+  - 右上角提供常驻「重新刮削」切换按钮，面板内保留「仅重算缓存」；封面/背景图缺失或加载失败时改用暗夜玻璃占位与氛围渐变，彻底消灭浏览器破图图标。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 20:09)
 
 > 影响前序版本：首页「片库」区域的大类卡片、我的分组卡片与经典文件夹卡片全面升级为**杂志风暗夜玻璃三联海报扇面卡**：① 后端取图改优先挑选带竖版海报与评分/演员资料的精选作品（每张卡最多 3 张且跨大类自动去重，不再拿随机横图大脸或白底 Logo 糊满整卡）；② 前端按 10 套大类主题光晕色系呈现「左侧主题徽标与标题 + 右侧 3 张竖版海报斜角叠放扇面（悬停轻舒展）+ 底部玻璃倒影」，无海报类目（如小视频）自动展示精致暗夜玻璃徽章舞台，用户手动上传的自定义封面与海报动图仍保持整卡优先展示。
 

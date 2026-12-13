@@ -21,6 +21,7 @@ from server.auth import AuthPrincipal
 from server.compat.m35_compat import mount_m35_compat_routes, resolve_ck_by_id
 from server.config import FINISH_RATIO, VERSION
 from server.context import AppContext
+from server.db.canonical import parse_media_identity
 from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
 from server.domains.query_builder import BadFilterError, _best_score_of, visible_categories
@@ -600,10 +601,34 @@ def build_compat_router() -> APIRouter:
                 ).fetchall()
                 if allowed_libs is None or str(s["library_key"] or "") in allowed_libs
             ]
+            paths = [s["file_path"] for s in srcs if s["file_path"]]
+            triage_reason = ""
+            if paths:
+                triage = cconn.execute(
+                    "SELECT reason_human FROM scrape_triage_inbox WHERE status IN ('red', 'yellow') "
+                    f"AND file_path IN ({','.join('?' for _ in paths)}) AND reason_human != '' "
+                    "ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    paths,
+                ).fetchone()
+                if triage:
+                    triage_reason = triage["reason_human"]
         ck = row["canonical_key"]
         raw_vtags = {t for s in srcs for t in json.loads(s["version_tags_json"] or "[]")}
         marks = compute_marks(raw_vtags, has_external_sub=any(bool(s["has_external_sub"]) for s in srcs))
         data = _item_card(row, ctx, marks=marks)
+        is_non_std = bool(row["is_non_standard"]) or str(ck).startswith("NONSTD-")
+        has_media_meta = bool(row["poster_path"] or row["fanart_path"] or row["plot"] or data.get("actors"))
+        needs_scrape = is_non_std or not has_media_meta or bool(triage_reason)
+        suggested_number = "" if is_non_std else str(row["number"] or ck)
+        if srcs and srcs[0]["file_path"]:
+            ident = parse_media_identity(srcs[0]["file_path"])
+            if not ident.is_non_standard and ident.number and (
+                is_non_std or (needs_scrape and ident.number != str(row["number"] or ""))
+            ):
+                suggested_number = ident.number
+        data["needs_scrape"] = needs_scrape
+        data["suggested_number"] = suggested_number
+        data["triage_reason"] = triage_reason
         data["files"] = [
             {
                 "id": int(s["id"]),
@@ -997,8 +1022,9 @@ def build_compat_router() -> APIRouter:
     # Mount full M3.5a / M3.5b / M3.5c `/api/user/*` compat routes
     mount_m35_compat_routes(router)
 
-    # Both Home URLs share the same user dependency, visibility scope and snapshot.
+    # Short aliases share the legacy handlers and their visibility checks.
     routes = APIRouter()
     routes.include_router(router)
     routes.add_api_route("/api/home", compat_home, methods=["GET"], tags=["compat-legacy"])
+    routes.add_api_route("/api/item/{item_id}", compat_item, methods=["GET"], tags=["compat-legacy"])
     return routes

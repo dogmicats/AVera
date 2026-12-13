@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { filmSourceDisplay } from '../adapters/sourceDisplay.js';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   BookOpen,
@@ -11,10 +11,12 @@ import {
   Download,
   Edit3,
   ExternalLink,
+  Film,
   FolderPlus,
   HardDrive,
   Heart,
   Image as ImageIcon,
+  Loader2,
   MessageSquare,
   MoreHorizontal,
   Play,
@@ -29,7 +31,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { transport } from '@/adapters/transport';
+import { transport, TransportError } from '@/adapters/transport';
 import {
   buildExternalPlayerUri,
   formatBytes,
@@ -44,6 +46,7 @@ import {
   fetchItemFacetsV1,
   fetchItemSiblingsV1,
   recomputeItemMetadata,
+  rescrapeItemV1,
   runPluginAction,
   uploadCustomCover,
 } from '@/api/averaV1';
@@ -92,7 +95,7 @@ import {
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
-import type { SubtitleSearchResult } from '@/types/amane';
+import type { ItemDetail, SubtitleSearchResult } from '@/types/amane';
 
 const detailTabs = ['overview', 'chapters', 'stills', 'highlights', 'files', 'reviews'] as const;
 type DetailTab = typeof detailTabs[number];
@@ -125,6 +128,114 @@ function renderLinkifiedText(text: string): React.ReactNode {
   });
 }
 
+function RescrapePanel({ detail, canonicalKey, needsScrape, onClose }: {
+  detail: ItemDetail;
+  canonicalKey: string;
+  needsScrape: boolean;
+  onClose: () => void;
+}) {
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const { pushToast } = useApp();
+  const metaId = detail.id;
+  const [number, setNumber] = useState(detail.suggested_number || (canonicalKey.startsWith('NONSTD-') ? '' : detail.number));
+  const [learnAffix, setLearnAffix] = useState(needsScrape);
+  const recognized = detail.suggested_number && detail.suggested_number !== detail.number;
+
+  const operation = useMutation({
+    mutationKey: ['item-rescrape', metaId],
+    mutationFn: async (action: 'scrape' | 'cache') => {
+      if (action === 'cache') {
+        const res = await recomputeItemMetadata(canonicalKey);
+        if (res.ok === false) throw new Error(String(res.detail || res.error || '缓存不足，请尝试联网刮削'));
+        return null;
+      }
+      const res = await rescrapeItemV1(metaId, { number: number.trim(), learn_affix: learnAffix, use_cache: false });
+      if (!res.ok) throw new Error(res.reason_human || res.error || '未找到影片，请核对番号后重试');
+      return res;
+    },
+    onSuccess: (res) => {
+      if (!res) {
+        pushToast('已根据本地缓存重新计算影片信息', 'accent');
+        void qc.invalidateQueries({ queryKey: ['item', metaId] });
+        return;
+      }
+      const moved = res.item_id !== metaId;
+      pushToast(`${res.canonical_key} 刮削成功${moved ? '，已合并到匹配的影片' : ''}`, 'accent');
+      // The previous ID no longer exists after a merge. Refresh the destination even if it was cached.
+      void qc.invalidateQueries({ queryKey: ['item', metaId], refetchType: moved ? 'none' : 'active' });
+      if (moved) void qc.invalidateQueries({ queryKey: ['item', res.item_id] });
+      for (const key of ['home', 'browse', 'v1-triage-inbox']) {
+        void qc.invalidateQueries({ queryKey: [key] });
+      }
+    },
+  });
+  const busy = operation.isPending;
+  const pending = busy ? operation.variables : null;
+  const error = operation.error instanceof TransportError && operation.error.status === 403
+    ? '仅管理员可以重新刮削或重算缓存，请切换管理员账号。'
+    : operation.error?.message;
+
+  return (
+    <form
+      id="item-rescrape"
+      aria-label="重新刮削"
+      aria-busy={busy}
+      className="glass-card p-4 md:px-6 space-y-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!busy) operation.mutate('scrape', {
+          // Only navigate if the user is still looking at this film.
+          onSuccess: (res) => {
+            if (res && res.item_id !== metaId) navigate('/item/' + res.item_id, { replace: true });
+            else onClose();
+          },
+        });
+      }}
+    >
+      <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+        <span className="inline-flex items-start gap-2">
+          <Sparkles className="w-4 h-4 mt-0.5 shrink-0 text-[var(--ink)]" />
+          {needsScrape ? '当前影片尚未匹配档案 · 核对番号即可一键重新刮削' : '重新联网刮削 · 补齐最新封面、演职员与剧照'}
+        </span>
+        {recognized && (
+          <span className="rounded-full border border-emerald-400/20 bg-emerald-400/10 px-2.5 py-1 text-xs text-emerald-300">
+            自动识别：{detail.suggested_number}
+          </span>
+        )}
+      </div>
+      {detail.triage_reason && <p className="text-xs text-[var(--text-dim)]">{detail.triage_reason}</p>}
+      <div className="flex flex-wrap items-center gap-3">
+        <input
+          aria-label="影片番号"
+          placeholder="输入正确番号"
+          autoComplete="off"
+          value={number}
+          disabled={busy}
+          onChange={(event) => { setNumber(event.target.value); if (error) operation.reset(); }}
+          className="min-w-32 flex-1 md:max-w-xs rounded-full border border-[var(--stroke-hi)] bg-black/30 px-4 py-2 text-sm font-medium tracking-wide focus:border-[var(--ink)] outline-none"
+        />
+        <PrimaryCta type="submit" disabled={busy} className="disabled:opacity-70">
+          {pending === 'scrape' ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+          {pending === 'scrape' ? '刮削中…' : '立即刮削'}
+        </PrimaryCta>
+        <label className="inline-flex items-center gap-2 cursor-pointer text-xs text-[var(--text-dim)]">
+          <input type="checkbox" className="accent-[var(--ink)]" checked={learnAffix} disabled={busy}
+            onChange={(event) => setLearnAffix(event.target.checked)} />
+          记住此站前缀
+        </label>
+        <button type="button" disabled={busy || !canonicalKey}
+          className="ml-auto inline-flex items-center gap-1.5 text-xs text-[var(--text-dim)] hover:text-white cursor-pointer"
+          onClick={() => operation.mutate('cache')}>
+          <RotateCcw className={`w-3.5 h-3.5 ${pending === 'cache' ? 'animate-spin' : ''}`} />
+          仅重算缓存
+        </button>
+      </div>
+      {error && <p role="alert" className="text-sm text-rose-300 break-words">{error}</p>}
+    </form>
+  );
+}
+
 export const DetailPage: React.FC = () => {
   const { id } = useParams();
   const metaId = Number(id || 0);
@@ -149,7 +260,10 @@ export const DetailPage: React.FC = () => {
   const [editingCommentBody, setEditingCommentBody] = useState('');
   const [likedStillsMap, setLikedStillsMap] = useState<Record<string, boolean>>({});
   const [analyzing, setAnalyzing] = useState(false);
-  const [rescrapeLoading, setRescrapeLoading] = useState(false);
+  const [rescrapeOpen, setRescrapeOpen] = useState<boolean | null>(null);
+  const rescrapeBusy = useIsMutating({ mutationKey: ['item-rescrape', metaId] }) > 0;
+  const [posterBroken, setPosterBroken] = useState(false);
+  const [fanartBroken, setFanartBroken] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [subModalOpen, setSubModalOpen] = useState(false);
   const [castModal, setCastModal] = useState<CompatCastLinkData | null>(null);
@@ -212,6 +326,11 @@ export const DetailPage: React.FC = () => {
   });
 
   const canonicalKey = detail?.canonical_key || detail?.number || '';
+  const fanartUrl = transport.resolveMediaUrl(detail?.fanart || detail?.poster);
+  const posterUrl = transport.resolveMediaUrl(detail?.poster || detail?.fanart);
+  useEffect(() => setPosterBroken(false), [detail?.id, posterUrl]);
+  useEffect(() => setFanartBroken(false), [detail?.id, fanartUrl]);
+  useEffect(() => setRescrapeOpen(null), [metaId]);
 
   const { data: siblings = [] } = useQuery({
     queryKey: ['siblings', canonicalKey],
@@ -255,8 +374,10 @@ export const DetailPage: React.FC = () => {
     return <EmptyGlassState title="未找到影片详情" />;
   }
 
-  const fanartUrl = transport.resolveMediaUrl(detail.fanart || detail.poster);
-  const posterUrl = transport.resolveMediaUrl(detail.poster || detail.fanart);
+  const needsScrape = Boolean(detail.needs_scrape || canonicalKey.startsWith('NONSTD-') ||
+    (!posterUrl && !detail.plot && !detail.actors?.length));
+  const canRescrape = canEditMeta && !transport.isDemoMode();
+  const showRescrape = canRescrape && (rescrapeOpen ?? needsScrape);
   const canResume = (detail.position || 0) > 10;
   const resolveSignedExternalUrl = (st?: { key?: string; file_id?: number; url?: string }) => {
     const matchedSrc = detail.sources?.find((s) => (st?.file_id ? s.id === st.file_id : `f${s.id}` === st?.key)) ?? detail.sources?.[0];
@@ -312,13 +433,19 @@ export const DetailPage: React.FC = () => {
       />
 
       {/* 顶部电影氛围光头图区 */}
-      <section className="relative rounded-3xl border border-[var(--stroke)] min-h-[360px] md:min-h-[420px] flex items-end shadow-2xl">
+      <section className="relative rounded-3xl border border-[var(--stroke)] min-h-[360px] md:min-h-[420px] flex flex-col justify-between shadow-2xl">
         <div className="absolute inset-0 rounded-3xl overflow-hidden pointer-events-none">
-          <img
-            src={fanartUrl}
-            alt={detail.title}
-            className="w-full h-full object-cover object-[50%_18%]"
-          />
+          {fanartUrl && !fanartBroken ? (
+            <img
+              src={fanartUrl}
+              alt=""
+              onError={() => setFanartBroken(true)}
+              className="w-full h-full object-cover object-[50%_18%]"
+            />
+          ) : (
+            <div className="absolute inset-0 bg-black/60"
+              style={{ backgroundImage: 'radial-gradient(ellipse at 80% 15%, rgba(var(--ink-rgb), 0.35), transparent 70%)' }} />
+          )}
           <div className="absolute inset-0 bg-gradient-to-r from-[#0B0B0F]/95 via-[#0B0B0F]/72 to-[#0B0B0F]/35" />
           <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/35 to-transparent" />
         </div>
@@ -332,26 +459,18 @@ export const DetailPage: React.FC = () => {
           <ArrowLeft className="w-4 h-4" />
         </GlassIconButton>
 
-        <div className="absolute top-4 right-4 z-20 flex flex-wrap items-center gap-2">
-          {canEditMeta && canonicalKey && !transport.isDemoMode() ? (
+        <div className="relative z-20 flex flex-wrap justify-end items-center gap-2 pl-16 pr-4 pt-4">
+          {canRescrape ? (
             <GlassCapsule
               size="sm"
               edgeLight
-              disabled={rescrapeLoading}
-              onClick={async () => {
-                setRescrapeLoading(true);
-                try {
-                  await recomputeItemMetadata(canonicalKey);
-                  pushToast('已完成 3 秒轻量重算与元数据刷新（已保护手动锁定字段）', 'accent');
-                  void qc.invalidateQueries({ queryKey: ['item', metaId] });
-                } catch (e) {
-                  pushToast(e instanceof Error ? e.message : '重算失败', 'danger');
-                } finally {
-                  setRescrapeLoading(false);
-                }
-              }}
+              active={showRescrape}
+              disabled={rescrapeBusy}
+              aria-expanded={showRescrape}
+              aria-controls="item-rescrape"
+              onClick={() => setRescrapeOpen(!showRescrape)}
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${rescrapeLoading ? 'animate-spin' : ''}`} /> 刷新信息
+              <Sparkles className="w-3.5 h-3.5" /> 重新刮削
             </GlassCapsule>
           ) : null}
           {canEditMeta && canonicalKey && !transport.isDemoMode() ? (
@@ -403,12 +522,19 @@ export const DetailPage: React.FC = () => {
 
         <div className="relative z-10 w-full p-6 md:p-9 flex flex-col md:flex-row gap-6 items-end">
           <div className="hidden md:block w-44 aspect-[116/164] rounded-2xl overflow-hidden border border-[var(--stroke-hi)] shadow-2xl shrink-0 bg-black/50">
-            <img src={posterUrl} alt={detail.number} className="w-full h-full object-cover" />
+            {posterUrl && !posterBroken ? (
+              <img src={posterUrl} alt={detail.number} onError={() => setPosterBroken(true)} className="w-full h-full object-cover" />
+            ) : (
+              <div className="flex h-full flex-col items-center justify-center gap-3 bg-gradient-to-br from-white/10 to-transparent backdrop-blur-xl text-[var(--text-dim)]">
+                <Film className="w-9 h-9 opacity-70" strokeWidth={1.3} />
+                <span className="text-xs tracking-widest">暂无封面</span>
+              </div>
+            )}
           </div>
 
-          <div className="flex-1 min-w-0 space-y-3.5">
+          <div className="w-full flex-1 min-w-0 space-y-3.5">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] tabular-nums">
+              <span className="max-w-full break-all px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] tabular-nums">
                 {detail.number}
               </span>
               <MarkBadges
@@ -434,7 +560,7 @@ export const DetailPage: React.FC = () => {
               ) : null}
             </div>
 
-            <h1 className="text-xl md:text-3xl font-bold text-white leading-snug pill-shadow-text">
+            <h1 className="break-words text-xl md:text-3xl font-bold text-white leading-snug pill-shadow-text">
               {detail.title}
             </h1>
 
@@ -599,6 +725,11 @@ export const DetailPage: React.FC = () => {
           </div>
         </div>
       </section>
+
+      {showRescrape && (
+        <RescrapePanel key={detail.id} detail={detail} canonicalKey={canonicalKey}
+          needsScrape={needsScrape} onClose={() => setRescrapeOpen(false)} />
+      )}
 
       <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light w-fit">
         <GlassCapsule size="sm" active={tab === 'overview'} onClick={() => setTab('overview')}>

@@ -5403,6 +5403,60 @@
         }
       }
     },
+    "/api/v1/items/{item_id}/rescrape": {
+      "post": {
+        "tags": [
+          "v1-m2-scraper"
+        ],
+        "summary": "Rescrape Item",
+        "operationId": "rescrape_item_api_v1_items__item_id__rescrape_post",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ItemRescrapePayload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Rescrape Item Api V1 Items  Item Id  Rescrape Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/scraper/recompute/{canonical_key}": {
       "post": {
         "tags": [
@@ -28532,6 +28586,73 @@
           }
         }
       }
+    },
+    "/api/home": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Home",
+        "operationId": "compat_home_api_home_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Compat Home Api Home Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/item/{item_id}": {
+      "get": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Item",
+        "operationId": "compat_item_api_item__item_id__get",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Item Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Item Api Item  Item Id  Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -29867,6 +29988,27 @@
           "root_path"
         ],
         "title": "InspectSubfoldersPayload"
+      },
+      "ItemRescrapePayload": {
+        "properties": {
+          "number": {
+            "type": "string",
+            "title": "Number",
+            "default": ""
+          },
+          "learn_affix": {
+            "type": "boolean",
+            "title": "Learn Affix",
+            "default": true
+          },
+          "use_cache": {
+            "type": "boolean",
+            "title": "Use Cache",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "ItemRescrapePayload"
       },
       "LLMConfigPayload": {
         "properties": {

@@ -1746,6 +1746,82 @@ def test_canonical_ltx_cjk_and_triage_retry(client, tmp_path):
     assert "查无结果" in batch["errors"][0]
 
 
+def test_detail_item_rescrape_and_nonstd_merge(client, tmp_path):
+    from server.providers.base import upsert_catalog_item, upsert_catalog_source
+    from server.scraper.engine import ScraperEngine
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    old_ck, new_ck = "NONSTD-SAMPLE", "SHKD-675"
+    paths = [
+        str(tmp_path / "www.98T.la@[LTX]shkd675.HD_restored（有水印）(1).mp4"),
+        str(tmp_path / "second-version.mp4"),
+    ]
+    with ctx.db.catalog_db() as conn:
+        old_id = upsert_catalog_item(conn, canonical_key=old_ck, number="未识别", is_non_standard=True)
+        source_ids = [
+            upsert_catalog_source(conn, item_id=old_id, provider="local", library_key="local", file_path=path)
+            for path in paths
+        ]
+        conn.executemany(
+            "INSERT INTO scrape_triage_inbox(file_path, status, reason_human, created_at, updated_at) "
+            "VALUES(?, 'yellow', '请核对番号', 't', 't')", [(paths[1],), (f"nonstd://{old_ck}",)],
+        )
+    with ctx.db.user_db() as conn:
+        conn.execute("INSERT INTO favorites(canonical_key, created_at) VALUES(?, 't')", (old_ck,))
+        conn.executemany(
+            "INSERT INTO watch_later(canonical_key, created_at) VALUES(?, 't')", [(old_ck,), (new_ck,)],
+        )
+
+    def source(request):
+        if request.url.host.endswith("r18.dev") and new_ck in str(request.url):
+            return httpx.Response(200, json={
+                "dvd_id": new_ck, "title_ja": "测试影片", "comment_ja": "剧情简介",
+                "actresses": [{"name_kanji": "测试演员"}],
+            })
+        return httpx.Response(404)
+
+    ctx.rule_packs.active["sources"]["r18dev"]["enabled"] = True
+    ctx.triage.engine = ScraperEngine(ctx.db, ctx.rule_packs, ctx.proxy_router, transport=httpx.MockTransport(source))
+    detail = client.get(f"/api/item/{old_id}", headers=admin).json()
+    assert detail["needs_scrape"] is True and detail["suggested_number"] == new_ck
+    assert detail["triage_reason"] == "请核对番号"
+    url = f"/api/v1/items/{old_id}/rescrape"
+    assert client.post(url, headers=viewer(client, admin), json={}).status_code == 403
+    invalid = client.post(url, headers=admin, json={"number": old_ck}).json()
+    assert invalid["ok"] is False and "手动输入" in invalid["reason_human"]
+    result = client.post(url, headers=admin, json={"number": new_ck}).json()
+    new_id = result["item_id"]
+    assert result["ok"] is True and result["canonical_key"] == new_ck
+    assert result["merged"] is True and new_id != old_id and "r18dev" in result["sources_hit"]
+    with ctx.db.catalog_db() as conn:
+        assert [r[0] for r in conn.execute(
+            "SELECT id FROM catalog_sources WHERE item_id = ? ORDER BY id", (new_id,),
+        )] == source_ids
+        assert not conn.execute("SELECT 1 FROM catalog_items WHERE id = ?", (old_id,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM item_completeness WHERE item_id = ?", (old_id,)).fetchone()
+        resolved = conn.execute(
+            "SELECT file_path FROM scrape_triage_inbox WHERE status='resolved' AND resolved_canonical_key=?", (new_ck,),
+        )
+        assert {r[0] for r in resolved} == {paths[1], f"nonstd://{old_ck}"}
+    with ctx.db.user_db() as conn:
+        for table in ("favorites", "watch_later"):
+            assert [r[0] for r in conn.execute(f"SELECT canonical_key FROM {table}")] == [new_ck]
+
+    assert client.post(url, headers=admin, json={}).status_code == 404
+    detail_url = f"/api/user/item/{new_id}"
+    matched = client.get(detail_url, headers=admin).json()
+    assert matched["needs_scrape"] is False and matched["favorite"] is True
+    retry_url = f"/api/v1/items/{new_id}/rescrape"
+    miss = client.post(retry_url, headers=admin, json={"number": "MISS-999", "learn_affix": False}).json()
+    assert miss["ok"] is False and miss["error"] == miss["reason_human"] and miss["error"]
+    kept = client.get(detail_url, headers=admin).json()
+    assert kept["canonical_key"] == new_ck and kept["favorite"] and kept["files"] == matched["files"]
+    assert kept["needs_scrape"] and kept["triage_reason"] == miss["reason_human"]
+    retry = client.post(retry_url, headers=admin, json={}).json()
+    assert retry["ok"] and not retry["merged"] and retry["item_id"] == new_id
+
+
 def test_legacy_parity_sweep_wave123(client, tmp_path):
     """Regression for full legacy parity sweep: ZIP/SMI/SUB subs, taste config persistence, clear history,
     story export, tier non-film actor images/real IDs, smart collection CRUD, native exclude_director, scoped stills."""

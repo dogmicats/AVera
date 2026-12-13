@@ -26,6 +26,12 @@ class ScrapeRequest(BaseModel):
     only_sources: list[str] | None = None
 
 
+class ItemRescrapePayload(BaseModel):
+    number: str = ""
+    learn_affix: bool = True
+    use_cache: bool = False
+
+
 class AffixRulePayload(BaseModel):
     pattern: str = Field(min_length=2)
     kind: str = "prefix"
@@ -206,6 +212,27 @@ def build_m2_router() -> APIRouter:
             persist=payload.persist,
             only_sources=payload.only_sources,
         )
+
+    @router.post("/items/{item_id}/rescrape")
+    def rescrape_item(
+        item_id: int,
+        payload: ItemRescrapePayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            res = ctx.triage.rescrape_item(
+                item_id, payload.number, learn_affix=payload.learn_affix, use_cache=payload.use_cache,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if res.get("ok"):
+            try:
+                ctx.smart_groups.recompute_item_by_ck(res["canonical_key"])
+            except Exception:
+                pass  # Group refresh must not mask a successful scrape.
+            ctx._home_snapshot_cache.clear()
+        return res
 
     @router.post("/scraper/recompute/{canonical_key}")
     def scraper_recompute(

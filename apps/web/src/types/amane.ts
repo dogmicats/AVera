@@ -210,6 +210,9 @@ export interface ActorDetail {
 }
 
 export interface ItemDetail extends MediaItem {
+  needs_scrape?: boolean;
+  suggested_number?: string;
+  triage_reason?: string;
   favorite: boolean;
   position: number;
   duration: number;

@@ -882,6 +882,23 @@ export async function runManualScrape(payload: {
   });
 }
 
+export async function rescrapeItemV1(
+  itemId: number,
+  payload: { number?: string; learn_affix?: boolean; use_cache?: boolean },
+): Promise<TriageResult & {
+  item_id: number;
+  canonical_key: string;
+  merged?: boolean;
+  sources_hit?: string[];
+  title?: string;
+}> {
+  return transport.request(`/api/v1/items/${itemId}/rescrape`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 60000,
+  });
+}
+
 export async function recomputeItemMetadata(canonicalKey: string): Promise<Record<string, unknown>> {
   return transport.request(`/api/v1/scraper/recompute/${encodeURIComponent(canonicalKey)}`, {
     method: 'POST',
