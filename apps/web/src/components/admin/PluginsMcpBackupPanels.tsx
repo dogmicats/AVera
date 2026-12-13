@@ -148,17 +148,17 @@ export const PluginsAndMcpPanel: React.FC = () => {
         <SectionHeader
           title="插件与扩展"
           badge={`${plugins.length} 款`}
-          subtitle="放入外部 /plugins 目录或交由 AI 经 MCP 编写热重载生效，卡片自动展示配置项与动作按钮"
+          subtitle="管理已安装的扩展功能，或交给外部 AI 帮你新增个人私有插件"
           action={
             <GlassCapsule
               size="sm"
               onClick={async () => {
                 await reloadPlugins();
-                pushToast('已热重载全部插件', 'accent');
+                pushToast('已刷新全部插件', 'accent');
                 await refetchPlugins();
               }}
             >
-              <RefreshCw className="w-3.5 h-3.5" /> 热重载插件
+              <RefreshCw className="w-3.5 h-3.5" /> 刷新插件
             </GlassCapsule>
           }
         />
@@ -196,7 +196,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
                       <span className="text-[10px] text-[var(--text-faint)]">v{p.version}</span>
                     </div>
                     {p.description ? <p className="text-xs text-[var(--text-dim)] mt-1">{p.description}</p> : null}
-                    {p.error ? <p className="text-xs text-[var(--danger)] mt-1">故障隔离：{p.error}</p> : null}
+                    {p.error ? <p className="text-xs text-[var(--danger)] mt-1">加载异常：{p.error}</p> : null}
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     {Object.keys(props).length > 0 ? (
@@ -413,21 +413,21 @@ export const PluginsAndMcpPanel: React.FC = () => {
         </div>
       </div>
 
-      {/* 原生 MCP & 作用域令牌签发 + 在线设备会话管理 */}
+      {/* 连接外部 AI（MCP）与访问令牌 + 已登录设备 */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="glass-card p-6 space-y-4">
           <SectionHeader
-            title="原生 MCP 接入与令牌"
-            badge={`${String(mcpInfo?.tools_count ?? 28)} 工具`}
-            subtitle="外部 AI 客户端凭最小权限令牌接入，令牌仅在签发时显示一次"
+            title="连接外部 AI（MCP）"
+            badge={`${String(mcpInfo?.tools_count ?? 28)} 项能力`}
+            subtitle="签发访问令牌交给外部 AI 客户端或浏览器脚本，令牌仅在签发时显示一次"
           />
           <div className="p-3 rounded-xl bg-black/40 text-xs text-[var(--text-dim)] space-y-2">
-            <div>Streamable HTTP 端点：<code className="text-[var(--ink)]">{String(mcpInfo?.endpoint || '/mcp')}</code></div>
+            <div>连接地址：<code className="text-[var(--ink)]">{String(mcpInfo?.endpoint || '/mcp')}</code></div>
             <label className="flex items-center justify-between gap-3 pt-1 border-t border-white/10 cursor-pointer">
               <div>
-                <div className="text-white font-medium">允许外部 AI 通过 MCP 编写私有插件</div>
+                <div className="text-white font-medium">允许外部 AI 编写私有插件</div>
                 <div className="text-[11px] text-[var(--text-faint)]">
-                  开启后 AI 可在外部 /plugins 目录预览确认并写入你的私有插件，不触碰主程序代码
+                  开启后，授权的 AI 客户端可经你确认帮你创建或修改个人插件
                 </div>
               </div>
               <input
@@ -437,7 +437,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
                 onChange={async (e) => {
                   try {
                     const next = await updateMcpSettings(e.target.checked);
-                    pushToast(next.allow_plugin_write ? '已允许 AI 经 MCP 编写私有插件' : '已关闭 MCP 插件写入', 'accent');
+                    pushToast(next.allow_plugin_write ? '已允许外部 AI 编写私有插件' : '已关闭外部 AI 编写插件', 'accent');
                     await Promise.all([refetchMcpSettings(), refetchMcpInfo()]);
                   } catch (err) {
                     pushToast(err instanceof Error ? err.message : '保存设置失败', 'danger');
@@ -459,10 +459,10 @@ export const PluginsAndMcpPanel: React.FC = () => {
               onChange={(e) => setTokScope(e.target.value as typeof tokScope)}
               className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
             >
-              <option value="userscript" className="bg-[#161215]">userscript（油猴伴侣）</option>
-              <option value="mcp:read" className="bg-[#161215]">mcp:read（只读检索）</option>
-              <option value="mcp:curate" className="bg-[#161215]">mcp:curate（策展订阅）</option>
-              <option value="mcp:admin" className="bg-[#161215]">mcp:admin（全权管理）</option>
+              <option value="userscript" className="bg-[#161215]">油猴伴侣（浏览器采集）</option>
+              <option value="mcp:read" className="bg-[#161215]">AI 只读访问</option>
+              <option value="mcp:curate" className="bg-[#161215]">AI 片单与订阅管理</option>
+              <option value="mcp:admin" className="bg-[#161215]">AI 完全管理（可写插件）</option>
             </select>
             <PrimaryCta
               size="sm"
@@ -470,7 +470,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
                 const res = await createScopedToken(tokName.trim() || 'AVera Token', tokScope);
                 setMintedToken(res.token);
                 setTokenCopied(false);
-                pushToast(`已签发 ${tokScope} 令牌，请立即复制保存`, 'accent');
+                pushToast('令牌已签发，请立即复制保存', 'accent');
               }}
             >
               <KeyRound className="w-3.5 h-3.5" /> 签发令牌
@@ -485,7 +485,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
                   const ok = await copyToClipboard(mintedToken);
                   if (ok) {
                     setTokenCopied(true);
-                    pushToast('令牌已复制到剪贴板（页面刷新后不再回显）', 'accent');
+                    pushToast('令牌已复制到剪贴板（页面刷新后不再显示）', 'accent');
                     window.setTimeout(() => setTokenCopied(false), 2500);
                   } else {
                     pushToast('浏览器限制自动复制，请直接双击上方令牌按 Ctrl+C 复制', 'info');
@@ -501,9 +501,9 @@ export const PluginsAndMcpPanel: React.FC = () => {
 
         <div className="glass-card p-6 space-y-4">
           <SectionHeader
-            title="在线设备会话管理"
+            title="已登录设备"
             badge={`${sessions.length} 台`}
-            subtitle="支持管理员随时一键吊销任意已登录设备会话"
+            subtitle="可随时让任意设备退出登录"
             action={
               <GlassCapsule size="sm" onClick={() => void refetchSessions()}>
                 <RefreshCw className="w-3.5 h-3.5" />
@@ -520,7 +520,7 @@ export const PluginsAndMcpPanel: React.FC = () => {
                       {s.device_name} <span className="text-[10px] text-[var(--ink)]">({s.device_type})</span>
                     </div>
                     <div className="text-[11px] text-[var(--text-faint)]">
-                      {s.display_name || s.username} · IP {s.ip} · {s.created_at?.slice(0, 16)}
+                      {s.display_name || s.username} · {s.ip} · {s.created_at?.slice(0, 16)}
                     </div>
                   </div>
                   <GlassCapsule
@@ -528,11 +528,11 @@ export const PluginsAndMcpPanel: React.FC = () => {
                     onClick={async () => {
                       if (!refKey) return;
                       await revokeAuthSession(refKey);
-                      pushToast(`已吊销设备会话：${s.device_name}`, 'accent');
+                      pushToast(`已让设备退出登录：${s.device_name}`, 'accent');
                       await refetchSessions();
                     }}
                   >
-                    <Trash2 className="w-3 h-3" /> 吊销
+                    <Trash2 className="w-3 h-3" /> 退出登录
                   </GlassCapsule>
                 </div>
               );
@@ -1075,8 +1075,8 @@ export const BackupAndStoragePanel: React.FC = () => {
     <div className="space-y-6">
       <div className="glass-card p-6 space-y-4">
         <SectionHeader
-          title="冷热存储与派生缓存治理"
-          subtitle={`总占用 ${storage?.total_mb?.toFixed(1) ?? 0} MB · 缩略图/雪碧图/截帧均带版本戳与容量清理上限`}
+          title="存储与缓存清理"
+          subtitle={`总占用 ${storage?.total_mb?.toFixed(1) ?? 0} MB · 清理缓存绝不影响影片原文件与个人记录`}
         />
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
           {(storage?.blocks || []).map((b) => (
@@ -1107,21 +1107,21 @@ export const BackupAndStoragePanel: React.FC = () => {
 
       <div className="glass-card p-6 space-y-4">
         <SectionHeader
-          title="在线热备、11 类资产导出与非破坏回滚"
-          badge={`${backups.length} 份快照`}
-          subtitle="覆盖收藏/进度/评分/影评/亮点/截帧/片单/AI章节/智能片单/雷达/手改锁定全部 11 类用户资产"
+          title="数据备份与恢复"
+          badge={`${backups.length} 份备份`}
+          subtitle="备份你的收藏、观看进度、评分、片单、字幕与自改信息"
         />
         <div className="flex flex-wrap items-center gap-2.5">
           <PrimaryCta
             size="sm"
             onClick={async () => {
               await triggerHotBackup();
-              pushToast('数据库热备份已创建', 'accent');
+              pushToast('备份已创建', 'accent');
               await refetchBackups();
               await refetchRb();
             }}
           >
-            <HardDrive className="w-3.5 h-3.5" /> 立即热备快照
+            <HardDrive className="w-3.5 h-3.5" /> 立即备份
           </PrimaryCta>
           <GlassCapsule
             size="sm"
@@ -1134,13 +1134,13 @@ export const BackupAndStoragePanel: React.FC = () => {
               a.download = `avera-backup-${new Date().toISOString().slice(0, 10)}.json`;
               a.click();
               URL.revokeObjectURL(url);
-              pushToast('已导出个人收藏与配置便携备份文件', 'accent');
+              pushToast('备份文件已导出', 'accent');
             }}
           >
-            <Download className="w-3.5 h-3.5" /> 导出便携备份
+            <Download className="w-3.5 h-3.5" /> 导出备份文件
           </GlassCapsule>
           <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium glass-capsule cursor-pointer">
-            <Upload className="w-3.5 h-3.5" /> 导入还原备份
+            <Upload className="w-3.5 h-3.5" /> 导入备份
             <input
               type="file"
               accept="application/json"
@@ -1153,7 +1153,7 @@ export const BackupAndStoragePanel: React.FC = () => {
                   try {
                     const parsed = JSON.parse(String(reader.result || '{}')) as Record<string, unknown>;
                     await importV1Backup({ ...parsed, mode: 'merge', dry_run: false });
-                    pushToast('11 类用户资产备份已合并导入', 'accent');
+                    pushToast('备份已合并导入', 'accent');
                     await refetchRb();
                   } catch (err) {
                     pushToast(err instanceof Error ? err.message : '导入失败', 'danger');
@@ -1167,13 +1167,13 @@ export const BackupAndStoragePanel: React.FC = () => {
             <GlassCapsule
               size="sm"
               onClick={async () => {
-                if (!window.confirm('确认回滚至上次导入前的自动保护快照？')) return;
+                if (!window.confirm('确认恢复到上次导入前的自动保护备份？')) return;
                 await executeBackupRollback();
-                pushToast('已无损回滚至导入前快照', 'accent');
+                pushToast('已恢复到导入前的状态', 'accent');
                 await refetchRb();
               }}
             >
-              <RotateCcw className="w-3.5 h-3.5" /> 回滚上次导入
+              <RotateCcw className="w-3.5 h-3.5" /> 撤销上次导入
             </GlassCapsule>
           ) : null}
         </div>
@@ -1183,11 +1183,11 @@ export const BackupAndStoragePanel: React.FC = () => {
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-emerald-400" />
               <span>
-                版本检查清单：服务端 <strong className="text-white">{String((manifest.server as Record<string, unknown>)?.version || '-')}</strong>
+                当前版本：<strong className="text-white">{String((manifest.server as Record<string, unknown>)?.version || '-')}</strong>
               </span>
             </div>
             <span className="inline-flex items-center gap-1 text-[var(--ink)]">
-              <CheckCircle2 className="w-3.5 h-3.5" /> 只读清单 · 零 docker.sock 风险
+              <CheckCircle2 className="w-3.5 h-3.5" /> 运行正常
             </span>
           </div>
         ) : null}

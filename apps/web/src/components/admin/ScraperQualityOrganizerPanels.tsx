@@ -877,12 +877,12 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
     <div className="space-y-5 text-xs">
       <div className="space-y-3">
         <div className="font-semibold text-white flex items-center gap-1.5">
-          <Globe className="w-3.5 h-3.5 text-[var(--ink)]" /> 四通道网络代理分流（局域网默认直连）
+          <Globe className="w-3.5 h-3.5 text-[var(--ink)]" /> 网络代理（局域网默认直连）
         </div>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-          <input value={scraperProxy} onChange={(e) => setScraperProxy(e.target.value)} placeholder="刮削代理（http://127.0.0.1:7890）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-          <input value={aiProxy} onChange={(e) => setAiProxy(e.target.value)} placeholder="AI 模型代理（留空直连）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-          <input value={bypassHosts} onChange={(e) => setBypassHosts(e.target.value)} placeholder="局域网直连白名单" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+          <input value={scraperProxy} onChange={(e) => setScraperProxy(e.target.value)} placeholder="刮削代理（如 http://127.0.0.1:7890）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+          <input value={aiProxy} onChange={(e) => setAiProxy(e.target.value)} placeholder="AI 接口代理（留空直连）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
+          <input value={bypassHosts} onChange={(e) => setBypassHosts(e.target.value)} placeholder="不走代理的直连地址（逗号分隔）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <PrimaryCta
@@ -893,7 +893,7 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
                 ai_proxy: aiProxy.trim(),
                 local_bypass_hosts: bypassHosts.split(',').map((s) => s.trim()).filter(Boolean),
               });
-              pushToast('代理配置已保存', 'accent');
+              pushToast('代理设置已保存', 'accent');
               await refetchProxies();
             }}
           >
@@ -902,16 +902,16 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
           <GlassCapsule
             size="sm"
             onClick={async () => {
-              setProxyTestMsg('测通中…');
+              setProxyTestMsg('测试中…');
               try {
                 const r = await testProxyChannel('scraper', 'https://www.google.com/generate_204');
-                setProxyTestMsg(r.ok ? `连通正常 (${String(r.latency_ms ?? '-')}ms)` : '连通异常');
+                setProxyTestMsg(r.ok ? `连接正常 (${String(r.latency_ms ?? '-')}ms)` : '连接失败');
               } catch (e) {
-                setProxyTestMsg(e instanceof Error ? e.message : '测通失败');
+                setProxyTestMsg(e instanceof Error ? e.message : '测试失败');
               }
             }}
           >
-            测通刮削通道
+            测试代理连接
           </GlassCapsule>
           {proxyTestMsg ? <span className="text-[var(--ink)]">{proxyTestMsg}</span> : null}
         </div>
@@ -920,9 +920,9 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
       <div className="pt-3 border-t border-[var(--stroke)] space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <span className="font-semibold text-white">局域网自动发现（Emby 级零配置嗅探）</span>
+            <span className="font-semibold text-white">局域网自动发现</span>
             <div className="text-[11px] text-[var(--text-faint)] mt-0.5">
-              同一局域网下手机与桌面端自动发现本服务器，无需手填地址
+              同一局域网下的手机与电脑客户端可自动找到本机，无需手填地址
             </div>
           </div>
           <GlassCapsule
@@ -931,30 +931,30 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
             onClick={async () => {
               const next = !(lanCfg?.enabled !== false);
               await updateLanDiscoveryConfig({ enabled: next });
-              pushToast(next ? '已开启局域网自动发现（免重启生效）' : '已关闭局域网自动发现', 'accent');
+              pushToast(next ? '已开启局域网自动发现' : '已关闭局域网自动发现', 'accent');
               await refetchLanCfg();
             }}
           >
-            {lanCfg?.enabled !== false ? '广播发现：开启中' : '广播发现：已关闭'}
+            {lanCfg?.enabled !== false ? '自动发现：已开启' : '自动发现：已关闭'}
           </GlassCapsule>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
           <input
             value={lanName}
             onChange={(e) => setLanName(e.target.value)}
-            placeholder="服务器显示名（如：客厅 NAS）"
+            placeholder="设备名称（如：客厅 NAS）"
             className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
           />
           <input
             value={lanAdvUrl}
             onChange={(e) => setLanAdvUrl(e.target.value)}
-            placeholder="显式宣告 LAN 地址（Docker bridge 可填）"
+            placeholder="指定局域网地址（可选）"
             className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
           />
           <input
             value={lanWanUrl}
             onChange={(e) => setLanWanUrl(e.target.value)}
-            placeholder="可选共享公网地址（https://…）"
+            placeholder="外网访问地址（可选，https://…）"
             className="px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
           />
         </div>
@@ -966,7 +966,7 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
               onChange={(e) => setLanShareWan(e.target.checked)}
               className="accent-[var(--accent)]"
             />
-            允许发现回包附带公网地址（绝不覆写客户端已手填的 WAN）
+            同时提供外网访问地址（不会覆盖客户端已手动保存的地址）
           </label>
           <PrimaryCta
             size="sm"
@@ -977,11 +977,11 @@ export const NetworkAndScraperAdvanced: React.FC = () => {
                 wan_url: lanWanUrl.trim(),
                 share_wan_url: lanShareWan,
               });
-              pushToast('局域网发现配置已热更新', 'accent');
+              pushToast('局域网发现设置已保存', 'accent');
               await refetchLanCfg();
             }}
           >
-            保存发现配置
+            保存设置
           </PrimaryCta>
         </div>
       </div>

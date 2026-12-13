@@ -308,8 +308,8 @@ export const CaretakerPanel: React.FC = () => {
       {/* 异名演员无损归并 */}
       <div className="glass-card p-6 space-y-4">
         <SectionHeader
-          title="异名演员无损归并"
-          subtitle="将曾用名/日汉异名演员全部作品、收藏与关系无损归并到规范主名"
+          title="合并同一演员的多个名字"
+          subtitle="把演员的曾用名或不同译名合并到同一个名字下，作品、收藏与关系一并归拢"
         />
         <div className="flex flex-wrap items-center gap-2.5 text-xs">
           <input
@@ -339,7 +339,7 @@ export const CaretakerPanel: React.FC = () => {
               }
             }}
           >
-            <Users className="w-3.5 h-3.5" /> 执行无损归并
+            <Users className="w-3.5 h-3.5" /> 确认合并
           </PrimaryCta>
         </div>
       </div>

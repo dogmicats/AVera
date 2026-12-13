@@ -3,7 +3,15 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 22:36
+## [0.3.5-m3.5.1] - 2026-12-13 22:50
+
+> 影响前序版本：全面清理管理台「系统」「插件」及个人投屏口令页面中残留的工程术语（`docker.sock`、`SQLite`、`catalog.db`/`user.db`、`WebP 派生缓存`、`4MB 对齐落盘块`、`在线热备`、`11 类资产`、`非破坏回滚`、`Streamable HTTP`、`Docker bridge`、`WAN`、`viewer`/`admin` 英文后缀、`异名演员无损归并`、`故障隔离`、`吊销`等），统一收口为简洁自然的面向用户中文文案，严格对齐任天堂式极简与零技术黑话规范。
+
+### Refined (管理台「系统 / 插件」与存储清单全量去工程黑话)
+- **后端存储块文案 (`server/domains/search_stats_tier.py`)**: 重写 `storage_report()` 11 项存储/缓存卡片的 `label / desc / origin / clean_consequence`，移除数据库文件名、技术编码词与内部缓存实现细节。
+- **前端管理与设置界面 (`apps/web/src/components/admin/PluginsMcpBackupPanels.tsx`, `UsersAndSessionsPanel.tsx`, `ScraperQualityOrganizerPanels.tsx`, `MigrationAndCaretakerPanels.tsx`, `apps/web/src/pages/AdminConsolePage.tsx`, `MinePage.tsx`)**: 全面替换为日常中文表达。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 22:36)
 
 > 影响前序版本：① **插件卡片动作按钮与配置项修复 + 管理台独立「插件」页签**：修复 `PluginManager.list_plugins()` 未将 `id / actions / config_schema / description` 扁平化暴露导致前端插件卡片完全不显示动作按钮和配置表单的 Bug，将插件生态升级为管理工作台独立「插件」页签，并新增动作执行结果内联展示与候选勾选入池交互；② **MCP 私有插件共创全闭环**：新增管理台一键开关「允许外部 AI 通过 MCP 编写私有插件」（`GET/PUT /api/v1/mcp/settings`）及 `list_plugins` / `configure_plugin`（严禁敏感密码字段经对话传递）/ `invoke_plugin_action` 三个 MCP 工具，并更新 `get_plugin_sdk_spec` 与沙盒宿主 API；③ **全局修复 HTTP 局域网剪贴板复制失效**：新增 `copyToClipboard()`（安全上下文走 `navigator.clipboard`，HTTP 局域网自动降级 `<textarea> + execCommand('copy')`），覆盖令牌复制、脱敏诊断包、文件路径、投屏直链与磁力链接；④ **悬停防砍头动图替代旧 16:9 章节擦洗 + 播放器截动图四合一闭环**（严禁影片详情页主演头像动画）：`PosterCard` 悬停告别易砍头的 16:9 雪碧图裁切，改为展示按人脸/上部权重裁切的 3:4 防砍头无声动图（后台自动预热热门/最新本地影片 + 悬停按需生成 + 严格网盘隔离 + LRU 容量上限）；首页 Hero Banner 支持宽银幕「动态/静态」画幅切换；播放器新增「截动图」四合一浮层（下载 720p GIF / 设为本片动态封面 / 设为演员动态肖像 / 存入高光片段墙）；高光片段墙与详情高光页平时静态、悬停播放 2.5s 无声动图。
 

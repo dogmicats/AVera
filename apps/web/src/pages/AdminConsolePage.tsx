@@ -439,12 +439,12 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoCleanup: () => void; 
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setDiagModal(null)}>
           <div className="w-full max-w-2xl rounded-3xl glass-bar edge-light p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between">
-              <div className="text-sm font-bold text-white">脱敏诊断交接包 · {diagModal.title}</div>
+              <div className="text-sm font-bold text-white">故障诊断信息 · {diagModal.title}</div>
               <GlassCapsule
                 size="sm"
                 onClick={async () => {
                   const ok = await copyToClipboard(diagModal.json);
-                  pushToast(ok ? '已复制脱敏诊断包' : '浏览器限制自动复制，请手动选中复制', ok ? 'accent' : 'info');
+                  pushToast(ok ? '已复制诊断信息' : '浏览器限制自动复制，请手动选中复制', ok ? 'accent' : 'info');
                 }}
               >
                 <ClipboardCopy className="w-3.5 h-3.5" /> 复制
@@ -1462,30 +1462,30 @@ const SystemAndSecurityTab: React.FC = () => {
       <UsersAndSessionsPanel />
       <BackupAndStoragePanel />
 
-      <AdvancedFold title="高级：局域网自动发现与网络代理" subtitle="默认即用；仅在需要为网络出口配置代理或自定义局域网发现地址时展开">
+      <AdvancedFold title="网络代理与局域网发现" subtitle="需要走代理或手动指定局域网地址时展开">
         <NetworkAndScraperAdvanced />
       </AdvancedFold>
 
-      <AdvancedFold title="高级：异名演员无损归并" subtitle="将曾用名/艺名变更的演员作品、收藏与关系合并到同一规范名下">
+      <AdvancedFold title="合并同一演员的多个名字" subtitle="把演员的曾用名或不同译名合并到同一个名字下">
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <input value={mergeSrc} onChange={(e) => setMergeSrc(e.target.value)} placeholder="旧艺名（源）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white w-48" />
+          <input value={mergeSrc} onChange={(e) => setMergeSrc(e.target.value)} placeholder="旧艺名" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white w-48" />
           <span className="text-[var(--text-faint)]">→</span>
-          <input value={mergeDst} onChange={(e) => setMergeDst(e.target.value)} placeholder="主艺名（目标）" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white w-48" />
+          <input value={mergeDst} onChange={(e) => setMergeDst(e.target.value)} placeholder="主艺名" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white w-48" />
           <PrimaryCta
             size="sm"
             disabled={!mergeSrc.trim() || !mergeDst.trim()}
             onClick={async () => {
               try {
                 const res = await mergeCaretakerActors(mergeSrc.trim(), mergeDst.trim());
-                pushToast(`归并完成：更新 ${String(res.updated_items ?? 0)} 部作品`, 'accent');
+                pushToast(`合并完成：已更新 ${String(res.updated_items ?? 0)} 部作品`, 'accent');
                 setMergeSrc('');
                 setMergeDst('');
               } catch (e) {
-                pushToast(e instanceof Error ? e.message : '归并失败', 'danger');
+                pushToast(e instanceof Error ? e.message : '合并失败', 'danger');
               }
             }}
           >
-            <Users className="w-3.5 h-3.5" /> 执行归并
+            <Users className="w-3.5 h-3.5" /> 确认合并
           </PrimaryCta>
         </div>
       </AdvancedFold>

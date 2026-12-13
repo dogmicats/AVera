@@ -1301,14 +1301,14 @@ function CastLinks() {
                 onClick={async () => {
                   try {
                     await revokeCastToken(String(ct.token));
-                    pushToast('已吊销该投屏口令', 'accent');
+                    pushToast('已停用该投屏口令', 'accent');
                     await cast.refetch();
                   } catch {
-                    pushToast('吊销失败，请检查连接后重试', 'danger');
+                    pushToast('停用失败，请检查连接后重试', 'danger');
                   }
                 }}
               >
-                吊销
+                停用
               </GlassCapsule>
             </div>
           ))}

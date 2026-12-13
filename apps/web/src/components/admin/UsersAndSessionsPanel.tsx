@@ -241,8 +241,8 @@ export const UsersAndSessionsPanel: React.FC = () => {
                 onChange={(e) => setNewRole(e.target.value as 'viewer' | 'admin')}
                 className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
               >
-                <option value="viewer" className="bg-[#161215]">普通观影成员 (viewer)</option>
-                <option value="admin" className="bg-[#161215]">管理员 (admin)</option>
+                <option value="viewer" className="bg-[#161215]">普通成员</option>
+                <option value="admin" className="bg-[#161215]">管理员</option>
               </select>
             </div>
 
@@ -261,7 +261,7 @@ export const UsersAndSessionsPanel: React.FC = () => {
               </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-dim)]">
                 <input type="checkbox" checked={newCanEditMeta} onChange={(e) => setNewCanEditMeta(e.target.checked)} className="accent-[var(--accent)]" />
-                允许编辑元数据
+                允许修改影片信息
               </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-dim)]">
                 <input type="checkbox" checked={newHidden} onChange={(e) => setNewHidden(e.target.checked)} className="accent-[var(--accent)]" />
@@ -383,7 +383,7 @@ export const UsersAndSessionsPanel: React.FC = () => {
                         <span>在线 {u.active_sessions} 台{u.max_concurrent_sessions > 0 ? ` / 上限 ${u.max_concurrent_sessions}` : ''}</span>
                         {!u.can_cast ? <span>· 禁投屏</span> : null}
                         {!u.can_use_ai ? <span>· 禁 AI</span> : null}
-                        {u.can_edit_meta && u.role !== 'admin' ? <span>· 可编元数据</span> : null}
+                        {u.can_edit_meta && u.role !== 'admin' ? <span>· 可改信息</span> : null}
                       </div>
                     </div>
                   </div>
@@ -489,8 +489,8 @@ export const UsersAndSessionsPanel: React.FC = () => {
                           onChange={(e) => setEditDraft({ ...editDraft, role: e.target.value as 'admin' | 'viewer' })}
                           className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
                         >
-                          <option value="viewer" className="bg-[#161215]">普通成员 (viewer)</option>
-                          <option value="admin" className="bg-[#161215]">管理员 (admin)</option>
+                          <option value="viewer" className="bg-[#161215]">普通成员</option>
+                          <option value="admin" className="bg-[#161215]">管理员</option>
                         </select>
                       </div>
                       <div>
@@ -516,7 +516,7 @@ export const UsersAndSessionsPanel: React.FC = () => {
                         />
                       </div>
                       <div>
-                        <label className="block text-[11px] text-[var(--text-faint)] mb-1">AI 每日预算上限 USD（留空=跟随全局）</label>
+                        <label className="block text-[11px] text-[var(--text-faint)] mb-1">AI 每日额度上限（美元，留空跟随全局）</label>
                         <input
                           type="number"
                           min={0}
@@ -564,7 +564,7 @@ export const UsersAndSessionsPanel: React.FC = () => {
                           onChange={(e) => setEditDraft({ ...editDraft, can_edit_meta: e.target.checked })}
                           className="accent-[var(--accent)]"
                         />
-                        允许编辑元数据
+                        允许修改影片信息
                       </label>
                       <label className="inline-flex items-center gap-1.5 cursor-pointer text-[var(--text-dim)]">
                         <input
@@ -636,7 +636,7 @@ export const UsersAndSessionsPanel: React.FC = () => {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="glass-card p-6 space-y-4">
           <SectionHeader
-            title="全服在线设备"
+            title="已登录设备"
             badge={`${sessions.length} 台`}
             action={
               <GlassCapsule size="sm" onClick={() => void refetchSessions()} disabled={loadingSessions}>
@@ -645,7 +645,7 @@ export const UsersAndSessionsPanel: React.FC = () => {
             }
           />
           {sessions.length === 0 ? (
-            <div className="text-xs text-[var(--text-faint)]">暂无在线设备会话。</div>
+            <div className="text-xs text-[var(--text-faint)]">当前没有其他已登录设备。</div>
           ) : (
             <div className="space-y-2 max-h-72 overflow-y-auto pr-0.5">
               {sessions.map((s) => {
@@ -688,8 +688,8 @@ export const UsersAndSessionsPanel: React.FC = () => {
           <div className="space-y-3 text-xs">
             <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] cursor-pointer">
               <div>
-                <div className="font-semibold text-white">公网访问自动隐藏成员头像</div>
-                <div className="text-[11px] text-[var(--text-faint)]">局域网内保留 Emby 式头像点选，外网访问强制手动输入账号</div>
+                <div className="font-semibold text-white">外网访问时隐藏成员头像</div>
+                <div className="text-[11px] text-[var(--text-faint)]">局域网内可点选头像登录，外网访问需手动输入账号密码</div>
               </div>
               <input
                 type="checkbox"
@@ -723,9 +723,9 @@ export const UsersAndSessionsPanel: React.FC = () => {
             <div className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="font-semibold text-white flex items-center gap-1.5">
-                  <Shield className="w-3.5 h-3.5 text-[var(--ink)]" /> 并发设备超限策略
+                  <Shield className="w-3.5 h-3.5 text-[var(--ink)]" /> 同时在线设备超出上限时
                 </div>
-                <div className="text-[11px] text-[var(--text-faint)]">当成员设置在线设备上限并超出时的处理方式</div>
+                <div className="text-[11px] text-[var(--text-faint)]">当成员登录设备超过限制时的处理方式</div>
               </div>
               <select
                 value={authSettings?.session_limit_policy || 'evict_oldest'}
