@@ -686,9 +686,9 @@ export const DiscoverPage: React.FC = () => {
                 )}
                 <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/65 to-[#0B0B0F]/25" />
 
-                <div className="relative z-10 flex items-center justify-between gap-2">
-                  <span className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-[var(--gold)] border border-amber-300/25 inline-flex items-center gap-1">
-                    <Sparkles className="w-3 h-3" />
+                <div className="relative z-10 flex items-center justify-between gap-2 flex-nowrap">
+                  <span className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-[var(--gold)] border border-amber-300/25 inline-flex items-center gap-1 whitespace-nowrap shrink-0">
+                    <Sparkles className="w-3 h-3 shrink-0" />
                     {plotTags.length > 0 ? `${plotTags.length} 个剧情桥段` : '剧情章节 · 轻小说'}
                   </span>
                   <button
@@ -697,7 +697,7 @@ export const DiscoverPage: React.FC = () => {
                       e.stopPropagation();
                       switchView('analyzed');
                     }}
-                    className="px-2.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] text-white/90 cursor-pointer"
+                    className="px-2.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] text-white/90 cursor-pointer whitespace-nowrap shrink-0"
                   >
                     已拆解影片 →
                   </button>

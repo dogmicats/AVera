@@ -2983,8 +2983,8 @@ class SubtitlePlotService:
                             ck_s = str(r["canonical_key"])
                             if len(lst) < 8 and ck_s not in lst:
                                 lst.append(ck_s)
-                        # Sample hook quotes from 1 representative film per top 24 tags
-                        sample_cks = list({cks[0] for tn in top_tags[:24] for cks in [tag_cks.get(tn) or []] if cks})
+                        # Sample hook quotes from up to 4 representative films per top 24 tags (deduplicated, >=6 chars)
+                        sample_cks = list({ck_s for tn in top_tags[:24] for ck_s in (tag_cks.get(tn) or [])[:4]})
                         if sample_cks:
                             ph2 = ",".join("?" * len(sample_cks))
                             ch_by_ck = {
@@ -2994,9 +2994,12 @@ class SubtitlePlotService:
                                     tuple(sample_cks),
                                 )
                             }
+                            used_quotes: set[str] = set()
                             for tn in top_tags[:24]:
                                 tlow = tn.lower()
-                                for ck_s in tag_cks.get(tn, [])[:3]:
+                                best_q = ""
+                                best_score = -1
+                                for ck_s in (tag_cks.get(tn) or [])[:4]:
                                     blob = ch_by_ck.get(ck_s)
                                     if not blob:
                                         continue
@@ -3004,14 +3007,27 @@ class SubtitlePlotService:
                                         for ch in json.loads(blob):
                                             ctags = {str(t).lower() for t in (ch.get("tags") or [])}
                                             qtxt = str(ch.get("quote_text") or "").strip()
-                                            if qtxt and (tlow in ctags or not quote_by_tag.get(tn)):
-                                                quote_by_tag[tn] = qtxt[:48]
-                                                if tlow in ctags:
+                                            if len(qtxt) < 6 or qtxt[:48] in used_quotes:
+                                                continue
+                                            sc = 0
+                                            if tlow in ctags:
+                                                sc += 10
+                                            if 8 <= len(qtxt) <= 34:
+                                                sc += 4
+                                            elif len(qtxt) >= 6:
+                                                sc += 1
+                                            if sc > best_score:
+                                                best_score = sc
+                                                best_q = qtxt[:48]
+                                                if sc >= 14:
                                                     break
                                     except Exception:
                                         continue
-                                    if quote_by_tag.get(tn):
+                                    if best_score >= 14:
                                         break
+                                if best_q:
+                                    quote_by_tag[tn] = best_q
+                                    used_quotes.add(best_q)
                 # Resolve catalog_items id/fanart/poster for sample cks once
                 all_scks = list({ck for cks in tag_cks.values() for ck in cks})
                 art_by_ck: dict[str, tuple[int, bool, bool]] = {}

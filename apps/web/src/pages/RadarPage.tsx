@@ -785,8 +785,8 @@ export const RadarPage: React.FC = () => {
       {mode === 'pool' && (
         <section className="relative min-w-0 space-y-4">
           <div className="space-y-1">
-            <div data-testid="pool-channels-bar" className="flex items-center gap-2 border-b border-[var(--stroke)] pb-1.5">
-              <div role="group" aria-label="来源" className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto whitespace-nowrap py-1.5">
+            <div data-testid="pool-channels-bar" className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--stroke)] pb-2">
+              <div role="group" aria-label="来源" className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 py-1">
                 <GlassCapsule size="sm" active={!channel} aria-pressed={!channel} onClick={() => selectChannel('')}>全部</GlassCapsule>
                 {poolChannels.map(ch => (
                   <GlassCapsule key={ch.channel} size="sm" active={channel === ch.channel} aria-pressed={channel === ch.channel}
