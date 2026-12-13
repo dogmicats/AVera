@@ -2403,34 +2403,47 @@ class DiscoveryDomainService:
         candidates.sort(key=lambda pair: pair[1] not in preferred and str(pair[0]) not in preferred)
         attempted = 0
         for aid, name in candidates:
-            if attempted >= 8 or self._prewarm_stop.is_set() or self._gallery_autofill_inflight:
+            if attempted >= 3 or self._prewarm_stop.is_set() or self._gallery_autofill_inflight:
                 break
             if self._live_portrait(aid, gifs.get(name) or gifs.get(str(aid), ""))[0]:
                 continue
             if local_actor_films(self.db, aid):
                 attempted += 1
                 self.generate_live_portrait(aid)
+                if self._prewarm_stop.wait(3.0):
+                    return
         if not self._prewarm_stop.is_set() and not self._gallery_autofill_inflight:
-            self.rotate_stale_live_portraits(max_rotate=4)
+            self.rotate_stale_live_portraits(max_rotate=2)
 
     def start_gallery_prewarm(self) -> None:
         """启动低优先级演员写真后台预热守护线程（仅生产运行态启用，不阻塞启动，遇用户主动访问自动让路）。"""
-        if self.vision._transport is not None or "PYTEST_CURRENT_TEST" in os.environ:
+        if (
+            self.vision._transport is not None
+            or "PYTEST_CURRENT_TEST" in os.environ
+            or os.environ.get("AVERA_DISABLE_BG_PREWARM", "").strip().lower() in ("1", "true", "yes")
+        ):
             return
         if self._prewarm_thread and self._prewarm_thread.is_alive():
             return
         self._prewarm_stop.clear()
 
         def _loop() -> None:
-            # 启动后静默让出 15 秒给首页与常规监控初始化
-            if self._prewarm_stop.wait(15.0):
+            # 启动后静默让出 60 秒给首页与常规监控初始化，避免刚启动就占用 NAS 磁盘与 CPU
+            if self._prewarm_stop.wait(60.0):
                 return
             while not self._prewarm_stop.is_set():
                 try:
-                    # 优先预热首页/最新/高热本地影片的防砍头动态封面（绝不碰网盘）
+                    # 温和预热首页/最新/高热本地影片的防砍头动态封面（绝不碰网盘，单并发 + 3 秒冷却）
                     from server.media.live_portrait import prewarm_local_live_covers
 
-                    prewarm_local_live_covers(self.db, self.assets_dir, limit=24, include_wide_top=10)
+                    prewarm_local_live_covers(
+                        self.db,
+                        self.assets_dir,
+                        limit=6,
+                        include_wide_top=3,
+                        stop_event=self._prewarm_stop,
+                        cooldown_sec=3.0,
+                    )
                     # 先后台热身 gfriends 索引
                     self._gf_index(blocking=True)
                     queue = self._pick_prewarm_actor_ids(max_actors=80)

@@ -1157,15 +1157,20 @@ class SubtitlePlotService:
         if not ffmpeg or not video_path.is_file():
             return ""
         try:
-            proc = subprocess.run(
+            from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
+
+            proc = run_ffmpeg_guarded(
                 [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(video_path), "-map", "0:s:0", "-f", "srt", "pipe:1"],
-                capture_output=True,
+                mode="snap",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 timeout=15,
+                wait_timeout=3.0,
             )
             if proc.returncode == 0 and proc.stdout:
                 txt, _ = decode_subtitle_bytes(proc.stdout)
                 return txt
-        except Exception:
+        except (FFmpegBusyError, Exception):
             pass
         return ""
 

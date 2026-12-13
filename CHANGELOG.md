@@ -3,7 +3,16 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 23:59
+## [0.3.5-m3.5.1] - 2026-12-14 00:49
+
+> 影响前序版本：**紧急修复并发 FFmpeg 风暴导致 NAS 满载卡死的严重问题**：新增全服 FFmpeg 并发与线程总闸（`server/media/ffmpeg_guard.py`）——全服重编码（动态封面/动态肖像/GIF/预览雪碧图）严格限并发为 1（`-threads 2` + `nice +10`）、轻量截帧（章节帧/剧照探测/字幕提取/vHash）限并发为 2（`-threads 1` + `nice +10` + 0.35s 繁忙快速降级回剧照/海报），OpenCV 线程上限锁为 1，后台预热启动延后至 60s、每轮限 6 封面 + 3 肖像且间隔 3s 冷却。
+
+### Fixed (修复几十个 FFmpeg 并发跑满 NAS CPU 与磁盘的严重 Bug)
+- **全服 FFmpeg 并发与线程总闸 (`server/media/ffmpeg_guard.py`, `server/media/live_portrait.py`, `server/compat/m35_compat.py`, `server/domains/discovery.py`, `server/domains/media_experience.py`, `server/media/streaming.py`, `server/media/vhash.py`, `server/media/fingerprint.py`, `server/ai/subtitles.py`)**:
+  - 统一所有 `ffmpeg` 调用走 `run_ffmpeg_guarded()`，彻底杜绝剧情桥段多场景同时加载、悬停动图与后台预热叠加导致的几十路无限制全核并发；
+  - `tests/test_wave123_backend.py` 新增 `test_ffmpeg_global_concurrency_and_thread_guard` 回归门禁。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 23:59)
 
 > 影响前序版本：① **标签/分类全量分页加载**：`GET /api/v1/facets/top` 新增 `offset`/`total`/`has_more`（上限提至 200），全站标签页、媒体库筛选与高级筛选全部升级为无限滚动+「加载更多」直达最后一条；② **剧情桥段全面修复与零 AI 全库回填演进**：`list_plot_tags_summary` / `list_plot_tag_scenes` 彻底剔除 `LEGACY-ID-*` 幽灵残留、为全部剧情标签解析封面（移除 60 条上限）、统一返回 `tag / scenes / items` 完整封面契约，并复刻自动升格 + 零 LLM Token 万级全库回填（`backfill_plot_tags_zero_ai` / `add_custom_plot_tag`）；③ **管理台批量 AI 控制台全面升级**：修复 `/api/user/chapters/backfill/*` 与 `/api/user/vision/engine/*` 缺失路由，为批量剧情拆解/中文补译/剧照理解提供批次选择、费用预估、触发策略、闲时开关、实时进度条、暂停与滚动日志，并内嵌「剧情标签演进与免 AI 刷新」条；④ **演员动态肖像周期轮换**：后台预热每 7 天自动低优先轮换本地动态肖像片段保持新鲜感；⑤ **追更雷达口径统一与磁力嗅探升级**：演员详情页与追更雷达页共享唯一真相源 `compute_actor_radar_progress()`（剔除合集/忽略/墓碑并规范番号），`ResourceSnifferService` 新增 JavDB `#magnets-content` 与 JavBus AJAX 磁力提取并统一返回 `links / items / top_resources`（含体积与标签徽章），前端预览弹窗自动回显已缓存链接；⑥ **人设衣橱精准度与剧照展示重构**：收紧视觉服装关键词剔除纯剧情词，每套造型每部影片严格只保留最贴合的 1 张穿衣剧照（优先剧照胜过海报），保证卡片件数与展开数 100% 一致；⑦ **演员详情页通用插件挂载点**：前端支持展示任意声明 `mount: "actor_detail"` 的插件批量选择与执行弹窗（个人私有插件独立安装于用户外部 `/plugins/` 目录，绝不合入公开主仓）。
 

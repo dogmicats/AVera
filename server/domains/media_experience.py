@@ -270,11 +270,13 @@ class MediaExperienceDomainService:
             "-vf", f"scale={width}:-2", "-q:v", "3", "-y", str(tmp),
         ]
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+            from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
+
+            proc = run_ffmpeg_guarded(cmd, mode="snap", timeout=timeout, wait_timeout=1.5)
             if proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 200:
                 os.replace(tmp, dst)
                 return True
-        except Exception:
+        except (FFmpegBusyError, Exception):
             pass
         tmp.unlink(missing_ok=True)
         return False
@@ -592,7 +594,9 @@ class MediaExperienceDomainService:
             str(sprite_tmp),
         ]
         try:
-            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+            from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
+
+            proc = run_ffmpeg_guarded(cmd, mode="heavy", timeout=90, wait_timeout=1.0)
             if proc.returncode == 0 and sprite_tmp.is_file() and sprite_tmp.stat().st_size > 1000:
                 os.replace(sprite_tmp, sprite_dst)
                 meta = {

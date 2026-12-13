@@ -73,12 +73,15 @@ def _is_trivial_hash(h: int) -> bool:
 
 def _grab_frame_image(ffmpeg: str, video_path: Path, seek_sec: float, timeout: float = 6.0) -> Image.Image | None:
     try:
-        proc = subprocess.run(
+        from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
+
+        proc = run_ffmpeg_guarded(
             [
                 ffmpeg,
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-nostdin",
                 "-ss",
                 f"{max(0.0, seek_sec):.2f}",
                 "-i",
@@ -93,16 +96,17 @@ def _grab_frame_image(ffmpeg: str, video_path: Path, seek_sec: float, timeout: f
                 "png",
                 "pipe:1",
             ],
-            stdin=subprocess.DEVNULL,
+            mode="snap",
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=timeout,
+            wait_timeout=3.0,
             check=False,
         )
         if proc.returncode == 0 and len(proc.stdout) > 64:
             with Image.open(io.BytesIO(proc.stdout)) as im:
                 return im.convert("RGB")
-    except Exception:
+    except (FFmpegBusyError, Exception):
         return None
     return None
 

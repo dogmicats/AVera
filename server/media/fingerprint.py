@@ -238,12 +238,15 @@ def extract_smart_frame_poster(
 
     tmp_path = out_path.with_suffix(".tmp.webp")
     try:
-        proc = subprocess.run(
+        from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
+
+        proc = run_ffmpeg_guarded(
             [
                 ffmpeg,
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-nostdin",
                 "-ss",
                 str(seek_sec),
                 "-i",
@@ -259,16 +262,15 @@ def extract_smart_frame_poster(
                 "-y",
                 str(tmp_path),
             ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            mode="snap",
             timeout=timeout,
+            wait_timeout=3.0,
             check=False,
         )
         if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 200:
             os.replace(tmp_path, out_path)
             return str(out_path).replace("\\", "/")
-    except Exception:
+    except (FFmpegBusyError, Exception):
         pass
     finally:
         try:
@@ -317,12 +319,15 @@ def extract_skip_intro_previews(
         seek_t = round(max(0.0, dur * frac), 2)
         tmp_p = out_p.with_suffix(".tmp.webp")
         try:
-            proc = subprocess.run(
+            from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
+
+            proc = run_ffmpeg_guarded(
                 [
                     ffmpeg,
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-nostdin",
                     "-ss",
                     str(seek_t),
                     "-i",
@@ -338,10 +343,9 @@ def extract_skip_intro_previews(
                     "-y",
                     str(tmp_p),
                 ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                mode="snap",
                 timeout=timeout,
+                wait_timeout=3.0,
                 check=False,
             )
             if proc.returncode == 0 and tmp_p.is_file() and tmp_p.stat().st_size > 150:

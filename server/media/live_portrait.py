@@ -6,10 +6,17 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
+from server.media.ffmpeg_guard import (
+    FFmpegBusyError,
+    is_heavy_ffmpeg_busy,
+    limit_cv2_threads,
+    run_ffmpeg_guarded,
+)
 from server.media.portrait_verify import inspect_portrait_bytes, verify_actor_identity
 from server.providers.local_dir import VIDEO_EXTS
 
@@ -145,6 +152,7 @@ def _crop(face, w: int, h: int) -> str:
 
 
 def _evaluate(jpg: bytes, ref_features, assets_dir):
+    limit_cv2_threads()
     info = inspect_portrait_bytes(jpg)
     if (not info["ok"] or info["face_count"] != 1 or
             info["max_face_score"] < .70 or info["max_face_ratio"] < .022):
@@ -164,27 +172,36 @@ def _evaluate(jpg: bytes, ref_features, assets_dir):
 
 def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                                  ref_features: list[Any] | None = None, seed_offset: int = 0,
-                                 max_films: int = 5) -> dict[str, Any]:
+                                 max_films: int = 3) -> dict[str, Any]:
     films = local_actor_films(db, actor_id, max_films)
     if not films:
         return {"ok": False, "error": "没有可用的本地影片，请添加已在线的本地视频后再试。"}
     candidates = []
     for iid, path, duration in films:
+        if len(candidates) >= 3:
+            break
         for ts in _timestamps(duration, seed_offset):
             try:
-                jpg = subprocess.run(
+                jpg = run_ffmpeg_guarded(
                     [*_ffmpeg, "-ss", str(ts), "-i", str(path), "-frames:v", "1", "-q:v", "4",
                      "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, check=True,
+                    mode="snap",
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=6,
+                    wait_timeout=4.0,
+                    check=True,
                 ).stdout
             except FileNotFoundError:
                 return {"ok": False, "error": "服务器未安装 FFmpeg，请安装后重试。"}
-            except (OSError, subprocess.SubprocessError):
+            except (FFmpegBusyError, OSError, subprocess.SubprocessError):
                 continue
             result = _evaluate(jpg, ref_features, assets_dir)
             if result:
                 score, crop = result
                 candidates.append((score, iid, path, ts, crop))
+                if len(candidates) >= 3:
+                    break
     if not candidates:
         return {"ok": False, "error": "没找到清晰的单人正脸，请补充本地单人作品后再试。"}
 
@@ -197,11 +214,16 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
         with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".encode-", suffix=".webp", delete=False) as f:
             tmp = Path(f.name)
         try:
-            subprocess.run(
+            run_ffmpeg_guarded(
                 [*_ffmpeg, "-ss", str(ts), "-t", "2.4", "-i", str(path), "-vf",
                  f"{crop},scale=300:400:flags=lanczos,fps=12", "-an", "-c:v", "libwebp_anim",
                  "-loop", "0", "-lossless", "0", "-q:v", "68", "-compression_level", "4", "-y", str(tmp)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25, check=True,
+                mode="heavy",
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=25,
+                wait_timeout=3.0,
+                check=True,
             )
             size = tmp.stat().st_size
             if not 4096 < size <= LIVE_PORTRAIT_MAX_BYTES:
@@ -214,6 +236,8 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                 enforce_live_portrait_budget(dest.parent)
         finally:
             tmp.unlink(missing_ok=True)
+    except FFmpegBusyError:
+        return {"ok": False, "busy": True, "error": "当前视频编码正忙，请稍后重试。"}
     except (OSError, subprocess.SubprocessError):
         return {"ok": False, "error": "动态肖像保存失败，请检查磁盘空间和 FFmpeg 的 WebP 编码支持。"}
     return dict(ok=True, path=str(dest), size_bytes=size, timestamp_sec=ts, film_id=iid, source="local_video")
@@ -362,6 +386,7 @@ def _portrait_crop_for_frame(jpg: bytes | None, *, ratio_w: int = 3, ratio_h: in
     if not jpg:
         return 0.0, None
     try:
+        limit_cv2_threads()
         import cv2
         import numpy as np
 
@@ -403,13 +428,14 @@ def _encode_webp_atomic(
     max_bytes: int,
     quality: int = 66,
     timeout_sec: int = 25,
+    wait_timeout: float = 1.5,
 ) -> tuple[bool, int, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".encode-", suffix=".webp", delete=False) as f:
             tmp = Path(f.name)
-        subprocess.run(
+        run_ffmpeg_guarded(
             [
                 *_ffmpeg,
                 "-ss",
@@ -434,9 +460,11 @@ def _encode_webp_atomic(
                 "-y",
                 str(tmp),
             ],
+            mode="heavy",
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=timeout_sec,
+            wait_timeout=wait_timeout,
             check=True,
         )
         size = tmp.stat().st_size
@@ -449,6 +477,8 @@ def _encode_webp_atomic(
             tmp.replace(dest)
             _enforce_dir_budget(dest.parent, max_files=max_files, max_bytes=max_bytes)
         return True, size, ""
+    except FFmpegBusyError:
+        return False, 0, "busy"
     except FileNotFoundError:
         return False, 0, "服务器未安装 FFmpeg"
     except (OSError, subprocess.SubprocessError):
@@ -479,7 +509,7 @@ def _pick_best_cover_moment(video_path: Path, duration: int, *, seed_offset: int
     best_crop: str | None = None
     for ts in probes:
         try:
-            jpg = subprocess.run(
+            jpg = run_ffmpeg_guarded(
                 [
                     *_ffmpeg,
                     "-ss",
@@ -496,12 +526,14 @@ def _pick_best_cover_moment(video_path: Path, duration: int, *, seed_offset: int
                     "mjpeg",
                     "-",
                 ],
+                mode="snap",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 timeout=6,
+                wait_timeout=2.0,
                 check=True,
             ).stdout
-        except (OSError, subprocess.SubprocessError):
+        except (FFmpegBusyError, OSError, subprocess.SubprocessError):
             continue
         sc, crop = _portrait_crop_for_frame(jpg)
         if sc > best_score:
@@ -556,13 +588,14 @@ def generate_item_live_cover(
             crop: str | None = None
             if not wide or both:
                 try:
-                    jpg = subprocess.run(
+                    jpg = run_ffmpeg_guarded(
                         [*_ffmpeg, "-ss", f"{ts:.2f}", "-i", str(video_path), "-frames:v", "1", "-q:v", "4",
                          "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, check=True,
+                        mode="snap",
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, wait_timeout=2.0, check=True,
                     ).stdout
                     _, crop = _portrait_crop_for_frame(jpg)
-                except (OSError, subprocess.SubprocessError):
+                except (FFmpegBusyError, OSError, subprocess.SubprocessError):
                     crop = None
         else:
             ts, crop = _pick_best_cover_moment(video_path, duration, seed_offset=seed_offset)
@@ -589,6 +622,8 @@ def generate_item_live_cover(
                 quality=66,
             )
             if not ok:
+                if err == "busy":
+                    return {"ok": False, "busy": True, "reason": "encoding_busy"}
                 return {"ok": False, "error": err}
             if is_w:
                 results["wide_path"] = str(dest)
@@ -622,13 +657,14 @@ def generate_actor_live_portrait_at(
         ts = min(ts, float(duration - 3.5))
     crop: str | None = None
     try:
-        jpg = subprocess.run(
+        jpg = run_ffmpeg_guarded(
             [*_ffmpeg, "-ss", f"{ts:.2f}", "-i", str(video_path), "-frames:v", "1", "-q:v", "4",
              "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, check=True,
+            mode="snap",
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, wait_timeout=2.5, check=True,
         ).stdout
         _, crop = _portrait_crop_for_frame(jpg, ratio_w=3, ratio_h=4)
-    except (OSError, subprocess.SubprocessError):
+    except (FFmpegBusyError, OSError, subprocess.SubprocessError):
         crop = None
 
     if crop:
@@ -691,8 +727,10 @@ def prewarm_local_live_covers(
     db: Any,
     assets_dir: Path,
     *,
-    limit: int = 24,
-    include_wide_top: int = 8,
+    limit: int = 6,
+    include_wide_top: int = 3,
+    stop_event: threading.Event | None = None,
+    cooldown_sec: float = 3.0,
 ) -> dict[str, Any]:
     """Background pre-warmer: generates head-safe Living Covers for top priority local films (never touches cloud)."""
     try:
@@ -755,6 +793,10 @@ def prewarm_local_live_covers(
     for iid in prioritized_ids:
         if generated >= max(1, int(limit)):
             break
+        if stop_event is not None and stop_event.is_set():
+            break
+        if is_heavy_ffmpeg_busy():
+            break
         want_wide = generated < max(0, int(include_wide_top))
         has_p = get_live_cover_path(assets_dir, iid, wide=False) is not None
         has_w = (not want_wide) or (get_live_cover_path(assets_dir, iid, wide=True) is not None)
@@ -773,8 +815,14 @@ def prewarm_local_live_covers(
                 skipped += 1
             else:
                 generated += 1
+                if cooldown_sec > 0:
+                    if stop_event is not None:
+                        if stop_event.wait(cooldown_sec):
+                            break
+                    else:
+                        time.sleep(cooldown_sec)
         else:
-            if res.get("reason") == "cloud_skip":
+            if res.get("reason") in ("cloud_skip", "encoding_busy"):
                 skipped += 1
             else:
                 errors += 1

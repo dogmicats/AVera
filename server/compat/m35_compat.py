@@ -339,22 +339,25 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 break
 
         if local_video is not None and _shutil.which("ffmpeg"):
+            from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
+
             try:
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 tmp_jpg = cache_file.with_suffix(".tmp.jpg")
                 ss_sec = max(1.0, target_ms / 1000.0) if target_ms > 0 else float(max(15, idx * 45))
                 cmd = [
                     "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-probesize", "1048576", "-analyzeduration", "500000",
                     "-ss", f"{ss_sec:.2f}", "-i", str(local_video),
-                    "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4",
+                    "-frames:v", "1", "-an", "-sn", "-dn", "-vf", "scale=640:-2", "-q:v", "4",
                     str(tmp_jpg),
                 ]
-                _sp.run(cmd, timeout=8, check=False, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+                run_ffmpeg_guarded(cmd, mode="snap", timeout=6, wait_timeout=0.35, check=False)
                 if tmp_jpg.is_file() and tmp_jpg.stat().st_size > 1024:
                     tmp_jpg.replace(cache_file)
                     return FileResponse(cache_file, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
                 tmp_jpg.unlink(missing_ok=True)
-            except Exception:
+            except (FFmpegBusyError, Exception):
                 pass
 
         # Step 2: Zero-failure visual fallback -> distinct extrafanart still -> fanart -> poster

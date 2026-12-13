@@ -2855,6 +2855,44 @@ def test_ten_point_batch_facets_plot_tags_wardrobe_radar_magnets_and_rotation(cl
     assert rot_res["rotated"] == 1 and rotated_calls == [(aid, True)]
 
 
+def test_ffmpeg_global_concurrency_and_thread_guard(monkeypatch):
+    import subprocess
+    import threading
+    from server.media import ffmpeg_guard
+
+    # 1. Thread cap injection always bounds ffmpeg right after binary
+    cmd = ffmpeg_guard.inject_ffmpeg_threads(["ffmpeg", "-i", "in.mp4", "out.webp"], threads=2)
+    assert cmd[:3] == ["ffmpeg", "-threads", "2"]
+    assert ffmpeg_guard.inject_ffmpeg_threads(cmd, threads=4) == cmd  # Idempotent
+
+    # 2. Global heavy semaphore strictly allows max 1 concurrent encode; 2nd fast-fails with FFmpegBusyError
+    started = threading.Event()
+    release = threading.Event()
+    observed_cmds: list[list[str]] = []
+
+    def _fake_run(safe_cmd, **_kw):
+        observed_cmds.append(list(safe_cmd))
+        started.set()
+        release.wait(timeout=3.0)
+        return subprocess.CompletedProcess(safe_cmd, 0, b"", b"")
+
+    monkeypatch.setattr(ffmpeg_guard.subprocess, "run", _fake_run)
+    t = threading.Thread(
+        target=lambda: ffmpeg_guard.run_ffmpeg_guarded(["ffmpeg", "-i", "a.mp4", "b.webp"], mode="heavy", timeout=5),
+        daemon=True,
+    )
+    t.start()
+    assert started.wait(timeout=2.0)
+    assert ffmpeg_guard.is_heavy_ffmpeg_busy() is True
+    with pytest.raises(ffmpeg_guard.FFmpegBusyError):
+        ffmpeg_guard.run_ffmpeg_guarded(["ffmpeg", "-i", "c.mp4", "d.webp"], mode="heavy", wait_timeout=0.05)
+    release.set()
+    t.join(timeout=2.0)
+    assert ffmpeg_guard.is_heavy_ffmpeg_busy() is False
+    assert observed_cmds and observed_cmds[0][1:3] == ["-threads", str(ffmpeg_guard._HEAVY_THREADS)]
+
+
+
 
 
 

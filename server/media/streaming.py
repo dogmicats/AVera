@@ -358,7 +358,7 @@ def build_remux_command(file_path: Path, start_sec: float = 0.0, *, is_cloud_mou
             status_code=503,
             detail="ffmpeg not installed on server; cannot remux non-MP4 container for Web playback",
         )
-    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
+    cmd = [ffmpeg, "-threads", "2", "-hide_banner", "-loglevel", "error"]
     if is_cloud_mount:
         # Cap initial container probe to 2s / 4MB so CD2/115 never gets over-probed on startup
         cmd.extend(["-analyzeduration", "2000000", "-probesize", "4000000"])
@@ -511,7 +511,12 @@ def export_gif_clip(
         "0",
         str(out_path),
     ]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
+    from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
+
+    try:
+        res = run_ffmpeg_guarded(cmd, mode="heavy", stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, wait_timeout=3.0)
+    except FFmpegBusyError as exc:
+        raise RuntimeError("当前后台视频任务正忙，请稍候 3 秒再截取 GIF。") from exc
     if res.returncode != 0 or not out_path.is_file():
         err_tail = (res.stderr or b"").decode("utf-8", errors="ignore").strip()[:200]
         raise RuntimeError(f"截取 720p GIF 失败：{err_tail or 'ffmpeg 返回错误'}")
