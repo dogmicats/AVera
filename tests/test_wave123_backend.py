@@ -2603,6 +2603,7 @@ def test_mcp_plugin_cocreation_full_loop_and_ui_contract(client):
         "        pref = api.get_config('tag_prefix', 'OK')\n"
         "        return {'ok': True, 'summary': f'{pref}:pong', 'echo': payload.get('msg', '')}\n"
         "    api.register_action('ping', ping)\n"
+        "    api.register_schedule('demo_mcp_plug_tick', lambda: {'ok': True, 'summary': 'tick'}, sla_minutes=720, name='Demo Tick')\n"
     )
 
     # Dry-run preview
@@ -2622,6 +2623,7 @@ def test_mcp_plugin_cocreation_full_loop_and_ui_contract(client):
 
     rl = _mcp("reload_plugins")
     assert rl["result"]["structuredContent"]["ok"] is True
+    assert rl["result"]["structuredContent"]["failed"] == 0
 
     # Verify UI /api/v1/plugins exposes flattened top-level id, actions, config_schema.properties
     ui_list = client.get("/api/v1/plugins", headers=admin).json()

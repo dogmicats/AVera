@@ -410,75 +410,89 @@ class PluginManager:
                 for r in uconn.execute("SELECT plugin_id, enabled, config_json FROM plugin_registry").fetchall()
             }
 
-            for src_type, pdir in self._discover_dirs():
-                manifest_file = pdir / "manifest.json"
-                raw_id = pdir.name
+        # IMPORTANT: Do NOT hold an outer user.db write transaction while running plugin setup_fn(),
+        # otherwise plugins calling api.register_schedule() (which writes to caretaker_jobs in user.db)
+        # would self-deadlock on SQLite with "database is locked".
+        pending_error_writes: list[tuple[Any, ...]] = []
+        pending_registry_writes: list[tuple[Any, ...]] = []
+
+        for src_type, pdir in self._discover_dirs():
+            manifest_file = pdir / "manifest.json"
+            raw_id = pdir.name
+            try:
+                raw_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+                manifest = validate_plugin_manifest(raw_data)
+            except Exception as exc:
+                failed_n += 1
+                pending_error_writes.append((raw_id, raw_id, src_type, str(pdir), str(exc), now))
+                continue
+
+            pid = manifest["id"]
+            ex = existing_rows.get(pid)
+            enabled = bool(ex["enabled"]) if ex is not None else bool(manifest.get("default_enabled", True))
+            cfg = json.loads(ex["config_json"] or "{}") if ex is not None else {}
+
+            status = "disabled"
+            last_error = ""
+            if not enabled:
+                disabled_n += 1
+            else:
+                entry_file = (pdir / manifest["entry"]).resolve()
                 try:
-                    raw_data = json.loads(manifest_file.read_text(encoding="utf-8"))
-                    manifest = validate_plugin_manifest(raw_data)
+                    if not entry_file.is_file():
+                        raise FileNotFoundError(f"入口文件不存在：{manifest['entry']}")
+                    mod_name = f"avera_plugin_{pid.replace('-', '_')}"
+                    spec = importlib.util.spec_from_file_location(mod_name, str(entry_file))
+                    if spec is None or spec.loader is None:
+                        raise RuntimeError("无法创建插件模块加载器")
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[mod_name] = mod
+                    spec.loader.exec_module(mod)
+                    setup_fn = getattr(mod, "setup", None) or getattr(mod, "install", None)
+                    if callable(setup_fn):
+                        setup_fn(self._host_api(pid, cfg))
+                    self._loaded_modules[pid] = mod
+                    status = "loaded"
+                    loaded_n += 1
                 except Exception as exc:
+                    unregister_plugin_content_types(pid)
+                    status = "error"
+                    last_error = f"{type(exc).__name__}: {exc}"
                     failed_n += 1
-                    uconn.execute(
-                        "INSERT INTO plugin_registry(plugin_id, name, version, slot, enabled, source_type, source_path, manifest_json, config_json, status, last_error, updated_at) "
-                        "VALUES(?, ?, '0.0.0', 'actions', 0, ?, ?, '{}', '{}', 'error', ?, ?) "
-                        "ON CONFLICT(plugin_id) DO UPDATE SET status='error', last_error=excluded.last_error, updated_at=excluded.updated_at",
-                        (raw_id, raw_id, src_type, str(pdir), str(exc), now),
-                    )
-                    continue
 
-                pid = manifest["id"]
-                ex = existing_rows.get(pid)
-                enabled = bool(ex["enabled"]) if ex is not None else bool(manifest.get("default_enabled", True))
-                cfg = json.loads(ex["config_json"] or "{}") if ex is not None else {}
+            pending_registry_writes.append(
+                (
+                    pid,
+                    manifest["name"],
+                    manifest["version"],
+                    manifest["slot"],
+                    1 if enabled else 0,
+                    src_type,
+                    str(pdir),
+                    json.dumps(manifest, ensure_ascii=False),
+                    json.dumps(cfg, ensure_ascii=False),
+                    status,
+                    last_error,
+                    now,
+                )
+            )
 
-                status = "disabled"
-                last_error = ""
-                if not enabled:
-                    disabled_n += 1
-                else:
-                    entry_file = (pdir / manifest["entry"]).resolve()
-                    try:
-                        if not entry_file.is_file():
-                            raise FileNotFoundError(f"入口文件不存在：{manifest['entry']}")
-                        mod_name = f"avera_plugin_{pid.replace('-', '_')}"
-                        spec = importlib.util.spec_from_file_location(mod_name, str(entry_file))
-                        if spec is None or spec.loader is None:
-                            raise RuntimeError("无法创建插件模块加载器")
-                        mod = importlib.util.module_from_spec(spec)
-                        sys.modules[mod_name] = mod
-                        spec.loader.exec_module(mod)
-                        setup_fn = getattr(mod, "setup", None) or getattr(mod, "install", None)
-                        if callable(setup_fn):
-                            setup_fn(self._host_api(pid, cfg))
-                        self._loaded_modules[pid] = mod
-                        status = "loaded"
-                        loaded_n += 1
-                    except Exception as exc:
-                        unregister_plugin_content_types(pid)
-                        status = "error"
-                        last_error = f"{type(exc).__name__}: {exc}"
-                        failed_n += 1
-
+        with self.db.user_db() as uconn:
+            for row_err in pending_error_writes:
+                uconn.execute(
+                    "INSERT INTO plugin_registry(plugin_id, name, version, slot, enabled, source_type, source_path, manifest_json, config_json, status, last_error, updated_at) "
+                    "VALUES(?, ?, '0.0.0', 'actions', 0, ?, ?, '{}', '{}', 'error', ?, ?) "
+                    "ON CONFLICT(plugin_id) DO UPDATE SET status='error', last_error=excluded.last_error, updated_at=excluded.updated_at",
+                    row_err,
+                )
+            for row_reg in pending_registry_writes:
                 uconn.execute(
                     "INSERT INTO plugin_registry(plugin_id, name, version, slot, enabled, source_type, source_path, manifest_json, config_json, status, last_error, updated_at) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(plugin_id) DO UPDATE SET name=excluded.name, version=excluded.version, slot=excluded.slot, "
                     "source_type=excluded.source_type, source_path=excluded.source_path, manifest_json=excluded.manifest_json, "
                     "status=excluded.status, last_error=excluded.last_error, updated_at=excluded.updated_at",
-                    (
-                        pid,
-                        manifest["name"],
-                        manifest["version"],
-                        manifest["slot"],
-                        1 if enabled else 0,
-                        src_type,
-                        str(pdir),
-                        json.dumps(manifest, ensure_ascii=False),
-                        json.dumps(cfg, ensure_ascii=False),
-                        status,
-                        last_error,
-                        now,
-                    ),
+                    row_reg,
                 )
 
         return {
