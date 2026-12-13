@@ -3,7 +3,19 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 12:19
+## [0.3.5-m3.5.1] - 2026-12-13 19:31
+
+> 影响前序版本：① 全站彻底清理 `XX与XX` / `XX / XX` 杂糅胶囊，按单一职责清晰拆开并保留 100% 旧深链兼容：**影片详情页**拆为 6 个独立页签（`概览 / 剧情章节 / 剧照 / 高光 / 文件 / 评价`）；**我的**拆为 6 个独立入口（`收藏 / 片单 / 足迹 / 统计 / 天梯榜 / 设置`），足迹扁平展开告别三层套娃，设置拆开 `外观 / 账号 / 投屏 / 关于`；**管理工作台**拆为 7 个独立页签（`总览 / 片源 / 洗版清理 / 刮削 / AI 模型 / 字幕 / 系统`），刮削中心子标签同步精简为 `数据源 / 镜像代理 / 自动入库 / 清洗规则`；首页、发现、统计报告、订阅池、高级筛选、播放页等处散落组合胶囊同步收口；② **番号解析与待确认收件箱**彻底修复三类真实脏文件名解析缺陷（`[LTX]team073.HD_` 被广告域名正则误吞、`HMN-7880.11.2LtX` 多吃 LTX 版本号首字符、`SONE-2001発` 多吃日文量词），修复批量重刮查询不存在列导致的静默失败，并重构收件箱界面层次、自动预填猜中番号、单条私藏/忽略与「纠偏重刮」实时加载动画及行内成败反馈。
+
+### Upgraded & Fixed (全站单职责胶囊重构 + 番号解析三类实机缺陷修复 + 待确认收件箱交互升级)
+- **番号解析引擎与收件箱后端修复 (`server/db/canonical.py`, `server/scraper/triage.py`, `tests/test_wave123_backend.py`)**:
+  - `_AD_PREFIX_RE` 收敛至真实站点顶级域名白名单，彻底避免 `.HD_` / `.UC_` / `.SUB_` 被当成域名吞掉 `TEAM-073` / `SNIS-956` / `SHKD-675`；新增 `_LTX_SUFFIX_RE` 与 `_COUNTER_RE` 精准剥离紧贴番号的 `0.11.2LtX` 版本号（保留 `LTX` 标签）与日文量词（如 `1発`）；
+  - `TriageInboxService.list_items()` 实时套用最新解析器补齐 `guessed_number`、`auto_suggested`、`fix_hint`、`file_name` 与 `folder_name`；修复 `batch_action('retry')` 查询不存在列 `guessed_number` 的 SQL 报错并优先使用最新解析出的标准番号，返回最多 5 条失败摘要；`fix_with_number()` 失败时透传 `error` / `reason_human`；`list_clusters()` 补齐 `.la` 等域名后缀聚类。
+- **全站单职责胶囊拆分与待确认收件箱交互打磨 (`apps/web/src/pages/{DetailPage,MinePage,AdminConsolePage,HomePage,RadarPage,AdvancedFilterPage,PlayerPage,DiscoverPage}.tsx`, `apps/web/src/components/admin/{ScraperCenterPanel,ScraperQualityOrganizerPanels,MigrationWizardPanel,SubtitleWorkbenchPanel}.tsx`, `apps/web/src/components/mine/StatsAndReportView.tsx`, `apps/web/src/components/settings/AccountSelfServicePanel.tsx`, `apps/web/src/api/averaV1.ts`)**:
+  - 详情页 4→6、我的 5→6（独立「天梯榜」、足迹扁平、投屏/关于分离）、管理台 5→7（片源/洗版清理分离、AI 模型/字幕分离）、刮削中心子标签全部告别 `XX与XX`，旧 `?tab=` / `?sub=` 路由 100% 自动兼容；
+  - 待确认收件箱新增全库搜索、原因筛选、50 条分页、自动预填猜中番号与绿色「自动识别」标签、每行「纠偏重刮」回车提交 + 旋转加载态 + 行内真实错误/成功反馈 + 一键私藏/忽略按钮，批量按钮显示勾选数、禁用态与准确成功/未命中播报。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 12:19)
 
 > 影响前序版本：本次面向「旧版已打磨细节全量回溯补齐」覆盖全站 12 大模块，带来以下行为与界面升级：① **播放页**支持 `?key=` 精确选版、记住各片所选版本/字幕与画面比例切换（适应/铺满/16:9），桌面端 `libmpv` 静音/音量/倍速/字幕与定时进度上报全链路接通，本地盘自动后台生成进度条悬浮预览雪碧图（云盘零扫描）；② **详情页**彻底修复「投屏直链 404」与「外部播放器 401」，字幕弹窗支持设为默认/删除及当页直接输入 JAV字幕验证码，剧照支持爱心收藏与「找相似」，影评支持行内编辑/删除与链接自动识别；③ **视觉小说**修复三联截帧时间戳始终相同的问题、默认优先秒开已缓存正文，并补齐书页滚动章节追踪与 HTML/Markdown/TXT 导出；④ **短视频刷一刷**修复演员 ID/实时滚动字幕/跳过与完整观看升温反馈/拖动进度条与无限续刷；⑤ **首页 / 片库 / 搜索 / 演员**补齐首页片库封面上传与海报做动图、英雄横幅挑片范围与续播、片库三档列数缩放、搜索拼音/别名高亮、演员无限翻页与全套体态资料筛选、演员详情评分/参演系列/雷达收齐进度条与全来源写真删除；⑥ **我的 / 统计报告 / 梯队排行**补全观影热力日历、片内热度/弃看留存曲线/吃灰与冷落三份失落报告、完整观影历史（搜/排/续播/清空）、智能片单与片段精选点开浏览与删除、标签一键隐藏，以及梯队排行多类型混搭、真实头像/海报渲染与一键导出 PNG 分享图。
 

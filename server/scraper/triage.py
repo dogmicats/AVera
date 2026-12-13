@@ -12,6 +12,14 @@ from server.providers.base import upsert_catalog_item, upsert_catalog_source
 from server.scraper.engine import ScraperEngine, sanitize_diagnostics
 
 
+def _suggested_number(fp: str, stored: str) -> str:
+    if fp:
+        ident = parse_media_identity(fp)
+        if not ident.is_non_standard and ident.number:
+            return ident.number
+    return stored
+
+
 class TriageInboxService:
     def __init__(self, db: DatabaseManager, engine: ScraperEngine) -> None:
         self.db = db
@@ -33,6 +41,13 @@ class TriageInboxService:
         out = []
         for r in rows:
             d = dict(r)
+            fp = d["file_path"] or ""
+            stored = (d["extracted_number"] or "").strip()
+            d["guessed_number"] = _suggested_number(fp, stored)
+            d["auto_suggested"] = d["guessed_number"] != stored
+            d["fix_hint"] = d.get("fix_hint") or d["reason_human"] or ""
+            d["file_name"] = Path(fp).name
+            d["folder_name"] = str(Path(fp).parent) if fp else ""
             d["suggested_fixes"] = json.loads(d.pop("suggested_fixes_json", "[]") or "[]")
             d["diagnostics"] = json.loads(d.pop("diagnostics_json", "{}") or "{}")
             d["candidates"] = json.loads(d.pop("candidates_json", "[]") or "[]")
@@ -84,12 +99,15 @@ class TriageInboxService:
             persist=True,
             only_sources=only_sources,
         )
-        return {
+        result = {
             "ok": bool(res.get("ok")),
             "triage_id": triage_id,
             "learned_rules": learned_rules,
             "scrape_result": res,
         }
+        if not res.get("ok"):
+            result["error"] = result["reason_human"] = res.get("reason_human") or res.get("error") or ""
+        return result
 
     def mark_non_standard(self, triage_id: int, custom_title: str = "") -> dict[str, Any]:
         """Cleanly archive an uncoded/private video under non-standard grouping instead of failing."""
@@ -159,7 +177,7 @@ class TriageInboxService:
 
         clean_ids = [int(i) for i in ids if int(i) > 0]
         if not clean_ids:
-            return {"ok": True, "action": act, "processed": 0, "succeeded": 0, "failed": 0}
+            return {"ok": True, "action": act, "processed": 0, "succeeded": 0, "failed": 0, "errors": []}
 
         if act == "ignore":
             with self.db.catalog_db() as conn:
@@ -173,6 +191,7 @@ class TriageInboxService:
 
         succeeded = 0
         failed = 0
+        errors: list[str] = []
         for tid in clean_ids:
             try:
                 if act == "non_standard":
@@ -180,30 +199,35 @@ class TriageInboxService:
                     succeeded += 1
                 elif act == "retry":
                     with self.db.catalog_db() as conn:
-                        row = conn.execute("SELECT file_path, guessed_number, library_key FROM scrape_triage_inbox WHERE id = ?", (tid,)).fetchone()
+                        row = conn.execute(
+                            "SELECT file_path, extracted_number, library_key FROM scrape_triage_inbox WHERE id = ?",
+                            (tid,),
+                        ).fetchone()
                     if not row:
-                        failed += 1
-                        continue
-                    num = str(row["guessed_number"] or "").strip() or Path(str(row["file_path"] or "")).stem
+                        raise FileNotFoundError("收件箱记录不存在")
+                    fp = row["file_path"] or ""
+                    num = _suggested_number(fp, (row["extracted_number"] or "").strip()) or Path(fp).stem
                     res = self.engine.scrape_number(
                         num,
-                        file_path=str(row["file_path"] or ""),
+                        file_path=fp,
                         library_key=str(row["library_key"] or ""),
                         use_cache=False,
                         persist=True,
                     )
-                    if res.get("ok"):
-                        succeeded += 1
-                    else:
-                        failed += 1
-            except Exception:
+                    if not res.get("ok"):
+                        raise RuntimeError(res.get("reason_human") or res.get("error") or "重刮失败")
+                    succeeded += 1
+            except Exception as exc:
                 failed += 1
+                if len(errors) < 5:
+                    errors.append(f"#{tid}: {exc}")
         return {
             "ok": True,
             "action": act,
             "processed": len(clean_ids),
             "succeeded": succeeded,
             "failed": failed,
+            "errors": errors,
         }
 
     # ------------------------------------------------------------------
@@ -218,7 +242,10 @@ class TriageInboxService:
         prefix_groups: dict[str, list[dict[str, Any]]] = {}
         folder_groups: dict[str, list[dict[str, Any]]] = {}
 
-        prefix_re = _re.compile(r"^(\[[^\]]{2,32}\]|[a-z0-9.-]+\.(?:com|cc|net|org|tv|me|xyz|vip|top)[-_@\s]+)", _re.I)
+        prefix_re = _re.compile(
+            r"^(\[[^\]]{2,32}\]|[a-z0-9.-]+\.(?:com|cc|net|org|tv|me|xyz|vip|top|la|io|co|pw|club|site|pro|cx|sx)[-_@\s]+)",
+            _re.I,
+        )
 
         for it in items:
             fp_raw = str(it.get("file_path") or "")

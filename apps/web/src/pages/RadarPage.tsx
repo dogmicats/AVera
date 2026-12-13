@@ -721,8 +721,8 @@ export const RadarPage: React.FC = () => {
 
       <header className="relative flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-2xl font-bold tracking-tight">订阅与追更</h1>
-          <nav aria-label="订阅与追更" className="glass-bar edge-light edge-light-subtle flex items-center gap-1 whitespace-nowrap rounded-full p-1">
+          <h1 className="text-2xl font-bold tracking-tight">订阅池</h1>
+          <nav aria-label="订阅池" className="glass-bar edge-light edge-light-subtle flex items-center gap-1 whitespace-nowrap rounded-full p-1">
             <GlassCapsule size="sm" active={mode === 'radar'} aria-pressed={mode === 'radar'} onClick={() => switchTab('radar')}>
               <RadarIcon className="size-3.5" /> 追更雷达
             </GlassCapsule>

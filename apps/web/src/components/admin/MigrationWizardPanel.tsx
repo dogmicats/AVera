@@ -449,7 +449,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
                 onClick={() => setShowAdvPath((v) => !v)}
                 className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer"
               >
-                {showAdvPath ? '收起高级路径' : '高级路径与搬运方式'}
+                {showAdvPath ? '收起高级设置' : '高级设置'}
               </button>
             </div>
 
@@ -878,7 +878,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
               <strong className="text-white">第 2 步 · 合并 Emby / Jellyfin 多年观影记忆</strong>：如果你同时用 Emby/Jellyfin 播片攒了好几年收藏与已看进度，挂好目录后再切去「Emby / Jellyfin」选「仅同步多年观影记忆」，自动按番号合并、零重复库。
             </li>
             <li>
-              <strong className="text-white">第 3 步 · 导入想看清单</strong>：在 JavDB / JavBus 存了大量想看列表的用户，可在「系统与安全 → 插件生态」启用油猴伴侣脚本，一键温和批量导入 AVera 订阅池。
+              <strong className="text-white">第 3 步 · 导入想看清单</strong>：在 JavDB / JavBus 存了大量想看列表的用户，可在「系统 → 插件生态」启用油猴伴侣脚本，一键温和批量导入 AVera 订阅池。
             </li>
           </ul>
           <div className="flex flex-wrap items-center gap-2 pt-1">

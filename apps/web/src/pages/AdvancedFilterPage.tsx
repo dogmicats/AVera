@@ -40,8 +40,8 @@ const RECIPES: { name: string; filters: Partial<Filters> }[] = [
   { name: '高分未看中字', filters: { state: 'unwatched', marks: ['中字'], minRating: 4 } },
   { name: '单女精品', filters: { femaleN: [1], marks: ['中字'] } },
   { name: '近两年新作', filters: { yearFrom: '2025', yearTo: '' } },
-  { name: '破解 / 无码', filters: { marks: ['破解'] } },
-  { name: '双女 / 多人共演', filters: { femaleN: [2, 3] } },
+  { name: '破解', filters: { marks: ['破解'] } },
+  { name: '女演员 2–3 人', filters: { femaleN: [2, 3] } },
 ];
 
 function toggle<T>(list: T[], value: T) {
@@ -431,7 +431,7 @@ export const AdvancedFilterPage: React.FC = () => {
           <section id="advanced-options" aria-label="更多精细条件"
             className="grid gap-5 rounded-2xl border border-[var(--stroke)] bg-[var(--bg-root)] p-4 lg:grid-cols-2">
             <div className="min-w-0 space-y-2.5">
-              <h2 className="text-sm font-semibold text-[var(--ink)]">阵容与年龄</h2>
+              <h2 className="text-sm font-semibold text-[var(--ink)]">阵容</h2>
               {counts(true)}
               {counts(false)}
               <div className={ROW}>
@@ -441,7 +441,7 @@ export const AdvancedFilterPage: React.FC = () => {
                     onClick={() => update({ age: f.age === label ? '' : label })}>{label}</Pill>
                 ))}
               </div>
-              <h2 className="pt-2 text-sm font-semibold text-[var(--ink)]">发行与出处</h2>
+              <h2 className="pt-2 text-sm font-semibold text-[var(--ink)]">出处</h2>
               <div className="flex items-center gap-2">
                 <span className="shrink-0 text-[var(--text-dim)]">发行年份</span>
                 <input className={INPUT} aria-label="起始年份" placeholder="起始年份" inputMode="numeric" maxLength={4}

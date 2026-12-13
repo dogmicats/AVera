@@ -290,7 +290,7 @@ export const HomePage: React.FC = () => {
               <Play className="w-4 h-4 fill-current" /> {(activeHero.position || 0) > 10 ? '继续播放' : '立即播放'}
             </PrimaryCta>
             <GlassCapsule size="lg" edgeLight onClick={() => navigate(`/item/${activeHero.id}`)}>
-              <Info className="w-4 h-4" /> 详情与章节
+              <Info className="w-4 h-4" /> 查看详情
             </GlassCapsule>
             {activeHero.has_chapters || activeHero.has_story ? (
               <GlassCapsule size="lg" onClick={() => navigate(`/story/${activeHero.id}`)}>
@@ -398,7 +398,7 @@ export const HomePage: React.FC = () => {
           return (
             <>
               <SectionHeader
-                title={activeMode === 'modern' ? '片库与分组' : '文件夹'}
+                title={activeMode === 'modern' ? '片库' : '文件夹'}
                 badge={
                   activeMode === 'modern'
                     ? `${categories.length} 个大类${homeGroups.length > 0 ? ` · ${homeGroups.length} 个分组` : ''}`
@@ -413,14 +413,14 @@ export const HomePage: React.FC = () => {
                           active={activeMode === 'modern'}
                           onClick={() => setCatalogMode('modern')}
                         >
-                          <Layers className="w-3.5 h-3.5" /> 大类与分组
+                          <Layers className="w-3.5 h-3.5" /> 分组
                         </GlassCapsule>
                         <GlassCapsule
                           size="sm"
                           active={activeMode === 'classic'}
                           onClick={() => setCatalogMode('classic')}
                         >
-                          <FolderOpen className="w-3.5 h-3.5" /> 经典文件夹
+                          <FolderOpen className="w-3.5 h-3.5" /> 文件夹
                         </GlassCapsule>
                       </div>
                     ) : null}
@@ -840,8 +840,8 @@ export const HomePage: React.FC = () => {
           <h1 className="text-xl md:text-3xl font-bold tracking-tight">欢迎来到 AVera · 三步开启私人影音库</h1>
           <ol className="grid md:grid-cols-3 gap-6">
             {([
-              [FolderOpen, '接入影片文件夹或无痛搬家', '在管理 → 片源与媒体库添加本地或网盘文件夹，也可从旧版 Amane、Emby 或 Jvedio 只读导入。'],
-              [Wand2, '连接 AI（可选）', '在管理 → AI 与模型配置 DeepSeek、Gemini 等模型，解锁剧情拆解与视觉小说。'],
+              [FolderOpen, '接入影片文件夹或无痛搬家', '在管理 → 片源添加本地或网盘文件夹，也可从旧版 Amane、Emby 或 Jvedio 只读导入。'],
+              [Wand2, '连接 AI（可选）', '在管理 → AI 模型配置 DeepSeek、Gemini 等模型，解锁剧情拆解与视觉小说。'],
               [Sparkles, '开启体验', '影片入库后，自动生成片库大类、每日推荐与专属动态氛围光。'],
             ] as const).map(([Icon, title, desc], index) => (
               <li key={index} className="space-y-2">
@@ -857,7 +857,7 @@ export const HomePage: React.FC = () => {
             </div>
           ) : (
             <div className="flex flex-wrap gap-3">
-              <PrimaryCta onClick={() => navigate('/admin?tab=libraries')}>前往添加片源 / 旧库搬家</PrimaryCta>
+              <PrimaryCta onClick={() => navigate('/admin?tab=sources')}>管理片源</PrimaryCta>
               <GlassCapsule onClick={() => navigate('/admin?tab=ai')}>配置 AI 模型（可选）</GlassCapsule>
             </div>
           )}

@@ -837,7 +837,7 @@ export const PlayerPage: React.FC = () => {
           {/* 1. 字幕轨 + 偏移 + 样式 */}
           <div className="space-y-2.5">
             <div className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
-              <Subtitles className="w-4 h-4" /> 外挂字幕与微调
+              <Subtitles className="w-4 h-4" /> 外挂字幕
             </div>
             <div className="space-y-1">
               <button

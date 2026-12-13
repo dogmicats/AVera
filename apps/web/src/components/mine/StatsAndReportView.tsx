@@ -16,8 +16,8 @@ const REPORT_TABS: Array<{ key: StatsKind; label: string }> = [
   { key: 'heat', label: '片内热度' },
   { key: 'top', label: '偏好榜单' },
   { key: 'funnel', label: '收藏转化' },
-  { key: 'dropoff', label: '完播与弃看' },
-  { key: 'idle', label: '吃灰与冷落' },
+  { key: 'dropoff', label: '完播留存' },
+  { key: 'idle', label: '长期吃灰' },
   { key: 'tag-hygiene', label: '标签卫生' },
   { key: 'conflict', label: '评分反差' },
 ];
@@ -174,7 +174,7 @@ export const StatsAndReportView: React.FC<{
       {/* 2. 深度统计与可视化年度报告 */}
       <div className="glass-card p-6 space-y-5">
         <SectionHeader
-          title="深度观影统计与年度报告"
+          title="观影统计"
           subtitle="多维度观影行为洞察，支持按时间范围动态筛选"
           action={
             <div className="flex flex-wrap items-center gap-1.5">

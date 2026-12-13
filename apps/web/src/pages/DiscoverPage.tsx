@@ -316,14 +316,14 @@ export const DiscoverPage: React.FC = () => {
                 onClick={() => scrollToRef(chapter1Ref)}
                 className="px-3 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.11] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
-                <span className="font-mono text-[10px] text-[var(--ink)]">01</span> 画面与直觉
+                <span className="font-mono text-[10px] text-[var(--ink)]">01</span> 看图挑片
               </button>
               <button
                 type="button"
                 onClick={() => scrollToRef(chapter2Ref)}
                 className="px-3 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.11] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
-                <span className="font-mono text-[10px] text-[var(--ink)]">02</span> 氛围与台词
+                <span className="font-mono text-[10px] text-[var(--ink)]">02</span> 沉浸选片
               </button>
               <button
                 type="button"

@@ -1500,6 +1500,62 @@ def test_plot_tags_covers_and_unified_actor_browse(client, tmp_path):
     assert keys == ["TEST-101"]
 
 
+def test_canonical_ltx_cjk_and_triage_retry(client, tmp_path):
+    from unittest.mock import Mock
+
+    from server.db.canonical import normalize_number, parse_media_identity
+    from server.scraper.triage import TriageInboxService
+
+    cases = {
+        "TEAM-073": "www.98T.la@[LTX]team073.HD_restored（有水印）(1).mp4",
+        "SNIS-956": "www.98T.la@[LTX]snis956.HD_restored（有水印）.mp4",
+        "SHKD-675": "www.98T.la@[LTX]shkd675.HD_restored（有水印）.mp4",
+        "HMN-788": "www.98T.la@HMN-7880.11.2LtX.mp4",
+        "GVH-852": "www.98T.la@GVH-8520.11.2LtX.mp4",
+        "SONE-200": "www.98T.la@SONE-2001発の射精では満足できないくらい官能的で貪欲なセックスをー。河北彩花_restored_wm.mp4",
+    }
+    for number, name in cases.items():
+        ident = parse_media_identity(name)
+        assert not ident.is_non_standard
+        assert ident.number == ident.canonical_key == normalize_number(name) == number
+        if number == "HMN-788":
+            assert "LTX" in ident.version_tags
+    assert normalize_number("HMN-7880.mp4") == "HMN-7880"
+
+    db = client.app.state.ctx.db
+    engine = Mock()
+    engine.scrape_number.return_value = {"ok": True}
+    inbox = TriageInboxService(db, engine)
+    with db.catalog_db() as conn:
+        for number, stored in (("TEAM-073", ""), ("HMN-788", "HMN-7880")):
+            conn.execute(
+                "INSERT INTO scrape_triage_inbox(file_path, library_key, extracted_number, status, "
+                "reason_code, reason_human, created_at, updated_at) VALUES(?, 'local', ?, 'red', 'missing', '核对番号', 't', 't')",
+                (str(tmp_path / cases[number]), stored),
+            )
+
+    items = {item["guessed_number"]: item for item in inbox.list_items()}
+    assert items["HMN-788"]["extracted_number"] == "HMN-7880"
+    assert items["HMN-788"]["auto_suggested"] is True
+    item = items["TEAM-073"]
+    assert item["extracted_number"] == "" and item["auto_suggested"] is True
+    assert item["fix_hint"] == item["reason_human"] == "核对番号"
+    assert item["file_name"] == cases["TEAM-073"] and item["folder_name"] == str(tmp_path)
+    assert any(c["cluster_key"] == "www.98T.la@" for c in inbox.list_clusters()["clusters"])
+
+    for number in ("TEAM-073", "HMN-788"):
+        result = inbox.batch_action([items[number]["id"]], "retry")
+        assert result["succeeded"] == 1 and result["failed"] == 0 and result["errors"] == []
+        assert engine.scrape_number.call_args.args == (number,)
+
+    engine.scrape_number.return_value = {"ok": False, "reason_human": "查无结果"}
+    failure = inbox.fix_with_number(item["id"], "TEAM-073")
+    assert failure["error"] == failure["reason_human"] == "查无结果"
+    batch = inbox.batch_action([item["id"], 91, 92, 93, 94, 95], "retry")
+    assert batch["failed"] == 6 and len(batch["errors"]) == 5
+    assert "查无结果" in batch["errors"][0]
+
+
 def test_legacy_parity_sweep_wave123(client, tmp_path):
     """Regression for full legacy parity sweep: ZIP/SMI/SUB subs, taste config persistence, clear history,
     story export, tier non-film actor images/real IDs, smart collection CRUD, native exclude_director, scoped stills."""

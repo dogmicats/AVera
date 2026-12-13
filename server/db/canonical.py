@@ -9,9 +9,23 @@ from pathlib import Path
 
 # Strip common download-site ad prefixes such as "hhd800.com@", "[site.cc]", "www.xxx.com-"
 _AD_PREFIX_RE = re.compile(
-    r"^(?:(?:\[[^\]]+\]|\([^\)]+\)|【[^】]+】)\s*|(?:https?://)?(?:www\.)?[a-z0-9-]+\.[a-z]{2,6}[@_\-\s]+)+",
+    r"^(?:(?:\[[^\]]+\]|\([^\)]+\)|【[^】]+】)\s*|(?:https?://)?(?:www\.)?[a-z0-9-]+\."
+    r"(?:com|net|org|cc|la|tv|me|io|co|vip|top|xyz|info|biz|pw|club|site|pro|app|gg|to|uk|jp|tw|hk|cx|sx|"
+    r"ws|bz|li|im|one|fun|icu|live|online|store|shop|work|world|cloud|wiki|moe|ac|sh|ai)[@_\-\s]+)+",
     re.I,
 )
+
+# Keep the three catalog digits before a glued version (HMN-7880.11.2LtX) or counter (SONE-2001発).
+_INLINE_LTX = r"(?<=\d)\d+\.\d+(?:\.\d+)*\s*ltx\b"
+_LTX_SUFFIX_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2,6}[-_\s]?\d{3})" + _INLINE_LTX, re.I)
+_COUNTER_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2,6}-\d{3})\d+(?=[発人本番時間回名連歳才日枚個度弾作選位割倍%％])")
+
+
+def _clean_candidate(text: str) -> str:
+    text = _AD_PREFIX_RE.sub("", text).strip()
+    text = _LTX_SUFFIX_RE.sub(r"\1", text)
+    return _COUNTER_RE.sub(r"\1", text)
+
 
 # Multi-part suffixes: explicit CD/Disc/Part takes strict priority over single-letter (-A/-B only; NEVER treat -C sub tag as CD3!)
 _EXPLICIT_PART_RE = re.compile(
@@ -48,7 +62,7 @@ _KEEP_2DIGIT_PREFIXES = {
 
 _VERSION_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("中字", re.compile(r"(?:[-_\s\.\[\(](?:C|CH|CHS|CHT|CN|SUB)(?=$|[-_\s\.\]\)\b])|中字|中文|字幕)", re.I)),
-    ("LTX", re.compile(r"(?:[-_\s\.\[\(]LTX(?=$|[-_\s\.\]\)\b])|\bLTX\b)", re.I)),
+    ("LTX", re.compile(r"[-_\s\.\[\(]LTX(?=$|[-_\s\.\]\)\b])|\bLTX\b|" + _INLINE_LTX, re.I)),
     ("破解", re.compile(r"(?:[-_\s\.\[\(]UC(?=$|[-_\s\.\]\)\b])|破解|无码破解|無碼破解|cracked)", re.I)),
     ("无码流出", re.compile(r"(?:流出|leaked|uncensored[\s_-]?leak)", re.I)),
     ("无码", re.compile(r"(?:[-_\s\.\[\(]U(?=$|[-_\s\.\]\)\b])|无码|無碼|uncensored)", re.I)),
@@ -74,7 +88,7 @@ def normalize_number(raw: str) -> str:
     s = (raw or "").strip()
     if not s:
         return ""
-    s = _AD_PREFIX_RE.sub("", s).strip()
+    s = _clean_candidate(s)
 
     m = _FC2_RE.search(s)
     if m:
@@ -168,7 +182,7 @@ def parse_media_identity(
 
     # Try filename stem first, then parent folder name
     for candidate in (stem, parent_name):
-        cleaned = _AD_PREFIX_RE.sub("", candidate).strip()
+        cleaned = _clean_candidate(candidate)
         for pat in (_FC2_RE, _HEYZO_RE, _DATE_UNCENSORED_RE, _BARE_DATE_UNCENSORED_RE, _TOKYO_HOT_RE):
             if pat.search(cleaned):
                 ck = normalize_number(cleaned)

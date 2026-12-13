@@ -730,10 +730,23 @@ export async function fetchTriageClusters(): Promise<{ clusters: TriageClusterIt
   };
 }
 
+export type TriageBatchAction = 'ignore' | 'non_standard' | 'retry' | 'purge_sidecars';
+
+interface TriageResult {
+  ok: boolean;
+  error?: string;
+  reason_human?: string;
+}
+
 export async function batchTriageAction(
   ids: number[],
-  action: 'ignore' | 'non_standard' | 'retry' | 'purge_sidecars',
-): Promise<Record<string, unknown>> {
+  action: TriageBatchAction,
+): Promise<TriageResult & {
+  processed: number;
+  succeeded?: number;
+  failed?: number;
+  errors?: string[];
+}> {
   return transport.request('/api/v1/triage/batch', {
     method: 'POST',
     body: JSON.stringify({ ids, action }),
@@ -830,8 +843,14 @@ export interface TriageInboxItem {
   id: number;
   file_path: string;
   library_key?: string;
+  file_name?: string;
+  folder_name?: string;
   guessed_number?: string;
+  extracted_number?: string;
+  auto_suggested?: boolean;
   reason?: string;
+  reason_code?: string;
+  reason_human?: string;
   impact?: string;
   fix_hint?: string;
   status: string;
@@ -879,7 +898,7 @@ export async function fixTriageItem(
   triageId: number,
   manualNumber: string,
   learnAffix = true,
-): Promise<Record<string, unknown>> {
+): Promise<TriageResult & { scrape_result?: TriageResult }> {
   return transport.request(`/api/v1/triage/${triageId}/fix`, {
     method: 'POST',
     body: JSON.stringify({ manual_number: manualNumber, learn_affix: learnAffix }),

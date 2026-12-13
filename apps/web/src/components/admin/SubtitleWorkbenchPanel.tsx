@@ -278,7 +278,7 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
             active={tab === 'tasks'}
             onClick={() => setTab((v) => (v === 'tasks' ? 'none' : 'tasks'))}
           >
-            <ListChecks className="w-3.5 h-3.5" /> 寻字任务与队列 {activeTasks > 0 ? `(${activeTasks})` : ''}
+            <ListChecks className="w-3.5 h-3.5" /> 寻字任务 {activeTasks > 0 ? `(${activeTasks})` : ''}
           </GlassCapsule>
           <GlassCapsule
             size="sm"
@@ -292,7 +292,7 @@ export const SubtitleWorkbenchPanel: React.FC = () => {
             active={tab === 'sources'}
             onClick={() => setTab((v) => (v === 'sources' ? 'none' : 'sources'))}
           >
-            <ShieldCheck className="w-3.5 h-3.5" /> 字幕源与验证
+            <ShieldCheck className="w-3.5 h-3.5" /> 字幕源
           </GlassCapsule>
           <GlassCapsule size="sm" title="刷新字幕体检" onClick={() => { void refetchHealth(); void refetchTasks(); }}>
             <RefreshCw className="w-3.5 h-3.5" />

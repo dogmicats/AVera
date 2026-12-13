@@ -1,18 +1,23 @@
 import React, { useEffect, useState } from 'react';
 import { transport } from '@/adapters/transport';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Archive,
   CheckCircle2,
   ClipboardCopy,
   Cloud,
   ExternalLink,
+  EyeOff,
+  FolderOpen,
   FolderSync,
   Globe,
   HardDrive,
   Inbox,
+  Loader2,
   RefreshCw,
   RotateCcw,
+  Search,
   Settings2,
   ShieldCheck,
   Sparkles,
@@ -46,6 +51,7 @@ import {
   updateScraperMirrors,
   updateScraperSourceConfig,
   type AveraLibrary,
+  type TriageBatchAction,
   type TriageInboxItem,
 } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
@@ -183,16 +189,44 @@ function fmtShortTime(iso: string): string {
   }
 }
 
+const scraperTabs = ['timeline', 'triage', 'sources', 'mirrors', 'automation', 'fields'] as const;
+const triageReasons = ['全部', '未识别番号', '线上未收录'] as const;
+const inboxPageSize = 50;
+type TriageReason = typeof triageReasons[number];
+type RowAction = 'fix' | 'non_standard' | 'ignore';
+type RowStatus = { state: 'loading' | 'ok' | 'error'; msg?: string; action?: RowAction };
+
+function inboxRow(item: TriageInboxItem) {
+  const path = item.file_path.split(/[\\/]/);
+  const filename = item.file_name || path.at(-1) || '未命名文件';
+  const folder = item.folder_name || path.at(-2);
+  // 数据源临时不可用时，不能断言该番号未收录。
+  const reason = item.reason_code === 'SOURCES_BLOCKED' ? '数据源受限'
+    : item.reason_code === 'NO_NUMBER_EXTRACTED' ? '未识别番号'
+    : item.reason_code === 'ALL_SOURCES_MISS' || item.extracted_number || item.guessed_number ? '线上未收录'
+    : '未识别番号';
+  return { item, filename, folder, reason };
+}
+
 export const ScraperCenterPanel: React.FC<{
   libs: AveraLibrary[];
   inboxItems: TriageInboxItem[];
   refetchInbox: () => Promise<unknown>;
-}> = ({ libs, inboxItems, refetchInbox }) => {
+  inboxLoading: boolean;
+  inboxFailed: boolean;
+}> = ({ libs, inboxItems, refetchInbox, inboxLoading, inboxFailed }) => {
   const navigate = useNavigate();
   const { pushToast } = useApp();
 
-  // 独立「刮削与入库」一级页签：顶层清晰 6 分区，默认直达入库流水（零嵌套挤迫感）
-  const [activeTab, setActiveTab] = useState<'timeline' | 'triage' | 'sources' | 'mirrors' | 'automation' | 'fields'>('timeline');
+  const [params, setParams] = useSearchParams();
+  const activeTab = scraperTabs.find((key) => key === params.get('sub')) ??
+    (params.get('tab') === 'triage' ? 'triage' : 'timeline');
+  const setActiveTab = (key: typeof scraperTabs[number]) => {
+    const next = new URLSearchParams(params);
+    next.set('tab', 'scraper');
+    next.set('sub', key);
+    setParams(next);
+  };
 
   const { data: pipeStatus, refetch: refetchPipe } = useQuery({
     queryKey: ['v1-ingest-pipeline-status'],
@@ -247,8 +281,12 @@ export const ScraperCenterPanel: React.FC<{
 
   // 批量待确认状态
   const [selectedTriageIds, setSelectedTriageIds] = useState<number[]>([]);
-  const [triageBusy, setTriageBusy] = useState(false);
+  const [batchAction, setBatchAction] = useState<TriageBatchAction | 'cluster' | null>(null);
   const [fixDrafts, setFixDrafts] = useState<Record<number, string>>({});
+  const [rowStatus, setRowStatus] = useState<Record<number, RowStatus>>({});
+  const [inboxSearch, setInboxSearch] = useState('');
+  const [reasonFilter, setReasonFilter] = useState<TriageReason>('全部');
+  const [inboxPage, setInboxPage] = useState(0);
 
   // 高级配置草稿状态
   const [mirrorDrafts, setMirrorDrafts] = useState<Record<string, string>>({});
@@ -305,34 +343,80 @@ export const ScraperCenterPanel: React.FC<{
   const pendingN = Number(queue.pending || 0);
   const failedN = Number(queue.failed || 0);
 
-  const visibleInbox = inboxItems.slice(0, 50);
-  const allVisSelected = visibleInbox.length > 0 && visibleInbox.every((i) => selectedTriageIds.includes(i.id));
+  const matchedInbox = React.useMemo(() => {
+    const keyword = inboxSearch.trim().toLowerCase();
+    return inboxItems.map(inboxRow).filter(({ item, filename, folder, reason }) =>
+      (reasonFilter === '全部' || reason === reasonFilter) &&
+      (!keyword || [filename, folder, item.file_path].some((s) => s?.toLowerCase().includes(keyword)))
+    );
+  }, [inboxItems, inboxSearch, reasonFilter]);
+  const pageCount = Math.ceil(matchedInbox.length / inboxPageSize);
+  const pageIndex = Math.min(inboxPage, Math.max(0, pageCount - 1));
+  const visibleInbox = matchedInbox.slice(pageIndex * inboxPageSize, (pageIndex + 1) * inboxPageSize);
+  const visibleIds = visibleInbox.map(({ item }) => item.id);
+  const selectedIds = visibleIds.filter((id) => selectedTriageIds.includes(id));
+  const allVisSelected = visibleIds.length > 0 && selectedIds.length === visibleIds.length;
+  const triageBusy = batchAction !== null || Object.values(rowStatus).some((row) => row.state === 'loading');
 
-  const runBatchTriage = async (action: 'ignore' | 'non_standard' | 'retry' | 'purge_sidecars') => {
-    if (action !== 'purge_sidecars' && selectedTriageIds.length === 0) {
-      pushToast('请先勾选至少 1 条待确认记录', 'info');
-      return;
-    }
-    setTriageBusy(true);
+  const changeInboxPage = (index: number) => {
+    setInboxPage(index);
+    setSelectedTriageIds([]);
+  };
+  const refreshTriage = () => Promise.all([refetchInbox(), refetchClusters(), refetchPipe()]);
+
+  const runBatchTriage = async (action: TriageBatchAction) => {
+    if (triageBusy || (action !== 'purge_sidecars' && !selectedIds.length)) return;
+    setBatchAction(action);
     try {
-      const res = await batchTriageAction(selectedTriageIds, action);
-      const affected = Number((res as { affected?: number; purged?: number }).affected ?? (res as { purged?: number }).purged ?? selectedTriageIds.length);
-      pushToast(
-        action === 'purge_sidecars'
-          ? `已清理 ${affected} 条误扫花絮/非正片`
-          : action === 'retry'
-            ? `已重新提交 ${affected} 条刮削`
-            : action === 'non_standard'
-              ? `已将 ${affected} 条标为私藏非标影片`
-              : `已忽略 ${affected} 条`,
-        'accent',
-      );
+      const res = await batchTriageAction(action === 'purge_sidecars' ? [] : selectedIds, action);
+      if (!res.ok) throw new Error(res.error || res.reason_human || '批量处理失败');
+      const failed = res.failed ?? 0;
+      const succeeded = res.succeeded ?? (res.processed - failed);
+      if (action === 'purge_sidecars') {
+        pushToast(`已清理 ${res.processed} 条误扫花絮`, 'accent');
+      } else if (action === 'retry') {
+        pushToast(`成功 ${succeeded} 条，仍未命中 ${failed} 条`, failed ? 'info' : 'accent');
+      } else {
+        const label = action === 'ignore' ? '已忽略' : '已标为私藏';
+        pushToast(`${label} ${succeeded} 条${failed ? `，失败 ${failed} 条` : ''}`, failed ? 'danger' : 'accent');
+      }
       setSelectedTriageIds([]);
-      await Promise.all([refetchInbox(), refetchClusters(), refetchPipe()]);
+      await refreshTriage();
     } catch (e) {
       pushToast(e instanceof Error ? e.message : '批量处理失败', 'danger');
     } finally {
-      setTriageBusy(false);
+      setBatchAction(null);
+    }
+  };
+
+  const runRowAction = async (id: number, action: RowAction, num = '') => {
+    if (batchAction || rowStatus[id]?.state === 'loading' || (action === 'fix' && !num)) return;
+    const update = (status: RowStatus) => setRowStatus((prev) => ({ ...prev, [id]: status }));
+    update({ state: 'loading', action });
+    try {
+      let msg: string;
+      if (action === 'fix') {
+        const res = await fixTriageItem(id, num, true);
+        if (!res.ok) {
+          throw new Error(res.error || res.reason_human || res.scrape_result?.reason_human ||
+            res.scrape_result?.error || '所有数据源均未命中该番号');
+        }
+        msg = `已识别为 ${num} 并入库`;
+      } else {
+        const res = await batchTriageAction([id], action);
+        if (!res.ok || res.failed || (res.succeeded ?? res.processed) === 0) {
+          throw new Error(res.error || res.reason_human || res.errors?.[0] || '处理失败，请刷新后重试');
+        }
+        msg = action === 'ignore' ? '已忽略' : '已标为私藏';
+      }
+      update({ state: 'ok', msg });
+      pushToast(msg, 'accent');
+      setSelectedTriageIds((prev) => prev.filter((key) => key !== id));
+      await refreshTriage();
+    } catch (e) {
+      const msg = e instanceof Error && e.message ? e.message : action === 'fix' ? '所有数据源均未命中该番号' : '处理失败，请重试';
+      update({ state: 'error', msg });
+      pushToast(msg, 'danger');
     }
   };
 
@@ -403,7 +487,7 @@ export const ScraperCenterPanel: React.FC<{
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-white">
             <span className={`w-2 h-2 rounded-full ${runningN > 0 ? 'bg-[var(--ink)] animate-pulse' : 'bg-emerald-400'}`} />
-            <span>刮削与自动入库中心</span>
+            <span>刮削中心</span>
             <span className="px-2 py-0.5 rounded-full text-[11px] bg-white/[0.06] text-[var(--text-dim)] font-normal tabular-nums">
               {runningN > 0 ? `处理中 ${runningN} · 排队 ${pendingN}` : pendingN > 0 ? `排队 ${pendingN}` : '后台自动值守中'}
               {today.new_ingested > 0 ? ` · 今日新入库 ${today.new_ingested}` : ''}
@@ -432,16 +516,16 @@ export const ScraperCenterPanel: React.FC<{
         </GlassCapsule>
         <GlassCapsule size="sm" active={activeTab === 'sources'} onClick={() => setActiveTab('sources')}>
           <Settings2 className="w-3.5 h-3.5 text-[var(--ink)]" />
-          数据源与健康 ({sourcesMeta.length || 17})
+          数据源 ({sourcesMeta.length || 17})
         </GlassCapsule>
         <GlassCapsule size="sm" active={activeTab === 'mirrors'} onClick={() => setActiveTab('mirrors')}>
-          <Globe className="w-3.5 h-3.5" /> 镜像池与代理
+          <Globe className="w-3.5 h-3.5" /> 镜像代理
         </GlassCapsule>
         <GlassCapsule size="sm" active={activeTab === 'automation'} onClick={() => setActiveTab('automation')}>
-          <Webhook className="w-3.5 h-3.5" /> 自动化与网盘通知
+          <Webhook className="w-3.5 h-3.5" /> 自动入库
         </GlassCapsule>
         <GlassCapsule size="sm" active={activeTab === 'fields'} onClick={() => setActiveTab('fields')}>
-          <ShieldCheck className="w-3.5 h-3.5" /> 字段优先级与去噪
+          <ShieldCheck className="w-3.5 h-3.5" /> 清洗规则
         </GlassCapsule>
       </div>
 
@@ -680,8 +764,15 @@ export const ScraperCenterPanel: React.FC<{
       {/* ==================== 面板 2：批量待确认收件箱 ==================== */}
       {activeTab === 'triage' ? (
         <div className="pt-3 border-t border-[var(--stroke)] space-y-3 text-xs">
-          {inboxItems.length === 0 ? (
-            <div className="py-5 text-center text-[var(--text-dim)]">当前没有待确认的文件，全部影片已自动识别归档。</div>
+          {inboxLoading ? (
+            <p role="status" className="py-5 text-center text-[var(--text-dim)]">正在加载收件箱…</p>
+          ) : inboxFailed ? (
+            <div role="alert" className="flex items-center justify-center gap-2 py-5">
+              无法加载收件箱，请检查连接和账号权限。
+              <GlassCapsule size="sm" onClick={() => void refetchInbox()}>重试</GlassCapsule>
+            </div>
+          ) : !inboxItems.length ? (
+            <p className="py-5 text-center text-[var(--text-dim)]">当前没有待确认的文件。</p>
           ) : (
             <>
               {clusters.length > 0 ? (
@@ -699,7 +790,7 @@ export const ScraperCenterPanel: React.FC<{
                         type="button"
                         disabled={triageBusy}
                         onClick={async () => {
-                          setTriageBusy(true);
+                          setBatchAction('cluster');
                           try {
                             await resolveTriageCluster({
                               cluster_type: c.cluster_type === 'prefix' ? 'prefix' : 'folder',
@@ -708,9 +799,12 @@ export const ScraperCenterPanel: React.FC<{
                               triage_ids: c.triage_ids,
                             });
                             pushToast(`已批量忽略「${c.cluster_key}」(${c.count} 条)`, 'accent');
-                            await Promise.all([refetchInbox(), refetchClusters()]);
+                            setSelectedTriageIds([]);
+                            await refreshTriage();
+                          } catch (e) {
+                            pushToast(e instanceof Error ? e.message : '整组忽略失败，请重试', 'danger');
                           } finally {
-                            setTriageBusy(false);
+                            setBatchAction(null);
                           }
                         }}
                         className="text-[var(--text-dim)] hover:text-white cursor-pointer"
@@ -722,82 +816,193 @@ export const ScraperCenterPanel: React.FC<{
                 </div>
               ) : null}
 
-              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-white/[0.03] border border-[var(--stroke)]">
+              <div className="space-y-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer text-white">
+                  <label className="relative min-w-0 w-full sm:w-72">
+                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-3.5 text-[var(--text-dim)]" />
                     <input
-                      type="checkbox"
-                      checked={allVisSelected}
-                      onChange={() => setSelectedTriageIds(allVisSelected ? [] : visibleInbox.map((i) => i.id))}
-                      className="accent-[var(--accent)]"
+                      type="search"
+                      aria-label="搜索文件名或目录"
+                      placeholder="搜索文件名或目录…"
+                      value={inboxSearch}
+                      onChange={(e) => { setInboxSearch(e.target.value); changeInboxPage(0); }}
+                      className="w-full pl-8 pr-3 py-2 rounded-full bg-white/[0.05] border border-[var(--stroke)] focus:border-[var(--ink)] outline-none"
                     />
-                    全选本批 ({visibleInbox.length})
                   </label>
-                  <GlassCapsule size="sm" disabled={triageBusy} onClick={() => void runBatchTriage('purge_sidecars')}>
-                    清理误扫花絮
-                  </GlassCapsule>
+                  <div className="flex flex-wrap gap-1.5">
+                    {triageReasons.map((reason) => (
+                      <GlassCapsule
+                        key={reason}
+                        size="sm"
+                        active={reasonFilter === reason}
+                        aria-pressed={reasonFilter === reason}
+                        onClick={() => { setReasonFilter(reason); changeInboxPage(0); }}
+                      >
+                        {reason}
+                      </GlassCapsule>
+                    ))}
+                  </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <GlassCapsule size="sm" disabled={triageBusy || selectedTriageIds.length === 0} onClick={() => void runBatchTriage('retry')}>
-                    批量重刮 ({selectedTriageIds.length})
-                  </GlassCapsule>
-                  <GlassCapsule size="sm" disabled={triageBusy || selectedTriageIds.length === 0} onClick={() => void runBatchTriage('non_standard')}>
-                    批量标为私藏
-                  </GlassCapsule>
-                  <GlassCapsule size="sm" disabled={triageBusy || selectedTriageIds.length === 0} onClick={() => void runBatchTriage('ignore')}>
-                    批量忽略
-                  </GlassCapsule>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-y border-[var(--stroke)] py-2.5">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={allVisSelected}
+                        disabled={triageBusy || !visibleIds.length}
+                        onChange={() => setSelectedTriageIds(allVisSelected ? [] : visibleIds)}
+                        className="accent-[var(--accent)]"
+                      />
+                      全选本批 ({visibleIds.length})
+                    </label>
+                    <GlassCapsule
+                      size="sm"
+                      title="清理整个收件箱和片库中的误扫花絮，不受筛选限制"
+                      disabled={triageBusy}
+                      className="disabled:opacity-40"
+                      onClick={() => void runBatchTriage('purge_sidecars')}
+                    >
+                      {batchAction === 'purge_sidecars' ? '处理中…' : '清理误扫花絮'}
+                    </GlassCapsule>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {([['retry', '批量重刮'], ['non_standard', '批量标为私藏'], ['ignore', '批量忽略']] as const).map(([action, label]) => (
+                      <GlassCapsule
+                        key={action}
+                        size="sm"
+                        disabled={triageBusy || !selectedIds.length}
+                        className="disabled:cursor-not-allowed disabled:opacity-40"
+                        onClick={() => void runBatchTriage(action)}
+                      >
+                        {batchAction === action
+                          ? action === 'retry' ? '批量重刮中…' : '处理中…'
+                          : `${label} (${selectedIds.length})`}
+                      </GlassCapsule>
+                    ))}
+                  </div>
                 </div>
               </div>
 
-              <div className="space-y-2 max-h-[360px] overflow-y-auto pr-1">
-                {visibleInbox.map((it) => {
-                  const checked = selectedTriageIds.includes(it.id);
+              {!visibleInbox.length && (
+                <p className="py-6 text-center text-[var(--text-dim)]">没有匹配的文件，请更换关键词或筛选条件。</p>
+              )}
+              <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1" key={pageIndex}>
+                {visibleInbox.map(({ item: it, filename, folder, reason }) => {
+                  const checked = selectedIds.includes(it.id);
+                  const draft = fixDrafts[it.id] ?? it.guessed_number ?? it.extracted_number ?? '';
+                  const num = draft.trim();
+                  const status = rowStatus[it.id];
+                  const loading = status?.state === 'loading';
+                  const disabled = !!batchAction || loading || status?.state === 'ok';
+                  const hint = it.reason_human || it.fix_hint;
                   return (
                     <div
                       key={it.id}
-                      className="p-3 rounded-xl bg-black/30 border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2"
+                      aria-busy={loading}
+                      className={`rounded-2xl border p-3 space-y-2 ${checked
+                        ? 'border-[var(--ink)] bg-[var(--soft)]'
+                        : 'border-[var(--stroke)] bg-white/[0.02] hover:bg-white/[0.04]'}`}
                     >
-                      <label className="flex items-start gap-2.5 min-w-0 flex-1 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() =>
-                            setSelectedTriageIds((prev) =>
-                              prev.includes(it.id) ? prev.filter((x) => x !== it.id) : [...prev, it.id],
-                            )
-                          }
-                          className="mt-1 accent-[var(--accent)] shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <div className="font-mono text-white truncate">{it.file_path}</div>
-                          {it.fix_hint ? <div className="text-[11px] text-[var(--text-dim)] mt-0.5">{it.fix_hint}</div> : null}
-                        </div>
-                      </label>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <input
-                          value={fixDrafts[it.id] ?? it.guessed_number ?? ''}
-                          onChange={(e) => setFixDrafts((p) => ({ ...p, [it.id]: e.target.value }))}
-                          placeholder="正确番号"
-                          className="px-2.5 py-1 rounded-lg bg-white/[0.07] border border-[var(--stroke)] text-white w-32"
-                        />
-                        <PrimaryCta
-                          size="sm"
-                          onClick={async () => {
-                            const num = (fixDrafts[it.id] ?? it.guessed_number ?? '').trim();
-                            if (!num) return;
-                            await fixTriageItem(it.id, num, true);
-                            pushToast(`已纠正为 ${num} 并重刮`, 'accent');
-                            await refetchInbox();
-                          }}
+                      <div className="flex flex-wrap items-center gap-3">
+                        <label className="flex items-start gap-2.5 min-w-0 flex-1 basis-72 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={disabled}
+                            aria-label={`选择 ${filename}`}
+                            onChange={() => setSelectedTriageIds((prev) =>
+                              checked ? prev.filter((id) => id !== it.id) : [...prev, it.id],
+                            )}
+                            className="mt-1 accent-[var(--accent)] shrink-0"
+                          />
+                          <span className="min-w-0 space-y-1.5">
+                            <span className="block text-sm font-medium truncate" title={it.file_path}>{filename}</span>
+                            <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-dim)]">
+                              {folder && (
+                                <span title={folder} className="inline-flex items-center gap-1 max-w-full rounded-full bg-white/[0.06] px-2 py-0.5">
+                                  <FolderOpen className="size-3 shrink-0" />
+                                  <span className="truncate max-w-48">{folder}</span>
+                                </span>
+                              )}
+                              <span className={`rounded-full px-2 py-0.5 ${reason === '线上未收录'
+                                ? 'bg-rose-400/10 text-rose-300' : 'bg-amber-400/10 text-amber-300'}`}>
+                                {reason}
+                              </span>
+                              {it.auto_suggested && it.guessed_number && (
+                                <span className="rounded-full px-2 py-0.5 bg-emerald-400/10 text-emerald-300 break-all">
+                                  自动识别：{it.guessed_number}
+                                </span>
+                              )}
+                              {hint && <span className="truncate" title={hint}>{hint}</span>}
+                            </span>
+                          </span>
+                        </label>
+                        <form
+                          className="flex items-center gap-1.5 w-full sm:w-auto"
+                          onSubmit={(e) => { e.preventDefault(); void runRowAction(it.id, 'fix', num); }}
                         >
-                          纠偏重刮
-                        </PrimaryCta>
+                          <input
+                            value={draft}
+                            disabled={disabled}
+                            aria-label={`${filename} 的正确番号`}
+                            onChange={(e) => {
+                              const value = e.target.value;
+                              setFixDrafts((prev) => ({ ...prev, [it.id]: value }));
+                              if (status) setRowStatus((prev) => {
+                                const next = { ...prev };
+                                delete next[it.id];
+                                return next;
+                              });
+                            }}
+                            placeholder="正确番号"
+                            className="min-w-0 flex-1 sm:flex-none sm:w-32 px-3 py-1.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] focus:border-[var(--ink)] outline-none disabled:opacity-60"
+                          />
+                          <GlassCapsule
+                            type="submit"
+                            size="sm"
+                            active={!!num}
+                            dim={!num}
+                            disabled={disabled || !num}
+                            className="shrink-0 disabled:cursor-default disabled:opacity-60"
+                          >
+                            {loading && status.action === 'fix'
+                              ? <><Loader2 className="size-3.5 animate-spin" /> 重刮中…</>
+                              : '纠偏重刮'}
+                          </GlassCapsule>
+                          {([['non_standard', '标为私藏', Archive], ['ignore', '忽略', EyeOff]] as const).map(([action, label, Icon]) => (
+                            <button
+                              key={action}
+                              type="button"
+                              title={label}
+                              aria-label={label}
+                              disabled={disabled}
+                              onClick={() => void runRowAction(it.id, action)}
+                              className="grid place-items-center size-8 shrink-0 rounded-full text-[var(--text-dim)] hover:text-white hover:bg-white/10 cursor-pointer disabled:cursor-default disabled:opacity-60"
+                            >
+                              {loading && status.action === action
+                                ? <Loader2 className="size-3.5 animate-spin" />
+                                : <Icon className="size-3.5" />}
+                            </button>
+                          ))}
+                        </form>
                       </div>
+                      {status?.state === 'error' && (
+                        <p role="alert" className="pl-6 text-rose-300 break-words">{status.msg}</p>
+                      )}
+                      {status?.state === 'ok' && (
+                        <p role="status" className="pl-6 text-emerald-300">{status.msg}</p>
+                      )}
                     </div>
                   );
                 })}
               </div>
+              {pageCount > 1 && (
+                <div className="flex items-center justify-end gap-2 text-[var(--text-dim)]">
+                  共 {matchedInbox.length} 条 · 第 {pageIndex + 1} 页
+                  <GlassCapsule size="sm" disabled={!pageIndex} onClick={() => changeInboxPage(pageIndex - 1)}>上一页</GlassCapsule>
+                  <GlassCapsule size="sm" disabled={pageIndex + 1 >= pageCount} onClick={() => changeInboxPage(pageIndex + 1)}>下一页</GlassCapsule>
+                </div>
+              )}
             </>
           )}
         </div>
@@ -990,7 +1195,7 @@ export const ScraperCenterPanel: React.FC<{
                 </div>
               ) : null}
 
-              {/* 刮削专用代理通道（不用再跑去“系统与安全”翻找） */}
+              {/* 刮削专用代理通道（不用再跑去“系统”翻找） */}
               <div className="pt-3 border-t border-[var(--stroke)] space-y-2">
                 <div className="font-semibold text-white flex items-center gap-1.5">
                   <Globe className="w-3.5 h-3.5 text-[var(--ink)]" /> 刮削专用代理（仅作用于刮削源，不影响局域网播片）

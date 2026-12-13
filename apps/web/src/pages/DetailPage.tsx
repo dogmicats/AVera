@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { filmSourceDisplay } from '../adapters/sourceDisplay.js';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
@@ -94,7 +94,8 @@ import {
 import { PosterCard } from '@/components/media/PosterCard';
 import type { SubtitleSearchResult } from '@/types/amane';
 
-type DetailTab = 'overview' | 'chapters' | 'stills' | 'files';
+const detailTabs = ['overview', 'chapters', 'stills', 'highlights', 'files', 'reviews'] as const;
+type DetailTab = typeof detailTabs[number];
 
 const LINKIFY_RE = /(https?:\/\/[^\s<>]+|magnet:\?xt=urn:btih:[^\s<>]+)/gi;
 
@@ -135,7 +136,14 @@ export const DetailPage: React.FC = () => {
   const canEditMeta = isAdmin || authUser?.can_edit_meta === true;
   const canUseAi = isAdmin || authUser?.can_use_ai !== false;
 
-  const [tab, setTab] = useState<DetailTab>('overview');
+  const [params, setParams] = useSearchParams();
+  const tab = detailTabs.find((key) => key === params.get('tab')) ?? 'overview';
+  const setTab = (key: DetailTab) => {
+    if (tab === key) return;
+    const next = new URLSearchParams(params);
+    next.set('tab', key);
+    setParams(next);
+  };
   const [commentText, setCommentText] = useState('');
   const [editingCommentId, setEditingCommentId] = useState<number | null>(null);
   const [editingCommentBody, setEditingCommentBody] = useState('');
@@ -172,11 +180,11 @@ export const DetailPage: React.FC = () => {
     enabled: metaId > 0,
   });
 
-  const { data: highlights, refetch: refetchHighlights } = useQuery({
+  const { data: highlights, isLoading: loadingHighlights, isError: highlightsFailed, refetch: refetchHighlights } = useQuery({
     queryKey: ['highlights', metaId],
     queryFn: () => fetchHighlights(metaId),
     enabled: metaId > 0,
-    refetchInterval: (q) => ((q.state.data?.pending ?? 0) > 0 ? 2000 : false),
+    refetchInterval: (q) => (tab === 'highlights' && (q.state.data?.pending ?? 0) > 0 ? 2000 : false),
   });
 
   const { data: streams = [] } = useQuery({
@@ -592,23 +600,28 @@ export const DetailPage: React.FC = () => {
         </div>
       </section>
 
-      {/* 4 页签 */}
       <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light w-fit">
         <GlassCapsule size="sm" active={tab === 'overview'} onClick={() => setTab('overview')}>
-          概览与演职员
+          概览
         </GlassCapsule>
         <GlassCapsule size="sm" active={tab === 'chapters'} onClick={() => setTab('chapters')}>
           <Sparkles className="w-3.5 h-3.5" /> 剧情章节 ({chapters?.chapters?.length ?? detail.chapter_count ?? 0})
         </GlassCapsule>
         <GlassCapsule size="sm" active={tab === 'stills'} onClick={() => setTab('stills')}>
-          <ImageIcon className="w-3.5 h-3.5" /> 剧照与高光 ({(detail.stills?.length || 0) + (highlights?.items?.length || 0)})
+          <ImageIcon className="w-3.5 h-3.5" /> 剧照 ({detail.stills?.length || 0})
+        </GlassCapsule>
+        <GlassCapsule size="sm" active={tab === 'highlights'} onClick={() => setTab('highlights')}>
+          <Star className="w-3.5 h-3.5" /> 高光 ({highlights?.items?.length || 0})
         </GlassCapsule>
         <GlassCapsule size="sm" active={tab === 'files'} onClick={() => setTab('files')}>
-          <HardDrive className="w-3.5 h-3.5" /> 评价 / 弹幕 / 文件 ({detail.files?.length || 0})
+          <HardDrive className="w-3.5 h-3.5" /> 文件 ({streams.length || detail.files?.length || 0})
+        </GlassCapsule>
+        <GlassCapsule size="sm" active={tab === 'reviews'} onClick={() => setTab('reviews')}>
+          <MessageSquare className="w-3.5 h-3.5" /> 评价 ({(detail.comments?.length || 0) + annotations.length})
         </GlassCapsule>
       </div>
 
-      {/* Tab 1: 概览与演职员 */}
+      {/* Tab 1: 概览 */}
       {tab === 'overview' ? (
         <div className="space-y-8">
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
@@ -657,7 +670,7 @@ export const DetailPage: React.FC = () => {
             </div>
 
             <div className="glass-card p-6 space-y-4">
-              <SectionHeader title="演职员与归属" />
+              <SectionHeader title="演职员" />
               <div className="space-y-3 text-xs">
                 <div>
                   <div className="text-[var(--text-faint)] mb-2">主演</div>
@@ -988,9 +1001,65 @@ export const DetailPage: React.FC = () => {
         </div>
       ) : null}
 
-      {/* Tab 3: 剧照与高光时间点（支持高清灯箱浏览） */}
       {tab === 'stills' ? (
-        <div className="space-y-8">
+        <section>
+          <SectionHeader title="剧照" badge={`${detail.stills?.length || 0} 张`} subtitle="点击任意剧照放大查看（支持 ←/→ 切换，悬停可赞或找相似画面）" />
+          {!detail.stills?.length && <EmptyGlassState title="暂无剧照" />}
+          <div
+            className="gap-3.5 space-y-3.5"
+            style={{
+              columnCount: Math.max(1, Math.min(4, Number(cloudPrefs.still_columns || 3))),
+            }}
+          >
+            {(detail.stills || []).map((url, idx) => {
+              const isLiked = Boolean(likedStillsMap[url]);
+              return (
+                <div
+                  key={`${url}-${idx}`}
+                  onClick={() => openLightbox(stillLightboxList, idx)}
+                  className="relative group break-inside-avoid rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[var(--ink)] cursor-zoom-in transition-colors"
+                >
+                  <img src={transport.resolveMediaUrl(url)} alt={`剧照 ${idx + 1}`} className="w-full block" />
+                  <div className="absolute top-2 right-2 flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                    <button
+                      type="button"
+                      title={isLiked ? '取消点赞剧照' : '点赞收藏剧照'}
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        const next = !isLiked;
+                        setLikedStillsMap((prev) => ({ ...prev, [url]: next }));
+                        try {
+                          await toggleLikeStill(url, detail.id, next);
+                          pushToast(next ? '已收藏这张剧照' : '已取消收藏剧照', 'accent');
+                        } catch {
+                          setLikedStillsMap((prev) => ({ ...prev, [url]: !next }));
+                        }
+                      }}
+                      className="p-1.5 rounded-full bg-black/65 backdrop-blur-md text-white hover:bg-black/85 cursor-pointer"
+                    >
+                      <Heart className={`w-3.5 h-3.5 ${isLiked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
+                    </button>
+                    <button
+                      type="button"
+                      title="按这张剧照找相似画面"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        navigate(`/discover?view=gallery&similar=${encodeURIComponent(url)}&mid=${detail.id}`);
+                      }}
+                      className="px-2 py-1 rounded-full bg-black/65 backdrop-blur-md text-[10px] text-white hover:bg-black/85 cursor-pointer"
+                    >
+                      找相似
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
+
+      {tab === 'highlights' ? (
+        <div aria-live="polite">
           {highlights && (highlights.items.length > 0 || (highlights.pending ?? 0) > 0) ? (
             <section>
               <SectionHeader
@@ -1054,189 +1123,140 @@ export const DetailPage: React.FC = () => {
                 ))}
               </div>
             </section>
-          ) : null}
-
-          <section>
-            <SectionHeader title="官方与自截剧照" badge={`${detail.stills?.length || 0} 张`} subtitle="点击任意剧照放大查看（支持 ←/→ 切换，悬停可赞或找相似画面）" />
-            <div
-              className="gap-3.5 space-y-3.5"
-              style={{
-                columnCount: Math.max(1, Math.min(4, Number(cloudPrefs.still_columns || 3))),
-              }}
-            >
-              {(detail.stills || []).map((url, idx) => {
-                const isLiked = Boolean(likedStillsMap[url]);
-                return (
-                  <div
-                    key={`${url}-${idx}`}
-                    onClick={() => openLightbox(stillLightboxList, idx)}
-                    className="relative group break-inside-avoid rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[var(--ink)] cursor-zoom-in transition-colors"
-                  >
-                    <img src={transport.resolveMediaUrl(url)} alt={`剧照 ${idx + 1}`} className="w-full block" />
-                    <div className="absolute top-2 right-2 flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                      <button
-                        type="button"
-                        title={isLiked ? '取消点赞剧照' : '点赞收藏剧照'}
-                        onClick={async (e) => {
-                          e.stopPropagation();
-                          const next = !isLiked;
-                          setLikedStillsMap((prev) => ({ ...prev, [url]: next }));
-                          try {
-                            await toggleLikeStill(url, detail.id, next);
-                            pushToast(next ? '已收藏这张剧照' : '已取消收藏剧照', 'accent');
-                          } catch {
-                            setLikedStillsMap((prev) => ({ ...prev, [url]: !next }));
-                          }
-                        }}
-                        className="p-1.5 rounded-full bg-black/65 backdrop-blur-md text-white hover:bg-black/85 cursor-pointer"
-                      >
-                        <Heart className={`w-3.5 h-3.5 ${isLiked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
-                      </button>
-                      <button
-                        type="button"
-                        title="按这张剧照找相似画面"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          navigate(`/discover?view=gallery&similar=${encodeURIComponent(url)}&mid=${detail.id}`);
-                        }}
-                        className="px-2 py-1 rounded-full bg-black/65 backdrop-blur-md text-[10px] text-white hover:bg-black/85 cursor-pointer"
-                      >
-                        找相似
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
+          ) : loadingHighlights ? (
+            <p className="text-sm text-[var(--text-dim)]">正在加载高光…</p>
+          ) : highlightsFailed ? (
+            <EmptyGlassState title="高光加载失败" action={<GlassCapsule onClick={() => void refetchHighlights()}>重试</GlassCapsule>} />
+          ) : (
+            <EmptyGlassState title="暂无高光" desc="播放时截取精彩画面，就能在这里回看。" />
+          )}
         </div>
       ) : null}
 
-      {/* Tab 4: 评价、时间点弹幕与文件版本 */}
       {tab === 'files' ? (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div className="space-y-6">
-            <div className="glass-card p-5 space-y-4">
-              <SectionHeader title="可播版本与文件" badge={`${streams.length || detail.files.length} 个`} />
-              <div className="space-y-2.5">
-                {(streams.length > 0
-                  ? streams
-                  : detail.files.map((f) => ({
-                      key: `f${f.id}`,
-                      file_id: f.id,
-                      name: f.path.split('/').pop() || `${detail.number}.mp4`,
-                      size: f.size,
-                      duration: f.duration,
-                      definition: f.definition,
-                      has_subtitle: f.has_external_subtitle,
-                      library: `库 #${f.library_id}`,
-                      content_type: '',
-                      available: !mayNeedExternalPlayer(f.path),
-                      detail: f.mosaic,
-                    }))
-                ).map((st) => {
-                  const needExt = mayNeedExternalPlayer(st.name);
-                  const { label, copyPath } = filmSourceDisplay(
-                    detail.sources?.find((s) => s.id === st.file_id),
-                    detail.files.find((f) => f.id === st.file_id),
-                    authUser?.role === 'admin',
-                  );
-                  const streamAbs = resolveSignedExternalUrl(st);
-                  return (
-                    <div
-                      key={st.key}
-                      className="p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-white truncate" title={label}>{label}</span>
-                        <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">
-                          {formatBytes(st.size)}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
-                        <div className="flex items-center gap-2">
-                          <span>{st.definition || 'HD'}</span>
-                          <span>· {st.library}</span>
-                          {st.has_subtitle ? <span className="text-emerald-400">· 外挂字幕</span> : null}
-                          {needExt ? <span className="text-[var(--gold)]">· 建议 libmpv / 外部播</span> : null}
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          {copyPath && (
-                            <GlassCapsule size="sm" onClick={async () => {
-                              try {
-                                await navigator.clipboard.writeText(copyPath);
-                                pushToast('路径已复制', 'accent');
-                              } catch {
-                                pushToast('请手动选择上方路径复制', 'info');
-                              }
-                            }}>
-                              <Copy className="w-3 h-3" /> 复制路径
-                            </GlassCapsule>
-                          )}
-                          <GlassCapsule
-                            size="sm"
-                            onClick={() => {
-                              void saveStreamChoice(detail.id, st.key);
-                              navigate(`/play/${detail.id}?key=${encodeURIComponent(st.key)}`);
-                            }}
-                          >
-                            <Play className="w-3 h-3" /> 播放此版
-                          </GlassCapsule>
-                          <a
-                            href={buildExternalPlayerUri('mpv', streamAbs)}
-                            className="px-2 py-1 rounded-full bg-white/10 text-white hover:bg-white/20"
-                          >
-                            mpv://
-                          </a>
-                        </div>
-                      </div>
+        <div className="glass-card p-5 space-y-4">
+          <SectionHeader title="可播版本" badge={`${streams.length || detail.files?.length || 0} 个`} />
+          {!streams.length && !detail.files?.length && <EmptyGlassState title="暂无可播版本" />}
+          <div className="space-y-2.5">
+            {(streams.length > 0
+              ? streams
+              : (detail.files ?? []).map((f) => ({
+                  key: `f${f.id}`,
+                  file_id: f.id,
+                  name: f.path.split('/').pop() || `${detail.number}.mp4`,
+                  size: f.size,
+                  duration: f.duration,
+                  definition: f.definition,
+                  has_subtitle: f.has_external_subtitle,
+                  library: `库 #${f.library_id}`,
+                  content_type: '',
+                  available: !mayNeedExternalPlayer(f.path),
+                  detail: f.mosaic,
+                }))
+            ).map((st) => {
+              const needExt = mayNeedExternalPlayer(st.name);
+              const { label, copyPath } = filmSourceDisplay(
+                detail.sources?.find((s) => s.id === st.file_id),
+                detail.files?.find((f) => f.id === st.file_id),
+                authUser?.role === 'admin',
+              );
+              const streamAbs = resolveSignedExternalUrl(st);
+              return (
+                <div
+                  key={st.key}
+                  className="p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-white truncate" title={label}>{label}</span>
+                    <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">
+                      {formatBytes(st.size)}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
+                    <div className="flex items-center gap-2">
+                      <span>{st.definition || 'HD'}</span>
+                      <span>· {st.library}</span>
+                      {st.has_subtitle ? <span className="text-emerald-400">· 外挂字幕</span> : null}
+                      {needExt ? <span className="text-[var(--gold)]">· 建议 libmpv / 外部播</span> : null}
                     </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* 时间点弹幕笔记 */}
-            <div className="glass-card p-5 space-y-3">
-              <SectionHeader title="时间点弹幕笔记" badge={`${annotations.length} 条`} subtitle="点击直接跳到该秒数播放" />
-              {annotations.length === 0 ? (
-                <div className="text-xs text-[var(--text-faint)] py-3">
-                  暂无时间点笔记，可在播放室中随时记录精彩秒数
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {annotations.map((a) => (
-                    <div
-                      key={a.id}
-                      onClick={() => navigate(`/play/${detail.id}?t=${Math.floor(a.time_sec)}`)}
-                      className="p-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-[var(--stroke)] flex items-center justify-between gap-3 cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="px-2 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] text-[11px] font-bold tabular-nums shrink-0">
-                          {formatTime(a.time_sec)}
-                        </span>
-                        <span className="text-xs text-white truncate">{a.text}</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={async (e) => {
-                          e.stopPropagation();
-                          await deleteAnnotation(detail.id, a.id);
-                          await refetchAnns();
+                    <div className="flex items-center gap-1.5">
+                      {copyPath && (
+                        <GlassCapsule size="sm" onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(copyPath);
+                            pushToast('路径已复制', 'accent');
+                          } catch {
+                            pushToast('请手动选择上方路径复制', 'info');
+                          }
+                        }}>
+                          <Copy className="w-3 h-3" /> 复制路径
+                        </GlassCapsule>
+                      )}
+                      <GlassCapsule
+                        size="sm"
+                        onClick={() => {
+                          void saveStreamChoice(detail.id, st.key);
+                          navigate(`/play/${detail.id}?key=${encodeURIComponent(st.key)}`);
                         }}
-                        className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer shrink-0"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                        <Play className="w-3 h-3" /> 播放此版
+                      </GlassCapsule>
+                      <a
+                        href={buildExternalPlayerUri('mpv', streamAbs)}
+                        className="px-2 py-1 rounded-full bg-white/10 text-white hover:bg-white/20"
+                      >
+                        mpv://
+                      </a>
                     </div>
-                  ))}
+                  </div>
                 </div>
-              )}
-            </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {tab === 'reviews' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="glass-card p-5 space-y-3">
+            <SectionHeader title="时间点弹幕笔记" badge={`${annotations.length} 条`} subtitle="点击直接跳到该秒数播放" />
+            {annotations.length === 0 ? (
+              <div className="text-xs text-[var(--text-faint)] py-3">
+                暂无时间点笔记，可在播放室中随时记录精彩秒数
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {annotations.map((a) => (
+                  <div
+                    key={a.id}
+                    onClick={() => navigate(`/play/${detail.id}?t=${Math.floor(a.time_sec)}`)}
+                    className="p-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-[var(--stroke)] flex items-center justify-between gap-3 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="px-2 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] text-[11px] font-bold tabular-nums shrink-0">
+                        {formatTime(a.time_sec)}
+                      </span>
+                      <span className="text-xs text-white truncate">{a.text}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        await deleteAnnotation(detail.id, a.id);
+                        await refetchAnns();
+                      }}
+                      className="p-1 text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="glass-card p-5 space-y-4">
-            <SectionHeader title="观影笔记与评价" badge={`${detail.comments?.length || 0} 条`} />
+            <SectionHeader title="观影评价" badge={`${detail.comments?.length || 0} 条`} />
             <form onSubmit={(e) => void handlePostComment(e)} className="flex gap-2">
               <input
                 value={commentText}
@@ -1368,7 +1388,7 @@ export const DetailPage: React.FC = () => {
                   <Cast className="w-4 h-4 text-[var(--ink)]" /> 临时投屏直链（{detail.number}）
                 </h3>
                 <p className="text-[11px] text-[var(--text-dim)] mt-0.5">
-                  仅读权限临时直链，粘贴到电视 / Infuse / PotPlayer / DLNA 即可播放；可在「我的 → 外观与口令」随时吊销。
+                  仅读权限临时直链，粘贴到电视 / Infuse / PotPlayer / DLNA 即可播放；可在「我的 → 设置 → 投屏」随时吊销。
                 </p>
               </div>
               <button type="button" onClick={() => setCastModal(null)} className="p-1.5 text-[var(--text-dim)] hover:text-white cursor-pointer">
@@ -1675,7 +1695,7 @@ const ItemSubtitleModal: React.FC<{ itemId: number; number: string; onClose: () 
         <div className="px-6 py-4 border-b border-[var(--stroke)] flex items-center justify-between">
           <div>
             <div className="text-xs font-bold text-[var(--ink)]">{number}</div>
-            <h3 className="text-base font-bold text-white">外挂字幕管理与多源搜索</h3>
+            <h3 className="text-base font-bold text-white">外挂字幕</h3>
           </div>
           <div className="flex items-center gap-2">
             <GlassCapsule

@@ -45,10 +45,10 @@ export const AccountSelfServicePanel: React.FC = () => {
   return (
     <section className="glass-card p-6 space-y-5" data-testid="account-self-service-panel">
       <SectionHeader
-        title="我的账号与安全"
+        title="账号安全"
         action={
           <GlassCapsule size="sm" onClick={() => void logoutSession()}>
-            <LogOut className="w-3.5 h-3.5" /> 切换账号 / 退出
+            <LogOut className="w-3.5 h-3.5" /> 退出登录
           </GlassCapsule>
         }
       />

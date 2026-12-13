@@ -12,12 +12,13 @@ import {
   Image as ImageIcon,
   Info,
   MessageSquare,
-  Palette,
   Play,
   Plus,
   Search,
+  Settings,
   Sparkles,
   Trash2,
+  Trophy,
 } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { formatMs, formatTime } from '@/adapters/player';
@@ -70,20 +71,23 @@ const pillars = [
   ['favorites', '收藏', Heart],
   ['collections', '片单', FolderHeart],
   ['footprint', '足迹', History],
-  ['insights', '画像与榜单', BarChart3],
-  ['appearance', '偏好与账号', Palette],
+  ['stats', '统计', BarChart3],
+  ['tier', '天梯榜', Trophy],
+  ['settings', '设置', Settings],
 ] as const;
 
 const favoriteTabs = [
   ['movies', '影片'], ['stills', '剧照'], ['actors', '演员'],
   ['tag', '标签'], ['series', '系列'], ['director', '导演'],
 ] as const;
-const footprintTabs = [['history', '观看记录'], ['watch_later', '稍后再看'], ['assets', '高光与笔记']] as const;
 const assetTabs = [
   ['picks', '高光截帧'], ['annotations', '时间轴批注'], ['shorts', '赞过的刷一刷'], ['comments', '我的影评'],
 ] as const;
-const insightTabs = [['taste', '口味偏好'], ['tier', '天梯榜'], ['stats', '观影统计']] as const;
-const settingsTabs = [['layout', '外观与排版'], ['account', '账号安全'], ['cast', '投屏与版本']] as const;
+const footprintTabs = [
+  ['history', '观看记录'], ['watch_later', '稍后再看'], ...assetTabs,
+] as const;
+const statsTabs = [['report', '观影统计'], ['taste', '口味画像']] as const;
+const settingsTabs = [['layout', '外观'], ['account', '账号'], ['cast', '投屏'], ['about', '关于']] as const;
 
 type Pillar = typeof pillars[number][0];
 type FavoriteTab = typeof favoriteTabs[number][0];
@@ -98,19 +102,20 @@ function selected<K extends string>(options: Options<K>, value: string | null): 
 function readMineRoute(params: URLSearchParams) {
   const tab = params.get('tab');
   const sub = params.get('sub');
+  if (tab === 'assets' || (tab === 'footprint' && sub === 'assets')) {
+    return { tab: 'footprint', sub: selected(assetTabs, params.get('asset')) } as const;
+  }
   const footprint = footprintTabs.find(([key]) => key === tab);
-  const insight = insightTabs.find(([key]) => key === tab);
   if (footprint || tab === 'footprint') {
-    const section = footprint?.[0] ?? selected(footprintTabs, sub);
-    if (section === 'assets') {
-      return { tab: 'footprint', sub: section, asset: selected(assetTabs, params.get('asset')) } as const;
-    }
-    return { tab: 'footprint', sub: section } as const;
+    return { tab: 'footprint', sub: footprint?.[0] ?? selected(footprintTabs, sub) } as const;
   }
-  if (insight || tab === 'insights') {
-    return { tab: 'insights', sub: insight?.[0] ?? selected(insightTabs, sub) } as const;
+  if (tab === 'tier' || (tab === 'insights' && sub === 'tier')) return { tab: 'tier' } as const;
+  if (tab === 'insights') {
+    return { tab: 'stats', sub: sub === 'stats' || sub === 'report' ? 'report' : 'taste' } as const;
   }
-  if (tab === 'appearance') return { tab, sub: selected(settingsTabs, sub) } as const;
+  if (tab === 'taste') return { tab: 'stats', sub: 'taste' } as const;
+  if (tab === 'stats') return { tab, sub: selected(statsTabs, sub) } as const;
+  if (tab === 'appearance' || tab === 'settings') return { tab: 'settings', sub: selected(settingsTabs, sub) } as const;
   if (tab === 'collections') return { tab } as const;
   return { tab: 'favorites', sub: selected(favoriteTabs, sub) } as const;
 }
@@ -197,13 +202,12 @@ export const MinePage: React.FC = () => {
     bar.scrollLeft = active.offsetLeft - (bar.clientWidth - active.offsetWidth) / 2;
   }, [route.tab]);
 
-  const go = (tab: Pillar, sub?: string, asset?: AssetTab) => {
+  const go = (tab: Pillar, sub?: string) => {
     const next = new URLSearchParams(params);
     next.set('tab', tab);
     if (sub) next.set('sub', sub);
     else next.delete('sub');
-    if (asset) next.set('asset', asset);
-    else next.delete('asset');
+    next.delete('asset');
     if (next.toString() !== params.toString()) setParams(next);
   };
 
@@ -218,7 +222,7 @@ export const MinePage: React.FC = () => {
     { label: '收藏', value: favoriteCount, jump: () => go('favorites') },
     { label: '稍后再看', value: watchLater.data?.length, jump: () => go('footprint', 'watch_later') },
     { label: '已看', value: stats?.history ?? history.data?.length, jump: () => go('footprint', 'history') },
-    { label: '累计', value: hours != null ? `${Number(hours.toFixed(1))}h` : undefined, jump: () => go('insights', 'stats') },
+    { label: '累计', value: hours != null ? `${Number(hours.toFixed(1))}h` : undefined, jump: () => go('stats', 'report') },
   ];
 
   return (
@@ -232,8 +236,8 @@ export const MinePage: React.FC = () => {
           {Array.from(name.trim())[0]?.toUpperCase()}
         </span>
         <h1 className="truncate text-lg font-bold tracking-tight" title={name}>{name}</h1>
-        <GlassCapsule size="sm" className="sm:row-span-2" onClick={() => go('appearance')}>
-          <Palette className="size-3.5" /> 偏好与账号
+        <GlassCapsule size="sm" className="sm:row-span-2" onClick={() => go('settings')}>
+          <Settings className="size-3.5" /> 设置
         </GlassCapsule>
         <div className="col-span-full sm:col-span-1 sm:col-start-2 flex flex-wrap gap-2">
           {metrics.map(({ label, value, jump }) => (
@@ -276,17 +280,14 @@ export const MinePage: React.FC = () => {
           {route.sub === 'watch_later' && (queryNotice(watchLater) ?? (
             <PosterGrid items={watchLater.data ?? []} title="还没有待看影片" desc="在影片详情点「稍后再看」，就能放进这里。" />
           ))}
-          {route.sub === 'assets' && (
-            <Assets active={route.asset} onChange={(asset) => go('footprint', 'assets', asset)} />
-          )}
+          {route.sub !== 'history' && route.sub !== 'watch_later' && <Assets active={route.sub} />}
         </>
       )}
-      {route.tab === 'insights' && (
+      {route.tab === 'stats' && (
         <>
-          <SubPills label="画像与榜单" options={insightTabs} active={route.sub} onChange={(sub) => go('insights', sub)} />
+          <SubPills label="统计" options={statsTabs} active={route.sub} onChange={(sub) => go('stats', sub)} />
           {route.sub === 'taste' && <Taste />}
-          {route.sub === 'tier' && <TierListView />}
-          {route.sub === 'stats' && (
+          {route.sub === 'report' && (
             <>
               <div className="flex flex-wrap gap-x-5 gap-y-2 text-sm text-[var(--text-dim)] tabular-nums">
                 <span>片库 {stats?.library_items ?? '—'} 部</span>
@@ -298,12 +299,14 @@ export const MinePage: React.FC = () => {
           )}
         </>
       )}
-      {route.tab === 'appearance' && (
+      {route.tab === 'tier' && <TierListView />}
+      {route.tab === 'settings' && (
         <>
-          <SubPills label="偏好与账号" options={settingsTabs} active={route.sub} onChange={(sub) => go('appearance', sub)} />
+          <SubPills label="设置" options={settingsTabs} active={route.sub} onChange={(sub) => go('settings', sub)} />
           {route.sub === 'layout' && <AppearancePrefsPanel />}
           {route.sub === 'account' && <AccountSelfServicePanel />}
-          {route.sub === 'cast' && <CastAndVersion />}
+          {route.sub === 'cast' && <CastLinks />}
+          {route.sub === 'about' && <AboutVersion />}
         </>
       )}
     </div>
@@ -981,7 +984,7 @@ function Collections() {
   );
 }
 
-function Assets({ active, onChange }: { active: AssetTab; onChange: (tab: AssetTab) => void }) {
+function Assets({ active }: { active: AssetTab }) {
   const navigate = useNavigate();
   const { pushToast } = useApp();
   const [likedShorts, setLikedShorts] = useState<LikedShortRecord[]>(() => {
@@ -993,23 +996,17 @@ function Assets({ active, onChange }: { active: AssetTab; onChange: (tab: AssetT
     }
   });
 
-  const picks = useQuery({ queryKey: ['highlight-picks'], queryFn: fetchHighlightPicks });
+  const picks = useQuery({ queryKey: ['highlight-picks'], queryFn: fetchHighlightPicks, enabled: active === 'picks' });
   const annotations = useQuery({
     queryKey: ['v1-my-anns'],
     queryFn: fetchAllAnnotations,
-    enabled: !transport.isDemoMode(),
+    enabled: active === 'annotations' && !transport.isDemoMode(),
   });
   const comments = useQuery({
     queryKey: ['v1-my-comments'],
     queryFn: fetchMyComments,
-    enabled: !transport.isDemoMode(),
+    enabled: active === 'comments' && !transport.isDemoMode(),
   });
-  const counts = {
-    picks: picks.data?.length,
-    annotations: annotations.data?.length,
-    shorts: likedShorts.length,
-    comments: comments.data?.length,
-  };
 
   const unlike = (id: number) => {
     const next = likedShorts.filter((x) => x.meta_id !== id);
@@ -1024,8 +1021,6 @@ function Assets({ active, onChange }: { active: AssetTab; onChange: (tab: AssetT
 
   return (
     <section className="space-y-4 border-t border-[var(--stroke)] pt-4">
-      <SubPills label="高光与笔记" options={assetTabs} active={active} onChange={onChange} counts={counts} />
-
       {active === 'picks' && (queryNotice(picks) ?? (picks.data?.length ? (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
           {picks.data.map((h, i) => {
@@ -1282,13 +1277,48 @@ function Taste() {
   );
 }
 
-function CastAndVersion() {
+function CastLinks() {
   const { pushToast } = useApp();
   const cast = useQuery({
     queryKey: ['v1-cast-tokens'],
     queryFn: fetchCastTokens,
     enabled: !transport.isDemoMode(),
   });
+
+  return (
+    <section className="glass-card p-5">
+      <SectionHeader title="投屏临时口令" badge={cast.data?.length.toString()} />
+      {queryNotice(cast) ?? (cast.data?.length ? (
+        <div className="space-y-2">
+          {cast.data.map((ct, idx) => (
+            <div key={String(ct.token || idx)} className="px-4 py-3 rounded-xl border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-mono">
+                <Cast className="size-3.5 inline mr-1.5 text-[var(--ink)]" />
+                {String(ct.token || '').slice(0, 12)}… · {String(ct.expires_at || '').slice(0, 16).replace('T', ' ')} 到期
+              </span>
+              <GlassCapsule
+                size="sm"
+                onClick={async () => {
+                  try {
+                    await revokeCastToken(String(ct.token));
+                    pushToast('已吊销该投屏口令', 'accent');
+                    await cast.refetch();
+                  } catch {
+                    pushToast('吊销失败，请检查连接后重试', 'danger');
+                  }
+                }}
+              >
+                吊销
+              </GlassCapsule>
+            </div>
+          ))}
+        </div>
+      ) : <p className="text-xs text-[var(--text-dim)]">暂无有效口令</p>)}
+    </section>
+  );
+}
+
+function AboutVersion() {
   const update = useQuery({
     queryKey: ['v1-update-manifest'],
     queryFn: fetchUpdateManifest,
@@ -1298,62 +1328,30 @@ function CastAndVersion() {
   const client = update.data?.client as Record<string, unknown> | undefined;
 
   return (
-    <div className="space-y-5">
-      <section className="glass-card p-5">
-        <SectionHeader title="投屏临时口令" badge={cast.data?.length.toString()} />
-        {queryNotice(cast) ?? (cast.data?.length ? (
-          <div className="space-y-2">
-            {cast.data.map((ct, idx) => (
-              <div key={String(ct.token || idx)} className="px-4 py-3 rounded-xl border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-mono">
-                  <Cast className="size-3.5 inline mr-1.5 text-[var(--ink)]" />
-                  {String(ct.token || '').slice(0, 12)}… · {String(ct.expires_at || '').slice(0, 16).replace('T', ' ')} 到期
-                </span>
-                <GlassCapsule
-                  size="sm"
-                  onClick={async () => {
-                    try {
-                      await revokeCastToken(String(ct.token));
-                      pushToast('已吊销该投屏口令', 'accent');
-                      await cast.refetch();
-                    } catch {
-                      pushToast('吊销失败，请检查连接后重试', 'danger');
-                    }
-                  }}
-                >
-                  吊销
-                </GlassCapsule>
-              </div>
-            ))}
-          </div>
-        ) : <p className="text-xs text-[var(--text-dim)]">暂无有效口令</p>)}
-      </section>
-
-      <section className="glass-card p-5">
-        <SectionHeader
-          title="关于 AVera"
-          action={
-            <GlassCapsule size="sm" disabled={update.isFetching} onClick={() => void update.refetch()}>
-              <Info className="size-3.5" /> {update.isFetching ? '检查中…' : '检查版本'}
-            </GlassCapsule>
-          }
-        />
-        {update.isError && <p role="alert" className="mb-3 text-xs text-[var(--danger)]">检查失败，请稍后重试。</p>}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-          <div className="p-3.5 rounded-xl border border-[var(--stroke)]">
-            <div className="text-[var(--text-dim)]">服务端版本</div>
-            <div className="text-sm font-bold mt-1 font-mono">{server?.version ? `v${String(server.version)}` : '—'}</div>
-          </div>
-          <div className="p-3.5 rounded-xl border border-[var(--stroke)]">
-            <div className="text-[var(--text-dim)]">桌面与 Web 版本</div>
-            <div className="text-sm font-bold text-[var(--ink)] mt-1 font-mono">{client?.version ? `v${String(client.version)}` : '—'}</div>
-          </div>
-          <div className="p-3.5 rounded-xl border border-[var(--stroke)]">
-            <div className="text-[var(--text-dim)]">更新说明</div>
-            <div className="mt-1">{String(client?.notes || '通过 Docker 镜像或 GitHub Releases 升级')}</div>
-          </div>
+    <section className="glass-card p-5">
+      <SectionHeader
+        title="关于 AVera"
+        action={
+          <GlassCapsule size="sm" disabled={update.isFetching} onClick={() => void update.refetch()}>
+            <Info className="size-3.5" /> {update.isFetching ? '检查中…' : '检查版本'}
+          </GlassCapsule>
+        }
+      />
+      {update.isError && <p role="alert" className="mb-3 text-xs text-[var(--danger)]">检查失败，请稍后重试。</p>}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+        <div className="p-3.5 rounded-xl border border-[var(--stroke)]">
+          <div className="text-[var(--text-dim)]">服务端版本</div>
+          <div className="text-sm font-bold mt-1 font-mono">{server?.version ? `v${String(server.version)}` : '—'}</div>
         </div>
-      </section>
-    </div>
+        <div className="p-3.5 rounded-xl border border-[var(--stroke)]">
+          <div className="text-[var(--text-dim)]">桌面与 Web 版本</div>
+          <div className="text-sm font-bold text-[var(--ink)] mt-1 font-mono">{client?.version ? `v${String(client.version)}` : '—'}</div>
+        </div>
+        <div className="p-3.5 rounded-xl border border-[var(--stroke)]">
+          <div className="text-[var(--text-dim)]">更新说明</div>
+          <div className="mt-1">{String(client?.notes || '通过 Docker 镜像或 GitHub Releases 升级')}</div>
+        </div>
+      </div>
+    </section>
   );
 }

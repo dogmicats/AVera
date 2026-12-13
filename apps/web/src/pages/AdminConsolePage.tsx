@@ -11,6 +11,7 @@ import {
   Cpu,
   Eye,
   EyeOff,
+  FolderOpen,
   HardDrive,
   Inbox,
   PauseCircle,
@@ -39,8 +40,6 @@ import {
   fetchV1LlmConfig,
   fetchV1LlmModels,
   fetchV1LlmUsage,
-  fixTriageItem,
-  markTriageNonStandard,
   mergeCaretakerActors,
   resetV1LlmBreaker,
   runCaretakerJob,
@@ -56,11 +55,9 @@ import {
 import {
   addSearchAlias,
   fetchSearchAliases,
-  fetchSubtitleHealth,
   fetchVisionEngineStatus,
   startChaptersBackfill,
   toggleVisionEngine,
-  triggerAutoSubtitle,
   triggerVisionBackfill,
 } from '@/api/client';
 import { useApp } from '@/state/appStore';
@@ -77,21 +74,23 @@ import { ScraperCenterPanel } from '@/components/admin/ScraperCenterPanel';
 import { SubtitleWorkbenchPanel } from '@/components/admin/SubtitleWorkbenchPanel';
 import { UsersAndSessionsPanel } from '@/components/admin/UsersAndSessionsPanel';
 
-type AdminTab = 'overview' | 'library' | 'scraper' | 'ai' | 'system';
+type AdminTab = 'overview' | 'sources' | 'cleanup' | 'scraper' | 'ai' | 'subtitles' | 'system';
 
 const TAB_ALIASES: Record<string, AdminTab> = {
   overview: 'overview',
   caretaker: 'overview',
   migration: 'system',
-  library: 'library',
-  libraries: 'library',
-  quality: 'library',
+  sources: 'sources',
+  library: 'sources',
+  libraries: 'sources',
+  cleanup: 'cleanup',
+  quality: 'cleanup',
   scraper: 'scraper',
   triage: 'scraper',
   ingest: 'scraper',
   ai: 'ai',
   llm: 'ai',
-  subtitles: 'ai',
+  subtitles: 'subtitles',
   system: 'system',
   users: 'system',
   plugins: 'system',
@@ -99,11 +98,13 @@ const TAB_ALIASES: Record<string, AdminTab> = {
 };
 
 const WORKBENCH_TABS: Array<{ key: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { key: 'overview', label: '总览与待办', icon: Activity },
-  { key: 'library', label: '片库与清理', icon: HardDrive },
-  { key: 'scraper', label: '刮削与入库', icon: Sparkles },
-  { key: 'ai', label: 'AI 与字幕', icon: Cpu },
-  { key: 'system', label: '系统与安全', icon: ShieldCheck },
+  { key: 'overview', label: '总览', icon: Activity },
+  { key: 'sources', label: '片源', icon: FolderOpen },
+  { key: 'cleanup', label: '洗版清理', icon: HardDrive },
+  { key: 'scraper', label: '刮削', icon: Sparkles },
+  { key: 'ai', label: 'AI 模型', icon: Cpu },
+  { key: 'subtitles', label: '字幕', icon: Subtitles },
+  { key: 'system', label: '系统', icon: ShieldCheck },
 ];
 
 export const AdminConsolePage: React.FC = () => {
@@ -111,18 +112,11 @@ export const AdminConsolePage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const { capabilities, openConnectModal } = useApp();
 
-  const resolveTab = (raw: string | null): AdminTab => (raw && TAB_ALIASES[raw]) || 'overview';
-  const [tab, setTab] = useState<AdminTab>(() => resolveTab(searchParams.get('tab')));
+  const tab = TAB_ALIASES[searchParams.get('tab') ?? ''] ?? 'overview';
   const [migrationDrawerOpen, setMigrationDrawerOpen] = useState(false);
 
-  useEffect(() => {
-    const next = resolveTab(searchParams.get('tab'));
-    if (next !== tab) setTab(next);
-  }, [searchParams, tab]);
-
-  const switchTab = (next: AdminTab) => {
-    setTab(next);
-    setSearchParams({ tab: next });
+  const switchTab = (next: AdminTab, sub?: string) => {
+    setSearchParams(sub ? { tab: next, sub } : { tab: next });
   };
 
   if (capabilities && capabilities.role !== 'admin') {
@@ -164,7 +158,6 @@ export const AdminConsolePage: React.FC = () => {
         </div>
       </div>
 
-      {/* 4 大心智主分区（彻底告别 9 个底层子系统大杂烩） */}
       <div className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-full glass-bar edge-light-subtle edge-light w-fit">
         {WORKBENCH_TABS.map(({ key, label, icon: Icon }) => (
           <GlassCapsule key={key} size="sm" active={tab === key} onClick={() => switchTab(key)}>
@@ -175,16 +168,18 @@ export const AdminConsolePage: React.FC = () => {
 
       {tab === 'overview' ? (
         <OverviewTab
-          onGoLibrary={() => switchTab('library')}
-          onGoScraper={() => switchTab('scraper')}
+          onGoLibrary={() => switchTab('sources')}
+          onGoCleanup={() => switchTab('cleanup')}
+          onGoScraper={() => switchTab('scraper', 'triage')}
           onOpenMigration={() => setMigrationDrawerOpen(true)}
         />
       ) : null}
-      {tab === 'library' ? (
-        <LibraryAndCleanupTab onOpenMigration={() => setMigrationDrawerOpen(true)} />
+      {tab === 'sources' || tab === 'cleanup' ? (
+        <LibraryAndCleanupTab mode={tab} onOpenMigration={() => setMigrationDrawerOpen(true)} />
       ) : null}
       {tab === 'scraper' ? <ScraperWorkbenchTab /> : null}
-      {tab === 'ai' ? <AiAndSubtitlesTab /> : null}
+      {tab === 'ai' ? <AiModelsTab /> : null}
+      {tab === 'subtitles' ? <SubtitleWorkbenchPanel /> : null}
       {tab === 'system' ? <SystemAndSecurityTab /> : null}
 
       {/* 无痛数据搬家向导弹窗（外层固定玻璃光边，内层独立滚动，杜绝滚动时边框横切内容） */}
@@ -210,7 +205,7 @@ export const AdminConsolePage: React.FC = () => {
               <MigrationWizardPanel
                 onGoLibrary={() => {
                   setMigrationDrawerOpen(false);
-                  switchTab('library');
+                  switchTab('sources');
                 }}
               />
             </div>
@@ -222,23 +217,32 @@ export const AdminConsolePage: React.FC = () => {
 };
 
 /* =========================================================================
- * Tab 3: 刮削与入库（独立一级主标签页 · 默认透明流水 + 完整专业控制力）
+ * 刮削中心
  * ========================================================================= */
 const ScraperWorkbenchTab: React.FC = () => {
   const { data: libs = [] } = useQuery({ queryKey: ['v1-libs'], queryFn: fetchV1Libraries });
-  const { data: inbox, refetch: refetchInbox } = useQuery({
+  const { data: inbox, refetch: refetchInbox, isLoading, isError } = useQuery({
     queryKey: ['v1-triage-inbox'],
     queryFn: () => fetchTriageInbox('open'),
   });
   const inboxItems = Array.isArray(inbox?.items) ? inbox.items : [];
-  return <ScraperCenterPanel libs={libs} inboxItems={inboxItems} refetchInbox={refetchInbox} />;
+  return (
+    <ScraperCenterPanel
+      libs={libs}
+      inboxItems={inboxItems}
+      refetchInbox={refetchInbox}
+      inboxLoading={isLoading}
+      inboxFailed={isError}
+    />
+  );
 };
 
 /* =========================================================================
- * Tab 1: 总览与待办（一眼看健康 + 有待办才出现行动卡 + 简洁后台自治开关）
+ * 总览
  * ========================================================================= */
-const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoScraper: () => void; onOpenMigration: () => void }> = ({
+const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoCleanup: () => void; onGoScraper: () => void; onOpenMigration: () => void }> = ({
   onGoLibrary,
+  onGoCleanup,
   onGoScraper,
   onOpenMigration,
 }) => {
@@ -246,10 +250,9 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoScraper: () => void; 
   const { pushToast } = useApp();
   const [runningJob, setRunningJob] = useState('');
   const [diagModal, setDiagModal] = useState<{ title: string; json: string } | null>(null);
-  const [fixDrafts, setFixDrafts] = useState<Record<number, string>>({});
 
   const { data: digest, refetch, isLoading } = useQuery({ queryKey: ['v1-caretaker-digest'], queryFn: fetchCaretakerDigest });
-  const { data: inbox, refetch: refetchInbox } = useQuery({ queryKey: ['v1-triage-inbox'], queryFn: () => fetchTriageInbox('open') });
+  const { data: inbox } = useQuery({ queryKey: ['v1-triage-inbox'], queryFn: () => fetchTriageInbox('open') });
   const { data: redundant } = useQuery({ queryKey: ['v1-quality-red'], queryFn: () => fetchQualityRedundant(false) });
   const { data: libs = [] } = useQuery({ queryKey: ['v1-libs'], queryFn: fetchV1Libraries });
 
@@ -324,7 +327,7 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoScraper: () => void; 
               系统已自动比对清晰度、破解与中字，移入同卷回收站后随时可还原。
             </div>
           </div>
-          <PrimaryCta size="sm" onClick={onGoLibrary}>
+          <PrimaryCta size="sm" onClick={onGoCleanup}>
             前往洗版对比 <ArrowRight className="w-3.5 h-3.5" />
           </PrimaryCta>
         </div>
@@ -437,15 +440,14 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoScraper: () => void; 
 };
 
 /* =========================================================================
- * Tab 2: AI 与字幕（大白话能力卡片 + 预算总览，模型配置与别名收进弹窗/折叠）
+ * AI 模型
  * ========================================================================= */
-const AiAndSubtitlesTab: React.FC = () => {
+const AiModelsTab: React.FC = () => {
   const { pushToast } = useApp();
   const { data: cfgResp, refetch: refetchCfg } = useQuery({ queryKey: ['v1-llm-cfg'], queryFn: fetchV1LlmConfig });
   const { data: usage, refetch: refetchUsage } = useQuery({ queryKey: ['v1-llm-usage'], queryFn: fetchV1LlmUsage });
   const { data: profiles = [], refetch: refetchProfiles } = useQuery({ queryKey: ['v1-llm-profiles'], queryFn: fetchLlmProfiles });
   const { data: transPlan, refetch: refetchTrans } = useQuery({ queryKey: ['v1-trans-plan'], queryFn: fetchTranslatePlan });
-  const { data: subHealth } = useQuery({ queryKey: ['sub-health'], queryFn: fetchSubtitleHealth });
   const { data: vision, refetch: refetchVision } = useQuery({ queryKey: ['vision-engine'], queryFn: fetchVisionEngineStatus });
   const { data: aliases = [], refetch: refetchAliases } = useQuery({ queryKey: ['search-aliases'], queryFn: fetchSearchAliases });
 
@@ -684,7 +686,7 @@ const AiAndSubtitlesTab: React.FC = () => {
             {paused ? '已暂停' : '运行中'}
           </GlassCapsule>
           <PrimaryCta size="sm" onClick={() => setConfigOpen((v) => !v)}>
-            {configOpen ? '收起模型设置' : '配置 / 切换模型'}
+            {configOpen ? '收起模型设置' : '模型设置'}
           </PrimaryCta>
         </div>
       </div>
@@ -1163,9 +1165,6 @@ const AiAndSubtitlesTab: React.FC = () => {
         />
       )}
 
-      {/* 全库字幕管理工作台（缺字幕清单 / 批量寻字队列与任务 / 已存台账 / 字幕源与验证码） */}
-      <SubtitleWorkbenchPanel />
-
       {/* 剧情拆解、中文补译与剧照视觉理解卡片 */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="glass-card p-5 flex flex-col justify-between gap-4">
@@ -1239,7 +1238,7 @@ const AiAndSubtitlesTab: React.FC = () => {
 };
 
 /* =========================================================================
- * Tab 3: 系统与安全（插件扩展 + 会话与令牌 + 备份空间 + 折叠专家项）
+ * 系统
  * ========================================================================= */
 const SystemAndSecurityTab: React.FC = () => {
   const { pushToast } = useApp();

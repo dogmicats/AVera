@@ -22,7 +22,6 @@ import {
 } from 'lucide-react';
 import { formatBytes } from '@/adapters/player';
 import {
-  batchTriageAction,
   buildQualityExportUrl,
   createAffixRule,
   createPathMapping,
@@ -30,8 +29,6 @@ import {
   deletePathMapping,
   executeOrganizer,
   fetchAffixRules,
-  fetchIngestPipelineConfig,
-  fetchIngestPipelineStatus,
   fetchLanDiscoveryConfig,
   fetchOrganizerLedger,
   fetchPathMappings,
@@ -39,17 +36,12 @@ import {
   fetchQualityRedundant,
   fetchRecycleBin,
   fetchScraperSourcesHealth,
-  fetchTriageClusters,
-  fetchTriageInbox,
   fetchV1Libraries,
-  fixTriageItem,
-  markTriageNonStandard,
   previewOrganizer,
   purgeRecycleBinV1,
   recycleRedundantBatch,
   recycleRedundantSource,
   resetScraperSource,
-  resolveTriageCluster,
   restoreRecycledFile,
   rollbackOrganizerBatch,
   runManualScrape,
@@ -57,10 +49,8 @@ import {
   saveProxies,
   speedTestScraperMirrors,
   testProxyChannel,
-  updateIngestPipelineConfig,
   updateLanDiscoveryConfig,
-  type IngestPipelineConfig,
-  type TriageInboxItem,
+  type AveraLibrary,
 } from '@/api/averaV1';
 import { CategorySourceConfigPanel } from '@/components/admin/CategorySourceConfigPanel';
 import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
@@ -101,23 +91,33 @@ export const AdvancedFold: React.FC<{
   );
 };
 
-/* =========================================================================
- * 自动入库与刮削状态工作卡（放在「片库与清理」主视线内：一眼看进度，点开即用）
- * ========================================================================= */
-export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = ({ onOpenMigration }) => {
+export const LibraryAndCleanupTab: React.FC<{
+  mode?: 'all' | 'sources' | 'cleanup';
+  onOpenMigration?: () => void;
+}> = ({ mode = 'all', onOpenMigration }) => {
+  const { data: libs = [], refetch: refetchLibs } = useQuery({ queryKey: ['v1-libs'], queryFn: fetchV1Libraries });
+
+  return (
+    <div className="space-y-6">
+      {mode !== 'cleanup' && (
+        <CategorySourceConfigPanel libs={libs} refetchLibs={refetchLibs} onOpenMigration={onOpenMigration} />
+      )}
+      {mode !== 'sources' && <CleanupSections libs={libs} />}
+    </div>
+  );
+};
+
+const CleanupSections: React.FC<{ libs: AveraLibrary[] }> = ({ libs }) => {
   const { pushToast } = useApp();
   const [showProtected, setShowProtected] = useState(false);
-  const { data: libs = [], refetch: refetchLibs } = useQuery({ queryKey: ['v1-libs'], queryFn: fetchV1Libraries });
   const { data: redundant, refetch: refetchRed } = useQuery({
     queryKey: ['v1-quality-red', showProtected],
     queryFn: () => fetchQualityRedundant(showProtected),
   });
   const { data: bin, refetch: refetchBin } = useQuery({ queryKey: ['v1-recycle-bin'], queryFn: fetchRecycleBin });
   const { data: ledger = [], refetch: refetchLedger } = useQuery({ queryKey: ['v1-org-ledger'], queryFn: fetchOrganizerLedger });
-  const { data: pipelineCfg, refetch: refetchPipeline } = useQuery({ queryKey: ['v1-ingest-pipeline-cfg'], queryFn: fetchIngestPipelineConfig });
   const { data: mappings = [], refetch: refetchMap } = useQuery({ queryKey: ['v1-path-maps'], queryFn: fetchPathMappings });
   const { data: affixes = [], refetch: refetchAffix } = useQuery({ queryKey: ['v1-affixes'], queryFn: fetchAffixRules });
-  const { data: inbox, refetch: refetchInbox } = useQuery({ queryKey: ['v1-triage-inbox'], queryFn: () => fetchTriageInbox('open') });
 
   // 洗版批量筛选、分页与多选状态
   const [washTab, setWashTab] = useState<'all' | 'duplicate_same_tier' | 'quality_upgrade' | 'local_writable' | 'cloud_ro'>('all');
@@ -144,7 +144,6 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
   const [mapDst, setMapDst] = useState('');
   const [mapSmb, setMapSmb] = useState('');
   const [newAffix, setNewAffix] = useState('');
-  const [fixDrafts, setFixDrafts] = useState<Record<number, string>>({});
 
   useEffect(() => {
     if (!orgLib && libs.length > 0) setOrgLib(libs[0].library_key);
@@ -152,7 +151,6 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
 
   const groups = useMemo(() => (Array.isArray(redundant?.groups) ? redundant.groups : []), [redundant]);
   const binItems = Array.isArray(bin?.items) ? bin.items : [];
-  const inboxItems = Array.isArray(inbox?.items) ? inbox.items : [];
 
   const washLibOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -247,14 +245,7 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
   };
 
   return (
-    <div className="space-y-6">
-      {/* 1. 按大类归口添加文件夹 */}
-      <CategorySourceConfigPanel
-        libs={libs}
-        refetchLibs={refetchLibs}
-        onOpenMigration={onOpenMigration}
-      />
-
+    <>
       {/* 2. 智能洗版与同卷安全回收站（分组筛选 + 批量多选 + 导出清单） */}
       <section className="glass-card p-6 space-y-4">
         <SectionHeader
@@ -291,7 +282,7 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
             <div className="flex items-center gap-2 text-emerald-200">
               <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
               <span>
-                已由备份归档插件自动豁免 <strong className="tabular-nums">{redundant?.plugin_protected_count}</strong> 组本地+网盘双备份或归档影片（可在「系统与安全 → 插件生态」调整规则）
+                已由备份归档插件自动豁免 <strong className="tabular-nums">{redundant?.plugin_protected_count}</strong> 组本地+网盘双备份或归档影片（可在「系统 → 插件生态」调整规则）
               </span>
             </div>
             <GlassCapsule size="sm" active={showProtected} onClick={() => setShowProtected((v) => !v)}>
@@ -771,7 +762,7 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
         ) : null}
       </AdvancedFold>
 
-      {/* 4. 剧照与缓存无损瘦身（空间清理归口在「片库与清理」） */}
+      {/* 4. 剧照与缓存无损瘦身 */}
       <MediaSlimmerCard />
 
       {/* 5. 底部折叠专家区：桌面端共享盘直通映射 */}
@@ -838,12 +829,12 @@ export const LibraryAndCleanupTab: React.FC<{ onOpenMigration?: () => void }> = 
           </div>
         </div>
       </AdvancedFold>
-    </div>
+    </>
   );
 };
 
 /* =========================================================================
- * 系统高级折叠组件（四通道代理 + 刮削源健康测试），被「系统与安全」页签按需折叠调用
+ * 系统高级折叠组件（四通道代理 + 刮削源健康测试），被「系统」页签按需折叠调用
  * ========================================================================= */
 export const NetworkAndScraperAdvanced: React.FC = () => {
   const { pushToast } = useApp();
