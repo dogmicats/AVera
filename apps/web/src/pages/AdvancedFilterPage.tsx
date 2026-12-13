@@ -1,286 +1,588 @@
-import React, { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { RotateCcw, Search, SlidersHorizontal, Sparkles, Users, X } from 'lucide-react';
-import { fetchActors, fetchBrowse, fetchCastFind, fetchClientConfig } from '@/api/client';
-import { fetchTopFacetSuggestions } from '@/api/averaV1';
+import React, { useEffect, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { BookmarkPlus, RotateCcw, Search, SlidersHorizontal, Sparkles, Users, X } from 'lucide-react';
+import { transport, TransportError } from '@/adapters/transport';
+import { fetchActors, fetchBrowse, fetchClientConfig, type BrowseQueryParams } from '@/api/client';
+import { createSmartGroupV1, fetchTopFacetSuggestions } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
-import { AmbientBackdrop, EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
+import {
+  AmbientBackdrop, EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader, SkeletonBlock,
+} from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
-import type { ActorItem } from '@/types/amane';
+import type { ActorItem, MediaItem } from '@/types/amane';
 
+const pageSize = 48;
 const MARKS = ['中字', '无码', '破解', '流出'];
+const STATES = { unwatched: '未看', watched: '已看', fav: '收藏' };
+const SORTS = { recent: '最新入库', release: '发行日期', score: '评分最高', duration: '片长', random: '随机' };
+const AGES = [
+  { label: '18-22', min: 18, max: 22 },
+  { label: '23-27', min: 23, max: 27 },
+  { label: '28-35', min: 28, max: 35 },
+  { label: '35+', min: 35, max: undefined },
+];
+const SOURCES = { studio: '厂牌', series: '系列', director: '导演', directorExclude: '排除导演' };
+const INPUT = 'min-w-0 w-full rounded-xl border border-[var(--stroke)] bg-[var(--bg-raised)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-dim)] focus:border-[var(--ink)] focus:outline-none';
+const ROW = 'flex flex-wrap items-center gap-1.5';
+const SWITCH = 'relative h-5 w-9 shrink-0 cursor-pointer appearance-none rounded-full bg-[var(--stroke-hi)] transition-colors checked:bg-[var(--ink)] disabled:cursor-default disabled:opacity-50 after:absolute after:left-0.5 after:top-0.5 after:size-4 after:rounded-full after:bg-[var(--text-primary)] after:transition-transform checked:after:translate-x-4 checked:after:bg-[var(--on-accent)]';
+const STRIP = 'no-scrollbar flex items-center gap-2 overflow-x-auto py-1 whitespace-nowrap [&>button]:shrink-0';
+const GRID = 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4';
+
+const initialFilters = {
+  q: '', actors: [] as ActorItem[], sort: 'recent', contentType: '',
+  state: '' as '' | keyof typeof STATES, marks: [] as string[], minRating: 0,
+  femaleN: [] as number[], maleN: [] as number[], femaleMin: 0, maleMin: 0,
+  age: '', tagNames: [] as string[], yearFrom: '', yearTo: '',
+  studio: '', series: '', director: '', directorExclude: '', libraryIds: [] as number[],
+};
+type Filters = typeof initialFilters;
+const RECIPES: { name: string; filters: Partial<Filters> }[] = [
+  { name: '高分未看中字', filters: { state: 'unwatched', marks: ['中字'], minRating: 4 } },
+  { name: '单女精品', filters: { femaleN: [1], marks: ['中字'] } },
+  { name: '近两年新作', filters: { yearFrom: '2025', yearTo: '' } },
+  { name: '破解 / 无码', filters: { marks: ['破解'] } },
+  { name: '双女 / 多人共演', filters: { femaleN: [2, 3] } },
+];
+
+function toggle<T>(list: T[], value: T) {
+  return list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
+}
+
+function useDebounced(value: string) {
+  const [ready, setReady] = useState(value);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setReady(value), 250);
+    return () => window.clearTimeout(timer);
+  }, [value]);
+  return ready;
+}
+
+function browseParams(f: Filters): BrowseQueryParams {
+  const age = AGES.find((a) => a.label === f.age);
+  return {
+    q: f.q.trim(), actorIds: f.actors.map((a) => a.id), contentType: f.contentType,
+    state: f.state, marks: f.marks, minRating: f.minRating, libraryIds: f.libraryIds,
+    femaleN: f.femaleN, femaleMin: f.femaleMin || undefined,
+    maleN: f.maleN, maleMin: f.maleMin || undefined,
+    castAgeMin: age?.min, castAgeMax: age?.max, tagNames: f.tagNames,
+    yearFrom: f.yearFrom || undefined, yearTo: f.yearTo || undefined,
+    studio: f.studio.trim(), series: f.series.trim(), director: f.director.trim(),
+    sort: f.sort === 'duration' ? 'runtime' : f.sort, order: 'desc',
+  };
+}
+
+// Only collect IDs/keys, never cache an entire library of poster cards. Random
+// order isn't stable between offset requests, so enumerate membership by date.
+async function collectMatches<T>(params: BrowseQueryParams, pick: (item: MediaItem) => T, signal?: AbortSignal) {
+  const values = new Set<T>();
+  let offset = 0;
+  do {
+    signal?.throwIfAborted();
+    const { items, total } = await fetchBrowse({ ...params, sort: 'recent', limit: 200, offset });
+    items.forEach((item) => values.add(pick(item)));
+    offset += items.length;
+    if (offset >= total) break;
+    if (!items.length) throw new Error('Incomplete browse results');
+  } while (true);
+  return values;
+}
+
+// The compat cards omit director. Subtract the matching IDs locally and
+// remember how far each visible page advanced in the unfiltered stream.
+async function browsePage(
+  params: BrowseQueryParams, offset: number, excluded: Set<number>, signal: AbortSignal, previousIds: number[],
+) {
+  const items: MediaItem[] = [];
+  let cursor = offset;
+  let total = Infinity;
+  const seen = new Set(previousIds);
+  // Random requests reshuffle the whole result on each call. Draw once per
+  // page, then fill any gaps from a stable stream without repeating a card.
+  const random = params.sort === 'random';
+  if (random) {
+    const draw = await fetchBrowse({ ...params, limit: pageSize, offset: previousIds.length });
+    total = draw.total;
+    for (const item of draw.items) {
+      if (!excluded.has(item.id) && !seen.has(item.id)) {
+        items.push(item);
+        seen.add(item.id);
+      }
+    }
+  }
+  while (cursor < total && items.length < pageSize && seen.size + excluded.size < total) {
+    signal.throwIfAborted();
+    const result = await fetchBrowse({ ...params, sort: random ? 'recent' : params.sort, limit: pageSize, offset: cursor });
+    total = result.total;
+    for (const item of result.items) {
+      cursor++;
+      if (!excluded.has(item.id) && !seen.has(item.id)) items.push(item);
+      if (items.length === pageSize) break;
+    }
+    if (!result.items.length) break;
+  }
+  return { items, total: Math.max(0, total - excluded.size), nextOffset: cursor };
+}
+
+function errorText(error: unknown, fallback: string) {
+  if (error instanceof TransportError) {
+    if (error.status === 401) return '登录已过期，请重新登录后重试';
+    if (error.status === 403) return '当前账号没有操作权限，请联系管理员授权';
+  }
+  return fallback;
+}
+
+function Pill({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <GlassCapsule size="sm" active={active} aria-pressed={active} onClick={onClick}>
+      {children}
+    </GlassCapsule>
+  );
+}
 
 export const AdvancedFilterPage: React.FC = () => {
-  const { setSearchOpen } = useApp();
+  const { setSearchOpen, pushToast } = useApp();
+  const queryClient = useQueryClient();
+  const [f, setFilters] = useState(initialFilters);
+  const [more, setMore] = useState(false);
   const [actorQuery, setActorQuery] = useState('');
-  const [pickedActors, setPickedActors] = useState<ActorItem[]>([]);
-  const [femaleN, setFemaleN] = useState<number[]>([]);
-  const [maleN, setMaleN] = useState<number[]>([]);
-  const [libraryIds, setLibraryIds] = useState<number[]>([]);
-  const [marks, setMarks] = useState<string[]>([]);
-  const [minRating, setMinRating] = useState(0);
-  const [yearFrom, setYearFrom] = useState('');
-  const [yearTo, setYearTo] = useState('');
-  const [selectedTag, setSelectedTag] = useState('');
-  const [directorExclude, setDirectorExclude] = useState('');
-  const [q, setQ] = useState('');
+  const [tagQuery, setTagQuery] = useState('');
+  const [history, setHistory] = useState<{ nextOffset: number; ids: number[] }[]>([]);
+  const resultsRef = useRef<HTMLElement>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [name, setName] = useState('');
+  const [pinned, setPinned] = useState(true);
+  const [isPrivate, setPrivate] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
 
-  const { data: cfg } = useQuery({ queryKey: ['client-config'], queryFn: fetchClientConfig });
-  const { data: topTags = [] } = useQuery({
-    queryKey: ['v1-top-facets-tag'],
-    queryFn: () => fetchTopFacetSuggestions('tag', '', 20),
+  function update(patch: Partial<Filters>) {
+    setFilters((prev) => ({ ...prev, ...patch }));
+    setHistory([]);
+  }
+
+  function replaceFilters(patch: Partial<Filters> = {}) {
+    update({ ...initialFilters, ...patch });
+    setActorQuery('');
+    setTagQuery('');
+  }
+
+  const actorTerm = useDebounced(actorQuery.trim());
+  const tagTerm = useDebounced(tagQuery.trim());
+  const exclude = f.directorExclude.trim();
+  const excludeTerm = useDebounced(exclude);
+  const config = useQuery({ queryKey: ['client-config'], queryFn: fetchClientConfig });
+  const cfg = config.data;
+  const tags = useQuery({
+    queryKey: ['v1-top-facets-tag', tagTerm, 24],
+    queryFn: () => fetchTopFacetSuggestions('tag', tagTerm, 24),
+    enabled: more && tagTerm === tagQuery.trim(),
   });
-  const { data: actorRes } = useQuery({
-    queryKey: ['adv-actor-search', actorQuery],
-    queryFn: () => fetchActors({ q: actorQuery, limit: 12 }),
-    enabled: actorQuery.trim().length > 0,
+  const actors = useQuery({
+    queryKey: ['adv-actor-search', actorTerm],
+    queryFn: () => fetchActors({ q: actorTerm, limit: 12 }),
+    enabled: !!actorTerm && actorTerm === actorQuery.trim(),
   });
+  const suggestions = actors.data?.items.filter((a) => !f.actors.some((picked) => picked.id === a.id)) ?? [];
 
-  const usingCast = pickedActors.length > 0 || femaleN.length > 0 || maleN.length > 0;
+  const params = browseParams(f);
+  const page = history.length + 1;
+  const offset = history.at(-1)?.nextOffset ?? 0;
+  const previousIds = f.sort === 'random' ? history.flatMap((entry) => entry.ids) : [];
+  const exclusions = useQuery({
+    queryKey: ['advanced-filter-exclusions', params, exclude],
+    queryFn: ({ signal }) => collectMatches(
+      { ...params, facetKind: 'director', facetName: exclude }, (item) => item.id, signal,
+    ),
+    enabled: !!exclude && exclude === excludeTerm,
+  });
+  const excluded = exclude ? exclusions.data : undefined;
+  const results = useQuery({
+    queryKey: ['advanced-filter', params, exclude, exclusions.dataUpdatedAt, offset, previousIds],
+    queryFn: ({ signal }) => browsePage(params, offset, excluded ?? new Set(), signal, previousIds),
+    enabled: !exclude || !!excluded,
+    staleTime: f.sort === 'random' ? Infinity : 0,
+  });
+  const error = (exclude && exclusions.error) || results.error;
+  const items = results.data?.items ?? [];
+  const total = results.data?.total;
+  const pages = Math.max(1, Math.ceil((total ?? 0) / pageSize));
+  const hitLabel = error ? '暂时无法统计' : total === undefined ? '正在筛选…' : `命中 ${total} 部`;
 
-  const { data: results, isLoading } = useQuery({
-    queryKey: [
-      'advanced-filter',
-      {
-        actorIds: pickedActors.map((a) => a.id),
-        femaleN,
-        maleN,
-        libraryIds,
-        marks,
-        minRating,
-        yearFrom,
-        yearTo,
-        selectedTag,
-        q,
-      },
-    ],
-    queryFn: () => {
-      if (usingCast) {
-        return fetchCastFind({
-          actorIds: pickedActors.map((a) => a.id),
-          femaleN,
-          maleN,
-          limit: 60,
-        });
+  const chips: { label: string; remove: () => void; advanced: boolean }[] = [];
+  function chip(label: string, patch: Partial<Filters>, advanced = false) {
+    chips.push({ label, remove: () => update(patch), advanced });
+  }
+  if (params.q) chip(`关键词: ${params.q}`, { q: '' });
+  if (f.contentType) {
+    const channel = cfg?.content_types?.find((c) => c.key === f.contentType);
+    chip(`大类: ${channel?.label ?? f.contentType}`, { contentType: '' });
+  }
+  for (const actor of f.actors) chip(`演员: ${actor.name}`, { actors: f.actors.filter((a) => a.id !== actor.id) });
+  if (f.state) chip(STATES[f.state], { state: '' });
+  for (const mark of f.marks) chip(mark, { marks: toggle(f.marks, mark) });
+  if (f.minRating) chip(f.minRating === 4 ? '★4+' : '★5', { minRating: 0 });
+  for (const n of f.femaleN) chip(`女演员: ${n}人`, { femaleN: toggle(f.femaleN, n) }, true);
+  for (const n of f.maleN) chip(`男演员: ${n}人`, { maleN: toggle(f.maleN, n) }, true);
+  if (f.femaleMin) chip('女演员: 4人+', { femaleMin: 0 }, true);
+  if (f.maleMin) chip('男演员: 3人+', { maleMin: 0 }, true);
+  if (f.age) chip(`出演年龄: ${f.age}`, { age: '' }, true);
+  for (const tag of f.tagNames) chip(`标签: ${tag}`, { tagNames: toggle(f.tagNames, tag) }, true);
+  if (f.yearFrom || f.yearTo) {
+    chip(`年份: ${f.yearFrom || '不限'} — ${f.yearTo || '不限'}`, { yearFrom: '', yearTo: '' }, true);
+  }
+  const sourceFields = Object.keys(SOURCES) as (keyof typeof SOURCES)[];
+  for (const key of sourceFields) {
+    if (f[key].trim()) chip(`${SOURCES[key]}: ${f[key].trim()}`, { [key]: '' }, true);
+  }
+  for (const id of f.libraryIds) {
+    const lib = cfg?.libraries?.find((l) => l.id === id);
+    chip(`文件夹: ${lib?.name ?? id}`, { libraryIds: toggle(f.libraryIds, id) }, true);
+  }
+  const active = chips.length > 0;
+  const advancedCount = chips.filter((c) => c.advanced).length;
+  const recipe = RECIPES.find((r) =>
+    JSON.stringify({ ...initialFilters, ...r.filters, sort: f.sort }) === JSON.stringify(f),
+  );
+
+  // Group rules only support a subset of browse predicates. Save exact members
+  // for the rest, since an ignored rule could expose or hide unrelated titles.
+  const libraryKeys = cfg?.libraries?.filter((l) => f.libraryIds.includes(l.id) && l.key).map((l) => l.key) ?? [];
+  const snapshot = !!(f.actors.length || f.femaleN.length || f.maleN.length || f.femaleMin || f.maleMin ||
+    f.age || f.yearFrom || f.yearTo || params.director || exclude || params.q || params.studio || params.series ||
+    f.libraryIds.length > 1 || libraryKeys.length !== f.libraryIds.length);
+
+  function openSave() {
+    setName((recipe?.name ?? chips.slice(0, 2).map((c) => c.label).join(' · ')).slice(0, 80));
+    setPrivate(false);
+    setPinned(true);
+    setSaveError('');
+    dialog.current?.showModal();
+    dialog.current?.querySelector('input')?.select();
+  }
+
+  async function saveGroup(event: React.FormEvent) {
+    event.preventDefault();
+    if (saving || !name.trim() || total === undefined || error) return;
+    setSaving(true);
+    setSaveError('');
+    try {
+      // The groups endpoint also accepts include_keys and default_sort. The
+      // shared helper forwards its payload verbatim but declares fewer fields.
+      const payload: Parameters<typeof createSmartGroupV1>[0] & { include_keys?: string[]; default_sort?: string } = {
+        name: name.trim(), pinned: !isPrivate && pinned,
+        visibility_mode: isPrivate ? 'private' : 'normal',
+        default_sort: params.sort,
+        filter: {},
+      };
+      if (snapshot) {
+        const keys = page === 1 && items.length === total
+          ? new Set(items.map((item) => item.canonical_key))
+          : await collectMatches(params, (item) => excluded?.has(item.id) ? undefined : item.canonical_key);
+        const members = Array.from(keys).filter((key): key is string => !!key);
+        if (members.length !== total) {
+          setSaveError('片库内容有变化或影片信息不完整，请刷新筛选结果后再保存');
+          return;
+        }
+        payload.include_keys = members;
+      } else {
+        payload.filter = {
+          content_types: f.contentType ? [f.contentType] : undefined,
+          libraries: libraryKeys.length ? libraryKeys : undefined,
+          marks: f.marks.length ? f.marks : undefined,
+          min_rating: f.minRating || undefined, state: f.state || undefined,
+          tags: f.tagNames.length ? f.tagNames : undefined,
+        };
       }
-      return fetchBrowse({
-        q,
-        libraryIds,
-        marks,
-        minRating,
-        yearFrom: yearFrom || undefined,
-        yearTo: yearTo || undefined,
-        facetKind: selectedTag ? 'tag' : undefined,
-        facetName: selectedTag || undefined,
-        limit: 60,
-      });
-    },
-  });
+      const response = await createSmartGroupV1(payload);
+      if (!response.ok) throw new Error('Group creation failed');
+      void queryClient.invalidateQueries({ queryKey: ['smart-groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['home'] });
+      dialog.current?.close();
+      pushToast('分组已保存', 'accent');
+    } catch (err) {
+      setSaveError(errorText(err, '分组未能保存，请检查连接后重试'));
+    } finally {
+      setSaving(false);
+    }
+  }
 
-  const items = useMemo(() => {
-    const raw = results?.items ?? [];
-    if (!directorExclude.trim()) return raw;
-    const ex = directorExclude.trim().toLowerCase();
-    return raw.filter((m) => !(m.director || '').toLowerCase().includes(ex));
-  }, [results, directorExclude]);
-
-  const toggleNum = (arr: number[], n: number, set: React.Dispatch<React.SetStateAction<number[]>>) => {
-    set(arr.includes(n) ? arr.filter((x) => x !== n) : [...arr, n]);
-  };
-
-  const resetAll = () => {
-    setPickedActors([]);
-    setFemaleN([]);
-    setMaleN([]);
-    setLibraryIds([]);
-    setMarks([]);
-    setMinRating(0);
-    setYearFrom('');
-    setYearTo('');
-    setSelectedTag('');
-    setDirectorExclude('');
-    setQ('');
-  };
+  function counts(female: boolean) {
+    const exact = female ? 'femaleN' : 'maleN';
+    const minimum = female ? 'femaleMin' : 'maleMin';
+    const threshold = female ? 4 : 3;
+    return (
+      <div className={ROW}>
+        <span className="text-[var(--text-dim)]">{female ? '女演员数' : '男演员数'}</span>
+        {(female ? [1, 2, 3] : [1, 2]).map((n) => (
+          <Pill key={n} active={f[exact].includes(n)}
+            onClick={() => update({ [exact]: toggle(f[exact], n), [minimum]: 0 })}>
+            {n}人
+          </Pill>
+        ))}
+        <Pill active={f[minimum] === threshold}
+          onClick={() => update({ [minimum]: f[minimum] ? 0 : threshold, [exact]: [] })}>
+          {threshold}人+
+        </Pill>
+      </div>
+    );
+  }
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-3 text-[var(--text-primary)]">
       <AmbientBackdrop />
-
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
-          <h1 className="text-2xl font-bold text-white tracking-tight flex items-center gap-2">
-            <SlidersHorizontal className="w-6 h-6 text-[var(--ink)]" /> 高级筛选
-          </h1>
-          <p className="text-xs text-[var(--text-dim)]">
-            结构化精确组合条件（多演员共演、人数、年份、标签与片库）；想直接用大白话描述剧情或画面找片，请点右侧「自然语言搜全库」
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold tracking-tight">高级筛选</h1>
+        <div className={ROW}>
+          {active && (
+            <PrimaryCta size="sm" onClick={openSave}>
+              <BookmarkPlus className="size-3.5" /> 保存为分组
+            </PrimaryCta>
+          )}
           <GlassCapsule size="sm" onClick={() => setSearchOpen(true)}>
-            <Search className="w-3.5 h-3.5 text-[var(--ink)]" /> 切到自然语言搜全库
+            <Search className="size-3.5 text-[var(--ink)]" /> 自然语言搜
           </GlassCapsule>
-          <GlassCapsule size="sm" onClick={resetAll}>
-            <RotateCcw className="w-3.5 h-3.5" /> 清空全部条件
-          </GlassCapsule>
+          {active && (
+            <GlassCapsule size="sm" onClick={() => replaceFilters()}>
+              <RotateCcw className="size-3.5" /> 清空
+            </GlassCapsule>
+          )}
         </div>
+      </header>
+
+      <div className={STRIP} role="group" aria-label="快捷筛选">
+        <Sparkles className="size-4 shrink-0 text-[var(--ink)]" />
+        {RECIPES.map((r) => (
+          <Pill key={r.name} active={recipe === r}
+            onClick={() => replaceFilters({ ...(recipe === r ? {} : r.filters), sort: f.sort })}>
+            {r.name}
+          </Pill>
+        ))}
       </div>
 
-      {/* 条件组合面板 */}
-      <div className="glass-card p-6 space-y-5 text-xs">
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          {/* 多演员共演交集 */}
-          <div className="space-y-2.5">
-            <div className="font-semibold text-[var(--ink)] flex items-center gap-1.5">
-              <Users className="w-3.5 h-3.5" /> 多演员共演交集筛选
-            </div>
-            <input
-              value={actorQuery}
-              onChange={(e) => setActorQuery(e.target.value)}
-              placeholder="输入演员名检索并点击加入交集…"
-              className="w-full px-3.5 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-            />
-            {(actorRes?.items || []).length > 0 && actorQuery.trim() ? (
-              <div className="flex flex-wrap gap-1.5">
-                {(actorRes?.items || []).slice(0, 8).map((a) => (
-                  <GlassCapsule
-                    key={a.id}
-                    size="sm"
-                    onClick={() => {
-                      if (!pickedActors.some((x) => x.id === a.id)) {
-                        setPickedActors((prev) => [...prev, a]);
-                      }
-                      setActorQuery('');
-                    }}
-                  >
-                    + {a.name}
-                  </GlassCapsule>
-                ))}
-              </div>
-            ) : null}
-            {pickedActors.length > 0 ? (
-              <div className="flex flex-wrap gap-1.5">
-                {pickedActors.map((a) => (
-                  <span
-                    key={a.id}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)]"
-                  >
-                    {a.name}
-                    <button type="button" onClick={() => setPickedActors((p) => p.filter((x) => x.id !== a.id))} className="cursor-pointer">
-                      <X className="w-3 h-3" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            ) : null}
-
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <span className="text-[var(--text-dim)]">女演员数：</span>
-              {[1, 2, 3, 4].map((n) => (
-                <GlassCapsule key={`f-${n}`} size="sm" active={femaleN.includes(n)} onClick={() => toggleNum(femaleN, n, setFemaleN)}>
-                  {n === 4 ? '4人+' : `${n} 人`}
-                </GlassCapsule>
-              ))}
-              <span className="text-[var(--text-dim)] ml-2">男演员数：</span>
-              {[1, 2, 3].map((n) => (
-                <GlassCapsule key={`m-${n}`} size="sm" active={maleN.includes(n)} onClick={() => toggleNum(maleN, n, setMaleN)}>
-                  {n === 3 ? '3人+' : `${n} 人`}
-                </GlassCapsule>
-              ))}
-            </div>
-          </div>
-
-          {/* 关键词 / 片库多选 / 标记 / 评分 / 年份 / 排除导演 */}
-          <div className="space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="关键词 / 番号…" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-              <input value={directorExclude} onChange={(e) => setDirectorExclude(e.target.value)} placeholder="排除导演名…" className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[var(--text-dim)] mr-1">多库：</span>
-              {(cfg?.libraries || []).map((lib) => (
-                <GlassCapsule
-                  key={lib.id}
-                  size="sm"
-                  active={libraryIds.includes(lib.id)}
-                  onClick={() => toggleNum(libraryIds, lib.id, setLibraryIds)}
-                >
-                  {lib.name}
-                </GlassCapsule>
-              ))}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[var(--text-dim)] mr-1">标记与评分：</span>
-              {MARKS.map((mk) => (
-                <GlassCapsule
-                  key={mk}
-                  size="sm"
-                  active={marks.includes(mk)}
-                  onClick={() => setMarks((p) => (p.includes(mk) ? p.filter((x) => x !== mk) : [...p, mk]))}
-                >
-                  {mk}
-                </GlassCapsule>
-              ))}
-              {[4, 5].map((r) => (
-                <GlassCapsule key={r} size="sm" active={minRating === r} onClick={() => setMinRating(minRating === r ? 0 : r)}>
-                  ★ {r}+
-                </GlassCapsule>
-              ))}
-            </div>
-
-            <div className="flex items-center gap-2">
-              <span className="text-[var(--text-dim)]">年份区间：</span>
-              <input value={yearFrom} onChange={(e) => setYearFrom(e.target.value)} placeholder="2020" className="w-24 px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-              <span className="text-[var(--text-faint)]">—</span>
-              <input value={yearTo} onChange={(e) => setYearTo(e.target.value)} placeholder="2026" className="w-24 px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white" />
-            </div>
-          </div>
+      <div className="glass-card p-4 space-y-3 text-xs">
+        <div className="grid grid-cols-2 items-center gap-2 lg:grid-cols-[1fr_1fr_auto_auto]">
+          <input type="search" aria-label="关键词 / 番号" placeholder="关键词 / 番号…" className={INPUT}
+            value={f.q} onChange={(e) => update({ q: e.target.value })} />
+          <input type="search" aria-label="搜索并添加演员" placeholder="搜索并添加演员…" className={INPUT}
+            value={actorQuery} onChange={(e) => setActorQuery(e.target.value)} />
+          <select aria-label="排序" className={INPUT} value={f.sort} onChange={(e) => update({ sort: e.target.value })}>
+            {Object.entries(SORTS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select>
+          <GlassCapsule active={more || advancedCount > 0} aria-expanded={more} aria-controls="advanced-options"
+            onClick={() => setMore(!more)}>
+            <SlidersHorizontal className="size-4" /> 更多条件
+            {advancedCount > 0 && (
+              <span className="rounded-full bg-[var(--soft)] px-1.5 text-xs text-[var(--ink)]">{advancedCount}</span>
+            )}
+          </GlassCapsule>
         </div>
 
-        {/* 高频 Top-20 标签联想 */}
-        {topTags.length > 0 ? (
-          <div className="pt-3 border-t border-[var(--stroke)] space-y-2">
-            <div className="text-[11px] text-[var(--text-dim)] flex items-center gap-1">
-              <Sparkles className="w-3 h-3 text-[var(--ink)]" /> 高频 Top-20 分类标签直选
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {topTags.map((t) => (
-                <GlassCapsule
-                  key={t.name}
-                  size="sm"
-                  active={selectedTag === t.name}
-                  onClick={() => setSelectedTag(selectedTag === t.name ? '' : t.name)}
-                >
-                  {t.name} ({t.count})
-                </GlassCapsule>
-              ))}
-            </div>
-          </div>
-        ) : null}
-      </div>
-
-      {/* 结果网格 */}
-      <section className="space-y-4">
-        <SectionHeader
-          title="组合筛选结果"
-          badge={`${results?.total ?? items.length} 部`}
-          subtitle={isLoading ? '正在跨库检索…' : '卡片标题与状态标记全端统一渲染'}
-        />
-        {!isLoading && items.length === 0 ? (
-          <EmptyGlassState
-            title="未命中符合全部条件的影片"
-            desc="可适当减少交集条件或点击右上角清空条件"
-            action={<PrimaryCta size="sm" onClick={resetAll}>重置筛选</PrimaryCta>}
-          />
-        ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-            {items.map((m) => (
-              <PosterCard key={m.id} item={m} list={items} />
+        {actorQuery.trim() && (
+          <div className={ROW} aria-live="polite">
+            {actorTerm !== actorQuery.trim() || actors.isLoading ? '正在查找演员…' : actors.error ? (
+              <GlassCapsule size="sm" onClick={() => void actors.refetch()}>演员加载失败，重试</GlassCapsule>
+            ) : suggestions.length === 0 ? '没有其他匹配的演员' : suggestions.map((a) => (
+              <GlassCapsule key={a.id} size="sm" onClick={() => {
+                if (f.actors.length >= 20) return pushToast('最多同时筛选 20 位演员');
+                update({ actors: [...f.actors, a] });
+                setActorQuery('');
+              }}>
+                <span className="relative grid size-5 place-items-center overflow-hidden rounded-full bg-[var(--soft)]">
+                  <Users className="size-3" />
+                  {(a.image || a.avatar) && (
+                    <img src={transport.resolveMediaUrl(a.image || a.avatar)} alt=""
+                      className="absolute inset-0 size-full object-cover" onError={(e) => { e.currentTarget.hidden = true; }} />
+                  )}
+                </span>
+                {a.name}
+              </GlassCapsule>
             ))}
           </div>
         )}
+
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <div className={ROW}>
+            <span className="text-[var(--text-dim)]">大类</span>
+            <Pill active={!f.contentType} onClick={() => update({ contentType: '' })}>全部</Pill>
+            {cfg?.content_types?.map((c) => (
+              <Pill key={c.key} active={f.contentType === c.key}
+                onClick={() => update({ contentType: f.contentType === c.key ? '' : c.key })}>{c.label}</Pill>
+            ))}
+            {config.isError && (
+              <GlassCapsule size="sm" onClick={() => void config.refetch()}>重试加载大类和文件夹</GlassCapsule>
+            )}
+          </div>
+          <div className={ROW}>
+            <span className="text-[var(--text-dim)]">状态</span>
+            {(Object.keys(STATES) as (keyof typeof STATES)[]).map((key) => (
+              <Pill key={key} active={f.state === key}
+                onClick={() => update({ state: f.state === key ? '' : key })}>{STATES[key]}</Pill>
+            ))}
+          </div>
+          <div className={ROW}>
+            <span className="text-[var(--text-dim)]">标记</span>
+            {MARKS.map((mark) => (
+              <Pill key={mark} active={f.marks.includes(mark)}
+                onClick={() => update({ marks: toggle(f.marks, mark) })}>{mark}</Pill>
+            ))}
+            <span className="mx-1 h-4 border-l border-[var(--stroke)]" />
+            {[4, 5].map((n) => (
+              <Pill key={n} active={f.minRating === n}
+                onClick={() => update({ minRating: f.minRating === n ? 0 : n })}>{n === 4 ? '★4+' : '★5'}</Pill>
+            ))}
+          </div>
+        </div>
+
+        {more && (
+          <section id="advanced-options" aria-label="更多精细条件"
+            className="grid gap-5 rounded-2xl border border-[var(--stroke)] bg-[var(--bg-root)] p-4 lg:grid-cols-2">
+            <div className="min-w-0 space-y-2.5">
+              <h2 className="text-sm font-semibold text-[var(--ink)]">阵容与年龄</h2>
+              {counts(true)}
+              {counts(false)}
+              <div className={ROW}>
+                <span className="text-[var(--text-dim)]">出演年龄</span>
+                {AGES.map(({ label }) => (
+                  <Pill key={label} active={f.age === label}
+                    onClick={() => update({ age: f.age === label ? '' : label })}>{label}</Pill>
+                ))}
+              </div>
+              <h2 className="pt-2 text-sm font-semibold text-[var(--ink)]">发行与出处</h2>
+              <div className="flex items-center gap-2">
+                <span className="shrink-0 text-[var(--text-dim)]">发行年份</span>
+                <input className={INPUT} aria-label="起始年份" placeholder="起始年份" inputMode="numeric" maxLength={4}
+                  value={f.yearFrom} onChange={(e) => update({ yearFrom: e.target.value.replace(/\D/g, '') })} />
+                <span>—</span>
+                <input className={INPUT} aria-label="结束年份" placeholder="结束年份" inputMode="numeric" maxLength={4}
+                  value={f.yearTo} onChange={(e) => update({ yearTo: e.target.value.replace(/\D/g, '') })} />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {sourceFields.map((key) => (
+                  <input key={key} className={INPUT} placeholder={SOURCES[key]} aria-label={SOURCES[key]}
+                    value={f[key]} onChange={(e) => update({ [key]: e.target.value })} />
+                ))}
+              </div>
+              <div className={ROW}>
+                <span className="text-[var(--text-dim)]">指定文件夹</span>
+                {cfg?.libraries?.map((lib) => (
+                  <Pill key={lib.id} active={f.libraryIds.includes(lib.id)} onClick={() => {
+                    const libraryIds = toggle(f.libraryIds, lib.id);
+                    if (libraryIds.length > 12) return pushToast('最多同时筛选 12 个文件夹');
+                    update({ libraryIds });
+                  }}>{lib.name}</Pill>
+                ))}
+                {cfg && !cfg.libraries?.length && '暂无可选文件夹'}
+              </div>
+            </div>
+            <div className="min-w-0 space-y-2.5">
+              <h2 className="text-sm font-semibold text-[var(--ink)]">多标签交集</h2>
+              <input type="search" className={INPUT} aria-label="筛选标签" placeholder="筛选标签…"
+                value={tagQuery} onChange={(e) => setTagQuery(e.target.value)} />
+              <div className={ROW} aria-live="polite">
+                {tagTerm !== tagQuery.trim() || tags.isLoading ? '正在查找标签…' : tags.error ? (
+                  <GlassCapsule size="sm" onClick={() => void tags.refetch()}>标签加载失败，重试</GlassCapsule>
+                ) : !tags.data?.length ? '没有匹配的标签' : tags.data.map((t) => (
+                  <Pill key={t.name} active={f.tagNames.includes(t.name)} onClick={() => {
+                    const tagNames = toggle(f.tagNames, t.name);
+                    if (tagNames.length > 12) return pushToast('最多同时筛选 12 个标签');
+                    update({ tagNames });
+                  }}>
+                    {t.name} <span className="text-[var(--text-dim)] tabular-nums">{t.count}</span>
+                  </Pill>
+                ))}
+              </div>
+            </div>
+          </section>
+        )}
+      </div>
+
+      {active && (
+        <div className={STRIP} role="group" aria-label="已选条件">
+          {chips.map(({ label, remove }, i) => (
+            <GlassCapsule key={`${label}-${i}`} size="sm" active onClick={remove} aria-label={`移除${label}`}>
+              <span className="max-w-56 truncate">{label}</span><X className="size-3" />
+            </GlassCapsule>
+          ))}
+        </div>
+      )}
+
+      <section ref={resultsRef} className="scroll-mt-20 space-y-4" aria-busy={results.isLoading}>
+        <div aria-live="polite"><SectionHeader title={hitLabel} /></div>
+        {error ? (
+          <EmptyGlassState title="未能加载影片" desc={errorText(error, '请检查连接后重试，已选条件会保留')}
+            action={<PrimaryCta size="sm" onClick={() => {
+              if (exclusions.error) void exclusions.refetch();
+              else void results.refetch();
+            }}>重试</PrimaryCta>} />
+        ) : !results.data ? (
+          <div className={GRID}>
+            {Array.from({ length: 6 }, (_, i) => <SkeletonBlock key={i} className="aspect-[2/3]" />)}
+          </div>
+        ) : items.length ? (
+          <div className={GRID}>
+            {items.map((m) => <PosterCard key={m.id} item={m} list={items} />)}
+          </div>
+        ) : (
+          <EmptyGlassState title={active ? '没有符合全部条件的影片' : '片库暂无影片'}
+            desc={active ? '移除上方条件，或清空后重新筛选' : '添加影片后即可在这里筛选'}
+            action={active && <PrimaryCta size="sm" onClick={() => replaceFilters()}>清空条件</PrimaryCta>} />
+        )}
+        {results.data && (pages > 1 || page > 1) && (
+          <nav aria-label="结果分页" className="flex items-center justify-center gap-3 py-3 text-sm">
+            <GlassCapsule size="sm" disabled={page <= 1} className="disabled:opacity-40" onClick={() => {
+              setHistory(history.slice(0, -1));
+              resultsRef.current?.scrollIntoView({ block: 'start' });
+            }}>上一页</GlassCapsule>
+            <span className="tabular-nums text-[var(--text-dim)]">第 {page} / {pages} 页</span>
+            <GlassCapsule size="sm" disabled={page >= pages} className="disabled:opacity-40" onClick={() => {
+              if (results.data) setHistory([...history, {
+                nextOffset: results.data.nextOffset,
+                ids: f.sort === 'random' ? items.map((item) => item.id) : [],
+              }]);
+              resultsRef.current?.scrollIntoView({ block: 'start' });
+            }}>下一页</GlassCapsule>
+          </nav>
+        )}
       </section>
+
+      <dialog ref={dialog} aria-labelledby="save-group-title" onCancel={(e) => { if (saving) e.preventDefault(); }}
+        className="glass-card m-auto w-[min(24rem,92vw)] p-5 text-[var(--text-primary)] backdrop:bg-[var(--stroke)] backdrop:backdrop-blur-md">
+        <form className="space-y-4 text-sm" onSubmit={saveGroup}>
+          <div className="flex items-center justify-between">
+            <h2 id="save-group-title" className="text-lg font-semibold">保存为分组</h2>
+            <GlassCapsule size="sm" aria-label="关闭" disabled={saving} onClick={() => dialog.current?.close()}>
+              <X className="size-4" />
+            </GlassCapsule>
+          </div>
+          <input className={INPUT} aria-label="分组名称" placeholder="分组名称" value={name} maxLength={80}
+            required disabled={saving} onChange={(e) => setName(e.target.value)} />
+          <label className="flex items-center justify-between">
+            显示在首页
+            <input className={SWITCH} type="checkbox" role="switch"
+              checked={pinned && !isPrivate} disabled={isPrivate || saving} onChange={(e) => setPinned(e.target.checked)} />
+          </label>
+          <label className="flex items-center justify-between">
+            <span>设为私密<small className="mt-1 block text-xs text-[var(--text-dim)]">隐藏于首页、搜索和推荐</small></span>
+            <input className={SWITCH} type="checkbox" role="switch"
+              checked={isPrivate} disabled={saving} onChange={(e) => setPrivate(e.target.checked)} />
+          </label>
+          {snapshot && (
+            <p className="text-xs text-[var(--text-dim)]">
+              {total === 0 ? '没有命中影片，请先调整条件' : '此组合仅保存当前命中的影片，新增影片不会自动加入'}
+            </p>
+          )}
+          {(saveError || error) && (
+            <p role="alert">{saveError || errorText(error, '请关闭弹窗并重试加载影片')}</p>
+          )}
+          <div className="flex items-center justify-between gap-3">
+            <span aria-live="polite" className="text-[var(--ink)]">{hitLabel}</span>
+            <PrimaryCta type="submit" size="sm" className="disabled:opacity-50"
+              disabled={saving || !name.trim() || !!error || total === undefined || (snapshot && !total)}>
+              {saving ? '保存中…' : '保存'}
+            </PrimaryCta>
+          </div>
+        </form>
+      </dialog>
     </div>
   );
 };

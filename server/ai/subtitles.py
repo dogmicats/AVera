@@ -2937,7 +2937,7 @@ class SubtitlePlotService:
     # P0-9: Cross-Film Plot-Tag Scenes, Analyzed Chapters Wall & Batch Backfill
     # ==================================================================
 
-    def list_plot_tags_summary(self, *, limit: int = 80) -> dict[str, Any]:
+    def list_plot_tags_summary(self, *, limit: int = 80, sign_fn: Any = None) -> dict[str, Any]:
         with self._plot_tags_lock:
             cached = self._plot_tags_summary_cache
             if not cached or time.monotonic() >= cached[0]:
@@ -2966,8 +2966,96 @@ class SubtitlePlotService:
                         summary = [{"tag": t, "status": statuses.get(t, "seed"), "scene_count": n,
                                     "film_count": len(films[t])} for t, n in counts.items()]
                 summary.sort(key=lambda x: (-x["scene_count"], x["tag"]))
-                cached = self._plot_tags_summary_cache = (time.monotonic() + 60, summary)
-            items = [dict(item) for item in cached[1][:max(1, min(200, int(limit or 80)))]]
+
+                # Enrich top 60 plot tags with real sample canonical_keys & hook_quotes (batched, zero N+1!)
+                top_tags = [str(x["tag"]) for x in summary[:60]]
+                tag_cks: dict[str, list[str]] = {}
+                quote_by_tag: dict[str, str] = {}
+                if top_tags:
+                    with self.db.user_db() as uconn:
+                        ph = ",".join("?" * len(top_tags))
+                        for r in uconn.execute(
+                            f"SELECT tag_name, canonical_key FROM media_plot_tags WHERE tag_name IN ({ph})",
+                            tuple(top_tags),
+                        ):
+                            tn = str(r["tag_name"])
+                            lst = tag_cks.setdefault(tn, [])
+                            ck_s = str(r["canonical_key"])
+                            if len(lst) < 8 and ck_s not in lst:
+                                lst.append(ck_s)
+                        # Sample hook quotes from 1 representative film per top 24 tags
+                        sample_cks = list({cks[0] for tn in top_tags[:24] for cks in [tag_cks.get(tn) or []] if cks})
+                        if sample_cks:
+                            ph2 = ",".join("?" * len(sample_cks))
+                            ch_by_ck = {
+                                str(r["canonical_key"]): str(r["chapters_json"] or "[]")
+                                for r in uconn.execute(
+                                    f"SELECT canonical_key, chapters_json FROM media_chapters WHERE canonical_key IN ({ph2}) AND status='ok'",
+                                    tuple(sample_cks),
+                                )
+                            }
+                            for tn in top_tags[:24]:
+                                tlow = tn.lower()
+                                for ck_s in tag_cks.get(tn, [])[:3]:
+                                    blob = ch_by_ck.get(ck_s)
+                                    if not blob:
+                                        continue
+                                    try:
+                                        for ch in json.loads(blob):
+                                            ctags = {str(t).lower() for t in (ch.get("tags") or [])}
+                                            qtxt = str(ch.get("quote_text") or "").strip()
+                                            if qtxt and (tlow in ctags or not quote_by_tag.get(tn)):
+                                                quote_by_tag[tn] = qtxt[:48]
+                                                if tlow in ctags:
+                                                    break
+                                    except Exception:
+                                        continue
+                                    if quote_by_tag.get(tn):
+                                        break
+                # Resolve catalog_items id/fanart/poster for sample cks once
+                all_scks = list({ck for cks in tag_cks.values() for ck in cks})
+                art_by_ck: dict[str, tuple[int, bool, bool]] = {}
+                if all_scks:
+                    with self.db.catalog_db() as cconn:
+                        for start in range(0, len(all_scks), 500):
+                            batch = all_scks[start:start + 500]
+                            ph = ",".join("?" * len(batch))
+                            for cr in cconn.execute(
+                                f"SELECT id, canonical_key, fanart_path, poster_path FROM catalog_items "
+                                f"WHERE canonical_key IN ({ph}) AND (fanart_path != '' OR poster_path != '')",
+                                tuple(batch),
+                            ):
+                                art_by_ck[str(cr["canonical_key"])] = (
+                                    int(cr["id"]),
+                                    bool(cr["fanart_path"]),
+                                    bool(cr["poster_path"]),
+                                )
+                used_art_ids: set[int] = set()
+                for item in summary:
+                    tn = str(item["tag"])
+                    cands = [art_by_ck[ck] for ck in tag_cks.get(tn, []) if ck in art_by_ck]
+                    # Prefer landscape fanart & distinct film not yet used by an earlier top tag
+                    cands.sort(key=lambda x: (1 if x[0] in used_art_ids else 0, 0 if x[1] else 1))
+                    picked = cands[:3]
+                    if picked:
+                        used_art_ids.add(picked[0][0])
+                    item["_art_ids"] = picked
+                    item["hook_quote"] = quote_by_tag.get(tn, "")
+
+                cached = self._plot_tags_summary_cache = (time.monotonic() + 120, summary)
+            items = []
+            for raw_item in cached[1][:max(1, min(200, int(limit or 80)))]:
+                d = {k: v for k, v in raw_item.items() if k != "_art_ids"}
+                covers: list[str] = []
+                if callable(sign_fn):
+                    for iid, has_fan, has_pos in (raw_item.get("_art_ids") or []):
+                        urls = sign_fn(iid)
+                        u = urls.get("thumb_orig", "") if has_fan else (urls.get("thumb_md", "") if has_pos else "")
+                        if u:
+                            covers.append(u)
+                d["covers"] = covers
+                d["cover"] = covers[0] if covers else ""
+                items.append(d)
         return {"ok": True, "items": items, "total": len(items)}
 
     def list_plot_tag_scenes(

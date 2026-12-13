@@ -305,7 +305,7 @@ export const DiscoverPage: React.FC = () => {
                 今晚，你想怎么挑片？
               </h1>
               <p className="text-xs md:text-[13px] text-[var(--text-dim)] max-w-2xl leading-relaxed">
-                不靠翻页硬找——你可以凭第一眼画面心动、像翻牌一样盲选、顺着光影氛围与一句台词入戏，或者按厂牌与标签交叉挖宝。
+                不靠翻页硬找——你可以凭第一眼画面心动、像翻牌一样盲选、按视觉主题与剧情台词入戏，或者按厂牌与标签交叉挖宝。
               </p>
             </div>
 
@@ -566,7 +566,7 @@ export const DiscoverPage: React.FC = () => {
                   <h2 className="text-lg font-bold text-white">换个维度入戏</h2>
                 </div>
                 <p className="text-xs text-[var(--text-dim)] mt-0.5">
-                  按光影画风逛片、顺着一句戳心台词找桥段，或直接空降收藏过的高光瞬间
+                  按题材场景逛剧照、顺着桥段台词入戏，或直接空降收藏过的高光瞬间
                 </p>
               </div>
             </div>
@@ -622,26 +622,26 @@ export const DiscoverPage: React.FC = () => {
                     ))}
                   </div>
                   <span className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-white/85 border border-white/10">
-                    {visualChannels.length > 0 ? `${visualChannels.length} 个氛围频道` : '支持自定义画风'}
+                    {visualChannels.length > 0 ? `${visualChannels.length} 个主题频道` : '支持自定义频道'}
                   </span>
                 </div>
 
                 <div className="relative z-10 space-y-2.5">
                   <div>
                     <h3 className="text-lg font-bold text-white flex items-center gap-2 pill-shadow-text">
-                      <Layers className="w-4 h-4 text-[var(--ink)]" /> 按光影画风逛片
+                      <Layers className="w-4 h-4 text-[var(--ink)]" /> 视觉画廊
                     </h3>
                     <p className="text-xs text-white/70 mt-0.5">
-                      霓虹雨夜、暖光胶片、清透日光——还能用一句话自建专属视觉频道
+                      按画面题材、穿搭造型与场景氛围逛剧照，也支持一句话自建专属频道
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {(visualChannels.length > 0
                       ? visualChannels.slice(0, 3).map((ch) => ({ id: ch.id, name: ch.name }))
                       : [
-                          { id: 0, name: '霓虹雨夜' },
-                          { id: 0, name: '暖光胶片' },
-                          { id: 0, name: '自定义画风' },
+                          { id: 0, name: '黑丝与高跟' },
+                          { id: 0, name: '制服校园' },
+                          { id: 0, name: '自定义频道' },
                         ]
                     ).map((item, idx) => (
                       <span
@@ -793,38 +793,51 @@ export const DiscoverPage: React.FC = () => {
               </div>
             </div>
 
-            {/* 若已有真实剧情金句或视觉频道，顺手在下方露出 4 张直达精选，一键即达 */}
+            {/* 热门剧情桥段快捷入口（带真实 16:9 剧照封面与台词金句） */}
             {plotTags.length > 0 ? (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 pt-1">
-                {plotTags.slice(0, 4).map((tag) => (
-                  <div
-                    key={tag.id}
-                    onClick={() => {
-                      switchView('plot', { tag: String(tag.id) });
-                    }}
-                    className="group relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all"
+              <div className="space-y-2.5 pt-1">
+                <div className="flex items-center justify-between text-xs text-[var(--text-dim)]">
+                  <span>热门剧情桥段</span>
+                  <button
+                    type="button"
+                    onClick={() => switchView('plot')}
+                    className="text-[var(--ink)] hover:underline cursor-pointer inline-flex items-center gap-0.5"
                   >
-                    {tag.cover || tag.covers?.[0] ? (
-                      <img
-                        src={transport.resolveMediaUrl(tag.cover || tag.covers?.[0])}
-                        alt={tag.name}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                      />
-                    ) : (
-                      <div className="w-full h-full bg-[var(--card)]" />
-                    )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/35 to-transparent" />
-                    <div className="absolute bottom-2.5 inset-x-3 space-y-0.5">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-bold text-white"># {tag.name}</span>
-                        <span className="text-[var(--ink)] tabular-nums">{tag.count || 0}</span>
+                    全部桥段 <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                  {plotTags.slice(0, 4).map((tag) => (
+                    <div
+                      key={tag.id}
+                      onClick={() => {
+                        switchView('plot', { tag: String(tag.id) });
+                      }}
+                      className="group relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[#14111B]"
+                    >
+                      {tag.cover || tag.covers?.[0] ? (
+                        <img
+                          src={transport.resolveMediaUrl(tag.cover || tag.covers?.[0])}
+                          alt={tag.name}
+                          loading="lazy"
+                          className="w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
+                        />
+                      ) : (
+                        <div className="w-full h-full bg-gradient-to-br from-[rgba(var(--accent-rgb),0.18)] to-[#14111B]" />
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/35 to-transparent" />
+                      <div className="absolute bottom-2.5 inset-x-3 space-y-0.5">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-bold text-white"># {tag.name}</span>
+                          <span className="text-[var(--ink)] tabular-nums">{tag.count || 0} 部</span>
+                        </div>
+                        {tag.hook_quote ? (
+                          <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
+                        ) : null}
                       </div>
-                      {tag.hook_quote ? (
-                        <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
-                      ) : null}
                     </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
             ) : null}
           </section>
@@ -1227,8 +1240,8 @@ export const DiscoverPage: React.FC = () => {
                 visualChannels.length === 0 ? (
                   <EmptyGlassState
                     icon={<Layers className="w-6 h-6" />}
-                    title="暂无视觉画廊频道"
-                    desc="点击右上角「新建频道」，用大白话描述想要的画面氛围即可开始按光影逛片"
+                    title="暂无视觉频道"
+                    desc="点击右上角「新建频道」，输入喜欢的题材、穿搭或场景关键词即可逛剧照"
                     action={
                       <PrimaryCta size="sm" onClick={() => setNewChannelOpen(true)}>
                         <Plus className="w-3.5 h-3.5" /> 新建自定义频道

@@ -1439,6 +1439,68 @@ def test_home_category_rows_photo_dedup_wardrobe24_and_still_styles(client, tmp_
     assert _result_matches_actor("Miu Shiromine gravure event https://example.com/a.jpg", toks, pairs) is True
 
 
+def test_plot_tags_covers_and_unified_actor_browse(client, tmp_path):
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    fan1 = tmp_path / "fan1.jpg"
+    fan2 = tmp_path / "fan2.jpg"
+    fan1.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 64 + b"\xff\xd9")
+    fan2.write_bytes(b"\xff\xd8\xff\xe0" + b"\x11" * 64 + b"\xff\xd9")
+
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute("INSERT INTO actors(canonical_name, updated_at) VALUES('Actor A', '2026-12-13')")
+        aid1 = int(cconn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        cconn.execute("INSERT INTO actors(canonical_name, updated_at) VALUES('Actor B', '2026-12-13')")
+        aid2 = int(cconn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+        cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, content_type, title, fanart_path, tags_json, studio, created_at, updated_at) "
+            "VALUES('TEST-101', 'TEST-101', 'jav', 'Plot Film One', ?, '[\"职场\"]', 'S1', '2026-12-13', '2026-12-13')",
+            (str(fan1),),
+        )
+        i1 = int(cconn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, content_type, title, fanart_path, tags_json, studio, created_at, updated_at) "
+            "VALUES('TEST-102', 'TEST-102', 'jav', 'Plot Film Two', ?, '[]', 'Moodyz', '2026-12-13', '2026-12-13')",
+            (str(fan2),),
+        )
+        i2 = int(cconn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        cconn.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?), (?, ?)", (i1, aid1, i1, aid2))
+        cconn.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?)", (i2, aid1))
+
+    with ctx.db.user_db() as uconn:
+        uconn.execute(
+            "INSERT INTO media_chapters(canonical_key, chapters_json, summary, status, updated_at) "
+            "VALUES('TEST-101', ?, 'sum1', 'ok', '2026-12-13')",
+            (json.dumps([{"idx": 1, "title": "Opening", "tags": ["秘密要挟"], "quote_text": "这是秘密不能说"}]),),
+        )
+        uconn.execute(
+            "INSERT INTO media_chapters(canonical_key, chapters_json, summary, status, updated_at) "
+            "VALUES('TEST-102', ?, 'sum2', 'ok', '2026-12-13')",
+            (json.dumps([{"idx": 1, "title": "Tension", "tags": ["欲拒还迎"], "quote_text": "不要这样看着我"}]),),
+        )
+        uconn.execute("INSERT INTO media_plot_tags(canonical_key, tag_name, created_at) VALUES('TEST-101', '秘密要挟', '2026-12-13')")
+        uconn.execute("INSERT INTO media_plot_tags(canonical_key, tag_name, created_at) VALUES('TEST-102', '欲拒还迎', '2026-12-13')")
+
+    res = client.get("/api/user/plot-tags?limit=10", headers=admin)
+    assert res.status_code == 200
+    items = res.json()["items"]
+    by_tag = {row["tag"]: row for row in items}
+    assert "秘密要挟" in by_tag and "欲拒还迎" in by_tag
+    assert by_tag["秘密要挟"]["cover"].startswith("/api/v1/media/thumb/")
+    assert by_tag["欲拒还迎"]["cover"].startswith("/api/v1/media/thumb/")
+    assert by_tag["秘密要挟"]["cover"] != by_tag["欲拒还迎"]["cover"]
+    assert by_tag["秘密要挟"]["hook_quote"] == "这是秘密不能说"
+    assert len(by_tag["秘密要挟"]["covers"]) >= 1
+
+    # Unified multi-actor + studio composition on /api/user/browse
+    browse = client.get(f"/api/user/browse?actor_id={aid1},{aid2}&studio=S1", headers=admin)
+    assert browse.status_code == 200
+    keys = [x["number"] for x in browse.json()["items"]]
+    assert keys == ["TEST-101"]
+
+
+
 
 
 

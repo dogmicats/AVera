@@ -1884,11 +1884,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/ai/plot-tags")
     def compat_ai_plot_tags(limit: int = 80, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.subtitles.list_plot_tags_summary(limit=limit)
+        return ctx.subtitles.list_plot_tags_summary(limit=limit, sign_fn=_sign_fn(ctx))
 
     @router.get("/plot-tags")
     def compat_plot_tags_alias(q: str = "", limit: int = 80, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        res = ctx.subtitles.list_plot_tags_summary(limit=limit)
+        res = ctx.subtitles.list_plot_tags_summary(limit=limit, sign_fn=_sign_fn(ctx))
         items = list(res.get("items") or [])
         ql = q.strip().lower()
         if ql:
@@ -1901,6 +1901,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "count": int(x.get("film_count") or x.get("scene_count") or 0),
                 "scene_count": int(x.get("scene_count") or 0),
                 "film_count": int(x.get("film_count") or 0),
+                "cover": str(x.get("cover") or ""),
+                "covers": list(x.get("covers") or []),
+                "hook_quote": str(x.get("hook_quote") or ""),
                 "status": str(x.get("status") or "seed"),
             }
             for x in items

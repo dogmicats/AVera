@@ -4,18 +4,17 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
   ClipboardCopy,
-  Flame,
+  GalleryHorizontalEnd,
+  LayoutGrid,
   Layers,
   Magnet,
   Plus,
   Radar as RadarIcon,
   RefreshCw,
   RotateCcw,
-  ShieldAlert,
+  Search,
   SlidersHorizontal,
   Sparkles,
-  ThumbsDown,
-  ThumbsUp,
   X,
   Zap,
 } from 'lucide-react';
@@ -48,38 +47,74 @@ import {
   AmbientBackdrop,
   EmptyGlassState,
   GlassCapsule,
+  GlassIconButton,
   PrimaryCta,
   SectionHeader,
 } from '@/components/ui/GlassKit';
 
-type MainMode = 'pool_wall' | 'pool_swipe' | 'tombstones' | 'radar';
+type MainMode = 'radar' | 'pool' | 'tombstones';
+type PoolView = 'cards' | 'swipe';
+type PoolDecision = 'wanted' | 'ignored' | 'skipped';
+type PoolLink = NonNullable<PoolItem['links']>[number];
+
+// 部分来源将海报、链接和版本对比放在导入时的原始资料中。
+type ReviewItem = PoolItem & {
+  payload?: {
+    poster_url?: string;
+    links?: string[];
+    compare?: { current_label?: string; incoming_label?: string };
+  };
+};
 
 const kindLabels: Record<RadarKind, string> = {
   actor: '演员', studio: '厂牌', series: '系列', director: '导演', keyword: '关键词',
 };
-const inputClass = 'rounded-xl border border-[var(--stroke)] bg-[var(--card)] px-3 py-2 text-white';
+const inputClass = 'rounded-xl border border-[var(--stroke)] bg-[var(--card)] px-3 py-2 text-[var(--text-primary)]';
 
 function radarError(err: unknown) {
   if (err instanceof Error && /[\u4e00-\u9fff]/.test(err.message)) return err.message;
   return '请检查服务连接与账号权限后重试';
 }
 
-const FALLBACK_CHANNELS: PoolChannelConfig[] = [
-  { channel: 'actor_radar', name: '演员发售雷达', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
-  { channel: 'userscript', name: '油猴伴侣导入', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
-  { channel: 'rss', name: 'RSS 订阅流', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
-  { channel: 'javdb_watchlist', name: 'JavDB 想看片单', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
-  { channel: 'manual_mcp', name: '手动加入', is_builtin: true, enabled: true, dispatch_mode: 'manual_review' },
+const CHANNEL_LABELS: Record<string, string> = {
+  actor_radar: '雷达发现',
+  userscript: '油猴导入',
+  rss: 'RSS 订阅',
+  javdb_watchlist: 'JavDB 想看',
+  manual_mcp: '手动添加',
+};
+const FALLBACK_CHANNELS: PoolChannelConfig[] = Object.entries(CHANNEL_LABELS).map(([channel, name]) => ({
+  channel, name, is_builtin: true, enabled: true, dispatch_mode: 'manual_review',
+}));
+
+function channelLabel(channel: string, name?: string) {
+  if (Object.hasOwn(CHANNEL_LABELS, channel)) return CHANNEL_LABELS[channel];
+  if (name && name !== channel) return name;
+  return channel?.startsWith('custom:') ? channel.slice(7) : '其他来源';
+}
+
+const POOL_FILTERS = [
+  { key: '', label: '全部' },
+  { key: 'new', label: '待审' },
+  { key: 'upgrade_available', label: '可洗版' },
+  { key: 'wanted', label: '想看' },
+  { key: 'deferred', label: '延后' },
 ];
 
 const STATE_LABELS: Record<string, string> = {
-  new: '待审',
-  upgrade_available: '可洗版',
-  wanted: '已想看',
-  deferred: '已延后',
-  tombstoned: '已入墓碑',
-  owned_sufficient: '库存满足',
+  new: '待审', pending: '待审', upgrade_available: '待审',
+  wanted: '已想看', deferred: '已延后', tombstoned: '已忽略',
+  owned_sufficient: '已入库', fulfilled: '已入库',
 };
+
+function ignoredReason(reason: unknown) {
+  const value = String(reason || '').trim();
+  if (value === 'user_batch') return '批量忽略';
+  if (value === 'mcp_tombstone') return '助手代为忽略';
+  if (value === 'unsubscribed') return '已取消追更';
+  if (!value || value === 'user_skipped' || value === 'user_ignored') return '手动忽略';
+  return /^[a-z]+(_[a-z]+)+$/i.test(value) ? '已忽略' : value;
+}
 
 const RADAR_TABS = [
   { key: 'all', label: '全部缺片' },
@@ -107,16 +142,16 @@ function StatusBanner({ data, selected, syncing }: {
   const provider = data.providers?.find(p => p.in_cooldown || p.fail_count > 0);
   if (state?.last_status === 'error' || state?.last_error || failed || provider) {
     return (
-      <div role="alert" className="space-y-2 rounded-2xl border border-rose-400/30 bg-rose-500/10 px-4 py-3 text-rose-200">
+      <div role="alert" className="space-y-2 rounded-2xl border border-[var(--danger)]/30 bg-[var(--danger)]/10 px-4 py-3 text-[var(--danger)]">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-sm break-words">{failed && `${failed.actor_name} · `}
             {failed?.last_error || state?.last_error || provider?.last_error || state?.last_message || '数据源暂不可用，请稍后重试'}</span>
-          <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=scraper')}>去配代理 ›</GlassCapsule>
+          <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=scraper')}>检查连接设置 ›</GlassCapsule>
         </div>
         <div className="flex flex-wrap gap-2">
           {data.providers?.map(p => <span key={p.provider} title={p.last_error}
-            className={`rounded-full px-2 py-1 text-xs bg-black/25 ${p.in_cooldown ? 'text-amber-200' : p.fail_count ? 'text-rose-200' : 'text-emerald-200'}`}>
-            {p.provider}: {p.in_cooldown ? `冷却(${p.cooldown_mins}m)` : p.fail_count > 0 ? '异常' : '正常'}
+            className={`rounded-full px-2 py-1 text-xs bg-[var(--bg-root)]/65 ${p.in_cooldown ? 'text-[var(--gold)]' : p.fail_count ? 'text-[var(--danger)]' : 'text-[var(--text-primary)]'}`}>
+            {p.provider}: {p.in_cooldown ? `${p.cooldown_mins} 分钟后重试` : p.fail_count > 0 ? '异常' : '正常'}
           </span>)}
         </div>
       </div>
@@ -132,8 +167,8 @@ function StatusBanner({ data, selected, syncing }: {
 
 function RadarCover({ item, full = false }: { item: RadarItem; full?: boolean }) {
   return (
-    <span className={`relative grid place-items-center overflow-hidden bg-black/35 ${full ? 'rounded-2xl' : 'aspect-[1.48]'}`}>
-      <span className="col-start-1 row-start-1 font-bold tracking-wider text-[var(--text-faint)] py-12">{item.number}</span>
+    <span className={`relative grid place-items-center overflow-hidden bg-[var(--bg-root)]/65 ${full ? 'rounded-2xl' : 'aspect-[16/9]'}`}>
+      <span className="col-start-1 row-start-1 font-bold tracking-wider text-[var(--text-dim)]">{item.number}</span>
       {item.cover && <img key={item.cover} src={transport.resolveMediaUrl(item.cover)} alt={item.number}
         loading={full ? 'eager' : 'lazy'} onError={e => { e.currentTarget.hidden = true; }}
         className={full ? 'col-start-1 row-start-1 w-full max-h-[46dvh] object-contain' :
@@ -155,20 +190,20 @@ function CinemaGrid({ items, noise = false, busy, preview, change, copy }: {
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
       {items.map(it => {
         const wanted = it.state === 'wanted';
-        const [badge, color] = noise ? [it.noise_reason || '合集 / VR', 'bg-amber-300/90 text-black shadow-amber-500/20']
-          : it.bucket === 'upcoming' ? ['即将发售', 'bg-violet-500/90 shadow-violet-500/40']
-          : it.bucket === 'missing_new' ? ['新作未收', 'bg-rose-500/90 shadow-rose-500/40']
-          : [it.owned ? '已入库' : '待补档', 'bg-black/60 shadow-black/30'];
+        const [badge, color] = noise ? [it.noise_reason || '合集 / VR', 'bg-[var(--gold)] text-[var(--bg-root)]']
+          : it.bucket === 'upcoming' ? ['即将发售', 'bg-[var(--soft)] text-[var(--ink)]']
+          : it.bucket === 'missing_new' ? ['新作未收', 'bg-[var(--accent)] text-[var(--on-accent)]']
+          : [it.owned ? '已入库' : '待补档', 'bg-[var(--bg-root)]/75'];
         return (
           <article key={`${it.actor_id}-${it.number}`} className={`glass-card overflow-hidden ${wanted ? 'ring-1 ring-[var(--ink)]' : ''}`}>
             <button aria-haspopup="dialog" className="group w-full text-left cursor-pointer" onClick={() => preview(it)}>
               <span className="block relative">
                 <RadarCover item={it} />
                 <span className={`absolute top-3 left-3 max-w-[75%] truncate rounded-full px-2.5 py-1 text-xs font-semibold shadow-lg backdrop-blur-md ${color}`}>{badge}</span>
-                {wanted && <span className="absolute top-3 right-3 text-rose-400 rounded-full bg-black/60 px-2">♥</span>}
-                <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent pt-10 p-3 flex items-end justify-between gap-2 tabular-nums">
+                {wanted && <span className="absolute top-3 right-3 text-[var(--ink)] rounded-full bg-[var(--bg-root)]/75 px-2">♥</span>}
+                <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[var(--bg-root)]/90 to-transparent pt-10 p-3 flex items-end justify-between gap-2 tabular-nums">
                   <strong className="truncate tracking-wide">{it.number}</strong>
-                  <span className="text-xs text-white/85 shrink-0">{it.release_date}</span>
+                  <span className="text-xs text-[var(--text-primary)]/85 shrink-0">{it.release_date}</span>
                 </span>
               </span>
               <span className="block px-3 pt-3">
@@ -202,11 +237,16 @@ export const RadarPage: React.FC = () => {
   const [mode, setMode] = useState<MainMode>('radar');
   const [channel, setChannel] = useState('');
   const [stateFilter, setStateFilter] = useState('');
-  const [swipeIdx, setSwipeIdx] = useState(0);
+  const [poolView, setPoolView] = useState<PoolView>('cards');
+  const [reviewedIds, setReviewedIds] = useState<number[]>([]);
+  const [deciding, setDeciding] = useState(false);
+  const [ignoredSearch, setIgnoredSearch] = useState('');
+  const [batchMode, setBatchMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [batchActionSpec, setBatchActionSpec] = useState('');
   const [batchBusy, setBatchBusy] = useState(false);
-  const [sniffedMap, setSniffedMap] = useState<Record<string, Array<{ uri: string; kind?: string; label?: string; size_text?: string }>>>({});
+  const busy = deciding || batchBusy;
+  const [sniffedMap, setSniffedMap] = useState<Record<string, PoolLink[]>>({});
 
   // Custom sub-pool creation & channel policy drawer state
   const [createPoolOpen, setCreatePoolOpen] = useState(false);
@@ -233,20 +273,25 @@ export const RadarPage: React.FC = () => {
   const [preview, setPreview] = useState<RadarItem | null>(null);
   const [sniffing, setSniffing] = useState('');
 
-  const { data: poolRes, refetch: refetchPool, isLoading: poolLoading } = useQuery({
+  const { data: poolRes, refetch: refetchPool, isLoading: poolLoading, isFetching: refreshingPool, isError: poolError } = useQuery({
     queryKey: ['v1-pool-items', channel, stateFilter],
     queryFn: () => fetchPoolItems({ source_channel: channel || undefined, state: stateFilter || undefined, limit: 120 }),
-    enabled: !transport.isDemoMode() && (mode === 'pool_wall' || mode === 'pool_swipe'),
+    enabled: !transport.isDemoMode() && mode === 'pool',
   });
 
   const { data: poolChannelsRaw = [], refetch: refetchChannels } = useQuery({
     queryKey: ['v1-pool-channels'],
     queryFn: fetchPoolChannels,
-    enabled: !transport.isDemoMode() && (mode === 'pool_wall' || mode === 'pool_swipe'),
+    enabled: !transport.isDemoMode(),
   });
 
   const poolChannels: PoolChannelConfig[] = poolChannelsRaw.length > 0 ? poolChannelsRaw : FALLBACK_CHANNELS;
   const activeChannelObj = channel ? poolChannels.find((c) => c.channel === channel) : undefined;
+  const pendingCount = poolChannelsRaw.some(ch => ch.pending_count != null)
+    ? poolChannelsRaw.reduce((total, ch) => total + (ch.pending_count ?? 0), 0)
+    : poolRes?.counts && Object.keys(poolRes.counts).length
+      ? (poolRes.counts.new ?? 0) + (poolRes.counts.upgrade_available ?? 0)
+      : poolRes?.total;
   const poolPluginActions = (capabilities?.plugins?.actions || []).filter(
     (a) => !a.requires_admin || isAdmin,
   );
@@ -265,32 +310,54 @@ export const RadarPage: React.FC = () => {
     setPolicyMaxPerRun(String(f.max_per_run ?? 20));
   }, [activeChannelObj]);
 
+  const poolItems: ReviewItem[] = poolRes?.items ?? [];
+  const selectedOnPage = poolItems.filter(it => selectedIds.includes(it.id)).map(it => it.id);
+  const batchActive = batchMode || selectedIds.length > 0;
+  const exitBatch = () => {
+    setBatchMode(false);
+    setSelectedIds([]);
+    setBatchActionSpec('');
+  };
+  const changePoolView = (view: PoolView) => {
+    if (poolView === view) return;
+    exitBatch();
+    setReviewedIds([]);
+    setPoolView(view);
+  };
+  const selectChannel = (next: string) => {
+    setChannel(next);
+    setPolicyOpen(false);
+    setCreatePoolOpen(false);
+    setReviewedIds([]);
+    exitBatch();
+  };
+
   const toggleSelectPoolId = (id: number) =>
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
 
   const handleBatchDecide = async (decision: 'want' | 'tombstone' | 'defer') => {
-    if (selectedIds.length === 0) return;
+    if (!selectedOnPage.length || busy || poolError) return;
     setBatchBusy(true);
     try {
-      await batchDecidePoolItems({
-        item_ids: selectedIds,
+      const result = await batchDecidePoolItems({
+        item_ids: selectedOnPage,
         decision,
         trigger_action: decision === 'want' && batchActionSpec ? batchActionSpec : undefined,
       });
-      pushToast(
-        `已批量处理 ${selectedIds.length} 条（${decision === 'want' ? '标为想看' : decision === 'tombstone' ? '忽略并记入墓碑' : '延后'}）`,
-        'accent',
-      );
-      setSelectedIds([]);
-      await Promise.all([refetchPool(), refetchChannels()]);
+      const failed = Number(result.failed || 0);
+      const action = decision === 'want' ? '加入想看' : decision === 'tombstone' ? '忽略' : '延后';
+      if (failed) pushToast(`有 ${failed} 部未能${action}，请刷新后重试`, 'danger');
+      else pushToast(`已将 ${selectedOnPage.length} 部作品${action}`, 'accent');
+      exitBatch();
+      await refreshPool();
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : '批量处理失败', 'danger');
+      pushToast(`批量操作失败，${radarError(e)}`, 'danger');
     } finally {
       setBatchBusy(false);
     }
   };
 
-  const { data: tombstones = [], refetch: refetchTombstones } = useQuery({
+  const { data: tombstones = [], refetch: refetchTombstones, isLoading: ignoredLoading, isError: ignoredError } = useQuery({
     queryKey: ['v1-pool-tombstones'],
     queryFn: fetchPoolTombstones,
     enabled: !transport.isDemoMode() && mode === 'tombstones',
@@ -306,49 +373,44 @@ export const RadarPage: React.FC = () => {
   const running = Boolean(radarData?.syncing || radarData?.sync_state?.running);
   const syncing = startingSync || running;
 
-  const poolItems: PoolItem[] = poolRes?.items ?? [];
-  const swipeCandidates = poolItems.filter((it) => it.state === 'pending' || it.state === 'new' || it.state === 'wanted' || !it.state);
-  const currentSwipe = swipeCandidates[swipeIdx % Math.max(1, swipeCandidates.length)];
-
-  const handleDecision = async (item: PoolItem, decision: 'wanted' | 'ignored' | 'skipped') => {
+  const swipeCandidates = poolItems.filter(it => !reviewedIds.includes(it.id) &&
+    (!it.state || ['pending', 'new', 'wanted', 'upgrade_available'].includes(it.state) ||
+      (stateFilter === 'deferred' && it.state === 'deferred')));
+  const currentSwipe = poolError ? undefined : swipeCandidates[0];
+  const handleDecision = async (item: PoolItem, decision: PoolDecision) => {
+    if (busy) return;
     const label = item.number || item.canonical_key;
+    setDeciding(true);
     try {
       await decidePoolItem(item.id, decision);
       pushToast(
-        decision === 'wanted'
-          ? `${label} 已标为想看 ★`
-          : decision === 'ignored'
-            ? `${label} 已忽略并记入永久墓碑`
-            : `已跳过 ${label}`,
+        decision === 'wanted' ? `${label} 已加入想看` : decision === 'ignored' ? `${label} 已忽略` : `已跳过 ${label}`,
         decision === 'wanted' ? 'accent' : 'info',
       );
-      setSwipeIdx((i) => i + 1);
-      await Promise.all([refetchPool(), refetchChannels()]);
+      // 操作会改变服务端排序，按已审 ID 前进，避免刷新后跳过下一部。
+      if (poolView === 'swipe') setReviewedIds(prev => [...prev, item.id]);
+      setSelectedIds(prev => prev.filter(id => id !== item.id));
+      await refreshPool();
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : '审片操作失败', 'danger');
+      pushToast(`操作失败，${radarError(e)}`, 'danger');
+    } finally {
+      setDeciding(false);
     }
   };
 
-  // 键盘 Y / N / S 极速滑卡审片
   useEffect(() => {
-    if (mode !== 'pool_swipe' || !currentSwipe || drawer) return;
+    if (mode !== 'pool' || poolView !== 'swipe' || !currentSwipe || busy || drawer || createPoolOpen || policyOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      const k = e.key.toLowerCase();
-      if (k === 'y') {
-        e.preventDefault();
-        void handleDecision(currentSwipe, 'wanted');
-      } else if (k === 'n') {
-        e.preventDefault();
-        void handleDecision(currentSwipe, 'ignored');
-      } else if (k === 's') {
-        e.preventDefault();
-        void handleDecision(currentSwipe, 'skipped');
-      }
+      if (e.repeat || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented) return;
+      if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('input, textarea, select, [role="dialog"]'))) return;
+      const key = e.key.toLowerCase();
+      if (key !== 'y' && key !== 's' && key !== 'n') return;
+      e.preventDefault();
+      void handleDecision(currentSwipe, key === 'y' ? 'wanted' : key === 's' ? 'skipped' : 'ignored');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [mode, currentSwipe, drawer]);
+  }, [mode, poolView, currentSwipe, busy, drawer, createPoolOpen, policyOpen]);
 
   const handleSniff = async (ck: string) => {
     setSniffing(ck);
@@ -359,10 +421,10 @@ export const RadarPage: React.FC = () => {
       if (links.length === 0) {
         pushToast(`${ck} 暂未嗅探到可用磁力/ED2K 链接`, 'info');
       } else {
-        pushToast(`已嗅探 ${ck} Top ${links.length} 优选链接`, 'accent');
+        pushToast(`为 ${ck} 找到 ${links.length} 条链接`, 'accent');
       }
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : '磁力嗅探失败', 'danger');
+      pushToast(`查找链接失败，${radarError(e)}`, 'danger');
     } finally {
       setSniffing('');
     }
@@ -394,8 +456,20 @@ export const RadarPage: React.FC = () => {
     enabled: mode === 'radar' && !transport.isDemoMode(),
   });
 
-  const refreshPool = () => Promise.all(['v1-pool-items', 'v1-pool-channels'].map(key =>
+  const refreshPool = () => Promise.all(['v1-pool-items', 'v1-pool-channels', 'v1-pool-tombstones'].map(key =>
     qc.invalidateQueries({ queryKey: [key] })));
+  const restore = useMutation({
+    mutationFn: restoreTombstone,
+    onSuccess: async (_, key) => {
+      pushToast(`已恢复 ${key}`, 'accent');
+      await refreshPool();
+    },
+    onError: err => pushToast(`恢复失败，${radarError(err)}`, 'danger'),
+  });
+  const ignoredQuery = ignoredSearch.trim().toLowerCase();
+  const ignoredItems = tombstones.filter(t =>
+    [t.number, t.canonical_key].some(value => String(value || '').toLowerCase().includes(ignoredQuery)));
+
   const refreshRadar = () => Promise.all(['radar', 'actor'].map(key =>
     qc.invalidateQueries({ queryKey: [key] })));
 
@@ -413,9 +487,9 @@ export const RadarPage: React.FC = () => {
     try {
       const res = await triggerRadarSync(actorId, scan);
       if (res.actors_checked != null && res.discovered != null && res.enqueued_to_pool != null) {
-        pushToast(`已巡检 ${res.actors_checked} 位订阅目标，发现 ${res.discovered} 条新作，入池 ${res.enqueued_to_pool} 条`, 'accent');
+        pushToast(`已检查 ${res.actors_checked} 项追更，发现 ${res.discovered} 部新作，${res.enqueued_to_pool} 部加入待审池`, 'accent');
       } else {
-        pushToast('已提交雷达同步任务', 'info');
+        pushToast('正在更新追更雷达', 'info');
       }
       await Promise.all([refreshRadar(), refreshPool()]);
     } catch (err) {
@@ -450,24 +524,24 @@ export const RadarPage: React.FC = () => {
         setTarget('');
         setActorId(0);
         setRadarTab('all');
-        setMode('radar');
+        switchTab('radar');
         pushToast('订阅已保存，可以立即同步雷达', 'accent');
         await refreshRadar();
       } else {
         if (!post.trim()) return;
         // 复用订阅池的多番号拆分、去重与库存过滤规则。
         const res = await importPoolBatch([{ body: post.trim() }], 'manual_mcp');
-        if (res.skipped_channel_disabled) throw new Error('手动入池已停用，请在订阅池设置中开启');
-        if (!res.ok) throw new Error('入池失败，请稍后重试');
+        if (res.skipped_channel_disabled) throw new Error('手动添加已暂停，请在待审池的「手动添加」规则中开启');
+        if (!res.ok) throw new Error('添加失败，请稍后重试');
         const added = res.inserted_new + res.upgrade_available;
         const skipped = res.skipped_owned + res.skipped_tombstone + res.skipped_filtered;
         if (!added && !skipped) throw new Error('没有识别到番号，请使用 ABC-123 格式');
-        pushToast(`入池 ${added} 条，跳过已入库或已过滤的 ${skipped} 条`, added ? 'accent' : 'info');
+        pushToast(`已添加 ${added} 条，跳过已入库或已过滤的 ${skipped} 条`, added ? 'accent' : 'info');
         setPost('');
-        setChannel('manual_mcp');
+        selectChannel('manual_mcp');
         setStateFilter('');
-        setSelectedIds([]);
-        setMode('pool_wall');
+        setPoolView('cards');
+        setMode('pool');
         await refreshPool();
       }
       setDrawer(null);
@@ -523,56 +597,170 @@ export const RadarPage: React.FC = () => {
     if (links) results.current?.scrollIntoView({ block: 'nearest' });
   }, [links]);
   const openDrawer = (next: 'subscribe' | 'import') => {
-    if (transport.isDemoMode()) pushToast('连接服务器后即可添加订阅和入池', 'info');
-    else setDrawer(drawer === next ? null : next);
+    if (transport.isDemoMode()) pushToast('连接服务器后即可追更或添加番号', 'info');
+    else {
+      setCreatePoolOpen(false);
+      setPolicyOpen(false);
+      setDrawer(drawer === next ? null : next);
+    }
+  };
+
+  const switchTab = (next: MainMode) => {
+    if (mode === next) return;
+    setDrawer(null);
+    setPolicyOpen(false);
+    setCreatePoolOpen(false);
+    exitBatch();
+    setReviewedIds([]);
+    setMode(next);
+  };
+
+  const renderPoolCard = (item: ReviewItem) => {
+    const it = { ...item, cover: item.cover || item.payload?.poster_url };
+    const number = it.number || it.canonical_key;
+    const source = channelLabel(it.source_channel, poolChannels.find(ch => ch.channel === it.source_channel)?.name);
+    const swipe = poolView === 'swipe';
+    const checked = selectedIds.includes(it.id);
+    const comparison = it.payload?.compare;
+    const upgrade = !!it.upgrade_available || it.state === 'upgrade_available';
+    const importedLinks = Array.isArray(it.payload?.links) ? it.payload.links : [];
+    const existingLinks = it.links?.length ? it.links : importedLinks
+      .filter(uri => /^(magnet:|ed2k:)/i.test(uri)).map(uri => ({ uri }));
+    const resources: PoolLink[] = sniffedMap[it.canonical_key]?.length ? sniffedMap[it.canonical_key] : existingLinks;
+    const sniffButton = (
+      <GlassCapsule size="sm" disabled={!!sniffing || transport.isDemoMode()} onClick={() => void handleSniff(it.canonical_key)}>
+        <Magnet className="size-3.5" />
+        {sniffing === it.canonical_key ? '嗅探中…' : swipe ? '嗅探磁力' : '磁力'}
+      </GlassCapsule>
+    );
+
+    return (
+      <article key={it.id} className={`group glass-card flex min-w-0 flex-col overflow-hidden ${swipe ? 'mx-auto max-w-xl edge-light' : ''} ${checked ? 'ring-2 ring-[var(--ink)]' : ''}`}>
+        <div className="relative aspect-[16/9] overflow-hidden bg-linear-to-br from-[var(--soft)] via-[var(--card)] to-[var(--bg-root)]">
+          <div className="absolute inset-0 grid place-items-center px-4" aria-hidden="true">
+            <strong className="max-w-full truncate font-mono text-2xl tracking-wider text-[var(--ink)]">{number}</strong>
+          </div>
+          {it.cover && <img key={it.cover} src={transport.resolveMediaUrl(it.cover)} alt={number}
+            loading={swipe ? 'eager' : 'lazy'} onError={e => { e.currentTarget.hidden = true; }}
+            className="absolute inset-0 w-full h-full object-cover object-[50%_20%]" />}
+          <div className="absolute inset-x-0 top-0 flex items-start justify-between gap-1.5 p-2.5 text-[11px] font-medium">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate rounded-full bg-[var(--bg-root)]/80 px-2 py-1 backdrop-blur-md" title={source}>{source}</span>
+              <span className="shrink-0 rounded-full bg-[var(--soft)] px-2 py-1 text-[var(--ink)]">{STATE_LABELS[it.state] || '待审'}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {upgrade && <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-root)]/90 px-2 py-1 text-[var(--gold)]">
+                <Sparkles className="size-3" /> 可洗版
+              </span>}
+              {!swipe && <label className={`cursor-pointer items-center rounded-lg bg-[var(--bg-root)]/75 p-1.5 ${batchActive ? 'flex' : 'hidden group-hover:flex'}`}>
+                <input type="checkbox" aria-label={`选择 ${number}`} checked={checked} disabled={busy}
+                  onChange={() => toggleSelectPoolId(it.id)} className="size-4 cursor-pointer accent-[var(--accent)]" />
+              </label>}
+            </div>
+          </div>
+          <div className="absolute inset-x-0 bottom-0 flex items-end justify-between gap-2 bg-linear-to-t from-[var(--bg-root)]/90 to-transparent px-3 pb-2.5 pt-8">
+            <strong className="truncate font-mono text-sm tracking-wide">{it.cover && number}</strong>
+            <span className="shrink-0 text-xs tabular-nums">{swipe ? `剩余 ${swipeCandidates.length} 部` : it.release_date}</span>
+          </div>
+        </div>
+
+        <div className={`flex flex-1 flex-col gap-3 ${swipe ? 'p-4 sm:p-5' : 'p-3'}`}>
+          <div className="flex items-start justify-between gap-2">
+            <h3 className={`line-clamp-2 break-words font-semibold ${swipe ? 'text-base' : 'min-h-10 text-sm leading-5'}`}>
+              {it.title || it.actor_name || number}
+            </h3>
+            {swipe && <div className="shrink-0">{sniffButton}</div>}
+          </div>
+          {upgrade && <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--gold)]/25 bg-[var(--gold)]/10 px-2.5 py-2 text-xs text-[var(--gold)]">
+            <span>库内 · {it.owned_summary || comparison?.current_label || '已有版本'}</span>
+            {!!it.owned_marks?.length && <MarkBadges marks={it.owned_marks} size="xs" />}
+            <span>→ {comparison?.incoming_label || '更高画质'}</span>
+          </div>}
+
+          {resources.length > 0 && <div className="space-y-1 text-xs">
+            <div className="flex items-center justify-between pb-1 text-[var(--text-dim)]">
+              <span>优选链接</span>
+              <button type="button" className="cursor-pointer text-[var(--ink)] hover:underline" onClick={() => copyAllLinks(resources)}>
+                复制全部（{resources.length}）
+              </button>
+            </div>
+            {resources.slice(0, 3).map((link, index) => (
+              <button type="button" key={index} onClick={() => void copy(link.uri, '已复制资源链接')}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-lg bg-[var(--bg-root)]/50 px-2.5 py-2 text-left hover:bg-[var(--soft)]">
+                <span className="flex-1 truncate">{index + 1}. {link.label || (link.kind?.toLowerCase() === 'ed2k' || /^ed2k:/i.test(link.uri) ? 'ED2K' : '磁力链接')}</span>
+                <span className="text-[var(--text-dim)]">{link.size_text}</span>
+                <span className="inline-flex shrink-0 items-center gap-1 text-[var(--ink)]"><ClipboardCopy className="size-3" />复制</span>
+              </button>
+            ))}
+          </div>}
+
+          {swipe ? <div className="space-y-3">
+            <p className="text-center text-xs tracking-wide text-[var(--text-dim)]">Y 想看 · S 跳过 · N 忽略</p>
+            <div className="grid grid-cols-3 gap-2 whitespace-nowrap">
+              <PrimaryCta size="lg" className="px-2!" disabled={busy} onClick={() => void handleDecision(it, 'wanted')}>♡ 想看</PrimaryCta>
+              <GlassCapsule size="lg" disabled={busy} onClick={() => void handleDecision(it, 'skipped')}>跳过</GlassCapsule>
+              <GlassCapsule size="lg" disabled={busy} onClick={() => void handleDecision(it, 'ignored')}>忽略</GlassCapsule>
+            </div>
+          </div> : <div className="mt-auto flex items-center gap-1.5 whitespace-nowrap">
+            <PrimaryCta size="sm" className="flex-1" disabled={busy} onClick={() => void handleDecision(it, 'wanted')}>
+              {it.state === 'wanted' ? '♥ 想看' : '♡ 想看'}
+            </PrimaryCta>
+            <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'ignored')}>忽略</GlassCapsule>
+            {sniffButton}
+          </div>}
+        </div>
+      </article>
+    );
   };
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-5">
       <AmbientBackdrop />
 
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <header className="relative flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-2xl font-bold text-white tracking-tight">订阅池与雷达</h1>
+          <h1 className="text-2xl font-bold tracking-tight">订阅与追更</h1>
+          <nav aria-label="订阅与追更" className="glass-bar edge-light edge-light-subtle flex items-center gap-1 whitespace-nowrap rounded-full p-1">
+            <GlassCapsule size="sm" active={mode === 'radar'} aria-pressed={mode === 'radar'} onClick={() => switchTab('radar')}>
+              <RadarIcon className="size-3.5" /> 追更雷达
+            </GlassCapsule>
+            <GlassCapsule size="sm" active={mode === 'pool'} aria-pressed={mode === 'pool'} onClick={() => switchTab('pool')}>
+              待审池
+              {pendingCount != null && <span className="rounded-full bg-[var(--stroke-hi)] px-1.5 text-[11px] tabular-nums" aria-live="polite">
+                {pendingCount}
+              </span>}
+            </GlassCapsule>
+            <GlassCapsule size="sm" dim active={mode === 'tombstones'} aria-pressed={mode === 'tombstones'} onClick={() => switchTab('tombstones')}>
+              已忽略
+            </GlassCapsule>
+          </nav>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-2xl lg:rounded-full glass-bar edge-light-subtle edge-light">
-          <GlassCapsule size="sm" active={mode === 'radar'} onClick={() => setMode('radar')}>
-            <RadarIcon className="w-3.5 h-3.5" /> 演员发售雷达
+        <div className="flex max-w-full items-center gap-1.5 overflow-x-auto whitespace-nowrap py-1.5 sm:overflow-visible [&>button]:shrink-0">
+          <GlassCapsule size="sm" active={drawer === 'subscribe'} aria-expanded={drawer === 'subscribe'} disabled={saving}
+            onClick={() => openDrawer('subscribe')}>
+            <Plus className="size-3.5" /> 追更
           </GlassCapsule>
-          <GlassCapsule size="sm" active={mode === 'pool_wall'} onClick={() => setMode('pool_wall')}>
-            <Layers className="w-3.5 h-3.5" /> 订阅池卡片墙{poolRes && ` (${poolRes.total ?? poolItems.length})`}
+          <GlassCapsule size="sm" active={drawer === 'import'} aria-expanded={drawer === 'import'} disabled={saving}
+            onClick={() => openDrawer('import')}>
+            <Plus className="size-3.5" /> 粘贴番号
           </GlassCapsule>
-          <GlassCapsule size="sm" active={mode === 'pool_swipe'} onClick={() => setMode('pool_swipe')}>
-            <Flame className="w-3.5 h-3.5" /> 极速滑卡 (Y/N/S)
-          </GlassCapsule>
-          <GlassCapsule size="sm" active={mode === 'tombstones'} onClick={() => setMode('tombstones')}>
-            <ShieldAlert className="w-3.5 h-3.5" /> 墓碑台账
-          </GlassCapsule>
+          {mode === 'radar' && <>
+            <GlassCapsule size="sm" dim disabled={syncing || transport.isDemoMode()} onClick={() => void handleSync('full')}>
+              全量深扫
+            </GlassCapsule>
+            <PrimaryCta size="sm" disabled={syncing || transport.isDemoMode()} onClick={() => void handleSync('incremental')}>
+              <RefreshCw className={`size-3.5 ${syncing ? 'animate-spin' : ''}`} /> 增量更新
+            </PrimaryCta>
+          </>}
         </div>
-      </div>
-
-      <div className="flex flex-wrap justify-between gap-2">
-        <div className="flex flex-wrap gap-2">
-          <GlassCapsule active={drawer === 'subscribe'} aria-expanded={drawer === 'subscribe'} disabled={saving} onClick={() => openDrawer('subscribe')}>
-            <Plus className="size-4" /> 添加追更订阅
-          </GlassCapsule>
-          <GlassCapsule active={drawer === 'import'} aria-expanded={drawer === 'import'} disabled={saving} onClick={() => openDrawer('import')}>
-            <Plus className="size-4" /> 手动入池
-          </GlassCapsule>
-        </div>
-        {mode === 'radar' && <div className="flex gap-2">
-          <GlassCapsule disabled={syncing || transport.isDemoMode()} onClick={() => void handleSync('full')}>全量深扫</GlassCapsule>
-          <PrimaryCta disabled={syncing || transport.isDemoMode()} onClick={() => void handleSync('incremental')}>
-            <RefreshCw className={`size-4 ${syncing ? 'animate-spin' : ''}`} /> 增量更新
-          </PrimaryCta>
-        </div>}
-      </div>
+      </header>
 
       {drawer && (
-        <form onSubmit={saveEntry} className="glass-card space-y-4 p-5">
+        <form key={drawer} onSubmit={saveEntry}
+          className="glass-card relative p-4 motion-safe:transition-all! motion-safe:duration-200 starting:-translate-y-2 starting:opacity-0">
           <fieldset disabled={saving} className="flex flex-wrap items-center gap-3 text-sm">
             {drawer === 'subscribe' ? <>
-              <select aria-label="订阅维度" className={inputClass} value={kind} onChange={e => setKind(e.target.value as RadarKind)}>
+              <select aria-label="追更类型" className={inputClass} value={kind} onChange={e => setKind(e.target.value as RadarKind)}>
                 {Object.entries(kindLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </select>
               <input required aria-label="订阅名称" value={target} onChange={e => setTarget(e.target.value)}
@@ -587,101 +775,93 @@ export const RadarPage: React.FC = () => {
                 value={post} onChange={e => setPost(e.target.value)} placeholder="粘贴多个番号或整段帖子，自动拆分去重。例如 ABC-123、DEF-456" />
             )}
             <PrimaryCta type="submit" disabled={saving || !(drawer === 'subscribe' ? target : post).trim()}>
-              {saving ? '提交中…' : drawer === 'subscribe' ? '保存订阅' : '添加到订阅池'}
+              {saving ? '提交中…' : drawer === 'subscribe' ? '保存订阅' : '加入待审池'}
             </PrimaryCta>
+            <GlassCapsule disabled={saving} onClick={() => setDrawer(null)}>取消</GlassCapsule>
           </fieldset>
         </form>
       )}
 
-      {/* Mode 1: 分来源订阅池卡片墙 */}
-      {mode === 'pool_wall' ? (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            {/* 动态分池切换栏（内置 5 池 + 任意自定义子池 + 实时待审角标） */}
-            <div className="flex flex-wrap items-center gap-1.5" data-testid="pool-channels-bar">
-              <GlassCapsule
-                size="sm"
-                active={channel === ''}
-                onClick={() => {
-                  setChannel('');
-                  setSelectedIds([]);
-                }}
-              >
-                全部子池
-              </GlassCapsule>
-              {poolChannels.map((ch) => {
-                const pending = Number(ch.pending_count ?? 0);
-                const isAuto = ch.dispatch_mode === 'auto_push';
-                return (
-                  <GlassCapsule
-                    key={ch.channel}
-                    size="sm"
-                    active={channel === ch.channel}
-                    onClick={() => {
-                      setChannel(ch.channel);
-                      setSelectedIds([]);
-                    }}
-                    className={!ch.enabled ? 'opacity-55' : ''}
-                  >
-                    {isAuto ? <Zap className="w-3 h-3 text-amber-300" /> : null}
-                    <span>{ch.name || ch.channel}</span>
-                    {pending > 0 ? (
-                      <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-white/15 tabular-nums">
-                        {pending}
-                      </span>
-                    ) : null}
+      {mode === 'pool' && (
+        <section className="relative min-w-0 space-y-4">
+          <div className="space-y-1">
+            <div data-testid="pool-channels-bar" className="flex items-center gap-2 border-b border-[var(--stroke)] pb-1.5">
+              <div role="group" aria-label="来源" className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto whitespace-nowrap py-1.5">
+                <GlassCapsule size="sm" active={!channel} aria-pressed={!channel} onClick={() => selectChannel('')}>全部</GlassCapsule>
+                {poolChannels.map(ch => (
+                  <GlassCapsule key={ch.channel} size="sm" active={channel === ch.channel} aria-pressed={channel === ch.channel}
+                    onClick={() => selectChannel(ch.channel)} className={ch.enabled ? 'shrink-0' : 'shrink-0 opacity-60'}>
+                    {ch.dispatch_mode === 'auto_push' && <Zap className="size-3 text-[var(--gold)]" aria-label="自动推送" />}
+                    <span className="max-w-36 truncate">{channelLabel(ch.channel, ch.name)}</span>
+                    {ch.pending_count != null && <span className="rounded-full bg-[var(--stroke-hi)] px-1.5 text-[11px] tabular-nums">
+                      {ch.pending_count}
+                    </span>}
                   </GlassCapsule>
-                );
-              })}
-              {isAdmin && !transport.isDemoMode() ? (
-                <GlassCapsule
-                  size="sm"
-                  active={createPoolOpen}
-                  onClick={() => setCreatePoolOpen((v) => !v)}
-                  data-testid="btn-create-subpool"
-                >
-                  <Plus className="w-3.5 h-3.5 text-[var(--ink)]" /> 新建子池
-                </GlassCapsule>
-              ) : null}
+                ))}
+                {isAdmin && !transport.isDemoMode() && (
+                  <GlassCapsule size="sm" data-testid="btn-create-subpool" active={createPoolOpen} aria-expanded={createPoolOpen}
+                    className="shrink-0" onClick={() => {
+                      setDrawer(null);
+                      setPolicyOpen(false);
+                      setCreatePoolOpen(v => !v);
+                    }}>
+                    <Plus className="size-3.5" /> 新建子池
+                  </GlassCapsule>
+                )}
+              </div>
+              {activeChannelObj && <GlassCapsule size="sm" className="shrink-0" active={policyOpen} aria-expanded={policyOpen}
+                onClick={() => {
+                  setDrawer(null);
+                  setCreatePoolOpen(false);
+                  setPolicyOpen(v => !v);
+                }}>
+                <SlidersHorizontal className="size-3.5" /> 规则
+              </GlassCapsule>}
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
-              {[
-                { key: '', label: '全部活跃' },
-                { key: 'new', label: '待审新作' },
-                { key: 'upgrade_available', label: '可洗版' },
-                { key: 'wanted', label: '已想看' },
-                { key: 'deferred', label: '已延后' },
-              ].map((st) => (
-                <GlassCapsule key={st.key || 'all'} size="sm" active={stateFilter === st.key} onClick={() => setStateFilter(st.key)}>
-                  {st.label}
-                </GlassCapsule>
-              ))}
-              {poolItems.length > 0 ? (
-                <GlassCapsule
-                  size="sm"
-                  onClick={() =>
-                    setSelectedIds((prev) =>
-                      prev.length === poolItems.length ? [] : poolItems.map((x) => x.id),
-                    )
-                  }
-                >
-                  {selectedIds.length === poolItems.length ? '取消全选' : '全选本页'}
-                </GlassCapsule>
-              ) : null}
-              <GlassCapsule
-                size="sm"
-                onClick={() => {
-                  void refetchPool();
-                  void refetchChannels();
-                }}
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-              </GlassCapsule>
+            <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+              <div role="group" aria-label="作品状态" className="flex min-w-0 items-center gap-1.5 overflow-x-auto py-2">
+                {POOL_FILTERS.map(st => (
+                  <GlassCapsule key={st.key} size="sm" active={stateFilter === st.key} aria-pressed={stateFilter === st.key}
+                    onClick={() => {
+                      if (stateFilter === st.key) return;
+                      setStateFilter(st.key);
+                      setReviewedIds([]);
+                      exitBatch();
+                    }}>
+                    {st.label}
+                  </GlassCapsule>
+                ))}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <div role="group" aria-label="浏览方式" className="glass-bar flex gap-1 rounded-full p-1">
+                  <GlassCapsule size="sm" active={poolView === 'cards'} aria-pressed={poolView === 'cards'} onClick={() => changePoolView('cards')}>
+                    <LayoutGrid className="hidden size-3.5 sm:block" /> 卡片
+                  </GlassCapsule>
+                  <GlassCapsule size="sm" active={poolView === 'swipe'} aria-pressed={poolView === 'swipe'} onClick={() => changePoolView('swipe')}>
+                    <GalleryHorizontalEnd className="hidden size-3.5 sm:block" /> 滑卡
+                  </GlassCapsule>
+                </div>
+                <GlassCapsule size="sm" active={batchActive} aria-pressed={batchActive} disabled={busy}
+                  onClick={() => {
+                    if (batchActive) exitBatch();
+                    else {
+                      changePoolView('cards');
+                      setBatchMode(true);
+                    }
+                  }}>批量</GlassCapsule>
+                <GlassIconButton round title="刷新待审池" aria-label="刷新待审池" disabled={refreshingPool || transport.isDemoMode()}
+                  onClick={() => {
+                    setReviewedIds([]);
+                    void Promise.all([refetchPool(), refetchChannels()]);
+                  }}>
+                  <RefreshCw className={`size-3.5 ${refreshingPool ? 'animate-spin' : ''}`} />
+                </GlassIconButton>
+              </div>
             </div>
           </div>
 
-          {/* 管理员新建自定义订阅子池表单 */}
+          {/* 管理员新建子池表单 */}
           {createPoolOpen && isAdmin ? (
             <form
               data-testid="create-subpool-form"
@@ -689,7 +869,7 @@ export const RadarPage: React.FC = () => {
                 e.preventDefault();
                 const rawSlug = newPoolSlug.trim().toLowerCase();
                 if (!rawSlug) {
-                  pushToast('请填写子池标识（如 custom:s1_4k）', 'danger');
+                  pushToast('请填写子池短名（如 s1_4k）', 'danger');
                   return;
                 }
                 const slug = rawSlug.includes(':') ? rawSlug : `custom:${rawSlug}`;
@@ -702,53 +882,50 @@ export const RadarPage: React.FC = () => {
                     dispatch_mode: newPoolMode,
                     poll_interval_minutes: Math.max(0, Number(newPoolInterval) || 0),
                   });
-                  pushToast(`自定义子池「${newPoolName.trim() || slug}」已创建`, 'accent');
+                  pushToast(`自定义子池「${newPoolName.trim() || rawSlug}」已创建`, 'accent');
                   setNewPoolSlug('');
                   setNewPoolName('');
                   setNewPoolMode('manual_review');
                   setNewPoolInterval('0');
                   setCreatePoolOpen(false);
                   await refetchChannels();
-                  setChannel(slug);
+                  selectChannel(slug);
                 } catch (err) {
-                  pushToast(err instanceof Error ? err.message : '创建子池失败', 'danger');
+                  pushToast(`创建子池失败，${radarError(err)}`, 'danger');
                 } finally {
                   setCreatingPool(false);
                 }
               }}
-              className="p-4 rounded-2xl bg-black/30 border border-[rgba(var(--ink-rgb),0.4)] space-y-3 text-xs"
+              className="glass-card p-4 space-y-3 text-xs"
             >
-              <div className="font-semibold text-white">新建自定义订阅子池</div>
+              <div className="font-semibold text-[var(--text-primary)]">新建子池</div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 <input
                   value={newPoolSlug}
                   onChange={(e) => setNewPoolSlug(e.target.value)}
-                  placeholder="子池标识（如 s1_4k）"
-                  className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                  placeholder="子池短名（如 s1_4k）"
+                  className={inputClass}
                 />
                 <input
                   value={newPoolName}
                   onChange={(e) => setNewPoolName(e.target.value)}
                   placeholder="显示名称（如 S1 4K 精选）"
-                  className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                  className={inputClass}
                 />
                 <select
                   value={newPoolMode}
                   onChange={(e) => setNewPoolMode(e.target.value as 'manual_review' | 'auto_push')}
-                  className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                  className={inputClass}
                 >
-                  <option value="manual_review" className="bg-[#161215]">人工审片（先看卡再决定）</option>
-                  <option value="auto_push" className="bg-[#161215]">自动推送（命中规则免审直推）</option>
+                  <option value="manual_review" className="bg-[var(--card)]">人工审片（先看卡再决定）</option>
+                  <option value="auto_push" className="bg-[var(--card)]">自动推送（符合规则时直接推送）</option>
                 </select>
-                <input
-                  type="number"
-                  min={0}
-                  max={10080}
-                  value={newPoolInterval}
-                  onChange={(e) => setNewPoolInterval(e.target.value)}
-                  placeholder="轮询间隔分钟（0=手动）"
-                  className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-                />
+                <label className="flex items-center gap-2 whitespace-nowrap text-[var(--text-dim)]">
+                  检查间隔
+                  <input type="number" min={0} max={10080} value={newPoolInterval} className={`min-w-0 flex-1 ${inputClass}`}
+                    onChange={e => setNewPoolInterval(e.target.value)} />
+                  分钟（0 为手动）
+                </label>
               </div>
               <div className="flex justify-end gap-2">
                 <GlassCapsule size="sm" onClick={() => setCreatePoolOpen(false)}>取消</GlassCapsule>
@@ -760,28 +937,27 @@ export const RadarPage: React.FC = () => {
           ) : null}
 
           {/* 当前子池分池策略 + 过滤规则配置（manual_review / auto_push + auto_push_filters） */}
-          {activeChannelObj ? (
+          {activeChannelObj && policyOpen ? (
             (() => {
               const chObj = activeChannelObj;
               const isAuto = chObj.dispatch_mode === 'auto_push';
               return (
-                <div className="rounded-2xl bg-white/[0.04] border border-[var(--stroke)] overflow-hidden text-xs" data-testid="channel-policy-bar">
+                <div className="glass-card overflow-hidden text-xs" data-testid="channel-policy-bar">
                   <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2 text-[var(--text-dim)]">
-                      <strong className="text-white">{chObj.name || chObj.channel}</strong>
-                      <span className="font-mono text-[10px] text-[var(--text-faint)]">{chObj.channel}</span>
+                      <strong className="text-[var(--text-primary)]">{channelLabel(chObj.channel, chObj.name)}</strong>
                       <span
                         className={[
                           'px-2 py-0.5 rounded-full text-[10px]',
-                          chObj.enabled ? 'bg-emerald-500/15 text-emerald-300' : 'bg-white/10 text-[var(--text-faint)]',
+                          chObj.enabled ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-[var(--stroke-hi)] text-[var(--text-dim)]',
                         ].join(' ')}
                       >
                         {chObj.enabled ? '启用中' : '已暂停'}
                       </span>
                       <span>·</span>
-                      <span>{isAuto ? '⚡ 自动推送模式' : '人工审片模式'}</span>
+                      <span>{isAuto ? '自动推送' : '人工审片'}</span>
                       {chObj.poll_interval_minutes ? (
-                        <span className="text-[11px] text-[var(--text-faint)]">· 每 {chObj.poll_interval_minutes} 分钟轮询</span>
+                        <span className="text-[11px] text-[var(--text-dim)]">· 每 {chObj.poll_interval_minutes} 分钟检查一次</span>
                       ) : null}
                     </div>
                     {isAdmin ? (
@@ -789,54 +965,59 @@ export const RadarPage: React.FC = () => {
                         <GlassCapsule
                           size="sm"
                           active={isAuto}
+                          disabled={savingPolicy}
                           onClick={async () => {
                             const nextMode = isAuto ? 'manual_review' : 'auto_push';
-                            await updatePoolChannel(chObj.channel, { dispatch_mode: nextMode });
-                            pushToast(`「${chObj.name || chObj.channel}」已切换为${nextMode === 'auto_push' ? '自动推送' : '人工审片'}`, 'accent');
-                            await refetchChannels();
+                            setSavingPolicy(true);
+                            try {
+                              await updatePoolChannel(chObj.channel, { dispatch_mode: nextMode });
+                              pushToast(isAuto ? '已切回人工审片' : '已开启自动推送', 'accent');
+                              await refetchChannels();
+                            } catch (err) {
+                              pushToast(`切换失败，${radarError(err)}`, 'danger');
+                            } finally {
+                              setSavingPolicy(false);
+                            }
                           }}
                         >
                           <Zap className="w-3 h-3" /> {isAuto ? '切回人工审片' : '开启自动推送'}
-                        </GlassCapsule>
-                        <GlassCapsule size="sm" active={policyOpen} onClick={() => setPolicyOpen((v) => !v)}>
-                          <SlidersHorizontal className="w-3 h-3" /> 过滤与推送规则
                         </GlassCapsule>
                       </div>
                     ) : null}
                   </div>
 
-                  {policyOpen && isAdmin ? (
-                    <div className="px-4 py-3.5 border-t border-[var(--stroke)] bg-black/25 space-y-3">
+                  {isAdmin ? (
+                    <div className="px-4 py-3.5 border-t border-[var(--stroke)] bg-[var(--bg-root)]/65 space-y-3">
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                         <div>
-                          <label className="block text-[11px] text-[var(--text-faint)] mb-1">屏蔽关键词（逗号分隔）</label>
+                          <label className="block text-[11px] text-[var(--text-dim)] mb-1">屏蔽关键词（逗号分隔）</label>
                           <input
                             value={policyBlocked}
                             onChange={(e) => setPolicyBlocked(e.target.value)}
                             placeholder="VR, 合集, BEST, 总集篇"
-                            className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                            className={`w-full ${inputClass}`}
                           />
                         </div>
                         <div>
-                          <label className="block text-[11px] text-[var(--text-faint)] mb-1">单次自动推送上限</label>
+                          <label className="block text-[11px] text-[var(--text-dim)] mb-1">单次自动推送上限</label>
                           <input
                             type="number"
                             min={1}
                             max={200}
                             value={policyMaxPerRun}
                             onChange={(e) => setPolicyMaxPerRun(e.target.value)}
-                            className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                            className={`w-full ${inputClass}`}
                           />
                         </div>
                         <div>
-                          <label className="block text-[11px] text-[var(--text-faint)] mb-1">轮询间隔（分钟，0=不自动轮询）</label>
+                          <label className="block text-[11px] text-[var(--text-dim)] mb-1">检查间隔（分钟，0 为手动）</label>
                           <input
                             type="number"
                             min={0}
                             max={10080}
                             value={policyInterval}
                             onChange={(e) => setPolicyInterval(e.target.value)}
-                            className="w-full px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                            className={`w-full ${inputClass}`}
                           />
                         </div>
                       </div>
@@ -867,7 +1048,7 @@ export const RadarPage: React.FC = () => {
                               onChange={(e) => setPolicyRequireLinks(e.target.checked)}
                               className="accent-[var(--accent)]"
                             />
-                            仅当嗅探到资源链接时才自动推送
+                            仅推送有资源链接的作品
                           </label>
                         </div>
                         <PrimaryCta
@@ -890,11 +1071,11 @@ export const RadarPage: React.FC = () => {
                                   max_per_run: Math.max(1, Number(policyMaxPerRun) || 20),
                                 },
                               });
-                              pushToast(`子池「${chObj.name || chObj.channel}」规则已保存`, 'accent');
+                              pushToast(`子池「${channelLabel(chObj.channel, chObj.name)}」规则已保存`, 'accent');
                               await refetchChannels();
                               setPolicyOpen(false);
                             } catch (err) {
-                              pushToast(err instanceof Error ? err.message : '保存规则失败', 'danger');
+                              pushToast(`保存规则失败，${radarError(err)}`, 'danger');
                             } finally {
                               setSavingPolicy(false);
                             }
@@ -910,218 +1091,99 @@ export const RadarPage: React.FC = () => {
             })()
           ) : null}
 
-          {/* 多选批量审片条（batch-decide + 可选插件联动） */}
-          {selectedIds.length > 0 ? (
-            <div className="px-4 py-2.5 rounded-2xl bg-[rgba(var(--accent-rgb),0.16)] border border-[rgba(var(--ink-rgb),0.45)] flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-white">已勾选 {selectedIds.length} 条订阅项</span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {poolPluginActions.length > 0 ? (
-                  <select
-                    value={batchActionSpec}
-                    onChange={(e) => setBatchActionSpec(e.target.value)}
-                    className="px-2.5 py-1.5 rounded-full bg-black/40 border border-white/15 text-white text-[11px]"
-                    title="标为想看后顺带触发的扩展动作"
-                  >
-                    <option value="" className="bg-[#161215]">仅标想看（不触发插件）</option>
-                    {poolPluginActions.map((a) => (
-                      <option key={`${a.plugin_id}:${a.id}`} value={`${a.plugin_id}:${a.id}`} className="bg-[#161215]">
-                        标想看 + {a.label}
-                      </option>
-                    ))}
-                  </select>
-                ) : null}
-                <PrimaryCta size="sm" disabled={batchBusy} onClick={() => void handleBatchDecide('want')}>
-                  批量标想看
-                </PrimaryCta>
-                <GlassCapsule size="sm" disabled={batchBusy} onClick={() => void handleBatchDecide('tombstone')}>
-                  批量忽略入墓碑
-                </GlassCapsule>
-                <GlassCapsule size="sm" disabled={batchBusy} onClick={() => void handleBatchDecide('defer')}>
-                  批量延后
-                </GlassCapsule>
-                <GlassCapsule size="sm" onClick={() => setSelectedIds([])}>
-                  取消勾选
+          {batchActive && !poolError && (
+            <div className="glass-card flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold tabular-nums text-[var(--ink)]">已选 {selectedOnPage.length} 部</span>
+                <GlassCapsule size="sm" disabled={busy || !poolItems.length}
+                  onClick={() => setSelectedIds(selectedOnPage.length === poolItems.length ? [] : poolItems.map(it => it.id))}>
+                  {poolItems.length && selectedOnPage.length === poolItems.length ? '取消全选' : '全选本页'}
                 </GlassCapsule>
               </div>
-            </div>
-          ) : null}
-
-          {!poolLoading && poolItems.length === 0 ? (
-            <EmptyGlassState
-              icon={<Layers className="w-6 h-6" />}
-              title="订阅池暂无待处理条目"
-              desc="可使用油猴伴侣从 JavDB/JavBus 一键导入想看片单，或开启演员雷达自动发现新作"
-              action={
-                <PrimaryCta size="sm" onClick={() => setMode('radar')}>
-                  前往演员发售雷达
+              <div className="flex flex-wrap items-center gap-1.5">
+                {poolPluginActions.length > 0 && (
+                  <select value={batchActionSpec} aria-label="加入想看后的操作" disabled={busy}
+                    onChange={e => setBatchActionSpec(e.target.value)} className={`max-w-52 ${inputClass}`}>
+                    <option value="">仅加入想看</option>
+                    {poolPluginActions.map(a => (
+                      <option key={`${a.plugin_id}:${a.id}`} value={`${a.plugin_id}:${a.id}`}>加入想看并{a.label}</option>
+                    ))}
+                  </select>
+                )}
+                <PrimaryCta size="sm" disabled={busy || !selectedOnPage.length} onClick={() => void handleBatchDecide('want')}>
+                  批量想看
                 </PrimaryCta>
-              }
-            />
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {poolItems.map((it) => {
-                const links = sniffedMap[it.canonical_key] ?? it.links ?? [];
-                return (
-                  <div key={it.id} className="glass-card p-4 flex flex-col justify-between gap-3">
-                    <div className="space-y-2">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="checkbox"
-                            checked={selectedIds.includes(it.id)}
-                            onChange={() => toggleSelectPoolId(it.id)}
-                            className="accent-[var(--accent)] cursor-pointer"
-                            title="勾选参与批量审片"
-                          />
-                          <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-[var(--soft)] text-[var(--ink)] tabular-nums">
-                            {it.number || it.canonical_key}
-                          </span>
-                          <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/[0.07] text-[var(--text-dim)]">
-                            {it.source_channel}
-                          </span>
-                        </div>
-                        <span className="text-[11px] text-[var(--text-faint)]">
-                          {STATE_LABELS[it.state] || it.state}
-                        </span>
-                      </div>
-
-                      <div className="text-sm font-semibold text-white line-clamp-2">{it.title || it.number || it.canonical_key}</div>
-
-                      {/* 命中低配库存时高亮可洗版升级对比条 */}
-                      {it.upgrade_available ? (
-                        <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-400/35 text-[11px] text-amber-200 space-y-1">
-                          <div className="font-semibold flex items-center gap-1">
-                            <Sparkles className="w-3 h-3" /> 命中库存低配版本 · 建议洗版升级
-                          </div>
-                          {it.owned_marks?.length ? <MarkBadges marks={it.owned_marks} size="xs" /> : null}
-                          {it.owned_summary ? <div className="text-[10px] opacity-85">{it.owned_summary}</div> : null}
-                        </div>
-                      ) : null}
-
-                      {/* 磁力 / ED2K Top 3 */}
-                      {links.length > 0 ? (
-                        <div className="space-y-1 pt-1">
-                          <div className="flex items-center justify-between text-[11px] text-[var(--ink)]">
-                            <span>优选资源 Top {links.length}</span>
-                            <button
-                              type="button"
-                              onClick={() => copyAllLinks(links)}
-                              className="hover:underline cursor-pointer"
-                            >
-                              批量复制全部
-                            </button>
-                          </div>
-                          {links.slice(0, 3).map((lk, idx) => (
-                            <div key={idx} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/35 text-[11px]">
-                              <span className="truncate text-white/85">{lk.label || lk.kind || 'magnet'} {lk.size_text || ''}</span>
-                              <button
-                                type="button"
-                                onClick={() => void copy(lk.uri, '已复制该条磁力/ED2K 链接')}
-                                className="text-[var(--ink)] hover:underline shrink-0 cursor-pointer inline-flex items-center gap-0.5"
-                              >
-                                <ClipboardCopy className="w-3 h-3" /> 复制
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-[var(--stroke)]">
-                      <div className="flex gap-1.5">
-                        <PrimaryCta size="sm" onClick={() => void handleDecision(it, 'wanted')}>
-                          想看
-                        </PrimaryCta>
-                        <GlassCapsule size="sm" onClick={() => void handleDecision(it, 'ignored')}>
-                          忽略
-                        </GlassCapsule>
-                      </div>
-                      <GlassCapsule size="sm" disabled={!!sniffing} onClick={() => void handleSniff(it.canonical_key)}>
-                        <Magnet className="w-3.5 h-3.5" /> {sniffing === it.canonical_key ? '嗅探中…' : '嗅探磁力'}
-                      </GlassCapsule>
-                    </div>
-                  </div>
-                );
-              })}
+                <GlassCapsule size="sm" disabled={busy || !selectedOnPage.length} onClick={() => void handleBatchDecide('tombstone')}>
+                  批量忽略
+                </GlassCapsule>
+                <GlassCapsule size="sm" disabled={busy || !selectedOnPage.length} onClick={() => void handleBatchDecide('defer')}>
+                  批量延后
+                </GlassCapsule>
+                <GlassCapsule size="sm" disabled={busy} onClick={exitBatch}>取消</GlassCapsule>
+              </div>
             </div>
           )}
-        </div>
-      ) : null}
 
-      {/* Mode 2: 极速滑卡审片模式（键盘 Y / N / S） */}
-      {mode === 'pool_swipe' ? (
-        currentSwipe ? (
-          <div className="max-w-xl mx-auto glass-card edge-light p-6 space-y-5 text-center">
-            <div className="flex items-center justify-between text-xs text-[var(--text-dim)]">
-              <span>极速滑卡审片 · 剩余 {swipeCandidates.length} 部</span>
-              <span className="font-mono text-[var(--ink)]">快捷键：Y 想看 · N 墓碑 · S 跳过</span>
-            </div>
-            <div className="aspect-video rounded-2xl overflow-hidden bg-black/50 border border-[var(--stroke)] flex items-center justify-center">
-              {currentSwipe.cover ? (
-                <img src={transport.resolveMediaUrl(currentSwipe.cover)} alt={currentSwipe.number} className="w-full h-full object-cover" />
-              ) : (
-                <div className="text-3xl font-bold text-[var(--ink)] tracking-wider">{currentSwipe.number}</div>
-              )}
-            </div>
-            <div className="space-y-1.5">
-              <div className="text-xs font-bold text-[var(--ink)]">{currentSwipe.number} · {currentSwipe.source_channel}</div>
-              <div className="text-lg font-bold text-white">{currentSwipe.title || currentSwipe.number}</div>
-              {currentSwipe.upgrade_available ? (
-                <div className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-amber-500/20 text-amber-200 text-xs">
-                  <Sparkles className="w-3.5 h-3.5" /> 可洗版升级（库内已有低配版）
-                </div>
-              ) : null}
-            </div>
-            <div className="flex items-center justify-center gap-3 pt-2">
-              <GlassCapsule size="lg" onClick={() => void handleDecision(currentSwipe, 'ignored')}>
-                <ThumbsDown className="w-4 h-4 text-[var(--danger)]" /> N · 永久忽略
-              </GlassCapsule>
-              <GlassCapsule size="lg" onClick={() => void handleDecision(currentSwipe, 'skipped')}>
-                S · 跳过
-              </GlassCapsule>
-              <PrimaryCta size="lg" onClick={() => void handleDecision(currentSwipe, 'wanted')}>
-                <ThumbsUp className="w-4 h-4" /> Y · 加入想看
-              </PrimaryCta>
-            </div>
+          {poolLoading ? <RefreshCw className="mx-auto size-5 animate-spin" aria-label="正在加载待审池" />
+            : poolError ? <EmptyGlassState title="暂时无法读取待审池" desc="请检查连接后重试"
+              action={<GlassCapsule onClick={() => void refetchPool()}>重新加载</GlassCapsule>} />
+            : !poolItems.length ? (
+              <EmptyGlassState icon={<Layers className="size-6" />}
+                title={channel || stateFilter ? '没有符合筛选条件的作品' : '待审池还是空的'}
+                desc="可以追更新作、粘贴番号，或用油猴伴侣导入想看片单"
+                action={channel || stateFilter
+                  ? <GlassCapsule onClick={() => { selectChannel(''); setStateFilter(''); }}>清除筛选</GlassCapsule>
+                  : <PrimaryCta size="sm" onClick={() => switchTab('radar')}>前往追更雷达</PrimaryCta>} />
+            ) : poolView === 'cards' ? (
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,18rem),1fr))] gap-4">
+                {poolItems.map(renderPoolCard)}
+              </div>
+            ) : currentSwipe ? renderPoolCard(currentSwipe) : (
+              <EmptyGlassState icon={<CheckCircle2 className="size-6" />} title="这组卡片看完了"
+                action={<GlassCapsule onClick={() => changePoolView('cards')}>查看卡片</GlassCapsule>} />
+            )}
+        </section>
+      )}
+
+      {mode === 'tombstones' && (
+        <section className="relative">
+          <div className="flex flex-wrap items-start justify-between gap-x-4">
+            <SectionHeader title="已忽略" badge={ignoredLoading || ignoredError ? undefined : `${ignoredItems.length} 部`}
+              subtitle="已忽略的番号不会再重复推送，随时可恢复" />
+            <label className="mb-4 flex items-center gap-2 rounded-full border border-[var(--stroke)] bg-[var(--card)] px-3 py-2 focus-within:border-[var(--ink)]">
+              <Search className="size-4 text-[var(--text-dim)]" />
+              <input type="search" aria-label="筛选番号" placeholder="筛选番号…" className="w-40 bg-transparent text-sm outline-none"
+                value={ignoredSearch} onChange={e => setIgnoredSearch(e.target.value)} />
+            </label>
           </div>
-        ) : (
-          <EmptyGlassState icon={<CheckCircle2 className="w-6 h-6" />} title="所有待审卡片已处理完毕！" desc="订阅池清爽无积压" />
-        )
-      ) : null}
-
-      {/* Mode 3: 永久墓碑台账 */}
-      {mode === 'tombstones' ? (
-        <div className="glass-card p-6 space-y-4">
-          <SectionHeader title="永久墓碑台账" badge={`${tombstones.length} 条`} subtitle="曾忽略或退订的番号永久不反复打扰，随时可一键复活" />
-          {tombstones.length === 0 ? (
-            <EmptyGlassState title="墓碑台账为空" />
-          ) : (
-            <div className="space-y-2">
-              {tombstones.map((t, i) => (
-                <div key={String(t.canonical_key || i)} className="px-4 py-2.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between text-xs">
-                  <div>
-                    <span className="font-bold text-white">{String(t.canonical_key || t.number)}</span>
-                    <span className="text-[var(--text-faint)] ml-2">{String(t.reason || '用户忽略')}</span>
-                  </div>
-                  <GlassCapsule
-                    size="sm"
-                    onClick={async () => {
-                      await restoreTombstone(String(t.canonical_key));
-                      pushToast('已从墓碑复活该番号', 'accent');
-                      await refetchTombstones();
-                    }}
-                  >
-                    <RotateCcw className="w-3 h-3" /> 复活
-                  </GlassCapsule>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : null}
+          {ignoredLoading ? <RefreshCw className="mx-auto size-5 animate-spin" aria-label="正在加载已忽略的作品" />
+            : ignoredError ? <EmptyGlassState title="暂时无法读取已忽略的作品" desc="请检查连接后重试"
+              action={<GlassCapsule onClick={() => void refetchTombstones()}>重新加载</GlassCapsule>} />
+            : !ignoredItems.length ? <EmptyGlassState title={ignoredQuery ? '没有匹配的番号' : '暂无已忽略的作品'}
+              action={ignoredQuery && <GlassCapsule onClick={() => setIgnoredSearch('')}>清除筛选</GlassCapsule>} />
+            : (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {ignoredItems.map(t => {
+                  const key = String(t.canonical_key || t.number || '');
+                  return (
+                    <article key={key} className="glass-card flex items-center justify-between gap-3 px-4 py-3">
+                      <div className="min-w-0">
+                        <h3 className="truncate font-mono text-sm font-semibold">{String(t.number || key)}</h3>
+                        <p className="mt-1 break-words text-xs text-[var(--text-dim)]">{ignoredReason(t.reason)}</p>
+                      </div>
+                      <GlassCapsule size="sm" className="shrink-0" disabled={!key || restore.isPending} onClick={() => restore.mutate(key)}>
+                        <RotateCcw className="size-3.5" /> {restore.isPending && restore.variables === key ? '恢复中…' : '恢复'}
+                      </GlassCapsule>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+        </section>
+      )}
 
       {mode === 'radar' && (
-        <section className="space-y-4">
+        <section className="relative space-y-4">
           {subscriptionError && <GlassCapsule onClick={() => void reloadSubscriptions()}>订阅读取失败，点击重试</GlassCapsule>}
           <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
             <GlassCapsule active={!actorId} className="shrink-0" onClick={() => setActorId(0)}>
@@ -1131,29 +1193,29 @@ export const RadarPage: React.FC = () => {
               const progressPct = f.total_count > 0 ? Math.min(100, Math.round(f.owned_count * 100 / f.total_count)) : 0;
               const active = actorId > 0 && actorId === f.actor_id;
               return (
-                <div key={name} className={`group relative shrink-0 rounded-2xl border ${active ? 'border-[var(--accent)] bg-[var(--soft)]' : 'border-[var(--stroke)] bg-white/5 hover:border-[var(--stroke-hi)]'}`}>
+                <div key={name} className={`group relative shrink-0 rounded-2xl border ${active ? 'border-[var(--accent)] bg-[var(--soft)]' : 'border-[var(--stroke)] bg-[var(--stroke)] hover:border-[var(--stroke-hi)]'}`}>
                   <button className="flex items-center gap-2 p-2 pr-7 enabled:cursor-pointer" disabled={!f.actor_id}
                     title={subscription?.mode === 'full_backfill' ? '补齐历史' : '仅追新作'} aria-pressed={active}
                     onClick={() => setActorId(f.actor_id)}>
-                    <span className="relative grid place-items-center rounded-full size-10 bg-black/25 text-sm">
+                    <span className="relative grid place-items-center rounded-full size-10 bg-[var(--bg-root)]/65 text-sm">
                       {name.slice(0, 1)}
                       {f.avatar && <img src={transport.resolveMediaUrl(f.avatar)} loading="lazy" alt=""
                         className="absolute inset-0 size-full rounded-full object-cover object-top" onError={e => { e.currentTarget.hidden = true; }} />}
                       {f.last_status === 'error' && <span title={f.last_error}
-                        className="absolute -top-0.5 -right-0.5 size-4 rounded-full text-xs bg-red-500 text-white font-bold">!</span>}
+                        className="absolute -top-0.5 -right-0.5 size-4 rounded-full text-xs bg-[var(--danger)] text-[var(--text-primary)] font-bold">!</span>}
                     </span>
                     <span className="space-y-1.5 min-w-32">
                       <span className="flex justify-between gap-2 items-center">
                         <strong className="text-sm truncate max-w-36">{name}</strong>
                         <span className="text-xs tabular-nums text-[var(--ink)]">{f.owned_count}/{f.total_count}</span>
                       </span>
-                      <span className="block rounded-full h-1 overflow-hidden bg-white/10">
+                      <span className="block rounded-full h-1 overflow-hidden bg-[var(--stroke-hi)]">
                         <span className="block h-full rounded-full bg-[var(--accent)] transition-[width]" style={{ width: `${progressPct}%` }} />
                       </span>
                     </span>
                   </button>
                   <button aria-label={`取消追更 ${name}`} title="取消追更" disabled={saving || transport.isDemoMode()}
-                    className="absolute top-1 right-1 grid place-items-center size-5 bg-black/40 rounded-full cursor-pointer hover:bg-rose-500/50 md:opacity-0 group-hover:opacity-100 focus:opacity-100"
+                    className="absolute top-1 right-1 grid place-items-center size-5 bg-[var(--bg-root)]/70 rounded-full cursor-pointer hover:bg-[var(--danger)]/50 md:opacity-0 group-hover:opacity-100 focus:opacity-100"
                     onClick={() => void cancelFollow(name, subscription, f.actor_id)}><X className="size-3" /></button>
                 </div>
               );
@@ -1161,10 +1223,10 @@ export const RadarPage: React.FC = () => {
           </div>
           {!!otherSubscriptions.length && <div className="flex flex-wrap gap-2">
             {otherSubscriptions.map(sub => (
-              <span key={sub.id} className="flex items-center gap-2 rounded-full bg-white/5 pl-3 pr-1 py-1 text-xs text-[var(--text-dim)]">
+              <span key={sub.id} className="flex items-center gap-2 rounded-full bg-[var(--stroke)] pl-3 pr-1 py-1 text-xs text-[var(--text-dim)]">
                 {kindLabels[sub.kind]} · {sub.target_value} · {sub.mode === 'new_only' ? '仅追新作' : '补齐历史'}
                 <button disabled={saving || transport.isDemoMode()} aria-label={`取消追更 ${sub.target_value}`}
-                  className="rounded-full hover:bg-rose-400/25 p-1 cursor-pointer" onClick={() => void cancelFollow(sub.target_value, sub)}>
+                  className="rounded-full hover:bg-[var(--danger)]/25 p-1 cursor-pointer" onClick={() => void cancelFollow(sub.target_value, sub)}>
                   <X className="size-3" />
                 </button>
               </span>
@@ -1188,7 +1250,7 @@ export const RadarPage: React.FC = () => {
 
           {noiseCount > 0 && (
             <div className="space-y-4 border-t border-[var(--stroke)] pt-4">
-              <button aria-expanded={showNoise} className="w-full py-2 text-sm text-[var(--text-dim)] hover:text-white cursor-pointer"
+              <button aria-expanded={showNoise} className="w-full py-2 text-sm text-[var(--text-dim)] hover:text-[var(--text-primary)] cursor-pointer"
                 onClick={() => setShowNoise(!showNoise)}>已自动过滤 {noiseCount} 部合集 / VR（{showNoise ? '收起' : '展开核查'}）</button>
               {showNoise && <CinemaGrid items={noiseItems} noise {...gridProps} />}
             </div>
@@ -1223,10 +1285,10 @@ export const RadarPage: React.FC = () => {
                 </div>
                 {links && <div ref={results} className="space-y-2 text-xs" aria-live="polite">
                   {links.length > 0 ? <button className="text-[var(--ink)] cursor-pointer" onClick={() => copyAllLinks(links)}>
-                    优选资源 Top {links.length} · 复制全部
+                    优选链接 · 复制全部（{links.length}）
                   </button> : '暂无可用磁力或 ED2K 链接'}
                   {links.map((link, i) => (
-                    <div key={i} className="flex gap-2 items-center rounded-xl bg-white/5 p-2">
+                    <div key={i} className="flex gap-2 items-center rounded-xl bg-[var(--stroke)] p-2">
                       <span className="truncate flex-1" title={link.uri}>{i + 1}. {link.label || link.uri}</span>
                       <span>{link.size_text}</span>
                       <GlassCapsule size="sm" onClick={() => void copy(link.uri, '已复制资源链接')}>复制</GlassCapsule>

@@ -126,6 +126,7 @@ export interface BrowseQueryParams {
   contentType?: string;
   seriesCollapse?: boolean;
   groupKey?: string;
+  actorIds?: number[];
   limit?: number;
   offset?: number;
   q?: string;
@@ -234,6 +235,7 @@ export async function fetchBrowse(params: BrowseQueryParams): Promise<BrowseResu
   if (params.series?.trim()) sp.set('series', params.series.trim());
   if (params.director?.trim()) sp.set('director', params.director.trim());
   if (params.tagNames && params.tagNames.length > 0) sp.set('tag_names', params.tagNames.join(','));
+  if (params.actorIds && params.actorIds.length > 0) sp.set('actor_id', params.actorIds.join(','));
   if (params.state) sp.set('state', params.state);
   // collections 扩展钩子: collection=<id>
   if (params.collectionId && params.collectionId > 0) sp.set('collection', String(params.collectionId));
