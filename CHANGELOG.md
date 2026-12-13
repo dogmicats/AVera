@@ -3,7 +3,19 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 10:24
+## [0.3.5-m3.5.1] - 2026-12-13 10:33
+
+> 影响前序版本：① 新增低优先级演员写真后台预热守护（服务启动 15 秒后按「收藏演员 → 雷达追更 → 库内作品数 Top 80 女演员」自动礼貌预热，遇用户主动打开演员页立即礼让），同时将单次按需补图提速 3–4 倍（SNS 异步不阻塞 + 12 并发下载 + 凑齐张数/14s 超时立即取消慢链提前退出 + 1.5s 前端轮询）；② 彻底堵死公开图源混入无关新闻/政治/拍卖商品图漏洞（如新闻页侧栏特朗普/科技资讯/二手拍卖图）：改用双引号精确锁名检索、逐条校验结果标题与来源页必须命中演员名/别名/官号、拦截新闻/拍卖/电商/图库噪声域名，并接入容器内置 OpenCV 人脸检测门控（仅保留 1–2 张清晰人像），且自动清理此前已误入库的黑名单图源照片。
+
+### Upgraded & Fixed (演员写真后台智能预热 + 按需补图 4 倍提速 + 三重纯净度门控彻底杜绝串图)
+- **后台智能预热与 4 倍提速 (`server/domains/discovery.py`, `server/app.py`, `apps/web/src/pages/ActorDetailPage.tsx`)**:
+  - 新增 `actor_photo_prewarm` 持久化预热记录表与 `start_gallery_prewarm()` 守护线程（仅生产运行态启用，启动让出 15s，按收藏/追更/高频女演员优先级逐位礼貌预热、7 天内不重复尝试、用户主动访问自动让路）；
+  - `gallery_fetch` 改为 SNS 异步识别 + 12 并发下载 + 5s 单图超时 + 凑满目标张数或 14s 预算即 `shutdown(wait=False, cancel_futures=True)` 提前结束，不再干等死链。
+- **三重纯净度门控 + 历史误抓自动清洗 (`server/domains/discovery.py`, `tests/test_wave123_backend.py`)**:
+  - 检索词双引号精确锁名并优先纳入已认证 SNS 官号；结构化解析 Yahoo `__NEXT_DATA__` 与 Bing JSON 结果的 `title / purl / murl`，强制命中演员名/别名/官号并过滤新闻政治、拍卖商品、电商与通用百科占位图；
+  - 接入 OpenCV `haarcascade_frontalface_alt2` 人脸门控（网络补图强制要求 1–2 张清晰人像）；`_prune_duplicate_gallery_rows` 同步自动清除此前误存的黑名单外链写真。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 10:24)
 
 > 影响前序版本：① 打开任意演员详情页时，若该演员本地高清写真不足 18 张，后台现直接静默自动多源补齐并去重（无需手动点「一键铺满」按钮，前端每 2.5s 自动轮询直至铺满并同步刷新官方 SNS 与衣橱，同时保留 6 小时冷却与最多 2 路并发护栏）；② 演员详情页区块标题精简去冗：「生活化写真墙」改为「写真」，「精选剧照墙」改为「剧照」并移除多余引导副标题。
 

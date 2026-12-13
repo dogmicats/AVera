@@ -56,11 +56,14 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         ctx.creator_enrichment.resume_sweeps()
         ctx.ingest_pipeline.start_worker()
         ctx.lan_discovery.start()
+        if interval >= 1.0:
+            ctx.discovery.start_gallery_prewarm()
         task = asyncio.create_task(_watchdog_loop(), name="avera-sla-watchdog")
         try:
             yield
         finally:
             stop_evt.set()
+            ctx.discovery.stop_gallery_prewarm()
             await asyncio.to_thread(ctx.creator_enrichment.stop_background_sweep)
             ctx.lan_discovery.stop()
             ctx.ingest_pipeline.stop_worker()

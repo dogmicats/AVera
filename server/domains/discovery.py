@@ -249,6 +249,13 @@ def _photo_hash(path: Path | None) -> int | None:
 _GALLERY_REJECT_URL_RE = re.compile(
     r"(pics\.dmm\.co\.jp/(?:mono/movie|digital/video|digital/amateur)|"
     r"/(?:pl|ps|pt)\.jpg(?:$|\?)|javbus\.|javdb\.|dmm\.co\.jp/mono/movie|"
+    r"newsweek\.com|techcrunch\.com|ndtvimg\.com|brightspotcdn\.com|reuters\.com|"
+    r"gettyimages|shutterstock|istockphoto|alamy\.com|apnews\.com|bbc\.co|cnn\.com|"
+    r"nytimes\.com|theguardian\.com|forbes\.com|yahoo\.com/news|news\.yahoo\.|"
+    r"bookoff\.co\.jp|auctions\.c\.yimg\.jp|auctions\.afimg\.jp|img\.fril\.jp|"
+    r"mercari|m\.media-amazon\.com|ssl-images-amazon\.com|baseec-img-mng\.akamaized\.net|"
+    r"rakuten\.co\.jp|shopping\.c\.yimg\.jp|item\.shopping\.c\.yimg\.jp|"
+    r"trump|biden|harris|election|politics|app-store|"
     r"logo|favicon|sprite|banner|placeholder|now_printing|default_avatar|icon[_-])",
     re.I,
 )
@@ -261,6 +268,93 @@ def _is_clean_lifestyle_url(url: str) -> bool:
     if _GALLERY_REJECT_URL_RE.search(u):
         return False
     return True
+
+
+def _build_actor_match_tokens(name: str, aliases: list[str], handles: list[str] | None = None) -> tuple[list[str], list[tuple[str, str]]]:
+    """构建严格演员名/别名/官号匹配词表（防新闻侧边栏/无关人物/同名噪声混入写真墙）。"""
+    exact_tokens: list[str] = []
+    word_pairs: list[tuple[str, str]] = []
+    raw_names = [name] + list(aliases or []) + list(handles or [])
+    seen: set[str] = set()
+    for raw in raw_names:
+        s = (raw or "").strip().lstrip("@")
+        if not s:
+            continue
+        low = s.lower()
+        compact = re.sub(r"[\s_\-・·　]+", "", low)
+        # Skip overly short ambiguous 1-char names
+        if len(compact) >= 2 and compact not in seen:
+            seen.add(compact)
+            exact_tokens.append(compact)
+        if low != compact and len(low) >= 2 and low not in seen:
+            seen.add(low)
+            exact_tokens.append(low)
+        # Split ASCII romaji names (e.g. "Miu Shiromine" -> ("miu", "shiromine"))
+        parts = [p for p in re.split(r"[\s_\-]+", low) if re.fullmatch(r"[a-z]{2,20}", p)]
+        if len(parts) == 2:
+            pair = (parts[0], parts[1])
+            if pair not in word_pairs:
+                word_pairs.append(pair)
+    return exact_tokens, word_pairs
+
+
+def _result_matches_actor(text_blob: str, exact_tokens: list[str], word_pairs: list[tuple[str, str]]) -> bool:
+    if not text_blob or not exact_tokens:
+        return False
+    low = urllib.parse.unquote(text_blob).lower()
+    compact = re.sub(r"[\s_\-・·　]+", "", low)
+    for tok in exact_tokens:
+        if tok in low or tok in compact:
+            return True
+    for a, b in word_pairs:
+        if a in low and b in low:
+            return True
+    return False
+
+
+_CV2_FACE_CASCADES: list[Any] | None = None
+_CV2_FACE_LOCK = threading.Lock()
+
+
+def _count_faces_bytes(blob: bytes) -> int | None:
+    """使用容器内置 OpenCV Haar 级联检测人像面孔数量（~10ms/张），剔除无人物截图/封套/大合照噪声。"""
+    global _CV2_FACE_CASCADES
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return None
+    if _CV2_FACE_CASCADES is None:
+        with _CV2_FACE_LOCK:
+            if _CV2_FACE_CASCADES is None:
+                cdir = getattr(cv2.data, "haarcascades", "")
+                cascades = []
+                for fname in ("haarcascade_frontalface_alt2.xml", "haarcascade_frontalface_default.xml"):
+                    p = os.path.join(cdir, fname)
+                    if os.path.isfile(p):
+                        cc = cv2.CascadeClassifier(p)
+                        if not cc.empty():
+                            cascades.append(cc)
+                _CV2_FACE_CASCADES = cascades
+    if not _CV2_FACE_CASCADES:
+        return None
+    try:
+        arr = np.frombuffer(blob, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+        if img is None or img.size == 0:
+            return None
+        h, w = img.shape[:2]
+        scale = min(1.0, 640.0 / float(max(w, h)))
+        if scale < 1.0:
+            img = cv2.resize(img, (max(32, int(w * scale)), max(32, int(h * scale))))
+        min_sz = max(24, int(min(img.shape[:2]) * 0.07))
+        for cc in _CV2_FACE_CASCADES:
+            faces = cc.detectMultiScale(img, scaleFactor=1.12, minNeighbors=4, minSize=(min_sz, min_sz))
+            if len(faces) > 0:
+                return int(len(faces))
+        return 0
+    except Exception:
+        return None
 
 
 def _sns_link(platform, url, handle="", label="", verified=1):
@@ -319,6 +413,8 @@ class DiscoveryDomainService:
         self._gallery_autofill_inflight: set[int] = set()
         self._gallery_autofill_at: dict[int, float] = {}
         self._gallery_autofill_sem = threading.Semaphore(2)
+        self._prewarm_stop = threading.Event()
+        self._prewarm_thread: threading.Thread | None = None
         self._sns_probe_at: dict[int, float] = {}
         self._save_lock = threading.Lock()
         self.image_url_fn: Callable[[str], str] | None = None
@@ -338,6 +434,12 @@ class DiscoveryDomainService:
                     "height INTEGER NOT NULL DEFAULT 0, "
                     "bad INTEGER NOT NULL DEFAULT 0, "
                     "updated_at TEXT NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS actor_photo_prewarm ("
+                    "actor_id INTEGER PRIMARY KEY, "
+                    "photo_count INTEGER NOT NULL DEFAULT 0, "
+                    "last_attempt_at TEXT NOT NULL)"
                 )
         except Exception:
             pass
@@ -1660,8 +1762,14 @@ class DiscoveryDomainService:
                     urls.extend(value if isinstance(value, list) else [value])
         return [u for u in urls if isinstance(u, str) and u.strip()]
 
-    def _discover_web_lifestyle_urls(self, name: str, aliases: list[str], *, max_urls: int = 64) -> list[str]:
-        """多源并发聚合公开高清生活照 / グラビア / 写真集 / オフショット（自动排除 DVD 影片封面与小缩略图）。"""
+    def _discover_web_lifestyle_urls(
+        self, name: str, aliases: list[str], *, handles: list[str] | None = None, max_urls: int = 64
+    ) -> list[str]:
+        """多源并发聚合公开高清生活照 / グラビア / 写真集 / オフショット：
+        1. 查询词严格双引号锁死演员名；
+        2. 逐条解析结果标题与来源页 URL，必须命中演员名/别名/官号；
+        3. 剔除新闻政治/拍卖商品/DVD 封套/通用百科占位图。
+        """
         if not name or self.vision._transport is not None:
             return []
         from concurrent.futures import ThreadPoolExecutor
@@ -1671,40 +1779,67 @@ class DiscoveryDomainService:
             "Accept-Language": "ja,en;q=0.9",
         }
         q_name = name.strip()
+        exact_tokens, word_pairs = _build_actor_match_tokens(q_name, aliases, handles)
         tasks: list[tuple[str, str]] = [
-            ("yahoo", f"https://search.yahoo.co.jp/image/search?p={urllib.parse.quote(f'{q_name} グラビア 写真集')}"),
-            ("yahoo", f"https://search.yahoo.co.jp/image/search?p={urllib.parse.quote(f'{q_name} インスタ オフショット')}"),
-            ("bing", f"https://www.bing.com/images/async?q={urllib.parse.quote(f'{q_name} グラビア 写真集')}&first=1&count=35&adlt=off&qft=+filterui:imagesize-large"),
-            ("bing", f"https://www.bing.com/images/async?q={urllib.parse.quote(f'{q_name} オフショット 私服')}&first=1&count=35&adlt=off&qft=+filterui:imagesize-medium"),
+            ("yahoo", f"https://search.yahoo.co.jp/image/search?p={urllib.parse.quote(f'\"{q_name}\" グラビア 写真')}"),
+            ("yahoo", f"https://search.yahoo.co.jp/image/search?p={urllib.parse.quote(f'\"{q_name}\" オフショット インスタ')}"),
+            ("bing", f"https://www.bing.com/images/async?q={urllib.parse.quote(f'\"{q_name}\" グラビア 写真集')}&first=1&count=35&adlt=off&qft=+filterui:imagesize-medium"),
+            ("bing", f"https://www.bing.com/images/async?q={urllib.parse.quote(f'\"{q_name}\" イベント オフショット')}&first=1&count=35&adlt=off&qft=+filterui:imagesize-medium"),
         ]
-        en_alias = next((a.strip() for a in aliases if a and re.fullmatch(r"[A-Za-z .'-]{4,40}", a.strip())), "")
-        if en_alias:
-            tasks.append(("bing", f"https://www.bing.com/images/async?q={urllib.parse.quote(f'{en_alias} gravure photobook')}&first=1&count=25&adlt=off&qft=+filterui:imagesize-large"))
+        for hdl in (handles or [])[:2]:
+            clean_h = hdl.strip().lstrip("@")
+            if len(clean_h) >= 4:
+                tasks.append(("bing", f"https://www.bing.com/images/async?q={urllib.parse.quote(f'\"{clean_h}\"')}&first=1&count=25&adlt=off&qft=+filterui:imagesize-medium"))
+
+        def _extract_yahoo_algos(obj: Any) -> list[dict[str, Any]]:
+            if isinstance(obj, list) and obj and isinstance(obj[0], dict) and "original" in obj[0]:
+                return obj
+            if isinstance(obj, dict):
+                for v in obj.values():
+                    res = _extract_yahoo_algos(v)
+                    if res:
+                        return res
+            return []
+
+        def _accept_candidate(img_url: str, title: str, page_url: str) -> bool:
+            if not _is_clean_lifestyle_url(img_url):
+                return False
+            if page_url and _GALLERY_REJECT_URL_RE.search(page_url):
+                return False
+            # Reject generic Wikimedia images unless filename itself references the actor
+            if wiki_image(img_url) and not _result_matches_actor(img_url, exact_tokens, word_pairs):
+                return False
+            return _result_matches_actor(f"{title} {page_url} {img_url}", exact_tokens, word_pairs)
 
         def _fetch_one(kind: str, url: str) -> list[str]:
             found: list[str] = []
             try:
-                st, _, body = public_fetch(self.vision.proxy_router, url, timeout=8.0, limit=6 << 20, headers=hdr)
+                st, _, body = public_fetch(self.vision.proxy_router, url, timeout=5.0, limit=6 << 20, headers=hdr)
                 if st != 200 or not body:
                     return []
                 txt = body.decode("utf-8", "ignore")
                 if kind == "yahoo":
-                    for raw_u in re.findall(r'"original":\{"url":"(https?://[^"]+)"', txt):
-                        try:
-                            clean_u = raw_u.encode("utf-8").decode("unicode_escape")
-                        except Exception:
-                            clean_u = raw_u
-                        if _is_clean_lifestyle_url(clean_u):
-                            found.append(clean_u)
+                    m_nd = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', txt, re.S)
+                    if m_nd:
+                        nd = json.loads(m_nd.group(1))
+                        for item in _extract_yahoo_algos(nd):
+                            orig = item.get("original") if isinstance(item.get("original"), dict) else {}
+                            iu = str(orig.get("url") or "").strip()
+                            ttl = str(item.get("title") or "")
+                            pu = str(item.get("url") or "")
+                            if iu and _accept_candidate(iu, ttl, pu):
+                                found.append(iu)
                 else:
-                    for raw_u in re.findall(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', txt):
-                        clean_u = urllib.parse.unquote(raw_u) if "%3A%2F%2F" in raw_u else raw_u
-                        if _is_clean_lifestyle_url(clean_u):
-                            found.append(clean_u)
-                    if not found:
-                        for raw_u in re.findall(r'"murl":"(https?://[^"]+?)"', txt):
-                            if _is_clean_lifestyle_url(raw_u):
-                                found.append(raw_u)
+                    for mb in re.findall(r'm="(\{[^"]+?\})"', txt):
+                        try:
+                            d = json.loads(mb.replace("&quot;", '"'))
+                        except Exception:
+                            continue
+                        iu = str(d.get("murl") or "").strip()
+                        ttl = str(d.get("t") or "")
+                        pu = str(d.get("purl") or "")
+                        if iu and _accept_candidate(iu, ttl, pu):
+                            found.append(iu)
             except Exception:
                 return []
             return found
@@ -1750,18 +1885,30 @@ class DiscoveryDomainService:
             self._gallery_bg_inflight.discard(actor_id)
 
     def _prune_duplicate_gallery_rows(self, actor_id: int, name: str, user_id: int) -> int:
-        """清理同一演员历史已入库但视觉重复的 actor_gallery 记录（优先保留更高分辨率版本）。"""
+        """清理同一演员历史已入库但视觉重复或来自黑名单/误判站点的 actor_gallery 记录（优先保留更高分辨率版本）。"""
         with self.db.user_db() as conn:
             rows = conn.execute(
                 "SELECT id, url FROM actor_gallery WHERE user_id=? AND actor_key IN (?,?) ORDER BY id ASC",
                 (user_id, name, str(actor_id)),
             ).fetchall()
-        if len(rows) < 2:
+            src_by_local = {
+                str(r["local_url"]): str(r["url_key"])
+                for r in conn.execute(
+                    "SELECT local_url, url_key FROM actor_photo_fingerprints WHERE local_url != ''"
+                ).fetchall()
+            }
+        if not rows:
             return 0
         kept: list[tuple[int, str, dict[str, Any]]] = []
         drop_ids: list[int] = []
+        bad_keys: list[str] = []
         for r in rows:
             rid, raw = int(r["id"]), str(r["url"] or "")
+            src_key = src_by_local.get(raw, "")
+            if src_key.startswith(("http://", "https://")) and not _is_clean_lifestyle_url(src_key):
+                drop_ids.append(rid)
+                bad_keys.append(src_key)
+                continue
             fp = None
             if not raw.startswith(("http://", "https://")):
                 try:
@@ -1784,6 +1931,11 @@ class DiscoveryDomainService:
         if drop_ids:
             with self.db.user_db() as conn:
                 conn.executemany("DELETE FROM actor_gallery WHERE id=?", [(i,) for i in drop_ids])
+                for bk in bad_keys:
+                    conn.execute(
+                        "UPDATE actor_photo_fingerprints SET bad=1, local_url='', updated_at=? WHERE url_key=?",
+                        (utc_now_iso(), bk),
+                    )
         return len(drop_ids)
 
     def _kick_gallery_autofill(self, actor_id: int, user_id: int) -> bool:
@@ -1921,6 +2073,116 @@ class DiscoveryDomainService:
             "photos": photos,
         }
 
+    def _pick_prewarm_actor_ids(self, max_actors: int = 80) -> list[int]:
+        """按「收藏演员 → 雷达追更演员 → 库内作品数最多的女演员」优先级筛选待预热演员列表。"""
+        cutoff_iso = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=7)).isoformat()
+        with self.db.user_db() as uconn:
+            fav_keys = {str(r[0]) for r in uconn.execute("SELECT actor_key FROM actor_favorites").fetchall()}
+            rad_keys = {str(r[0]) for r in uconn.execute("SELECT actor_key FROM radar_follows").fetchall()}
+            try:
+                rad_keys.update(
+                    str(r[0])
+                    for r in uconn.execute("SELECT target_value FROM radar_subscriptions WHERE kind='actor'").fetchall()
+                )
+            except Exception:
+                pass
+            local_counts: dict[str, int] = {}
+            for r in uconn.execute("SELECT actor_key, COUNT(*) FROM actor_gallery GROUP BY actor_key").fetchall():
+                local_counts[str(r[0])] = int(r[1])
+            recent_ids = {
+                int(r[0])
+                for r in uconn.execute(
+                    "SELECT actor_id FROM actor_photo_prewarm WHERE last_attempt_at >= ?", (cutoff_iso,)
+                ).fetchall()
+            }
+
+        with self.db.catalog_db() as cconn:
+            rows = cconn.execute(
+                "SELECT a.id, a.canonical_name, a.gender, COUNT(ia.item_id) AS film_cnt "
+                "FROM actors a LEFT JOIN item_actors ia ON ia.actor_id = a.id "
+                "GROUP BY a.id ORDER BY film_cnt DESC LIMIT 400"
+            ).fetchall()
+
+        tier1: list[int] = []
+        tier2: list[int] = []
+        tier3: list[int] = []
+        for r in rows:
+            aid = int(r["id"])
+            nm = str(r["canonical_name"] or "").strip()
+            if not nm or aid in recent_ids:
+                continue
+            have = local_counts.get(nm, 0) + local_counts.get(str(aid), 0)
+            if have >= 18:
+                continue
+            is_fav = nm in fav_keys or str(aid) in fav_keys
+            is_rad = nm in rad_keys or str(aid) in rad_keys
+            if is_fav:
+                tier1.append(aid)
+            elif is_rad:
+                tier2.append(aid)
+            elif str(r["gender"] or "female").lower() != "male" and int(r["film_cnt"] or 0) >= 2:
+                tier3.append(aid)
+        return (tier1 + tier2 + tier3)[:max_actors]
+
+    def _record_prewarm(self, actor_id: int, photo_count: int) -> None:
+        try:
+            with self.db.user_db() as uconn:
+                uconn.execute(
+                    "INSERT INTO actor_photo_prewarm(actor_id, photo_count, last_attempt_at) VALUES(?,?,?) "
+                    "ON CONFLICT(actor_id) DO UPDATE SET photo_count=excluded.photo_count, last_attempt_at=excluded.last_attempt_at",
+                    (actor_id, int(photo_count), utc_now_iso()),
+                )
+        except Exception:
+            pass
+
+    def start_gallery_prewarm(self) -> None:
+        """启动低优先级演员写真后台预热守护线程（仅生产运行态启用，不阻塞启动，遇用户主动访问自动让路）。"""
+        if self.vision._transport is not None or "PYTEST_CURRENT_TEST" in os.environ:
+            return
+        if self._prewarm_thread and self._prewarm_thread.is_alive():
+            return
+        self._prewarm_stop.clear()
+
+        def _loop() -> None:
+            # 启动后静默让出 15 秒给首页与常规监控初始化
+            if self._prewarm_stop.wait(15.0):
+                return
+            while not self._prewarm_stop.is_set():
+                try:
+                    # 先后台热身 gfriends 索引
+                    self._gf_index(blocking=True)
+                    queue = self._pick_prewarm_actor_ids(max_actors=80)
+                    for aid in queue:
+                        if self._prewarm_stop.is_set():
+                            break
+                        # 用户正在主动查看某演员补图时，后台预热立即礼让
+                        while self._gallery_autofill_inflight and not self._prewarm_stop.is_set():
+                            if self._prewarm_stop.wait(2.0):
+                                return
+                        acquired = self._gallery_autofill_sem.acquire(timeout=2.0)
+                        if not acquired:
+                            continue
+                        try:
+                            res = self.gallery_fetch(aid, limit=32, user_id=1)
+                            self._record_prewarm(aid, len(res.get("photos") or []))
+                        except Exception:
+                            self._record_prewarm(aid, 0)
+                        finally:
+                            self._gallery_autofill_sem.release()
+                        if self._prewarm_stop.wait(2.5):
+                            return
+                except Exception:
+                    pass
+                # 每 45 分钟巡检一轮新收藏/新追更/新入库热门演员
+                if self._prewarm_stop.wait(2700.0):
+                    return
+
+        self._prewarm_thread = threading.Thread(target=_loop, daemon=True, name="avera-gallery-prewarm")
+        self._prewarm_thread.start()
+
+    def stop_gallery_prewarm(self) -> None:
+        self._prewarm_stop.set()
+
     def gallery_fetch(self, actor_id: int, limit: int = 36, *, user_id: int = 1) -> dict[str, Any]:
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -1929,14 +2191,26 @@ class DiscoveryDomainService:
         aliases = json.loads(actor["aliases_json"] or "[]")
         target_total = max(1, min(int(limit or 36), 60))
 
-        # 0. Clean up any legacy duplicate rows already stored for this actor & enrich official SNS
+        # 0. Clean up any legacy duplicate rows & kick off official SNS enrichment asynchronously (never block downloads!)
         pruned = self._prune_duplicate_gallery_rows(actor_id, name, user_id)
-        self._enrich_actor_sns_from_avbase(actor_id, name)
+        if self.vision._transport is None:
+            threading.Thread(
+                target=self._enrich_actor_sns_from_avbase,
+                args=(actor_id, name),
+                daemon=True,
+                name=f"sns-fetch-{actor_id}",
+            ).start()
 
         # 1. Aggregate candidates from gfriends (all aliases) + Wikimedia + Yahoo JP + Bing lifestyle/gravure
+        with self.db.user_db() as uconn:
+            verified_handles = [
+                str(r[0]) for r in uconn.execute(
+                    "SELECT handle FROM actor_sns_links WHERE actor_id=? AND verified=1 AND handle != ''", (actor_id,)
+                ).fetchall()
+            ]
         gf_urls = self._gf_urls_for_actor(name, aliases, limit=60, blocking=True)
         wiki_urls = [u for u in self._actor_images(actor) if wiki_image(u)]
-        web_urls = self._discover_web_lifestyle_urls(name, aliases, max_urls=72)
+        web_urls = self._discover_web_lifestyle_urls(name, aliases, handles=verified_handles, max_urls=72)
         candidates: list[tuple[str, str]] = []
         seen_c: set[str] = set()
         for src_tag, seq in (("gfriends", gf_urls), ("wikimedia", wiki_urls), ("web", web_urls)):
@@ -1973,7 +2247,7 @@ class DiscoveryDomainService:
         def _download(item: tuple[str, str]) -> tuple[str, str, bytes | None, str, dict[str, Any] | None]:
             url, src_tag = item
             try:
-                blob = self.vision.image_bytes(url, timeout=10.0)
+                blob = self.vision.image_bytes(url, timeout=5.0)
                 if len(blob) < 10_000 or _is_placeholder_bytes(blob):
                     return url, src_tag, None, "", None
                 with Image.open(io.BytesIO(blob)) as img:
@@ -1987,42 +2261,57 @@ class DiscoveryDomainService:
                 ratio = w / float(max(1, h))
                 if min(w, h) < 280 or ratio < 0.35 or ratio > 2.45:
                     return url, src_tag, None, "", None
+                # OpenCV Face Sanity Gate on web-discovered images: require 1-2 clear portrait faces (rejects logos/banners/crowds/misc)
+                if src_tag == "web":
+                    nfaces = _count_faces_bytes(blob)
+                    if nfaces is not None and (nfaces < 1 or nfaces > 2):
+                        return url, src_tag, None, "", None
                 return url, src_tag, blob, ext, fp
             except Exception:
                 return url, src_tag, None, "", None
 
         batch_urls = queue[: max(need_more * 3, 48)]
         if batch_urls:
-            with ThreadPoolExecutor(max_workers=8) as ex:
+            ex = ThreadPoolExecutor(max_workers=12)
+            deadline = time.monotonic() + 14.0
+            try:
                 fut_map = {ex.submit(_download, item): item for item in batch_urls}
-                for fut in as_completed(fut_map):
-                    url, src_tag, blob, ext, fp = fut.result()
-                    key = self._canonical_photo_key(url)
-                    if not blob or not fp:
-                        failures += 1
-                        self._save_photo_fp(key, None, bad=True)
-                        continue
-                    if any(_is_visual_dup(fp, prev) for prev in fps):
-                        duplicates_skipped += 1
-                        self._save_photo_fp(key, fp, bad=False)
-                        continue
-                    if added >= need_more:
-                        self._save_photo_fp(key, fp, bad=False)
-                        continue
-                    fname, _ = self.save_photo_bytes(blob, ext)
-                    local_url = f"/api/user/photo/{fname}"
-                    with self.db.user_db() as conn:
-                        ins = conn.execute(
-                            "INSERT OR IGNORE INTO actor_gallery(user_id,actor_key,url,created_at) VALUES(?,?,?,?)",
-                            (user_id, name, local_url, utc_now_iso()),
-                        ).rowcount
-                    self._save_photo_fp(key, fp, local_url=local_url, bad=False)
-                    fps.append(fp)
-                    if ins:
-                        added += ins
-                        sources_hit.add(src_tag)
+                try:
+                    for fut in as_completed(fut_map, timeout=14.0):
+                        if time.monotonic() > deadline:
+                            break
+                        url, src_tag, blob, ext, fp = fut.result()
+                        key = self._canonical_photo_key(url)
+                        if not blob or not fp:
+                            failures += 1
+                            self._save_photo_fp(key, None, bad=True)
+                            continue
+                        if any(_is_visual_dup(fp, prev) for prev in fps):
+                            duplicates_skipped += 1
+                            self._save_photo_fp(key, fp, bad=False)
+                            continue
+                        fname, _ = self.save_photo_bytes(blob, ext)
+                        local_url = f"/api/user/photo/{fname}"
+                        with self.db.user_db() as conn:
+                            ins = conn.execute(
+                                "INSERT OR IGNORE INTO actor_gallery(user_id,actor_key,url,created_at) VALUES(?,?,?,?)",
+                                (user_id, name, local_url, utc_now_iso()),
+                            ).rowcount
+                        self._save_photo_fp(key, fp, local_url=local_url, bad=False)
+                        fps.append(fp)
+                        if ins:
+                            added += ins
+                            sources_hit.add(src_tag)
+                        if added >= need_more:
+                            break
+                except TimeoutError:
+                    pass
+            finally:
+                # Immediately abandon slow/dead stragglers once target count or time budget is hit!
+                ex.shutdown(wait=False, cancel_futures=True)
 
         gal = self.list_actor_gallery(actor_id, user_id=user_id, auto_fill=False)
+        self._record_prewarm(actor_id, len(gal["photos"]))
         total_now = len(gal["photos"])
         parts: list[str] = []
         if added > 0:

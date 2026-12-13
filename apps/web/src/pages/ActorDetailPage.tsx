@@ -185,7 +185,7 @@ function ActorGallery({ id, name, avatars }: { id: number; name: string; avatars
   const { data: galState, isError, refetch } = useQuery({
     queryKey: ['actor-gallery', id],
     queryFn: () => fetchActorGalleryState(id),
-    refetchInterval: (q) => (q.state.data?.warming ? 2500 : false),
+    refetchInterval: (q) => (q.state.data?.warming ? 1500 : false),
   });
   const data = galState?.photos ?? [];
   const warming = Boolean(galState?.warming);

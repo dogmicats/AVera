@@ -1427,6 +1427,18 @@ def test_home_category_rows_photo_dedup_wardrobe24_and_still_styles(client, tmp_
     wnames = {o["name"] for o in (wd.get("outfits") or [])}
     assert wnames & {"空姐制服", "兔女郎派对", "黑丝高跟"}
 
+    # 5. Strict photo-wall relevance & domain filter blocks unrelated news/politics/auction images (e.g. Trump/Newsweek)
+    from server.domains.discovery import _build_actor_match_tokens, _is_clean_lifestyle_url, _result_matches_actor
+    toks, pairs = _build_actor_match_tokens("白峰ミウ", ["Miu Shiromine", "白峰美羽"], ["@shiromine_miu"])
+    assert _is_clean_lifestyle_url("https://assets.newsweek.com/wp-content/uploads/2025/08/2483064-trump-harris-debate.jpg") is False
+    assert _is_clean_lifestyle_url("https://techcrunch.com/wp-content/uploads/2026/04/app-store-with-badge.jpg") is False
+    assert _is_clean_lifestyle_url("https://auctions.c.yimg.jp/images.auctions.yahoo.co.jp/item.jpg") is False
+    assert _is_clean_lifestyle_url("https://data.smart-flash.jp/wp-content/uploads/2021/08/06162124/shiraminemiu_img3.jpg") is True
+    assert _result_matches_actor("Trump Harris Debate https://assets.newsweek.com/x.jpg", toks, pairs) is False
+    assert _result_matches_actor("【白峰ミウ】1st写真集『Muse』発売記念 https://dxbeppin-r.com/archives/114696", toks, pairs) is True
+    assert _result_matches_actor("Miu Shiromine gravure event https://example.com/a.jpg", toks, pairs) is True
+
+
 
 
 
