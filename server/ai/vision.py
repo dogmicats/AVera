@@ -57,27 +57,28 @@ PRESET_VISUAL_CHANNELS: list[dict[str, Any]] = [
 ]
 
 WARDROBE_PROFILES: list[dict] = [
-    {"key": "ol", "name": "职场 OL", "tags": ["OL", "女上司", "秘书", "秘書", "女社长", "女社長", "オフィス", "スーツ", "职业装", "スーツ・制服", "社员", "社員", "女白领"], "title_kw": ["OL", "女上司", "秘书", "秘書", "女社長", "スーツ", "职场", "出差", "出張"], "visual": "cool_clean"},
-    {"key": "student", "name": "清纯制服", "tags": ["女子校生", "制服", "JK", "水手服", "校服", "学生服", "セーラー服", "ブレザー", "学园", "学園", "女学生"], "title_kw": ["女子校生", "JK", "水手服", "セーラー服", "制服", "校服", "学園"], "visual": "bright"},
-    {"key": "glasses", "name": "眼镜知性", "tags": ["眼镜", "眼鏡", "メガネ", "めがね", "眼镜娘"], "title_kw": ["眼镜", "眼鏡", "メガネ", "めがね"], "visual": "clean"},
-    {"key": "kimono", "name": "和服浴衣", "tags": ["和服", "浴衣", "着物", "和装", "振袖"], "title_kw": ["和服", "浴衣", "着物", "和装"], "visual": "warm"},
-    {"key": "stockings", "name": "黑丝高跟", "tags": ["黑丝", "丝袜", "パンスト", "ストッキング", "タイツ", "网袜", "ニーハイ", "美脚", "美腿", "连裤袜"], "title_kw": ["黑丝", "パンスト", "ストッキング", "美脚", "丝袜", "タイツ"], "visual": "dark_mood"},
-    {"key": "nurse", "name": "白衣护士", "tags": ["护士", "ナース", "白衣", "女医", "女医生", "看護婦", "医院", "病院", "看护"], "title_kw": ["护士", "ナース", "女医", "看護", "白衣"], "visual": "bright"},
-    {"key": "teacher", "name": "女教师", "tags": ["女教师", "女教師", "家庭教师", "家庭教師", "老师", "先生", "塾講師"], "title_kw": ["女教师", "女教師", "家庭教師", "家庭教师", "女老师"], "visual": "clean"},
-    {"key": "wife", "name": "人妻居家", "tags": ["人妻", "若妻", "新婚", "主妇", "主婦", "家政妇", "家政婦", "围裙", "エプロン", "已婚", "邻家少妇"], "title_kw": ["人妻", "若妻", "新婚", "家政婦", "家政妇", "主妇", "主婦", "围裙"], "visual": "warm"},
-    {"key": "sport", "name": "运动活力", "tags": ["体操服", "ブルマ", "競泳", "スクール水着", "死库水", "瑜伽", "ヨガ", "运动装", "スポーツウェア", "网球", "健身", "ジム", "体育"], "title_kw": ["体操服", "ブルマ", "競泳", "スクール水着", "ヨガ", "健身", "运动"], "visual": "vivid"},
-    {"key": "detective", "name": "搜查特工", "tags": ["搜查官", "捜査官", "潜入捜査官", "女警", "ミニスカポリス", "特工", "女间谍", "スパイ", "警官", "秘密捜査官"], "title_kw": ["搜查官", "捜査官", "女警", "特工", "潜入", "ポリス"], "visual": "dark_mood"},
-    {"key": "maid", "name": "女仆侍奉", "tags": ["女仆", "メイド", "メイド服", "女佣", "家政", "咖啡厅", "ウェイトレス", "女服务员"], "title_kw": ["女仆", "メイド", "ウェイトレス", "咖啡厅"], "visual": "vivid"},
-    {"key": "swim", "name": "泳装假日", "tags": ["泳装", "水着", "比基尼", "ビキニ", "泳池", "プール", "海滩", "ビーチ"], "title_kw": ["泳装", "水着", "比基尼", "ビキニ", "泳池"], "visual": "bright", "relaxed_skin": True},
-    {"key": "bunny", "name": "兔女郎派对", "tags": ["兔女郎", "バニーガール", "バニー", "陪酒", "キャバ嬢", "夜店", "酒吧", "俱乐部", "派对", "バニーちゃん"], "title_kw": ["兔女郎", "バニー", "キャバ嬢", "夜店", "派对"], "visual": "dark_mood"},
-    {"key": "stewardess", "name": "空姐制服", "tags": ["空姐", "CA", "スチュワーデス", "キャビンアテンダント", "客室乗務員", "航空", "乘务员"], "title_kw": ["空姐", "スチュワーデス", "キャビンアテンダント", "客室乗務員", "CA"], "visual": "cool_clean"},
+    {"key": "ol", "name": "职场 OL", "tags": ["OL", "女上司", "秘书", "秘書", "女社长", "女社長", "オフィス", "スーツ", "职业装", "スーツ・制服", "社员", "社員", "女白领", "女职员", "礼仪小姐", "上班族", "办公室", "相部屋", "出差"], "title_kw": ["OL", "女上司", "秘书", "秘書", "女社長", "スーツ", "职场", "出差", "出張", "相部屋", "会社", "上司", "社员", "礼仪小姐"], "visual": "cool_clean"},
+    {"key": "student", "name": "清纯制服", "tags": ["女子校生", "高中女生", "女高中生", "制服", "JK", "水手服", "校服", "学生服", "セーラー服", "ブレザー", "学园", "学園", "女学生", "学生妹", "制服诱惑", "校园"], "title_kw": ["女子校生", "高中女生", "女高中生", "JK", "水手服", "セーラー服", "制服", "校服", "学園", "学园", "学生妹"], "visual": "bright"},
+    {"key": "glasses", "name": "眼镜知性", "tags": ["眼镜", "眼鏡", "メガネ", "めがね", "眼镜娘", "眼镜美女"], "title_kw": ["眼镜", "眼鏡", "メガネ", "めがね"], "visual": "clean"},
+    {"key": "kimono", "name": "和服浴衣", "tags": ["和服", "浴衣", "着物", "和装", "振袖", "和服・浴衣"], "title_kw": ["和服", "浴衣", "着物", "和装"], "visual": "warm"},
+    {"key": "stockings", "name": "黑丝高跟", "tags": ["黑丝", "丝袜", "パンスト", "ストッキング", "タイツ", "网袜", "ニーハイ", "美脚", "美腿", "连裤袜", "恋腿癖", "美脚・美尻", "过膝袜", "长筒袜", "白丝", "肉丝", "高跟鞋", "ピンヒール", "足控"], "title_kw": ["黑丝", "パンスト", "ストッキング", "美脚", "美腿", "丝袜", "タイツ", "连裤袜", "过膝袜", "ニーハイ", "高跟"], "visual": "dark_mood"},
+    {"key": "nurse", "name": "白衣护士", "tags": ["护士", "ナース", "白衣", "女医", "女医生", "看護婦", "医院", "病院", "看护", "看护师", "白衣天使"], "title_kw": ["护士", "ナース", "女医", "看護", "白衣", "病院", "医院"], "visual": "bright"},
+    {"key": "teacher", "name": "女教师", "tags": ["女教师", "女教師", "家庭教师", "家庭教師", "老师", "先生", "塾講師", "女老师", "班主任"], "title_kw": ["女教师", "女教師", "家庭教師", "家庭教师", "女老师", "教師"], "visual": "clean"},
+    {"key": "wife", "name": "人妻居家", "tags": ["人妻", "若妻", "新婚", "主妇", "主婦", "家政妇", "家政婦", "围裙", "エプロン", "已婚", "邻家少妇", "白天出轨", "人妻・主婦", "嫂子", "未亡人", "不伦", "不倫", "娇妻", "少妇"], "title_kw": ["人妻", "若妻", "新婚", "家政婦", "家政妇", "主妇", "主婦", "围裙", "白天出轨", "出轨", "不倫", "嫂子", "未亡人"], "visual": "warm"},
+    {"key": "sister", "name": "诱惑御姐", "tags": ["姐姐", "お姉さん", "御姐", "大姐姐", "邻家姐姐", "痴女", "荡妇", "妖艳", "性感大姐姐", "姐弟"], "title_kw": ["お姉さん", "姐姐", "御姐", "痴女", "荡妇", "大姐姐"], "visual": "warm"},
+    {"key": "sport", "name": "运动活力", "tags": ["体操服", "ブルマ", "競泳", "スクール水着", "死库水", "瑜伽", "ヨガ", "运动装", "スポーツウェア", "网球", "健身", "ジム", "体育", "运动少女", "拉拉队", "チアガール"], "title_kw": ["体操服", "ブルマ", "競泳", "スクール水着", "ヨガ", "健身", "运动", "ジム", "体育", "拉拉队"], "visual": "vivid"},
+    {"key": "detective", "name": "搜查特工", "tags": ["搜查官", "捜査官", "潜入捜査官", "女警", "ミニスカポリス", "特工", "女间谍", "スパイ", "警官", "秘密捜査官", "警察"], "title_kw": ["搜查官", "捜査官", "女警", "特工", "潜入", "ポリス"], "visual": "dark_mood"},
+    {"key": "maid", "name": "女仆侍奉", "tags": ["女仆", "メイド", "メイド服", "女佣", "家政", "咖啡厅", "ウェイトレス", "女服务员", "女侍"], "title_kw": ["女仆", "メイド", "ウェイトレス", "咖啡厅"], "visual": "vivid"},
+    {"key": "swim", "name": "泳装假日", "tags": ["泳装", "水着", "比基尼", "ビキニ", "泳池", "プール", "海滩", "ビーチ", "泳衣"], "title_kw": ["泳装", "水着", "比基尼", "ビキニ", "泳池", "泳衣", "ビーチ"], "visual": "bright", "relaxed_skin": True},
+    {"key": "bunny", "name": "兔女郎派对", "tags": ["兔女郎", "バニーガール", "バニー", "陪酒", "キャバ嬢", "夜店", "酒吧", "俱乐部", "派对", "バニーちゃん", "夜总会"], "title_kw": ["兔女郎", "バニー", "キャバ嬢", "夜店", "派对"], "visual": "dark_mood"},
+    {"key": "stewardess", "name": "空姐制服", "tags": ["空姐", "CA", "スチュワーデス", "キャビンアテンダント", "客室乗務員", "航空", "乘务员", "空乘"], "title_kw": ["空姐", "スチュワーデス", "キャビンアテンダント", "客室乗務員", "CA", "空乘"], "visual": "cool_clean"},
     {"key": "qipao", "name": "旗袍华服", "tags": ["旗袍", "チャイナドレス", "チャイナ", "中国服", "中式", "汉服"], "title_kw": ["旗袍", "チャイナドレス", "チャイナ", "汉服"], "visual": "vivid"},
-    {"key": "dress", "name": "婚纱礼服", "tags": ["婚纱", "ウェディング", "花嫁", "礼服", "ドレス", "晚礼服", "优雅", "千金", "お嬢様", "大小姐"], "title_kw": ["婚纱", "ウェディング", "花嫁", "礼服", "ドレス", "お嬢様"], "visual": "bright"},
+    {"key": "dress", "name": "婚纱礼服", "tags": ["婚纱", "ウェディング", "花嫁", "礼服", "ドレス", "晚礼服", "优雅", "千金", "お嬢様", "大小姐"], "title_kw": ["婚纱", "ウェディング", "花嫁", "礼服", "ドレス", "お嬢様", "大小姐"], "visual": "bright"},
     {"key": "gyaru", "name": "辣妹潮搭", "tags": ["辣妹", "ギャル", "黒ギャル", "白ギャル", "赛车女郎", "レースクイーン", "豹纹", "辣妹装", "ビッチ"], "title_kw": ["辣妹", "ギャル", "レースクイーン", "赛车女郎"], "visual": "vivid"},
     {"key": "shrine", "name": "巫女修女", "tags": ["巫女", "修女", "シスター", "神社", "教堂", "神职", "尼姑"], "title_kw": ["巫女", "修女", "シスター", "神社"], "visual": "clean"},
-    {"key": "catsuit", "name": "紧身战衣", "tags": ["皮衣", "ボンテージ", "ラバー", "キャットスーツ", "特摄", "ヒロイン", "战衣", "紧身衣", "レオタード", "漆皮", "乳胶"], "title_kw": ["ボンテージ", "キャットスーツ", "ヒロイン", "战衣", "皮衣", "紧身衣", "特摄"], "visual": "dark_mood"},
-    {"key": "lingerie", "name": "蕾丝居家", "tags": ["ランジェリー", "ネグリジェ", "下着", "内衣", "蕾丝", "睡衣", "情趣内衣", "吊带", "丝质睡衣"], "title_kw": ["ランジェリー", "ネグリジェ", "下着", "内衣", "蕾丝", "睡衣"], "visual": "warm", "relaxed_skin": True},
-    {"key": "casual", "name": "约会私服", "tags": ["女大学生", "女子大生", "私服", "约会", "デート", "连衣裙", "ワンピース", "针织", "毛衣", "ニット", "邻家", "清纯少女", "恋人"], "title_kw": ["女子大生", "女大学生", "约会", "デート", "私服", "ワンピース", "恋人"], "visual": "warm"},
+    {"key": "catsuit", "name": "紧身束缚", "tags": ["皮衣", "ボンテージ", "ラバー", "キャットスーツ", "特摄", "ヒロイン", "战衣", "紧身衣", "レオタード", "漆皮", "乳胶", "拘束", "捆绑", "紧缚", "束缚", "SM", "女王", "调教"], "title_kw": ["ボンテージ", "キャットスーツ", "ヒロイン", "战衣", "皮衣", "紧身衣", "特摄", "拘束", "捆绑", "紧缚", "女王", "调教"], "visual": "dark_mood"},
+    {"key": "lingerie", "name": "蕾丝居家", "tags": ["ランジェリー", "ネグリジェ", "下着", "内衣", "蕾丝", "睡衣", "情趣内衣", "吊带", "丝质睡衣", "性感内衣", "透视"], "title_kw": ["ランジェリー", "ネグリジェ", "下着", "内衣", "蕾丝", "睡衣"], "visual": "warm", "relaxed_skin": True},
+    {"key": "casual", "name": "约会私服", "tags": ["女大学生", "女子大生", "私服", "约会", "デート", "连衣裙", "ワンピース", "针织", "毛衣", "ニット", "邻家", "清纯少女", "恋人", "女友", "女朋友", "彼女", "青梅竹马", "同居", "纯爱"], "title_kw": ["女子大生", "女大学生", "约会", "デート", "私服", "ワンピース", "恋人", "女友", "彼女", "同居", "青梅竹马"], "visual": "warm"},
     {"key": "idol", "name": "偶像舞台", "tags": ["偶像", "アイドル", "グラビア", "写真偶像", "模特", "モデル", "艺能人", "芸能人", "女主播", "アナウンサー", "舞台"], "title_kw": ["アイドル", "偶像", "グラビア", "モデル", "芸能人", "アナウンサー", "女主播"], "visual": "bright"},
     {"key": "onsen", "name": "温泉浴袍", "tags": ["温泉", "旅館", "混浴", "浴袍", "バスローブ", "旅馆", "汤屋", "露天風呂"], "title_kw": ["温泉", "旅館", "混浴", "露天風呂", "浴袍", "旅馆"], "visual": "warm", "relaxed_skin": True},
     {"key": "cosplay", "name": "幻想角色", "tags": ["コスプレ", "COS", "角色扮演", "ロリータ", "哥特", "ゴスロリ", "军装", "魔法少女", "吸血鬼", "精灵", "动漫"], "title_kw": ["コスプレ", "角色扮演", "ロリータ", "ゴスロリ", "COS"], "visual": "vivid"},
@@ -452,6 +453,8 @@ def _still_outfit_matches(feats: dict, vtags: list[str], film_cues: dict[str, fl
         "辣妹潮搭": (0.95 if (st > 0.34 and (wm > 0.32 or br > 0.22)) else 0.0),
         "巫女修女": (1.05 if ((tw > 0.24 and tr > 0.18) or (td > 0.34 and tw > 0.12)) else 0.0),
         "紧身战衣": (1.05 if ((td > 0.34 or st > 0.36) and dk > 0.28) else 0.0),
+        "诱惑御姐": (0.85 if ((wm > 0.24 or dk > 0.20) and sk <= 0.40) else 0.0),
+        "紧身束缚": (1.05 if (dk > 0.34 and (td > 0.24 or st > 0.20)) else 0.0),
         "蕾丝居家": (0.95 if ((tw > 0.16 or td > 0.16 or tr > 0.14) and wm > 0.24 and sk <= 0.54) else 0.0),
         "约会私服": (0.85 if ((br > 0.22 or wm > 0.32) and sk <= 0.32 and dk < 0.42) else 0.0),
         "偶像舞台": (0.95 if (br > 0.26 and st > 0.26) else 0.0),
@@ -481,10 +484,11 @@ def _still_outfit_matches(feats: dict, vtags: list[str], film_cues: dict[str, fl
     return matched[:2]
 
 
-def _film_outfit_cues(title: str, tags_str: str) -> dict[str, float]:
-    """轻量影片线索字典（仅作剧照视觉判断的交叉校准，不再单独决定归类）。"""
+def _film_outfit_cues(title: str, tags_str: str, original_title: str = "", series: str = "", plot: str = "") -> dict[str, float]:
+    """影片人设线索打分（融合官方标签 + 中日文标题 + 系列名 + 简介前段）。"""
     tag_lows = [t.lower() for t in _parse_json_list_str(tags_str)]
-    title_low = (title or "").lower()
+    title_low = f"{title or ''} {original_title or ''} {series or ''}".lower()
+    plot_low = (plot or "")[:220].lower()
     out: dict[str, float] = {}
     for prof in WARDROBE_PROFILES:
         sc = 0.0
@@ -498,6 +502,11 @@ def _film_outfit_cues(title: str, tags_str: str) -> dict[str, float]:
             if kw.lower() in title_low:
                 sc += 1.5
                 break
+        if sc == 0.0 and plot_low:
+            for kw in prof["title_kw"]:
+                if len(kw) >= 2 and kw.lower() in plot_low:
+                    sc += 1.5
+                    break
         if sc > 0:
             out[prof["name"]] = sc
     return out
@@ -1523,16 +1532,28 @@ class VisionIntelligenceService:
             ar = conn.execute("SELECT canonical_name FROM actors WHERE id=?", (actor_id,)).fetchone()
             name = ar[0] if ar else ""
             films = [dict(row) for row in conn.execute(
-                "SELECT i.*, (SELECT count(*) FROM item_actors a WHERE a.item_id=i.id) AS cast_count "
+                "SELECT i.*, "
+                "(SELECT count(*) FROM item_actors ia JOIN actors a ON a.id=ia.actor_id "
+                " WHERE ia.item_id=i.id AND lower(COALESCE(a.gender,'female'))!='male') AS female_cast_count "
                 "FROM catalog_items i WHERE i.id IN (SELECT item_id FROM item_actors WHERE actor_id=?) "
-                "OR EXISTS(SELECT 1 FROM json_each(i.actors_json) WHERE value=?) ORDER BY i.id DESC LIMIT 180",
+                "OR EXISTS(SELECT 1 FROM json_each(i.actors_json) WHERE value=?) ORDER BY i.release_date DESC, i.id DESC LIMIT 360",
                 (actor_id, name))] if name else []
         eligible = []
         for f in films:
-            if (_RE_COMPILATION.search(f["title"] + " " + f["tags_json"])
-                    or max(f["cast_count"], len(json.loads(f["actors_json"]))) >= 4):
+            tags_str = str(f.get("tags_json") or "[]")
+            if _RE_COMPILATION.search(f"{f.get('title') or ''} {f.get('original_title') or ''} {tags_str}"):
                 continue
-            cues = _film_outfit_cues(f["title"], f["tags_json"])
+            # Count FEMALE co-stars only (male co-stars in 3P/multi-actor solo works must NEVER drop a solo actress film!)
+            is_solo_tag = any(k in tags_str for k in ("单体作品", "単体作品"))
+            if not is_solo_tag and int(f.get("female_cast_count") or 0) >= 4:
+                continue
+            cues = _film_outfit_cues(
+                str(f.get("title") or ""),
+                tags_str,
+                str(f.get("original_title") or ""),
+                str(f.get("series") or ""),
+                str(f.get("plot") or ""),
+            )
             if not cues:
                 continue
             covers = (f["poster_path"], f["fanart_path"])
@@ -1543,80 +1564,128 @@ class VisionIntelligenceService:
         attrs = self._analyze_actor_stills_batch(eligible, max_new=4, time_budget=0.45)
         if any((f["canonical_key"], url) not in attrs for f in eligible for url, _ in f["candidates"]):
             self._kick_actor_wardrobe_bg(actor_id, eligible)
-        buckets = {}
+        buckets: dict[str, list[dict[str, Any]]] = {}
         for f in eligible:
             mid, cues = f["id"], f["cues"]
+            sorted_cues = sorted(cues.items(), key=lambda kv: -kv[1])
+            primary_outfit = sorted_cues[0][0]
+            # Keep every film with clear outfit cues (score >= 1.5, up to top 3 personas per film).
+            film_target_outfits = [k for k, v in sorted_cues if v >= 1.5][:3]
+            film_matched_outfits: set[str] = set()
+            fallback_cover: tuple[str, dict[str, Any] | None] | None = None
+
             for raw_u, is_cov in f["candidates"]:
                 pub = self._pub_url(raw_u)
                 att = attrs.get((f["canonical_key"], raw_u))
-                if att and is_cov and att.get("clean_score") == 0.05 and att.get("skin_ratio", 0) <= 0.36:
+                if is_cov and fallback_cover is None:
+                    fallback_cover = (raw_u, att)
+                if att and is_cov and att.get("clean_score") == 0.05 and att.get("skin_ratio", 0) <= 0.42:
                     att = None  # Official low-detail placeholder, no reliable subject classification.
                 if att:
-                    if att.get("dup_of") or float(att.get("clean_score") or 1.0) < 0.48:
+                    if att.get("dup_of") or float(att.get("clean_score") or 1.0) < 0.45:
                         continue
-                    if float(att.get("person_score") or 0.5) < 0.40:
+                    if float(att.get("person_score") or 0.5) < 0.36:
                         continue
                     try:
                         outfits_hit = json.loads(att.get("outfit_tags_json") or "[]")
                     except Exception:
                         outfits_hit = []
-                    # 兜底过滤：只保留有影片线索支撑且着装状态正常的图
+                    skin_r = float(att.get("skin_ratio") or 0.0)
                     outfits_hit = [
                         n for n in outfits_hit
                         if cues.get(n, 0.0) >= 1.5
-                        and (att.get("skin_ratio", 0) <= (0.56 if n in _RELAXED_SKIN_OUTFITS else 0.36))
+                        and (skin_r <= (0.58 if n in _RELAXED_SKIN_OUTFITS else 0.42))
                     ]
+                    if not outfits_hit and is_cov and skin_r <= 0.55:
+                        # An analyzed official poster still represents the film's tagged persona(s)
+                        outfits_hit = [n for n in film_target_outfits if cues.get(n, 0.0) >= 2.0][:2]
                     box_s = str(att.get("crop_box") or "")
                     pscore = float(att.get("person_score") or 0.65)
                     clean = float(att.get("clean_score") or 0.75)
                     mood = float(att.get("mood_score") or 0.55)
                 else:
-                    # 尚未轮到后台分析时，仅允许「正式封面」走强线索占位，绝不盲塞未验剧照
                     if not is_cov:
                         continue
-                    outfits_hit = [k for k, v in sorted(cues.items(), key=lambda kv: -kv[1]) if v >= 3.0][:1]
+                    outfits_hit = [n for n in film_target_outfits if cues.get(n, 0.0) >= 1.5][:2]
                     box_s = ""
-                    pscore = 0.65
-                    clean = 0.75
-                    mood = 0.55
+                    pscore = 0.62
+                    clean = 0.72
+                    mood = 0.52
+                    skin_r = 0.30
                 if not outfits_hit:
                     continue
-                # 封面和剧照统一经 /api/user/vision/portrait 做 2:3 竖版人物主体框选
                 p_url = self.portrait_url(raw_u, box_s)
-                score = pscore * 1.4 + clean * 0.6 + mood * 0.4 + (0.25 if is_cov else 0.0)
-                entry = {
-                    "still_key": (att or {}).get("still_key") or _still_key(mid, raw_u),
-                    "url": pub, "still_url": pub, "id": mid, "canonical_key": f["canonical_key"],
-                    "portrait_url": p_url,
-                    "metadata_id": mid,
-                    "number": str(f.get("number") or ""),
-                    "title": str(f.get("title") or ""),
-                    "score": round(score, 3),
-                    "is_poster": is_cov,
-                }
                 for pname in outfits_hit:
-                    buckets.setdefault(pname, []).append(entry)
+                    # Rank covers strongly toward primary persona + lower skin ratio (clearer outfit visibility)
+                    exclusivity = 0.65 if pname == primary_outfit else 0.0
+                    cue_bonus = min(0.5, cues.get(pname, 0.0) * 0.1)
+                    clothed_bonus = max(0.0, 0.35 * (1.0 - min(1.0, skin_r)))
+                    score = pscore * 1.3 + clean * 0.55 + mood * 0.35 + (0.20 if is_cov else 0.0) + exclusivity + cue_bonus + clothed_bonus
+                    buckets.setdefault(pname, []).append({
+                        "still_key": (att or {}).get("still_key") or _still_key(mid, raw_u),
+                        "url": pub, "still_url": pub, "id": mid, "canonical_key": f["canonical_key"],
+                        "portrait_url": p_url,
+                        "metadata_id": mid,
+                        "number": str(f.get("number") or ""),
+                        "title": str(f.get("title") or ""),
+                        "score": round(score, 3),
+                        "is_poster": is_cov,
+                    })
+                    film_matched_outfits.add(pname)
+
+            # Film-level recall guarantee: never lose a tagged/matched film just because its stills were high-skin or unanalyzed!
+            if fallback_cover is not None:
+                cov_u, cov_att = fallback_cover
+                pub = self._pub_url(cov_u)
+                box_s = str((cov_att or {}).get("crop_box") or "")
+                p_url = self.portrait_url(cov_u, box_s)
+                for pname in film_target_outfits:
+                    if pname in film_matched_outfits:
+                        continue
+                    exclusivity = 0.45 if pname == primary_outfit else 0.0
+                    buckets.setdefault(pname, []).append({
+                        "still_key": (cov_att or {}).get("still_key") or _still_key(mid, cov_u),
+                        "url": pub, "still_url": pub, "id": mid, "canonical_key": f["canonical_key"],
+                        "portrait_url": p_url,
+                        "metadata_id": mid,
+                        "number": str(f.get("number") or ""),
+                        "title": str(f.get("title") or ""),
+                        "score": round(1.15 + exclusivity + min(0.35, cues.get(pname, 0.0) * 0.08), 3),
+                        "is_poster": True,
+                    })
 
         outfits = []
         for pname, slist in buckets.items():
             if not slist:
                 continue
             slist.sort(key=lambda x: -x["score"])
-            uniq_mids = list(dict.fromkeys([x["metadata_id"] for x in slist]))
+            # Guarantee 1 best still per unique film comes first so 「对应作品」 shows ALL film_count works!
+            per_film_first: list[dict[str, Any]] = []
+            extras: list[dict[str, Any]] = []
+            seen_mids: set[int] = set()
+            for entry in slist:
+                emid = int(entry["metadata_id"])
+                if emid not in seen_mids:
+                    seen_mids.add(emid)
+                    per_film_first.append(entry)
+                else:
+                    extras.append(entry)
+            ordered = (per_film_first + extras)[:60]
             outfits.append({
                 "name": pname,
                 "count": len(slist),
-                "film_count": len(uniq_mids),
-                "cover": slist[0]["portrait_url"],
-                "stills": slist[:30],
+                "film_count": len(seen_mids),
+                "cover": ordered[0]["portrait_url"],
+                "stills": ordered,
             })
-        outfits.sort(key=lambda x: (-x["count"], -x["film_count"]))
+        outfits.sort(key=lambda x: (-x["film_count"], -x["count"]))
         shelves = []
         photos = self.actor_photos(actor_id, name, user_id) if name and self.actor_photos else []
-        for kind, label in (("gravure", "精修写真"), ("sns", "日常 · SNS")):
+        # Only include dedicated local /photos/<actor>/sns folders; do NOT duplicate actor_gallery (already shown in 「写真」 above!).
+        for kind, label in (("sns", "日常 · SNS"),):
             stills = []
             for raw, source, category, path in photos:
-                if path and category == kind:
+                if source == "photo" and path and category == kind:
                     url = self.portrait_url(raw, mode="raw")
                     stills.append({"still_key": _still_key(0, raw), "url": url, "still_url": url,
                                    "portrait_url": self.portrait_url(raw), "metadata_id": 0,
@@ -1624,7 +1693,7 @@ class VisionIntelligenceService:
             if len(stills) >= 2:
                 shelves.append({"name": label, "film_count": 0, "count": len(stills),
                                 "cover": stills[0]["portrait_url"], "stills": stills[:24]})
-        outfits = (shelves + outfits)[:24]
+        outfits = (outfits + shelves)[:24]
         for item in outfits:
             item.update(label=item["name"], items=item["stills"],
                         preview_urls=[s["portrait_url"] for s in item["stills"][:4]])

@@ -2433,6 +2433,72 @@ def test_portrait_gate_avatar_priority_live_portrait_budget_and_gallery_audit(cl
         lp_mod.LIVE_PORTRAIT_MAX_FILES = old_max
 
 
+def test_actor_wardrobe_recall_male_costars_single_tags_and_no_gallery_dup(client, tmp_path):
+    from PIL import Image
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+
+    poster = tmp_path / "wardrobe_poster.jpg"
+    Image.new("RGB", (300, 420), color=(45, 55, 75)).save(poster, format="JPEG")
+
+    with ctx.db.catalog_db() as cconn:
+        aid = int(cconn.execute(
+            "INSERT INTO actors(canonical_name, aliases_json, gender, avatar_path, bio_json, updated_at) "
+            "VALUES('新ありなテスト', '[]', 'female', ?, '{}', '2026-12-13')",
+            (str(poster),),
+        ).lastrowid)
+        male_ids = []
+        for idx in range(3):
+            male_ids.append(int(cconn.execute(
+                "INSERT INTO actors(canonical_name, aliases_json, gender, updated_at) "
+                "VALUES(?, '[]', 'male', '2026-12-13')",
+                (f"MaleStar{idx}",),
+            ).lastrowid))
+
+        # Film 1: solo actress + 3 male co-stars + single tag '高中女生' (previously dropped by cast_count>=4 AND score<3.0!)
+        i1 = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, poster_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('WD-001', 'WD-001', '青春校园故事', 'jav', '[\"新ありなテスト\",\"MaleStar0\",\"MaleStar1\",\"MaleStar2\"]', '[\"单体作品\",\"高中女生\"]', ?, '[]', '2026-12-13', '2026-12-13')",
+            (str(poster),),
+        ).lastrowid)
+        # Film 2: single tag '恋腿癖' (previously dropped!)
+        i2 = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, poster_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('WD-002', 'WD-002', '美腿物语', 'jav', '[\"新ありなテスト\"]', '[\"恋腿癖\"]', ?, '[]', '2026-12-13', '2026-12-13')",
+            (str(poster),),
+        ).lastrowid)
+        # Film 3: single tag '白天出轨' (previously dropped!)
+        i3 = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, actors_json, tags_json, poster_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('WD-003', 'WD-003', '午后秘密', 'jav', '[\"新ありなテスト\"]', '[\"白天出轨\"]', ?, '[]', '2026-12-13', '2026-12-13')",
+            (str(poster),),
+        ).lastrowid)
+        cconn.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?), (?, ?), (?, ?)", (i1, aid, i2, aid, i3, aid))
+        for mid_a in male_ids:
+            cconn.execute("INSERT INTO item_actors(item_id, actor_id) VALUES(?, ?)", (i1, mid_a))
+
+    # Add 3 distinct actor_gallery items — must NOT appear as a duplicate '精修写真' card inside wardrobe!
+    import io as _io
+    with ctx.db.user_db() as uconn:
+        for k in range(3):
+            b = _io.BytesIO()
+            Image.new("RGB", (300, 420), color=(45 + k * 25, 55, 75)).save(b, format="JPEG")
+            fn, _ = ctx.discovery.save_photo_bytes(b.getvalue(), "jpg")
+            uconn.execute(
+                "INSERT INTO actor_gallery(user_id, actor_key, url, created_at) VALUES(1, '新ありなテスト', ?, '2026-12-13')",
+                (f"/api/user/photo/{fn}",),
+            )
+
+    wd = client.get(f"/api/user/actors/{aid}/wardrobe", headers=admin).json()
+    by_name = {o["name"]: o for o in wd["outfits"]}
+    assert "精修写真" not in by_name
+    assert "清纯制服" in by_name and by_name["清纯制服"]["film_count"] == 1
+    assert "黑丝高跟" in by_name and by_name["黑丝高跟"]["film_count"] == 1
+    assert "人妻居家" in by_name and by_name["人妻居家"]["film_count"] == 1
+
+
+
 
 
 
