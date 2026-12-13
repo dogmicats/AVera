@@ -1972,7 +1972,7 @@ class SearchStatsTierService:
         return total, cnt
 
     def _referenced_resource_keys(self) -> tuple[set[str], set[str]]:
-        """Collect every resource relative path & stem directly referenced by catalog posters/fanart or manual overrides."""
+        """Collect EVERY active resource relative path & stem referenced by posters, fanart, stills, actor avatars, or overrides."""
         res_dir = self.assets_dir / "resources"
         prefixes = {
             str(res_dir).replace("\\", "/").rstrip("/") + "/",
@@ -1989,29 +1989,48 @@ class SearchStatsTierService:
 
         def _register(raw: Any) -> None:
             s = str(raw or "").strip().replace("\\", "/")
-            if not s:
+            if not s or s.startswith(("http://", "https://")):
                 return
             if "/api/resources/" in s:
                 stem = s.split("/api/resources/")[-1].strip("/").split("?")[0]
                 if stem:
                     ref_stems.add(Path(stem).stem.lower())
                 return
+            low = s.lower()
             for pref in prefixes:
-                if s.lower().startswith(pref.lower()):
+                if low.startswith(pref.lower()):
                     rel = s[len(pref):].lstrip("/")
                     if rel:
                         ref_rels.add(rel.lower())
                         ref_stems.add(Path(rel).stem.lower())
                     return
+            if "/resources/" in low:
+                rel = low.split("/resources/", 1)[1].lstrip("/")
+                if rel:
+                    ref_rels.add(rel)
+                    ref_stems.add(Path(rel).stem)
 
         with self.db.catalog_db() as cconn:
-            for row in cconn.execute("SELECT poster_path, fanart_path FROM catalog_items"):
+            for row in cconn.execute("SELECT poster_path, fanart_path, extrafanart_json FROM catalog_items"):
                 _register(row["poster_path"])
                 _register(row["fanart_path"])
+                raw_extra = row["extrafanart_json"]
+                if raw_extra and raw_extra != "[]":
+                    try:
+                        for u in json.loads(raw_extra):
+                            _register(u)
+                    except Exception:
+                        pass
+            for row in cconn.execute("SELECT avatar_path FROM actors WHERE avatar_path != ''"):
+                _register(row["avatar_path"])
         with self.db.user_db() as uconn:
             for row in uconn.execute("SELECT cover FROM meta_override WHERE cover != ''"):
                 _register(row["cover"])
             for row in uconn.execute("SELECT url FROM cover_override WHERE url != ''"):
+                _register(row["url"])
+            for row in uconn.execute("SELECT url FROM actor_gallery WHERE url != ''"):
+                _register(row["url"])
+            for row in uconn.execute("SELECT url FROM still_likes WHERE url != ''"):
                 _register(row["url"])
         return ref_rels, ref_stems
 
@@ -2106,15 +2125,15 @@ class SearchStatsTierService:
         specs: list[dict[str, Any]] = [
             {
                 "key": "legacy_resources_cache",
-                "label": "旧版多余剧照缓存",
+                "label": "残留无效旧图",
                 "bytes": res_split["cache_bytes"],
                 "files": res_split["cache_files"],
                 "cleanable": True,
                 "risk_level": "safe",
-                "origin": "从旧版搬家带入的未引用旧剧照与历史残留图片",
-                "desc": "未再使用的旧版剧照与残留图片，可安全清理",
-                "clean_consequence": "清理后立即腾出空间，不影响现有海报、字幕、收藏与观看进度，剧照打开时会自动重新加载。",
-                "clean_label": "清理多余旧图",
+                "origin": "历史删片或重刮后不再被任何封面、剧照或演员头像引用的残留图片",
+                "desc": "确认已无任何影片封面、剧照或演员头像引用的残留旧图，可安全清理",
+                "clean_consequence": "仅清理确认无人引用的残留旧图，绝不碰正在使用的海报、剧照与演员头像。",
+                "clean_label": "清理无效旧图",
             },
             {
                 "key": "img_proxy",
@@ -2174,13 +2193,13 @@ class SearchStatsTierService:
             },
             {
                 "key": "legacy_resources_posters",
-                "label": "旧版保留封面（受保护）",
+                "label": "迁入海报、剧照与演员头像（受保护）",
                 "bytes": res_split["ref_bytes"],
                 "files": res_split["ref_files"],
                 "cleanable": False,
                 "risk_level": "protected",
-                "origin": "当前片库正在使用的旧版竖版海报",
-                "desc": "片库正在使用的海报封面（已保护，不会被误删）",
+                "origin": "从旧版迁入且当前正在使用的影片封面、详情剧照与演员头像",
+                "desc": "片库正在使用的迁入封面、剧照与演员头像（已保护，不会被误删）",
                 "clean_consequence": "已锁定保护，清理缓存时会自动跳过。",
                 "clean_label": "受保护",
             },

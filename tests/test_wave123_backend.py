@@ -2694,6 +2694,40 @@ def test_living_cover_and_clip_cloud_guard_and_cache(client, tmp_path):
     assert img_r.status_code == 200 and img_r.headers["content-type"].startswith("image/webp")
 
 
+def test_storage_clean_protects_extrafanart_stills_and_actor_avatars(client):
+    ctx = client.app.state.ctx
+    res_dir = ctx.discovery.assets_dir / "resources" / "00"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    poster_f = res_dir / "poster01.webp"
+    still_f = res_dir / "still01.webp"
+    avatar_f = res_dir / "avatar01.webp"
+    orphan_f = res_dir / "orphan01.webp"
+    for f in (poster_f, still_f, avatar_f, orphan_f):
+        f.write_bytes(b"RIFF" + b"\x00" * 2048)
+
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, poster_path, extrafanart_json, created_at, updated_at) "
+            "VALUES('ST-001', 'ST-001', 'Still Protect', ?, ?, '2026-12-13', '2026-12-13')",
+            (str(poster_f), json.dumps([str(still_f)])),
+        )
+        cconn.execute(
+            "INSERT INTO actors(canonical_name, avatar_path, updated_at) VALUES('TestActress', ?, '2026-12-13')",
+            (str(avatar_f),),
+        )
+
+    split = ctx.search_stats_tier._scan_legacy_resources_split()
+    assert split["ref_files"] == 3
+    assert split["cache_files"] == 1
+
+    res = ctx.search_stats_tier.clean_storage("legacy_resources_cache")
+    assert res["removed"] == 1
+    assert res["preserved_protected_files"] == 3
+    assert poster_f.is_file() and still_f.is_file() and avatar_f.is_file()
+    assert not orphan_f.is_file()
+
+
+
 
 
 

@@ -3,7 +3,16 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 22:50
+## [0.3.5-m3.5.1] - 2026-12-13 22:57
+
+> 影响前序版本：**修复高危存储清理误判 Bug**：此前 `SearchStatsTierService._referenced_resource_keys()` 仅统计 `catalog_items.poster_path/fanart_path`，遗漏了迁入的 `catalog_items.extrafanart_json`（143,540 张本地剧照 ≈ 5.52 GB）与 `actors.avatar_path`（2,159 张演员头像 ≈ 70 MB），导致这 5.6 GB 正在使用中的图片被误标为可清理缓存；现已将剧照、演员头像、写真与喜欢剧照全部纳入受保护引用白名单，仅真正无人引用的残留旧图（约 15.6 MB / 265 张）允许清理。
+
+### Fixed (修复存储清理误把在用剧照与演员头像归类为可清理孤图的严重漏洞)
+- **存储引用保护 (`server/domains/search_stats_tier.py`, `tests/test_wave123_backend.py`)**:
+  - `_referenced_resource_keys()` 补齐扫描 `catalog_items.extrafanart_json`、`actors.avatar_path`、`actor_gallery.url` 与 `still_likes.url`，并兼容任意 `/resources/` 子路径；
+  - 将受保护卡更名为「迁入海报、剧照与演员头像（受保护）」，可清理卡收口为「残留无效旧图」，附防回归单测。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 22:50)
 
 > 影响前序版本：全面清理管理台「系统」「插件」及个人投屏口令页面中残留的工程术语（`docker.sock`、`SQLite`、`catalog.db`/`user.db`、`WebP 派生缓存`、`4MB 对齐落盘块`、`在线热备`、`11 类资产`、`非破坏回滚`、`Streamable HTTP`、`Docker bridge`、`WAN`、`viewer`/`admin` 英文后缀、`异名演员无损归并`、`故障隔离`、`吊销`等），统一收口为简洁自然的面向用户中文文案，严格对齐任天堂式极简与零技术黑话规范。
 
