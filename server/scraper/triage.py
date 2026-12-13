@@ -11,6 +11,7 @@ from typing import Any
 from server.db.canonical import normalize_number, parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.task_logs import TaskLogService
+from server.media.classifier import catalog_content_type, infer_dir_default_content_type
 from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
 from server.scraper.engine import ScraperEngine, sanitize_diagnostics
 
@@ -80,6 +81,7 @@ class TriageInboxService:
     def _relink_file_to_item(
         self, file_path: str, target_item_id: int, target_ck: str, *,
         source_item_id: int = 0, library_key: str = "", historical: bool = False,
+        expected_item_id: int = 0,
     ) -> dict[str, Any]:
         """A triage correction owns one path. Only a detail merge owns the whole original item."""
         info = {"relinked_sources": 0, "migrated_from": [], "removed_orphan_items": []}
@@ -89,7 +91,7 @@ class TriageInboxService:
             if not conn.execute(
                 "SELECT 1 FROM catalog_items WHERE id=? AND canonical_key=?", (target_item_id, target_ck),
             ).fetchone():
-                if historical:
+                if historical or expected_item_id:
                     return info
                 raise ValueError("目标影片已变更，请刷新后重试")
             if historical and not conn.execute(
@@ -119,8 +121,14 @@ class TriageInboxService:
                 # Respect legacy native paths as well as the provider's slash-normalized paths.
                 norm = canonical_source_path(fp)
                 sources = conn.execute(
-                    "SELECT DISTINCT item_id, file_path FROM catalog_sources WHERE file_path IN (?,?)", (fp, norm),
+                    "SELECT DISTINCT item_id, file_path, library_key FROM catalog_sources WHERE file_path IN (?,?)",
+                    (fp, norm),
                 ).fetchall()
+                # Automatic repairs must not recreate vanished paths or move a different library's copy.
+                if expected_item_id:
+                    owners = {(r["item_id"], r["library_key"]) for r in sources if r["item_id"] != target_item_id}
+                    if owners != {(expected_item_id, library_key)}:
+                        return info
                 for row in sources:
                     old_id = row["item_id"]
                     if old_id == target_item_id:
@@ -189,21 +197,98 @@ class TriageInboxService:
             candidates.setdefault(key, set()).add(row["old_ck"])
         pairs, steps = [], []
         removed = 0
-        for (fp, target_id, ck), old_keys in candidates.items():
-            info = self._relink_file_to_item(fp, target_id, ck, historical=True)
-            if not info["relinked_sources"]:
-                continue
+
+        def record_relink(fp: str, target_id: int, ck: str, old_keys: set[str], info: dict[str, Any]) -> None:
+            nonlocal removed
+            if not info["relinked_sources"] and not info["removed_orphan_items"]:
+                return
             count = len(info["removed_orphan_items"])
             removed += count
             pairs.append({"file_path": fp, "from": sorted(old_keys), "to": ck, "item_id": target_id, **info})
             steps.append({"step": "文件重挂", "status": "ok",
                           "detail": f"{', '.join(sorted(old_keys))} → {ck} · {fp} · 清理 {count} 个空壳"})
-        summary = f"修复 {len(pairs)} 个文件，清理 {removed} 个空壳"
+
+        for (fp, target_id, ck), old_keys in candidates.items():
+            info = self._relink_file_to_item(fp, target_id, ck, historical=True)
+            record_relink(fp, target_id, ck, old_keys, info)
+
+        # Reparse stale fingerprints only when a matching catalog entry already exists.
+        with self.db.catalog_db() as conn:
+            library_types = {}
+            for lib in conn.execute("SELECT library_key, name, root_path, config_json FROM libraries"):
+                try:
+                    config = json.loads(lib["config_json"] or "{}")
+                except ValueError:
+                    config = {}
+                default = str(config.get("default_content_type") or "").strip() if isinstance(config, dict) else ""
+                library_types[lib["library_key"]] = (
+                    catalog_content_type(default) if default
+                    else infer_dir_default_content_type(lib["name"], lib["root_path"])
+                )
+            stale = conn.execute(
+                "SELECT i.id, i.canonical_key, i.classification_reason, s.library_key, s.file_path "
+                "FROM catalog_items i JOIN catalog_sources s ON s.item_id=i.id "
+                "WHERE (i.canonical_key LIKE 'FP-%' OR i.canonical_key LIKE 'NONSTD-%' OR i.canonical_key LIKE 'NS-%') "
+                "AND s.file_path<>'' AND s.file_path NOT LIKE 'nonstd://%' ORDER BY s.id"
+            ).fetchall()
+            stale_relinks: list[tuple[str, int, str, str, int, str]] = []
+            for row in stale:
+                lib_ct = library_types.get(row["library_key"])
+                # A dirty name can recover a missing library, never override a known non-JAV library.
+                if lib_ct is None and row["classification_reason"] != "ambiguous_dirty_name":
+                    continue
+                if lib_ct and lib_ct not in ("jav", "fc2"):
+                    continue
+                fp = row["file_path"]
+                ident, _ = self.engine.affix.parse_with_learned_rules(fp, conn=conn)
+                if ident.is_non_standard or not ident.canonical_key:
+                    continue
+                dest = conn.execute(
+                    "SELECT id FROM catalog_items WHERE canonical_key=? AND id<>?", (ident.canonical_key, row["id"]),
+                ).fetchone()
+                if dest:
+                    stale_relinks.append((
+                        fp, int(dest["id"]), ident.canonical_key,
+                        str(row["canonical_key"]), int(row["id"]), str(row["library_key"] or ""),
+                    ))
+
+        for fp, dest_id, dest_ck, old_ck, old_item_id, lib_key in stale_relinks:
+            info = self._relink_file_to_item(
+                fp, dest_id, dest_ck, historical=False,
+                expected_item_id=old_item_id, library_key=lib_key,
+            )
+            record_relink(fp, dest_id, dest_ck, {old_ck}, info)
+
+        # Restore remaining unlocked clips using their first source's library.
+        reclassified_clips = 0
+        with self.db.catalog_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            clips = conn.execute(
+                "SELECT i.id, i.classification_reason, "
+                "(SELECT library_key FROM catalog_sources WHERE item_id=i.id ORDER BY id LIMIT 1) AS library_key "
+                "FROM catalog_items i WHERE i.content_type='clip' "
+                "AND COALESCE(i.locked_fields_json,'') NOT LIKE '%\"content_type\"%'"
+            ).fetchall()
+            now = utc_now_iso()
+            for row in clips:
+                lib_ct = library_types.get(row["library_key"])
+                if not lib_ct or lib_ct == "clip":
+                    if row["classification_reason"] != "ambiguous_dirty_name":
+                        continue
+                    lib_ct = "jav"
+                reclassified_clips += conn.execute(
+                    "UPDATE catalog_items SET content_type=?, classification_reason='reconciled_from_clip', "
+                    "updated_at=? WHERE id=?", (lib_ct, now, row["id"]),
+                ).rowcount
+        if reclassified_clips:
+            steps.append({"step": "分类修正", "status": "ok", "detail": f"修正 {reclassified_clips} 个误归为小视频的条目"})
+        summary = f"修复 {len(pairs)} 个文件，清理 {removed} 个空壳，修正 {reclassified_clips} 个小视频分类"
         if self.task_logs:
             self.task_logs.record("triage", "reconcile", "历史空壳", "ok", summary,
                                   steps=steps or [{"step": "检查归属", "status": "ok", "detail": "未发现错挂文件"}],
                                   duration_ms=round((time.perf_counter() - started) * 1000))
-        return {"ok": True, "repaired_files": len(pairs), "removed_orphans": removed, "pairs": pairs}
+        return {"ok": True, "repaired_files": len(pairs), "removed_orphans": removed, "pairs": pairs,
+                "reclassified_clips": reclassified_clips}
 
 
     def _log_scrape_task(

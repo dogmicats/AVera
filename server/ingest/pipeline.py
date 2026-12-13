@@ -612,7 +612,7 @@ class AutoIngestPipeline:
         number = str(item["number"]) if item else ck
         t0_status = str(comp["tier0_status"]) if comp else ""
         content_type = str(item["content_type"] or "").strip().lower() if item else ""
-        is_non_jav_direct = bool(content_type) and content_type not in ("jav", "fc2", "clip")
+        is_non_jav_direct = bool(content_type) and content_type not in ("jav", "fc2") and t0_status != "triage"
 
         if is_non_jav_direct:
             # Lane C: Clear non-JAV content (anime/cn/cn_selfie/western/comic_3d/clip/custom) —

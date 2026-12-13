@@ -8,11 +8,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 # Strip common download-site ad prefixes such as "hhd800.com@", "[site.cc]", "www.xxx.com-"
-_AD_PREFIX_RE = re.compile(
-    r"^(?:(?:\[[^\]]+\]|\([^\)]+\)|【[^】]+】)\s*|(?:https?://)?(?:www\.)?[a-z0-9-]+\."
+_AD_HOST = r"(?i:(?:https?://)?(?:www\.)?[a-z0-9-]+\.)"
+_AD_TLD = (
     r"(?:com|net|org|cc|la|tv|me|io|co|vip|top|xyz|info|biz|pw|club|site|pro|app|gg|to|uk|jp|tw|hk|cx|sx|"
-    r"ws|bz|li|im|one|fun|icu|live|online|store|shop|work|world|cloud|wiki|moe|ac|sh|ai)[@_\-\s]+)+",
+    r"ws|bz|li|im|one|fun|icu|live|online|store|shop|work|world|cloud|wiki|moe|ac|sh|ai)"
+)
+_AD_PREFIX_RE = re.compile(
+    rf"^(?:(?:\[[^\]]+\]|\([^\)]+\)|【[^】]+】)\s*|{_AD_HOST}{_AD_TLD}[@_\-\s]+)+",
     re.I,
+)
+# Without a separator require a lowercase-to-uppercase boundary or an explicit code hyphen.
+_GLUED_AD_PREFIX_RE = re.compile(
+    rf"^{_AD_HOST}(?:{_AD_TLD}"
+    r"(?=(?:[A-Z]{2,6}|\d{3}[A-Z]{3,5})[-_\s]?\d{2,5}|FC2|HEYZO|1PON|CARIB)"
+    rf"|(?i:{_AD_TLD})" r"(?=[A-Za-z]{2,6}-\d{2,5}))"
 )
 
 # Keep the three catalog digits before a glued version (HMN-7880.11.2LtX) or counter (SONE-2001発).
@@ -23,6 +32,7 @@ _COUNTER_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2,6}-\d{3})\d+(?=[発人本
 
 def _clean_candidate(text: str) -> str:
     text = _AD_PREFIX_RE.sub("", text).strip()
+    text = _GLUED_AD_PREFIX_RE.sub("", text)
     text = _LTX_SUFFIX_RE.sub(r"\1", text)
     return _COUNTER_RE.sub(r"\1", text)
 

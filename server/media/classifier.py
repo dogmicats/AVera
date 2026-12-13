@@ -447,6 +447,8 @@ def infer_dir_default_content_type(name: str = "", path: str = "") -> str:
         return "western"
     if re.search(r"(?<![a-z0-9])fc2(?![a-z0-9])", hay, re.I):
         return "fc2"
+    if re.search(r"(?<![a-z])(?:jav|giga)(?![a-z])|破解|无码流出|無碼流出|有码|有碼|无码|無碼", hay, re.I):
+        return "jav"
     if _CLIP_DIR_KW_RE.search(hay):
         return "clip"
     return ""
@@ -734,7 +736,8 @@ def classify_media_item(
 
     # Folder soft hints for uncoded files (e.g. `01.mp4` inside `/media/里番/作品A/` or `/media/其他嘿嘿/`)
     folder_hint = infer_dir_default_content_type("", parent_str)
-    if folder_hint:
+    # An inferred JAV folder alone cannot resolve an unparsed name. Keep the clip/triage checks below.
+    if folder_hint and folder_hint != "jav":
         return _with_ep(
             folder_hint,
             "high",
@@ -763,12 +766,12 @@ def classify_media_item(
     # (Short <10m clips, portrait clips, generic social/numeric stems, and clip/anime/cn/3d/western folders already bypassed triage above.)
     looks_dirty_jav = bool(_DIRTY_AD_PREFIX_RE.search(fname)) or duration_sec == 0 or duration_sec >= 1200
     return _with_ep(
-        "clip",
+        "jav" if looks_dirty_jav else "clip",
         "low",
         "ambiguous_dirty_name" if looks_dirty_jav else "unclassified_clip",
         scrape_jav=False,
         triage=(looks_dirty_jav and not has_nfo),
-        meta_exp=False,
+        meta_exp=looks_dirty_jav,
     )
 
 

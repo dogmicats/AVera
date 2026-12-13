@@ -1697,6 +1697,12 @@ def test_canonical_ltx_cjk_and_triage_retry(client, tmp_path):
     from server.scraper.triage import TriageInboxService
 
     cases = {
+        "SNOS-161": "www.98T.laSNOS-161_LTX.mp4",
+        "IPX-954": "www.98T.laIPX-954パンスト美脚でシャイなチ○ポを誘惑する美人女教師のわいせつ個人授業明里つむぎ_restored_wm.mp4",
+        "FC2-PPV-1234567": "hhd800.comFC2-PPV-1234567.mp4",
+        "SSIS-001": "hhd800.comSSIS-001.mp4",
+        "TEAM-074": "hhd800.COMteam-074.mp4",
+        "300MIUM-900": "hhd800.com300MIUM900.mp4",
         "TEAM-073": "www.98T.la@[LTX]team073.HD_restored（有水印）(1).mp4",
         "SNIS-956": "www.98T.la@[LTX]snis956.HD_restored（有水印）.mp4",
         "SHKD-675": "www.98T.la@[LTX]shkd675.HD_restored（有水印）.mp4",
@@ -1744,6 +1750,89 @@ def test_canonical_ltx_cjk_and_triage_retry(client, tmp_path):
     batch = inbox.batch_action([item["id"], 91, 92, 93, 94, 95], "retry")
     assert batch["failed"] == 6 and len(batch["errors"]) == 5
     assert "查无结果" in batch["errors"][0]
+
+
+def test_jav_directory_and_unparsed_file_routing():
+    from server.media.classifier import classify_media_item, infer_dir_default_content_type
+
+    for name, path, expected in (
+        ("网盘破解", "/media2/破解", "jav"), ("GIGA", "/media/giga", "jav"),
+        ("欧美无码", "/media/欧美无码", "western"), ("FC2无码", "/media/FC2无码", "fc2"),
+        ("无修动漫", "/media/无修动漫", "anime"), ("短视频", "/media/JAV", "jav"),
+    ):
+        assert infer_dir_default_content_type(name, path) == expected
+
+    for default, folder in (("jav", "media"), ("", "media"), ("", "破解")):
+        result = classify_media_item(
+            file_path=f"/{folder}/www.98T.la@未识别影片.mp4", dir_default_type=default,
+            is_non_standard=True, duration_sec=900,
+        )
+        assert result.content_type == "jav" and result.should_triage
+        assert result.has_metadata_expected and not result.should_scrape_jav
+        if not default and folder == "media":
+            assert (result.reason, result.confidence) == ("ambiguous_dirty_name", "low")
+    clip = classify_media_item(file_path="IMG_1234.mp4", duration_sec=45, orientation="portrait", is_non_standard=True)
+    assert clip.content_type == "clip" and not clip.should_triage
+    for duration, expected in ((0, "jav"), (900, "clip"), (1200, "jav")):
+        result = classify_media_item(file_path="未识别影片.mp4", is_non_standard=True, duration_sec=duration, has_nfo=True)
+        assert result.content_type == expected and not result.should_triage
+
+
+def test_ingest_skips_complete_clips_but_triages_unknown_jav(client):
+    from server.providers.base import upsert_catalog_item
+
+    ctx = client.app.state.ctx
+    for ct, status in (("clip", "complete"), ("jav", "triage")):
+        ck = f"FP-{ct}"
+        with ctx.db.catalog_db() as conn:
+            upsert_catalog_item(conn, canonical_key=ck, number=ck, content_type=ct,
+                                is_non_standard=True, tier0_status=status)
+        out = ctx.ingest_pipeline._run_stage1(
+            {"canonical_key": ck, "file_path": f"{ck}.mp4", "is_non_standard": True}, {},
+        )
+        assert out["triage_routed"] is (ct == "jav")
+    with ctx.db.catalog_db() as conn:
+        assert [r[0] for r in conn.execute("SELECT file_path FROM scrape_triage_inbox")] == ["FP-jav.mp4"]
+
+
+def test_reconcile_stale_fingerprints_and_misclassified_clips(client):
+    from server.providers.base import upsert_catalog_item, upsert_catalog_source
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    with ctx.db.catalog_db() as conn:
+        conn.executescript("""
+            INSERT INTO libraries(library_key,name,provider,root_path,config_json,created_at,updated_at) VALUES
+              ('films','Films','local','/media/破解','{}','t','t'),
+              ('clips','Clips','local','/media/JAV/clips','{"default_content_type":"clip"}','t','t');
+        """)
+        dest = upsert_catalog_item(conn, canonical_key="TEAM-073", number="TEAM-073", content_type="jav")
+        upsert_catalog_source(conn, item_id=dest, provider="local", library_key="films", file_path="team073.mkv")
+        for ck, lib, name, reason in (
+            ("FP-old", "films", "www.98T.la@[LTX]team073.HD_restored（有水印）(1).mp4", "unclassified_clip"),
+            ("NONSTD-unknown", "films", "未识别影片.mp4", "ambiguous_dirty_name"),
+            ("FP-locked", "films", "保留分类.mp4", "ambiguous_dirty_name"),
+            ("NS-clip", "clips", "TEAM-073.mp4", "short_duration_clip"),
+        ):
+            iid = upsert_catalog_item(conn, canonical_key=ck, number=ck, content_type="clip",
+                                      is_non_standard=True, classification_reason=reason)
+            upsert_catalog_source(conn, item_id=iid, provider="local", library_key=lib, file_path=name)
+        conn.execute("UPDATE catalog_items SET locked_fields_json=? WHERE canonical_key='FP-locked'",
+                     (json.dumps(["content_type"]),))
+
+    result = client.post("/api/v1/triage/reconcile", headers=admin).json()
+    assert result["repaired_files"] == result["removed_orphans"] == result["reclassified_clips"] == 1
+    assert result["pairs"][0]["migrated_from"] == ["FP-old"]
+    with ctx.db.catalog_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM catalog_sources WHERE item_id=?", (dest,)).fetchone()[0] == 2
+        rows = conn.execute("SELECT canonical_key, content_type, classification_reason FROM catalog_items")
+        items = {r[0]: (r[1], r[2]) for r in rows}
+        assert "FP-old" not in items
+        assert items["NONSTD-unknown"] == ("jav", "reconciled_from_clip")
+        assert items["FP-locked"] == ("clip", "ambiguous_dirty_name")
+        assert items["NS-clip"] == ("clip", "short_duration_clip")
+    again = ctx.triage.reconcile_resolved_triage()
+    assert again["repaired_files"] == again["removed_orphans"] == again["reclassified_clips"] == 0
 
 
 def test_triage_fix_relinks_ghost_shell_and_task_logs(client, tmp_path):

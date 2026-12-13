@@ -3,7 +3,19 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-13 20:54
+## [0.3.5-m3.5.1] - 2026-12-13 21:11
+
+> 影响前序版本：① **彻底修复「未识别/刮削失败的 JAV 影片被自动归入小视频」缺陷**：`classify_media_item` 对带站点广告前缀或长片未识别条目（`ambiguous_dirty_name`）不再落入 `clip`，而是保留在 `jav` 大类并进入刮削收件箱；`infer_dir_default_content_type` 补齐 `JAV / GIGA / 破解 / 无码流出 / 有码 / 无码` 目录自动识别（优先级低于 `欧美 / 里番 / FC2 / 国产`，避免跨类误判），真正短视频/竖屏片段不再误入待核对收件箱；② **增强无分隔符站点广告前缀解析**：`canonical.py` 现可剥离紧贴番号的站点前缀（如 `www.98T.laSNOS-161_LTX.mp4` → `SNOS-161`、`www.98T.laIPX-954...` → `IPX-954`、`hhd800.comFC2-PPV-1234567.mp4` → `FC2-PPV-1234567`）；③ **历史修复扩展**：`reconcile_resolved_triage()` 在清理已解决收件箱错挂片源的基础上，新增两步幂等自愈——自动把可重新解析的旧 `FP-*`/`NONSTD-*`/`NS-*` 副本并入已有正式番号档案并清掉空壳，同时将非小视频目录或 `ambiguous_dirty_name` 误归为 `clip` 的未锁定条目恢复回正确大类。
+
+### Fixed (杜绝未识别/刮削失败 JAV 落入小视频 + 无分隔符站点前缀解析 + 历史误分类一键自愈)
+- **分类器与自动入库分流 (`server/media/classifier.py`, `server/ingest/pipeline.py`)**:
+  - `infer_dir_default_content_type()` 新增 JAV 目录关键词识别；`classify_media_item()` 在 `looks_dirty_jav` 路径返回 `content_type="jav"`、`meta_exp=True` 而非 `"clip"`；
+  - `pipeline.py` 将 `is_non_jav_direct` 调整为 `content_type not in ("jav", "fc2") and t0_status != "triage"`，使正常 `clip` 直通入库不进收件箱，脏命名 JAV 稳留 `jav` 并进收件箱。
+- **连体广告前缀解析与历史对账 (`server/db/canonical.py`, `server/scraper/triage.py`, `tests/test_wave123_backend.py`)**:
+  - 新增 `_GLUED_AD_PREFIX_RE` 剥离无分隔符紧贴番号的下载站域名；
+  - `TriageInboxService.reconcile_resolved_triage()` 扩展 Pass 2（重新解析 `FP-*`/`NONSTD-*`/`NS-*` 并安全并入已有正式影片、清理孤立空壳）与 Pass 3（恢复误归 `clip` 的未锁定条目并返回 `reclassified_clips` 计数），新增回归单测全绿。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-13 20:54)
 
 > 影响前序版本：① **字幕搜索与 JavZimu 验证码修复**：迅雷字幕接入多变体补搜（`MIDE-001` 无果自动补查 `MIDE001` / FC2 简码等并去重）且兼容带签名参数的下载链接；彻底修复影片详情页字幕弹窗把 base64 验证码图当纯 `<svg` 渲染导致只显示小白条且提交漏传 `captchaId` 的缺陷，弹窗遇需验证自动拉图并支持点击换图；② **中文优先刮削与自动翻译**：合并多源元数据时真中文标题/简介优先于日文假名，落库刮削自动优先查翻译缓存 → LLM 精译 → 免费公网翻译兜底（保留 `original_title`），并在影片详情页「剧情梗概」旁新增一键「译为中文」；③ **AI 今日用量与可编辑限额面板**：修复「AI 模型」页读错用量字段导致一直显示 `0 tok` 的问题，新增实时三项额度进度条（每日后台处理部数 / 后台 Token / 交互 Token + 分功能统计 + 熔断复位）与内联「调整限额」表单（部数、Token 与运行时段随时可改）。
 
