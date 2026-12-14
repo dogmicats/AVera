@@ -1,8 +1,10 @@
+import { formatTime } from '@/adapters/player';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Eye, Heart, Play, Star } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { ensureItemLiveCover } from '@/api/client';
+import { observePosterCardFocus } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
 import type { MediaItem } from '@/types/amane';
@@ -10,6 +12,10 @@ import type { MediaItem } from '@/types/amane';
 // Session cache for on-demand Living Cover URLs (null = cloud/unavailable, never re-asked)
 const liveCoverCache = new Map<string, string | null>();
 let liveCoverInflightCount = 0;
+
+function formatSize(bytes: number) {
+  return bytes >= 2 ** 30 ? (bytes / 2 ** 30).toFixed(1) + ' GB' : Math.max(1, Math.round(bytes / 2 ** 20)) + ' MB';
+}
 
 interface PosterCardProps {
   item: MediaItem;
@@ -41,6 +47,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
     const cached = liveCoverCache.get(cacheKey);
     return cached || '';
   });
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const hoveredRef = useRef(false);
 
@@ -60,6 +67,12 @@ export const PosterCard: React.FC<PosterCardProps> = ({
       if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    const el = cardRef.current;
+    if (!el || !item.id) return;
+    return observePosterCardFocus(el, item.id);
+  }, [item.id]);
 
   const handleMouseEnter = useCallback(() => {
     setHovered(true);
@@ -122,6 +135,8 @@ export const PosterCard: React.FC<PosterCardProps> = ({
 
   return (
     <div
+      ref={cardRef}
+      data-item-id={item.id}
       className="group relative flex flex-col cursor-pointer select-none"
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
@@ -146,8 +161,19 @@ export const PosterCard: React.FC<PosterCardProps> = ({
             ].join(' ')}
           />
         ) : (
-          <div className="w-full h-full flex items-center justify-center text-xs text-[var(--text-faint)]">
-            {item.number}
+          <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-3 text-center text-xs text-[var(--text-dim)]">
+            {item.local_hint ? (
+              <>
+                <span className="max-w-full truncate text-[var(--text-faint)]">{item.local_hint.folder}</span>
+                <span className="line-clamp-2 break-all font-semibold text-[var(--text-primary)]">{item.local_hint.filename}</span>
+                <span className="tabular-nums">
+                  {[
+                    item.local_hint.seconds > 0 ? formatTime(item.local_hint.seconds) : '',
+                    item.local_hint.size > 0 ? formatSize(item.local_hint.size) : '',
+                  ].filter(Boolean).join(' · ')}
+                </span>
+              </>
+            ) : item.number}
           </div>
         )}
 
@@ -264,7 +290,12 @@ export const PosterCard: React.FC<PosterCardProps> = ({
         </div>
         <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
           <span className="truncate">
-            {(item.actors && item.actors.length > 0 ? item.actors.slice(0, 2).join(' · ') : item.studio) || '—'}
+            {(item.actors && item.actors.length > 0 ? item.actors.slice(0, 2).join(' · ') : item.studio) ||
+              (displaySrc && item.local_hint ? [
+                item.local_hint.filename,
+                item.local_hint.seconds > 0 ? formatTime(item.local_hint.seconds) : '',
+                item.local_hint.folder,
+              ].filter(Boolean).join(' · ') : '—')}
           </span>
           {(item.release_date || item.release) ? (
             <span className="shrink-0 tabular-nums text-[var(--text-faint)]">

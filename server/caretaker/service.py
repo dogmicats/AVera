@@ -1177,11 +1177,12 @@ class CaretakerService:
                 if rres.get("actors_checked", 0) > 0:
                     executed.append({
                         "job_id": "actor_radar_poll",
-                        "ok": True,
-                        "summary": f"巡检 {rres['actors_checked']} 位关注演员，推送 {rres['enqueued_to_pool']} 条新片至订阅池",
+                        "ok": bool(rres.get("ok")),
+                        "summary": rres.get("error") or f"巡检 {rres['actors_checked']} 位关注演员，推送 {rres['enqueued_to_pool']} 条新片至订阅池",
                     })
             except Exception:
-                pass
+                executed.append({"job_id": "actor_radar_poll", "ok": False,
+                                 "summary": "追更检查未完成，已保留原有记录。请检查来源连接后重新巡检。"})
         return executed
 
     def get_sanitized_incident(self, incident_id: int) -> dict[str, Any]:

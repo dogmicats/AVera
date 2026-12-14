@@ -121,6 +121,29 @@ def _fmt_ms_clock(ms: int) -> str:
     return f"{h:d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
 
 
+def novel_styles_by_key(conn, keys: list[str]) -> dict[str, list[str]]:
+    """Exclude chapter-only fallbacks and malformed records without invoking a model."""
+    if not keys:
+        return {}
+    ph = ",".join("?" for _ in keys)
+    result: dict[str, list[str]] = {}
+    for key, style, raw in conn.execute(
+        f"SELECT canonical_key, style, pages_json FROM story_scripts WHERE canonical_key IN ({ph}) "
+        "ORDER BY updated_at DESC", tuple(keys)
+    ):
+        if style not in _STORY_STYLES:
+            continue
+        try:
+            pages = json.loads(raw or "[]")
+        except (ValueError, TypeError):
+            continue
+        if (isinstance(pages, list) and pages and all(isinstance(page, dict) for page in pages)
+                and pages[0].get("_novelized") is not False and not pages[0].get("_offline_fallback")
+                and any(str(page.get("narration") or "").strip() for page in pages)):
+            result.setdefault(key, []).append(style)
+    return result
+
+
 def _normalize_story_style(raw: str) -> tuple[str, str]:
     """Return (storage_style, prompt_style_key). Preserves legacy 'cinematic' cache compatibility."""
     st = (raw or "ultimate").strip().lower()
@@ -1770,6 +1793,10 @@ class SubtitlePlotService:
             "chapters": json.loads(row["chapters_json"] or "[]"),
             "updated_at": row["updated_at"],
         }
+
+    def readable_novel_styles(self, canonical_key: str) -> list[str]:
+        with self.db.user_db() as conn:
+            return novel_styles_by_key(conn, [canonical_key]).get(canonical_key, [])
 
     def _list_cached_story_styles(self, canonical_key: str) -> list[str]:
         out: list[str] = []
@@ -3951,9 +3978,7 @@ class SubtitlePlotService:
                     "ORDER BY updated_at DESC, id DESC", ids,
                 ).fetchall()
                 keys = [r["canonical_key"] for r in rows]
-                story_cks = {r[0] for r in uconn.execute(
-                    f"SELECT canonical_key FROM story_scripts WHERE canonical_key IN ({ph})", keys
-                )}
+                story_cks = set(novel_styles_by_key(uconn, keys))
                 for ck, name in uconn.execute(
                     f"SELECT canonical_key, tag_name FROM media_plot_tags WHERE canonical_key IN ({ph}) AND tag_name!=''", keys
                 ):

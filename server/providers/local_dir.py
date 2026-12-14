@@ -16,7 +16,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from server.db.canonical import is_junk_ad_video, parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
@@ -443,6 +443,8 @@ class LocalDirProvider:
         is_cloud_mount: bool = False,
         default_content_type: str = "",
         watch_files: list[str] | None = None,
+        publish: Callable[[list[dict[str, Any]]], None] | None = None,
+        before_read: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         root = Path(root_path)
         effective_limit = limit if limit is not None else self.sandbox_limit
@@ -539,9 +541,31 @@ class LocalDirProvider:
             if (scan_root.suffix.lower() in VIDEO_EXTS and not is_junk_ad_video(scan_root.name)
                     and not is_sidecar_video_file(scan_root)):
                 video_files = [scan_root]
-        elif scan_root.is_dir():
+
+        # stat() may succeed even when opening a directory is denied. os.walk
+        # silently drops such directories unless an error callback is supplied.
+        failed_dirs: set[str] = set()
+        root_failure = False
+
+        def walk_error(exc: OSError) -> None:
+            nonlocal root_failure
+            path = Path(exc.filename) if exc.filename else scan_root
+            if path == scan_root:
+                root_failure = True
+            failed_dirs.add(canonical_source_path(path))
+
+        def candidates():
+            nonlocal skipped_unchanged_dirs, skipped_sidecar_files
+            if watch_files is not None or (is_targeted and video_files):
+                yield from video_files
+                return
+            if is_targeted and scan_root.is_file():
+                return
+            # Finish each file before asking for another directory. A slow
+            # sibling must not hold back playback of an already discovered file.
             walked_dirs = 0
-            for cur_dir, subdirs, files in os.walk(scan_root):
+            candidate_index = 0
+            for cur_dir, subdirs, files in os.walk(scan_root, onerror=walk_error):
                 subdirs[:] = sorted(d for d in subdirs if not is_ignored_subdir(d))
                 dp = Path(cur_dir)
                 norm_dir = canonical_source_path(dp)
@@ -565,8 +589,9 @@ class LocalDirProvider:
                         if is_junk_ad_video(fname) or is_sidecar_video_file(fp):
                             skipped_sidecar_files += 1
                             continue
-                        video_files.append(fp)
-                        last_file_index[norm_dir] = len(video_files)
+                        candidate_index += 1
+                        last_file_index[norm_dir] = candidate_index
+                        yield fp
 
         seen_paths: set[str] = set()
         scanned = 0
@@ -614,9 +639,12 @@ class LocalDirProvider:
                         int(kr["is_online"] or 0),
                     )
 
+        published = 0
         processed = 0
         seen_filenames: list[str] = []
-        for file_path in video_files:
+        for file_path in candidates():
+            if before_read:
+                before_read()
             if len(seen_filenames) < 4000:
                 seen_filenames.append(file_path.name)
             norm_path = canonical_source_path(file_path)
@@ -1039,6 +1067,24 @@ class LocalDirProvider:
                 items_seen.add(item_id)
                 scanned += 1
 
+            # The catalog transaction above has committed. Never wake a worker
+            # inside the SQLite writer or make a small first batch wait for a slow sibling.
+            if publish and len(new_entries) - published >= (1 if published < 12 else 24):
+                publish(new_entries[published:])
+                published = len(new_entries)
+
+        if publish and len(new_entries) > published:
+            publish(new_entries[published:])
+        if root_failure:
+            return {
+                "ok": False, "library_key": library_key, "root_online": False,
+                "mount_status": "unavailable", "truncated": False, "dir_mtimes": {},
+                "scanned": scanned, "items_upserted": len(items_seen), "marked_offline": 0,
+                "strm_count": strm_count, "new_canonical_keys": new_canonical_keys,
+                "non_standard_keys": non_standard_keys, "new_entries": new_entries,
+                "note": "无法读取片库目录，已保留原有影片。请检查挂载和目录读取权限后重试。",
+            }
+
         # A partially visited directory must remain dirty for the next incremental pass.
         completed_dir_mtimes = {}
         for directory, mtime in dir_mtimes.items():
@@ -1051,7 +1097,7 @@ class LocalDirProvider:
         marked_offline = 0
         mount_protected = 0
         offline_ids = []
-        if effective_limit == 0 and not is_targeted and prev_dir_mtimes is None and not is_cloud_mount:
+        if not failed_dirs and effective_limit == 0 and not is_targeted and prev_dir_mtimes is None and not is_cloud_mount:
             with self.db.catalog_db() as conn:
                 existing_rows = conn.execute(
                     "SELECT id, file_path FROM catalog_sources WHERE library_key = ? AND is_online = 1",
@@ -1088,7 +1134,11 @@ class LocalDirProvider:
             "ok": True,
             "library_key": library_key,
             "root_online": True,
-            "mount_status": "healthy",
+            "mount_status": "partial" if failed_dirs else "healthy",
+            **({
+                "partial": True, "unreadable_dirs": len(failed_dirs),
+                "note": "部分子目录无法读取，已保留原有影片。请检查挂载和目录读取权限后重试。",
+            } if failed_dirs else {}),
             "is_cloud_mount": is_cloud_mount,
             "scanned": scanned,
             "items_upserted": len(items_seen),

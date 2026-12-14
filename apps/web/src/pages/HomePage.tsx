@@ -30,6 +30,7 @@ import {
   type HeroPoolFilter,
 } from '@/api/client';
 import { fetchSmartGroupsV1, normalizeHomeModules } from '@/api/averaV1';
+import { useExperienceCapabilities } from '@/api/firstRun';
 import { formatTime } from '@/adapters/player';
 import {
   AmbientBackdrop,
@@ -49,6 +50,8 @@ export const HomePage: React.FC = () => {
   const qc = useQueryClient();
   const { cloudPrefs, authUser, pushToast } = useApp();
   const isAdmin = !authUser || authUser.role === 'admin';
+  const { data: expCap, hasLoaded: expCapLoaded } = useExperienceCapabilities();
+  const canConfigureAi = expCapLoaded ? expCap.can_configure : isAdmin;
   const [heroIdx, setHeroIdx] = useState(0);
   const [deckTab, setDeckTab] = useState<'recommend' | 'plot'>('recommend');
   const [reasonsOpen, setReasonsOpen] = useState(false);
@@ -130,8 +133,10 @@ export const HomePage: React.FC = () => {
   const { data: plotTags = [] } = useQuery({
     queryKey: ['home-plot-tags'],
     queryFn: () => fetchPlotTags(''),
-    enabled: deckTab === 'plot',
+    enabled: !transport.isDemoMode(),
   });
+  const showPlotDeckTab = expCap.plot_split || plotTags.length > 0;
+  const activeDeckTab: 'recommend' | 'plot' = showPlotDeckTab ? deckTab : 'recommend';
   const [heroWlMap, setHeroWlMap] = useState<Record<number, boolean>>({});
 
   const heroes = home?.hero?.length ? home.hero : home?.banners ?? [];
@@ -528,7 +533,7 @@ export const HomePage: React.FC = () => {
               <Bookmark className={`w-4 h-4 ${heroWatchLater ? 'fill-current text-[var(--ink)]' : ''}`} />
               {heroWatchLater ? '已在稍后再看' : '稍后再看'}
             </GlassCapsule>
-            {activeHero.has_chapters || activeHero.has_story ? (
+            {activeHero.has_story || (expCap.story && activeHero.has_chapters) ? (
               <GlassCapsule
                 size="lg"
                 onClick={() => navigate(`/story/${activeHero.id}`)}
@@ -933,27 +938,29 @@ export const HomePage: React.FC = () => {
                   <Sparkles className="w-3.5 h-3.5 text-[var(--gold)]" /> 今日推荐理由
                 </GlassCapsule>
               ) : null}
-              <div className="flex items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light">
-                <GlassCapsule
-                  size="sm"
-                  active={deckTab === 'recommend'}
-                  onClick={() => setDeckTab('recommend')}
-                >
-                  推荐影片
-                </GlassCapsule>
-                <GlassCapsule
-                  size="sm"
-                  active={deckTab === 'plot'}
-                  onClick={() => setDeckTab('plot')}
-                >
-                  <Sparkles className="w-3.5 h-3.5" /> 剧情桥段
-                </GlassCapsule>
-              </div>
+              {showPlotDeckTab ? (
+                <div className="flex items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light">
+                  <GlassCapsule
+                    size="sm"
+                    active={activeDeckTab === 'recommend'}
+                    onClick={() => setDeckTab('recommend')}
+                  >
+                    推荐影片
+                  </GlassCapsule>
+                  <GlassCapsule
+                    size="sm"
+                    active={activeDeckTab === 'plot'}
+                    onClick={() => setDeckTab('plot')}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" /> 剧情桥段
+                  </GlassCapsule>
+                </div>
+              ) : null}
             </div>
           }
         />
 
-        {deckTab === 'recommend' ? (
+        {activeDeckTab === 'recommend' ? (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
             {(home?.recommend ?? []).slice(0, 12).map((item) => (
               <PosterCard
@@ -1065,11 +1072,15 @@ export const HomePage: React.FC = () => {
 
       {emptySetup ? (
         <section className="glass-card p-6 md:p-10 space-y-7">
-          <h1 className="text-xl md:text-3xl font-bold tracking-tight">欢迎来到 AVera · 三步开启私人影音库</h1>
-          <ol className="grid md:grid-cols-3 gap-6">
+          <h1 className="text-xl md:text-3xl font-bold tracking-tight">
+            {canConfigureAi ? '欢迎来到 AVera · 三步开启私人影音库' : '欢迎来到 AVera · 开启私人影音库'}
+          </h1>
+          <ol className={`grid gap-6 ${canConfigureAi ? 'md:grid-cols-3' : 'md:grid-cols-2'}`}>
             {([
               [FolderOpen, '接入影片文件夹或无痛搬家', '在管理 → 片源添加本地或网盘文件夹，也可从旧版 Amane、Emby 或 Jvedio 只读导入。'],
-              [Wand2, '连接 AI（可选）', '在管理 → AI 模型配置 DeepSeek、Gemini 等模型，解锁剧情拆解与视觉小说。'],
+              ...(canConfigureAi
+                ? [[Wand2, '连接 AI（可选）', '在管理 → AI 模型配置 DeepSeek、Gemini 等模型，解锁剧情拆解与视觉小说。'] as const]
+                : []),
               [Sparkles, '开启体验', '影片入库后，自动生成片库大类、每日推荐与专属动态氛围光。'],
             ] as const).map(([Icon, title, desc], index) => (
               <li key={index} className="space-y-2">
@@ -1086,7 +1097,9 @@ export const HomePage: React.FC = () => {
           ) : (
             <div className="flex flex-wrap gap-3">
               <PrimaryCta onClick={() => navigate('/admin?tab=sources')}>管理片源</PrimaryCta>
-              <GlassCapsule onClick={() => navigate('/admin?tab=ai')}>配置 AI 模型（可选）</GlassCapsule>
+              {canConfigureAi ? (
+                <GlassCapsule onClick={() => navigate('/admin?tab=ai')}>配置 AI 模型（可选）</GlassCapsule>
+              ) : null}
             </div>
           )}
         </section>

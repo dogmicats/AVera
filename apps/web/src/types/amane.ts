@@ -7,6 +7,7 @@ export interface MediaPalette {
 }
 
 export interface MediaItem {
+  local_hint?: { filename: string; folder: string; seconds: number; size: number };
   id: number;
   canonical_key?: string;
   number: string;

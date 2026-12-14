@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRightLeft,
   Check,
@@ -115,7 +115,7 @@ export const CategorySourceConfigPanel: React.FC<{
   onOpenMigration?: () => void;
 }> = ({ libs, refetchLibs, onOpenMigration }) => {
   const { pushToast } = useApp();
-
+  const queryClient = useQueryClient();
   const { data: contentTypes = [] } = useQuery({
     queryKey: ['v1-content-types'],
     queryFn: fetchContentTypesV1,
@@ -224,7 +224,8 @@ export const CategorySourceConfigPanel: React.FC<{
       const key = makeLibraryKey(cat.id, cleanPath, existingKeys);
       const name = (entry.name || folderBaseName(cleanPath)).trim();
       const isCloud = Boolean(entry.is_cloud_hint);
-      await createV1Library({
+      const shouldInitialScan = !isCloud;
+      const created = await createV1Library({
         library_key: key,
         name,
         provider: 'local',
@@ -232,14 +233,22 @@ export const CategorySourceConfigPanel: React.FC<{
         read_only: true,
         writeback_enabled: false,
         is_cloud_mount: isCloud,
+        ...(shouldInitialScan ? { initial_scan: true } : {}),
         config: {
           default_content_type: cat.primaryType,
           auto_scan_interval_sec: isCloud ? 0 : 600,
         },
       });
+      const initialScanStarted = shouldInitialScan && Boolean(created?.initial_scan_started);
       await refetchLibs();
+      void queryClient.invalidateQueries({ queryKey: ['browse'] });
       setManualPath('');
-      pushToast(`已添加「${name}」到${cat.title}`, 'accent');
+      pushToast(
+        initialScanStarted
+          ? `已添加「${name}」到${cat.title}，正在后台发现影片，可直接进入片库查看`
+          : `已添加「${name}」到${cat.title}`,
+        'accent',
+      );
     } catch (e) {
       pushToast(e instanceof Error ? e.message : '添加失败', 'danger');
     } finally {
@@ -276,10 +285,25 @@ export const CategorySourceConfigPanel: React.FC<{
     setScanningKey(lib.library_key);
     try {
       const r = await scanV1Library(lib.library_key);
-      pushToast(`「${lib.name}」扫描完成：识别 ${String(r.scanned ?? 0)} 个文件`, 'accent');
+      const res = (r || {}) as Record<string, unknown>;
+      const scanned = Number(res.scanned ?? 0);
+      const isOffline = res.root_online === false || res.monitor_status === 'offline';
+      const isFailed = res.ok === false || res.monitor_status === 'error';
+      const isPartial = Boolean(res.partial) || res.monitor_status === 'partial';
+      if (isOffline || isFailed) {
+        pushToast('无法读取片库，请检查挂载和目录读取权限后重试。', 'danger');
+      } else if (isPartial) {
+        pushToast('部分文件夹无法读取，已保留可用影片。请检查目录权限后重试。', 'info');
+      } else {
+        pushToast(`「${lib.name}」扫描完成：识别 ${scanned} 个文件`, 'accent');
+      }
       await refetchLibs();
+      if (!isOffline && !isFailed && (scanned > 0 || !isPartial)) {
+        void queryClient.invalidateQueries({ queryKey: ['browse'] });
+      }
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : '扫描失败', 'danger');
+      const msg = e instanceof Error ? e.message : '';
+      pushToast(msg || '扫描失败', 'danger');
     } finally {
       setScanningKey('');
     }
@@ -493,6 +517,7 @@ export const CategorySourceConfigPanel: React.FC<{
                         <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
                           {Number(lib.item_count || 0)}
                         </span>
+                        {lib.last_error && <span className="text-[var(--gold)]">需检查</span>}
                         {isSelected ? <ChevronUp className="w-3 h-3 text-[var(--ink)]" /> : null}
                       </button>
                     );
@@ -672,6 +697,11 @@ export const CategorySourceConfigPanel: React.FC<{
                     </label>
                   </div>
 
+                  {activeLibInCat.last_error && (
+                    <p role="status" className="text-[var(--gold)]">
+                      {activeLibInCat.last_error}。{activeLibInCat.fix_hint}。
+                    </p>
+                  )}
                   {activeLibInCat.mount_read_only ? (
                     <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200 leading-relaxed">
                       Docker 容器当前以<strong>只读 (:ro)</strong> 挂载了此目录——即使取消上方「只读保护」，容器内也无法移动或清理文件。如需直接在 AVera 内洗版/整理，请先将 Docker 挂载配置中的 <code className="px-1 rounded bg-black/40">:ro</code> 改为读写并重启容器。

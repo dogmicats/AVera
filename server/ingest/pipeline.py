@@ -18,7 +18,7 @@ import stat
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from server.ai.llm_core import LLMFuseTrippedError
 from server.ai.palette import PaletteService
@@ -65,6 +65,14 @@ def _in_night_window(start_h: int, end_h: int, now: dt.datetime | None = None) -
     return h >= start_h or h < end_h
 
 
+class _BrowseLease(NamedTuple):
+    expires: float
+    active: str
+    visible: tuple[str, ...]
+    nearby: tuple[str, ...]
+    playing: bool
+
+
 class AutoIngestPipeline:
     """Persistent, idempotent 4-stage Auto-Ingest Flywheel with single-flight worker."""
 
@@ -102,6 +110,10 @@ class AutoIngestPipeline:
         self._worker_thread: threading.Thread | None = None
         self._active_ck: str = ""
         self._last_auto_scan_ts: dict[str, float] = {}
+        self._active_local_scans: set[str] = set()
+        self._initial_scan_slot = threading.Lock()
+        self._focus: dict[tuple[int, str], _BrowseLease] = {}
+        self._priority_turns = 0
         self._last_cloud_watch_ts: dict[str, float] = {}
         self._cloud_watch_lock = threading.Lock()
         self._watch_snapshot = threading.local()
@@ -170,12 +182,13 @@ class AutoIngestPipeline:
 
     def start_worker(self) -> None:
         """Reset any interrupted `running` jobs from a previous process and start single-flight worker."""
-        with self.db.user_db() as uconn:
-            uconn.execute(
-                "UPDATE ingest_pipeline_jobs SET state = 'pending', updated_at = ? WHERE state = 'running'",
-                (utc_now_iso(),),
-            )
         with self._lock:
+            with self.db.user_db() as uconn:
+                uconn.execute(
+                    "UPDATE ingest_pipeline_jobs SET state = 'pending', updated_at = ? "
+                    "WHERE state = 'running' AND canonical_key != ?",
+                    (utc_now_iso(), self._active_ck),
+                )
             if self._worker_thread is not None and self._worker_thread.is_alive():
                 self._wake.set()
                 return
@@ -198,6 +211,7 @@ class AutoIngestPipeline:
             try:
                 worked = self.process_next_pending()
                 if worked:
+                    self.yield_to_playback()
                     continue
             except Exception:
                 pass
@@ -299,7 +313,10 @@ class AutoIngestPipeline:
         if enqueued_cks:
             self._bump_daily(new_ingested=len(enqueued_cks))
             if start_async:
-                self.start_worker()
+                if self._worker_thread is not None and self._worker_thread.is_alive():
+                    self._wake.set()
+                else:
+                    self.start_worker()
         return {"ok": True, "enqueued": len(enqueued_cks), "canonical_keys": enqueued_cks}
 
     @staticmethod
@@ -542,24 +559,76 @@ class AutoIngestPipeline:
             return "run"
         return "defer"
 
+    def update_focus(self, user_id: int, view_id: str, active: str, visible: list[str],
+                     nearby: list[str] | None = None, playing: bool = False) -> None:
+        """Transient scheduling hints only. No analytics or browsing history."""
+        with self._lock:
+            view = (user_id, view_id)
+            self._focus.pop(view, None)
+            if active or visible:
+                own = [v for v in self._focus if v[0] == user_id]
+                if len(own) >= 4:
+                    self._focus.pop(own[0])
+                if len(self._focus) >= 16:
+                    self._focus.pop(next(iter(self._focus)))
+                self._focus[view] = _BrowseLease(
+                    time.monotonic() + 30, active, tuple(visible[:48]),
+                    tuple((nearby or [])[:24]) if visible else (), bool(active and playing),
+                )
+
+    def _browse_groups(self) -> tuple[list[str], list[str], list[str]]:
+        with self._lock:
+            now = time.monotonic()
+            for view, lease in list(self._focus.items()):
+                if lease.expires <= now:
+                    del self._focus[view]
+            leases = list(reversed(self._focus.values()))
+        return ([v.active for v in leases if v.active],
+                [key for v in leases for key in v.visible],
+                [key for v in leases for key in v.nearby])
+
+    def browse_priority(self) -> tuple[list[str], list[str]]:
+        active, visible, nearby = self._browse_groups()
+        return active, visible + nearby
+
+    def yield_to_playback(self) -> None:
+        # Leave a bounded I/O gap between background reads. Never block a player,
+        # a database transaction or manual controls, even if a tab disconnects.
+        with self._lock:
+            now = time.monotonic()
+            playing = any(v.playing and v.expires > now for v in self._focus.values())
+        if playing:
+            self._stop.wait(0.25)
+
     def process_next_pending(self, *, force_night: bool = False) -> bool:
         """Pick one eligible pending/deferred_night job and advance it through allowed stages."""
         cfg = self.get_config()
         in_night = force_night or _in_night_window(int(cfg["night_start_hour"]), int(cfg["night_end_hour"]))
+        groups = self._browse_groups()
+        eligible = "state IN ('pending','deferred_night')" if in_night else "state='pending'"
+        row = None
         with self.db.user_db() as uconn:
-            if in_night:
+            # One ordinary turn after four boosted turns, even during continuous scrolling.
+            if self._priority_turns < 4:
+                for keys in groups:
+                    if not keys:
+                        continue
+                    ph = ",".join("?" for _ in keys)
+                    row = uconn.execute(
+                        f"SELECT canonical_key FROM ingest_pipeline_jobs WHERE {eligible} "
+                        f"AND canonical_key IN ({ph}) ORDER BY stage, created_at, rowid LIMIT 1", keys,
+                    ).fetchone()
+                    if row:
+                        self._priority_turns += 1
+                        break
+            if not row:
+                self._priority_turns = 0
                 row = uconn.execute(
-                    "SELECT * FROM ingest_pipeline_jobs WHERE state IN ('pending', 'deferred_night') "
-                    "ORDER BY created_at ASC LIMIT 1"
-                ).fetchone()
-            else:
-                row = uconn.execute(
-                    "SELECT * FROM ingest_pipeline_jobs WHERE state = 'pending' "
-                    "ORDER BY created_at ASC LIMIT 1"
+                    f"SELECT canonical_key FROM ingest_pipeline_jobs WHERE {eligible} ORDER BY created_at, rowid LIMIT 1"
                 ).fetchone()
         if not row:
             return False
-        self.process_job(str(row["canonical_key"]), force_night=force_night)
+        self.process_job(str(row["canonical_key"]), force_night=force_night, yield_to_focus=True)
         return True
 
     def drain_sync(self, *, max_jobs: int = 50, force_night: bool = False) -> int:
@@ -571,7 +640,8 @@ class AutoIngestPipeline:
             processed += 1
         return processed
 
-    def process_job(self, canonical_key: str, *, force_night: bool = False, user_id: int = 1) -> dict[str, Any]:
+    def process_job(self, canonical_key: str, *, force_night: bool = False, user_id: int = 1,
+                    yield_to_focus: bool = False) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             row = uconn.execute(
                 "SELECT * FROM ingest_pipeline_jobs WHERE canonical_key = ?", (canonical_key,)
@@ -614,6 +684,9 @@ class AutoIngestPipeline:
                 st_out = fn(job, cfg, user_id=user_id)
                 results[f"stage{st_num}"] = st_out
                 stage = st_num
+                if yield_to_focus and stage < 4 and any(self.browse_priority()):
+                    self._save_job_progress(canonical_key, stage, "pending", results)
+                    return {"ok": True, "stage": stage, "state": "pending", "canonical_key": canonical_key}
                 self._save_job_progress(canonical_key, stage, "running", results)
 
             final_state = "deferred_night" if deferred else "done"
@@ -1408,6 +1481,109 @@ class AutoIngestPipeline:
         finally:
             self._cloud_watch_lock.release()
 
+    def claim_local_scan(self, key: str) -> bool:
+        with self._lock:
+            if key in self._active_local_scans:
+                return False
+            self._active_local_scans.add(key)
+            return True
+
+    def release_local_scan(self, key: str) -> None:
+        with self._lock:
+            self._active_local_scans.discard(key)
+
+    def queue_initial_scan(self, key: str, config: dict[str, Any]) -> bool:
+        cfg = self.get_config()
+        if not cfg.get("auto_scan_enabled", True) or config.get("is_cloud_mount"):
+            return False
+        try:
+            interval = int(config.get("auto_scan_interval_sec", cfg["auto_scan_interval_sec"]))
+        except (ValueError, TypeError):
+            return False
+        if interval <= 0 or not self.claim_local_scan(key):
+            return False
+        self._monitor_update(key, "local_realtime", "queued")
+        return True
+
+    def scan_new_library(self, key: str, root: str) -> None:
+        """Run after the registration response. Re-read the source if it waited in line."""
+        try:
+            with self._initial_scan_slot:
+                with self.db.catalog_db() as conn:
+                    row = conn.execute(
+                        "SELECT root_path, config_json FROM libraries WHERE library_key=? AND provider='local'",
+                        (key,),
+                    ).fetchone()
+                cfg = self.get_config()
+                if (not row or row["root_path"] != root or not cfg.get("auto_scan_enabled", True)
+                        or is_library_cloud_mount(self.db, key)
+                        or int(json.loads(row["config_json"] or "{}").get(
+                            "auto_scan_interval_sec", cfg["auto_scan_interval_sec"])) <= 0):
+                    self._monitor_health.pop(key, None)
+                    return
+                self._scan_local_directory(key, root, start_async=True, progressive=True)
+        except Exception:
+            self._monitor_update(key, "local_realtime", "error", error="首次扫描未能完成",
+                                 hint="请检查片库设置后重试扫描")
+        finally:
+            self.release_local_scan(key)
+
+    def local_scan_status(self, key: str) -> dict[str, str]:
+        # Do not forward raw filesystem exceptions or private paths to clients.
+        health = self._monitor_health.get(key, {})
+        if health.get("mode") != "local_realtime":
+            return {}
+        status = health["status"]
+        error = {"offline": "无法读取片库目录", "partial": "部分子目录无法读取",
+                 "error": "片库扫描未能完成"}.get(status, "")
+        return {"monitor_status": status, "last_error": error, "fix_hint": health["fix_hint"]}
+
+    def record_local_result(self, key: str, result: dict[str, Any]) -> None:
+        if not result.get("ok") or not result.get("root_online", True):
+            status = "offline"
+        elif result.get("partial"):
+            status = "partial"
+        else:
+            status = "watching"
+        self._monitor_update(key, "local_realtime", status, changed=bool(result.get("scanned")),
+                             error=result.get("note", "") if status != "watching" else "",
+                             hint="请检查挂载和目录读取权限后重试扫描" if status != "watching" else "")
+
+    def _scan_local_directory(self, key: str, root: str, *, start_async: bool, progressive: bool = False):
+        self._last_auto_scan_ts[key] = time.time()
+        mode = "local_realtime"
+        try:
+            probe = probe_path(root)
+            if probe.state != PathState.PRESENT_DIR:
+                raise OSError(probe.detail or "目录不可用")
+            prev = self._load_dir_mtimes(key)
+            self._monitor_update(key, mode, "scanning")
+            enq = {"enqueued": 0}
+
+            def publish(entries: list[dict[str, Any]]) -> None:
+                batch = self.enqueue_from_scan({"library_key": key, "new_entries": entries}, start_async=start_async)
+                enq["enqueued"] += int(batch["enqueued"])
+
+            result = self.local_provider.scan_library(
+                key, root, provider_name="local", prev_dir_mtimes=prev or None,
+                **({"publish": publish, "before_read": self.yield_to_playback} if progressive else {}),
+            )
+            if not result.get("ok") or not result.get("root_online", True):
+                raise OSError(result.get("note") or "目录不可用")
+            if result.get("dir_mtimes"):
+                self._save_dir_mtimes(key, result["dir_mtimes"])
+            if not progressive:
+                enq = self.enqueue_from_scan(result, start_async=start_async)
+            self.record_local_result(key, result)
+            return result, enq
+        except OSError as exc:
+            self._monitor_update(key, mode, "offline", error=f"本地目录暂不可用：{exc}",
+                                 hint="请检查磁盘连接和目录读取权限后重试扫描")
+        except Exception as exc:
+            self._monitor_update(key, mode, "error", error=f"本地扫描失败：{exc}",
+                                 hint="请检查媒体库路径和权限后重试扫描")
+        return None
+
     def run_incremental_local_scans(self, *, force: bool = False, start_async: bool = True) -> dict[str, Any]:
         """Lightweight mtime-diff incremental scan STRICTLY for local physical libraries (is_cloud_mount=0)."""
         # The watchdog calls this entry point without force. Explicit local scans stay local.
@@ -1441,36 +1617,18 @@ class AutoIngestPipeline:
             if not force:
                 if iv <= 0:
                     continue
-                last_t = self._last_auto_scan_ts.get(lkey, 0.0)
-                if now_ts - last_t < iv:
-                    continue
 
-            self._last_auto_scan_ts[lkey] = now_ts
-            # Incremental background discovery only scans currently mounted/present local dirs (never mutates offline state on cold boot/unmounted USB)
-            mode = "local_realtime"
+            if not self.claim_local_scan(lkey):
+                continue
             try:
-                probe = probe_path(lib["root_path"])
-                if probe.state != PathState.PRESENT_DIR:
-                    raise OSError(probe.detail or "目录不可用")
-                prev_mtimes = self._load_dir_mtimes(lkey)
-                self._monitor_update(lkey, mode, "scanning")
-                sres = self.local_provider.scan_library(
-                    lkey, lib["root_path"], provider_name="local", prev_dir_mtimes=prev_mtimes or None,
-                )
-                if not sres.get("ok") or not sres.get("root_online", True):
-                    raise OSError(sres.get("note") or "目录不可用")
-                if sres.get("dir_mtimes"):
-                    self._save_dir_mtimes(lkey, sres["dir_mtimes"])
-                enq = self.enqueue_from_scan(sres, start_async=start_async)
-                self._monitor_update(lkey, mode, "watching", changed=bool(sres.get("scanned")))
-            except OSError as exc:
-                self._monitor_update(lkey, mode, "offline", error=f"本地目录暂不可用：{exc}",
-                                     hint="请检查磁盘连接和目录读取权限后重试扫描")
-                continue
-            except Exception as exc:
-                self._monitor_update(lkey, mode, "error", error=f"本地扫描失败：{exc}",
-                                     hint="请检查媒体库路径和权限后重试扫描")
-                continue
+                if not force and now_ts - self._last_auto_scan_ts.get(lkey, 0.0) < iv:
+                    continue
+                completed = self._scan_local_directory(lkey, lib["root_path"], start_async=start_async)
+                if completed is None:
+                    continue
+                sres, enq = completed
+            finally:
+                self.release_local_scan(lkey)
             total_enqueued += int(enq["enqueued"])
             scanned_libs.append({
                 "library_key": lkey,

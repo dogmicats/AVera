@@ -15,7 +15,6 @@ from server.cache import TTLCache
 from server.ai.vision import public_fetch
 import re
 from collections import Counter
-from functools import partial
 from typing import Any, Callable
 
 from server.ai.palette import PaletteService, classify_palette_mood
@@ -1359,6 +1358,7 @@ class SearchAndCurateService:
             items: list[dict] = []
             seen: set[str] = set()
             total_reported = 0
+            interrupted = False
             for page in range(1, max_pages + 1):
                 u = base_u if page == 1 else f"{base_u}?page={page}"
                 if page > 1:
@@ -1366,11 +1366,13 @@ class SearchAndCurateService:
                     self._SYNC_STATE["last_message"] = f"正在深度扫描「{actor_name}」完整履历（第 {page}/{est_pages} 页）…"
                 code, html = self._http_fetch(u, timeout=15)
                 if code != 200 or not html:
+                    interrupted = True
                     if page == 1:
                         last_err = f"AVBase 请求失败(HTTP {code or '超时'})"
                     break
                 m_next = re.search(r'<script[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
                 if not m_next:
+                    interrupted = True
                     if page == 1:
                         last_err = "AVBase 页面结构变化（无 __NEXT_DATA__）"
                     break
@@ -1381,6 +1383,7 @@ class SearchAndCurateService:
                     if page == 1:
                         total_reported = int(pp.get("total") or 0)
                 except Exception as exc:
+                    interrupted = True
                     if page == 1:
                         last_err = f"AVBase JSON 解析失败({str(exc)[:60]})"
                     break
@@ -1427,7 +1430,7 @@ class SearchAndCurateService:
                     break
             if items:
                 self._provider_mark("avbase", True)
-                return items, ""
+                return items, "后续页面读取失败，请稍后重试补齐" if interrupted else ""
             if not last_err:
                 last_err = "AVBase 未收录该演员作品"
         err_msg = last_err or "AVBase 不可达"
@@ -1471,14 +1474,17 @@ class SearchAndCurateService:
             # 注意：不能带 ?t=d 参数，JavDB 对带筛选参数的演员页会强制重定向到 /login；支持多页抓取
             items: list[dict] = []
             seen_jdb: set[str] = set()
+            interrupted = False
             for page in range(1, max(1, min(int(max_pages), 4)) + 1):
                 pu = f"{base}/actors/{ext_id}" if page == 1 else f"{base}/actors/{ext_id}?page={page}"
                 code, html = self._http_fetch(pu)
                 if code != 200 or not html:
+                    interrupted = True
                     if page == 1:
                         last_err = f"JavDB 演员页异常(HTTP {code or '超时'})"
                     break
                 if "登入 | JavDB" in html or "movie-list" not in html:
+                    interrupted = True
                     if page == 1:
                         last_err = "JavDB 演员页触发登录限制或无作品列表"
                     break
@@ -1509,7 +1515,7 @@ class SearchAndCurateService:
                     break
             if items:
                 self._provider_mark("javdb", True)
-                return items, ""
+                return items, "后续页面读取失败，请稍后重试补齐" if interrupted else ""
         err_msg = last_err or "JavDB 节点均不可达"
         self._provider_mark("javdb", False, err_msg)
         return [], err_msg
@@ -1908,17 +1914,20 @@ class SearchAndCurateService:
 
         hints = self._actor_source_hints(aid, ak)
         items, err1 = self._fetch_avbase_actor(aid, ak, local_nums, hints, max_pages=10 if full else 1)
+        error = err1
         err2 = err3 = ""
         if not items:
             items, err2 = self._fetch_javdb_actor(aid, ak, local_nums, hints, max_pages=4 if full else 1)
+            error = err2
         if not items:
             items, err3 = self._fetch_javbus_actor(aid, ak, local_nums)
+            error = err3
         if not items:
             return [], " / ".join(x for x in (err1, err2, err3) if x) or "所有外部数据源均不可达"
         missing = [it for it in items if it["number"] not in local_nums and not it.get("stills")]
         for item in missing[:8]:
             self._enrich_r18dev(item)
-        return items, ""
+        return items, error
 
     def _actor_id(self, name):
         with self.db.catalog_db() as conn:
@@ -1932,12 +1941,15 @@ class SearchAndCurateService:
                 f"SELECT number,canonical_key FROM catalog_items ci WHERE {owned_sql}", args,
             ) for value in row if value}
 
-    def _default_actor_fetcher(self, actor_name: str, *, limit: int = 12, user_id: int = 1):
-        if not actor_name.strip():
-            return []
-        aid = self._actor_id(actor_name)
-        rows, _ = self._actor_releases(aid, actor_name, self._owned_numbers(user_id), False, limit)
-        return rows[:limit]
+    def _record_radar_poll(self, name: str, uid: int, fetched: int, error: str) -> None:
+        # last_sync represents a successful check. A failed attempt must not
+        # advance the recovery point, including if some pages were readable.
+        with self.db.user_db() as conn:
+            conn.execute(
+                "UPDATE radar_follows SET last_sync=CASE WHEN ? THEN last_sync ELSE ? END, "
+                "last_status=?,last_error=?,last_fetched=? WHERE user_id=? AND actor_key=?",
+                (bool(error), utc_now_iso(), "error" if error else "ok", error[:200], fetched, uid, name),
+            )
 
     def _sync_one(self, name, mode, pool, uid):
         aid = self._actor_id(name)
@@ -1970,10 +1982,7 @@ class SearchAndCurateService:
                 pool.ingest_items(batch, source_channel="actor_radar", user_id=uid)
         except Exception as exc:
             error = f"同步未完成（{type(exc).__name__}），请检查数据源与代理后重试"
-        with self.db.user_db() as conn:
-            conn.execute("UPDATE radar_follows SET last_sync=?,last_status=?,last_error=?,last_fetched=? "
-                         "WHERE user_id=? AND actor_key=?",
-                         (utc_now_iso(), "error" if error else "ok", error[:200], saved, uid, name))
+        self._record_radar_poll(name, uid, saved, error)
         return saved, error
 
     def start_radar_sync_bg(self, actor_id=0, mode="incremental", pool_service=None, user_id=1,
@@ -2013,7 +2022,7 @@ class SearchAndCurateService:
             with self._sync_lock:
                 if not self._sync_queue:
                     total, failed = state["total"], state["failed_actors"]
-                    status = "idle" if not total else "error" if total == failed else "ok"
+                    status = "idle" if not total else "error" if failed else "ok"
                     message = f"已核对 {total} 位演员共 {state['fetched_total']} 条记录，{failed} 位失败" if total else "暂无关注演员"
                     state.update(running=False, current_actor="", last_finished_at=utc_now_iso(),
                                  last_status=status, last_message=message)
@@ -2097,7 +2106,13 @@ class SearchAndCurateService:
                     seen_poll.add(nk)
                     poll_targets.append((tv, sub))
 
-        eff_fetcher = fetcher if callable(fetcher) else partial(self._default_actor_fetcher, user_id=user_id)
+        failed = 0
+        partial_results = 0
+        with self.db.user_db() as conn:
+            retry = {r[0] for r in conn.execute(
+                "SELECT actor_key FROM radar_follows WHERE user_id=? AND last_status='error'", (user_id,)
+            )}
+        owned_numbers = self._owned_numbers(user_id) if not callable(fetcher) else set()
         checked = 0
         ingested = 0
         folded = 0
@@ -2107,10 +2122,31 @@ class SearchAndCurateService:
         for actor, sub_rule in poll_targets:
             checked += 1
             discovered: list[dict[str, Any]] = []
+            error = ""
             try:
-                discovered = list(eff_fetcher(actor) or [])
+                if callable(fetcher):
+                    discovered = list(fetcher(actor) or [])
+                else:
+                    discovered, error = self._actor_releases(
+                        self._actor_id(actor), actor, owned_numbers, actor in retry, 300 if actor in retry else 12,
+                    )
             except Exception:
-                discovered = []
+                error = "来源访问失败"
+            # The user may have unfollowed while the external request was in flight.
+            if sub_rule.get("legacy_follow"):
+                with self.db.user_db() as conn:
+                    if not conn.execute("SELECT 1 FROM radar_follows WHERE actor_key=? AND user_id=?",
+                                        (actor, user_id)).fetchone():
+                        continue
+            elif sub_rule.get("id"):
+                with self.db.user_db() as conn:
+                    if not conn.execute("SELECT 1 FROM radar_subscriptions WHERE id=? AND user_id=?",
+                                        (sub_rule["id"], user_id)).fetchone():
+                        continue
+            if error:
+                failed += 1
+                partial_results += int(bool(discovered))
+                error = "未能查完该来源，已保留原有记录。请检查连接后重试。"
             for cand in discovered:
                 ck = str(cand.get("canonical_key") or cand.get("number") or "").strip().upper()
                 ext_id = str(cand.get("external_id") or "").strip()
@@ -2165,6 +2201,9 @@ class SearchAndCurateService:
                     enqueued += int(pr.get("inserted_new") or 0)
                     enqueued_cks.add(ck)
 
+            if actor in follows:
+                self._record_radar_poll(actor, user_id, len(discovered), error)
+
         # Reconcile existing radar_items against owned/tombstones and auto-sync unqueued fresh items into pool
         if pool_service is not None and follows:
             feed = self.get_radar_feed(user_id=user_id)
@@ -2183,8 +2222,11 @@ class SearchAndCurateService:
                 enqueued += int(pr.get("inserted_new") or 0)
 
         return {
-            "ok": True,
+            "ok": not failed,
             "actors_checked": checked,
+            "failed_checks": failed,
+            "partial": bool(failed and (failed < checked or partial_results)),
+            "error": (f"有 {failed} 项追更未查完，已保留查到的内容。请检查来源连接后重试。" if failed else ""),
             "discovered": ingested,
             "folded_compilations": folded,
             "enqueued_to_pool": enqueued,

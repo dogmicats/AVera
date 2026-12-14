@@ -21,6 +21,7 @@ import {
   triggerVisionBackfill,
   updateVisionEngineSettings,
 } from '@/api/client';
+import { useExperienceCapabilities } from '@/api/firstRun';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { useApp } from '@/state/appStore';
 
@@ -30,6 +31,7 @@ const VISION_BATCH_OPTIONS = [50, 150, 500];
 
 export const BatchAiBackfillPanels: React.FC = () => {
   const { pushToast } = useApp();
+  const { data: expCap } = useExperienceCapabilities();
 
   const [chapLimit, setChapLimit] = useState(20);
   const [transLimit, setTransLimit] = useState(30);
@@ -90,10 +92,46 @@ export const BatchAiBackfillPanels: React.FC = () => {
   const visionWithStills = Number(vision?.catalog_items_with_stills ?? 0);
   const visionCovPct = visionWithStills > 0 ? Math.min(100, Math.round((visionMovies / visionWithStills) * 100)) : 0;
 
+  const showPlotBackfill = (expCap.backfill && expCap.plot_split) || chapRunning;
+  const showTranslateBackfill = (expCap.backfill && expCap.translate) || transRunning;
+  const visibleTopCards = (showPlotBackfill ? 1 : 0) + (showTranslateBackfill ? 1 : 0) + 1;
+  const topGridCls =
+    visibleTopCards >= 3
+      ? 'grid grid-cols-1 lg:grid-cols-3 gap-4'
+      : visibleTopCards === 2
+        ? 'grid grid-cols-1 lg:grid-cols-2 gap-4'
+        : 'grid grid-cols-1 gap-4';
+
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      {(!showPlotBackfill || !showTranslateBackfill) && expCap.can_configure ? (
+        <div className="glass-card px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-dim)]">
+          <div className="flex flex-wrap items-center gap-2">
+            <Sparkles className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+            <span>
+              已按当前模型状态收起
+              {[
+                !showPlotBackfill ? '「批量剧情拆解」' : '',
+                !showTranslateBackfill ? '「批量中文补译」' : '',
+              ]
+                .filter(Boolean)
+                .join('与')}
+              ；配置并启用对应 AI 模型后自动展开。
+            </span>
+          </div>
+          <div className="flex items-center gap-3 text-[11px] tabular-nums text-white/70">
+            {!showPlotBackfill && (chapEst?.done_total ?? 0) > 0 ? (
+              <span>已有拆解 {chapEst?.done_total} 部</span>
+            ) : null}
+            {!showTranslateBackfill && transDoneTotal > 0 ? (
+              <span>已有中译 {transDoneTotal} 部</span>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+      <div className={topGridCls}>
         {/* 1. 批量剧情拆解 */}
+        {showPlotBackfill ? (
         <div className="glass-card p-5 flex flex-col justify-between gap-4">
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -234,8 +272,10 @@ export const BatchAiBackfillPanels: React.FC = () => {
             )}
           </div>
         </div>
+        ) : null}
 
         {/* 2. 批量中文补译 */}
+        {showTranslateBackfill ? (
         <div className="glass-card p-5 flex flex-col justify-between gap-4">
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -388,6 +428,7 @@ export const BatchAiBackfillPanels: React.FC = () => {
             )}
           </div>
         </div>
+        ) : null}
 
         {/* 3. 剧照视觉理解 */}
         <div className="glass-card p-5 flex flex-col justify-between gap-4">

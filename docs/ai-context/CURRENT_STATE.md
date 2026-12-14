@@ -6,7 +6,7 @@
 - **职责**　从 Codex 或 Antigravity 接单均按根目录 AGENTS.md 第 0 节执行。本轮由 Codex 整合，Neon 主审前端，Codex 主审后端。已实测 Neon 由交接自行选中下一项并经 CLI 调回 Codex 意见。换端按同一职责接续。[产品取舍](../DESIGN_PRODUCT_VISION.md) · [验收场景](../DESIGN_PRODUCT_ACCEPTANCE.md) · [源码对照与恢复点](../DESIGN_AMANE_PARITY.md)。本机原始证据在 `.avera-local/baseline-83c6336/`，不进 Git。
 - **共同意见与分歧**　Neon 要求覆盖切源时旧请求晚到、历史和续播，保留已打磨的页面状态。Codex 要求查全量和反复增量、旧版本信息缺失、暂时离线与取消追更。原评审为有条件认可。弹幕按下文用户决定收口。Neon 建议一轮未决即交用户，整合决定先用同样本对照，普通争议内部解决。只有涉及已满意行为、权限或无法裁定的重大取舍才请用户判断。
 - **实测**　已保存四分支源码历史和正式 Web 六页。双版本弹幕按用户决定收口。[追更与实际入库](acks/subscription-inventory.md) 已排除“仅建档即已入库”的原始反例。隔离 Chrome 从粘贴番号、想看到扫描两秒视频后入库，HTTP PASS 19 / FAIL 0。历史误判未自动重新推送。原工具数量、网盘读取、字幕来源、视觉索引等无关问题未判通过。
-- **交接与下一项**　15:42（香港）的追更整改因当时额度不足仍待 Neon 独立复核，尚未证明真实来源时效。[弹幕放行](acks/dual-version-danmaku.md)仅限该项。双方随后共同策划了[新盘前十分钟](acks/first-ten-minutes.md)，待开发与实测。先按[回退条件](../DESIGN_PRODUCT_ACCEPTANCE.md#真实-nas-测试与回退)核对用户已授权的真实 NAS，测无模型新装基线。Codex 负责边扫边可播、当前屏优先和分任务能力，Neon 负责原位补齐与各入口。之后核实真实来源漏报、失败误报无更新、恢复补齐与去重。
+- **交接与下一项**　[弹幕放行](acks/dual-version-danmaku.md)仅限该项。[新盘前十分钟](acks/first-ten-minutes.md)已在[Web 与后端局部实测](acks/first-run-baseline.md)。首批可播、无模型入口、可见及邻近排序、追更失败恢复已接入。Neon 仅认可局部收口。NAS 隔离新库已撤，不是正式部署。保留真实多来源时效、跨端、冷盘及整库后处理复核。按用户追加的决策档案核对阶段去向，不将候选、否决或已满意行为直接变成改造任务。
 
 ## 历史摘录 · 2026-12-09 至 10
 

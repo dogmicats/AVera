@@ -52,6 +52,7 @@ import {
   translateItemV1,
   uploadCustomCover,
 } from '@/api/averaV1';
+import { useExperienceCapabilities, useExperienceFocus } from '@/api/firstRun';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
@@ -251,7 +252,8 @@ export const DetailPage: React.FC = () => {
   const isAdmin = !authUser || authUser.role === 'admin';
   const canCast = isAdmin || authUser?.can_cast !== false;
   const canEditMeta = isAdmin || authUser?.can_edit_meta === true;
-  const canUseAi = isAdmin || authUser?.can_use_ai !== false;
+  const { data: expCap } = useExperienceCapabilities(metaId);
+  useExperienceFocus(metaId > 0 ? metaId : null);
 
   const [params, setParams] = useSearchParams();
   const tab = detailTabs.find((key) => key === params.get('tab')) ?? 'overview';
@@ -273,7 +275,10 @@ export const DetailPage: React.FC = () => {
     mutationFn: translateItemV1,
     onSuccess: async (res) => {
       if (!res.ok) {
-        pushToast(res.detail || '翻译失败，请检查 AI 模型设置后重试', 'danger');
+        pushToast(
+          res.detail || (expCap.can_configure ? '翻译失败，请检查 AI 模型设置后重试' : '翻译失败，请稍后重试'),
+          'danger',
+        );
         return;
       }
       if (res.translated_fields?.length === 0) {
@@ -412,8 +417,13 @@ export const DetailPage: React.FC = () => {
   const needsScrape = Boolean(detail.needs_scrape || canonicalKey.startsWith('NONSTD-') ||
     (!posterUrl && !detail.plot && !detail.actors?.length));
   const canRescrape = canEditMeta && !transport.isDemoMode();
-  const canTranslate = canEditMeta && !transport.isDemoMode()
-    && /[\u3041-\u3096\u30a1-\u30fa]/.test((detail.title || '') + (detail.plot || ''));
+  const hasForeignText = /[\u3041-\u3096\u30a1-\u30fa]/.test((detail.title || '') + (detail.plot || ''));
+  const canTranslate = canEditMeta && expCap.translate && !transport.isDemoMode() && hasForeignText;
+  const hasCachedStory = Boolean(detail.has_story || expCap.cached_story_styles.length > 0);
+  const canShowStory = hasCachedStory || (expCap.story && Boolean(detail.has_chapters || chapters?.chapters?.length));
+  const hasExistingChapters = Boolean((chapters?.chapters?.length ?? 0) > 0 || (detail.chapter_count ?? 0) > 0);
+  const canPlotSplit = expCap.plot_split;
+  const showChaptersTab = hasExistingChapters || canPlotSplit || tab === 'chapters';
   const showRescrape = canRescrape && (rescrapeOpen ?? needsScrape);
   const canResume = (detail.position || 0) > 10;
   const resolveSignedExternalUrl = (st?: { key?: string; file_id?: number; url?: string }) => {
@@ -436,7 +446,12 @@ export const DetailPage: React.FC = () => {
       await refetchChapters();
       void qc.invalidateQueries({ queryKey: ['item', metaId] });
     } catch (e) {
-      pushToast(e instanceof Error && e.message ? e.message : '触发拆解失败，请检查管理台 AI 接口配置', 'danger');
+      pushToast(
+        e instanceof Error && e.message
+          ? e.message
+          : (expCap.can_configure ? '触发拆解失败，请检查管理台 AI 接口配置' : '触发拆解失败，请稍后重试'),
+        'danger',
+      );
     } finally {
       setAnalyzing(false);
     }
@@ -586,7 +601,7 @@ export const DetailPage: React.FC = () => {
               {detail.release ? <span className="text-xs text-[var(--text-dim)] tabular-nums">{detail.release}</span> : null}
               {detail.runtime ? (
                 <span className="text-xs text-[var(--text-dim)] tabular-nums">
-                  {detail.runtime > 600 ? Math.round(detail.runtime / 60) : detail.runtime} 分钟
+                  {detail.runtime > 600 ? Math.round(detail.runtime / 60) + ' 分钟' : formatTime(detail.runtime)}
                 </span>
               ) : null}
               {detail.studio ? <span className="text-xs text-[var(--text-dim)]">· {detail.studio}</span> : null}
@@ -629,9 +644,11 @@ export const DetailPage: React.FC = () => {
                 </GlassCapsule>
               ) : null}
 
-              <GlassCapsule size="lg" edgeLight onClick={() => navigate(`/story/${detail.id}`)}>
-                <BookOpen className="w-4 h-4 text-[var(--ink)]" /> 视觉小说
-              </GlassCapsule>
+              {canShowStory ? (
+                <GlassCapsule size="lg" edgeLight onClick={() => navigate(`/story/${detail.id}`)}>
+                  <BookOpen className="w-4 h-4 text-[var(--ink)]" /> 视觉小说
+                </GlassCapsule>
+              ) : null}
 
               <GlassCapsule
                 size="md"
@@ -774,9 +791,11 @@ export const DetailPage: React.FC = () => {
         <GlassCapsule size="sm" active={tab === 'overview'} onClick={() => setTab('overview')}>
           概览
         </GlassCapsule>
-        <GlassCapsule size="sm" active={tab === 'chapters'} onClick={() => setTab('chapters')}>
-          <Sparkles className="w-3.5 h-3.5" /> 剧情章节 ({chapters?.chapters?.length ?? detail.chapter_count ?? 0})
-        </GlassCapsule>
+        {showChaptersTab ? (
+          <GlassCapsule size="sm" active={tab === 'chapters'} onClick={() => setTab('chapters')}>
+            <Sparkles className="w-3.5 h-3.5" /> 剧情章节 ({chapters?.chapters?.length ?? detail.chapter_count ?? 0})
+          </GlassCapsule>
+        ) : null}
         <GlassCapsule size="sm" active={tab === 'stills'} onClick={() => setTab('stills')}>
           <ImageIcon className="w-3.5 h-3.5" /> 剧照 ({detail.stills?.length || 0})
         </GlassCapsule>
@@ -798,14 +817,14 @@ export const DetailPage: React.FC = () => {
             <div className="lg:col-span-2 glass-card p-6 space-y-4">
               <SectionHeader
                 title="剧情梗概"
-                action={canTranslate && (
+                action={canTranslate ? (
                   <GlassCapsule size="sm" disabled={translation.isPending} onClick={() => translation.mutate(detail.id)}>
                     {translation.isPending
                       ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       : <Languages className="w-3.5 h-3.5 text-[var(--ink)]" />}
                     {translation.isPending ? '翻译中…' : '译为中文'}
                   </GlassCapsule>
-                )}
+                ) : undefined}
               />
               <p className="text-sm text-[var(--text-primary)]/90 leading-7 whitespace-pre-wrap">
                 {detail.plot || detail.plot_summary || '暂无剧情简介'}
@@ -1098,39 +1117,55 @@ export const DetailPage: React.FC = () => {
       {/* Tab 2: AI 剧情章节（1:1 对齐鸿蒙：不做防剧透折叠，完整展示剧情时间线） */}
       {tab === 'chapters' ? (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <PrimaryCta
-                size="sm"
-                onClick={() => navigate(`/play/${detail.id}?plotOnly=1`)}
-                disabled={!chapters?.chapters?.length}
-              >
-                <Sparkles className="w-3.5 h-3.5" /> 「只看剧情」自动跳播
-              </PrimaryCta>
+          {(hasExistingChapters || canPlotSplit) ? (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <PrimaryCta
+                  size="sm"
+                  onClick={() => navigate(`/play/${detail.id}?plotOnly=1`)}
+                  disabled={!chapters?.chapters?.length}
+                >
+                  <Sparkles className="w-3.5 h-3.5" /> 「只看剧情」自动跳播
+                </PrimaryCta>
+              </div>
+              {canPlotSplit ? (
+                <GlassCapsule
+                  size="sm"
+                  onClick={() => void handleAnalyze()}
+                  disabled={analyzing}
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
+                  {analyzing ? '拆解中…' : chapters?.chapters?.length ? '重新拆解章节' : '立即 AI 拆解章节'}
+                </GlassCapsule>
+              ) : null}
             </div>
-            <GlassCapsule
-              size="sm"
-              title={canUseAi ? undefined : '当前账号未开启 AI 功能'}
-              onClick={() => {
-                if (!canUseAi) {
-                  pushToast('当前账号未开启 AI 拆解权限，请联系管理员', 'danger');
-                  return;
-                }
-                void handleAnalyze();
-              }}
-              disabled={analyzing || !canUseAi}
-            >
-              <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" />
-              {analyzing ? '拆解中…' : chapters?.chapters?.length ? '重新拆解章节' : '立即 AI 拆解章节'}
-            </GlassCapsule>
-          </div>
+          ) : null}
 
           {!chapters || chapters.chapters.length === 0 ? (
-            <EmptyGlassState
-              icon={<Sparkles className="w-6 h-6" />}
-              title="尚未生成剧情章节"
-              desc={chapters?.error || '点击右上角「立即 AI 拆解章节」，系统将基于中文字幕自动切分剧情与高潮节点'}
-            />
+            canPlotSplit ? (
+              <EmptyGlassState
+                icon={<Sparkles className="w-6 h-6" />}
+                title="尚未生成剧情章节"
+                desc={chapters?.error || '点击右上角「立即 AI 拆解章节」，系统将基于中文字幕自动切分剧情与高潮节点'}
+              />
+            ) : (
+              <EmptyGlassState
+                icon={<Sparkles className="w-6 h-6" />}
+                title="暂无剧情章节"
+                desc={
+                  expCap.can_configure
+                    ? '当前未启用 AI 剧情拆解，配置 AI 模型后可基于中文字幕自动切分剧情与高潮节点'
+                    : '当前影片暂无剧情章节'
+                }
+                action={
+                  expCap.can_configure ? (
+                    <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=ai')}>
+                      前往 AI 设置
+                    </GlassCapsule>
+                  ) : undefined
+                }
+              />
+            )
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {chapters.chapters.map((ch) => (

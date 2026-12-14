@@ -68,6 +68,7 @@ import {
   type SearchSuggestItem,
 } from '@/api/client';
 import { fetchPublicUsers } from '@/api/averaV1';
+import { useExperienceCapabilities } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { LightboxModal } from './LightboxModal';
@@ -151,6 +152,7 @@ const SmartSearchModal: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { searchOpen, setSearchOpen, pushToast } = useApp();
+  const { data: expCap } = useExperienceCapabilities(undefined, { enabled: searchOpen });
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<Array<SearchSuggestItem['kind']>>(() => {
     try {
@@ -263,7 +265,21 @@ const SmartSearchModal: React.FC = () => {
       const entKinds = scope.filter((k) => k !== 'film');
       const [smartRes, entRes] = await Promise.all([
         scope.includes('film')
-          ? runSmartSearch(trimmed, drops)
+          ? runSmartSearch(trimmed, drops).catch(async (err) => {
+              if (!expCap.search) {
+                const fallback = await fetchBrowse({ q: trimmed, limit: 36 });
+                return {
+                  ok: true,
+                  q: trimmed,
+                  chips: [],
+                  movies: fallback.items || [],
+                  stills: [],
+                  scenes: [],
+                  chapters: [],
+                } as SmartSearchResponse;
+              }
+              throw err;
+            })
           : Promise.resolve<SmartSearchResponse>({ ok: true, q: trimmed, chips: [], movies: [], stills: [], scenes: [], chapters: [] }),
         entKinds.length > 0 ? fetchSearchSuggest(trimmed, entKinds, 8).catch(() => ({ items: [], totals: {}, supported: [] })) : Promise.resolve({ items: [], totals: {}, supported: [] }),
       ]);
@@ -336,6 +352,8 @@ const SmartSearchModal: React.FC = () => {
 
   const chips = result?.chips ?? result?.parsed?.chip_objs ?? [];
   const scenes = result?.scenes ?? result?.chapters ?? [];
+  const showScenesTab = Boolean(expCap.plot_split || scenes.length > 0);
+  const effectiveTab = activeTab === 'scenes' && !showScenesTab ? 'movies' : activeTab;
   const groupedSugs = SEARCH_KINDS.map((k) => ({
     ...k,
     items: sugs.filter((s) => s.kind === k.key),
@@ -351,13 +369,17 @@ const SmartSearchModal: React.FC = () => {
         className="w-full max-w-4xl max-h-[84vh] flex flex-col rounded-3xl bg-[#141016]/96 border border-[var(--stroke-hi)] edge-light overflow-hidden shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* 顶部功能定位条：清晰区分「自然语言搜索」vs「结构化高级筛选」 */}
+        {/* 顶部功能定位条：清晰区分「自然语言/快捷搜索」vs「结构化高级筛选」 */}
         <div className="px-5 pt-3.5 pb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] bg-white/[0.02] border-b border-white/[0.05]">
           <div className="flex items-center gap-2 text-[var(--text-dim)]">
             <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] font-semibold">
-              自然语言搜全库
+              {expCap.search ? '自然语言搜全库' : '全库快捷搜索'}
             </span>
-            <span>直接说大白话、拼音首字母、番号或剧情画面；输入即联想直达</span>
+            <span>
+              {expCap.search
+                ? '直接说大白话、拼音首字母、番号或剧情画面；输入即联想直达'
+                : '支持番号、标题、演员、标签与拼音首字母；输入即联想直达'}
+            </span>
           </div>
           <button
             type="button"
@@ -393,7 +415,11 @@ const SmartSearchModal: React.FC = () => {
                 setRelaxedNotice(null);
               }
             }}
-            placeholder="试试：2024年后 未看过 中字、雨夜剧情高分、演员名/拼音首字母、番号…"
+            placeholder={
+              expCap.search
+                ? '试试：2024年后 未看过 中字、雨夜剧情高分、演员名/拼音首字母、番号…'
+                : '搜索番号、标题、演员名、标签或拼音首字母…'
+            }
             className="flex-1 bg-transparent text-[15px] text-white placeholder:text-[var(--text-faint)] focus:outline-none"
           />
           {query ? (
@@ -457,7 +483,7 @@ const SmartSearchModal: React.FC = () => {
                 </>
               ) : (
                 <span className="text-[11px] text-[var(--text-dim)]">
-                  共命中 {result.movies.length} 部影片 · {result.stills.length} 张剧照 · {scenes.length} 段桥段
+                  共命中 {result.movies.length} 部影片 · {result.stills.length} 张剧照{showScenesTab ? ` · ${scenes.length} 段桥段` : ''}
                 </span>
               )}
             </div>
@@ -477,15 +503,17 @@ const SmartSearchModal: React.FC = () => {
 
           {result ? (
             <div className="flex items-center gap-1">
-              <GlassCapsule size="sm" active={activeTab === 'movies'} onClick={() => setActiveTab('movies')}>
+              <GlassCapsule size="sm" active={effectiveTab === 'movies'} onClick={() => setActiveTab('movies')}>
                 <Film className="w-3.5 h-3.5" /> 影片 ({result.movies.length})
               </GlassCapsule>
-              <GlassCapsule size="sm" active={activeTab === 'stills'} onClick={() => setActiveTab('stills')}>
+              <GlassCapsule size="sm" active={effectiveTab === 'stills'} onClick={() => setActiveTab('stills')}>
                 <ImageIcon className="w-3.5 h-3.5" /> 剧照 ({result.stills.length})
               </GlassCapsule>
-              <GlassCapsule size="sm" active={activeTab === 'scenes'} onClick={() => setActiveTab('scenes')}>
-                <Sparkles className="w-3.5 h-3.5" /> 桥段 ({scenes.length})
-              </GlassCapsule>
+              {showScenesTab ? (
+                <GlassCapsule size="sm" active={effectiveTab === 'scenes'} onClick={() => setActiveTab('scenes')}>
+                  <Sparkles className="w-3.5 h-3.5" /> 桥段 ({scenes.length})
+                </GlassCapsule>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -546,7 +574,9 @@ const SmartSearchModal: React.FC = () => {
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
           {loading ? (
             <div className="py-16 text-center text-sm text-[var(--text-dim)]">
-              正在并行检索影片元数据、AI 剧情桥段与视觉画面语义…
+              {expCap.search
+                ? '正在并行检索影片元数据、AI 剧情桥段与视觉画面语义…'
+                : '正在检索影片、演员与本地索引…'}
             </div>
           ) : !result && query.trim() ? (
             /* 3.0.1 输入即联想态 */
@@ -648,7 +678,11 @@ const SmartSearchModal: React.FC = () => {
                     </div>
                   ))}
                   <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-dim)]">
-                    <span>按 Enter 执行完整大白话搜全库（含剧照画风与剧情桥段）</span>
+                    <span>
+                      {expCap.search
+                        ? '按 Enter 执行完整大白话搜全库（含剧照画风与剧情桥段）'
+                        : '按 Enter 搜索全部匹配影片与已有索引'}
+                    </span>
                     <div className="flex items-center gap-3">
                       <button
                         type="button"
@@ -672,9 +706,13 @@ const SmartSearchModal: React.FC = () => {
                 </>
               ) : (
                 <div className="py-10 text-center space-y-2">
-                  <div className="text-xs text-[var(--text-dim)]">未找到直接联想，按 Enter 用 AI 自然语言搜全库与剧情桥段</div>
+                  <div className="text-xs text-[var(--text-dim)]">
+                    {expCap.search
+                      ? '未找到直接联想，按 Enter 用 AI 自然语言搜全库与剧情桥段'
+                      : '未找到直接联想，按 Enter 执行全库关键词搜索'}
+                  </div>
                   <PrimaryCta size="sm" onClick={() => void executeSearch(query, [], false)}>
-                    用大白话搜索「{query.trim()}」
+                    {expCap.search ? `用大白话搜索「${query.trim()}」` : `搜索「${query.trim()}」`}
                   </PrimaryCta>
                 </div>
               )}
@@ -758,17 +796,35 @@ const SmartSearchModal: React.FC = () => {
               ) : null}
 
               <div className="p-3.5 rounded-2xl bg-white/[0.03] border border-white/[0.06] text-[11px] text-[var(--text-dim)] flex flex-wrap items-center justify-between gap-2">
-                <span>支持直接输入「2024年后 未看过 中字」「暖光 职场」「演员名/拼音首字母」「精确番号」</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchOpen(false);
-                    navigate('/library');
-                  }}
-                  className="text-[var(--ink)] hover:underline cursor-pointer"
-                >
-                  或者前往片库按条件筛选 →
-                </button>
+                <span>
+                  {expCap.search
+                    ? '支持直接输入「2024年后 未看过 中字」「暖光 职场」「演员名/拼音首字母」「精确番号」'
+                    : '支持直接输入「番号」「标题关键词」「演员名/拼音首字母」「标签或片商」'}
+                </span>
+                <div className="flex flex-wrap items-center gap-3">
+                  {!expCap.search && expCap.can_configure ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchOpen(false);
+                        navigate('/admin?tab=ai');
+                      }}
+                      className="text-[var(--text-dim)] hover:text-[var(--ink)] cursor-pointer"
+                    >
+                      配置 AI 开启自然语言搜片 →
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchOpen(false);
+                      navigate('/library');
+                    }}
+                    className="text-[var(--ink)] hover:underline cursor-pointer"
+                  >
+                    或者前往片库按条件筛选 →
+                  </button>
+                </div>
               </div>
             </div>
           ) : (
@@ -792,7 +848,7 @@ const SmartSearchModal: React.FC = () => {
                 </div>
               ) : null}
 
-              {activeTab === 'movies' ? (
+              {effectiveTab === 'movies' ? (
                 result.movies.length > 0 ? (
                   <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
                     {result.movies.map((m) => (
@@ -832,11 +888,13 @@ const SmartSearchModal: React.FC = () => {
                   <div className="py-12 text-center space-y-2">
                     <div className="text-sm text-white">没有找到完全匹配的影片</div>
                     <div className="text-xs text-[var(--text-dim)]">
-                      可以点掉上方某个 AI 理解胶囊放宽条件，或改用「高级筛选」精确组合条件
+                      {chips.length > 0
+                        ? '可以点掉上方某个 AI 理解胶囊放宽条件，或改用「高级筛选」精确组合条件'
+                        : '可以尝试更换关键词，或改用「高级筛选」精确组合条件'}
                     </div>
                   </div>
                 )
-              ) : activeTab === 'stills' ? (
+              ) : effectiveTab === 'stills' ? (
                 result.stills.length > 0 ? (
                   <div className="columns-2 sm:columns-3 gap-3 space-y-3">
                     {result.stills.map((s, idx) => (
@@ -892,7 +950,9 @@ const SmartSearchModal: React.FC = () => {
                 </div>
               ) : (
                 <div className="py-12 text-center text-xs text-[var(--text-dim)]">
-                  当前查询暂无命中 AI 剧情桥段（可在管理工作台开启剧情拆解）
+                  {expCap.can_configure
+                    ? '当前查询暂无命中剧情桥段（可在管理工作台配置并开启剧情拆解）'
+                    : '当前查询暂无命中剧情桥段'}
                 </div>
               )}
             </div>
@@ -997,9 +1057,14 @@ const QuickLookModal: React.FC = () => {
     enabled: Boolean(quickLookItem),
   });
 
+  const { data: expCap } = useExperienceCapabilities(quickLookItem?.id, {
+    enabled: Boolean(quickLookItem),
+  });
+
   if (!quickLookItem) return null;
 
   const merged = detail ?? quickLookItem;
+  const canShowStory = Boolean(merged.has_story || expCap.cached_story_styles.length > 0 || expCap.story);
   const imgUrl = transport.resolveMediaUrl(merged.fanart || merged.poster);
   const idx = quickLookList.findIndex((x) => x.id === quickLookItem.id);
 
@@ -1131,15 +1196,17 @@ const QuickLookModal: React.FC = () => {
               >
                 详情页
               </GlassCapsule>
-              <GlassCapsule
-                size="sm"
-                onClick={() => {
-                  closeQuickLook();
-                  navigate(`/story/${merged.id}`);
-                }}
-              >
-                <BookOpen className="w-3.5 h-3.5" /> 故事
-              </GlassCapsule>
+              {canShowStory ? (
+                <GlassCapsule
+                  size="sm"
+                  onClick={() => {
+                    closeQuickLook();
+                    navigate(`/story/${merged.id}`);
+                  }}
+                >
+                  <BookOpen className="w-3.5 h-3.5" /> 故事
+                </GlassCapsule>
+              ) : null}
               <GlassCapsule
                 size="sm"
                 active={Boolean(merged.favorite)}

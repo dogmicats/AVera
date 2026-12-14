@@ -3,6 +3,10 @@ import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import {
+  fetchV1Libraries as fetchV1LibrariesForDiscovery,
+  type AveraLibrary as AveraLibraryDiscovery,
+} from '@/api/averaV1';
+import {
   ArrowDown,
   ArrowUp,
   ChevronDown,
@@ -589,11 +593,76 @@ export const LibraryPage: React.FC = () => {
     },
   });
 
-  const items: MediaItem[] = useMemo(
-    () => data?.pages.flatMap((p) => p.items || []) ?? [],
-    [data],
-  );
-  const total = data?.pages?.[0]?.total ?? items.length;
+  const rawItems = useMemo(() => data?.pages.flatMap((p) => p.items || []) ?? [], [data]);
+  const total = data?.pages?.[0]?.total ?? rawItems.length;
+
+  // Keep the first cards under the user's finger as the rest of a new disk arrives.
+  // Never activate on an existing full page, saved view or filtered result.
+  const initialBrowse = isAdmin && !customWallActive && !activeGroupKey && !savedView &&
+    !effectiveQuery && !searchParams.toString() && !isLoading && !isError;
+  const [followingScan, setFollowingScan] = useState(false);
+  const watchDiscovery = initialBrowse && (rawItems.length < 48 || followingScan);
+  const initialOrder = useRef<number[]>([]);
+  const items: MediaItem[] = useMemo(() => {
+    if (!initialBrowse || !initialOrder.current.length) return rawItems;
+    const byId = new Map(rawItems.map((item) => [item.id, item]));
+    const stable = initialOrder.current.map((id) => byId.get(id)).filter((item): item is MediaItem => Boolean(item));
+    for (const item of stable) byId.delete(item.id);
+    return [...stable, ...byId.values()];
+  }, [rawItems, initialBrowse]);
+  const [discoverySince, setDiscoverySince] = useState(Date.now);
+  const discovery = useQuery<AveraLibraryDiscovery[]>({
+    queryKey: ['v1-libraries-discovery', authUser?.user_id ?? authUser?.id ?? authUser?.username],
+    queryFn: fetchV1LibrariesForDiscovery,
+    enabled: watchDiscovery,
+    retry: false,
+    staleTime: 0,
+    refetchInterval: (q) => {
+      if (q.state.status === 'error' || Date.now() - discoverySince >= 60_000) return false;
+      return q.state.data?.some((l) => ['queued', 'scanning'].includes(l.monitor_status ?? '')) ? 1800 : false;
+    },
+  });
+  const monitored = watchDiscovery ? discovery.data ?? [] : [];
+  const scanning = monitored.some((lib) => ['queued', 'scanning'].includes(lib.monitor_status ?? ''));
+  const problem = monitored.find((lib) => ['offline', 'partial', 'error'].includes(lib.monitor_status ?? ''));
+  const discovered = monitored.reduce((sum, lib) => sum + (lib.monitor_status ? Number(lib.item_count || 0) : 0), 0);
+  const hasResults = rawItems.length < 48 && discovered > rawItems.length;
+  const reportedProblem = useRef('');
+  useEffect(() => {
+    setFollowingScan(scanning);
+    if (!problem) {
+      reportedProblem.current = '';
+      return;
+    }
+    const key = [problem.library_key, problem.monitor_status].join('|');
+    if (rawItems.length && reportedProblem.current !== key) {
+      reportedProblem.current = key;
+      pushToast(`「${problem.name}」${problem.last_error || '未能完整读取'}。其他影片可以继续看，请到管理片源检查目录后重试。`, 'info');
+    }
+  }, [problem, rawItems.length, scanning, pushToast]);
+  useEffect(() => {
+    if (!initialBrowse) initialOrder.current = [];
+    else if (scanning && items.length < 48) initialOrder.current = items.map((item) => item.id);
+  }, [initialBrowse, scanning, items]);
+  useEffect(() => {
+    if (!hasResults) return;
+    void refetch();
+    void qc.invalidateQueries({ queryKey: ['client-config'] });
+    void qc.invalidateQueries({ queryKey: ['smart-groups'] });
+  }, [hasResults, discovery.dataUpdatedAt, refetch, qc]);
+  const discoveryEmptyMeta = scanning
+    ? { title: '正在发现影片', desc: '找到的影片会陆续出现在这里，可以直接播放。', actionLabel: '刷新' }
+    : problem
+      ? { title: problem.last_error || '片库未能完整读取', desc: problem.fix_hint, actionLabel: '管理片源' }
+      : discovery.isError
+        ? { title: '暂时无法确认扫描进度', desc: '请检查连接后刷新，已经找到的影片仍可观看。', actionLabel: '刷新' }
+        : null;
+  const handleManualDiscoveryRefresh = () => {
+    if (problem && !scanning) return navigate('/admin?tab=sources');
+    setDiscoverySince(Date.now());
+    void discovery.refetch();
+    void refetch();
+  };
 
   // TanStack Virtual 万级列表窗口行虚拟化（联动云端 grid_columns 列数偏好）
   const cols = useGridCols(layout, Number(cloudPrefs.grid_columns || 4));
@@ -1543,8 +1612,23 @@ export const LibraryPage: React.FC = () => {
           </div>
         ) : items.length === 0 ? (
           <EmptyGlassState
-            title={filters.length ? '没有符合条件的影片' : '媒体库里还没有影片'}
-            desc={filters.length ? '试试其他关键词，或移除上方的筛选条件。' : '添加片库并完成扫描后，影片会显示在这里。'}
+            title={
+              filters.length
+                ? '没有符合条件的影片'
+                : (discoveryEmptyMeta?.title ?? '媒体库里还没有影片')
+            }
+            desc={
+              filters.length
+                ? '试试其他关键词，或移除上方的筛选条件。'
+                : (discoveryEmptyMeta?.desc ?? '添加片库并完成扫描后，影片会显示在这里。')
+            }
+            action={
+              !filters.length && discoveryEmptyMeta?.actionLabel ? (
+                <GlassCapsule onClick={handleManualDiscoveryRefresh}>
+                  {discoveryEmptyMeta.actionLabel}
+                </GlassCapsule>
+              ) : undefined
+            }
           />
         ) : layout === 'masonry' ? (
           <div className="columns-2 sm:columns-3 md:columns-4 lg:columns-5 gap-4 space-y-4">

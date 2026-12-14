@@ -88,6 +88,10 @@ def _grab_frame_image(ffmpeg: str, video_path: Path, seek_sec: float, timeout: f
                 str(video_path),
                 "-frames:v",
                 "1",
+                # The shared guard limits input decoding. Bound the separate
+                # filter and PNG worker pools for background fingerprinting too.
+                "-filter_threads", "1",
+                "-threads:v", "1",
                 "-vf",
                 "scale=160:-2",
                 "-f",

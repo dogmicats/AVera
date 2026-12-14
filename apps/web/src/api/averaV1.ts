@@ -388,9 +388,10 @@ export async function createV1Library(payload: {
   read_only?: boolean;
   writeback_enabled?: boolean;
   is_cloud_mount?: boolean | null;
+  initial_scan?: boolean;
   config?: Record<string, unknown>;
-}): Promise<Record<string, unknown>> {
-  return transport.request('/api/v1/libraries', {
+}): Promise<Record<string, unknown> & { initial_scan_started?: boolean }> {
+  return transport.request<Record<string, unknown> & { initial_scan_started?: boolean }>('/api/v1/libraries', {
     method: 'POST',
     body: JSON.stringify(payload),
   });

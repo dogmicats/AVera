@@ -457,7 +457,7 @@ class SubscriptionPoolService:
                         pool_state = "new"  # A feed cannot certify local delivery.
                     if pool_state == "upgrade_available":
                         upgrades += 1
-                    else:
+                    elif previous is None:
                         inserted += 1
 
                     # Per-channel auto_push evaluation with safety filters

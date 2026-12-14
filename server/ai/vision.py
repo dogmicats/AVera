@@ -673,6 +673,9 @@ class VisionIntelligenceService:
         self.actor_photos = None
         self._vc_summary_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._auto_backfill_kicked = False
+        self._vision_start_lock = threading.Lock()
+        self.browse_priority = lambda: ([], [])
+        self.yield_to_playback = lambda: None
         self._seed_visual_channels()
 
     def _pub_url(self, raw: str) -> str:
@@ -2130,12 +2133,15 @@ class VisionIntelligenceService:
             if ev is not None:
                 ev.set()
             return {"ok": True, "stop_requested": True, **self.vision_status()}
-        if getattr(self, "_vision_bf_running", False):
-            return {"ok": True, "already_running": True, **self.vision_status()}
+        with self._vision_start_lock:
+            if getattr(self, "_vision_bf_running", False):
+                return {"ok": True, "already_running": True, **self.vision_status()}
+            return self._start_vision_batch(limit)
+
+    def _start_vision_batch(self, limit: int) -> dict[str, Any]:
 
         self._vision_bf_stop = threading.Event()
-        self._vision_bf_running = True
-        self._vision_bf_state: dict[str, Any] = {
+        batch: dict[str, Any] = {
             "running": True, "total": 0, "done": 0, "indexed": 0, "skipped_cloud": 0, "errors": 0, "current_number": "",
         }
         lim = max(1, min(500, int(limit or 50)))
@@ -2152,6 +2158,10 @@ class VisionIntelligenceService:
                 "WHERE extrafanart_json != '[]' AND extrafanart_json != '' ORDER BY id DESC"
             ).fetchall()
 
+        active, visible = self.browse_priority()
+        if active or visible:
+            ranks = {ck: rank for rank, ck in enumerate(dict.fromkeys(active + visible))}
+            rows.sort(key=lambda row: ranks.get(row["canonical_key"], len(ranks)))
         targets: list[tuple[str, str, list[str]]] = []
         skipped_cloud = 0
         for r in rows:
@@ -2161,7 +2171,7 @@ class VisionIntelligenceService:
             try:
                 refs = [u for u in json.loads(r["extrafanart_json"] or "[]") if isinstance(u, str) and u]
             except (ValueError, TypeError):
-                self._vision_bf_state["errors"] += 1
+                batch["errors"] += 1
                 continue
             stills = _usable_stills(refs, cloud_roots)
             if refs and not stills:
@@ -2171,12 +2181,25 @@ class VisionIntelligenceService:
                 targets.append((ck, str(r["number"] or ck), stills[:6]))
             if len(targets) >= lim:
                 break
-        self._vision_bf_state["total"] = len(targets)
-        self._vision_bf_state["skipped_cloud"] = skipped_cloud
+        batch["total"] = len(targets)
+        batch["skipped_cloud"] = skipped_cloud
 
+        # A second check often follows a just-completed automatic warmup.
+        # No new job means no replacement for the last real progress report.
+        if not targets and not skipped_cloud and not batch["errors"]:
+            return {"ok": True, "nothing_to_do": True, "scheduled": 0, **self.vision_status()}
+        self._vision_bf_state = batch
+        self._vision_bf_running = True
         def _worker() -> None:
             try:
-                for ck, num, stills in targets:
+                remaining = {item[0]: item for item in targets}
+                while remaining:
+                    self.yield_to_playback()
+                    ck = next(iter(remaining))
+                    if batch["done"] % 5 != 4:
+                        active, visible = self.browse_priority()
+                        ck = next((key for key in active + visible if key in remaining), ck)
+                    _, num, stills = remaining.pop(ck)
                     if self._vision_bf_stop.is_set():
                         break
                     self._vision_bf_state["current_number"] = num
@@ -2194,9 +2217,9 @@ class VisionIntelligenceService:
                         self._vision_bf_state["errors"] += 1
                     self._vision_bf_state["done"] += 1
             finally:
+                batch["running"] = False
+                batch["current_number"] = ""
                 self._vision_bf_running = False
-                self._vision_bf_state["running"] = False
-                self._vision_bf_state["current_number"] = ""
 
         threading.Thread(target=_worker, name="avera-vision-backfill", daemon=True).start()
         return {"ok": True, **self.vision_status()}

@@ -209,6 +209,25 @@ class LLMCore:
         p = resolve_profile_for_task(self.cfg, task_type)
         return bool(p["base_url"].strip() and p["model"].strip())
 
+    def available_tasks(self) -> dict[str, bool]:
+        """Read-only capability check. Do not probe providers or expose configuration."""
+        slots = ("translate", "plot_split", "story", "search")
+        ready = {slot: False for slot in (*slots, "backfill")}
+        if self.cfg.paused or self._circuit_tripped:
+            return ready
+        for slot in slots:
+            ready[slot] = self.is_configured(slot)
+        if any(ready.values()):
+            for pool, tasks in (("backfill", ("translate", "plot_split")), ("light", ("story", "search"))):
+                usage = self.today_usage(pool)
+                if usage["tok_total"] >= usage["token_limit"] or (
+                    pool == "backfill" and usage["items_count"] >= self.cfg.daily_backfill_item_limit
+                ):
+                    for task in tasks:
+                        ready[task] = False
+            ready["backfill"] = in_time_window(self.cfg) and (ready["translate"] or ready["plot_split"])
+        return ready
+
     def update_config(self, patch: dict[str, Any]) -> LLMConfig:
         values = asdict(self.cfg)
         for key, value in patch.items():

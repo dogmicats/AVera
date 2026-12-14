@@ -15,6 +15,7 @@ import {
 import { transport } from '@/adapters/transport';
 import { formatMs } from '@/adapters/player';
 import { exportStoryText, fetchItemDetail, fetchStoryScript } from '@/api/client';
+import { useExperienceCapabilities } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, GlassIconButton, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
 import type { StoryPage } from '@/types/amane';
@@ -140,8 +141,19 @@ export const StoryModePage: React.FC = () => {
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const regenTimerRef = useRef<number | null>(null);
 
-  const isBookMode = style === 'ultimate';
-  const isFirstPerson = style === 'diary_female' || style === 'diary_male';
+  const { data: expCap, hasLoaded: capReady } = useExperienceCapabilities(metaId);
+  const canGenerateStory = transport.isDemoMode() || Boolean(expCap.story);
+  const rawCachedStyles = expCap.cached_story_styles;
+  const hasCachedForRead = rawCachedStyles.length > 0;
+  const effectiveStyle = canGenerateStory
+    ? style
+    : rawCachedStyles.includes(style)
+      ? style
+      : (rawCachedStyles[0] || style);
+  const canFetchStory = metaId > 0 && capReady && (canGenerateStory || hasCachedForRead);
+
+  const isBookMode = effectiveStyle === 'ultimate';
+  const isFirstPerson = effectiveStyle === 'diary_female' || effectiveStyle === 'diary_male';
 
   const { data: detail } = useQuery({
     queryKey: ['item', metaId],
@@ -149,11 +161,17 @@ export const StoryModePage: React.FC = () => {
     enabled: metaId > 0,
   });
 
-  const storyKey = ['story', metaId, style, autoPreferCached];
+  useEffect(() => {
+    if (!canGenerateStory && capReady && rawCachedStyles.length > 0 && !rawCachedStyles.includes(style)) {
+      setStyle(rawCachedStyles[0]);
+    }
+  }, [canGenerateStory, capReady, rawCachedStyles, style]);
+
+  const storyKey = ['story', metaId, effectiveStyle, autoPreferCached];
   const { data: story, isLoading, isFetching: loadingStory } = useQuery({
     queryKey: storyKey,
-    queryFn: () => fetchStoryScript(metaId, style, false, autoPreferCached),
-    enabled: metaId > 0,
+    queryFn: () => fetchStoryScript(metaId, effectiveStyle, false, autoPreferCached),
+    enabled: canFetchStory,
   });
   useEffect(() => {
     if (autoPreferCached && story?.style && STORY_STYLE_OPTIONS.some((o) => o.id === story.style) && story.style !== style) {
@@ -167,7 +185,11 @@ export const StoryModePage: React.FC = () => {
       queryClient.setQueryData(['story', args.id, args.style, false], data);
       queryClient.setQueryData(['story', args.id, args.style, true], data);
     },
-    onError: () => pushToast('重新生成失败，请检查模型配置后重试', 'danger'),
+    onError: () =>
+      pushToast(
+        expCap.can_configure ? '重新生成失败，请检查模型配置后重试' : '重新生成失败，请稍后重试',
+        'danger',
+      ),
   });
   const isFetching = loadingStory || regenerate.isPending;
   const cacheBadge = story?.cached === true && story.novelized !== false ? (
@@ -243,7 +265,25 @@ export const StoryModePage: React.FC = () => {
     };
   }, []);
 
+  const cachedStyles = useMemo(() => {
+    const set = new Set<string>(rawCachedStyles);
+    for (const s of story?.available_styles || []) {
+      if (s) set.add(s);
+    }
+    return Array.from(set);
+  }, [rawCachedStyles, story?.available_styles]);
+
+  const visibleStyleOptions = useMemo(() => {
+    if (canGenerateStory) return STORY_STYLE_OPTIONS;
+    const known = STORY_STYLE_OPTIONS.filter((opt) => cachedStyles.includes(opt.id));
+    const extras = cachedStyles
+      .filter((id) => !STORY_STYLE_OPTIONS.some((opt) => opt.id === id))
+      .map((id) => ({ id, label: id, shortLabel: id, desc: '已缓存版本' }));
+    return [...known, ...extras];
+  }, [canGenerateStory, cachedStyles]);
+
   const pickStyle = (next: string) => {
+    if (!canGenerateStory && !cachedStyles.includes(next)) return;
     setAutoPreferCached(false);
     setStyle(next);
     setStyleMenuOpen(false);
@@ -255,7 +295,7 @@ export const StoryModePage: React.FC = () => {
   };
 
   const handleRegenClick = () => {
-    if (isFetching) return;
+    if (!canGenerateStory || isFetching) return;
     if (!confirmRegen) {
       setConfirmRegen(true);
       if (regenTimerRef.current) window.clearTimeout(regenTimerRef.current);
@@ -263,7 +303,7 @@ export const StoryModePage: React.FC = () => {
       return;
     }
     setConfirmRegen(false);
-    regenerate.mutate({ id: metaId, style });
+    regenerate.mutate({ id: metaId, style: effectiveStyle });
     pushToast('正在按当前文风重新编排…', 'accent');
   };
 
@@ -321,7 +361,7 @@ export const StoryModePage: React.FC = () => {
           : 'text/html;charset=utf-8';
     let content = '';
     try {
-      content = await exportStoryText(metaId, style, fmt, plotOnly);
+      content = await exportStoryText(metaId, effectiveStyle, fmt, plotOnly);
     } catch {
       // Escaped local fallback
     }
@@ -347,16 +387,19 @@ export const StoryModePage: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${detail?.number || metaId}-${style}.${ext}`;
+    a.download = `${detail?.number || metaId}-${effectiveStyle}.${ext}`;
     a.click();
     URL.revokeObjectURL(url);
     pushToast(`已导出 ${fmt.toUpperCase()} 文件`, 'accent');
   };
 
-  const activeStyleMeta = STORY_STYLE_OPTIONS.find((s) => s.id === style) || STORY_STYLE_OPTIONS[0];
-  const cachedStyles = story?.available_styles || [];
+  const activeStyleMeta =
+    visibleStyleOptions.find((s) => s.id === effectiveStyle) ||
+    STORY_STYLE_OPTIONS.find((s) => s.id === effectiveStyle) ||
+    STORY_STYLE_OPTIONS[0];
   const activePage = pages[Math.min(curIdx, Math.max(0, pages.length - 1))];
   const fallbackImg = detail?.fanart || detail?.poster || '';
+  const showStoryActions = canGenerateStory || pages.length > 0;
 
   return (
     <div className="min-h-screen relative pb-20">
@@ -401,86 +444,102 @@ export const StoryModePage: React.FC = () => {
                 {displayTitle}
               </div>
               <div className="text-[11px] text-white/65 tabular-nums">
-                {isBookMode
-                  ? `第 ${curIdx + 1}/${Math.max(1, pages.length)} 章${detail?.number ? ` · ${detail.number}` : ''} · 目录 ▾`
-                  : `${detail?.number ? `${detail.number} · ` : ''}${plotOnly ? `仅剧情 ${pages.length} 幕` : `${pages.length} 幕`}`}
+                {pages.length === 0
+                  ? (detail?.number || '视觉小说')
+                  : isBookMode
+                    ? `第 ${curIdx + 1}/${Math.max(1, pages.length)} 章${detail?.number ? ` · ${detail.number}` : ''} · 目录 ▾`
+                    : `${detail?.number ? `${detail.number} · ` : ''}${plotOnly ? `仅剧情 ${pages.length} 幕` : `${pages.length} 幕`}`}
               </div>
             </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* 文风选择器（点击展开 6 种官方文风，点空白自动收起） */}
-            <div ref={styleMenuRef} className="relative">
-              <GlassCapsule size="sm" active={styleMenuOpen} edgeLight onClick={() => setStyleMenuOpen((v) => !v)}>
-                {activeStyleMeta.shortLabel} <ChevronDown className="w-3.5 h-3.5" />
+            {/* 文风选择器（无生成能力时仅限已缓存风格，避免误触发生成） */}
+            {showStoryActions && visibleStyleOptions.length > 0 ? (
+              visibleStyleOptions.length > 1 ? (
+                <div ref={styleMenuRef} className="relative">
+                  <GlassCapsule size="sm" active={styleMenuOpen} edgeLight onClick={() => setStyleMenuOpen((v) => !v)}>
+                    {activeStyleMeta.shortLabel} <ChevronDown className="w-3.5 h-3.5" />
+                  </GlassCapsule>
+                  {styleMenuOpen ? (
+                    <div className="absolute right-0 mt-2 w-72 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1">
+                      {visibleStyleOptions.map((opt) => {
+                        const active = opt.id === effectiveStyle;
+                        const cached = cachedStyles.includes(opt.id);
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => pickStyle(opt.id)}
+                            className={[
+                              'w-full px-3 py-2.5 rounded-xl text-left transition-colors cursor-pointer flex items-start justify-between gap-2',
+                              active ? 'bg-[rgba(var(--accent-rgb),0.22)] border border-[rgba(var(--ink-rgb),0.45)]' : 'hover:bg-white/[0.06]',
+                            ].join(' ')}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                                {opt.label}
+                                {cached ? <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" title="已缓存" /> : null}
+                              </div>
+                              <div className="text-[10px] text-[var(--text-dim)] mt-0.5">{opt.desc}</div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <span className="px-2.5 py-1 rounded-full text-xs bg-white/[0.06] border border-[var(--stroke)] text-white/85">
+                  {activeStyleMeta.shortLabel}
+                </span>
+              )
+            ) : null}
+
+            {pages.length > 0 ? (
+              !isBookMode ? (
+                <GlassCapsule size="sm" active={plotOnly} onClick={() => setPlotOnly((v) => !v)}>
+                  只看剧情幕
+                </GlassCapsule>
+              ) : (
+                <GlassCapsule size="sm" onClick={() => setTocOpen(true)}>
+                  <List className="w-3.5 h-3.5" /> 目录
+                </GlassCapsule>
+              )
+            ) : null}
+
+            {canGenerateStory ? (
+              <GlassCapsule size="sm" active={confirmRegen} onClick={handleRegenClick} disabled={isFetching}>
+                <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} />
+                {confirmRegen ? '再点确认重写' : '重写'}
               </GlassCapsule>
-              {styleMenuOpen ? (
-                <div className="absolute right-0 mt-2 w-72 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1">
-                  {STORY_STYLE_OPTIONS.map((opt) => {
-                    const active = opt.id === style;
-                    const cached = cachedStyles.includes(opt.id);
-                    return (
+            ) : null}
+
+            {pages.length > 0 ? (
+              <div ref={exportMenuRef} className="relative">
+                <GlassCapsule size="sm" active={exportMenuOpen} onClick={() => setExportMenuOpen((v) => !v)}>
+                  <Download className="w-3.5 h-3.5" /> 导出
+                </GlassCapsule>
+                {exportMenuOpen ? (
+                  <div className="absolute right-0 mt-2 w-44 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-1.5 shadow-2xl z-50 space-y-1">
+                    {([
+                      { fmt: 'html', label: 'HTML 精排网页' },
+                      { fmt: 'md', label: 'Markdown (.md)' },
+                      { fmt: 'txt', label: '纯文本 (.txt)' },
+                    ] as const).map((o) => (
                       <button
-                        key={opt.id}
+                        key={o.fmt}
                         type="button"
-                        onClick={() => pickStyle(opt.id)}
-                        className={[
-                          'w-full px-3 py-2.5 rounded-xl text-left transition-colors cursor-pointer flex items-start justify-between gap-2',
-                          active ? 'bg-[rgba(var(--accent-rgb),0.22)] border border-[rgba(var(--ink-rgb),0.45)]' : 'hover:bg-white/[0.06]',
-                        ].join(' ')}
+                        onClick={() => void handleExport(o.fmt)}
+                        className="w-full px-3 py-2 rounded-xl text-left text-xs text-white/90 hover:bg-white/[0.08] cursor-pointer"
                       >
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-white flex items-center gap-1.5">
-                            {opt.label}
-                            {cached ? <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" title="已缓存" /> : null}
-                          </div>
-                          <div className="text-[10px] text-[var(--text-dim)] mt-0.5">{opt.desc}</div>
-                        </div>
+                        {o.label}
                       </button>
-                    );
-                  })}
-                </div>
-              ) : null}
-            </div>
-
-            {!isBookMode ? (
-              <GlassCapsule size="sm" active={plotOnly} onClick={() => setPlotOnly((v) => !v)}>
-                只看剧情幕
-              </GlassCapsule>
-            ) : (
-              <GlassCapsule size="sm" onClick={() => setTocOpen(true)}>
-                <List className="w-3.5 h-3.5" /> 目录
-              </GlassCapsule>
-            )}
-
-            <GlassCapsule size="sm" active={confirmRegen} onClick={handleRegenClick} disabled={isFetching}>
-              <RefreshCw className={`w-3.5 h-3.5 ${isFetching ? 'animate-spin' : ''}`} />
-              {confirmRegen ? '再点确认重写' : '重写'}
-            </GlassCapsule>
-
-            <div ref={exportMenuRef} className="relative">
-              <GlassCapsule size="sm" active={exportMenuOpen} onClick={() => setExportMenuOpen((v) => !v)}>
-                <Download className="w-3.5 h-3.5" /> 导出
-              </GlassCapsule>
-              {exportMenuOpen ? (
-                <div className="absolute right-0 mt-2 w-44 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-1.5 shadow-2xl z-50 space-y-1">
-                  {([
-                    { fmt: 'html', label: 'HTML 精排网页' },
-                    { fmt: 'md', label: 'Markdown (.md)' },
-                    { fmt: 'txt', label: '纯文本 (.txt)' },
-                  ] as const).map((o) => (
-                    <button
-                      key={o.fmt}
-                      type="button"
-                      onClick={() => void handleExport(o.fmt)}
-                      className="w-full px-3 py-2 rounded-xl text-left text-xs text-white/90 hover:bg-white/[0.08] cursor-pointer"
-                    >
-                      {o.label}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-            </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </div>
       </header>
@@ -488,13 +547,24 @@ export const StoryModePage: React.FC = () => {
       {story && (story.novelized === false || story.warning) && (
         <div className="relative z-10 max-w-3xl mx-auto px-5 pt-5">
           <aside role="alert" className="rounded-2xl border border-amber-400/30 bg-amber-400/10 text-amber-200 p-4 space-y-3 text-sm">
-            <p>{story.warning || '本次未能生成视觉小说，当前显示原始章节。可切换模型后重新生成。'}</p>
-            <div className="flex flex-wrap gap-2">
-              <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=ai')}>切换视觉小说模型</GlassCapsule>
-              <GlassCapsule size="sm" active={confirmRegen} disabled={isFetching} onClick={handleRegenClick}>
-                {regenerate.isPending ? '生成中…' : confirmRegen ? '再点确认重写' : '重新生成'}
-              </GlassCapsule>
-            </div>
+            <p>
+              {story.warning ||
+                (canGenerateStory
+                  ? '本次未能生成视觉小说，当前显示原始章节。可切换模型后重新生成。'
+                  : '当前显示已保存的章节内容。')}
+            </p>
+            {(expCap.can_configure || canGenerateStory) ? (
+              <div className="flex flex-wrap gap-2">
+                {expCap.can_configure ? (
+                  <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=ai')}>切换视觉小说模型</GlassCapsule>
+                ) : null}
+                {canGenerateStory ? (
+                  <GlassCapsule size="sm" active={confirmRegen} disabled={isFetching} onClick={handleRegenClick}>
+                    {regenerate.isPending ? '生成中…' : confirmRegen ? '再点确认重写' : '重新生成'}
+                  </GlassCapsule>
+                ) : null}
+              </div>
+            ) : null}
           </aside>
         </div>
       )}
@@ -502,14 +572,55 @@ export const StoryModePage: React.FC = () => {
         <div className="relative z-10 max-w-3xl mx-auto px-5 pt-4 text-xs text-white/65">约 {totalWords} 字 {cacheBadge}</div>
       )}
       {/* 正文内容 */}
-      {isLoading ? (
+      {metaId > 0 && !capReady ? (
+        <div className="relative z-10 max-w-3xl mx-auto px-5 pt-10 space-y-6">
+          <SkeletonBlock className="h-64 rounded-3xl" />
+          <SkeletonBlock className="h-44 rounded-3xl" />
+        </div>
+      ) : capReady && !canFetchStory ? (
+        <div className="relative z-10 max-w-xl mx-auto px-5 pt-16">
+          <EmptyGlassState
+            title="暂无可阅读的视觉小说"
+            desc={
+              expCap.can_configure
+                ? '当前影片尚未缓存视觉小说，且暂未启用视觉小说生成。可返回原影片继续观看，或前往 AI 设置配置模型。'
+                : '当前影片暂无已生成的视觉小说，可返回原影片继续观看。'
+            }
+            action={
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {metaId > 0 ? (
+                  <>
+                    <PrimaryCta size="sm" onClick={() => navigate(`/item/${metaId}`)}>
+                      返回影片详情
+                    </PrimaryCta>
+                    <GlassCapsule size="sm" onClick={() => navigate(`/play/${metaId}`)}>
+                      <Play className="w-3.5 h-3.5 fill-current" /> 播放原片
+                    </GlassCapsule>
+                  </>
+                ) : (
+                  <PrimaryCta size="sm" onClick={() => navigate(-1)}>
+                    返回上一页
+                  </PrimaryCta>
+                )}
+                {expCap.can_configure ? (
+                  <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=ai')}>
+                    前往 AI 设置
+                  </GlassCapsule>
+                ) : null}
+              </div>
+            }
+          />
+        </div>
+      ) : isLoading ? (
         <div className="relative z-10 max-w-3xl mx-auto px-5 pt-10 space-y-6">
           <div className="rounded-2xl border border-white/10 bg-white/[0.04] px-5 py-4 text-xs text-white/75 flex items-center gap-3">
             <RefreshCw className="w-4 h-4 text-[var(--ink)] animate-spin shrink-0" />
             <span>
-              {isBookMode
-                ? '正在策划并撰写完整插画小说… 先构建人物与伏笔蓝图，再分段精写，完成后永久缓存秒开'
-                : '正在加载视觉轻小说章节…'}
+              {!canGenerateStory
+                ? '正在加载已缓存的视觉小说…'
+                : isBookMode
+                  ? '正在策划并撰写完整插画小说… 先构建人物与伏笔蓝图，再分段精写，完成后永久缓存秒开'
+                  : '正在加载视觉轻小说章节…'}
             </span>
           </div>
           <SkeletonBlock className="h-64 rounded-3xl" />
@@ -517,7 +628,26 @@ export const StoryModePage: React.FC = () => {
         </div>
       ) : pages.length === 0 ? (
         <div className="relative z-10 max-w-xl mx-auto px-5 pt-16">
-          <EmptyGlassState title="暂无可用的视觉小说章节" desc="请先在影片详情页完成剧情章节拆解" />
+          <EmptyGlassState
+            title="暂无可用的视觉小说章节"
+            desc={
+              canGenerateStory
+                ? '请先在影片详情页完成剧情章节拆解'
+                : '当前影片暂无可阅读的视觉小说，可返回原影片继续观看。'
+            }
+            action={
+              metaId > 0 ? (
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <PrimaryCta size="sm" onClick={() => navigate(`/item/${metaId}`)}>
+                    返回影片详情
+                  </PrimaryCta>
+                  <GlassCapsule size="sm" onClick={() => navigate(`/play/${metaId}`)}>
+                    <Play className="w-3.5 h-3.5 fill-current" /> 播放原片
+                  </GlassCapsule>
+                </div>
+              ) : undefined
+            }
+          />
         </div>
       ) : isBookMode ? (
         /* === 模式 A：「完整小说」沉浸式连载插画阅读器（1:1 对齐 StoryModePage.ets isBookMode） === */
@@ -671,22 +801,22 @@ export const StoryModePage: React.FC = () => {
           const frames = pageFrames(activePage);
           const quote = cleanQuote(activePage.quote);
           const narrationCls =
-            style === 'erotica'
+            effectiveStyle === 'erotica'
               ? 'text-[#FFEDF2] tracking-[0.02em]'
-              : style === 'diary_male'
+              : effectiveStyle === 'diary_male'
                 ? 'text-[#EAF2FF] italic tracking-[0.025em]'
                 : isFirstPerson
                   ? 'text-[#F7ECE6] italic tracking-[0.025em]'
                   : 'text-[#F2FFFFFF]';
           const quoteBarColor =
-            style === 'erotica'
+            effectiveStyle === 'erotica'
               ? '#FF5E99'
-              : style === 'diary_male'
+              : effectiveStyle === 'diary_male'
                 ? '#8EC5FF'
                 : isFirstPerson
                   ? '#F3B89A'
                   : 'var(--accent)';
-          const boxBg = style === 'noir' ? '#09090D' : '#101018';
+          const boxBg = effectiveStyle === 'noir' ? '#09090D' : '#101018';
 
           return (
             <div className="relative z-10 max-w-4xl mx-auto px-5 pt-6 space-y-5">
@@ -739,7 +869,7 @@ export const StoryModePage: React.FC = () => {
                 </div>
 
                 {/* 段 1：按文风差异化排版的叙事段落 */}
-                {style === 'noir' ? (
+                {effectiveStyle === 'noir' ? (
                   <div className="space-y-2">
                     {narrationLines(activePage.narration).map((ln, li) => (
                       <p key={li} className="text-[15px] text-white/92 leading-7 tracking-[0.04em]">
@@ -762,7 +892,7 @@ export const StoryModePage: React.FC = () => {
                   <div
                     className="flex items-stretch gap-3 px-3.5 py-2.5 rounded-xl"
                     style={{
-                      backgroundColor: style === 'erotica' ? 'rgba(255,79,139,0.14)' : 'rgba(var(--accent-rgb),0.12)',
+                      backgroundColor: effectiveStyle === 'erotica' ? 'rgba(255,79,139,0.14)' : 'rgba(var(--accent-rgb),0.12)',
                     }}
                   >
                     <div className="w-[3px] rounded-full shrink-0" style={{ backgroundColor: quoteBarColor }} />

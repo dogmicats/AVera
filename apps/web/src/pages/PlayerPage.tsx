@@ -36,6 +36,7 @@ import {
   shiftVttTimestamps,
 } from '@/adapters/player';
 import { fetchItemCatalogDetailV1 } from '@/api/averaV1';
+import { useExperienceCapabilities, useExperienceFocus } from '@/api/firstRun';
 import {
   applyClipAction,
   createAnnotation,
@@ -65,6 +66,7 @@ export const PlayerPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { pushToast, prefs, updatePrefs, setMiniPlayer, mpvInfo } = useApp();
+  const { data: expCap } = useExperienceCapabilities(metaId);
 
   const startSec = Number(searchParams.get('t') || 0);
   const fileKey = searchParams.get('key') || '';
@@ -74,6 +76,7 @@ export const PlayerPage: React.FC = () => {
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const [playing, setPlaying] = useState(false);
+  useExperienceFocus(metaId > 0 ? metaId : null, playing);
   const [currentTime, setCurrentTime] = useState(startSec);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(0.9);
@@ -550,14 +553,16 @@ export const PlayerPage: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <GlassCapsule
-              size="sm"
-              active={plotOnly}
-              onClick={() => setPlotOnly((v) => !v)}
-              title="自动跳过非剧情段落"
-            >
-              <Sparkles className="w-3.5 h-3.5" /> 只看剧情 {plotOnly ? '开' : '关'}
-            </GlassCapsule>
+            {chapters.length > 0 || expCap.plot_split ? (
+              <GlassCapsule
+                size="sm"
+                active={plotOnly}
+                onClick={() => setPlotOnly((v) => !v)}
+                title="自动跳过非剧情段落"
+              >
+                <Sparkles className="w-3.5 h-3.5" /> 只看剧情 {plotOnly ? '开' : '关'}
+              </GlassCapsule>
+            ) : null}
             <GlassCapsule size="sm" onClick={handleMinimizeToFloat} title="缩小为应用内悬浮小窗继续逛片库">
               <Minimize2 className="w-3.5 h-3.5" /> 迷你小窗
             </GlassCapsule>
@@ -1262,37 +1267,39 @@ export const PlayerPage: React.FC = () => {
           </div>
 
           {/* 2. AI 章节 */}
-          <div className="space-y-2 pt-3 border-t border-[var(--stroke)]">
-            <div className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
-              <Sparkles className="w-4 h-4" /> AI 剧情章节（{chapters.length} 幕）
+          {chapters.length > 0 || expCap.plot_split ? (
+            <div className="space-y-2 pt-3 border-t border-[var(--stroke)]">
+              <div className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4" /> AI 剧情章节（{chapters.length} 幕）
+              </div>
+              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                {chapters.map((ch) => {
+                  const isCur = activeChapter?.idx === ch.idx;
+                  return (
+                    <button
+                      key={ch.idx}
+                      type="button"
+                      onClick={() => seekTo(ch.start_ms / 1000)}
+                      className={[
+                        'w-full p-2.5 rounded-xl text-left transition-colors cursor-pointer space-y-1 border',
+                        isCur
+                          ? 'bg-[rgba(var(--accent-rgb),0.2)] border-[rgba(var(--ink-rgb),0.55)]'
+                          : 'bg-white/[0.04] border-transparent hover:bg-white/[0.08]',
+                      ].join(' ')}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className={ch.kind === 'plot' ? 'text-[var(--ink)] font-semibold' : 'text-[var(--gold)]'}>
+                          {ch.kind === 'plot' ? '剧情' : '高潮'}
+                        </span>
+                        <span className="text-[var(--text-dim)] tabular-nums">{formatMs(ch.start_ms)}</span>
+                      </div>
+                      <div className="text-xs font-medium text-white line-clamp-1">{ch.title}</div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
-              {chapters.map((ch) => {
-                const isCur = activeChapter?.idx === ch.idx;
-                return (
-                  <button
-                    key={ch.idx}
-                    type="button"
-                    onClick={() => seekTo(ch.start_ms / 1000)}
-                    className={[
-                      'w-full p-2.5 rounded-xl text-left transition-colors cursor-pointer space-y-1 border',
-                      isCur
-                        ? 'bg-[rgba(var(--accent-rgb),0.2)] border-[rgba(var(--ink-rgb),0.55)]'
-                        : 'bg-white/[0.04] border-transparent hover:bg-white/[0.08]',
-                    ].join(' ')}
-                  >
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className={ch.kind === 'plot' ? 'text-[var(--ink)] font-semibold' : 'text-[var(--gold)]'}>
-                        {ch.kind === 'plot' ? '剧情' : '高潮'}
-                      </span>
-                      <span className="text-[var(--text-dim)] tabular-nums">{formatMs(ch.start_ms)}</span>
-                    </div>
-                    <div className="text-xs font-medium text-white line-clamp-1">{ch.title}</div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          ) : null}
 
           {/* 3. 时间点弹幕笔记 */}
           <div className="space-y-2 pt-3 border-t border-[var(--stroke)]">

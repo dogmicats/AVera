@@ -618,6 +618,26 @@ def build_compat_router() -> APIRouter:
             )
         except BadFilterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        # Before artwork arrives, let the person who added these folders
+        # distinguish local files. Never return a mount path or remote URL.
+        if principal.role == "admin":
+            bare = {c["id"]: c for c in res["items"] if not (c.get("poster") or c.get("fanart"))
+                    or not (c.get("actors") or c.get("studio"))}
+            if bare:
+                ph = ",".join("?" for _ in bare)
+                with ctx.db.catalog_db() as conn:
+                    for source in conn.execute(
+                        f"SELECT s.item_id, s.rel_path, s.file_size, s.duration_sec, l.name "
+                        "FROM catalog_sources s JOIN libraries l ON l.library_key=s.library_key "
+                        f"WHERE s.item_id IN ({ph}) AND s.provider='local' AND s.is_online=1 "
+                        "AND s.is_strm=0 AND s.rel_path!='' ORDER BY s.id", tuple(bare),
+                    ):
+                        parts = source["rel_path"].split("/")
+                        bare[source["item_id"]].setdefault("local_hint", {
+                            "filename": parts[-1],
+                            "folder": parts[-2] if len(parts) > 1 else source["name"].replace(chr(92), "/").split("/")[-1],
+                            "size": source["file_size"], "seconds": source["duration_sec"],
+                        })
         if folded and res["items"]:
             keys = [card["canonical_key"] for card in res["items"]]
             with ctx.db.user_db() as uconn:
@@ -770,9 +790,8 @@ def build_compat_router() -> APIRouter:
             else:
                 data["has_chapters"] = False
                 data["chapter_count"] = 0
-            data["has_story"] = bool(
-                uconn.execute("SELECT 1 FROM story_scripts WHERE canonical_key = ? LIMIT 1", (ck,)).fetchone()
-            )
+            from server.ai.subtitles import novel_styles_by_key
+            data["has_story"] = ck in novel_styles_by_key(uconn, [ck])
         ov = ctx.query_builder.load_overrides_map([ck], user_id=principal.user_id).get(ck)
         ctx.query_builder.apply_overrides_to_card(data, ov)
         return data

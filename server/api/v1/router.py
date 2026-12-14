@@ -12,7 +12,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -29,6 +29,7 @@ from server.media.streaming import direct_play_response, web_remux_response
 from server.media.thumbs import THUMB_ASSET_VERSION
 from server.providers.base import canonical_source_path, compute_marks, source_filename
 from server.rbac import (
+    assert_can_use_ai,
     assert_can_cast,
     assert_can_download,
     assert_can_edit_meta,
@@ -259,10 +260,19 @@ class PathMappingPayload(BaseModel):
     priority: int = 100
 
 
+class BrowseFocusPayload(BaseModel):
+    view_id: str = Field(min_length=1, max_length=80)
+    visible_ids: list[int] = Field(default_factory=list, max_length=48)
+    nearby_ids: list[int] = Field(default_factory=list, max_length=24)
+    playing: bool = False
+    active_id: int | None = None
+
+
 class LibraryCreatePayload(BaseModel):
     library_key: str
     name: str
     provider: str  # local | strm | emby | jellyfin | legacy_amane
+    initial_scan: bool = False
     root_path: str = ""
     read_only: bool = True
     writeback_enabled: bool = False
@@ -847,6 +857,62 @@ def build_v1_router() -> APIRouter:
 
     # --- Libraries & Three Media Providers ---
 
+    @router.get("/experience/capabilities")
+    def experience_capabilities(
+        item_id: int | None = Query(default=None, gt=0),
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        cached = []
+        if item_id:
+            assert_item_allowed(ctx, principal, item_id=item_id)
+            with ctx.db.catalog_db() as conn:
+                item = conn.execute("SELECT canonical_key FROM catalog_items WHERE id=?", (item_id,)).fetchone()
+            if item:
+                cached = ctx.subtitles.readable_novel_styles(item["canonical_key"])
+        try:
+            assert_can_use_ai(ctx, principal)
+            permitted = True
+        except HTTPException:
+            permitted = False
+        tasks = ctx.llm.available_tasks()
+        return {
+            **{task: bool(ready and permitted) for task, ready in tasks.items()},
+            "cached_story_styles": cached, "can_configure": principal.role == "admin",
+        }
+
+    @router.post("/experience/focus")
+    def update_browse_focus(
+        payload: BrowseFocusPayload,
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, bool]:
+        # Selection only reorders existing work. Never enqueue a task from a client hint.
+        ids = set(payload.visible_ids).union(payload.nearby_ids)
+        if payload.active_id:
+            ids.add(payload.active_id)
+        keys = {}
+        if ids:
+            allowed = resolve_allowed_library_keys(ctx, principal)
+            ph = ",".join("?" for _ in ids)
+            with ctx.db.catalog_db() as conn:
+                rows = conn.execute(
+                    f"SELECT i.id,i.canonical_key,s.library_key FROM catalog_items i "
+                    f"JOIN catalog_sources s ON s.item_id=i.id WHERE i.id IN ({ph}) AND s.is_online=1",
+                    tuple(ids),
+                ).fetchall()
+            for row in rows:
+                if allowed is None or row["library_key"] in allowed:
+                    if principal.auth_mode == "cast":
+                        assert_item_allowed(ctx, principal, item_id=row["id"])
+                    keys[row["id"]] = row["canonical_key"]
+        ctx.ingest_pipeline.update_focus(
+            principal.user_id, payload.view_id, keys.get(payload.active_id, ""),
+            [keys[i] for i in payload.visible_ids if i in keys],
+            nearby=[keys[i] for i in payload.nearby_ids if i in keys], playing=payload.playing,
+        )
+        return {"ok": True}
+
     @router.get("/libraries")
     def list_libraries(
         role: str = Query(default="all", description="all | media | resource"),
@@ -895,6 +961,8 @@ def build_v1_router() -> APIRouter:
                     else (provider == "strm" or looks_like_cloud_mount(d["name"], d["root_path"]))
                 )
             )
+            if principal.role == "admin" and provider == "local" and not d["is_cloud_mount"]:
+                d.update(ctx.ingest_pipeline.local_scan_status(d["library_key"]))
             out.append(d)
         return {"items": out}
 
@@ -1066,6 +1134,7 @@ def build_v1_router() -> APIRouter:
     @router.post("/libraries")
     def register_library(
         payload: LibraryCreatePayload,
+        background_tasks: BackgroundTasks,
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
@@ -1094,6 +1163,11 @@ def build_v1_router() -> APIRouter:
                 payload.provider == "strm" or looks_like_cloud_mount(payload.name, root_path_val)
             )
         with ctx.db.catalog_db() as conn:
+            first_local = (
+                payload.initial_scan and payload.provider == "local" and bool(payload.root_path.strip())
+                and not cfg_data["is_cloud_mount"]
+                and not conn.execute("SELECT 1 FROM libraries WHERE library_key=?", (payload.library_key,)).fetchone()
+            )
             conn.execute(
                 "INSERT INTO libraries(library_key, name, provider, root_path, read_only, writeback_enabled, config_json, created_at, updated_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?) "
@@ -1112,7 +1186,13 @@ def build_v1_router() -> APIRouter:
                     now,
                 ),
             )
-        return {"ok": True, "library_key": payload.library_key, "is_cloud_mount": bool(cfg_data["is_cloud_mount"])}
+        result = {"ok": True, "library_key": payload.library_key, "is_cloud_mount": bool(cfg_data["is_cloud_mount"])}
+        if payload.initial_scan:
+            started = first_local and ctx.ingest_pipeline.queue_initial_scan(payload.library_key, cfg_data)
+            if started:
+                background_tasks.add_task(ctx.ingest_pipeline.scan_new_library, payload.library_key, root_path_val)
+            result["initial_scan_started"] = started
+        return result
 
     @router.post("/libraries/emby/preview-views")
     def preview_emby_views(
@@ -1271,20 +1351,28 @@ def build_v1_router() -> APIRouter:
 
         if provider in ("local", "strm"):
             is_cloud = provider == "strm" or bool(cfg.get("is_cloud_mount", False))
-            prev_mtimes = ctx.ingest_pipeline._load_dir_mtimes(library_key) if is_cloud else None
-            res = ctx.local_provider.scan_library(
-                library_key,
-                lib["root_path"],
-                provider_name=provider,
-                limit=eff_limit,
-                prev_dir_mtimes=prev_mtimes if prev_mtimes else None,
-                is_cloud_mount=is_cloud,
-                default_content_type=str(cfg.get("default_content_type") or ""),
-            )
-            if res.get("ok") and res.get("dir_mtimes"):
-                ctx.ingest_pipeline._save_dir_mtimes(library_key, res["dir_mtimes"])
-            enq = ctx.ingest_pipeline.enqueue_from_scan(res)
-            res["pipeline_enqueued"] = int(enq["enqueued"])
+            if not is_cloud and not ctx.ingest_pipeline.claim_local_scan(library_key):
+                raise HTTPException(status_code=409, detail="这个片库正在扫描中，可以先去片库查看已发现的影片。")
+            try:
+                prev_mtimes = ctx.ingest_pipeline._load_dir_mtimes(library_key) if is_cloud else None
+                res = ctx.local_provider.scan_library(
+                    library_key,
+                    lib["root_path"],
+                    provider_name=provider,
+                    limit=eff_limit,
+                    prev_dir_mtimes=prev_mtimes if prev_mtimes else None,
+                    is_cloud_mount=is_cloud,
+                    default_content_type=str(cfg.get("default_content_type") or ""),
+                )
+                if res.get("ok") and res.get("dir_mtimes"):
+                    ctx.ingest_pipeline._save_dir_mtimes(library_key, res["dir_mtimes"])
+                enq = ctx.ingest_pipeline.enqueue_from_scan(res)
+                res["pipeline_enqueued"] = int(enq["enqueued"])
+                if not is_cloud:
+                    ctx.ingest_pipeline.record_local_result(library_key, res)
+            finally:
+                if not is_cloud:
+                    ctx.ingest_pipeline.release_local_scan(library_key)
             try:
                 if res.get("new_canonical_keys") or res.get("healed_moved_files"):
                     ctx.smart_groups.recompute_all()

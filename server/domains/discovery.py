@@ -3716,13 +3716,8 @@ class DiscoveryDomainService:
                         tuple(chosen_cks),
                     )
                 }
-                story_cks = {
-                    str(r[0])
-                    for r in uconn.execute(
-                        f"SELECT DISTINCT canonical_key FROM story_scripts WHERE canonical_key IN ({ph})",
-                        tuple(chosen_cks),
-                    )
-                }
+                from server.ai.subtitles import novel_styles_by_key
+                story_cks = set(novel_styles_by_key(uconn, list(chosen_cks)))
         out_cards = []
         for r in chosen:
             card = self._row_to_simple_card(r, sign_fn=sign_fn)
