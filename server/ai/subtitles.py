@@ -3608,7 +3608,7 @@ class SubtitlePlotService:
         from server.media.scene_art import SCENE_VERSION
 
         sign = getattr(self, "image_url_fn", None)
-        return sign(f"/api/user/chapters/{iid}/thumb/1?t=0&scene=1&v={SCENE_VERSION}") if callable(sign) else ""
+        return sign(f"/api/v1/media/thumb/{iid}?tier=scene&v={SCENE_VERSION}") if callable(sign) else ""
 
     def _plot_art_for_page(self, page: list[dict[str, Any]]) -> dict[str, list[str]]:
         # Read chapters once for this page only. Keep signed URLs out of the shared summary cache.

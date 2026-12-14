@@ -271,3 +271,28 @@ def test_two_unidentified_cuts_offer_the_quote_without_broken_image_requests(api
     for url in tag["covers"]:
         res = client.get(url)
         assert res.is_success and Image.open(BytesIO(res.content)).size == (640, 360)
+
+
+def test_untimed_chapter_keeps_the_work_thumbnail_route_without_substituting_its_poster(api, tmp_path):
+    client, ctx = api
+    iid, _ = seed(ctx, tmp_path)
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE media_chapters SET chapters_json=json_remove(chapters_json,"
+                     "'$[1].thumb_ms','$[1].quote_ms','$[1].start_ms')")
+    good = ctx.settings.assets_dir / "stills/good.png"
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE catalog_items SET extrafanart_json='[]',fanart_path=? WHERE id=?", (str(good), iid))
+    tag, = client.get("/api/user/plot-tags").json()["items"]
+    assert tag["cover"].startswith(f"/api/v1/media/thumb/{iid}?tier=scene&")
+    assert tag["covers"] == [tag["cover"]]
+    bare = TestClient(client.app)
+    try:
+        shot = bare.get(tag["cover"])
+        assert shot.status_code == 200 and shot.content == good.read_bytes()
+        good.unlink()
+        # The regular cover is still valid. A late scene request may not reuse it.
+        assert bare.get(tag["cover"]).status_code == 404
+        cover = client.get(f"/api/v1/media/thumb/{iid}?tier=fanart")
+        assert cover.is_success and Image.open(BytesIO(cover.content)).height > 300
+    finally:
+        bare.close()

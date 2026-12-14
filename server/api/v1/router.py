@@ -2223,6 +2223,15 @@ def build_v1_router() -> APIRouter:
         principal = _authorize_media(request, resource_path, exp, sig, ctx)
         if principal is not None:
             assert_item_allowed(ctx, principal, item_id=item_id)
+        if tier == "scene":
+            # A legacy chapter may have no timestamp. The regular fanart tier
+            # intentionally falls back to posters, which do not depict a scene.
+            from server.media.scene_art import scene_image
+
+            hit = scene_image(ctx, item_id, 1, 0)
+            if not hit:
+                raise HTTPException(status_code=404, detail="此桥段暂时没有可用画面")
+            return FileResponse(hit[0], media_type=hit[1], headers={"Cache-Control": "private, max-age=86400"})
         with ctx.db.catalog_db() as cconn:
             row = cconn.execute("SELECT poster_path, fanart_path, content_type FROM catalog_items WHERE id = ?", (item_id,)).fetchone()
         if not row:
