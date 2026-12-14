@@ -1049,6 +1049,7 @@ export async function fetchCreatorSubscriptionsV1(): Promise<{ ok: boolean; crea
 }
 
 export interface CreatorDiscoverProfile {
+  canonical_key: string;
   canonical_name: string;
   display_name: string;
   kind: string;
@@ -1059,40 +1060,109 @@ export interface CreatorDiscoverProfile {
   style_tags: string[];
   bio: string;
   signature_works: string[];
+  recent_highlights?: string[];
   search_keywords: string[];
   owned_count: number;
   creator_id: number | null;
   avatar_url?: string;
+  preview_images?: string[];
+  visuals_ready?: boolean;
   subscribed?: boolean;
   match_score: number;
   match_reason: string;
-  source?: 'curated' | 'ai' | string;
+  source?: 'plugin' | 'curated' | 'ai' | string;
+  source_name?: string;
+  source_plugin?: string;
+  source_url?: string;
+  trend_score?: number;
+  trend_badge?: string;
+  last_seen_at?: string;
+}
+
+export interface CreatorDiscoverSourceOption {
+  key: string;
+  label: string;
+  count: number;
+  kind?: string;
 }
 
 export interface CreatorDiscoverResponse {
   ok: boolean;
   items: CreatorDiscoverProfile[];
   total: number;
+  has_more?: boolean;
   owned_total: number;
   unowned_total: number;
+  plugin_total?: number;
+  visuals_warming?: boolean;
   styles: string[];
   categories: Array<{ key: string; label: string }>;
+  sources?: CreatorDiscoverSourceOption[];
   user_taste_tags: string[];
 }
 
+export interface CreatorDiscoverSourcesInfo {
+  ok: boolean;
+  registered_plugins: Array<{ plugin_id: string; name?: string; description?: string }>;
+  active_sources: CreatorDiscoverSourceOption[];
+  last_refresh_at?: string;
+  total_entries: number;
+  visuals_cached_count: number;
+  visuals_warming?: boolean;
+}
+
 export async function fetchCreatorDiscoverV1(params?: {
+  scope?: 'unowned' | 'owned' | 'all';
   category?: string;
   style?: string;
+  source?: string;
   q?: string;
   only_unowned?: boolean;
+  limit?: number;
+  offset?: number;
 }): Promise<CreatorDiscoverResponse> {
   const sp = new URLSearchParams();
+  if (params?.scope) sp.set('scope', params.scope);
   if (params?.category && params.category !== 'all') sp.set('category', params.category);
   if (params?.style) sp.set('style', params.style);
+  if (params?.source && params.source !== 'all') sp.set('source', params.source);
   if (params?.q?.trim()) sp.set('q', params.q.trim());
   if (params?.only_unowned) sp.set('only_unowned', 'true');
+  if (params?.limit) sp.set('limit', String(params.limit));
+  if (params?.offset) sp.set('offset', String(params.offset));
   const qs = sp.toString();
   return transport.request(`/api/v1/creators/discover${qs ? `?${qs}` : ''}`);
+}
+
+export async function fetchCreatorDiscoverSourcesV1(): Promise<CreatorDiscoverSourcesInfo> {
+  return transport.request('/api/v1/creators/discover/sources');
+}
+
+export async function refreshCreatorDiscoverV1(payload?: {
+  warm_visuals?: boolean;
+  visual_limit?: number;
+}): Promise<{
+  ok: boolean;
+  plugins_run: number;
+  ingested: number;
+  visuals_queued: number;
+  source_reports?: Array<{ plugin_id: string; ok: boolean; count?: number; error?: string }>;
+}> {
+  return transport.request('/api/v1/creators/discover/refresh', {
+    method: 'POST',
+    body: JSON.stringify(payload || { warm_visuals: true, visual_limit: 16 }),
+    timeoutMs: 90_000,
+  });
+}
+
+export async function dismissDiscoveredCreatorV1(
+  canonicalKey: string,
+  dismissed = true,
+): Promise<{ ok: boolean; canonical_key: string; dismissed: boolean }> {
+  return transport.request(`/api/v1/creators/discover/${encodeURIComponent(canonicalKey)}/dismiss`, {
+    method: 'POST',
+    body: JSON.stringify({ dismissed }),
+  });
 }
 
 export async function aiExpandCreatorDiscoverV1(payload: {

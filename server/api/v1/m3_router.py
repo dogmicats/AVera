@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -14,9 +14,10 @@ from pydantic import BaseModel, Field
 from server.api.v1.m2_router import LLMConfigPayload, LLM_PRESETS, update_llm_config
 from server.api.v1.router import get_ctx, require_admin, require_admin_or_curate, require_user
 from server.db.connection import utc_now_iso
+from server.domains.creator_visuals import ASSET_PREFIX, is_asset_url
 from server.domains.creators import (
-    ai_expand_popular_creators, creator_subscription_ids, discover_popular_creators,
-    discovered_profile, ensure_discovered_creator_in_catalog,
+    creator_subscription_ids, discover_popular_creators, discovered_profile, ensure_discovered_creator_in_catalog,
+    get_creator_discover_sources, ingest_creator_trends, set_discovered_creator_dismissed,
 )
 from server.auth import AuthPrincipal
 from server.context import AppContext
@@ -149,10 +150,20 @@ class CreatorSubscribePayload(BaseModel):
     subscribed: bool | None = None
 
 
-class DiscoverExpandPayload(BaseModel):
-    style: str = Field(default="", max_length=80)
-    reference_name: str = Field(default="", max_length=80)
-    limit: int = Field(default=8, ge=1, le=12)
+class DiscoverIngestPayload(BaseModel):
+    source_name: str = ""
+    source_plugin: str = ""
+    distill_with_llm: bool = False
+    items: list[dict[str, Any]]
+
+
+class DiscoverRefreshPayload(BaseModel):
+    warm_visuals: bool = True
+    visual_limit: int = Field(default=16, ge=0)
+
+
+class DiscoverDismissPayload(BaseModel):
+    dismissed: bool = True
 
 
 class DiscoverSniffPayload(CreatorSniffPayload):
@@ -1287,23 +1298,73 @@ def build_m3_router() -> APIRouter:
     @router.get("/creators/discover")
     def discover_creators(
         category: str = "", style: str = "", q: str = "", only_unowned: bool = False,
+        scope: Literal["all", "owned", "unowned"] = "all", source: str = "",
+        limit: int = Query(default=48, ge=1), offset: int = Query(default=0, ge=0),
         principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         result = discover_popular_creators(
             ctx.db, user_id=principal.user_id, category=category, style=style, q=q, only_unowned=only_unowned,
+            scope=scope, source=source, limit=limit, offset=offset, visuals=ctx.creator_visuals,
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
         )
+
+        def public(ref: str) -> str:
+            return ref if is_asset_url(ref) else ctx.public_image_url(ref)
+
         for item in result["items"]:
-            item["avatar_url"] = ctx.public_image_url(item["avatar_url"])
+            item["avatar_url"] = public(item["avatar_url"])
+            item["preview_images"] = [public(u) for u in item["preview_images"]]
+        return result
+
+    @router.get("/creators/discover/asset/{filename}")
+    def creator_discovery_asset(filename: str, ctx: AppContext = Depends(get_ctx)) -> FileResponse:
+        path = ctx.creator_visuals.cached_path(ASSET_PREFIX + filename)
+        if not path:
+            raise HTTPException(status_code=404, detail="预览图不存在，请重新同步榜单")
+        return FileResponse(path, media_type="image/webp", headers={"Cache-Control": "public, max-age=86400"})
+
+    @router.get("/creators/discover/sources")
+    def creator_discovery_sources(
+        principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return get_creator_discover_sources(ctx.db, ctx.plugins, ctx.creator_visuals)
+
+    @router.post("/creators/discover/refresh")
+    def refresh_discovered_creators(
+        payload: DiscoverRefreshPayload = DiscoverRefreshPayload(),
+        principal: AuthPrincipal = Depends(require_admin_or_curate), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.caretaker.refresh_creator_trends(
+            visual_limit=min(16, payload.visual_limit) if payload.warm_visuals else 0,
+        )
+
+    @router.post("/creators/discover/ingest")
+    def ingest_discovered_creators(
+        payload: DiscoverIngestPayload,
+        principal: AuthPrincipal = Depends(require_admin_or_curate), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        if payload.distill_with_llm:
+            assert_can_use_ai(ctx, principal)
+        try:
+            return ingest_creator_trends(ctx.db, **payload.model_dump(), llm=ctx.llm,
+                                         visuals=ctx.creator_visuals, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/creators/discover/{canonical_key}/dismiss")
+    def dismiss_discovered_creator(
+        canonical_key: str, payload: DiscoverDismissPayload = DiscoverDismissPayload(),
+        principal: AuthPrincipal = Depends(require_admin_or_curate), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        result = set_discovered_creator_dismissed(ctx.db, canonical_key, payload.dismissed)
+        if not result["ok"]:
+            raise HTTPException(status_code=404, detail=result["detail"])
         return result
 
     @router.post("/creators/discover/ai-expand")
-    def expand_creators(
-        payload: DiscoverExpandPayload,
-        principal: AuthPrincipal = Depends(require_admin_or_curate), ctx: AppContext = Depends(get_ctx),
-    ) -> dict[str, Any]:
-        assert_can_use_ai(ctx, principal)
-        return ai_expand_popular_creators(ctx.db, ctx.llm, user_id=principal.user_id, **payload.model_dump())
+    def expand_creators(principal: AuthPrincipal = Depends(require_admin_or_curate)) -> dict[str, Any]:
+        return {"ok": False, "added": 0, "items": [],
+                "detail": "已升级为外部实时热榜插件机制，请在「管理 → 插件」接入热榜源或点击「同步榜单」自动更新"}
 
     @router.post("/creators/discover/sniff")
     def sniff_discovered_creator(

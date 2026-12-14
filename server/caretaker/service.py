@@ -1,9 +1,10 @@
-"""Library Caretaker: 7 Built-In Autonomous Services, 4-State SLA Watchdog, Digest Card & External Heartbeat."""
+"""Library Caretaker: Built-In Autonomous Services, 4-State SLA Watchdog, Digest Card & External Heartbeat."""
 
 from __future__ import annotations
 
 import datetime as dt
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,14 @@ BUILTIN_CARETAKER_JOBS: list[dict[str, Any]] = [
         "sla_minutes": 1440,
         "fix_hint": "检查本地封面文件可读性，按需手动触发一次预热。",
         "default_enabled": True,
+    },
+    {
+        "job_id": "creator_trends_refresh",
+        "name": "创作者热榜同步",
+        "description": "每十二小时同步已启用的外部榜单，后台补齐创作者预览图。",
+        "schedule_mode": "immediate",
+        "sla_minutes": 720,
+        "fix_hint": "在「管理 → 插件」检查热榜来源和网络设置，然后重新同步。",
     },
     {
         "job_id": "file_organizer",
@@ -136,6 +145,7 @@ class CaretakerService:
         self.pool = pool
         self.ingest_pipeline = ingest_pipeline
         self.plugin_manager = plugin_manager
+        self.creator_visuals = None
         self._seed_jobs()
 
     def register_plugin_job(
@@ -382,6 +392,22 @@ class CaretakerService:
             return int((json.loads(row["stats_json"] or "{}")).get("cursor_id") or 0)
         except Exception:
             return 0
+
+    def refresh_creator_trends(self, *, visual_limit: int = 12) -> dict[str, Any]:
+        visuals = self.creator_visuals
+        with visuals.batch_warmup() if visuals else nullcontext([]) as keys:
+            result = self.plugin_manager.run_creator_trend_providers() if self.plugin_manager else {
+                "ok": True, "plugins_run": 0, "ingested": 0, "source_reports": [],
+            }
+        queued = 0
+        if visuals and visual_limit > 0:
+            with self.db.user_db() as conn:
+                keys.extend(r[0] for r in conn.execute(
+                    "SELECT canonical_key FROM creator_discover_entries WHERE dismissed=0 "
+                    "ORDER BY visuals_updated_at,trend_score DESC,canonical_key"
+                ))
+            queued = visuals.schedule_warmup(keys, limit=visual_limit)
+        return {**result, "visuals_queued": queued}
 
     def run_job(self, job_id: str) -> dict[str, Any]:
         started = utc_now_iso()
@@ -824,6 +850,26 @@ class CaretakerService:
                     summary = f"已干跑预检 {len(enabled_libs)} 个已授权库：待规范整理 {ready_total} 部，冲突跳过 {conflicts_total} 部（需人工确认后执行）"
                     stats = {"enabled_libraries": len(enabled_libs), "ready_files": ready_total, "conflicts": conflicts_total}
 
+        elif job_id == "creator_trends_refresh":
+            stats = self.refresh_creator_trends()
+            affected = stats["ingested"]
+            details = stats["source_reports"]
+            summary = f"同步 {stats['plugins_run']} 个热榜来源，更新 {affected} 位创作者，后台补图 {stats['visuals_queued']} 位"
+            if not stats["ok"]:
+                failed = [r["plugin_id"] for r in details if not r["ok"]]
+                summary += f"。{len(failed)} 个来源失败，请检查插件配置后重试"
+                with self.db.user_db() as conn:
+                    conn.execute(
+                        "UPDATE caretaker_jobs SET state='degraded',consecutive_failures=consecutive_failures+1,"
+                        "last_run_at=?,last_summary=?,last_error=?,stats_json=?,updated_at=? WHERE job_id=?",
+                        (started, summary, ", ".join(failed), json.dumps(stats), utc_now_iso(), job_id),
+                    )
+                    conn.execute(
+                        "INSERT INTO caretaker_runs(job_id,status,summary,affected_n,details_json,started_at,finished_at) "
+                        "VALUES(?,'failed',?,?,?,?,?)", (job_id, summary, affected, json.dumps(details), started, utc_now_iso()),
+                    )
+                return {"ok": False, "job_id": job_id, "summary": summary, "stats": stats, "details": details}
+
         elif self.plugin_manager is not None and self.plugin_manager.has_schedule(job_id):
             try:
                 pres = self.plugin_manager.run_schedule(job_id)
@@ -1121,7 +1167,7 @@ class CaretakerService:
         for jid in due_ids:
             try:
                 res = self.run_job(jid)
-                executed.append({"job_id": jid, "ok": True, "summary": res.get("summary", "")})
+                executed.append({"job_id": jid, "ok": res.get("ok", True), "summary": res.get("summary", "")})
             except Exception as exc:
                 executed.append({"job_id": jid, "ok": False, "error": str(exc)})
         # Scheduled Actor Radar polling during night window (M3.5c #4)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import threading
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,8 @@ from server.domains.creator_enrichment import (
     CreatorPackManager,
     MetadataProvidersConfigService,
 )
-from server.domains.creators import CreatorHubService
+from server.domains.creator_visuals import CreatorVisualsService
+from server.domains.creators import CreatorHubService, ingest_creator_trends
 from server.domains.discovery import DiscoveryDomainService
 from server.domains.media_experience import MediaExperienceDomainService
 from server.domains.preferences_qr import PreferencesAndQRService
@@ -167,16 +169,22 @@ class AppContext:
         )
         self.sniffer = ResourceSnifferService(self.db, proxy_router=self.proxy_router)
         self.pool.sniffer = self.sniffer
+        self.creator_visuals = CreatorVisualsService(self.db, settings.assets_dir, proxy_router=self.proxy_router)
         self.plugins = PluginManager(
             self.db,
             settings.plugins_dir,
             examples_dir=REPO_ROOT / "plugins-examples",
+            extra_examples_dir=REPO_ROOT / "plugins" / "examples",
             pool=self.pool,
             caretaker=self.caretaker,
             proxy_router=self.proxy_router,
             sniffer=self.sniffer,
         )
+        self.plugins.creator_trends_ingestor = partial(
+            ingest_creator_trends, self.db, llm=self.llm, visuals=self.creator_visuals,
+        )
         self.caretaker.plugin_manager = self.plugins
+        self.caretaker.creator_visuals = self.creator_visuals
         self.quality.plugin_manager = self.plugins
         self.pool.event_emitter = self.plugins.emit_event
         self.caretaker.event_emitter = self.plugins.emit_event

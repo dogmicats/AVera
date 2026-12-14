@@ -1,11 +1,10 @@
 import React, { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
 import { formatBytes, formatTime } from '@/adapters/player';
 import { transport } from '@/adapters/transport';
 import { copyToClipboard } from '@/utils/clipboard';
-import { CreatorDiscoverView } from '@/components/media/CreatorDiscoverView';
 import {
   claimCreatorSuggestionV1,
   claimItemToCreatorV1,
@@ -72,27 +71,12 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   const selectedId = rawCreatorParam > 0 ? rawCreatorParam : null;
   const viewingUnassigned = searchParams.get('unassigned') === '1';
   const showDedup = searchParams.get('dedup') === '1';
-  const viewingDiscover = creatorKind === 'cn_selfie' && searchParams.get('sub') === 'discover';
-
-  const setViewingDiscover = (open: boolean) => {
-    const next = new URLSearchParams(searchParams);
-    if (open) {
-      next.set('sub', 'discover');
-      next.delete('creator');
-      next.delete('unassigned');
-      next.delete('dedup');
-    } else {
-      next.delete('sub');
-    }
-    setSearchParams(next);
-  };
 
   const setSelectedId = (id: number | null) => {
     const next = new URLSearchParams(searchParams);
     if (id !== null && id > 0) {
       next.set('creator', String(id));
       next.delete('unassigned');
-      next.delete('sub');
     } else {
       next.delete('creator');
     }
@@ -211,29 +195,6 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     void qc.invalidateQueries({ queryKey: ['v1-dedup-candidates'] });
     void qc.invalidateQueries({ queryKey: ['v1-unassigned-items'] });
   };
-
-  // Sub-view D: Popular Creator Discovery & Taste-Match Encyclopedia
-  if (viewingDiscover) {
-    return (
-      <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle">
-            <GlassCapsule size="sm" active={false} onClick={() => setViewingDiscover(false)}>
-              <UserRound className="w-3.5 h-3.5" /> 我的网黄库 ({totalCreators})
-            </GlassCapsule>
-            <GlassCapsule size="sm" active onClick={() => setViewingDiscover(true)}>
-              <Compass className="w-3.5 h-3.5 text-[var(--ink)]" /> 发现热门网黄
-            </GlassCapsule>
-          </div>
-        </div>
-        <CreatorDiscoverView
-          isAdmin={isAdmin}
-          externalSearch={searchQuery}
-          onOpenOwnedCreator={(cid) => setSelectedId(cid)}
-        />
-      </div>
-    );
-  }
 
   // Sub-view C: Standalone / unassigned clips drawer
   if (viewingUnassigned && creatorKind === 'cn_selfie') {
@@ -569,25 +530,14 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     );
   }
 
-  // Sub-view A: Creator avatar wall + optional inline dedup & suggestions
+  // Sub-view A: Creator avatar wall + optional inline dedup & suggestions (STRICTLY owned local library!)
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          {creatorKind === 'cn_selfie' ? (
-            <div className="inline-flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle">
-              <GlassCapsule size="sm" active onClick={() => setViewingDiscover(false)}>
-                <UserRound className="w-3.5 h-3.5" /> 我的网黄库 ({totalCreators})
-              </GlassCapsule>
-              <GlassCapsule size="sm" active={false} onClick={() => setViewingDiscover(true)}>
-                <Compass className="w-3.5 h-3.5 text-[var(--ink)]" /> 发现热门网黄
-              </GlassCapsule>
-            </div>
-          ) : (
-            <span className="text-[var(--text-dim)] tabular-nums">
-              共 {totalCreators} 位{creatorKind === 'western_performer' ? '欧美演员' : '网黄 / 创作者'}
-            </span>
-          )}
+          <span className="text-[var(--text-dim)] tabular-nums">
+            我已收录 {totalCreators} 位{creatorKind === 'western_performer' ? '欧美演员' : '网黄 / 创作者'}
+          </span>
           <div className="flex items-center gap-1">
             {(
               [
@@ -602,31 +552,44 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
             ))}
           </div>
         </div>
-        {isAdmin ? (
-          <div className="flex flex-wrap items-center gap-2">
-            {suggestions.length > 0 ? (
-              <GlassCapsule
-                size="sm"
-                active={showSuggestions}
-                onClick={() => setShowSuggestions((v) => !v)}
-              >
-                <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 待归集 ({suggestions.length})
-              </GlassCapsule>
-            ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          {creatorKind === 'cn_selfie' ? (
             <GlassCapsule
               size="sm"
-              active={showDedup}
-              onClick={() => setShowDedup((v) => !v)}
+              edgeLight
+              onClick={() => navigate('/discover?tab=creators')}
+              title="前往发现页浏览站外实时热榜与未收录推荐（与本地片库完全隔离）"
             >
-              <Layers className="w-3.5 h-3.5 text-[var(--gold)]" /> 视觉查重
-              {dedupTotal > 0 ? (
-                <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-[var(--accent)] text-[var(--on-accent)] tabular-nums">
-                  {dedupTotal}
-                </span>
-              ) : null}
+              <Compass className="w-3.5 h-3.5 text-[var(--ink)]" /> 去发现页逛站外热榜
+              <ArrowUpRight className="w-3.5 h-3.5 text-[var(--ink)]" />
             </GlassCapsule>
-          </div>
-        ) : null}
+          ) : null}
+          {isAdmin ? (
+            <>
+              {suggestions.length > 0 ? (
+                <GlassCapsule
+                  size="sm"
+                  active={showSuggestions}
+                  onClick={() => setShowSuggestions((v) => !v)}
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 待归集 ({suggestions.length})
+                </GlassCapsule>
+              ) : null}
+              <GlassCapsule
+                size="sm"
+                active={showDedup}
+                onClick={() => setShowDedup((v) => !v)}
+              >
+                <Layers className="w-3.5 h-3.5 text-[var(--gold)]" /> 视觉查重
+                {dedupTotal > 0 ? (
+                  <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-[var(--accent)] text-[var(--on-accent)] tabular-nums">
+                    {dedupTotal}
+                  </span>
+                ) : null}
+              </GlassCapsule>
+            </>
+          ) : null}
+        </div>
       </div>
 
       {/* Collapsible unclaimed creator suggestions */}

@@ -64,6 +64,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         finally:
             stop_evt.set()
             ctx.discovery.stop_gallery_prewarm()
+            await asyncio.to_thread(ctx.creator_visuals.close)
             await asyncio.to_thread(ctx.creator_enrichment.stop_background_sweep)
             ctx.lan_discovery.stop()
             ctx.ingest_pipeline.stop_worker()

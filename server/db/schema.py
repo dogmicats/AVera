@@ -1329,6 +1329,39 @@ CREATE TABLE IF NOT EXISTS cloud_dir_index (
 CREATE INDEX IF NOT EXISTS idx_cloud_rotation ON cloud_dir_index(library_key, last_checked_ts);
 """
 
+USER_SCHEMA_V9 = """
+CREATE TABLE IF NOT EXISTS creator_discover_entries (
+    canonical_key TEXT PRIMARY KEY,
+    canonical_name TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'cn_selfie',
+    platform TEXT NOT NULL DEFAULT '',
+    tier TEXT NOT NULL DEFAULT '口碑精选',
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    handles_json TEXT NOT NULL DEFAULT '[]',
+    style_tags_json TEXT NOT NULL DEFAULT '[]',
+    bio TEXT NOT NULL DEFAULT '',
+    signature_works_json TEXT NOT NULL DEFAULT '[]',
+    recent_highlights_json TEXT NOT NULL DEFAULT '[]',
+    search_keywords_json TEXT NOT NULL DEFAULT '[]',
+    source_kind TEXT NOT NULL DEFAULT 'curated',
+    source_plugin TEXT NOT NULL DEFAULT '',
+    source_name TEXT NOT NULL DEFAULT '站内精选',
+    source_url TEXT NOT NULL DEFAULT '',
+    trend_score REAL NOT NULL DEFAULT 50.0,
+    trend_badge TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    preview_images_json TEXT NOT NULL DEFAULT '[]',
+    visuals_updated_at TEXT NOT NULL DEFAULT '',
+    dismissed INTEGER NOT NULL DEFAULT 0,
+    first_seen_at TEXT NOT NULL DEFAULT '',
+    last_seen_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_creator_discover_active
+    ON creator_discover_entries(dismissed, source_kind, trend_score DESC);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1338,4 +1371,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (6, "Emby-grade multi-user profile, library scoping, capability switches & per-user LLM budget tracking", USER_SCHEMA_V6),
     (7, "5D Follow Radar subscriptions & 7-day AI Stage SSE remote canvas snapshots", USER_SCHEMA_V7),
     (8, "Actor links, radar providers and paced cloud directory index", USER_SCHEMA_V8),
+    (9, "Persistent curated and external creator discovery catalog", USER_SCHEMA_V9),
 ]

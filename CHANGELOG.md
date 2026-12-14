@@ -3,7 +3,19 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-14 13:55
+## [0.3.5-m3.5.1] - 2026-12-14 14:35
+
+> 影响前序版本：① **彻底取消热门网黄 60 条硬上限与大模型凭空编造拓展**：基于真机实测确认纯大模型冷推荐易编造虚假人物，现废除 `creator_discover_extra` 60 条上限与冷编造流程，升级为独立无上限 `user.db:creator_discover_entries` 表（支持完整分页、趋势热度、来源溯源与永久隐藏墓碑），旧 `/api/v1/creators/discover/ai-expand` 优雅降级返回提示不再编造名单（大模型仅在接入真实外部榜单/帖子时可选做结构化简介与风格提炼）；② **防本地片库与站外热榜混淆的物理与视觉双重隔离**：从「片库 → 国产自拍/网黄」撤除嵌入式站外发现页签（恢复 100% 纯本地拥有片库，仅保留右上角外跳入口「去发现页逛站外热榜 ↗」），将「热门网黄榜」独立落位至「发现」页且默认只显示「站外热榜 · 未收录」，并以紫/琥珀色「站外热榜」与绿色「库内已收 N 部」严格区分；③ **新增自动真人预览图与外部实时热榜插件生态**：新增 `CreatorVisualsService`（后台 2 线程自动拉取并经 YuNet 人脸核验、dHash 去重与本地 WebP 缓存 + 容量清理，通过 `/api/v1/creators/discover/asset/{filename}` 零裂图直出）；`PluginManager` 新增 `register_creator_trend_provider` / `ingest_creator_trends` 宿主能力，Caretaker 新增 `creator_trends_refresh` 每 12 小时自动同步，并附开源示例插件 `plugins-examples/creator_trends_feed/`。
+
+### Upgraded (热门网黄系统 v2：无上限热榜表、YuNet 真人预览图缓存、外部实时热榜插件槽位与防混淆独立交互)
+- **后端热榜库、视觉缓存与插件槽位 (`server/db/schema.py`, `server/db/connection.py`, `server/domains/creator_visuals.py`, `server/domains/creators.py`, `server/plugins/manager.py`, `server/caretaker/service.py`, `server/context.py`, `server/app.py`, `server/api/v1/m3_router.py`, `plugins-examples/creator_trends_feed/`)**:
+  - 新增 `creator_discover_entries` 表及 `user` 库自动迁移，支持任意规模分页、`scope=unowned|owned|all`、`source` 筛选、`/ingest`、`/refresh`、`/dismiss`、`/sources` 与 `/asset/{filename}`；
+  - 新增 `CreatorVisualsService` 后台自动拉取并本地化 WebP 预览图（最多 2 线程、YuNet 人脸核验、1500 文件/250MB 容量上限自动清理）；
+  - 新增开源示例插件 `creator_trends_feed`（支持自定义 JSON/RSS 社区热榜源与可选 LLM 真实文本提炼），附 `tests/test_perf_plot_creators_upgrade.py` 回归覆盖。
+- **前端防混淆交互与真图杂志墙 (`apps/web/src/components/media/CreatorWallView.tsx`, `apps/web/src/pages/DiscoverPage.tsx`, `apps/web/src/components/media/CreatorDiscoverView.tsx`, `apps/web/src/api/averaV1.ts`)**:
+  - 「片库 → 国产自拍/网黄」回归 100% 本地库；「发现 → 热门网黄榜」升级为 3 图真人预览拼贴杂志墙、默认聚焦「站外热榜 · 未收录」、支持点击展开完整视觉档案抽屉（大图灯箱/嗅探/追更/不感兴趣隐藏）及「同步榜单与预览图 / 接入实时热榜插件」入口。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-14 13:55)
 
 > 影响前序版本：① **全站核心接口深度提速与表级写入自动失效缓存**：首页缓存从 `30s` 延长至 `180s` 且收藏/观看历史写入立即失效，首页货架每排收敛至 8 张瘦身卡片并去除重复拷贝；演员人设衣橱彻底移除前台同步 `650ms` OpenCV YuNet 阻塞（改由 `max_workers=2` 后台异步补齐 + `180s` 缓存），大幅压缩响应体积；片库浏览、演员列表、每日推荐、创作者墙、剧情桥段、批量补译与章节估算全线接入基于表级写入追踪的 TTL 缓存；前端首页延后加载非默认标签下的剧情桥段并延长 React Query 缓存窗口；② **首页推荐横幅重构为全幅电影级视觉舞台**：全屏无边框宽幅横幅（横图满屏且顶部 18% 锚定防砍头、竖图柔光底幕+画廊立卡），补齐编号/标志/眼缘理由/评分/年份/片长/片商/可点击主演头像芯片与「稍后再看」快捷按钮，并将「继续观看」无缝叠层整合于横幅下缘大气渐隐区；③ **剧情桥段精准同义词归并 + 形似意不同保护**：新增 `CANONICAL_PLOT_SYNONYMS`（22 组确凿同义词自动合流）、`PLOT_TAG_FALSE_FRIENDS`（17 组形似意不同防误合并保护，移除盲目子串合并）及非剧情纯动作噪词清理；④ **「发现热门网黄」推荐图鉴与口味匹配引擎**：扩充内置热门创作者至 58 位（含中文展示名、平台、热度分级、3–5 个风格标签、简介、代表作与搜词），新增 `GET /api/v1/creators/discover`、`/ai-expand`、`/sniff`、`/subscribe` 及「网黄与自拍」/「发现」页双入口。
 

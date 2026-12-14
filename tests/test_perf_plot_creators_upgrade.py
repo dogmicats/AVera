@@ -198,6 +198,70 @@ def test_popular_creators_discover_taste_match_sniff_and_subscribe(client: TestC
     assert hkd["subscribed"] is True and hkd["creator_id"] == sub.json()["creator_id"]
 
 
+def test_creator_discover_unlimited_ingest_scope_dismiss_and_visual_asset(client: TestClient):
+    admin = login_admin(client)
+    ctx = client.app.state.ctx
+
+    # 1. Ingest 75 external plugin trend items (proves NO arbitrary 60-item cap!)
+    batch = [
+        {
+            "canonical_name": f"TrendStar_{i:03d}",
+            "display_name": f"热榜达人 {i:03d}",
+            "kind": "twitter_creator",
+            "platform": "X / Twitter",
+            "tier": "顶流热门",
+            "handles": [f"@trendstar_{i:03d}"],
+            "style_tags": ["纯欲氛围", "黑丝御姐", "第一视角"],
+            "bio": f"来自实时社区榜单的创作者 #{i}",
+            "recent_highlights": [f"本周热议新作 #{i}"],
+            "trend_score": 90.0 - (i * 0.1),
+            "trend_badge": "本周热议",
+        }
+        for i in range(75)
+    ]
+    ing = client.post(
+        "/api/v1/creators/discover/ingest",
+        json={"source_name": "社区周榜", "source_plugin": "test_board", "items": batch},
+        headers=admin,
+    )
+    assert ing.status_code == 200, ing.text
+    assert ing.json()["ok"] is True and ing.json()["ingested"] == 75
+
+    # 2. Pagination returns all > 60 entries cleanly with zero overlap
+    p1 = client.get("/api/v1/creators/discover", params={"scope": "unowned", "source": "plugin", "limit": 40, "offset": 0}, headers=admin).json()
+    p2 = client.get("/api/v1/creators/discover", params={"scope": "unowned", "source": "plugin", "limit": 40, "offset": 40}, headers=admin).json()
+    assert p1["total"] == 75 and p1["has_more"] is True and len(p1["items"]) == 40
+    assert len(p2["items"]) == 35 and p2["has_more"] is False
+    keys1 = {x["canonical_key"] for x in p1["items"]}
+    keys2 = {x["canonical_key"] for x in p2["items"]}
+    assert len(keys1 & keys2) == 0
+
+    # 3. Scope isolation: owned vs unowned never cross-contaminate
+    owned_res = client.get("/api/v1/creators/discover", params={"scope": "owned"}, headers=admin).json()
+    assert owned_res["ok"] is True and all(x["owned_count"] > 0 for x in owned_res["items"])
+
+    # 4. Dismiss hides entry permanently until restored
+    target_key = p1["items"][0]["canonical_key"]
+    dm = client.post(f"/api/v1/creators/discover/{target_key}/dismiss", json={"dismissed": True}, headers=admin)
+    assert dm.status_code == 200 and dm.json()["dismissed"] is True
+    after_dm = client.get("/api/v1/creators/discover", params={"scope": "unowned", "source": "plugin", "limit": 100}, headers=admin).json()
+    assert after_dm["total"] == 74 and all(x["canonical_key"] != target_key for x in after_dm["items"])
+
+    # 5. Visual WebP asset endpoint serves valid cached file & blocks traversal
+    sample_file = ctx.creator_visuals.cache_dir / "abcdef0123456789abcdef01.webp"
+    sample_file.write_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8 ")
+    ok_asset = client.get("/api/v1/creators/discover/asset/abcdef0123456789abcdef01.webp")
+    assert ok_asset.status_code == 200 and ok_asset.content.startswith(b"RIFF")
+    bad_asset = client.get("/api/v1/creators/discover/asset/..%2Fsecret.txt")
+    assert bad_asset.status_code in (400, 404)
+
+    # 6. Sources endpoint & graceful ai-expand deprecation (no 404, no hallucinated names)
+    src = client.get("/api/v1/creators/discover/sources", headers=admin).json()
+    assert src["ok"] is True and src["total_entries"] >= 130
+    old_ai = client.post("/api/v1/creators/discover/ai-expand", json={"style": "纯欲"}, headers=admin)
+    assert old_ai.status_code == 200 and old_ai.json()["ok"] is False and old_ai.json()["added"] == 0
+
+
 def test_home_hero_actor_details_and_cache_invalidation_on_write(client: TestClient):
     admin = login_admin(client)
     ctx = client.app.state.ctx

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import shutil
 import sqlite3
 import threading
@@ -19,12 +20,31 @@ from server.db.schema import (
     CATALOG_SCHEMA_V5_COLUMNS,
     USER_MIGRATIONS,
     USER_SCHEMA_V6_COLUMNS,
+    USER_SCHEMA_V9,
 )
 from server.db.text_norm import rel_score
 
 
 def utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def ensure_creator_discover_schema(conn: sqlite3.Connection) -> None:
+    """Seed on startup, including upgrades. Never overwrite live data or user choices."""
+    conn.executescript(USER_SCHEMA_V9)
+    path = Path(__file__).parents[1] / "domains" / "cn_creators_seed.json"
+    now = utc_now_iso()
+    for seed in json.loads(path.read_text(encoding="utf-8")):
+        conn.execute(
+            "INSERT OR IGNORE INTO creator_discover_entries("
+            "canonical_key,canonical_name,display_name,kind,platform,tier,bio,aliases_json,handles_json,"
+            "style_tags_json,signature_works_json,search_keywords_json,first_seen_at,last_seen_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (seed["canonical_name"].strip().lstrip("@").casefold(), seed["canonical_name"],
+             seed["display_name"], seed["kind"], seed["platform"], seed["tier"], seed["bio"],
+             *(json.dumps(seed[k], ensure_ascii=False) for k in
+               ("aliases", "handles", "style_tags", "signature_works", "search_keywords")), now, now, now),
+        )
 
 
 def _configure_connection(conn: sqlite3.Connection, *, init_wal: bool = False) -> None:
@@ -191,6 +211,8 @@ class DatabaseManager:
         if usr_ver >= 6:
             with self.user_db() as uconn:
                 self._ensure_table_columns(uconn, USER_SCHEMA_V6_COLUMNS)
+                if usr_ver >= 9:
+                    ensure_creator_discover_schema(uconn)
         with self.catalog_db() as conn:
             conn.execute(PENDING_KEY_MIGRATIONS)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_source_library_item ON catalog_sources(library_key,item_id)")

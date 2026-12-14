@@ -58,6 +58,7 @@ import {
   SectionHeader,
 } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
+import { CreatorDiscoverView } from '@/components/media/CreatorDiscoverView';
 import type { MediaItem, StillItem } from '@/types/amane';
 
 type DiscoverView =
@@ -69,7 +70,8 @@ type DiscoverView =
   | 'clips'
   | 'prefix'
   | 'swipe'
-  | 'self_facet';
+  | 'self_facet'
+  | 'creators';
 
 const VIEW_TITLES: Record<Exclude<DiscoverView, 'hub'>, string> = {
   plot: '剧情桥段',
@@ -80,6 +82,7 @@ const VIEW_TITLES: Record<Exclude<DiscoverView, 'hub'>, string> = {
   prefix: '番号前缀字典',
   swipe: '划卡盲盒',
   self_facet: '自建虚拟分类',
+  creators: '热门网黄榜',
 };
 
 const VALID_VIEWS = new Set<string>([
@@ -92,13 +95,15 @@ const VALID_VIEWS = new Set<string>([
   'prefix',
   'swipe',
   'self_facet',
+  'creators',
 ]);
 
 export const DiscoverPage: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { pushToast, openLightbox, cloudPrefs } = useApp();
+  const { pushToast, openLightbox, cloudPrefs, authUser } = useApp();
+  const isAdmin = !authUser || authUser.role === 'admin';
 
   const resolveView = (raw: string | null): DiscoverView =>
     raw && VALID_VIEWS.has(raw) ? (raw as DiscoverView) : 'hub';
@@ -966,21 +971,21 @@ export const DiscoverPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* 视觉卡 3：热门网黄图鉴（解决找国产/网黄不知从何找起的痛点） */}
+              {/* 视觉卡 3：站外热门网黄榜（与本地片库物理隔离，真图预览 + 实时热榜插件 + 一键嗅探追更） */}
               <div
-                onClick={() => navigate('/library?ct=cn_selfie&sub=discover')}
+                onClick={() => switchView('creators')}
                 className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
               >
                 <div
                   className="absolute inset-0 opacity-80 pointer-events-none"
                   style={{
                     background:
-                      'radial-gradient(circle at 20% 20%, rgba(236,72,153,0.28), transparent 55%), radial-gradient(circle at 85% 80%, rgba(245,158,11,0.22), transparent 55%)',
+                      'radial-gradient(circle at 20% 20%, rgba(236,72,153,0.28), transparent 55%), radial-gradient(circle at 85% 80%, rgba(139,92,246,0.28), transparent 55%)',
                   }}
                 />
                 <div className="relative z-10 flex items-start justify-between gap-2">
-                  <span className="px-2.5 py-0.5 rounded-full bg-amber-500/20 text-[var(--gold)] border border-amber-400/30 text-[11px] font-semibold inline-flex items-center gap-1">
-                    <Flame className="w-3 h-3" /> 口味推荐 · AI 可拓展
+                  <span className="px-2.5 py-0.5 rounded-full bg-violet-500/25 text-violet-200 border border-violet-400/35 text-[11px] font-semibold inline-flex items-center gap-1">
+                    <Flame className="w-3 h-3" /> 站外热榜 · 真图预览 · 插件可扩展
                   </span>
                   <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
                     <ArrowUpRight className="w-4 h-4" />
@@ -990,14 +995,14 @@ export const DiscoverPage: React.FC = () => {
                 <div className="relative z-10 space-y-2.5">
                   <div>
                     <h3 className="text-base font-bold text-white flex items-center gap-1.5">
-                      <Compass className="w-4 h-4 text-[var(--ink)]" /> 热门网黄图鉴
+                      <Compass className="w-4 h-4 text-[var(--ink)]" /> 热门网黄榜
                     </h3>
                     <p className="text-xs text-white/65 mt-0.5">
-                      先看风格简介与代表作，再一键复制搜词、嗅探资源或加入追更
+                      与本地片库严格隔离——先看真人预览、风格简介与热榜动态，满意再嗅探或追更入池
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {['OnlyFans', '推特女菩萨', '国产自拍', '热门厂牌'].map((lbl) => (
+                    {['站外未收录', 'OnlyFans', '推特女菩萨', '国产自拍'].map((lbl) => (
                       <span
                         key={lbl}
                         className="px-2.5 py-0.5 rounded-full bg-white/[0.10] text-[11px] text-white/90 border border-white/15"
@@ -1413,6 +1418,7 @@ export const DiscoverPage: React.FC = () => {
           {view === 'prefix' ? <PrefixDictPanel /> : null}
           {view === 'swipe' ? <SwipeDiscoveryPanel /> : null}
           {view === 'self_facet' ? <VirtualFacetsPanel /> : null}
+          {view === 'creators' ? <CreatorDiscoverView isAdmin={isAdmin} /> : null}
         </div>
       )}
 

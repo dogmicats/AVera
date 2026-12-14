@@ -1,0 +1,24 @@
+{
+  "id": "creator_trends_feed",
+  "name": "社区创作者热榜",
+  "description": "同步 JSON 数组、含 items 的 JSON 或每条对应一位创作者的 RSS 榜单。",
+  "version": "1.0.0",
+  "author": "AVera",
+  "slot": "sources",
+  "entry": "plugin.py",
+  "default_enabled": false,
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "feed_urls": {
+        "type": "array",
+        "title": "公开榜单地址",
+        "items": { "type": "string", "format": "uri" },
+        "default": []
+      },
+      "source_name": { "type": "string", "title": "榜单显示名称", "default": "社区创作者热榜" },
+      "distill_with_llm": { "type": "boolean", "title": "仅根据榜单原文补充简介与风格", "default": false }
+    }
+  },
+  "actions": [{ "id": "sync_now", "label": "立即同步" }]
+}

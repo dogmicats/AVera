@@ -33,6 +33,7 @@ _BUILTIN_JOB_IDS = {
     "actor_dedupe",
     "quality_scan",
     "ai_warmup",
+    "creator_trends_refresh",
     "file_organizer",
 }
 
@@ -81,6 +82,7 @@ class PluginManager:
         plugins_dir: Path,
         *,
         examples_dir: Path | None = None,
+        extra_examples_dir: Path | None = None,
         pool: Any | None = None,
         caretaker: Any | None = None,
         proxy_router: Any | None = None,
@@ -89,12 +91,15 @@ class PluginManager:
         self.db = db
         self.plugins_dir = Path(plugins_dir)
         self.examples_dir = Path(examples_dir) if examples_dir else None
+        self.extra_examples_dir = extra_examples_dir
         self.pool = pool
         self.caretaker = caretaker
         self.proxy_router = proxy_router
         self.sniffer = sniffer
         self._loaded_modules: dict[str, Any] = {}
         self._action_handlers: dict[str, dict[str, Any]] = {}
+        self._creator_trend_providers: dict[str, Any] = {}
+        self.creator_trends_ingestor: Any = None
         self._event_hooks: dict[str, list[tuple[str, Any]]] = {}
         self._schedule_handlers: dict[str, dict[str, Any]] = {}
         self._wash_filters: list[tuple[str, Any]] = []
@@ -119,7 +124,25 @@ class PluginManager:
                 kw["proxy"] = px
         return httpx.Client(**kw)
 
-    def _host_api(self, plugin_id: str, config: dict[str, Any]) -> SimpleNamespace:
+    def _host_api(self, plugin_id: str, config: dict[str, Any], *, plugin_name: str = "") -> SimpleNamespace:
+        def ingest_creator_trends(items: list[dict], *, source_name: str = "",
+                                  distill_with_llm: bool = False) -> dict:
+            if self.creator_trends_ingestor is None:
+                raise RuntimeError("热榜同步服务未连接，请重新加载插件")
+            return self.creator_trends_ingestor(
+                items, source_name=source_name or plugin_name or plugin_id, source_kind="plugin",
+                source_plugin=plugin_id, distill_with_llm=distill_with_llm,
+            )
+
+        def register_creator_trend_provider(fn: Any) -> None:
+            if not callable(fn):
+                raise ValueError("热榜插件需要提供可调用的获取方法")
+            self._creator_trend_providers[plugin_id] = {
+                "fn": fn, "ingest": ingest_creator_trends, "name": plugin_name or plugin_id,
+                "source_name": config.get("source_name") or plugin_name or plugin_id,
+                "distill": config.get("distill_with_llm") is True,
+            }
+
         def register_action(action_id: str, fn: Any) -> None:
             self._action_handlers[f"{plugin_id}:{action_id}"] = {
                 "plugin_id": plugin_id,
@@ -368,6 +391,9 @@ class PluginManager:
             fetch_rss_items=fetch_rss_items,
             query_catalog_status=query_catalog_status,
             register_action=register_action,
+            register_creator_trend_provider=register_creator_trend_provider,
+            ingest_creator_trends=ingest_creator_trends,
+            http_client=get_http_client,
             on_event=on_event,
             ingest_pool=ingest_pool,
             register_schedule=register_schedule,
@@ -380,7 +406,8 @@ class PluginManager:
     def _discover_dirs(self) -> list[tuple[str, Path]]:
         dirs: list[tuple[str, Path]] = []
         seen_ids: set[str] = set()
-        for src_type, root in (("local", self.plugins_dir), ("builtin_example", self.examples_dir)):
+        for src_type, root in (("local", self.plugins_dir), ("builtin_example", self.examples_dir),
+                               ("builtin_example", self.extra_examples_dir)):
             if not root or not root.is_dir():
                 continue
             for child in sorted(root.iterdir()):
@@ -394,6 +421,7 @@ class PluginManager:
         """Scan plugin directories, validate manifests, load enabled plugins with full fault isolation."""
         self._loaded_modules.clear()
         self._action_handlers.clear()
+        self._creator_trend_providers.clear()
         self._event_hooks.clear()
         self._schedule_handlers.clear()
         self._wash_filters.clear()
@@ -450,12 +478,13 @@ class PluginManager:
                     spec.loader.exec_module(mod)
                     setup_fn = getattr(mod, "setup", None) or getattr(mod, "install", None)
                     if callable(setup_fn):
-                        setup_fn(self._host_api(pid, cfg))
+                        setup_fn(self._host_api(pid, cfg, plugin_name=manifest["name"]))
                     self._loaded_modules[pid] = mod
                     status = "loaded"
                     loaded_n += 1
                 except Exception as exc:
                     unregister_plugin_content_types(pid)
+                    self._creator_trend_providers.pop(pid, None)
                     status = "error"
                     last_error = f"{type(exc).__name__}: {exc}"
                     failed_n += 1
@@ -503,6 +532,33 @@ class PluginManager:
             "registered_actions": sorted(self._action_handlers.keys()),
             "registered_schedules": sorted(self._schedule_handlers.keys()),
         }
+
+    def list_creator_trend_providers(self) -> list[dict]:
+        return [{"plugin_id": pid, "name": provider["name"]}
+                for pid, provider in sorted(self._creator_trend_providers.copy().items())]
+
+    def run_creator_trend_providers(self, *, limit: int = 30) -> dict:
+        reports = []
+        limit = max(1, int(limit))
+        for pid, provider in self._creator_trend_providers.copy().items():
+            try:
+                items = provider["fn"](limit=limit)
+                if not isinstance(items, list):
+                    raise ValueError("榜单必须为列表")
+                if self._creator_trend_providers.get(pid) is not provider:
+                    continue  # disabled or reloaded during a remote fetch
+                stats = provider["ingest"](items[:limit], source_name=provider["source_name"],
+                                           distill_with_llm=provider["distill"])
+                report = {"plugin_id": pid, **stats, "count": stats.get("ingested", 0)}
+                if not stats.get("ok"):
+                    report["error"] = "榜单资料无效，请检查来源字段后重新同步"
+            except Exception as exc:
+                # Plugin exceptions can contain signed feed URLs or authorization headers.
+                report = {"plugin_id": pid, "ok": False, "count": 0,
+                          "error": f"该来源同步失败，请检查插件配置和网络后重试（{type(exc).__name__}）"}
+            reports.append(report)
+        return {"ok": all(r["ok"] for r in reports), "plugins_run": len(reports),
+                "ingested": sum(r["count"] for r in reports), "source_reports": reports}
 
     def list_schedules(self) -> list[dict[str, Any]]:
         return [
@@ -616,6 +672,9 @@ class PluginManager:
             fetch_rss_items=host_proto.fetch_rss_items,
             query_catalog_status=host_proto.query_catalog_status,
             register_action=_sb_register_action,
+            register_creator_trend_provider=lambda fn: None,
+            ingest_creator_trends=lambda items, **kw: {"ok": True, "sandbox": True, "ingested": 0},
+            http_client=host_proto.http_client,
             on_event=_sb_on_event,
             ingest_pool=_sb_ingest_pool,
             register_schedule=_sb_register_schedule,
