@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import threading
+from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote
@@ -18,7 +19,7 @@ from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
 from server.media.image_proxy import fetch_remote_image_cached, is_allowed_local_image, media_type_for_path
 from server.media.live_portrait import _enforce_dir_budget, get_live_cover_path, resolve_local_item_video
 
-SCENE_VERSION = 2
+SCENE_VERSION = 3
 _MAX_FRAMES = 1600
 _MAX_BYTES = 256 * 1024 * 1024
 _CLEAN_LOCK = threading.Lock()
@@ -142,6 +143,43 @@ def actor_image(ctx, ref: str, roots: list[str]) -> tuple[Path, str] | None:
     return (path, media_type_for_path(path)) if path else None
 
 
+def _scene_stills(extra: str, fan: str, poster: str) -> tuple[list[str], str]:
+    # Some scrapers repeat the poster as both fan art and an extra still.
+    poster = (poster or "").strip()
+    fan = (fan or "").strip()
+    refs = [ref for ref in still_refs(extra) if ref != poster]
+    return refs, fan if fan != poster and valid_ref(fan) else ""
+
+
+def scene_options(db, item_ids: Iterable[int]) -> dict[int, bool]:
+    """Possible artwork for this page only. Values say whether a still fallback is available.
+
+    No files are opened here. The image request still validates the file,
+    image dimensions and the exact source before returning any bytes.
+    """
+    ids = list(dict.fromkeys(item_ids))
+    if not ids:
+        return {}
+    cloud, roots = get_cloud_mount_scope(db)
+    possible = {}
+    with db.catalog_db() as conn:
+        for start in range(0, len(ids), 400):
+            batch = ids[start:start + 400]
+            marks = ",".join("?" * len(batch))
+            for iid, extra, fan, poster, count, key, path, local in conn.execute(
+                "SELECT i.id,i.extrafanart_json,i.fanart_path,i.poster_path,count(s.id),s.library_key,s.file_path,"
+                "s.is_online=1 AND s.is_strm=0 AND s.provider IN ('local','legacy_amane') "
+                "FROM catalog_items i LEFT JOIN catalog_sources s ON s.item_id=i.id "
+                f"WHERE i.id IN ({marks}) GROUP BY i.id", batch,
+            ):
+                if any(_scene_stills(extra, fan, poster)):
+                    possible[iid] = True
+                elif (count == 1 and local and path and key not in cloud
+                      and not path.startswith(("//", "\\\\")) and not is_path_on_cloud_mount(path, roots)):
+                    possible[iid] = False
+    return possible
+
+
 def _snap(ctx, iid: int, at_ms: int) -> Path | None:
     if at_ms <= 0:
         return None
@@ -189,14 +227,14 @@ def scene_image(ctx, iid: int, idx: int, at_ms: int) -> tuple[Path, str] | None:
     if snap:
         return snap, "image/jpeg"
     with ctx.db.catalog_db() as conn:
-        row = conn.execute("SELECT extrafanart_json,fanart_path FROM catalog_items WHERE id=?", (iid,)).fetchone()
+        row = conn.execute("SELECT extrafanart_json,fanart_path,poster_path FROM catalog_items WHERE id=?", (iid,)).fetchone()
     if not row:
         return None
-    refs = still_refs(row[0])
+    refs, fan = _scene_stills(*row)
     offset = (max(1, idx) - 1) % max(1, len(refs))
     candidates = (refs[offset:] + refs[:offset])[:12]
-    if row[1] and not _PLACEHOLDER.search(unquote(row[1])):
-        candidates.append(row[1])
+    if fan and fan not in candidates:
+        candidates.append(fan)
     _, roots = get_cloud_mount_scope(ctx.db)
     remote = []
     for raw in candidates:

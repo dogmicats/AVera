@@ -235,3 +235,39 @@ def test_tag_wall_favorites_survive_refresh_without_bleeding_between_accounts(ap
     assert tag()["isFavorite"] and tag()["cover"]
     assert client.post(mark, json={"favorite": False}).is_success
     assert not tag()["isFavorite"]
+
+
+def test_two_unidentified_cuts_offer_the_quote_without_broken_image_requests(api, tmp_path):
+    client, ctx = api
+    iid, _ = seed(ctx, tmp_path)
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE catalog_items SET extrafanart_json='[]' WHERE id=?", (iid,))
+        for letter in ("A", "B"):
+            upsert_catalog_source(conn, item_id=iid, provider="local", library_key="local",
+                                  file_path=str(tmp_path / f"cut-{letter}.mp4"))
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE media_chapters SET chapters_json=json_set(chapters_json,'$[1].quote_text',?)",
+                     ("再等一班车。",))
+    tag, = client.get("/api/user/plot-tags").json()["items"]
+    assert tag["count"] == 1 and tag["hook_quote"] == "再等一班车。"
+    assert tag["covers"] == [] and not tag["cover"]
+    data = client.get(f"/api/user/plot-tags/{tag['id']}/media").json()
+    assert data["items"][0]["poster"]
+    scene, = data["scenes"]
+    assert scene["metadata_id"] == iid and scene["quote_text"] == tag["hook_quote"]
+    assert not scene["thumb"] and not scene["fanart"]
+    # Duplicating a poster into the still fields doesn't turn it into a scene.
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE catalog_items SET fanart_path=poster_path,extrafanart_json=json_array(poster_path) "
+                     "WHERE id=?", (iid,))
+    assert not client.get("/api/user/plot-tags").json()["items"][0]["covers"]
+    assert not client.get(f"/api/user/plot-tags/{tag['id']}/media").json()["scenes"][0]["thumb"]
+    # A verified work-level landscape still is usable even when the edit is ambiguous.
+    with ctx.db.catalog_db() as conn:
+        conn.execute("UPDATE catalog_items SET fanart_path=? WHERE id=?",
+                     (str(ctx.settings.assets_dir / "stills/good.png"), iid))
+    tag, = client.get("/api/user/plot-tags").json()["items"]
+    assert tag["cover"] and all("scene=1" in url for url in tag["covers"])
+    for url in tag["covers"]:
+        res = client.get(url)
+        assert res.is_success and Image.open(BytesIO(res.content)).size == (640, 360)

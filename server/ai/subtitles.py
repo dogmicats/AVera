@@ -3604,6 +3604,12 @@ class SubtitlePlotService:
         from server.media.scene_art import SCENE_VERSION
         return sign(f"/api/user/chapters/{iid}/thumb/{idx}?t={at}&scene=1&v={SCENE_VERSION}")
 
+    def _plot_landscape(self, iid: int) -> str:
+        from server.media.scene_art import SCENE_VERSION
+
+        sign = getattr(self, "image_url_fn", None)
+        return sign(f"/api/user/chapters/{iid}/thumb/1?t=0&scene=1&v={SCENE_VERSION}") if callable(sign) else ""
+
     def _plot_art_for_page(self, page: list[dict[str, Any]]) -> dict[str, list[str]]:
         # Read chapters once for this page only. Keep signed URLs out of the shared summary cache.
         candidates = {ck for tag in page for _, _, _, ck in tag["_art_ids"]}
@@ -3760,10 +3766,11 @@ class SubtitlePlotService:
                     tn = str(item["tag"])
                     cands = [art_by_ck[ck] for ck in tag_art_cks.get(tn, []) if ck in art_by_ck]
                     cands.sort(key=lambda x: (1 if x[0] in used_art_ids else 0, 0 if x[1] else 1))
-                    picked = cands[:3]
-                    if picked:
-                        used_art_ids.add(picked[0][0])
-                    item["_art_ids"] = picked
+                    # Keep the bounded alternatives until the requested page can
+                    # rule out missing art and unidentifiable edits.
+                    if cands:
+                        used_art_ids.add(cands[0][0])
+                    item["_art_ids"] = cands
                     item["hook_quote"] = quote_by_tag.get(tn, "")
 
                 cached = self._plot_tags_summary_cache = (time.monotonic() + 300, summary, version)
@@ -3781,7 +3788,13 @@ class SubtitlePlotService:
             off = max(0, int(offset or 0))
             lim = max(1, min(500, int(limit or 80)))
             page = filtered[off : off + lim]
-        art = self._plot_art_for_page(page) if callable(sign_fn) else {}
+        art, options = {}, {}
+        if callable(sign_fn):
+            from server.media.scene_art import scene_options
+
+            options = scene_options(self.db, (a[0] for tag in page for a in tag["_art_ids"]))
+            page = [dict(tag, _art_ids=[a for a in tag["_art_ids"] if a[0] in options][:3]) for tag in page]
+            art = self._plot_art_for_page(page)
         items = []
         for raw_item in page:
             d = {k: v for k, v in raw_item.items() if k != "_art_ids"}
@@ -3790,18 +3803,15 @@ class SubtitlePlotService:
             # tag/film_count. Both refer to the same visible, deduplicated films.
             d["name"], d["count"] = d["tag"], d["film_count"]
             if callable(sign_fn):
-                # Keep existing landscape artwork as a last resort. Never use a vertical poster.
-                for iid, has_fan, has_stills, _ in raw_item["_art_ids"]:
+                # The generic film thumbnail can return a poster. Use only the
+                # landscape-checked scene route and never retry the same stills.
+                for iid, _, _, _ in raw_item["_art_ids"]:
                     if len(covers) >= 3:
                         break
-                    sign = getattr(self, "image_url_fn", None)
-                    if has_stills and callable(sign):
-                        from server.media.scene_art import SCENE_VERSION
-                        covers.append(sign(f"/api/user/chapters/{iid}/thumb/1?t=0&scene=1&v={SCENE_VERSION}"))
-                    elif has_fan:
-                        fan = sign_fn(iid).get("thumb_orig", "")
-                        if fan:
-                            covers.append(fan)
+                    if not options[iid] or any(f"/chapters/{iid}/" in url for url in covers):
+                        continue
+                    if still := self._plot_landscape(iid):
+                        covers.append(still)
             d["covers"] = covers
             d["cover"] = covers[0] if covers else ""
             items.append(d)
@@ -3948,6 +3958,9 @@ class SubtitlePlotService:
         page_cks = valid_cks[off : off + lim]
 
         from server.media.live_portrait import get_live_cover_path
+        from server.media.scene_art import scene_options
+
+        options = scene_options(self.db, (int(meta_map[k]["id"]) for k in page_cks))
 
         items: list[dict[str, Any]] = []
         scenes: list[dict[str, Any]] = []
@@ -4015,7 +4028,8 @@ class SubtitlePlotService:
                 if start in used_times:
                     continue
                 used_times.add(start)
-                landscape = fanart_u if m.get("fanart_path") else ""
+                landscape = self._plot_landscape(iid) if m.get("fanart_path") and options.get(iid) else ""
+                frame = self._plot_frame(iid, ch, idx - 1) if iid in options else ""
                 detail = str(ch.get("detail") or ch.get("summary") or "")
                 quote = str(ch.get("quote_text") or "")
                 scenes.append({
@@ -4029,7 +4043,7 @@ class SubtitlePlotService:
                     "score": score,
                     "poster": poster_u,
                     "fanart": landscape,
-                    "thumb": self._plot_frame(iid, ch, idx - 1) or landscape,
+                    "thumb": frame or landscape,
                     "chapter_idx": idx,
                     "chapter_title": str(ch.get("title") or ""),
                     "kind": str(ch.get("kind") or "plot"),
