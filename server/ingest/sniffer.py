@@ -9,6 +9,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice, zip_longest
 from typing import Any
 from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
 from xml.sax.saxutils import escape
@@ -257,6 +258,15 @@ def _feed_resources(text: str, *, series_metadata: bool = False) -> list[dict[st
             tag = child.tag.split("}")[-1].lower()
             if tag == "attr":
                 fields[child.get("name", "").lower()] = child.get("value", "")
+            elif series_metadata and tag == "link" and child.get("href"):
+                # Atom can list its own XML and poster after the episode page.
+                rel = child.get("rel", "alternate").lower()
+                if child.get("type", "").lower().startswith("image/"):
+                    continue
+                if rel == "alternate":
+                    fields["link"] = child.get("href")
+                elif rel == "enclosure":
+                    fields.setdefault("link", child.get("href"))
             elif tag == "enclosure":
                 if series_metadata and child.get("type", "").lower().startswith("image/"):
                     continue
@@ -322,6 +332,15 @@ def _creator_resource(entry: Any, source: str, queries: list[str]) -> tuple[str,
     })
 
 
+def chart_window(rows, source_key: str, limit: int) -> list[dict[str, Any]]:
+    """Give each responding chart a turn before filling the bounded shelf."""
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row.get(source_key), []).append(row)
+    interleaved = (row for group in zip_longest(*grouped.values()) for row in group if row is not None)
+    return list(islice(interleaved, limit))
+
+
 class ResourceSnifferService:
     def __init__(
         self,
@@ -349,7 +368,10 @@ class ResourceSnifferService:
             raise ValueError("请输入创作者名称或账号")
         tried: list[str] = []
         failed: set[str] = set()
-        found: dict[str, dict[str, Any]] = {}
+        series = kind == "short_drama"
+        # A file can appear on several charts, each with a different rank.
+        # Keep that evidence until the series view groups the episodes.
+        found: dict[tuple[str, str], dict[str, Any]] = {}
 
         def collect(source: str, result: Any) -> None:
             if result is None or (isinstance(result, dict) and result.get("ok") is False):
@@ -364,8 +386,13 @@ class ResourceSnifferService:
                     continue
                 if parsed:
                     key, item = parsed
-                    if key not in found or item["score"] > found[key]["score"]:
-                        found[key] = item
+                    identity = (source if series else "", key)
+                    if series and isinstance(entry, dict):
+                        for field in ("series", "rank", "season", "episode"):
+                            if isinstance(entry.get(field), (str, int)):
+                                item[field] = entry[field]
+                    if identity not in found or item["score"] > found[identity]["score"]:
+                        found[identity] = item
 
         payload = {"creator_name": creator_name, "aliases": aliases or [], "handles": handles or [],
                    "kind": kind, "queries": queries, "limit": limit}
@@ -430,7 +457,7 @@ class ResourceSnifferService:
                             return source, None
                         data.extend(chunk)
                     text = data.decode("utf-8", "replace")
-                    resources = _feed_resources(text)
+                    resources = _feed_resources(text, series_metadata=series)
                     if not resources:
                         # A login page, truncated response or a provider error
                         # must not count as a successfully empty result.
@@ -447,7 +474,12 @@ class ResourceSnifferService:
             with ThreadPoolExecutor(max_workers=6) as executor:
                 for source, results in executor.map(fetch, tasks):
                     collect(source, results)
-        items = sorted(found.values(), key=lambda item: (-item["score"], -item["file_size"]))[:limit]
+        # Quality/size scores are for creator searches. A chart's explicit
+        # ordering must survive even when the link is just a detail page.
+        if series:
+            items = chart_window(found.values(), "source", limit)
+        else:
+            items = sorted(found.values(), key=lambda item: (-item["score"], -item["file_size"]))[:limit]
         note = "" if items else ("没有匹配资源，请检查索引源连接或补充别名。" if tried else "请启用创作者嗅探插件或配置索引源。")
         return {"ok": True, "creator_name": creator_name, "queries": queries, "items": items,
                 "sources_tried": list(dict.fromkeys(tried)), "failed_sources": sorted(failed),

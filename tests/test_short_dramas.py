@@ -191,3 +191,116 @@ def test_rss_page_ignores_image_attachment_and_uses_actual_source_rank(api):
     ep, = show["episodes"]
     assert show["title"] == "望海" and show["rank"] == 3
     assert ep["label"] == "第1季 第2集" and ep["page_url"] == "https://sample.example/2"
+
+
+def test_two_enabled_indexes_retain_episode_and_rank_without_counting_a_duplicate_twice(api, monkeypatch):
+    from types import SimpleNamespace
+
+    c, ctx = api
+    rows = {
+        "east": [
+            {"series": "绿灯以后", "title": "意外再会", "rank": 7, "season": 2, "episode": 3, "uri": HINT},
+            {"series": "绿灯以后", "title": "海港", "season": 2, "episode": 4, "uri": ALT},
+        ],
+        "west": [
+            {"series": "绿灯以后", "title": "意外再会", "rank": 3, "season": 2, "episode": 3, "uri": HINT},
+            {"series": "星空来客", "title": "原点", "season": 1, "episode": 1, "uri": "https://sample.example/star"},
+        ],
+    }
+    with ctx.db.user_db() as conn:
+        conn.executemany(
+            "INSERT INTO plugin_registry(plugin_id,name,version,slot,source_path,manifest_json,updated_at) "
+            "VALUES(?,?,'1.0','sources','','{}','2026-12-15')", [("east", "东岸周榜"), ("west", "西岸新剧")],
+        )
+    plugins = {k: SimpleNamespace(sniff_creator_resources=lambda payload, k=k: rows[k]) for k in rows}
+    monkeypatch.setattr(ctx.plugins, "_loaded_modules", plugins)
+    monkeypatch.setattr(ctx.plugins, "emit_event", lambda *a: [])
+    ranked, unranked = send(c, "sniff")["items"]
+    assert ranked["title"] == "绿灯以后" and ranked["rank"] == 3 and ranked["rank_source"] == "西岸新剧"
+    assert ranked["sources"] == ["东岸周榜", "西岸新剧"] and ranked["episode_count"] == 2
+    current, upcoming = ranked["episodes"]
+    assert current["label"] == "第2季 第3集" and current["sources"] == ranked["sources"]
+    assert "绿灯以后" in current["title"] and "意外再会" in current["title"]
+    assert upcoming["label"] == "第2季 第4集" and upcoming["sources"] == ["东岸周榜"]
+    assert not unranked["ranked"] and unranked["sources"] == ["西岸新剧"]
+    send(c, "follow", enabled=True, key=ranked["key"])
+    send(c, "keep", id=current["id"])
+    rows["east"] = rows["east"][:1]
+    rows["west"] = None
+    state = send(c, "sniff")
+    assert state["feeds"][0]["warning"]
+    first, second = state["items"]
+    assert first["following"] and first["rank_source"] == "西岸新剧"
+    assert len(first["episodes"]) == 1 and first["episodes"][0]["saved"]
+    assert second["title"] == "星空来客"
+    rows["west"] = []
+    first, = send(c, "sniff")["items"]
+    assert first["rank"] == 7 and first["sources"] == ["东岸周榜"]
+
+
+def test_short_series_metadata_through_normal_rss_index_only(api, monkeypatch):
+    import httpx
+
+    c, ctx = api
+    rss = """<rss><channel><item><title>短剧 · 暮色</title><series>望海</series>
+    <season>1</season><episode>8</episode><rank>9</rank>
+    <link>https://sample.example/8</link>
+    <enclosure type="image/jpeg" url="https://sample.example/8.jpg" length="4096"/>
+    </item></channel></rss>"""
+    monkeypatch.setenv("AVERA_CREATOR_SNIFF_INDEXERS", json.dumps(["https://sample.example/feed"]))
+    monkeypatch.setattr(ctx.sniffer, "_transport", httpx.MockTransport(lambda _: httpx.Response(200, text=rss)))
+    monkeypatch.setattr(ctx.plugins, "emit_event", lambda *a: [])
+    show, = send(c, "sniff")["items"]
+    assert show["rank"] == 9 and show["title"] == "望海"
+    ep, = show["episodes"]
+    assert ep["label"] == "第1季 第8集" and ep["page_url"] == "https://sample.example/8"
+    assert ctx.sniffer.sniff_creator_resources("暮色")["items"] == []
+
+
+def test_each_index_can_contribute_when_one_chart_already_fills_the_shelf(api, monkeypatch):
+    from types import SimpleNamespace
+
+    _, ctx = api
+    crowded = [{"title": f"剧集 {i}", "uri": f"https://sample.example/{i}"} for i in range(100)]
+    fresh = [{"title": "另一部", "uri": HINT, "episode": 8, "rank": 2}]
+    plugins = SimpleNamespace(_loaded_modules={
+        "many": SimpleNamespace(sniff_creator_resources=lambda request: crowded),
+        "other": SimpleNamespace(sniff_creator_resources=lambda request: fresh),
+    })
+    monkeypatch.setenv("AVERA_CREATOR_SNIFF_INDEXERS", "[]")
+    results = ctx.sniffer.sniff_creator_resources("成人短剧", plugin_manager=plugins, kind="short_drama", limit=3)
+    assert [item["title"] for item in results["items"]] == ["剧集 0", "另一部", "剧集 1"]
+    assert results["items"][1]["rank"] == 2
+
+
+def test_atom_artwork_and_self_link_do_not_replace_the_episode_page(api):
+    c, _ = api
+    result = feed(c, "新剧", """<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+      <title>望海 EP03</title>
+      <link rel="alternate" type="text/html" href="https://sample.example/play/3"/>
+      <link rel="enclosure" type="image/jpeg" href="https://sample.example/art/3"/>
+      <link rel="self" href="https://sample.example/feed/3"/>
+    </entry></feed>""")
+    show, = result["items"]
+    ep, = show["episodes"]
+    assert ep["page_url"] == "https://sample.example/play/3"
+    assert ep["number"] == 3
+
+
+def test_the_first_title_only_source_cannot_hide_a_confirmed_episode_or_change_a_follow(api):
+    c, ctx = api
+    initial = feed(c, "简表", f"绿灯以后 {HINT}")["items"][0]
+    send(c, "follow", key=initial["key"], enabled=True)
+    show, = feed(c, "详表", json.dumps([
+        {"series": "绿灯以后", "title": "再会", "episode": 3, "season": 2, "uri": HINT},
+        {"series": "绿灯以后", "title": "海港", "episode": 4, "season": 2, "uri": SECOND},
+    ]))["items"]
+    assert show["following"] and show["episode_count"] == 2
+    ep, later = show["episodes"]
+    assert ep["label"] == "第2季 第3集" and ep["sources"] == ["简表", "详表"]
+    assert later["label"] == "第2季 第4集"
+    send(c, "keep", id=ep["id"])
+    with ctx.db.user_db() as conn:
+        note, meta = conn.execute("SELECT ingest_note,meta_json FROM subscription_pool_items").fetchone()
+    assert note == "" and json.loads(meta)["title"] == ep["title"]
+    assert "绿灯以后" in ep["title"] and "第3集" in ep["title"]

@@ -14,7 +14,7 @@ from server.ai.vision import public_fetch
 from server.db.connection import utc_now_iso
 from server.ingest.sniffer import (
     MIN_VIDEO_BYTES, _CREATOR_SPAM, _ED2K_RE, _MAGNET_RE, _feed_resources,
-    _format_size_text, _parse_size_to_bytes, parse_resource_links,
+    _format_size_text, _parse_size_to_bytes, chart_window, parse_resource_links,
 )
 from server.ingest.source_clues import _safe_label, keep_creator_clue, resource_identity
 
@@ -120,6 +120,8 @@ def _series(entry, title, uri):
     if not series:
         return None
     title = title or series
+    if series.casefold() not in title.casefold():
+        title = f"{series} · {title}"
     ep = (f"第{season}季 " if season else "") + f"第{episode}集" if episode else "未标集数"
     if episode and not marker:
         title = f"{title} {ep}"
@@ -179,7 +181,7 @@ def _entry(entry):
     return dict(result, kind=kind, size_text=_format_size_text(nbytes)) if result else None
 
 
-def _parse(entries):
+def _parse(entries, *, providers=None):
     items = {}
     for entry in entries:
         try:
@@ -187,7 +189,9 @@ def _parse(entries):
         except (ValueError, TypeError, OverflowError, UnicodeError):
             continue
         if row:
-            items.setdefault(row["id"], row)
+            if providers and (provider := providers.get(entry.get("source"))):
+                row["provider"], row["provider_name"] = provider
+            items.setdefault((row.get("provider"), row["id"]), row)
             if len(items) == PER_SOURCE:
                 break
     return list(items.values())
@@ -291,6 +295,21 @@ def _failed(conn, uid, source):
     )
 
 
+def _index_providers(db, sources):
+    if not sources:
+        return {}
+    # Only use local registry names, never a URL or a label from a result.
+    with db.user_db() as conn:
+        plugins = {"plugin:" + pid: _label(name, 48) for pid, name in conn.execute(
+            "SELECT plugin_id,name FROM plugin_registry WHERE enabled=1"
+        )}
+    providers = {}
+    for pos, source in enumerate(sources, 1):
+        name = plugins.get(source) or f"站外索引 {pos}"
+        providers[source] = (_hash(source)[:24], name)
+    return providers
+
+
 def sniff(ctx, user):
     if not user.is_admin:
         raise PermissionError
@@ -312,7 +331,8 @@ def sniff(ctx, user):
         except Exception:
             lookup = {"failed_sources": ["index"]}
         results = [(s, future.result()) for s, future in futures]
-    index_rows = _parse(lookup.get("items", []))
+    providers = _index_providers(ctx.db, lookup.get("sources_tried", []))
+    index_rows = _parse(lookup.get("items", []), providers=providers)
     partial = bool(lookup.get("failed_sources"))
     skipped = 0
     changed = 0
@@ -335,9 +355,14 @@ def sniff(ctx, user):
             skipped += 1
         elif index_rows:
             if partial and index:
-                ids = {row["id"] for row in index_rows}
-                previous = [row for row in json.loads(index["items_json"]) if row["id"] not in ids]
-                index_rows = (index_rows + previous)[:PER_SOURCE]
+                # Retain the failed charts, without reviving episodes already
+                # removed on a chart that did return successfully.
+                failed = {_hash(source)[:24] for source in lookup["failed_sources"]}
+                ids = {(row.get("provider"), row["id"]) for row in index_rows}
+                previous = [row for row in json.loads(index["items_json"])
+                            if (row.get("provider") in failed or not row.get("provider"))
+                            and (row.get("provider"), row["id"]) not in ids]
+                index_rows = chart_window(index_rows + previous, "provider", PER_SOURCE)
             _snapshot(conn, uid, key="index", name="站外索引", mode="index", items=index_rows,
                       warning="部分索引未查完，可稍后重试。" if partial else "")
             changed += 1
@@ -370,30 +395,43 @@ def _saved(conn, uid):
     return found
 
 
+def _follows(conn, uid):
+    return {r[0] for r in conn.execute("SELECT series_key FROM short_drama_follows WHERE user_id=?", (uid,))}
+
+
+def _preferred(matches, follows):
+    # Repeated links are the same file. Respect an explicit follow when
+    # titles disagree, then prefer a numbered episode over a bare title.
+    return max(matches, default=None, key=lambda it: (
+        it["key"] in follows, bool(it["number"]), bool(it["season"]),
+    ))
+
+
 def _group(rows, follows, saved):
-    feeds, by_key, seen = [], {}, {}
+    feeds, by_key, by_episode = [], {}, {}
     for row in rows:
         items = json.loads(row["items_json"])
         feeds.append({k: row[k] for k in ("id", "name", "mode", "warning", "updated_at")} | {"count": len(items)})
-        for it in items:
-            key = it["key"]
-            if it["id"] not in seen:
-                group = by_key.setdefault(key, {
-                    "key": key, "title": it["series"], "following": key in follows, "rank": 0,
-                    "ranked": False, "sources": [], "episodes": [],
-                })
-                ep = {k: it[k] for k in ("id", "title", "label", "kind", "size_text", "season", "number")}
-                ep.update(sources=[], saved=resource_identity(it["uri"]) in saved,
-                          page_url=it["uri"] if it["kind"] == "page" else "")
-                group["episodes"].append(ep)
-                seen[it["id"]] = group, ep
-            else:
-                group, ep = seen[it["id"]]
-            if it["rank"] and (not group["ranked"] or it["rank"] < group["rank"]):
-                group.update(rank=it["rank"], ranked=True, rank_source=row["name"])
+        for item in items:
+            source = item.get("provider_name") or row["name"]
+            by_episode.setdefault(item["id"], []).append((item, source))
+    for matches in by_episode.values():
+        it = _preferred((item for item, _ in matches), follows)
+        key = it["key"]
+        group = by_key.setdefault(key, {
+            "key": key, "title": it["series"], "following": key in follows, "rank": 0,
+            "ranked": False, "sources": [], "episodes": [],
+        })
+        ep = {k: it[k] for k in ("id", "title", "label", "kind", "size_text", "season", "number")}
+        ep.update(sources=[], saved=resource_identity(it["uri"]) in saved,
+                  page_url=it["uri"] if it["kind"] == "page" else "")
+        group["episodes"].append(ep)
+        for item, source in matches:
+            if item["rank"] and (not group["ranked"] or item["rank"] < group["rank"]):
+                group.update(rank=item["rank"], ranked=True, rank_source=source)
             for obj in (group, ep):
-                if row["name"] not in obj["sources"]:
-                    obj["sources"].append(row["name"])
+                if source not in obj["sources"]:
+                    obj["sources"].append(source)
     for group in by_key.values():
         group["episodes"].sort(key=lambda ep: (ep["season"], ep["number"] or 10000))
         group["episode_count"] = len({(ep["season"], ep["number"]) for ep in group["episodes"] if ep["number"]})
@@ -408,7 +446,7 @@ def read(ctx, user, message=""):
         uid = user.user_id
         conn.execute("BEGIN")
         rows = _sources(conn, uid)
-        follows = {r[0] for r in conn.execute("SELECT series_key FROM short_drama_follows WHERE user_id=?", (uid,))}
+        follows = _follows(conn, uid)
         feeds, items = _group(rows, follows, _saved(conn, uid) if rows else set())
     return dict(can_fetch=user.is_admin, feeds=feeds, items=items, message=message)
 
@@ -448,8 +486,9 @@ def follow(ctx, user, key, enabled):
 
 def keep(ctx, user, episode_id):
     with ctx.db.user_db() as conn:
+        conn.execute("BEGIN")
         entries = (i for s in _sources(conn, user.user_id) for i in json.loads(s["items_json"]))
-        ep = next((i for i in entries if i["id"] == episode_id), None)
+        ep = _preferred((i for i in entries if i["id"] == episode_id), _follows(conn, user.user_id))
     if not ep:
         raise DramaError("这一集已不在当前来源中，请刷新后再选。")
     if ep["kind"] == "page":
