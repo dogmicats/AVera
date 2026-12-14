@@ -212,7 +212,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
         <div
           className={[
             'absolute top-2 right-2 flex flex-wrap justify-end items-center gap-1 max-w-[calc(100%-3rem)] z-20 transition-opacity duration-150',
-            hovered ? 'opacity-100' : 'opacity-0 pointer-events-none',
+            hovered ? 'opacity-100' : 'opacity-0 pointer-events-none focus-within:opacity-100 focus-within:pointer-events-auto',
           ].join(' ')}
         >
           <button

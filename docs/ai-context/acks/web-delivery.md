@@ -80,3 +80,17 @@
 - 第 2530 像素回退，修前从播放器回到 2302，修后从详情和播放器都回到 2530，同样的十张卡。主动展开本地四帧，108 秒绿色片段落 51.51 秒，49 秒蓝色剪辑落 22.47 秒。网盘不触发取样。断图可重试、换文件拒跳，受限账号不见原图。开挑片面板保持 9.25 秒后关闭，原 8.5 秒轮播恢复于 8.51 秒。另一页退出前仍有 12 处标题、1 组编号和图片，修后全空。两份程序带入恢复实测，自动化原先只找手输框，被正常出现的头像选择挡住。改走真实账号卡片从头复验。五次重开均正确续播，停止到进程退出 9.07 / 0.74 / 0.88 / 0.73 / 0.66 秒。退回第二份仍四星，新副本改五星，互相未写入。
 - 常规 Neon 两次交付复核只认可 Windows Web 合成隔离范围，未签正式完整交付。补 Chrome 无悬停触屏实测，详情更多可连续留 4 部，末张取样展开上下范围 571–817，收起后坐标回到 201,386，滚动量 273 不变。发现 390 宽菜单跑出左缘，单独补一轮修订。托盘偶发 9 秒与已知活动连接排空现象相符，不推断该次必为同一原因。原生设备和真实外站仍待核。
 - B03 / 01｜原订阅池追更习惯｜B03-01-v1，专用巡检 2363791a7b911edc0bd0｜首次未查还叫重试，实际范围需核｜未改原行为｜390 真实成品初次追更对照｜HIGH_RESERVE_WAIT 待复核｜主线等专用回执，不借普通账号。
+
+### 03 窄屏修订登记 · 20:50
+
+- 按正式交付复核的触屏反例，补 Web pages/DetailPage.tsx 既有更多菜单定位和 components/media/PosterCard.tsx 键盘可达性。390 无悬停设备点四部可操作却菜单左端超出屏幕，额外遮住底部。原 03 已留存，修订另存，不覆盖。
+
+### 04 登记 · 2026-12-14 20:51 · 作品与画面重逢
+
+- 同一开发与主线整合批次继续，独立保留前 3 份，沿用 integration-build、sandbox-8780 资源锁。当前只处理 C01/C03/C07、D01/D02/D04 与 P06–P10 的交叉。按原先入口对照。阶段代号仅为连续成品序号，不表示总纲里整个阶段或 Native 端已经过验。
+- 已读旧 self 版 CollectionSheet、RatingStars、MyCommentsPage、MyAnnotationsPage 的载入保存、撤销、作品和版本分组跳转，以及原 collections/highlights 服务端实现。旧批注和弹幕基底边界不变。依托既有表与原操作，新增只能看本人的记录汇合、回看时复核原版。Neon 认为评分旁常驻入口会挤，接受改在原有记录区和我的内自然露出。有证据的单条件换向提案进图片查看器，原图和不可确定保持原样。原推荐与播放器内核冻结。
+- 主线负责 server/domains/{media_experience,discovery,personal_memory}.py、server/compat/m35_compat.py、server/api/v1/*memory*、server/ai/vision.py、server/{context,app}.py、server/db/{schema,connection}.py、相关 tests 与 tools/build_portable.py。前端按隔离实作陆续回收 Web components/{overlays/LightboxModal,PersonalMemory,ExploreStill}.tsx、pages/{DetailPage,MinePage,PlayerPage}.tsx、api/{client,personalMemory}.ts、types/amane.ts 及必要的同题适配。与早先未提交的五处前端接线分开保留。
+
+### 03R 留存 · 2026-12-14 20:55:01
+
+- 触屏模式旧版点更多时实际字列越过左缘。修订后 390 宽菜单位置 12,385.5，大小 224×370。末项可滚到，原动作未删。无鼠标选四部，第四部展开再收起同坐标，反向 Tab 可达且普通 Tab 仍收放。五次独立升级重开 2.49、2.79、2.50、2.68、9.20 秒退出，仍有一次等待网络排空的时长，说明中提示托盘消失后切换版本。校验 SHA256 8feca288ad16758ba4da726c9780382dac75a02fc263ac7796817071aea4e04b。03 和 03R 不相互覆盖。专用通道仍为 HIGH_RESERVE_WAIT。

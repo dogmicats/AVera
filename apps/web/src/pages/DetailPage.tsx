@@ -341,6 +341,7 @@ export const DetailPage: React.FC = () => {
   const [resumePickerOpen, setResumePickerOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const morePanelRef = useRef<HTMLDivElement | null>(null);
   const localCopiesUserScope = getLocalCopiesUserScope(authUser, capabilities);
   const pageVisible = usePageVisible();
   const [copyConfirmSourceId, setCopyConfirmSourceId] = useState<number | null>(null);
@@ -362,6 +363,29 @@ export const DetailPage: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [resumePickerOpen]);
 
+  React.useLayoutEffect(() => {
+    if (!moreMenuOpen) return;
+    const anchor = moreMenuRef.current;
+    const panel = morePanelRef.current;
+    if (!anchor || !panel) return;
+    const place = () => {
+      const target = anchor.getBoundingClientRect();
+      const width = document.documentElement.clientWidth;
+      const left = Math.max(12, Math.min(target.right - panel.offsetWidth, width - panel.offsetWidth - 12));
+      panel.style.left = (left - target.left) + 'px';
+      const bottom = window.innerHeight - (width < 768 ? 88 : 16);
+      const below = bottom - target.bottom - 8;
+      const above = target.top - 80;
+      const up = panel.scrollHeight + 2 > below && above > below;
+      panel.style.maxHeight = Math.max(112, Math.floor(up ? above : below)) + 'px';
+      panel.style.top = up ? 'auto' : 'calc(100% + 8px)';
+      panel.style.bottom = up ? 'calc(100% + 8px)' : 'auto';
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
+  }, [moreMenuOpen]);
+
   useEffect(() => {
     if (!moreMenuOpen) return;
     const onDown = (ev: PointerEvent) => {
@@ -369,8 +393,17 @@ export const DetailPage: React.FC = () => {
         setMoreMenuOpen(false);
       }
     };
+    const onEscape = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      setMoreMenuOpen(false);
+      moreMenuRef.current?.querySelector('button')?.focus({ preventScroll: true });
+    };
     document.addEventListener('pointerdown', onDown, true);
-    return () => document.removeEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('keydown', onEscape);
+    };
   }, [moreMenuOpen]);
 
   const { data: detail, isLoading } = useQuery({
@@ -948,7 +981,7 @@ export const DetailPage: React.FC = () => {
                   <MoreHorizontal className="w-4 h-4" /> 更多
                 </GlassCapsule>
                 {moreMenuOpen ? (
-                  <div className="absolute right-0 mt-2 w-56 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1 text-xs">
+                  <div ref={morePanelRef} className="absolute w-56 max-w-[calc(100vw-24px)] overflow-y-auto overscroll-contain rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1 text-xs">
                     {tonight.available ? (
                       <>
                         <button
