@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
+import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../core/formatters.dart';
 import '../core/models.dart';
@@ -60,6 +61,13 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   late final Player _player;
   late final VideoController _videoController;
   bool _handedOffToFloat = false;
+  AveraAppState? _boundApp;
+  AveraApiClient? _boundApi;
+  String _boundSessionKey = '';
+  String _boundDisplayName = '';
+  bool _hasPlaybackStarted = false;
+  Future<void>? _inFlightSave;
+  String _inFlightSaveKey = '';
 
   // Live playback state
   Duration _position = Duration.zero;
@@ -99,6 +107,12 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     if (widget.reusedPlayer != null && widget.reusedController != null) {
       _player = widget.reusedPlayer!;
       _videoController = widget.reusedController!;
+      _position = _player.state.position;
+      _duration = _player.state.duration;
+      _playing = _player.state.playing;
+      if (_position > Duration.zero || _duration > Duration.zero || _playing) {
+        _hasPlaybackStarted = true;
+      }
     } else {
       _player = Player(
         configuration: const PlayerConfiguration(
@@ -109,17 +123,26 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     }
 
     _subs.add(_player.stream.position.listen((d) {
+      if (d > Duration.zero) _hasPlaybackStarted = true;
       if (!mounted) return;
       setState(() => _position = d);
       _checkPlotOnlySkip(d.inMilliseconds);
     }));
     _subs.add(_player.stream.duration.listen((d) {
+      if (d > Duration.zero) _hasPlaybackStarted = true;
       if (mounted) setState(() => _duration = d);
     }));
     _subs.add(_player.stream.playing.listen((p) {
+      if (p) _hasPlaybackStarted = true;
       if (!mounted) return;
       setState(() => _playing = p);
       WakelockPlus.toggle(enable: p);
+    }));
+    _subs.add(_player.stream.completed.listen((done) {
+      if (done) {
+        _hasPlaybackStarted = true;
+        unawaited(_saveProgress(true, completedOverride: true));
+      }
     }));
     _subs.add(_player.stream.buffering.listen((b) {
       if (mounted) setState(() => _buffering = b);
@@ -142,8 +165,41 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     _armHideControls();
   }
 
+  void _bindSession(AveraAppState app) {
+    if (_boundApp != null) return;
+    _boundApp = app;
+    _boundApi = app.api;
+    _boundSessionKey = app.api.sessionKey;
+    _boundDisplayName = app.displayName;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_boundApp == null) {
+      _bindSession(AveraAppScope.of(context));
+    }
+  }
+
+  bool _canWriteHistory() {
+    final app = _boundApp;
+    final api = _boundApi;
+    if (app == null || api == null) return false;
+    if (!app.isLoggedIn) return false;
+    if (!identical(app.api, api)) return false;
+    if (api.sessionKey != _boundSessionKey) return false;
+    if (_boundDisplayName.isNotEmpty &&
+        app.displayName.isNotEmpty &&
+        app.displayName != _boundDisplayName) {
+      return false;
+    }
+    if (widget.canonicalKey.trim().isEmpty) return false;
+    return true;
+  }
+
   Future<void> _bootPlayback() async {
     final app = AveraAppScope.of(context);
+    _bindSession(app);
     // Stop any previous float player before opening new media
     if (widget.reusedPlayer == null && app.floatPlayer.isActive) {
       app.floatPlayer.closeAndDispose();
@@ -252,6 +308,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   }
 
   void _stopImmediatelyForScreenLock() {
+    unawaited(_saveProgress(true));
     if (_playing) {
       _player.pause();
     }
@@ -262,7 +319,12 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (!mounted) return;
-    final app = AveraAppScope.of(context);
+    final app = _boundApp ?? AveraAppScope.of(context);
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      unawaited(_saveProgress(true));
+    }
     if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
       // Check screen-lock immediately & poll every 600ms while backgrounded
       PlaybackPlatformBridge.instance.isScreenOff().then((off) {
@@ -307,21 +369,46 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     ]);
   }
 
-  Future<void> _saveProgress(bool force) async {
-    if (!mounted) return;
-    final posSec = _position.inMilliseconds / 1000.0;
-    final durSec = _duration.inMilliseconds / 1000.0;
+  Future<void> _saveProgress(bool force, {bool completedOverride = false}) async {
+    if (!force && !mounted) return;
+    if (!_canWriteHistory()) return;
+    if (!_hasPlaybackStarted) return;
+    final rawPosMs = _position.inMilliseconds;
+    final rawDurMs = _duration.inMilliseconds;
+    final durSec = rawDurMs / 1000.0;
+    final posSec =
+        completedOverride && rawDurMs > 0 ? durSec : (rawPosMs / 1000.0);
+    if (!posSec.isFinite || !durSec.isFinite || posSec <= 0 || durSec <= 0) {
+      return;
+    }
     if (!force && posSec < 3) return;
-    final finished = durSec > 30 && (posSec / durSec) >= 0.95;
+    final finished =
+        completedOverride || (durSec > 30 && (posSec / durSec) >= 0.95);
+    final saveKey = '${posSec.round()}|${durSec.round()}|$finished';
+    if (_inFlightSave != null && _inFlightSaveKey == saveKey) return;
+    final api = _boundApi;
+    if (api == null) return;
+    _inFlightSaveKey = saveKey;
+    final future = () async {
+      try {
+        await api.upsertHistory(
+          canonicalKey: widget.canonicalKey,
+          position: posSec,
+          duration: durSec,
+          finished: finished,
+          fileKey: widget.fileKey,
+        );
+      } catch (_) {}
+    }();
+    _inFlightSave = future;
     try {
-      final app = AveraAppScope.of(context);
-      await app.api.upsertHistory(
-        canonicalKey: widget.canonicalKey,
-        position: posSec,
-        duration: durSec,
-        finished: finished,
-      );
-    } catch (_) {}
+      await future;
+    } finally {
+      if (identical(_inFlightSave, future)) {
+        _inFlightSave = null;
+        _inFlightSaveKey = '';
+      }
+    }
   }
 
   void _armHideControls() {

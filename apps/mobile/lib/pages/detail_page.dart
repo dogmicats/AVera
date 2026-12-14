@@ -53,10 +53,17 @@ class _DetailPageState extends State<DetailPage> {
   bool _loading = true;
   bool _plotExpanded = false;
   bool _rescraping = false;
+  bool _autoPlayConsumed = false;
+  bool _userPickedVersion = false;
   String _error = '';
+  int _loadSeq = 0;
+  String _loadedScopeKey = '';
 
   /// Single-consumption play start intent (`-1` = resume position, `>= 0` = explicit start).
   double _startAt = -1;
+
+  String _scopeKey(AveraAppState app) =>
+      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
 
   @override
   void initState() {
@@ -65,8 +72,69 @@ class _DetailPageState extends State<DetailPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final app = AveraAppScope.of(context);
+    final nextScope = _scopeKey(app);
+    if (_loadedScopeKey.isEmpty) {
+      _loadedScopeKey = nextScope;
+      return;
+    }
+    if (_loadedScopeKey != nextScope) {
+      _loadedScopeKey = nextScope;
+      _loadSeq++;
+      _detail = null;
+      _chapters = const [];
+      _similar = const [];
+      _defaultFileKey = '';
+      _userPickedVersion = false;
+      _error = '';
+      _loading = app.isLoggedIn;
+      if (app.isLoggedIn) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _load();
+        });
+      }
+    }
+  }
+
+  String _resolvePlayableUrl(AveraAppState app, MediaDetail d, MediaSource src) {
+    final offline = app.findOfflineTask(d.item.canonicalKey, src.fileKey);
+    if (offline != null &&
+        offline.status == 'done' &&
+        offline.localPath.isNotEmpty) {
+      return offline.localPath;
+    }
+    if (!src.isOnline) return '';
+    return src.playDirect.isNotEmpty ? src.playDirect : src.playRemux;
+  }
+
+  bool _isSourcePlayable(AveraAppState app, MediaDetail d, MediaSource src) =>
+      _resolvePlayableUrl(app, d, src).isNotEmpty;
+
+  PlaybackPlan _resolvePrimaryPlayPlan(
+    AveraAppState app, MediaDetail d, {String requested = ''}
+  ) => d.planPlayback(
+    requested: requested,
+    defaultKey: _defaultFileKey,
+    pickedHere: _userPickedVersion,
+    playable: (source) => _isSourcePlayable(app, d, source),
+  );
+
   Future<void> _load() async {
     final app = AveraAppScope.of(context);
+    final reqScope = _scopeKey(app);
+    _loadedScopeKey = reqScope;
+    if (!app.isLoggedIn) {
+      _loadSeq++;
+      setState(() {
+        _loading = false;
+        _error = '';
+      });
+      return;
+    }
+    final seq = ++_loadSeq;
     setState(() {
       _loading = _detail == null;
       _error = '';
@@ -80,67 +148,74 @@ class _DetailPageState extends State<DetailPage> {
       ]);
       final d = results[0] as MediaDetail;
       if (!mounted) return;
+      final currentApp = AveraAppScope.of(context);
+      if (seq != _loadSeq ||
+          _scopeKey(currentApp) != reqScope ||
+          !currentApp.isLoggedIn) {
+        return;
+      }
+      final choice = normalizeMediaFileKey(results[3] as String);
       setState(() {
         _detail = d;
         _chapters = results[1] as List<PlotChapter>;
         _similar = results[2] as List<MediaItem>;
-        _defaultFileKey = results[3] as String;
+        _defaultFileKey = choice.isNotEmpty
+            ? choice
+            : (d.sourceByKey(_defaultFileKey)?.fileKey ?? '');
         _loading = false;
       });
-      if (widget.autoPlayOnEnter && d.sources.isNotEmpty) {
-        final chosen = widget.initialFileKey.isNotEmpty
-            ? d.sources.firstWhere(
-                (s) => s.fileKey == widget.initialFileKey,
-                orElse: () => d.sources.first,
-              )
-            : d.sources.first;
-        _playSource(chosen);
-      }
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _error = '加载影片详情失败：$e';
-      });
-    }
-  }
-
-  void _triggerPlay({required bool fromStart}) {
-    final d = _detail;
-    if (d == null) return;
-    _startAt = fromStart ? 0 : -1;
-
-    if (d.sources.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('该条目暂无可播放的媒体文件')),
-      );
-      _startAt = -1;
-      return;
-    }
-
-    if (d.sources.length > 1) {
-      if (_defaultFileKey.isNotEmpty) {
-        final match = d.sources.where((s) => s.fileKey == _defaultFileKey).toList();
-        if (match.isNotEmpty && match.first.isOnline) {
-          _playSource(match.first);
-          return;
+      if (widget.autoPlayOnEnter && !_autoPlayConsumed) {
+        _autoPlayConsumed = true;
+        if (widget.initialFileKey.isNotEmpty) {
+          _playExplicitTarget(
+            sec: _startAt >= 0 ? _startAt : null,
+            fileKey: widget.initialFileKey,
+          );
+        } else if (_startAt >= 0) {
+          _playAt(_startAt);
+        } else {
+          _triggerPlay(fromStart: false);
         }
       }
-      _showVersionSheet();
-      return;
+    } catch (_) {
+      if (!mounted) return;
+      final currentApp = AveraAppScope.of(context);
+      if (seq != _loadSeq || _scopeKey(currentApp) != reqScope) return;
+      setState(() {
+        _loading = false;
+        _error = '请检查网络连接后重试';
+      });
     }
-
-    _playSource(d.sources.first);
   }
 
-  void _playAt(double sec, {String fileKey = ''}) {
+  void _triggerPlay({required bool fromStart}) =>
+      _playExplicitTarget(sec: fromStart ? 0 : null);
+
+  void _playAt(double sec, {String fileKey = ''}) =>
+      _playExplicitTarget(sec: sec, fileKey: fileKey);
+
+  void _playExplicitTarget({double? sec, String fileKey = ''}) {
     final d = _detail;
-    if (d == null || d.sources.isEmpty) return;
-    _startAt = sec < 0 ? 0 : sec;
-    final src = fileKey.isNotEmpty
-        ? d.sources.firstWhere((s) => s.fileKey == fileKey, orElse: () => d.sources.first)
-        : d.sources.first;
-    _playSource(src);
+    if (d == null) return;
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn || _loadedScopeKey != _scopeKey(app)) return;
+    final plan = _resolvePrimaryPlayPlan(app, d, requested: fileKey);
+    final target = plan.directSource;
+    _startAt = sec != null && sec.isFinite && sec >= 0 ? sec : -1;
+    if (target != null) {
+      _playSource(target);
+      return;
+    }
+    // An explicit start belongs to its original cut. A replacement can only
+    // use its own history. A deliberate restart still starts at zero.
+    if (fileKey.isNotEmpty || !plan.requireManualChoice) _startAt = -1;
+    if (plan.requireManualChoice) {
+      _showVersionSheet(notice: plan.notice);
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(plan.notice)),
+    );
   }
 
   void _playSource(MediaSource src) {
@@ -151,19 +226,22 @@ class _DetailPageState extends State<DetailPage> {
     final explicitStart = _startAt;
     _startAt = -1;
 
-    final startPos = explicitStart >= 0
-        ? explicitStart
-        : (d.resumable ? d.item.history.position : 0.0);
+    final startPos =
+        explicitStart >= 0 ? explicitStart : d.positionFor(src);
 
     // Prefer local offline cached file if downloaded!
-    final offline = app.findOfflineTask(d.item.canonicalKey, src.fileKey);
-    final url = (offline != null && offline.status == 'done' && offline.localPath.isNotEmpty)
-        ? offline.localPath
-        : (src.playDirect.isNotEmpty ? src.playDirect : src.playRemux);
+    final url = _resolvePlayableUrl(app, d, src);
 
     if (url.isEmpty) {
+      final hasSaved = d.positionFor(src) > 5;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('该版本文件当前处于冷盘离线状态，无法直接起播')),
+        SnackBar(
+          content: Text(
+            hasSaved
+                ? '该版本文件当前处于离线状态（观看进度已保留），无法直接起播'
+                : '该版本文件当前处于冷盘离线状态，无法直接起播',
+          ),
+        ),
       );
       return;
     }
@@ -183,13 +261,19 @@ class _DetailPageState extends State<DetailPage> {
             ),
           ),
         )
-        .then((_) => _load());
+        .then((_) {
+      if (mounted) _load();
+    });
   }
 
-  void _showVersionSheet() {
+  void _showVersionSheet({String? notice}) {
     final d = _detail;
     if (d == null) return;
     final app = AveraAppScope.of(context);
+    final plan = _resolvePrimaryPlayPlan(app, d);
+    final openedScope = _scopeKey(app);
+    final sheetNotice =
+        (notice != null && notice.isNotEmpty) ? notice : plan.notice;
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: Colors.transparent,
@@ -203,71 +287,145 @@ class _DetailPageState extends State<DetailPage> {
           ),
           child: SafeArea(
             top: false,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '选择播放版本（共 ${d.sources.length} 个文件）',
-                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
-                ),
-                const SizedBox(height: 10),
-                for (final src in d.sources)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Material(
-                      color: pal.card,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        side: BorderSide(
-                          color: src.fileKey == _defaultFileKey ? pal.ink : AveraTokens.stroke,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '选择播放版本（共 ${d.sources.length} 个文件）',
+                    style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
+                  ),
+                  if (sheetNotice.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: pal.card,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: pal.ink.withValues(alpha: 0.35), width: 0.75),
+                      ),
+                      child: Text(
+                        sheetNotice,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          height: 1.4,
+                          color: AveraTokens.textDim,
                         ),
                       ),
-                      clipBehavior: Clip.antiAlias,
-                      child: ListTile(
-                      dense: true,
-                      title: Text(
-                        src.fileName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary),
-                      ),
-                      subtitle: Text(
-                        '${src.isOnline ? "在线" : "离线"} · ${sizeText(src.fileSize)} ${src.versionTags.join(" ")}',
-                        style: const TextStyle(fontSize: 11, color: AveraTokens.textDim),
-                      ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            icon: const Icon(Icons.download_rounded, size: 18, color: AveraTokens.textDim),
-                            onPressed: () async {
-                              final msg = await app.enqueueOfflineDownload(
-                                canonicalKey: d.item.canonicalKey,
-                                fileKey: src.fileKey,
-                                number: d.item.number,
-                                title: d.item.title,
-                                streamUrl: src.playDirect,
-                                poster: d.item.bestPoster,
-                              );
-                              if (ctx.mounted) {
-                                ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(msg)));
-                              }
-                            },
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  for (final src in d.sources)
+                    Builder(
+                      builder: (_) {
+                        final offline = app.findOfflineTask(d.item.canonicalKey, src.fileKey);
+                        final hasOffline = offline != null &&
+                            offline.status == 'done' &&
+                            offline.localPath.isNotEmpty;
+                        final playable = _isSourcePlayable(app, d, src);
+                        final verPos = d.positionFor(src);
+                        final rv = d.item.history.versionFor(src.fileKey);
+                        final isMatchedKey =
+                            normalizeMediaFileKey(src.fileKey) == d.item.history.resumeFileKey &&
+                                d.item.history.resumeFileKey.isNotEmpty;
+                        final isFinished = rv?.finished == true ||
+                            (rv == null && isMatchedKey && d.item.history.finished);
+                        final statusLabel = src.isOnline
+                            ? '在线'
+                            : (hasOffline ? '已缓存' : '离线');
+                        final progressLabel = verPos > 5
+                            ? (playable
+                                ? ' · 续播 ${clock(verPos)}'
+                                : ' · 进度 ${clock(verPos)} 已保留')
+                            : (isFinished ? ' · 已看完' : '');
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Material(
+                            color: pal.card,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              side: BorderSide(
+                                color: _defaultFileKey.isNotEmpty &&
+                                        normalizeMediaFileKey(src.fileKey) ==
+                                            normalizeMediaFileKey(_defaultFileKey)
+                                    ? pal.ink
+                                    : AveraTokens.stroke,
+                              ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: ListTile(
+                              dense: true,
+                              title: Text(
+                                src.fileName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary),
+                              ),
+                              subtitle: Text(
+                                '$statusLabel · ${sizeText(src.fileSize)} ${src.versionTags.join(" ")}$progressLabel',
+                                style: const TextStyle(fontSize: 11, color: AveraTokens.textDim),
+                              ),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(Icons.download_rounded, size: 18, color: AveraTokens.textDim),
+                                    onPressed: () async {
+                                      final msg = await app.enqueueOfflineDownload(
+                                        canonicalKey: d.item.canonicalKey,
+                                        fileKey: src.fileKey,
+                                        number: d.item.number,
+                                        title: d.item.title,
+                                        streamUrl: src.playDirect,
+                                        poster: d.item.bestPoster,
+                                      );
+                                      if (ctx.mounted) {
+                                        ScaffoldMessenger.of(ctx).showSnackBar(SnackBar(content: Text(msg)));
+                                      }
+                                    },
+                                  ),
+                                  Icon(
+                                    Icons.play_circle_fill_rounded,
+                                    color: playable ? pal.accent : AveraTokens.textFaint,
+                                    size: 28,
+                                  ),
+                                ],
+                              ),
+                              onTap: () {
+                                if (!playable) {
+                                  ScaffoldMessenger.of(ctx).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        verPos > 5
+                                            ? '该版本当前处于离线状态（观看进度已保留），无法起播'
+                                            : '该版本当前处于离线状态，无法起播',
+                                      ),
+                                    ),
+                                  );
+                                  return;
+                                }
+                                Navigator.of(ctx).pop();
+                                if (!mounted || !app.isLoggedIn ||
+                                    openedScope != _scopeKey(app) ||
+                                    !identical(d, _detail)) {
+                                  return;
+                                }
+                                setState(() {
+                                  _defaultFileKey = src.fileKey;
+                                  _userPickedVersion = true;
+                                });
+                                unawaited(app.api.saveStreamChoice(d.item.canonicalKey, src.fileKey).catchError((_) {}));
+                                _playSource(src);
+                              },
+                            ),
                           ),
-                          Icon(Icons.play_circle_fill_rounded, color: pal.accent, size: 28),
-                        ],
-                      ),
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        _defaultFileKey = src.fileKey;
-                        unawaited(app.api.saveStreamChoice(d.item.canonicalKey, src.fileKey).catchError((_) {}));
-                        _playSource(src);
+                        );
                       },
                     ),
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         );
@@ -458,6 +616,9 @@ class _DetailPageState extends State<DetailPage> {
     final dom = parseHexColor(d?.palette.dominant);
     final sec = parseHexColor(d?.palette.secondary);
     final top = MediaQuery.paddingOf(context).top;
+    final playPlan = d != null ? _resolvePrimaryPlayPlan(app, d) : null;
+    final showResume = playPlan?.showResumeCta == true;
+    final resumeSec = playPlan?.resumeSec ?? 0.0;
 
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
@@ -566,8 +727,8 @@ class _DetailPageState extends State<DetailPage> {
                                         ),
                                         const SizedBox(height: 7),
                                         Text(
-                                          d?.resumable == true
-                                              ? '继续播放 ${clock(d!.item.history.position)}'
+                                          showResume
+                                              ? '继续播放 ${clock(resumeSec)}'
                                               : '播放',
                                           style: const TextStyle(
                                             fontSize: 11,
@@ -732,9 +893,9 @@ class _DetailPageState extends State<DetailPage> {
                                   children: [
                                     Expanded(
                                       child: GlassPrimaryButton(
-                                        label: d?.resumable == true ? '继续播放' : '立即播放',
-                                        subLabel: d?.resumable == true
-                                            ? '${clock(d!.item.history.position)} 起'
+                                        label: showResume ? '继续播放' : '立即播放',
+                                        subLabel: showResume
+                                            ? '${clock(resumeSec)} 起'
                                             : null,
                                         icon: Icons.play_arrow_rounded,
                                         height: 46,
@@ -743,7 +904,7 @@ class _DetailPageState extends State<DetailPage> {
                                         onTap: () => _triggerPlay(fromStart: false),
                                       ),
                                     ),
-                                    if (d?.resumable == true) ...[
+                                    if (showResume) ...[
                                       const SizedBox(width: 10),
                                       GlassCapsule(
                                         icon: Icons.skip_previous_rounded,
@@ -759,7 +920,7 @@ class _DetailPageState extends State<DetailPage> {
                                         icon: Icons.layers_outlined,
                                         size: 46,
                                         radius: 23,
-                                        onTap: _showVersionSheet,
+                                        onTap: () => _showVersionSheet(),
                                       ),
                                     ],
                                   ],

@@ -43,6 +43,8 @@ class _HomePageState extends State<HomePage> {
   int _heroIdx = 0;
   int _dailySeg = 0; // 0 = 影片, 1 = 桥段
   double _lastOffset = 0;
+  int _loadSeq = 0;
+  String _loadedScopeKey = '';
 
   List<MediaItem> _heroItems = const [];
   List<MediaItem> _continueItems = const [];
@@ -50,6 +52,32 @@ class _HomePageState extends State<HomePage> {
   List<Map<String, dynamic>> _dailyScenes = const [];
   Color? _heroTint;
   Color? _heroTint2;
+
+  String _scopeKey(AveraAppState app) =>
+      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
+
+  List<MediaItem> _parseMediaList(dynamic raw) {
+    if (raw is List) {
+      return raw
+          .whereType<Map>()
+          .map((e) => MediaItem.fromJson(Map<String, dynamic>.from(e)))
+          .toList();
+    }
+    if (raw is Map) {
+      return [MediaItem.fromJson(Map<String, dynamic>.from(raw))];
+    }
+    return const [];
+  }
+
+  List<Map<String, dynamic>> _parseMapList(dynamic raw) {
+    if (raw is List) {
+      return raw
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    }
+    return const [];
+  }
 
   @override
   void initState() {
@@ -65,6 +93,36 @@ class _HomePageState extends State<HomePage> {
         curve: Curves.easeOutCubic,
       );
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final app = AveraAppScope.of(context);
+    final nextScope = _scopeKey(app);
+    if (_loadedScopeKey.isEmpty) {
+      _loadedScopeKey = nextScope;
+      return;
+    }
+    if (_loadedScopeKey != nextScope) {
+      _loadedScopeKey = nextScope;
+      _loadSeq++;
+      _heroItems = const [];
+      _continueItems = const [];
+      _dailyFilms = const [];
+      _dailyScenes = const [];
+      _heroTint = null;
+      _heroTint2 = null;
+      _heroIdx = 0;
+      _dailySeg = 0;
+      _error = '';
+      _loading = app.isLoggedIn;
+      if (app.isLoggedIn) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _load();
+        });
+      }
+    }
   }
 
   @override
@@ -89,10 +147,23 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _load() async {
     final app = AveraAppScope.of(context);
+    final reqScope = _scopeKey(app);
+    _loadedScopeKey = reqScope;
     if (!app.isLoggedIn) {
-      setState(() => _loading = false);
+      _loadSeq++;
+      setState(() {
+        _heroItems = const [];
+        _continueItems = const [];
+        _dailyFilms = const [];
+        _dailyScenes = const [];
+        _heroTint = null;
+        _heroTint2 = null;
+        _error = '';
+        _loading = false;
+      });
       return;
     }
+    final seq = ++_loadSeq;
     setState(() {
       _loading = _heroItems.isEmpty && _dailyFilms.isEmpty;
       _error = '';
@@ -100,43 +171,88 @@ class _HomePageState extends State<HomePage> {
     try {
       final results = await Future.wait<dynamic>([
         app.api.getBanners(limit: 8).catchError((_) => <MediaItem>[]),
-        app.api
-            .listCatalogItems({'state': 'playing', 'sort': 'recent', 'limit': '16'})
-            .then((r) => r.items)
-            .catchError((_) => <MediaItem>[]),
-        app.api.getDaily(limit: 16).catchError((_) => <String, dynamic>{}),
-        app.api
-            .listCatalogItems({'sort': 'recent', 'limit': '16'})
-            .then((r) => r.items)
-            .catchError((_) => <MediaItem>[]),
+        app.api.getUserHome(),
       ]);
 
-      final banners = results[0] as List<MediaItem>;
-      final cont = results[1] as List<MediaItem>;
-      final dailyMap = results[2] as Map<String, dynamic>;
-      final recent = results[3] as List<MediaItem>;
+      final origBanners = results[0] as List<MediaItem>;
+      final home = results[1] as Map<String, dynamic>;
 
-      final dailyRaw = (dailyMap['items'] ?? dailyMap['films'] ?? const []) as List<dynamic>;
-      final dailyFilms = dailyRaw
-          .whereType<Map<String, dynamic>>()
-          .map(MediaItem.fromJson)
+      final homeBanners = _parseMediaList(home['banners']);
+      final homeHero = _parseMediaList(home['hero']);
+
+      final rawDaily = home['daily'];
+      List<MediaItem> dailyFilms = const [];
+      List<Map<String, dynamic>> dailyScenes = const [];
+      if (rawDaily is List) {
+        dailyFilms = _parseMediaList(rawDaily);
+      } else if (rawDaily is Map) {
+        final dm = Map<String, dynamic>.from(rawDaily);
+        dailyFilms = _parseMediaList(dm['items'] ?? dm['films']);
+        dailyScenes = _parseMapList(dm['scenes'] ?? dm['highlights']);
+      }
+      if (dailyScenes.isEmpty) {
+        dailyScenes = _parseMapList(
+          home['daily_scenes'] ?? home['scenes'] ?? home['highlights'],
+        );
+      }
+
+      final rawContinue = home['continue_watching'] ?? home['continue'];
+      final cont = _parseMediaList(rawContinue)
+          .where((item) =>
+              item.canonicalKey.isNotEmpty &&
+              item.history.hasContinueProgress)
           .toList();
-      final sceneRaw = (dailyMap['scenes'] ?? dailyMap['highlights'] ?? const []) as List<dynamic>;
-      final dailyScenes = sceneRaw.whereType<Map<String, dynamic>>().toList();
+
+      var recent = _parseMediaList(
+        home['recent'] ?? home['recently_added'] ?? home['latest'],
+      );
+      final hasHeroCandidate =
+          origBanners.isNotEmpty || homeBanners.isNotEmpty || homeHero.isNotEmpty;
+      if (recent.isEmpty && (!hasHeroCandidate || dailyFilms.isEmpty)) {
+        recent = await app.api
+            .listCatalogItems({'sort': 'recent', 'limit': '16'})
+            .then((r) => r.items)
+            .catchError((_) => <MediaItem>[]);
+      }
 
       if (!mounted) return;
+      final currentApp = AveraAppScope.of(context);
+      if (seq != _loadSeq ||
+          _scopeKey(currentApp) != reqScope ||
+          !currentApp.isLoggedIn) {
+        return;
+      }
+
+      final nextHero = origBanners.isNotEmpty
+          ? origBanners
+          : (homeBanners.isNotEmpty
+              ? homeBanners
+              : (homeHero.isNotEmpty ? homeHero : recent.take(6).toList()));
+      final nextDaily = dailyFilms.isNotEmpty ? dailyFilms : recent;
+      final nextHeroIdx = nextHero.isEmpty
+          ? 0
+          : _heroIdx.clamp(0, nextHero.length - 1);
+      final heroIdxChanged = nextHeroIdx != _heroIdx;
+
       setState(() {
-        _heroItems = banners.isNotEmpty ? banners : recent.take(6).toList();
+        _heroItems = nextHero;
+        _heroIdx = nextHeroIdx;
         _continueItems = cont;
-        _dailyFilms = dailyFilms.isNotEmpty ? dailyFilms : recent;
+        _dailyFilms = nextDaily;
         _dailyScenes = dailyScenes;
+        if (_dailyScenes.isEmpty) _dailySeg = 0;
         _loading = false;
       });
-      _loadHeroPalette(0);
-    } catch (e) {
+      if (heroIdxChanged && _heroCtrl.hasClients && nextHero.isNotEmpty) {
+        _heroCtrl.jumpToPage(nextHeroIdx);
+      }
+      _loadHeroPalette(nextHeroIdx);
+    } catch (_) {
       if (!mounted) return;
+      final currentApp = AveraAppScope.of(context);
+      if (seq != _loadSeq || _scopeKey(currentApp) != reqScope) return;
       setState(() {
-        _error = '$e';
+        _error = '请检查网络连接或服务端状态后重试';
         _loading = false;
       });
     }
@@ -145,26 +261,35 @@ class _HomePageState extends State<HomePage> {
   Future<void> _loadHeroPalette(int idx) async {
     if (idx < 0 || idx >= _heroItems.length) return;
     final app = AveraAppScope.of(context);
+    final reqScope = _scopeKey(app);
+    final seq = _loadSeq;
     final item = _heroItems[idx];
     if (item.canonicalKey.isEmpty) return;
-    final pal = await app.api.getPalette(item.canonicalKey);
-    if (!mounted || idx != _heroIdx) return;
-    setState(() {
-      _heroTint = parseHexColor(pal.dominant);
-      _heroTint2 = parseHexColor(pal.secondary);
-    });
+    try {
+      final pal = await app.api.getPalette(item.canonicalKey);
+      if (!mounted || seq != _loadSeq || idx != _heroIdx) return;
+      if (_scopeKey(AveraAppScope.of(context)) != reqScope) return;
+      setState(() {
+        _heroTint = parseHexColor(pal.dominant);
+        _heroTint2 = parseHexColor(pal.secondary);
+      });
+    } catch (_) {}
   }
 
   void _openDetail(MediaItem item, {bool autoPlay = false}) {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => DetailPage(
-          canonicalKey: item.canonicalKey,
-          previewItem: item,
-          autoPlayOnEnter: autoPlay,
-        ),
-      ),
-    );
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute(
+            builder: (_) => DetailPage(
+              canonicalKey: item.canonicalKey,
+              previewItem: item,
+              autoPlayOnEnter: autoPlay,
+            ),
+          ),
+        )
+        .then((_) {
+      if (mounted) _load();
+    });
   }
 
   @override
@@ -546,7 +671,9 @@ class _HomePageState extends State<HomePage> {
                           Row(
                             children: [
                               GlassPrimaryButton(
-                                label: item.history.position > 0 ? '继续播放' : '立即播放',
+                                label: (!item.history.finished && item.history.position > 0)
+                                    ? '继续播放'
+                                    : '立即播放',
                                 icon: Icons.play_arrow_rounded,
                                 height: 38,
                                 startColor: _heroTint,
@@ -1015,7 +1142,8 @@ class _HomePageState extends State<HomePage> {
                   return GestureDetector(
                     onTap: ck.isEmpty
                         ? null
-                        : () => Navigator.of(context).push(
+                        : () => Navigator.of(context)
+                            .push(
                               MaterialPageRoute(
                                 builder: (_) => DetailPage(
                                   canonicalKey: ck,
@@ -1023,7 +1151,10 @@ class _HomePageState extends State<HomePage> {
                                   autoPlayOnEnter: true,
                                 ),
                               ),
-                            ),
+                            )
+                            .then((_) {
+                              if (mounted) _load();
+                            }),
                     child: Container(
                       width: 224,
                       padding: const EdgeInsets.all(12),

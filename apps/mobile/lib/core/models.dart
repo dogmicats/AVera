@@ -27,6 +27,42 @@ class MediaUrls {
   }
 }
 
+String normalizeMediaFileKey(String? raw) {
+  final s = (raw ?? '').trim();
+  if (s.isEmpty) return '';
+  if (RegExp(r'^\d+$').hasMatch(s)) return 'f$s';
+  return s;
+}
+
+class ResumeVersion {
+  const ResumeVersion({
+    required this.fileKey,
+    this.position = 0,
+    this.duration = 0,
+    this.finished = false,
+    this.label = '',
+  });
+
+  final String fileKey;
+  final double position;
+  final double duration;
+  final bool finished;
+  final String label;
+
+  bool get resumable =>
+      position.isFinite && position > 5;
+
+  factory ResumeVersion.fromJson(Map<String, dynamic> json) {
+    return ResumeVersion(
+      fileKey: normalizeMediaFileKey('${json['file_key'] ?? ''}'),
+      position: _parseFiniteNum(json['position']) ?? 0,
+      duration: _parseFiniteNum(json['duration']) ?? 0,
+      finished: json['finished'] == true || json['finished'] == 1,
+      label: '${json['label'] ?? ''}',
+    );
+  }
+}
+
 class MediaHistory {
   const MediaHistory({
     this.position = 0,
@@ -34,6 +70,10 @@ class MediaHistory {
     this.finished = false,
     this.plays = 0,
     this.playedAt = '',
+    this.resumeStatus = '',
+    this.resumeFileKey = '',
+    this.resumeLabel = '',
+    this.resumeVersions = const [],
   });
 
   final double position;
@@ -41,20 +81,52 @@ class MediaHistory {
   final bool finished;
   final int plays;
   final String playedAt;
+  final String resumeStatus;
+  final String resumeFileKey;
+  final String resumeLabel;
+  final List<ResumeVersion> resumeVersions;
 
   double get progressRatio {
     if (duration <= 0 || position <= 0) return 0;
     return (position / duration).clamp(0.0, 1.0);
   }
 
+  bool get hasResumableProgress =>
+      position.isFinite && position > 5;
+
+  bool get hasContinueProgress =>
+      !finished &&
+      position.isFinite &&
+      position > 0 &&
+      !(duration > 0 && position >= duration);
+
+  ResumeVersion? versionFor(String fileKey) {
+    final fk = normalizeMediaFileKey(fileKey);
+    if (fk.isEmpty) return null;
+    for (final v in resumeVersions) {
+      if (v.fileKey == fk) return v;
+    }
+    return null;
+  }
+
   factory MediaHistory.fromJson(Map<String, dynamic>? json) {
     if (json == null) return const MediaHistory();
+    final rawVersions = (json['resume_versions'] as List?) ?? const [];
     return MediaHistory(
-      position: (json['position'] as num?)?.toDouble() ?? 0,
-      duration: (json['duration'] as num?)?.toDouble() ?? 0,
+      position: _parseFiniteNum(json['position']) ?? 0,
+      duration: _parseFiniteNum(json['duration']) ?? 0,
       finished: json['finished'] == true || json['finished'] == 1,
       plays: (json['plays'] as num?)?.toInt() ?? 0,
       playedAt: '${json['played_at'] ?? ''}',
+      resumeStatus: '${json['resume_status'] ?? ''}'.trim(),
+      resumeFileKey: normalizeMediaFileKey(
+        '${json['resume_file_key'] ?? json['file_key'] ?? ''}',
+      ),
+      resumeLabel: '${json['resume_label'] ?? ''}',
+      resumeVersions: rawVersions
+          .whereType<Map>()
+          .map((e) => ResumeVersion.fromJson(Map<String, dynamic>.from(e)))
+          .toList(),
     );
   }
 }
@@ -130,15 +202,34 @@ class MediaItem {
   }
 
   factory MediaItem.fromJson(Map<String, dynamic> json) {
-    final urls = MediaUrls.fromJson(json['urls'] as Map<String, dynamic>?);
-    final histJson = json['history'] as Map<String, dynamic>?;
-    final history = histJson != null
-        ? MediaHistory.fromJson(histJson)
-        : MediaHistory(
-            position: (json['position'] as num?)?.toDouble() ?? 0,
-            duration: (json['duration'] as num?)?.toDouble() ?? 0,
-            finished: json['finished'] == true || json['finished'] == 1,
-          );
+    final urlsRaw = json['urls'];
+    final urls = MediaUrls.fromJson(
+      urlsRaw is Map ? Map<String, dynamic>.from(urlsRaw) : null,
+    );
+    final histRaw = json['history'];
+    final histJson = histRaw is Map ? Map<String, dynamic>.from(histRaw) : null;
+    final MediaHistory history;
+    if (histJson != null) {
+      history = MediaHistory.fromJson(histJson);
+    } else if (json.containsKey('history')) {
+      history = const MediaHistory();
+    } else {
+      final pos = _parseFiniteNum(json['position']) ?? 0;
+      final dur = _parseFiniteNum(json['duration']) ?? 0;
+      final fin = json['finished'] == true || json['finished'] == 1;
+      history = MediaHistory(
+        position: pos,
+        duration: dur,
+        finished: fin,
+        plays: (json['plays'] as num?)?.toInt() ?? 0,
+        playedAt: '${json['played_at'] ?? ''}',
+        resumeStatus: '${json['resume_status'] ?? ''}'.trim(),
+        resumeFileKey: normalizeMediaFileKey(
+          '${json['resume_file_key'] ?? ((pos > 0 || fin) ? (json['file_key'] ?? '') : '')}',
+        ),
+        resumeLabel: '${json['resume_label'] ?? ''}',
+      );
+    }
     double score = (json['score'] as num?)?.toDouble() ?? 0;
     if (score <= 0 && json['scores'] is Map) {
       for (final v in (json['scores'] as Map).values) {
@@ -215,9 +306,11 @@ class MediaSource {
     final id = (json['id'] as num?)?.toInt() ?? 0;
     final path = '${json['file_path'] ?? json['path'] ?? ''}';
     final seg = path.replaceAll('\\', '/').split('/').last;
+    final rawFk = normalizeMediaFileKey('${json['file_key'] ?? json['key'] ?? ''}');
+    final fileKey = rawFk.isNotEmpty ? rawFk : (id > 0 ? 'f$id' : '');
     return MediaSource(
       id: id,
-      fileKey: '${json['file_key'] ?? json['key'] ?? 'f$id'}',
+      fileKey: fileKey,
       fileName: '${json['name'] ?? (seg.isNotEmpty ? seg : '文件 #$id')}',
       filePath: path,
       libraryKey: '${json['library_key'] ?? ''}',
@@ -348,6 +441,19 @@ class PlotChapter {
       );
 }
 
+/// The source and its position are selected together. A missing source never
+/// transfers its last edit point to a different cut.
+class PlaybackPlan {
+  const PlaybackPlan({this.directSource, this.resumeSec = 0, this.notice = '',
+    this.requireManualChoice = false});
+
+  final MediaSource? directSource;
+  final double resumeSec;
+  final String notice;
+  final bool requireManualChoice;
+  bool get showResumeCta => directSource != null && resumeSec > 5;
+}
+
 class MediaDetail {
   const MediaDetail({
     required this.item,
@@ -375,7 +481,85 @@ class MediaDetail {
   final ItemPalette palette;
   final bool watchLater;
 
-  bool get resumable => item.history.position > 5;
+  MediaSource? sourceByKey(String key) {
+    final target = normalizeMediaFileKey(key);
+    if (target.isEmpty) return null;
+    for (final source in sources) {
+      if (normalizeMediaFileKey(source.fileKey) == target) return source;
+    }
+    return null;
+  }
+
+  // Finishing affects the home shelf. The work retains its last exit point.
+  double positionFor(MediaSource source) {
+    final h = item.history;
+    final key = normalizeMediaFileKey(source.fileKey);
+    if (key.isEmpty) return 0;
+    final version = h.versionFor(key);
+    if (version != null) return version.resumable ? version.position : 0;
+    if (!h.hasResumableProgress || h.resumeStatus == 'unmatched') return 0;
+    if (h.resumeFileKey.isNotEmpty) {
+      return h.resumeFileKey == key ? h.position : 0;
+    }
+    if (h.resumeStatus.isNotEmpty && h.resumeStatus != 'unassigned') return 0;
+    return sources.length == 1 && source.isOnline ? h.position : 0;
+  }
+
+  PlaybackPlan planPlayback({
+    String requested = '',
+    String defaultKey = '',
+    bool pickedHere = false,
+    required bool Function(MediaSource) playable,
+  }) {
+    if (sources.isEmpty) {
+      return const PlaybackPlan(notice: '这部作品还没有可播放的版本。');
+    }
+    final any = sources.any(playable);
+    PlaybackPlan choose(String message) => PlaybackPlan(
+      requireManualChoice: any,
+      notice: any ? message : '片源暂时都不可用。请检查存储连接后重试，原进度已保留。',
+    );
+    PlaybackPlan direct(MediaSource source) =>
+        PlaybackPlan(directSource: source, resumeSec: positionFor(source));
+
+    if (requested.isNotEmpty) {
+      final target = sourceByKey(requested);
+      if (target == null || !playable(target)) {
+        return choose('指定的版本暂不可用。可改选其他版本，原位置不会带过去。');
+      }
+      return direct(target);
+    }
+    final preferred = sourceByKey(defaultKey);
+    if (pickedHere && preferred != null && playable(preferred)) {
+      return direct(preferred);
+    }
+    final h = item.history;
+    if (h.resumeStatus == 'unmatched') {
+      return choose('上次看的版本暂不可用，进度已保留。请选择这次要看的版本。');
+    }
+    if (h.hasResumableProgress) {
+      if (h.resumeFileKey.isNotEmpty || h.resumeStatus == 'matched') {
+        final last = sourceByKey(h.resumeFileKey);
+        if (last == null || !playable(last)) {
+          return choose('上次看的版本暂不可用，进度已保留。请选择这次要看的版本。');
+        }
+        return direct(last);
+      }
+      if (sources.length != 1) {
+        return choose('旧进度没有记录版本。请选择这次要看的版本，各版单独续看。');
+      }
+    }
+    if (defaultKey.isNotEmpty) {
+      if (preferred == null || !playable(preferred)) {
+        return choose('上次选的版本暂不可用，请重新选择。');
+      }
+      return direct(preferred);
+    }
+    if (sources.length == 1 && playable(sources.first)) return direct(sources.first);
+    return choose('');
+  }
+
+  bool get resumable => planPlayback(playable: (s) => s.isOnline).showResumeCta;
 
   factory MediaDetail.fromJson(Map<String, dynamic> json) {
     final item = MediaItem.fromJson(json);

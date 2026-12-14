@@ -31,10 +31,16 @@ class _FavoritesPageState extends State<FavoritesPage> {
 
   String _seg = 'film';
   bool _loading = true;
+  String _error = '';
+  int _loadSeq = 0;
+  String _loadedScopeKey = '';
   List<MediaItem> _films = const [];
   List<Map<String, dynamic>> _stills = const [];
   List<ActorSummary> _actors = const [];
   List<FacetItem> _facets = const [];
+
+  String _scopeKey(AveraAppState app) =>
+      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
 
   @override
   void initState() {
@@ -42,49 +48,141 @@ class _FavoritesPageState extends State<FavoritesPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
   }
 
-  Future<void> _load() async {
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
     final app = AveraAppScope.of(context);
-    setState(() => _loading = true);
+    final nextScope = _scopeKey(app);
+    if (_loadedScopeKey.isEmpty) {
+      _loadedScopeKey = nextScope;
+      return;
+    }
+    if (_loadedScopeKey != nextScope) {
+      _loadedScopeKey = nextScope;
+      _loadSeq++;
+      _films = const [];
+      _stills = const [];
+      _actors = const [];
+      _facets = const [];
+      _error = '';
+      _loading = app.isLoggedIn;
+      if (app.isLoggedIn) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _load();
+        });
+      }
+    }
+  }
+
+  Future<void> _load({bool silent = false}) async {
+    final app = AveraAppScope.of(context);
+    final reqScope = _scopeKey(app);
+    _loadedScopeKey = reqScope;
+    if (!app.isLoggedIn) {
+      _loadSeq++;
+      if (mounted) {
+        setState(() {
+          _films = const [];
+          _stills = const [];
+          _actors = const [];
+          _facets = const [];
+          _error = '';
+          _loading = false;
+        });
+      }
+      return;
+    }
+    final seq = ++_loadSeq;
+    final seg = _seg;
+    setState(() {
+      if (!silent) _loading = true;
+      _error = '';
+    });
     try {
-      switch (_seg) {
+      switch (seg) {
         case 'film':
-          final r = await app.api.listCatalogItems({'collection': 'any', 'limit': '80'});
-          if (mounted) setState(() => _films = r.items);
+          final r = await app.api.listCatalogItems({'state': 'fav', 'limit': '80'});
+          if (!mounted) return;
+          final currentApp = AveraAppScope.of(context);
+          if (seq != _loadSeq ||
+              seg != _seg ||
+              _scopeKey(currentApp) != reqScope ||
+              !currentApp.isLoggedIn) {
+            return;
+          }
+          setState(() {
+            _films = r.items;
+            _error = '';
+            _loading = false;
+          });
           break;
         case 'still':
           final r = await app.api.getJson('/api/v1/stills/liked');
-          if (mounted) {
-            setState(() {
-              _stills = ((r['items'] as List?) ?? const [])
-                  .whereType<Map<String, dynamic>>()
-                  .toList();
-            });
+          if (!mounted) return;
+          final currentApp = AveraAppScope.of(context);
+          if (seq != _loadSeq ||
+              seg != _seg ||
+              _scopeKey(currentApp) != reqScope ||
+              !currentApp.isLoggedIn) {
+            return;
           }
+          setState(() {
+            _stills = ((r['items'] as List?) ?? const [])
+                .whereType<Map<String, dynamic>>()
+                .toList();
+            _error = '';
+            _loading = false;
+          });
           break;
         case 'actor':
           final r = await app.api.getJson('/api/v1/actors', query: {'favorite': 'true', 'limit': '80'});
-          if (mounted) {
-            setState(() {
-              _actors = ((r['items'] as List?) ?? const [])
-                  .whereType<Map<String, dynamic>>()
-                  .map(ActorSummary.fromJson)
-                  .toList();
-            });
+          if (!mounted) return;
+          final currentApp = AveraAppScope.of(context);
+          if (seq != _loadSeq ||
+              seg != _seg ||
+              _scopeKey(currentApp) != reqScope ||
+              !currentApp.isLoggedIn) {
+            return;
           }
+          setState(() {
+            _actors = ((r['items'] as List?) ?? const [])
+                .whereType<Map<String, dynamic>>()
+                .map(ActorSummary.fromJson)
+                .toList();
+            _error = '';
+            _loading = false;
+          });
           break;
         default:
-          final r = await app.api.getJson('/api/v1/facets/$_seg', query: {'favorite': 'true', 'limit': '80'});
-          if (mounted) {
-            setState(() {
-              _facets = ((r['items'] as List?) ?? const [])
-                  .whereType<Map<String, dynamic>>()
-                  .map((m) => FacetItem.fromJson(m, fallbackKind: _seg))
-                  .toList();
-            });
+          final r = await app.api.getJson('/api/v1/facets/$seg', query: {'favorite': 'true', 'limit': '80'});
+          if (!mounted) return;
+          final currentApp = AveraAppScope.of(context);
+          if (seq != _loadSeq ||
+              seg != _seg ||
+              _scopeKey(currentApp) != reqScope ||
+              !currentApp.isLoggedIn) {
+            return;
           }
+          setState(() {
+            _facets = ((r['items'] as List?) ?? const [])
+                .whereType<Map<String, dynamic>>()
+                .map((m) => FacetItem.fromJson(m, fallbackKind: seg))
+                .toList();
+            _error = '';
+            _loading = false;
+          });
       }
-    } catch (_) {}
-    if (mounted) setState(() => _loading = false);
+    } catch (_) {
+      if (!mounted) return;
+      final currentApp = AveraAppScope.of(context);
+      if (seq != _loadSeq || seg != _seg || _scopeKey(currentApp) != reqScope) {
+        return;
+      }
+      setState(() {
+        _error = '请检查网络连接后重试';
+        _loading = false;
+      });
+    }
   }
 
   @override
@@ -128,6 +226,15 @@ class _FavoritesPageState extends State<FavoritesPage> {
   }
 
   Widget _buildBody(AveraPalette pal) {
+    if (_error.isNotEmpty) {
+      return AveraEmptyState(
+        icon: Icons.cloud_off_rounded,
+        title: '暂时无法加载收藏',
+        subtitle: _error,
+        actionLabel: '重试',
+        onAction: () => _load(),
+      );
+    }
     if (_seg == 'film') {
       if (_films.isEmpty) {
         return const AveraEmptyState(icon: Icons.favorite_border_rounded, title: '还没有收藏影片');
@@ -143,9 +250,18 @@ class _FavoritesPageState extends State<FavoritesPage> {
         ),
         itemBuilder: (_, i) => PosterCard(
           item: _films[i],
-          onTap: () => Navigator.of(context).push(
-            MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: _films[i].canonicalKey)),
-          ),
+          onTap: () => Navigator.of(context)
+              .push(
+                MaterialPageRoute(
+                  builder: (_) => DetailPage(
+                    canonicalKey: _films[i].canonicalKey,
+                    previewItem: _films[i],
+                  ),
+                ),
+              )
+              .then((_) {
+            if (mounted && _seg == 'film') _load(silent: true);
+          }),
         ),
       );
     }

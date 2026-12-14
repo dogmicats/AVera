@@ -27,10 +27,28 @@ class AveraApiClient {
   String mode = 'auto'; // auto | lan | wan
   String activeBase = '';
   bool onWan = false;
-  String token = '';
+  String _token = '';
+  int _sessionGeneration = 0;
+  String get token => _token;
+  set token(String value) {
+    if (_token == value) return;
+    _token = value;
+    _sessionGeneration++;
+  }
 
   bool get isConfigured => lanUrl.isNotEmpty || wanUrl.isNotEmpty;
   bool get hasAuth => token.isNotEmpty;
+
+  /// Stable server + auth session fingerprint for stale-response & cross-account guards.
+  String get sessionKey {
+    final hasPair = lanUrl.isNotEmpty || wanUrl.isNotEmpty;
+    final sameServerBase =
+        activeBase.isEmpty || activeBase == lanUrl || activeBase == wanUrl;
+    final server = hasPair && sameServerBase
+        ? '$lanUrl|$wanUrl'
+        : '$lanUrl|$wanUrl|$activeBase';
+    return '$server|${identityHashCode(this)}|$_sessionGeneration';
+  }
 
   /// Resolve LAN vs WAN endpoint automatically on boot / network change.
   Future<String> resolveEndpoint() async {
@@ -346,6 +364,17 @@ class AveraApiClient {
   Future<Map<String, dynamic>> getDaily({int limit = 16}) =>
       getJson('/api/v1/daily', query: {'limit': '$limit'});
 
+  Future<Map<String, dynamic>> getUserHome() => getJson('/api/user/home');
+
+  Future<List<MediaItem>> getUserHistory({int limit = 60}) async {
+    final res = await getJson('/api/user/history', query: {'limit': '$limit'});
+    final raw = (res['items'] as List?) ?? const [];
+    return raw
+        .whereType<Map>()
+        .map((e) => MediaItem.fromJson(Map<String, dynamic>.from(e)))
+        .toList();
+  }
+
   // --- User Actions (History, Favorites, Ratings, Watch Later, Comments, Annotations) ---
 
   Future<void> upsertHistory({
@@ -353,14 +382,19 @@ class AveraApiClient {
     required double position,
     required double duration,
     bool finished = false,
+    String? fileKey,
   }) async {
     final now = DateTime.now();
+    final nowMs = now.millisecondsSinceEpoch;
+    final fk = normalizeMediaFileKey(fileKey);
     await postJson('/api/v1/user/history', body: {
       'canonical_key': canonicalKey,
+      if (fk.isNotEmpty) 'file_key': fk,
       'position': position,
       'duration': duration,
       'finished': finished,
-      'client_ts': now.millisecondsSinceEpoch / 1000.0,
+      'client_ts': nowMs / 1000.0,
+      'client_ts_ms': nowMs,
       'local_date':
           '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}',
       'local_hour': now.hour,

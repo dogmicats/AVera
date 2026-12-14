@@ -123,3 +123,7 @@
 - 合入快照 ebc8d19。两开发分支已合入 93f10bd，主线索引逐个路径与两个原生工程、各自登记对照，366 文件零差异，未引入构包流水线。原播放参数首次单列指纹，守住正片、悬浮与刷一刷原有差别。Harmony SDK 的 hwdec 入参为布尔，无法据此断言底层实际 auto-safe / keep-open，仍需对应 ARM 真机。Flutter 也分开保留初始化与属性应用入口。检查仅证明与原代码一致。
 - 合成库 13 部 11 位。04 隔离副本，首屏 13 张、DEMO-501 在鸿蒙模拟器实版页面中收藏后在网页同一账号收藏与记录各返回 1 条，默认有图演员列表空、取消有图筛选的接口 11 位。鸿蒙模拟器 1320×2232 使用同页同资源，去掉不兼容 x86_64 的原 ARM 动态库，未替换播放器页面，不能算播放验收。原始首页及详情 2 分钟读成 2 小时，HomeTab.ets:1236 旧名；Safe.ets 原样读取 runtime，安卓同样混用秒/分。Neon nativeA 分支按服务端可选秒字段与旧 Amane 分钟区分，保留旧 runtime；秒字段由同一影片投影直接提供。构包与时长、列表、详情、收藏、稍后、观看记录、内核变化反例通过，需补端内复验。
 - Android 本机 x86_64，独立隔离。debug 包实装与安装文件字节一致，启动停在图标，Flutter 日志指向 kernel binary 无效；常规三架构 release 包有原 media_kit，能首次进入合成账号登录页。设备在资源压力时退出，不能归因为应用故障。登录、播放仍待实测。05 此处保留的是中间开发记录，不作为一份交付。
+
+- 05 · 真实回包样例与生成物　原样核对款式常量，仅生成的 Dart 文件固定 LF，跨平台继续逐字节比对。补真实含续播版号的合成数据、不同版和无版号选择分开断言，不改原有详情的四条验收断言。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/test/live_and_visual_audit_test.dart`、`apps/mobile/lib/theme/avera_tokens.dart`、`apps/mobile/.gitattributes`、`packages/design-tokens/.gitattributes`。
+
+- 05 · 当前可见卡片与无模型　Flutter 只上报当前可见作品的本机整理优先级，能力未就绪不显示空入口，已有小说继续能读。保留原版选择、播放器选项及所有布局，播放器只加播放状态的优先级通知。测试补在 native_parity_test.dart。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/core/api_client.dart`、`apps/mobile/lib/core/experience_focus.dart`、`apps/mobile/lib/pages/detail_page.dart`、`apps/mobile/lib/pages/app_shell.dart`、`apps/mobile/lib/widgets/poster_card.dart`、`apps/mobile/lib/pages/home_page.dart`、`apps/mobile/lib/pages/library_page.dart`、`apps/mobile/lib/pages/player_page.dart`。

@@ -24,6 +24,11 @@ class ProfilePage extends StatefulWidget {
 class _ProfilePageState extends State<ProfilePage> {
   Map<String, dynamic> _stats = const {};
   Map<String, dynamic> _digest = const {};
+  int _loadSeq = 0;
+  String _loadedScopeKey = '';
+
+  String _scopeKey(AveraAppState app) =>
+      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
 
   @override
   void initState() {
@@ -31,9 +36,43 @@ class _ProfilePageState extends State<ProfilePage> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final app = AveraAppScope.of(context);
+    final nextScope = _scopeKey(app);
+    if (_loadedScopeKey.isEmpty) {
+      _loadedScopeKey = nextScope;
+      return;
+    }
+    if (_loadedScopeKey != nextScope) {
+      _loadedScopeKey = nextScope;
+      _loadSeq++;
+      _stats = const {};
+      _digest = const {};
+      if (app.isLoggedIn) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _load();
+        });
+      }
+    }
+  }
+
   Future<void> _load() async {
     final app = AveraAppScope.of(context);
-    if (!app.isLoggedIn) return;
+    final reqScope = _scopeKey(app);
+    _loadedScopeKey = reqScope;
+    if (!app.isLoggedIn) {
+      _loadSeq++;
+      if (mounted) {
+        setState(() {
+          _stats = const {};
+          _digest = const {};
+        });
+      }
+      return;
+    }
+    final seq = ++_loadSeq;
     try {
       final res = await Future.wait([
         app.api.getJson('/api/v1/stats').catchError((_) => <String, dynamic>{}),
@@ -44,6 +83,12 @@ class _ProfilePageState extends State<ProfilePage> {
         app.refreshMe().catchError((_) {}),
       ]);
       if (!mounted) return;
+      final currentApp = AveraAppScope.of(context);
+      if (seq != _loadSeq ||
+          _scopeKey(currentApp) != reqScope ||
+          !currentApp.isLoggedIn) {
+        return;
+      }
       setState(() {
         _stats = res[0] as Map<String, dynamic>;
         _digest = res[1] as Map<String, dynamic>;
@@ -51,12 +96,24 @@ class _ProfilePageState extends State<ProfilePage> {
     } catch (_) {}
   }
 
-  void _openSimpleMediaList(String title, Map<String, String> query) {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => _FilteredListPage(title: title, query: query),
-      ),
-    );
+  void _openSimpleMediaList(
+    String title,
+    Map<String, String> query, {
+    bool useUserHistory = false,
+  }) {
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute(
+            builder: (_) => _FilteredListPage(
+              title: title,
+              query: query,
+              useUserHistory: useUserHistory,
+            ),
+          ),
+        )
+        .then((_) {
+      if (mounted) _load();
+    });
   }
 
   @override
@@ -228,7 +285,11 @@ class _ProfilePageState extends State<ProfilePage> {
                       icon: Icons.history_rounded,
                       title: '观看记录',
                       subtitle: '${_stats['history'] ?? 0} 条 · 可续播',
-                      onTap: () => _openSimpleMediaList('观看记录', {'state': 'playing', 'sort': 'recent'}),
+                      onTap: () => _openSimpleMediaList(
+                        '观看记录',
+                        const {},
+                        useUserHistory: true,
+                      ),
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -238,7 +299,7 @@ class _ProfilePageState extends State<ProfilePage> {
                       icon: Icons.watch_later_outlined,
                       title: '稍后再看',
                       subtitle: '想看的先记下来',
-                      onTap: () => _openSimpleMediaList('稍后再看', {'watch_later': '1'}),
+                      onTap: () => _openSimpleMediaList('稍后再看', const {'watchlater': '1'}),
                     ),
                   ),
                 ],
@@ -629,9 +690,14 @@ class _CaretakerDetailPageState extends State<CaretakerDetailPage> {
 }
 
 class _FilteredListPage extends StatefulWidget {
-  const _FilteredListPage({required this.title, required this.query});
+  const _FilteredListPage({
+    required this.title,
+    required this.query,
+    this.useUserHistory = false,
+  });
   final String title;
   final Map<String, String> query;
+  final bool useUserHistory;
 
   @override
   State<_FilteredListPage> createState() => _FilteredListPageState();
@@ -640,18 +706,87 @@ class _FilteredListPage extends StatefulWidget {
 class _FilteredListPageState extends State<_FilteredListPage> {
   List<MediaItem> _items = const [];
   bool _loading = true;
+  String _error = '';
+  int _loadSeq = 0;
+  String _loadedScopeKey = '';
+
+  String _scopeKey(AveraAppState app) =>
+      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      final app = AveraAppScope.of(context);
-      try {
-        final r = await app.api.listCatalogItems({...widget.query, 'limit': '60'});
-        if (mounted) setState(() => _items = r.items);
-      } catch (_) {}
-      if (mounted) setState(() => _loading = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final app = AveraAppScope.of(context);
+    final nextScope = _scopeKey(app);
+    if (_loadedScopeKey.isEmpty) {
+      _loadedScopeKey = nextScope;
+      return;
+    }
+    if (_loadedScopeKey != nextScope) {
+      _loadedScopeKey = nextScope;
+      _loadSeq++;
+      _items = const [];
+      _error = '';
+      _loading = app.isLoggedIn;
+      if (app.isLoggedIn) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _load();
+        });
+      }
+    }
+  }
+
+  Future<void> _load() async {
+    final app = AveraAppScope.of(context);
+    final reqScope = _scopeKey(app);
+    _loadedScopeKey = reqScope;
+    if (!app.isLoggedIn) {
+      _loadSeq++;
+      if (mounted) {
+        setState(() {
+          _items = const [];
+          _error = '';
+          _loading = false;
+        });
+      }
+      return;
+    }
+    final seq = ++_loadSeq;
+    setState(() {
+      _loading = _items.isEmpty;
+      _error = '';
     });
+    try {
+      final items = widget.useUserHistory
+          ? await app.api.getUserHistory(limit: 60)
+          : (await app.api.listCatalogItems({...widget.query, 'limit': '60'})).items;
+      if (!mounted) return;
+      final currentApp = AveraAppScope.of(context);
+      if (seq != _loadSeq ||
+          _scopeKey(currentApp) != reqScope ||
+          !currentApp.isLoggedIn) {
+        return;
+      }
+      setState(() {
+        _items = items;
+        _error = '';
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      final currentApp = AveraAppScope.of(context);
+      if (seq != _loadSeq || _scopeKey(currentApp) != reqScope) return;
+      setState(() {
+        _error = '请检查网络连接后重试';
+        _loading = false;
+      });
+    }
   }
 
   @override
@@ -666,24 +801,41 @@ class _FilteredListPageState extends State<_FilteredListPage> {
             Expanded(
               child: _loading
                   ? Center(child: CircularProgressIndicator(color: pal.accent))
-                  : _items.isEmpty
-                      ? const AveraEmptyState(icon: Icons.inbox_outlined, title: '当前列表为空')
-                      : GridView.builder(
-                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
-                          itemCount: _items.length,
-                          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                            crossAxisCount: 3,
-                            crossAxisSpacing: 10,
-                            mainAxisSpacing: 12,
-                            childAspectRatio: 0.49,
-                          ),
-                          itemBuilder: (_, i) => PosterCard(
-                            item: _items[i],
-                            onTap: () => Navigator.of(context).push(
-                              MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: _items[i].canonicalKey)),
+                  : _error.isNotEmpty && _items.isEmpty
+                      ? AveraEmptyState(
+                          icon: Icons.cloud_off_rounded,
+                          title: '暂时无法加载列表',
+                          subtitle: _error,
+                          actionLabel: '重试',
+                          onAction: _load,
+                        )
+                      : _items.isEmpty
+                          ? const AveraEmptyState(icon: Icons.inbox_outlined, title: '当前列表为空')
+                          : GridView.builder(
+                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
+                              itemCount: _items.length,
+                              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: 3,
+                                crossAxisSpacing: 10,
+                                mainAxisSpacing: 12,
+                                childAspectRatio: 0.49,
+                              ),
+                              itemBuilder: (_, i) => PosterCard(
+                                item: _items[i],
+                                onTap: () => Navigator.of(context)
+                                    .push(
+                                      MaterialPageRoute(
+                                        builder: (_) => DetailPage(
+                                          canonicalKey: _items[i].canonicalKey,
+                                          previewItem: _items[i],
+                                        ),
+                                      ),
+                                    )
+                                    .then((_) {
+                                  if (mounted) _load();
+                                }),
+                              ),
                             ),
-                          ),
-                        ),
             ),
           ],
         ),

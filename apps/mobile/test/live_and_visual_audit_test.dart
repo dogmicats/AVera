@@ -49,7 +49,13 @@ MockClient _buildFixtureClient() {
       'is_online': true,
       'favorite': true,
       'source_count': 2,
-      'history': {'position': 620, 'duration': 7440, 'finished': false, 'plays': 3},
+      'history': {
+        'position': 620, 'duration': 7440, 'finished': false, 'plays': 3,
+        'resume_status': 'matched', 'resume_file_key': 'f1',
+        'resume_versions': [
+          {'file_key': 'f1', 'position': 620, 'duration': 7440, 'finished': false},
+        ],
+      },
       'urls': {'thumb_sm': '', 'thumb_md': '', 'thumb_lg': '', 'play_direct': '/api/v1/media/play/1?mode=direct'},
     },
     {
@@ -111,6 +117,11 @@ MockClient _buildFixtureClient() {
           {'id': 1, 'library_key': 'local_main', 'name': '本地 4K 主库', 'count': 428, 'is_cloud_mount': false},
           {'id': 2, 'library_key': 'nas_archive', 'name': '冷盘归档库', 'count': 1290, 'is_cloud_mount': true},
         ],
+      };
+    } else if (p == '/api/user/home') {
+      body = {
+        'daily': sampleItems, 'banners': sampleItems, 'hero': sampleItems,
+        'continue_watching': [sampleItems.first, sampleItems.last],
       };
     } else if (p == '/api/v1/banners' || p == '/api/v1/daily' || p == '/api/v1/catalog/items') {
       body = {'items': sampleItems, 'total': sampleItems.length};
