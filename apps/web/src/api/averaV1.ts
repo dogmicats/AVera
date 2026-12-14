@@ -1782,8 +1782,36 @@ export function translateItemV1(itemId: number): Promise<{
   return transport.request(`/api/v1/items/${itemId}/translate`, { method: 'POST', body: '{}', timeoutMs: 120000 });
 }
 
-export async function fetchTranslatePlan(): Promise<Record<string, unknown>> {
-  return transport.request('/api/v1/translate/plan');
+export interface TranslatePolicy {
+  warm_mode: 'on_demand' | 'new_only' | 'backfill';
+  offpeak_only: boolean;
+}
+
+export interface TranslatePlanSummary {
+  ok?: boolean;
+  candidates?: Array<Record<string, unknown>>;
+  total: number;
+  eligible_total: number;
+  done_total: number;
+  pending_total: number;
+  pending_title: number;
+  pending_plot: number;
+  cache_entries: number;
+  batch_count: number;
+  est_tokens: number;
+  est_cny: number;
+  policy: TranslatePolicy;
+}
+
+export async function fetchTranslatePlan(limit = 30): Promise<TranslatePlanSummary> {
+  return transport.request(`/api/v1/translate/plan?limit=${encodeURIComponent(String(limit))}`);
+}
+
+export async function saveTranslatePolicy(patch: Partial<TranslatePolicy>): Promise<{ ok: boolean } & TranslatePolicy> {
+  return transport.request('/api/v1/translate/policy', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
 }
 
 export interface TranslateBackfillStatus {
@@ -1797,6 +1825,7 @@ export interface TranslateBackfillStatus {
   current_number?: string;
   stopped_reason?: string;
   recent_log?: string[];
+  policy?: TranslatePolicy;
 }
 
 export async function runTranslateBackfill(limit = 20, ignoreWindow = true): Promise<Record<string, unknown>> {

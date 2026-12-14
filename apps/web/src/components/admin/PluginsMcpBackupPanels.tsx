@@ -862,7 +862,7 @@ export const LlmDualPoolPanel: React.FC = () => {
   const { pushToast } = useApp();
   const { data: cfgResp, refetch: refetchCfg } = useQuery({ queryKey: ['v1-llm-cfg'], queryFn: fetchV1LlmConfig });
   const { data: usage, refetch: refetchUsage } = useQuery({ queryKey: ['v1-llm-usage'], queryFn: fetchV1LlmUsage });
-  const { data: transPlan, refetch: refetchTrans } = useQuery({ queryKey: ['v1-trans-plan'], queryFn: fetchTranslatePlan });
+  const { data: transPlan, refetch: refetchTrans } = useQuery({ queryKey: ['v1-trans-plan'], queryFn: () => fetchTranslatePlan() });
 
   const cfg = cfgResp?.config;
   const presets = useMemo(() => mergeLlmPresets(cfgResp?.presets), [cfgResp?.presets]);

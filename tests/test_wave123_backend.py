@@ -3221,6 +3221,39 @@ def test_eight_item_upgrades_wardrobe_cloud_vision_plot_prune_triage_affix_creat
     assert subs.status_code == 200 and cid in subs.json()["creator_ids"]
 
 
+def test_translate_plan_real_counts_and_background_policy(client):
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, plot, content_type, created_at, updated_at) "
+            "VALUES('TR-001', 'TR-001', '新任女教師のひみつ授業をもう一度', '学園でおきた不思議な出来事をまとめました', 'jav', '2026-12-14', '2026-12-14'),"
+            "('TR-002', 'TR-002', '温泉旅館でのしっとり一夜物語', '静かな夜に二人は出会ってしまったのです', 'jav', '2026-12-14', '2026-12-14'),"
+            "('TR-003', 'TR-003', '已有中文标题', '这是完整的中文简介。', 'jav', '2026-12-14', '2026-12-14')"
+        )
+
+    # Even with limit=1, pending_total MUST reflect full library (2), NOT capped at 1!
+    plan = client.get("/api/v1/translate/plan?limit=1", headers=admin).json()
+    assert plan["ok"] is True
+    assert plan["pending_total"] == 2
+    assert plan["done_total"] == 1
+    assert plan["eligible_total"] == 3
+    assert plan["batch_count"] == 1
+    assert len(plan["candidates"]) == 1
+    assert plan["policy"]["warm_mode"] == "new_only"
+
+    # Persist background auto-backfill + offpeak policy
+    p_put = client.put(
+        "/api/v1/translate/policy",
+        json={"warm_mode": "backfill", "offpeak_only": True},
+        headers=admin,
+    ).json()
+    assert p_put["ok"] is True and p_put["warm_mode"] == "backfill" and p_put["offpeak_only"] is True
+    st = client.get("/api/v1/translate/backfill/status", headers=admin).json()
+    assert st["policy"]["warm_mode"] == "backfill" and st["policy"]["offpeak_only"] is True
+
+
+
 
 
 

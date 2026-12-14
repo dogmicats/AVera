@@ -258,6 +258,98 @@ class MetadataTranslator:
             "translated_fields": translated_fields, "providers": providers,
         }
 
+    def get_translate_policy(self) -> dict[str, Any]:
+        default = {"warm_mode": "new_only", "offpeak_only": False}
+        try:
+            with self.db.user_db() as uconn:
+                row = uconn.execute(
+                    "SELECT value_json FROM app_settings WHERE key = 'translate_policy_v1'"
+                ).fetchone()
+            if row and row["value_json"]:
+                parsed = json.loads(row["value_json"])
+                if isinstance(parsed, dict):
+                    wm = str(parsed.get("warm_mode") or "new_only")
+                    if wm not in ("on_demand", "new_only", "backfill"):
+                        wm = "new_only"
+                    return {"warm_mode": wm, "offpeak_only": bool(parsed.get("offpeak_only", False))}
+        except Exception:
+            pass
+        return default
+
+    def save_translate_policy(
+        self,
+        *,
+        warm_mode: str | None = None,
+        offpeak_only: bool | None = None,
+    ) -> dict[str, Any]:
+        cur = self.get_translate_policy()
+        if warm_mode is not None and warm_mode in ("on_demand", "new_only", "backfill"):
+            cur["warm_mode"] = warm_mode
+        if offpeak_only is not None:
+            cur["offpeak_only"] = bool(offpeak_only)
+        with self.db.user_db() as uconn:
+            uconn.execute(
+                "INSERT OR REPLACE INTO app_settings(key, value_json, is_secret, updated_at) "
+                "VALUES('translate_policy_v1', ?, 0, ?)",
+                (json.dumps(cur, ensure_ascii=False), utc_now_iso()),
+            )
+        return {"ok": True, **cur}
+
+    def estimate_translate_backfill(self, limit: int = 30) -> dict[str, Any]:
+        """Full-library untranslated count, coverage, cost estimate & sample candidates (0 LLM tokens)."""
+        lim = max(1, min(200, int(limit or 30)))
+        candidates: list[dict[str, Any]] = []
+        eligible_total = 0
+        pending_total = 0
+        pending_title = 0
+        pending_plot = 0
+        with self.db.catalog_db() as conn:
+            rows = conn.execute(
+                "SELECT id, canonical_key, title, plot, locked_fields_json FROM catalog_items ORDER BY id DESC"
+            ).fetchall()
+        for r in rows:
+            t_txt = str(r["title"] or "").strip()
+            p_txt = str(r["plot"] or "").strip()
+            if not t_txt and not p_txt:
+                continue
+            eligible_total += 1
+            locked = set(json.loads(r["locked_fields_json"] or "[]"))
+            need_fields = []
+            if "title" not in locked and needs_translation(t_txt, "title"):
+                need_fields.append("title")
+                pending_title += 1
+            if "plot" not in locked and needs_translation(p_txt, "plot"):
+                need_fields.append("plot")
+                pending_plot += 1
+            if need_fields:
+                pending_total += 1
+                if len(candidates) < lim:
+                    candidates.append({
+                        "id": int(r["id"]),
+                        "canonical_key": r["canonical_key"],
+                        "title": r["title"],
+                        "fields": need_fields,
+                    })
+        done_total = max(0, eligible_total - pending_total)
+        batch_count = min(lim, pending_total)
+        with self.db.catalog_db() as cconn:
+            cache_entries = int(cconn.execute("SELECT COUNT(*) FROM translation_cache").fetchone()[0])
+        return {
+            "ok": True,
+            "candidates": candidates,
+            "total": pending_total,
+            "eligible_total": eligible_total,
+            "done_total": done_total,
+            "pending_total": pending_total,
+            "pending_title": pending_title,
+            "pending_plot": pending_plot,
+            "cache_entries": cache_entries,
+            "batch_count": batch_count,
+            "est_tokens": batch_count * 450,
+            "est_cny": round(batch_count * 0.0008, 3),
+            "policy": self.get_translate_policy(),
+        }
+
     def scan_candidates(self, limit: int = 50) -> list[dict[str, Any]]:
         """Plan mode: find untranslated items without spending a single LLM token."""
         out: list[dict[str, Any]] = []
@@ -364,7 +456,7 @@ class MetadataTranslator:
             "stopped_reason": "",
             "recent_log": [],
         }
-        return {"ok": True, **st}
+        return {"ok": True, **st, "policy": self.get_translate_policy()}
 
     def stop_translate_backfill(self) -> dict[str, Any]:
         ev = getattr(self, "_trans_bf_stop", None)

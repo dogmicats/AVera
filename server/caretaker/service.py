@@ -487,11 +487,20 @@ class CaretakerService:
                     enriched_n += non_jav_n
                 except Exception:
                     pass
-            # Real LLM metadata backfill when configured & allowed
-            cands = self.translator.scan_candidates(limit=10)
-            if cands and self.translator.llm.is_configured("translate") and not self.translator.llm.cfg.paused:
+            # Real LLM metadata backfill when background auto-backfill policy is enabled & LLM ready
+            tpol = self.translator.get_translate_policy()
+            cands = self.translator.scan_candidates(limit=20)
+            if (
+                tpol.get("warm_mode") == "backfill"
+                and cands
+                and self.translator.llm.is_configured("translate")
+                and not self.translator.llm.cfg.paused
+            ):
                 try:
-                    bres = self.translator.backfill_batch(limit=min(10, len(cands)), ignore_window=False)
+                    bres = self.translator.backfill_batch(
+                        limit=min(20, len(cands)),
+                        ignore_window=not bool(tpol.get("offpeak_only", False)),
+                    )
                     translated_n = int(bres.get("translated") or 0) + int(bres.get("cache_hits") or 0)
                     if bres.get("details"):
                         details.extend(bres["details"][:8])

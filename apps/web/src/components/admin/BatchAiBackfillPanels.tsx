@@ -4,6 +4,7 @@ import { CheckCircle2, Languages, Pause, Play, Plus, RefreshCw, Sparkles, Tag } 
 import {
   fetchTranslateBackfillStatus,
   fetchTranslatePlan,
+  saveTranslatePolicy,
   startTranslateBackfillBg,
   stopTranslateBackfillBg,
 } from '@/api/averaV1';
@@ -24,7 +25,7 @@ import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { useApp } from '@/state/appStore';
 
 const CHAP_BATCH_OPTIONS = [10, 20, 50, 100];
-const TRANS_BATCH_OPTIONS = [10, 30, 100];
+const TRANS_BATCH_OPTIONS = [10, 30, 100, 200];
 const VISION_BATCH_OPTIONS = [50, 150, 500];
 
 export const BatchAiBackfillPanels: React.FC = () => {
@@ -56,8 +57,8 @@ export const BatchAiBackfillPanels: React.FC = () => {
   });
 
   const { data: transPlan, refetch: refetchTransPlan } = useQuery({
-    queryKey: ['admin-translate-plan'],
-    queryFn: fetchTranslatePlan,
+    queryKey: ['admin-translate-plan', transLimit],
+    queryFn: () => fetchTranslatePlan(transLimit),
     refetchInterval: transStatus?.running ? 5000 : false,
   });
 
@@ -77,7 +78,11 @@ export const BatchAiBackfillPanels: React.FC = () => {
   const transTotal = Number(transStatus?.total || 0);
   const transDone = Number(transStatus?.done || 0);
   const transPct = transTotal > 0 ? Math.min(100, Math.round((transDone / transTotal) * 100)) : 0;
-  const transPending = Number((transPlan as { total?: number } | undefined)?.total ?? 0);
+  const transPending = Number(transPlan?.pending_total ?? transPlan?.total ?? 0);
+  const transDoneTotal = Number(transPlan?.done_total ?? 0);
+  const transEligible = Number(transPlan?.eligible_total ?? 0);
+  const transCovPct = transEligible > 0 ? Math.min(100, Math.round((transDoneTotal / transEligible) * 100)) : 0;
+  const transPolicy = transStatus?.policy || transPlan?.policy || { warm_mode: 'new_only' as const, offpeak_only: false };
 
   const visionRunning = Boolean(vision?.backfilling || vision?.backfill?.running);
   const visionBf = vision?.backfill;
@@ -238,7 +243,7 @@ export const BatchAiBackfillPanels: React.FC = () => {
                 <Languages className="w-4 h-4 text-[var(--ink)]" /> 批量中文补译
               </div>
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/[0.06] text-[var(--text-dim)] tabular-nums">
-                待补译 {transPending} 部
+                已译 {transDoneTotal} · 待译 {transPending}
               </span>
             </div>
 
@@ -246,22 +251,83 @@ export const BatchAiBackfillPanels: React.FC = () => {
               将未翻译的外文标题与剧情简介补齐为自然中文；已译过的词条会自动复用历史缓存，不会重复计费。
             </p>
 
-            <div className="flex items-center gap-1">
-              {TRANS_BATCH_OPTIONS.map((n) => (
-                <button
-                  key={n}
-                  type="button"
-                  disabled={transRunning}
-                  onClick={() => setTransLimit(n)}
-                  className={`px-2.5 py-1 rounded-full text-[11px] border transition-colors cursor-pointer ${
-                    transLimit === n
-                      ? 'bg-[var(--accent)]/25 border-[var(--accent)] text-white'
-                      : 'bg-white/[0.04] border-[var(--stroke)] text-[var(--text-dim)] hover:text-white'
-                  }`}
-                >
-                  {n} 部
-                </button>
-              ))}
+            {/* 覆盖率条 + 缓存统计 */}
+            {transEligible > 0 && (
+              <div className="space-y-1 text-[11px]">
+                <div className="flex items-center justify-between text-white/85 tabular-nums">
+                  <span>中文覆盖率 {transCovPct}%（待译标题 {transPlan?.pending_title ?? 0} · 简介 {transPlan?.pending_plot ?? 0}）</span>
+                  <span className="text-[var(--text-dim)]">缓存 {transPlan?.cache_entries ?? 0} 条</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                  <div className="h-full bg-sky-400/80 transition-all duration-300" style={{ width: `${transCovPct}%` }} />
+                </div>
+              </div>
+            )}
+
+            {/* 批次选择 + 费用预估 */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1">
+                {TRANS_BATCH_OPTIONS.map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    disabled={transRunning}
+                    onClick={() => setTransLimit(n)}
+                    className={`px-2.5 py-1 rounded-full text-[11px] border transition-colors cursor-pointer ${
+                      transLimit === n
+                        ? 'bg-[var(--accent)]/25 border-[var(--accent)] text-white'
+                        : 'bg-white/[0.04] border-[var(--stroke)] text-[var(--text-dim)] hover:text-white'
+                    }`}
+                  >
+                    {n} 部
+                  </button>
+                ))}
+              </div>
+              {transPlan && (
+                <span className="text-[11px] text-[var(--text-dim)] tabular-nums">
+                  本批 {transPlan.batch_count ?? Math.min(transLimit, transPending)} 部 · 预估约 ¥{(transPlan.est_cny ?? 0).toFixed(2)}
+                </span>
+              )}
+            </div>
+
+            {/* 触发策略 + 仅夜间低价时段（与左侧剧情拆解一致） */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/[0.06] text-[11px]">
+              <div className="flex items-center gap-1">
+                {([
+                  { id: 'on_demand', label: '手动补译' },
+                  { id: 'new_only', label: '新片自动' },
+                  { id: 'backfill', label: '后台补齐' },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={async () => {
+                      await saveTranslatePolicy({ warm_mode: opt.id });
+                      pushToast(`中文补译策略已设为「${opt.label}」`, 'accent');
+                      await Promise.all([refetchTransStatus(), refetchTransPlan()]);
+                    }}
+                    className={`px-2 py-0.5 rounded-full border cursor-pointer ${
+                      transPolicy.warm_mode === opt.id
+                        ? 'bg-white/15 border-white/40 text-white'
+                        : 'bg-transparent border-white/10 text-[var(--text-dim)] hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-[var(--text-dim)] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={Boolean(transPolicy.offpeak_only)}
+                  onChange={async (e) => {
+                    await saveTranslatePolicy({ offpeak_only: e.target.checked });
+                    pushToast(e.target.checked ? '已开启仅夜间低价时段自动补译' : '已改为全天随时可自动补译', 'accent');
+                    await Promise.all([refetchTransStatus(), refetchTransPlan()]);
+                  }}
+                />
+                仅夜间低价时段
+              </label>
             </div>
 
             {(transRunning || transDone > 0) && (

@@ -1099,6 +1099,9 @@ class AutoIngestPipeline:
                 ).fetchone()
             if row:
                 locked = set(json.loads(row["locked_fields_json"] or "[]"))
+                tpol = self.translator.get_translate_policy()
+                auto_trans_allowed = tpol.get("warm_mode", "new_only") in ("new_only", "backfill")
+                trans_ignore_window = not bool(tpol.get("offpeak_only", False))
                 translated_any = False
                 for fname in ("title", "plot"):
                     if fname in locked or not needs_translation(str(row[fname] or ""), fname):
@@ -1106,10 +1109,10 @@ class AutoIngestPipeline:
                     cached = self.translator.lookup_cache(str(row[fname]), fname)
                     if cached:
                         new_val = cached
-                    elif llm_ready:
+                    elif llm_ready and auto_trans_allowed:
                         try:
                             tres = self.translator.translate_field(
-                                str(row[fname]), fname, ignore_window=False, item_key=ck
+                                str(row[fname]), fname, ignore_window=trans_ignore_window, item_key=ck
                             )
                             new_val = tres["text"] if (tres.get("ok") and tres.get("text")) else ""
                         except LLMFuseTrippedError as exc:

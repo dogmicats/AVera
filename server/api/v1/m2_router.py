@@ -179,8 +179,13 @@ LLM_PRESETS: list[dict[str, Any]] = [
 
 
 class TranslateBackfillPayload(BaseModel):
-    limit: int = Field(default=10, ge=1, le=50)
+    limit: int = Field(default=10, ge=1, le=200)
     ignore_window: bool = False
+
+
+class TranslatePolicyPayload(BaseModel):
+    warm_mode: str | None = None
+    offpeak_only: bool | None = None
 
 
 class RecyclePayload(BaseModel):
@@ -640,8 +645,25 @@ def build_m2_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        items = ctx.translator.scan_candidates(limit=limit)
-        return {"candidates": items, "total": len(items)}
+        return ctx.translator.estimate_translate_backfill(limit=limit)
+
+    @router.get("/translate/policy")
+    def translate_policy_get(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return {"ok": True, **ctx.translator.get_translate_policy()}
+
+    @router.put("/translate/policy")
+    def translate_policy_put(
+        payload: TranslatePolicyPayload,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.translator.save_translate_policy(
+            warm_mode=payload.warm_mode,
+            offpeak_only=payload.offpeak_only,
+        )
 
     @router.post("/translate/backfill")
     def translate_backfill(

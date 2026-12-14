@@ -3,7 +3,18 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-14 11:35
+## [0.3.5-m3.5.1] - 2026-12-14 11:44
+
+> 影响前序版本：「批量中文补译」面板与后台补译策略全面对齐「批量剧情拆解」：`GET /api/v1/translate/plan` 不再被 `limit` 截断为假总数，直接返回全库真实 `eligible_total / done_total / pending_total / pending_title / pending_plot / cache_entries / est_cny / policy`；新增 `GET/PUT /api/v1/translate/policy`（`手动补译 / 新片自动 / 后台补齐` + `仅夜间低价时段`），并与 `AutoIngestPipeline._run_stage4` 及自治管家 `metadata_enrich` 真实联动；同时放宽批量补译上限至 200 部修复前端选 100 部时 422 校验拦截。
+
+### Upgraded (批量中文补译卡片全面对齐批量剧情拆解：真实全库待译数、覆盖进度、费用预估与后台自动补齐策略)
+- **后端补译统计与策略 (`server/scraper/translator.py`, `server/api/v1/m2_router.py`, `server/caretaker/service.py`, `server/ingest/pipeline.py`, `tests/test_wave123_backend.py`)**:
+  - 新增 `estimate_translate_backfill()`、`get_translate_policy()`、`save_translate_policy()` 及 `GET/PUT /api/v1/translate/policy`；
+  - Caretaker 后台任务仅在 `warm_mode='backfill'` 时按 `offpeak_only` 规则自动成批补译，入库阶段 4 同步遵守补译策略，附回归单测。
+- **前端批量补译面板 (`apps/web/src/api/averaV1.ts`, `apps/web/src/components/admin/BatchAiBackfillPanels.tsx`, `apps/web/src/components/admin/PluginsMcpBackupPanels.tsx`)**:
+  - 展示「已译 / 待译」真实全库计数、中文覆盖率条（细分待译标题/简介及词条缓存数）、批次费用预估及「手动补译 / 新片自动 / 后台补齐 + 仅夜间低价时段」开关。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-14 11:35)
 
 > 影响前序版本：① **人设衣橱全面升级 YuNet 人脸锚定精裁**：`_detect_person_and_garment` 优先采用内置 YuNet 人脸定位生成带头顶留白与服装躯干的 2:3 人物框（`crop_ver=2` / `v=face2`），旧衣橱裁切缓存自动刷新；② **剧情桥段标签防爆炸治理**：彻底取代 `hit_count >= 2` 粗放晋升，新增泛标签/性行为组合词过滤 `is_noisy_plot_tag()`、随库量自适应晋升阈值与自动晋升上限 `30` 个，启动与搬家自动将此前暴增的数千噪词降级回候选，用户手动新增的 `custom` 标签与精选 `seed` 标签永久受保护；③ **分诊收件箱已忽略条目永久墓碑化**：`_record_triage` 与 `list_items` / `batch_action` / Caretaker 严格联动同番号/同路径永久忽略保护，已忽略条目不再反复回流；④ **剧照视觉理解全量覆盖网盘影片剧照**：`start_vision_backfill` 仅跳过真实位于网盘挂载盘的裸路径，全面补全网盘影片在本地缓存与公开在线剧照的视觉理解；⑤ **MDCx / Amane 级前后缀默认集 + 自动挖掘 + 广告宣传片过滤**：新增内置站名/水印前后缀默认规则、删除记忆墓碑、`POST /api/v1/scraper/affixes/auto-discover` 自动挖掘及扫描期自动跳过直播/赌博广告片；⑥ **旧版搬家全用户通用加固**：统一在搬家引擎内处理 `LEGACY-ID-*` 孤儿清理、剧情标签净化、网盘挂载自动防风控标记与历史剧照本地化路径重链；⑦ **热门网黄 / 推特大神 / 国产自拍自动嗅探与外置 AI Harness / 播放器跳转**：新增 43 条热门创作者种子字典、`POST /api/v1/creators/{id}/sniff` 别名扩展嗅探与去水印评分、`POST /api/v1/creators/{id}/subscribe` 订阅池追更；Web 端补齐「交给我的 AI 助手 ↗」外置 Harness 脱敏上下文交接（Antigravity / Cursor / VS Code / Claude / Codex / 自定义协议）并扩展外置播放器至 mpv / PotPlayer / IINA / VLC / Infuse。
 
