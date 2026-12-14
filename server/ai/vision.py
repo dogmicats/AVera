@@ -217,6 +217,65 @@ def _parse_json_list_str(raw: str) -> list[str]:
     return [x.strip() for x in re.split(r"[,，、;/|]+", s) if x.strip()]
 
 
+_PORTRAIT_VERSION = "face2"
+
+
+def _face_crop(im: Image.Image) -> tuple[float, float, float, float, float] | None:
+    """Prefer the DVD front. Rank and frame faces in source pixels."""
+    try:
+        import numpy as np
+        from server.scraper.cropper import _get_yunet_detector, _YUNET_LOCK
+
+        detector = _get_yunet_detector()
+        if detector is None:
+            return None
+        w, h = im.size
+        offsets = (int(w * 0.48), 0) if 1.38 <= w / h <= 1.58 else (0,)
+        for left in offsets:
+            roi = im.crop((left, 0, w, h))
+            roi.thumbnail((640, 640), Image.Resampling.BILINEAR)
+            bgr = np.ascontiguousarray(np.asarray(roi)[:, :, ::-1])
+            sx, sy = (w - left) / roi.width, h / roi.height
+            with _YUNET_LOCK:
+                detector.setInputSize(roi.size)
+                _, faces = detector.detect(bgr)
+            if faces is None:
+                continue
+            candidates = [
+                (float(f[0]) * sx + left, float(f[1]) * sy, float(f[2]) * sx,
+                 float(f[3]) * sy, float(f[-1]))
+                for f in faces if f[2] > 0 and f[3] > 0
+            ]
+            if not candidates:
+                continue
+            fx, fy, fw, fh, conf = max(
+                candidates, key=lambda f: f[2] * f[3] * f[4] * (1.4 if f[1] < h * 0.55 else 0.75)
+            )
+            py0 = max(0.0, fy - 0.58 * fh)
+            crop_h = max(0.56 * h, min(float(h), 5.2 * fh))
+            if py0 + crop_h > h:
+                py0 = min(max(0.0, h - crop_h), max(0.0, fy - 0.25 * fh))
+                crop_h = min(crop_h, h - py0)
+            crop_w = crop_h * (2.0 / 3.0)
+            if crop_w > w:
+                crop_w = float(w)
+                crop_h = min(h - py0, crop_w * 1.5)
+            px0 = max(0.0, min(w - crop_w, fx + fw * 0.5 - crop_w * 0.5))
+            score = min(0.99, max(0.78, 0.78 + min(0.21, conf * 0.22)))
+            return px0 / w, py0 / h, (px0 + crop_w) / w, min(h, py0 + crop_h) / h, score
+    except Exception:
+        # OpenCV and its native backend are optional.
+        return None
+    return None
+
+
+def _usable_stills(refs: list[str], cloud_roots: list[str]) -> list[str]:
+    return [ref for ref in refs if isinstance(ref, str) and ref and (
+        ref.lower().startswith(("http://", "https://"))
+        or not is_path_on_cloud_mount(Path(os.path.normpath(ref)), cloud_roots)
+    )]
+
+
 def _detect_person_and_garment(img_bytes: bytes) -> tuple[str, float, dict]:
     """单容器剧照/封面人物主体定位 + 2:3 竖版框选 + 人物衣着视觉特征提取（Pillow + NumPy）。
     返回: (crop_box_str 'x0,y0,x1,y1', person_score 0..1, garment_feats dict)
@@ -255,40 +314,44 @@ def _detect_person_and_garment(img_bytes: bytes) -> tuple[str, float, dict]:
         gx = np.abs(np.diff(luma, axis=1, prepend=luma[:, :1]))
         gy = np.abs(np.diff(luma, axis=0, prepend=luma[:1, :]))
         edge = np.clip((gx + gy) * 3.0, 0.0, 1.0)
-        ys = np.linspace(0.0, 1.0, sh, dtype=np.float32)[:, None]
-        head_prior = np.exp(-((ys - 0.30) ** 2) / 0.10)  # 脸/肩典型高度带
-        sal = skin * (1.6 + 1.4 * head_prior) + edge * 0.45 * (0.6 + 0.6 * head_prior)
-
-        # 2. 按目标 2:3 竖版框宽做水平滑动窗口，精确锁住人物主体中心（横版封面右半人物也能自动框正！）
-        target_ratio = 2.0 / 3.0
-        src_ratio = W / float(H)
-        if src_ratio > target_ratio * 1.04:
-            box_w_norm = min(1.0, target_ratio / src_ratio)
-            win_w = max(8, int(round(sw * box_w_norm)))
-            col_e = sal.mean(axis=0)
-            csum = np.concatenate([[0.0], np.cumsum(col_e)])
-            win_scores = csum[win_w:] - csum[:-win_w]
-            # 对略靠近中心/黄金分割位给微小平局偏好
-            centers = (np.arange(len(win_scores)) + win_w * 0.5) / float(sw)
-            # DMM 横版封面常见人物在右侧 0.65，普通剧照常见 0.35~0.65，均不惩罚
-            tie = 1.0 - 0.08 * np.abs(centers - 0.52)
-            best_x = int(np.argmax(win_scores * tie))
-            x0 = best_x / float(sw)
-            x1 = min(1.0, (best_x + win_w) / float(sw))
-            y0, y1 = 0.0, 1.0
-        elif src_ratio < target_ratio * 0.92:
-            # 极细长竖图：按 2:3 垂直滑窗偏上锁人头+上身
-            box_h_norm = min(1.0, src_ratio / target_ratio)
-            win_h = max(8, int(round(sh * box_h_norm)))
-            row_e = sal.mean(axis=1)
-            rsum = np.concatenate([[0.0], np.cumsum(row_e)])
-            win_scores = rsum[win_h:] - rsum[:-win_h]
-            best_y = int(np.argmax(win_scores))
-            x0, x1 = 0.0, 1.0
-            y0 = best_y / float(sh)
-            y1 = min(1.0, (best_y + win_h) / float(sh))
+        face = _face_crop(im)
+        if face:
+            x0, y0, x1, y1, person_score = face
         else:
-            x0, y0, x1, y1 = 0.0, 0.0, 1.0, 1.0
+            ys = np.linspace(0.0, 1.0, sh, dtype=np.float32)[:, None]
+            head_prior = np.exp(-((ys - 0.30) ** 2) / 0.10)  # 脸/肩典型高度带
+            sal = skin * (1.6 + 1.4 * head_prior) + edge * 0.45 * (0.6 + 0.6 * head_prior)
+
+            # 2. 按目标 2:3 竖版框宽做水平滑动窗口，精确锁住人物主体中心（横版封面右半人物也能自动框正！）
+            target_ratio = 2.0 / 3.0
+            src_ratio = W / float(H)
+            if src_ratio > target_ratio * 1.04:
+                box_w_norm = min(1.0, target_ratio / src_ratio)
+                win_w = max(8, int(round(sw * box_w_norm)))
+                col_e = sal.mean(axis=0)
+                csum = np.concatenate([[0.0], np.cumsum(col_e)])
+                win_scores = csum[win_w:] - csum[:-win_w]
+                # 对略靠近中心/黄金分割位给微小平局偏好
+                centers = (np.arange(len(win_scores)) + win_w * 0.5) / float(sw)
+                # DMM 横版封面常见人物在右侧 0.65，普通剧照常见 0.35~0.65，均不惩罚
+                tie = 1.0 - 0.08 * np.abs(centers - 0.52)
+                best_x = int(np.argmax(win_scores * tie))
+                x0 = best_x / float(sw)
+                x1 = min(1.0, (best_x + win_w) / float(sw))
+                y0, y1 = 0.0, 1.0
+            elif src_ratio < target_ratio * 0.92:
+                # 极细长竖图：按 2:3 垂直滑窗偏上锁人头+上身
+                box_h_norm = min(1.0, src_ratio / target_ratio)
+                win_h = max(8, int(round(sh * box_h_norm)))
+                row_e = sal.mean(axis=1)
+                rsum = np.concatenate([[0.0], np.cumsum(row_e)])
+                win_scores = rsum[win_h:] - rsum[:-win_h]
+                best_y = int(np.argmax(win_scores))
+                x0, x1 = 0.0, 1.0
+                y0 = best_y / float(sh)
+                y1 = min(1.0, (best_y + win_h) / float(sh))
+            else:
+                x0, y0, x1, y1 = 0.0, 0.0, 1.0, 1.0
 
         # 3. 提取框内人物区域的皮肤占比与衣着视觉特征（上身衣着区 + 下身区 + 场景氛围）
         ix0, ix1 = max(0, int(x0 * sw)), min(sw, max(1, int(x1 * sw)))
@@ -317,13 +380,14 @@ def _detect_person_and_garment(img_bytes: bytes) -> tuple[str, float, dict]:
                     if bv > max_block_skin:
                         max_block_skin = bv
         edge_mean = float(np.mean(crop_edge))
-        # 人物清晰度/存在感评分：有合理肤色占比且画面有足够细节
-        if skin_ratio < 0.025 or edge_mean < 0.04:
-            person_score = 0.18
-        elif skin_ratio > 0.82:
-            person_score = 0.42
-        else:
-            person_score = min(1.0, 0.48 + min(0.32, upper_skin * 1.4) + min(0.22, edge_mean * 1.2))
+        if not face:
+            # 人物清晰度/存在感评分：有合理肤色占比且画面有足够细节
+            if skin_ratio < 0.025 or edge_mean < 0.04:
+                person_score = 0.18
+            elif skin_ratio > 0.82:
+                person_score = 0.42
+            else:
+                person_score = min(1.0, 0.48 + min(0.32, upper_skin * 1.4) + min(0.22, edge_mean * 1.2))
 
         # 4. 非皮肤衣着像素特征（上身 25%~72% 高度、下身 65%~98% 高度）
         ch = crop_rgb.shape[0]
@@ -371,6 +435,9 @@ def _detect_person_and_garment(img_bytes: bytes) -> tuple[str, float, dict]:
             "cool": round(cool_bg, 3),
             "sat": round(sat_mean, 3),
         }
+        if face:
+            feats["face_detected"] = True
+            return f"{x0:.8f},{y0:.8f},{x1:.8f},{y1:.8f}", person_score, feats
         box_s = f"{x0:.3f},{y0:.3f},{x1:.3f},{y1:.3f}"
         return box_s, round(person_score, 3), feats
     except Exception:
@@ -758,25 +825,15 @@ class VisionIntelligenceService:
             return []
         return []
 
-    def embed_image_via_ml(self, still_ref: str) -> list[float]:
+    def embed_image_via_ml(self, still_ref: str, *, allow_remote: bool = True, raw_bytes: bytes | None = None) -> list[float]:
         cfg = self.get_ml_config(include_secret=True)
         base = cfg["ml_base_url"]
         if not base or not still_ref:
             return []
 
-        raw_bytes: bytes | None = None
-        if not still_ref.startswith(("http://", "https://")):
-            _ckeys, cloud_roots = get_cloud_mount_scope(self.db)
-            if is_path_on_cloud_mount(still_ref, cloud_roots):
-                # Anti-ban guard: NEVER pull raw still files directly from a CD2/Rclone cloud mount during warmup
-                return []
-            p = Path(still_ref)
-            if p.is_file():
-                try:
-                    raw_bytes = p.read_bytes()
-                except OSError:
-                    raw_bytes = None
-        if not raw_bytes and not still_ref.startswith(("http://", "https://")):
+        if raw_bytes is None:
+            raw_bytes = self._read_local_or_cached_still_bytes(still_ref, allow_remote=allow_remote)
+        if not raw_bytes and not (allow_remote and still_ref.lower().startswith(("http://", "https://"))):
             return []
 
         headers: dict[str, str] = {}
@@ -833,7 +890,7 @@ class VisionIntelligenceService:
     def _read_local_or_cached_still_bytes(self, ref: str, *, allow_remote: bool = False) -> bytes | None:
         if not ref:
             return None
-        if ref.startswith(("http://", "https://")):
+        if ref.lower().startswith(("http://", "https://")):
             cpath = self.portrait_cache_path(ref, "", "raw")
             if cpath.is_file():
                 try:
@@ -868,7 +925,8 @@ class VisionIntelligenceService:
             return {"ok": False, "canonical_key": canonical_key, "indexed": 0}
 
         mid = int(row["id"])
-        stills = [u for u in json.loads(row["extrafanart_json"] or "[]") if u]
+        _, cloud_roots = get_cloud_mount_scope(self.db)
+        stills = _usable_stills(json.loads(row["extrafanart_json"] or "[]"), cloud_roots)
         tags = json.loads(row["tags_json"] or "[]")
         cues = _film_outfit_cues(str(row["title"] or ""), str(row["tags_json"] or "[]"))
         pal = self.palettes.get_or_extract(canonical_key)
@@ -884,93 +942,93 @@ class VisionIntelligenceService:
         deduped = 0
         placeholders = 0
 
-        with self.db.user_db() as uconn:
-            for idx, url in enumerate(stills[:20]):
-                sfw_score = 0.85 if idx < 2 else (0.55 if idx < 5 else 0.25)
-                if ml_enabled:
-                    vec = self.embed_image_via_ml(url)
-                    if vec:
-                        if any(cosine_sim(vec, kv) > 0.96 for kv in kept_ml_vecs):
+        embeddings = []
+        attributes = []
+        for idx, url in enumerate(stills[:20]):
+            sfw_score = 0.85 if idx < 2 else (0.55 if idx < 5 else 0.25)
+            raw_bytes = self._read_local_or_cached_still_bytes(url, allow_remote=allow_remote)
+            if not raw_bytes and allow_remote and url.lower().startswith(("http://", "https://")):
+                continue
+            if ml_enabled and raw_bytes:
+                vec = self.embed_image_via_ml(url, allow_remote=allow_remote, raw_bytes=raw_bytes)
+                if vec:
+                    if any(cosine_sim(vec, kv) > 0.96 for kv in kept_ml_vecs):
+                        deduped += 1
+                        continue
+                    kept_ml_vecs.append(vec)
+                    embeddings.append((canonical_key, url, ml_cfg["model"], pack_embedding(vec), now))
+                    embedded += 1
+
+            attrs: dict[str, Any] = {
+                "still_key": _still_key(mid, url),
+                "mood": mood,
+                "tags": tags[:10],
+                "sfw_score": sfw_score,
+                "aspect_ratio": 1.5,
+                "is_portrait": False,
+                "quality_score": round(0.7 + (1.0 / (idx + 2)), 3),
+            }
+            if raw_bytes:
+                lvec, clean, mscore, vtags = _extract_visual_features(raw_bytes)
+                if "placeholder" in vtags or clean <= 0.1:
+                    placeholders += 1
+                    attrs["clean_score"] = 0.05
+                    attrs["visual_tags"] = ["placeholder"]
+                    attrs["style_tags"] = []
+                else:
+                    dup_ref = ""
+                    if lvec:
+                        for prev_ref, prev_v in kept_local_vecs:
+                            if cosine_sim(lvec, prev_v) > 0.965:
+                                dup_ref = prev_ref
+                                break
+                        if dup_ref:
                             deduped += 1
-                            continue
-                        kept_ml_vecs.append(vec)
-                        uconn.execute(
-                            "INSERT INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) "
-                            "VALUES(?, ?, ?, ?, ?) "
-                            "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET model=excluded.model, "
-                            "vector_blob=excluded.vector_blob, updated_at=excluded.updated_at",
-                            (canonical_key, url, ml_cfg["model"], pack_embedding(vec), now),
-                        )
-                        embedded += 1
+                            attrs["dup_of"] = dup_ref
+                        else:
+                            kept_local_vecs.append((url, lvec))
+                            if not ml_enabled:
+                                embeddings.append((canonical_key, url, "local-hsv64-v1", pack_embedding(lvec), now))
+                                embedded += 1
+                    box, person, feats = _detect_person_and_garment(raw_bytes)
+                    styles = _classify_still_styles(feats, vtags, clean, person)
+                    outfits = [nm for nm, _ in _still_outfit_matches(feats, vtags, cues)]
+                    dims = self.parse_image_size(raw_bytes)
+                    if dims and dims[1] > 0:
+                        attrs["w"] = dims[0]
+                        attrs["h"] = dims[1]
+                        attrs["aspect_ratio"] = round(dims[0] / float(dims[1]), 3)
+                        attrs["is_portrait"] = dims[1] > dims[0]
+                    attrs.update({
+                        "crop_box": box, "crop_ver": 2,
+                        "clean_score": clean,
+                        "mood_score": mscore,
+                        "person_score": person,
+                        "skin_ratio": float(feats.get("skin", 0.0)) if feats else 0.0,
+                        "visual_tags": vtags,
+                        "style_tags": styles,
+                        "outfit_tags_json": json.dumps(outfits, ensure_ascii=False),
+                        "cues": cues,
+                        "sfw_score": round(max(0.05, min(0.98, 1.0 - float(feats.get("torso_skin", 0.25)) * 1.4)), 3) if feats else sfw_score,
+                        "quality_score": round(min(1.0, clean * 0.6 + mscore * 0.25 + person * 0.15), 3),
+                    })
 
-                attrs: dict[str, Any] = {
-                    "still_key": _still_key(mid, url),
-                    "mood": mood,
-                    "tags": tags[:10],
-                    "sfw_score": sfw_score,
-                    "aspect_ratio": 1.5,
-                    "is_portrait": False,
-                    "quality_score": round(0.7 + (1.0 / (idx + 2)), 3),
-                }
-                raw_bytes = self._read_local_or_cached_still_bytes(url, allow_remote=allow_remote)
-                if raw_bytes:
-                    lvec, clean, mscore, vtags = _extract_visual_features(raw_bytes)
-                    if "placeholder" in vtags or clean <= 0.1:
-                        placeholders += 1
-                        attrs["clean_score"] = 0.05
-                        attrs["visual_tags"] = ["placeholder"]
-                        attrs["style_tags"] = []
-                    else:
-                        dup_ref = ""
-                        if lvec:
-                            for prev_ref, prev_v in kept_local_vecs:
-                                if cosine_sim(lvec, prev_v) > 0.965:
-                                    dup_ref = prev_ref
-                                    break
-                            if dup_ref:
-                                deduped += 1
-                                attrs["dup_of"] = dup_ref
-                            else:
-                                kept_local_vecs.append((url, lvec))
-                                if not ml_enabled:
-                                    uconn.execute(
-                                        "INSERT INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) "
-                                        "VALUES(?, ?, ?, ?, ?) "
-                                        "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET model=excluded.model, "
-                                        "vector_blob=excluded.vector_blob, updated_at=excluded.updated_at",
-                                        (canonical_key, url, "local-hsv64-v1", pack_embedding(lvec), now),
-                                    )
-                                    embedded += 1
-                        box, person, feats = _detect_person_and_garment(raw_bytes)
-                        styles = _classify_still_styles(feats, vtags, clean, person)
-                        outfits = [nm for nm, _ in _still_outfit_matches(feats, vtags, cues)]
-                        dims = self.parse_image_size(raw_bytes)
-                        if dims and dims[1] > 0:
-                            attrs["w"] = dims[0]
-                            attrs["h"] = dims[1]
-                            attrs["aspect_ratio"] = round(dims[0] / float(dims[1]), 3)
-                            attrs["is_portrait"] = dims[1] > dims[0]
-                        attrs.update({
-                            "crop_box": box,
-                            "clean_score": clean,
-                            "mood_score": mscore,
-                            "person_score": person,
-                            "skin_ratio": float(feats.get("skin", 0.0)) if feats else 0.0,
-                            "visual_tags": vtags,
-                            "style_tags": styles,
-                            "outfit_tags_json": json.dumps(outfits, ensure_ascii=False),
-                            "cues": cues,
-                            "sfw_score": round(max(0.05, min(0.98, 1.0 - float(feats.get("torso_skin", 0.25)) * 1.4)), 3) if feats else sfw_score,
-                            "quality_score": round(min(1.0, clean * 0.6 + mscore * 0.25 + person * 0.15), 3),
-                        })
+            attributes.append((canonical_key, url, json.dumps(attrs, ensure_ascii=False), now))
+            indexed += 1
 
-                uconn.execute(
-                    "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) "
-                    "VALUES(?, ?, ?, ?) "
-                    "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET attrs_json=json_patch(still_attrs.attrs_json,excluded.attrs_json), updated_at=excluded.updated_at",
-                    (canonical_key, url, json.dumps(attrs, ensure_ascii=False), now),
-                )
-                indexed += 1
+        # Hold the writer only while flushing. Remote reads can take several seconds per image.
+        with self.db.user_db() as uconn:
+            uconn.executemany(
+                "INSERT INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) "
+                "VALUES(?, ?, ?, ?, ?) ON CONFLICT(canonical_key, still_ref) DO UPDATE SET model=excluded.model, "
+                "vector_blob=excluded.vector_blob, updated_at=excluded.updated_at", embeddings,
+            )
+            uconn.executemany(
+                "INSERT INTO still_attrs(canonical_key, still_ref, attrs_json, updated_at) VALUES(?, ?, ?, ?) "
+                "ON CONFLICT(canonical_key, still_ref) DO UPDATE SET "
+                "attrs_json=json_patch(still_attrs.attrs_json,excluded.attrs_json), updated_at=excluded.updated_at",
+                attributes,
+            )
 
         self._vc_summary_cache = None
         return {
@@ -1341,13 +1399,13 @@ class VisionIntelligenceService:
         }
 
     def portrait_url(self, src: str, box: str = "", mode: str = "crop") -> str:
-        query = {"src": src, "mode": mode, "v": 1}
+        query = {"src": src, "mode": mode, "v": _PORTRAIT_VERSION}
         if box:
             query["box"] = box
         return self._pub_url("/api/user/vision/portrait?" + urllib.parse.urlencode(query))
 
     def portrait_cache_path(self, src, box="", mode="raw"):
-        key = hashlib.md5(f"{mode}|{src}|{box}".encode()).hexdigest()
+        key = hashlib.md5(f"{_PORTRAIT_VERSION}|{mode}|{src}|{box}".encode()).hexdigest()
         return self.assets_dir / "portrait_cache" / f"{key}.jpg"
 
     def local_image_path(self, src):
@@ -1369,7 +1427,7 @@ class VisionIntelligenceService:
         return path
 
     def image_bytes(self, src, timeout=8.0):
-        if src.startswith(("http://", "https://")):
+        if src.lower().startswith(("http://", "https://")):
             headers = {"User-Agent": "Mozilla/5.0 AVera/1.0", "Referer": referer_for_url(src)}
             if wiki_image(src):
                 headers["User-Agent"] = "AVeraMediaLibrary/1.0 (https://github.com/dogmicats/AVera; personal-library)"
@@ -1394,7 +1452,7 @@ class VisionIntelligenceService:
         if mode not in ("crop", "raw") or not src:
             raise ValueError("请指定图片和有效的裁切方式")
         cpath = self.portrait_cache_path(src, box_q, mode)
-        if not src.startswith(("https://", "http://")):
+        if not src.lower().startswith(("https://", "http://")):
             self.local_image_path(src)
         with self._portrait_lock:
             if cpath.is_file():
@@ -1449,7 +1507,7 @@ class VisionIntelligenceService:
                 tuple(cues_by_key),
             ):
                 att = json.loads(raw)
-                if att.get("crop_box") and att.get("cues", cues_by_key[ck]) == cues_by_key[ck]:
+                if att.get("crop_ver") == 2 and att.get("crop_box") and att.get("cues", cues_by_key[ck]) == cues_by_key[ck]:
                     attrs[ck, ref] = att
 
         def analyze(f, raw):
@@ -1463,7 +1521,7 @@ class VisionIntelligenceService:
                 return None
             names = [name for name, _ in _still_outfit_matches(feats, tags, f["cues"])]
             styles = _classify_still_styles(feats, tags, clean, person)
-            return {"still_key": _still_key(f["id"], raw), "crop_box": box,
+            return {"still_key": _still_key(f["id"], raw), "crop_box": box, "crop_ver": 2,
                     "outfit_tags_json": json.dumps(names, ensure_ascii=False), "cues": f["cues"],
                     "clean_score": clean, "mood_score": mood, "person_score": person,
                     "skin_ratio": feats["skin"], "visual_tags": tags, "style_tags": styles,
@@ -1534,6 +1592,7 @@ class VisionIntelligenceService:
                 "OR EXISTS(SELECT 1 FROM json_each(i.actors_json) WHERE value=?) ORDER BY i.release_date DESC, i.id DESC LIMIT 360",
                 (actor_id, name))] if name else []
         eligible = []
+        _, cloud_roots = get_cloud_mount_scope(self.db)
         for f in films:
             tags_str = str(f.get("tags_json") or "[]")
             if _RE_COMPILATION.search(f"{f.get('title') or ''} {f.get('original_title') or ''} {tags_str}"):
@@ -1554,6 +1613,8 @@ class VisionIntelligenceService:
             covers = tuple(u for u in (f["poster_path"], f["fanart_path"]) if isinstance(u, str) and u)
             # Prioritize actual scene stills (extrafanart[:6] — early clothed costume shots!) ahead of film covers
             stills_list = [u for u in json.loads(f["extrafanart_json"] or "[]")[:6] if isinstance(u, str) and u]
+            stills_list = _usable_stills(stills_list, cloud_roots)
+            covers = _usable_stills(list(covers), cloud_roots)
             stills_set = set(stills_list)
             cover_set = set(covers) - stills_set
             urls = [*stills_list, *covers]
@@ -1841,7 +1902,7 @@ class VisionIntelligenceService:
                 pass
 
         blob: bytes | None = None
-        if not ref.startswith(("http://", "https://")):
+        if not ref.lower().startswith(("http://", "https://")):
             _ckeys, cloud_roots = get_cloud_mount_scope(self.db)
             if not is_path_on_cloud_mount(ref, cloud_roots):
                 p = Path(ref)
@@ -1853,18 +1914,12 @@ class VisionIntelligenceService:
                         blob = None
         elif allow_remote:
             try:
-                kw: dict[str, Any] = {"timeout": 6.0, "follow_redirects": True}
-                if self._transport is not None:
-                    kw["transport"] = self._transport
-                elif self.proxy_router is not None:
-                    _ch, px = self.proxy_router.resolve(ref, channel="scraper_proxy")
-                    kw["trust_env"] = False
-                    if px:
-                        kw["proxy"] = px
-                with httpx.Client(**kw) as client:
-                    r = client.get(ref, headers={"Range": "bytes=0-131071"})
-                if r.status_code in (200, 206):
-                    blob = r.content[:131072]
+                status, _, data = public_fetch(
+                    self.proxy_router, ref, timeout=6.0, headers={"Range": "bytes=0-131071"},
+                    transport=self._transport,
+                )
+                if status in (200, 206):
+                    blob = data[:131072]
             except Exception:
                 blob = None
 
@@ -2069,19 +2124,13 @@ class VisionIntelligenceService:
         }
         lim = max(1, min(500, int(limit or 50)))
 
-        from server.media.cloud_guard import get_cloud_mount_scope
-
-        cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
+        _, cloud_roots = get_cloud_mount_scope(self.db)
         with self.db.user_db() as uconn:
-            already_indexed = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM still_attrs")}
+            already_indexed = {str(r[0]) for r in uconn.execute(
+                "SELECT DISTINCT canonical_key FROM still_attrs WHERE json_valid(attrs_json) "
+                "AND (json_extract(attrs_json, '$.crop_ver')=2 OR json_extract(attrs_json, '$.clean_score')<=0.1)"
+            )}
         with self.db.catalog_db() as cconn:
-            cloud_item_ids: set[int] = set()
-            if cloud_keys:
-                ph = ",".join("?" * len(cloud_keys))
-                cloud_item_ids = {
-                    int(r[0])
-                    for r in cconn.execute(f"SELECT DISTINCT item_id FROM catalog_sources WHERE library_key IN ({ph})", tuple(cloud_keys))
-                }
             rows = cconn.execute(
                 "SELECT id, canonical_key, number, extrafanart_json FROM catalog_items "
                 "WHERE extrafanart_json != '[]' AND extrafanart_json != '' ORDER BY id DESC"
@@ -2093,10 +2142,15 @@ class VisionIntelligenceService:
             ck = str(r["canonical_key"])
             if ck in already_indexed:
                 continue
-            if int(r["id"]) in cloud_item_ids:
+            try:
+                refs = [u for u in json.loads(r["extrafanart_json"] or "[]") if isinstance(u, str) and u]
+            except (ValueError, TypeError):
+                self._vision_bf_state["errors"] += 1
+                continue
+            stills = _usable_stills(refs, cloud_roots)
+            if refs and not stills:
                 skipped_cloud += 1
                 continue
-            stills = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
             if stills:
                 targets.append((ck, str(r["number"] or ck), stills[:6]))
             if len(targets) >= lim:
@@ -2114,8 +2168,10 @@ class VisionIntelligenceService:
                         for su in stills:
                             if self._vision_bf_stop.is_set():
                                 break
-                            self.probe_image_dims(su, allow_remote=False)
-                        res = self.index_item_stills(ck)
+                            self.probe_image_dims(su, allow_remote=su.lower().startswith(("http://", "https://")))
+                        if self._vision_bf_stop.is_set():
+                            break
+                        res = self.index_item_stills(ck, allow_remote=True)
                         if res.get("ok"):
                             self._vision_bf_state["indexed"] += int(res.get("indexed") or 0)
                     except Exception:

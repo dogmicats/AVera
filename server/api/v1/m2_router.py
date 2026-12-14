@@ -43,7 +43,7 @@ class ItemRescrapePayload(BaseModel):
 
 class AffixRulePayload(BaseModel):
     pattern: str = Field(min_length=2)
-    kind: str = "prefix"
+    kind: str = Field(default="prefix", pattern="^(prefix|suffix|contains)$")
     sample_filename: str = ""
 
 
@@ -409,6 +409,13 @@ def build_m2_router() -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "item": item}
+
+    @router.post("/scraper/affixes/auto-discover")
+    def scraper_affixes_discover(
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return ctx.scraper.affix.auto_discover_affixes()
 
     @router.delete("/scraper/affixes/{rule_id}")
     def scraper_affixes_delete(

@@ -3,7 +3,24 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-14 10:50
+## [0.3.5-m3.5.1] - 2026-12-14 11:35
+
+> 影响前序版本：① **人设衣橱全面升级 YuNet 人脸锚定精裁**：`_detect_person_and_garment` 优先采用内置 YuNet 人脸定位生成带头顶留白与服装躯干的 2:3 人物框（`crop_ver=2` / `v=face2`），旧衣橱裁切缓存自动刷新；② **剧情桥段标签防爆炸治理**：彻底取代 `hit_count >= 2` 粗放晋升，新增泛标签/性行为组合词过滤 `is_noisy_plot_tag()`、随库量自适应晋升阈值与自动晋升上限 `30` 个，启动与搬家自动将此前暴增的数千噪词降级回候选，用户手动新增的 `custom` 标签与精选 `seed` 标签永久受保护；③ **分诊收件箱已忽略条目永久墓碑化**：`_record_triage` 与 `list_items` / `batch_action` / Caretaker 严格联动同番号/同路径永久忽略保护，已忽略条目不再反复回流；④ **剧照视觉理解全量覆盖网盘影片剧照**：`start_vision_backfill` 仅跳过真实位于网盘挂载盘的裸路径，全面补全网盘影片在本地缓存与公开在线剧照的视觉理解；⑤ **MDCx / Amane 级前后缀默认集 + 自动挖掘 + 广告宣传片过滤**：新增内置站名/水印前后缀默认规则、删除记忆墓碑、`POST /api/v1/scraper/affixes/auto-discover` 自动挖掘及扫描期自动跳过直播/赌博广告片；⑥ **旧版搬家全用户通用加固**：统一在搬家引擎内处理 `LEGACY-ID-*` 孤儿清理、剧情标签净化、网盘挂载自动防风控标记与历史剧照本地化路径重链；⑦ **热门网黄 / 推特大神 / 国产自拍自动嗅探与外置 AI Harness / 播放器跳转**：新增 43 条热门创作者种子字典、`POST /api/v1/creators/{id}/sniff` 别名扩展嗅探与去水印评分、`POST /api/v1/creators/{id}/subscribe` 订阅池追更；Web 端补齐「交给我的 AI 助手 ↗」外置 Harness 脱敏上下文交接（Antigravity / Cursor / VS Code / Claude / Codex / 自定义协议）并扩展外置播放器至 mpv / PotPlayer / IINA / VLC / Infuse。
+
+### Upgraded & Fixed (八项综合体验与治理升级：衣橱人物精裁、网盘剧照理解、剧情标签防爆炸、已忽略墓碑、MDCx 前后缀自动挖掘、搬家通用加固、热门网黄自动嗅探与外置 Harness 交接)
+- **后端视觉、剧情与搬家 (`server/ai/vision.py`, `server/ai/subtitles.py`, `server/db/migrate_v3.py`, `server/providers/legacy_amane.py`)**:
+  - 接入内置 YuNet 人脸检测锚定衣橱 2:3 人物框并升级 `face2` 缓存版本；`start_vision_backfill` 改为逐张剧照检查 `_usable_stills()`，全面支持网盘影片的本地缓存及在线剧照；
+  - 新增 `is_noisy_plot_tag()`、`adaptive_plot_promote_threshold()`、`prune_exploded_plot_tags()` 与 `custom` 状态保护，收敛数千暴增噪词；
+  - `LegacyMigrationEngine` 新增孤儿 `LEGACY-ID-*` 清理、搬家后剧情标签净化、网盘路径自动标记 `is_cloud_mount` 及历史 `/resources/` 剧照重链。
+- **后端分诊、清洗与创作者嗅探 (`server/scraper/engine.py`, `server/scraper/triage.py`, `server/caretaker/service.py`, `server/ingest/pipeline.py`, `server/db/canonical.py`, `server/scraper/affix_learner.py`, `server/providers/local_dir.py`, `server/domains/cn_creators_seed.json`, `server/domains/creators.py`, `server/domains/creator_enrichment.py`, `server/ingest/sniffer.py`, `server/api/v1/m2_router.py`, `server/api/v1/m3_router.py`, `server/api/v1/creators_router.py`)**:
+  - `_record_triage` 与 `TriageInboxService` 串行校验同路径/同番号 `ignored`/`non_standard` 永久墓碑；
+  - `AffixLearner` 内置 MDCx/Amane 默认前后缀集、支持 `prefix|suffix|contains`、删除墓碑与 `auto_discover_affixes()` 自动挖掘；`local_dir.py` 自动过滤直播/赌博宣传片；
+  - 新增 `cn_creators_seed.json` 热门网黄/推特/国产创作者种子字典及 `sniff_creator_resources()` 别名扩展嗅探与订阅接口，附 `tests/test_wave123_backend.py` 完整回归覆盖。
+- **前端外置交接与交互升级 (`apps/web/src/adapters/harness.ts`, `apps/web/src/adapters/player.ts`, `apps/web/src/components/overlays/GlobalOverlays.tsx`, `apps/web/src/components/admin/MigrationAndCaretakerPanels.tsx`, `apps/web/src/pages/AdminConsolePage.tsx`, `apps/web/src/components/admin/BatchAiBackfillPanels.tsx`, `apps/web/src/components/admin/ScraperCenterPanel.tsx`, `apps/web/src/components/media/CreatorWallView.tsx`, `apps/web/src/pages/DetailPage.tsx`, `apps/web/src/components/layout/AppShell.tsx`, `apps/web/src/api/averaV1.ts`, `apps/web/src/types/amane.ts`)**:
+  - 搜索框底部与诊断交接弹窗新增「交给我的 AI 助手 ↗」外置 Harness 切换与脱敏交接；详情页与设置新增 VLC / Infuse 外置播放器；
+  - 刮削清洗规则支持前缀/后缀/包含分类、内置/自动标识与一键「自动挖掘新前后缀」；创作者页新增「嗅探资源」弹窗与「追更新作」开关。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-14 10:50)
 
 > 影响前序版本：彻底堵死入库阶段 2/3 与字幕清单中所有可能触碰网盘挂载目录的路径：`list_item_subtitles()` 新增 `include_cloud` 开关并在阶段 3 固定传入 `include_cloud=False`，同时将 `list_item_subtitles`、`extract_embedded_soft_sub`、`load_cues_with_source`、`_try_write_local_sidecar` 的磁盘探测全部收入 `try/except OSError` 与网盘路径隔离；入库重排与启动执行时自动清空旧错误文案。
 

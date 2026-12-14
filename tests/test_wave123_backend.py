@@ -3060,6 +3060,168 @@ def test_list_item_subtitles_and_stage3_never_touch_cloud_fuse(client, tmp_path,
     assert st3["matched"] is False
 
 
+def test_eight_item_upgrades_wardrobe_cloud_vision_plot_prune_triage_affix_creator_sniff(client, tmp_path, monkeypatch):
+    import io
+    import json
+    import time
+    from PIL import Image
+    from server.ai.subtitles import MAX_AUTO_PROMOTED_PLOT_TAGS, is_noisy_plot_tag, prune_exploded_plot_tags
+    from server.db.canonical import is_junk_ad_video
+
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+
+    # 1. Cloud-mounted film with local cached still MUST be indexed by start_vision_backfill (while raw cloud disk path is skipped)
+    cloud_dir = tmp_path / "cloud_mnt"
+    cloud_dir.mkdir()
+    local_asset = ctx.settings.assets_dir / "cloud_cached_still.jpg"
+    local_asset.parent.mkdir(parents=True, exist_ok=True)
+    im = Image.new("RGB", (640, 480), (190, 140, 120))
+    for y in range(120, 360):
+        for x in range(240, 400):
+            im.putpixel((x, y), (225, 180, 155))
+    im.save(local_asset, format="JPEG", quality=88)
+
+    raw_cloud_still = cloud_dir / "never_touch.jpg"
+    raw_cloud_still.write_bytes(local_asset.read_bytes())
+
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, config_json, created_at, updated_at) "
+            "VALUES('cld_v', '网盘库', 'local', ?, '{\"is_cloud_mount\": true}', '2026-12-14', '2026-12-14')",
+            (str(cloud_dir),),
+        )
+        cur = cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, extrafanart_json, created_at, updated_at) "
+            "VALUES('CLD-101', 'CLD-101', 'Cloud Film', 'jav', ?, '2026-12-14', '2026-12-14')",
+            (json.dumps([str(local_asset), str(raw_cloud_still)]),),
+        )
+        ci1 = int(cur.lastrowid)
+        cconn.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, is_online, is_strm, created_at, updated_at) "
+            "VALUES(?, 'cld_v', 'local', ?, 1, 0, '2026-12-14', '2026-12-14')",
+            (ci1, str(cloud_dir / "CLD-101.mp4")),
+        )
+
+    bf = ctx.vision.start_vision_backfill(limit=10)
+    assert bf["ok"] is True
+    for _ in range(60):
+        st = ctx.vision.vision_status()
+        if not st["backfill"]["running"]:
+            break
+        time.sleep(0.05)
+    assert st["backfill"]["done"] >= 1 and st["backfill"]["indexed"] >= 1
+    with ctx.db.user_db() as uconn:
+        indexed_refs = [r[0] for r in uconn.execute("SELECT still_ref FROM still_attrs WHERE canonical_key='CLD-101'").fetchall()]
+    assert str(local_asset) in indexed_refs and str(raw_cloud_still) not in indexed_refs
+
+    # 2. Plot-tag explosion pruning + custom tag immunity
+    assert is_noisy_plot_tag("单体作品") is True
+    assert is_noisy_plot_tag("高潮沉沦") is True
+    assert is_noisy_plot_tag("出差同房") is False
+    with ctx.db.user_db() as uconn:
+        for i in range(45):
+            uconn.execute(
+                "INSERT OR REPLACE INTO plot_tags(name, status, hit_count, created_at) VALUES(?, 'promoted', ?, '2026-12-14')",
+                (f"新剧情{i:02d}", 200 - i),
+            )
+        for bad in ("单体作品", "高画质", "高潮沉沦", "快感沉沦"):
+            uconn.execute(
+                "INSERT OR REPLACE INTO plot_tags(name, status, hit_count, created_at) VALUES(?, 'promoted', 5000, '2026-12-14')",
+                (bad,),
+            )
+        res_prune = prune_exploded_plot_tags(uconn)
+        kept_promoted = [r[0] for r in uconn.execute("SELECT name FROM plot_tags WHERE status='promoted'").fetchall()]
+        assert len(kept_promoted) <= MAX_AUTO_PROMOTED_PLOT_TAGS
+        assert not ({"单体作品", "高画质", "高潮沉沦", "快感沉沦"} & set(kept_promoted))
+    ctx.subtitles.add_custom_plot_tag("私藏桥段")
+    with ctx.db.user_db() as uconn:
+        prune_exploded_plot_tags(uconn)
+        assert uconn.execute("SELECT status FROM plot_tags WHERE name='私藏桥段'").fetchone()[0] == "custom"
+
+    # 3. Triage ignored tombstone MUST NOT return to open inbox
+    t1 = ctx.scraper._record_triage(
+        file_path="/media/giga/SPSG-06.mp4 at Streamtape.com.mp4",
+        library_key="lib-4",
+        extracted_number="SPSG-06",
+        status="red",
+        reason_code="ALL_SOURCES_MISS",
+        reason_human="未命中",
+        impact_scope="single",
+        suggested_fixes=[],
+        diagnostics={},
+    )
+    ctx.triage.batch_action([t1["triage_id"]], "ignore")
+    # Re-recording either full path OR bare number MUST stay ignored!
+    ctx.scraper._record_triage(
+        file_path="/media/giga/SPSG-06.mp4 at Streamtape.com.mp4",
+        library_key="lib-4",
+        extracted_number="SPSG-06",
+        status="red",
+        reason_code="ALL_SOURCES_MISS",
+        reason_human="未命中",
+        impact_scope="single",
+        suggested_fixes=[],
+        diagnostics={},
+    )
+    ctx.scraper._record_triage(
+        file_path="SPSG-06",
+        library_key="lib-4",
+        extracted_number="SPSG-06",
+        status="red",
+        reason_code="ALL_SOURCES_MISS",
+        reason_human="未命中",
+        impact_scope="single",
+        suggested_fixes=[],
+        diagnostics={},
+    )
+    open_ids = [it["extracted_number"] for it in ctx.triage.list_items("open")]
+    assert "SPSG-06" not in open_ids
+
+    # 4. MDCx/Amane junk ad video filter, builtin rules, deletion tombstone & auto-discovery
+    assert is_junk_ad_video("美女荷官在线发牌直播盒子.mp4") is True
+    assert is_junk_ad_video("SSIS-406-C.mp4") is False
+    ident, _hits = ctx.scraper.affix.parse_with_learned_rules("2048论坛@fun2048.com-SSIS-406 at Streamtape.com.mp4")
+    assert ident.canonical_key == "SSIS-406"
+    disc = ctx.scraper.affix.auto_discover_affixes([
+        "zz99demo.cc@SSIS-101.mp4",
+        "zz99demo.cc@SSIS-102.mp4",
+        "zz99demo.cc@SSIS-103.mp4",
+    ])
+    assert disc["ok"] is True and disc["added"] >= 1
+    assert any(r["pattern"].lower() == "zz99demo.cc@" and r.get("source") == "auto" for r in ctx.scraper.affix.list_rules())
+
+    # 5. Popular creator auto-sniffer & subscription toggle
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO actors(canonical_name, creator_kind, aliases_json, social_handle, updated_at) "
+            "VALUES('HongKongDoll', 'onlyfans', '[\"玩偶姐姐\"]', '@hongkongdoll', '2026-12-14')"
+        )
+        cid = int(cconn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    # Stub external network in sniffer and test plugin/denoiser + subscribe endpoints
+    monkeypatch.setattr(
+        ctx.sniffer,
+        "sniff_creator_resources",
+        lambda name, **kw: {
+            "ok": True,
+            "creator_name": name,
+            "queries": [name, "玩偶姐姐"],
+            "items": [
+                {"uri": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "title": "玩偶姐姐 4K 无水印合集", "size_text": "2.40 GB", "badges": ["4K", "无水印"], "score": 92},
+            ],
+            "note": "",
+        },
+    )
+    sr = client.post(f"/api/v1/creators/{cid}/sniff", json={"limit": 10}, headers=admin)
+    assert sr.status_code == 200 and sr.json()["ok"] is True and len(sr.json()["items"]) == 1
+    sub1 = client.post(f"/api/v1/creators/{cid}/subscribe", json={"subscribed": True}, headers=admin)
+    assert sub1.status_code == 200 and sub1.json()["subscribed"] is True
+    subs = client.get("/api/v1/creators/subscriptions", headers=admin)
+    assert subs.status_code == 200 and cid in subs.json()["creator_ids"]
+
+
+
 
 
 

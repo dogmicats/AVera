@@ -960,7 +960,7 @@ export interface SubtitleStylePrefs {
 export interface LocalUserPrefs {
   ambientGlow: boolean;
   hoverScrub: boolean;
-  defaultExternalPlayer: 'mpv' | 'potplayer' | 'iina';
+  defaultExternalPlayer: 'mpv' | 'potplayer' | 'iina' | 'vlc' | 'infuse';
   seekStep?: number;
   subStyle: SubtitleStylePrefs;
   shortcuts: {

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from server.db.canonical import parse_media_identity
+from server.db.canonical import is_junk_ad_video, parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.creator_enrichment import resolve_cn_studio_by_code
 from server.domains.local_metadata import parse_local_metadata, register_local_creators, rekey_local_item
@@ -27,6 +27,7 @@ from server.domains.creators import (
     clean_selfie_filename,
     CreatorMatchIndex,
     match_creators_for_path,
+    match_cn_seeds,
     parse_sidecar_social_meta,
 )
 from server.media.classifier import (
@@ -229,7 +230,7 @@ def _scan_dir_once(parent: Path, cache: dict[Path, _DirSnapshot]) -> _DirSnapsho
                         suf = p.suffix.lower()
                         if suf in SUBTITLE_EXTS:
                             snap.subtitle_stems.append(p.stem.lower())
-                        elif suf in VIDEO_EXTS and not is_sidecar_video_file(p):
+                        elif suf in VIDEO_EXTS and not is_junk_ad_video(entry.name) and not is_sidecar_video_file(p):
                             snap.main_video_stems.append(p.stem.lower())
                     elif name_low == "extrafanart" and entry.is_dir(follow_symlinks=False):
                         has_extrafanart = True
@@ -531,11 +532,12 @@ class LocalDirProvider:
                 watch_snapshot.files_lower[name.lower()] = fp
                 if fp.suffix.lower() in SUBTITLE_EXTS:
                     watch_snapshot.subtitle_stems.append(fp.stem.lower())
-                elif fp.suffix.lower() in VIDEO_EXTS and not is_sidecar_video_file(fp):
+                elif fp.suffix.lower() in VIDEO_EXTS and not is_junk_ad_video(name) and not is_sidecar_video_file(fp):
                     video_files.append(fp)
                     watch_snapshot.main_video_stems.append(fp.stem.lower())
         elif is_targeted and scan_root.is_file():
-            if scan_root.suffix.lower() in VIDEO_EXTS and not is_sidecar_video_file(scan_root):
+            if (scan_root.suffix.lower() in VIDEO_EXTS and not is_junk_ad_video(scan_root.name)
+                    and not is_sidecar_video_file(scan_root)):
                 video_files = [scan_root]
         elif scan_root.is_dir():
             walked_dirs = 0
@@ -560,7 +562,7 @@ class LocalDirProvider:
                 for fname in sorted(files):
                     fp = dp / fname
                     if fp.suffix.lower() in VIDEO_EXTS:
-                        if is_sidecar_video_file(fp):
+                        if is_junk_ad_video(fname) or is_sidecar_video_file(fp):
                             skipped_sidecar_files += 1
                             continue
                         video_files.append(fp)
@@ -613,7 +615,10 @@ class LocalDirProvider:
                     )
 
         processed = 0
+        seen_filenames: list[str] = []
         for file_path in video_files:
+            if len(seen_filenames) < 4000:
+                seen_filenames.append(file_path.name)
             norm_path = canonical_source_path(file_path)
             rel_path = compute_rel_path(file_path, root)
             # Cloud-mount zero-risk fast path: NEVER open .nfo or stat() already-known files!
@@ -731,6 +736,13 @@ class LocalDirProvider:
                 is_non_standard=identity.is_non_standard, dir_default_type=lib_default_ct,
                 studio=str(nfo.get("studio") or ""), has_nfo=has_nfo,
             )
+            seed_hint = (
+                identity.is_non_standard and not has_nfo and lib_default_ct not in ("jav", "fc2")
+                and preliminary.content_type not in ("anime", "western", "comic_3d", "fc2")
+                and bool(match_cn_seeds(f"{file_path.stem} / {file_path.parent.name}", creator_index.blocked))
+            )
+            if seed_hint:
+                preliminary = replace(preliminary, content_type="cn_selfie")
             structured = parse_local_metadata(str(file_path), str(root), preliminary.content_type)
             parsed_cn_code = str(structured.get("cn_code") or "")
             non_jav_identity = preliminary.content_type in ("western", "cn", "cn_studio", "cn_selfie", "anime", "comic_3d", "clip") or lib_default_ct in ("western", "cn_selfie", "anime", "comic_3d", "clip")
@@ -836,6 +848,8 @@ class LocalDirProvider:
                 tags=list(nfo.get("tags") or []),
                 has_nfo=has_nfo,
             )
+            if seed_hint:
+                cls = replace(cls, content_type="cn_selfie", should_scrape_jav=False, should_triage=False)
             if structured.get("upgraded_content_type"):
                 cls = replace(cls, content_type="cn_studio", should_scrape_jav=False, should_triage=False)
             cn_code = parsed_cn_code or (extract_cn_code(file_path.stem) if cls.content_type in ("cn", "cn_studio") else "")
@@ -909,13 +923,18 @@ class LocalDirProvider:
                     if cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip", "comic_3d")
                     else {}
                 )
+                existing_locks = set(json.loads(existing_row["locked_fields_json"] or "[]")) if existing_row else set()
                 # Auto-claim known Creators / 网黄 via filename OR parent-folder alias matching!
                 matched_creators = (
-                    match_creators_for_path(conn, file_path, creator_index=creator_index, title=str(nfo.get("title") or ugc_clean.get("clean_title") or ""))
+                    match_creators_for_path(
+                        conn, file_path, creator_index=creator_index,
+                        title=str(nfo.get("title") or ugc_clean.get("clean_title") or ""),
+                        claim_seeds=cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip")
+                        and not authoritative and not ({"actors", "actors_json"} & existing_locks),
+                    )
                     if cls.content_type in ("cn_selfie", "cn", "cn_studio", "clip", "comic_3d", "western", "fc2")
                     else []
                 )
-                existing_locks = set(json.loads(existing_row["locked_fields_json"] or "[]")) if existing_row else set()
                 local_actors = []
                 if not authoritative and not ({"actors", "actors_json"} & existing_locks):
                     local_actors = register_local_creators(conn, structured, cls.content_type, actor_cache=creator_index)
@@ -1058,6 +1077,12 @@ class LocalDirProvider:
                 "UPDATE libraries SET last_scan_at = ?, updated_at = ? WHERE library_key = ?",
                 (now, now, library_key),
             )
+
+        if scanned >= 5:
+            try:
+                self.affix.auto_discover_affixes(seen_filenames)
+            except Exception:
+                pass  # Optional discovery must not fail an already persisted scan.
 
         return {
             "ok": True,

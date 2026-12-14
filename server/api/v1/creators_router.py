@@ -295,7 +295,7 @@ def build_creators_router() -> APIRouter:
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @router.get("/creators/{creator_id}")
+    @router.get("/creators/{creator_id:int}")
     def get_creator_detail(
         creator_id: int,
         principal: AuthPrincipal = Depends(require_user),

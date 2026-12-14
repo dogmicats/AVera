@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import shutil
 import subprocess
 import threading
@@ -313,7 +314,55 @@ SEED_PLOT_TAGS: list[tuple[str, str]] = [
     ("旅行记录", "场景"), ("伪纪录片", "叙事"), ("视角沉浸", "叙事"), ("多段短篇", "叙事"),
     ("角色扮演", "玩法"), ("羞耻任务", "张力"), ("竞泳水着", "造型"), ("旗袍古风", "造型"),
     ("运动汗湿", "造型"), ("居家日常", "氛围"), ("反转结局", "剧情"), ("高甜售后", "氛围"),
+    ("欲拒还迎", "张力"), ("秘密要挟", "剧情"),
 ]
+
+_SEED_NAMES = frozenset(n for n, _ in SEED_PLOT_TAGS)
+_NON_PLOT_NOISE_TAGS = frozenset("""
+单体作品 単体作品 高画质 高清 4K 无码 无修正 破解 中文字幕 中字 中文 美少女 巨乳 贫乳 美腿 白虎
+已婚妇女 熟女 人妻 口交 内射 中出 颜射 乳交 深喉 潮吹 骑乘位 指插 手指插入 多P 3P 战斗 女英雄
+最后拍摄 连续拍摄 调教 羞耻 沉溺 沉沦 背叛 无法拒绝 亲密互动 多次亲密 激烈性爱 多次性爱 激烈交合
+激烈抽插 轮番插入 最后性爱 玩具高潮 乳头高潮 按摩高潮 主动索求 主动求欢 多次缠绵 主动挑逗
+""".split())
+_NOISY_PLOT_COMPOUND_RE = re.compile(
+    r"高潮|射精|内射|口交|抽插|交合|性爱|插入|调教|凌辱|侵犯|折磨|崩溃|沉沦|沉溺|屈服|快感|"
+    r"羞耻|羞辱|屈辱|失控|堕落|控制|拍摄|展示|姿势|玩具|精液|刚毛|私处|屁股|妓女|生奸"
+)
+MAX_AUTO_PROMOTED_PLOT_TAGS = 30
+
+
+def is_noisy_plot_tag(name: str) -> bool:
+    name = name.strip()
+    if name in _SEED_NAMES:
+        return False
+    return (not 2 <= len(name) <= 8 or name.upper() in _NON_PLOT_NOISE_TAGS
+            or bool(_NOISY_PLOT_COMPOUND_RE.search(name)))
+
+
+def adaptive_plot_promote_threshold(split_film_count: int) -> int:
+    return max(3, min(120, int(max(0, split_film_count) * 0.012)))
+
+
+def _split_count(uconn: sqlite3.Connection) -> int:
+    return int(uconn.execute("SELECT COUNT(*) FROM media_chapters WHERE status='ok'").fetchone()[0])
+
+
+def prune_exploded_plot_tags(uconn: sqlite3.Connection) -> dict[str, int]:
+    split_count = _split_count(uconn)
+    min_hits = adaptive_plot_promote_threshold(split_count)
+    kept = 0
+    demote = []
+    for name, hits in uconn.execute(
+        "SELECT name, hit_count FROM plot_tags WHERE status='promoted' ORDER BY hit_count DESC, name ASC"
+    ):
+        if kept >= MAX_AUTO_PROMOTED_PLOT_TAGS or hits < min_hits or is_noisy_plot_tag(name):
+            demote.append((name,))
+        else:
+            kept += 1
+    if demote:
+        uconn.executemany("UPDATE plot_tags SET status='candidate' WHERE name=? AND status='promoted'", demote)
+    return {"split_count": split_count, "min_hits": min_hits, "kept": kept, "demoted": len(demote)}
+
 
 _SRT_TIME_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
@@ -609,14 +658,11 @@ class SubtitlePlotService:
         with self.db.user_db() as uconn:
             for name, _cat in SEED_PLOT_TAGS:
                 uconn.execute(
-                    "INSERT OR IGNORE INTO plot_tags(name, status, hit_count, created_at) "
-                    "VALUES(?, 'seed', 0, ?)",
+                    "INSERT INTO plot_tags(name, status, hit_count, created_at) VALUES(?, 'seed', 0, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET status='seed' WHERE status NOT IN ('seed','custom')",
                     (name, now),
                 )
-            # Self-heal legacy threshold: auto-promote any candidate with >= 2 film hits (legacy parity)
-            uconn.execute(
-                "UPDATE plot_tags SET status = 'promoted' WHERE status = 'candidate' AND hit_count >= 2"
-            )
+            prune_exploded_plot_tags(uconn)
 
     @staticmethod
     def _clean_plot_tag_name(raw: Any) -> str:
@@ -675,7 +721,7 @@ class SubtitlePlotService:
         canonical_key: str = "",
         replace_existing: bool = False,
     ) -> list[str]:
-        """Persist controlled plot tags via alias normalization & auto-promote candidates at >= 2 hits.
+        """Persist controlled plot tags via alias normalization & promote frequent, curated candidates.
 
         Returns the list of newly promoted tag names so callers can zero-AI retro-backfill existing films.
         """
@@ -689,7 +735,7 @@ class SubtitlePlotService:
             }
             active_vocab = [
                 str(r["name"])
-                for r in uconn.execute("SELECT name FROM plot_tags WHERE status IN ('seed', 'promoted')").fetchall()
+                for r in uconn.execute("SELECT name FROM plot_tags WHERE status IN ('seed', 'custom', 'promoted')").fetchall()
             ]
             active_lower = {n.lower(): n for n in active_vocab}
             if replace_existing and canonical_key:
@@ -718,6 +764,7 @@ class SubtitlePlotService:
                 if cleaned not in resolved_tags:
                     resolved_tags.append(cleaned)
 
+            min_hits = adaptive_plot_promote_threshold(_split_count(uconn))
             for tn in resolved_tags:
                 prev = uconn.execute("SELECT status FROM plot_tags WHERE name = ?", (tn,)).fetchone()
                 prev_status = str(prev["status"]) if prev else ""
@@ -740,13 +787,19 @@ class SubtitlePlotService:
                 else:
                     row = uconn.execute("SELECT hit_count FROM plot_tags WHERE name = ?", (tn,)).fetchone()
                     cnt = int(row["hit_count"]) + 1 if row else 1
-                next_status = "seed" if prev_status == "seed" else ("promoted" if cnt >= 2 else "candidate")
+                next_status = prev_status
+                if prev_status not in ("seed", "custom"):
+                    next_status = "promoted" if cnt >= min_hits and not is_noisy_plot_tag(tn) else "candidate"
                 uconn.execute(
                     "UPDATE plot_tags SET hit_count = ?, status = ? WHERE name = ?",
                     (cnt, next_status, tn),
                 )
                 if prev_status != "promoted" and next_status == "promoted":
                     newly_promoted.append(tn)
+            prune_exploded_plot_tags(uconn)
+            if newly_promoted:
+                retained = {r[0] for r in uconn.execute("SELECT name FROM plot_tags WHERE status='promoted'")}
+                newly_promoted = [tn for tn in newly_promoted if tn in retained]
 
         self._plot_tags_summary_cache = None
         if newly_promoted:
@@ -768,8 +821,8 @@ class SubtitlePlotService:
         ]
         with self.db.user_db() as uconn:
             uconn.execute(
-                "INSERT INTO plot_tags(name, status, hit_count, created_at) VALUES(?, 'promoted', 0, ?) "
-                "ON CONFLICT(name) DO UPDATE SET status = CASE WHEN status='seed' THEN 'seed' ELSE 'promoted' END",
+                "INSERT INTO plot_tags(name, status, hit_count, created_at) VALUES(?, 'custom', 0, ?) "
+                "ON CONFLICT(name) DO UPDATE SET status = CASE WHEN status='seed' THEN 'seed' ELSE 'custom' END",
                 (tn, now),
             )
             for al in clean_aliases:
@@ -789,24 +842,14 @@ class SubtitlePlotService:
         t0 = time.monotonic()
         now = utc_now_iso()
         with self.db.user_db() as uconn:
-            # Promote any candidate with >= 2 real hits first
-            uconn.execute("UPDATE plot_tags SET status='promoted' WHERE status='candidate' AND hit_count >= 2")
-            if tag_names:
-                want = [self._clean_plot_tag_name(t) for t in tag_names if self._clean_plot_tag_name(t)]
-                if not want:
-                    return {"ok": True, "tags_scanned": 0, "films_scanned": 0, "new_bindings": 0, "elapsed_ms": 0}
-                target_tags = want
-            else:
-                # Focus full-library refresh on curated seed tags + proven promoted tropes (top 250)
-                # so thousands of obscure legacy 1-off tags never pollute all 10k films.
-                target_tags = [
-                    str(r["name"])
-                    for r in uconn.execute(
-                        "SELECT name FROM plot_tags "
-                        "WHERE status = 'seed' OR (status = 'promoted' AND hit_count >= 5) "
-                        "ORDER BY (status = 'seed') DESC, hit_count DESC LIMIT 250"
-                    ).fetchall()
-                ]
+            prune_exploded_plot_tags(uconn)
+            want = {self._clean_plot_tag_name(t) for t in tag_names or []}
+            target_tags = [
+                r[0] for r in uconn.execute(
+                    "SELECT name FROM plot_tags WHERE status IN ('seed', 'custom', 'promoted') "
+                    "ORDER BY (status='seed') DESC, hit_count DESC, name"
+                ) if not want or r[0] in want
+            ][:250]
             if not target_tags:
                 return {"ok": True, "tags_scanned": 0, "films_scanned": 0, "new_bindings": 0, "elapsed_ms": 0}
             target_set = set(target_tags)
@@ -935,7 +978,11 @@ class SubtitlePlotService:
                     ).fetchall()
                 )
                 for tn in target_tags:
-                    uconn.execute("UPDATE plot_tags SET hit_count = ? WHERE name = ?", (int(cnts.get(tn, 0)), tn))
+                    if tag_names:
+                        uconn.execute("UPDATE plot_tags SET hit_count = MAX(hit_count, ?) WHERE name = ?", (int(cnts.get(tn, 0)), tn))
+                    else:
+                        uconn.execute("UPDATE plot_tags SET hit_count = ? WHERE name = ?", (int(cnts.get(tn, 0)), tn))
+                prune_exploded_plot_tags(uconn)
         self._plot_tags_summary_cache = None
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
         return {
@@ -1214,7 +1261,7 @@ class SubtitlePlotService:
         vocab: list[str] = []
         with self.db.user_db() as uconn:
             for r in uconn.execute(
-                "SELECT name FROM plot_tags WHERE status IN ('seed', 'promoted') ORDER BY hit_count DESC, name ASC LIMIT 80"
+                "SELECT name FROM plot_tags WHERE status IN ('seed', 'custom', 'promoted') ORDER BY hit_count DESC, name ASC LIMIT 80"
             ).fetchall():
                 nm = str(r["name"] or "").strip()
                 if nm and nm not in vocab:
@@ -1639,7 +1686,7 @@ class SubtitlePlotService:
                 r["name"]
                 for r in uconn.execute(
                     "SELECT pt.name FROM media_plot_tags mpt JOIN plot_tags pt ON pt.name = mpt.tag_name "
-                    "WHERE mpt.canonical_key = ? AND pt.status IN ('seed', 'promoted')",
+                    "WHERE mpt.canonical_key = ? AND pt.status IN ('seed', 'custom', 'promoted')",
                     (canonical_key,),
                 ).fetchall()
             ]
@@ -3460,7 +3507,7 @@ class SubtitlePlotService:
                     }
                 with self.db.user_db() as uconn:
                     tag_status = {
-                        str(r["name"]): str(r["status"] or "seed")
+                        str(r["name"]): str(r["status"] or "candidate")
                         for r in uconn.execute("SELECT name, status FROM plot_tags").fetchall()
                     }
                     # Aggregate ONLY real catalog canonical_keys & collect art-bearing sample cks for EVERY tag
@@ -3480,9 +3527,7 @@ class SubtitlePlotService:
 
                     summary: list[dict[str, Any]] = []
                     for tn, fset in tag_films.items():
-                        st = tag_status.get(tn, "promoted")
-                        if st == "candidate" and len(fset) >= 2:
-                            st = "promoted"
+                        st = tag_status.get(tn, "seed" if tn in _SEED_NAMES else "candidate")
                         summary.append({
                             "tag": tn,
                             "status": st,
@@ -3493,7 +3538,7 @@ class SubtitlePlotService:
 
                     # Sample hook quotes for top 40 active tags
                     top_for_quotes = [
-                        str(x["tag"]) for x in summary if x["status"] in ("seed", "promoted")
+                        str(x["tag"]) for x in summary if x["status"] in ("seed", "custom", "promoted")
                     ][:40]
                     quote_by_tag: dict[str, str] = {}
                     sample_cks = list({ck_s for tn in top_for_quotes for ck_s in (tag_art_cks.get(tn) or [])[:3]})
@@ -3553,7 +3598,9 @@ class SubtitlePlotService:
             filtered = [
                 raw_item
                 for raw_item in cached[1]
-                if (include_candidates or raw_item.get("status") in ("seed", "promoted"))
+                if (include_candidates or raw_item["status"] == "custom" or (
+                    raw_item["status"] in ("seed", "promoted") and not is_noisy_plot_tag(raw_item["tag"])
+                ))
                 and (not ql or ql in str(raw_item.get("tag") or "").lower())
             ]
             total = len(filtered)
@@ -3903,7 +3950,7 @@ class SubtitlePlotService:
         with self.db.user_db() as uconn:
             done_cks = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status = 'ok'")}
             active_tags = int(
-                uconn.execute("SELECT COUNT(*) FROM plot_tags WHERE status IN ('seed', 'promoted')").fetchone()[0]
+                uconn.execute("SELECT COUNT(*) FROM plot_tags WHERE status IN ('seed', 'custom', 'promoted')").fetchone()[0]
             )
             cand_tags = int(
                 uconn.execute("SELECT COUNT(*) FROM plot_tags WHERE status = 'candidate'").fetchone()[0]

@@ -473,20 +473,34 @@ class LegacyAmaneProvider:
                 if not target_key:
                     target_key = f"lib-{lid}"
 
-                is_cloud = lib_provider == "strm" or looks_like_cloud_mount(lname, mapped_root or raw_root)
-                cfg_payload = json.dumps(
-                    {
-                        "migrated_from_legacy_library_id": lid,
-                        "legacy_root_path": raw_root,
-                        "is_cloud_mount": is_cloud,
-                    },
-                    ensure_ascii=False,
-                )
+                try:
+                    legacy_cfg = json.loads(lrow["config_json"] or "{}") if "config_json" in lcols else {}
+                except (TypeError, ValueError):
+                    legacy_cfg = {}
+                cfg = {"migrated_from_legacy_library_id": lid, "legacy_root_path": raw_root}
+                for key in ("is_cloud_mount", "auto_scan_interval_sec"):
+                    value = lrow[key] if key in lcols else None
+                    if value is None and isinstance(legacy_cfg, dict):
+                        value = legacy_cfg.get(key)
+                    if value is not None:
+                        if key == "is_cloud_mount":
+                            cfg[key] = str(value).lower() in ("true", "1", "yes")
+                        elif str(value).isdigit():
+                            cfg[key] = int(value)
+                hint = f"{lname} {raw_root} {mapped_root}"
+                cfg.setdefault("is_cloud_mount", lib_provider == "strm" or looks_like_cloud_mount(hint)
+                               or "归档" in hint or "fuse" in hint.lower())
+                existing = cconn.execute("SELECT config_json FROM libraries WHERE library_key=?", (target_key,)).fetchone()
+                if existing:
+                    cfg.update(json.loads(existing[0] or "{}"))
+                if cfg["is_cloud_mount"]:
+                    cfg.setdefault("auto_scan_interval_sec", 0)
+                cfg_payload = json.dumps(cfg, ensure_ascii=False)
                 cconn.execute(
                     "INSERT INTO libraries(library_key, name, provider, root_path, read_only, writeback_enabled, config_json, created_at, updated_at) "
                     "VALUES(?,?,?,?,1,0,?,?,?) "
                     "ON CONFLICT(library_key) DO UPDATE SET "
-                    "name=excluded.name, provider=excluded.provider, "
+                    "name=excluded.name, provider=excluded.provider, config_json=excluded.config_json, "
                     "root_path=CASE WHEN excluded.root_path != '' THEN excluded.root_path ELSE libraries.root_path END, "
                     "updated_at=excluded.updated_at",
                     (target_key, lname, lib_provider, mapped_root, cfg_payload, now, now),

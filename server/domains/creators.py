@@ -15,6 +15,7 @@ import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -318,7 +319,9 @@ class CreatorMatchIndex:
             name = entry["canonical_name"]
             handle = str(entry["social_handle"] or "").strip()
             terms = [name, *_parse_aliases_json(entry["aliases_json"])]
-            aliases = [*terms, handle, handle.lstrip("@")]
+            if handle:
+                terms.append(handle.lstrip("@"))
+            aliases = [*terms, handle]
             buckets = [self._canonical[name.casefold()], *(self._terms[t.casefold()] for t in terms)]
             if entry["auto_match_enabled"]:
                 for alias in aliases:
@@ -357,6 +360,60 @@ class CreatorMatchIndex:
         return list(dict.fromkeys(matches))
 
 
+@lru_cache(maxsize=1)
+def load_cn_creators_seed() -> list[dict[str, Any]]:
+    return json.loads(Path(__file__).with_name("cn_creators_seed.json").read_text(encoding="utf-8"))
+
+
+def _seed_terms(seed: dict[str, Any]) -> list[str]:
+    return [seed["canonical_name"], *seed["aliases"], *seed["handles"]]
+
+
+def match_cn_seeds(text: str, blocked: set[str]) -> list[dict[str, Any]]:
+    hay = to_simplified_zh(text).casefold()
+    matches = []
+    for seed in load_cn_creators_seed():
+        terms = _seed_terms(seed)
+        if any(term.casefold().lstrip("@") in blocked for term in terms):
+            continue
+        if any(term.casefold().lstrip("@") in hay and _alias_matches_text(term, hay) for term in terms):
+            matches.append(seed)
+    return matches
+
+
+def _claim_seed(conn: sqlite3.Connection, index: CreatorMatchIndex, seed: dict[str, Any]) -> str:
+    name = seed["canonical_name"]
+    terms = {s.casefold().lstrip("@") for s in _seed_terms(seed)}
+    existing = index.lookup(name, terms)
+    if existing:
+        if not existing["auto_match_enabled"] or existing["creator_kind"] == "jav_actor":
+            return ""
+        locks = set(_parse_aliases_json(existing["locked_fields_json"]))
+        aliases = _parse_aliases_json(existing["aliases_json"])
+        merged = aliases
+        if not locks.intersection({"aliases", "aliases_json"}):
+            merged = list(dict.fromkeys([*aliases, name, *seed["aliases"]]))
+            merged = [a for a in merged if a.casefold() != existing["canonical_name"].casefold()]
+        handle = existing["social_handle"] or ""
+        if not handle and "social_handle" not in locks:
+            handle = next(iter(seed["handles"]), "")
+        if merged != aliases or handle != (existing["social_handle"] or ""):
+            conn.execute(
+                "UPDATE actors SET aliases_json=?, social_handle=?, updated_at=? WHERE id=?",
+                (json.dumps(merged, ensure_ascii=False), handle, utc_now_iso(), existing["id"]),
+            )
+            index.refresh(conn, existing["canonical_name"])
+        return str(existing["canonical_name"])
+    conn.execute(
+        "INSERT OR IGNORE INTO actors(canonical_name, aliases_json, social_handle, creator_kind, "
+        "auto_match_enabled, profile_source, updated_at) VALUES(?,?,?,?,1,'cn_seed',?)",
+        (name, json.dumps(seed["aliases"], ensure_ascii=False), next(iter(seed["handles"]), ""),
+         seed["kind"], utc_now_iso()),
+    )
+    index.refresh(conn, name)
+    return name
+
+
 def match_creators_for_path(
     conn: sqlite3.Connection,
     file_path: str | Path,
@@ -364,6 +421,7 @@ def match_creators_for_path(
     title: str = "",
     only_non_jav_creators: bool = True,
     creator_index: CreatorMatchIndex | None = None,
+    claim_seeds: bool = False,
 ) -> list[str]:
     """Return matching Creator `canonical_name`s for a file path (filename + 2 parent folders) and title."""
     p = Path(str(file_path or ""))
@@ -378,6 +436,10 @@ def match_creators_for_path(
     if not hay.strip():
         return []
 
+    if claim_seeds:
+        index = creator_index or CreatorMatchIndex(conn)
+        seeded = [_claim_seed(conn, index, s) for s in match_cn_seeds(hay, index.blocked)]
+        return list(dict.fromkeys([*filter(None, seeded), *index.match(hay, only_non_jav_creators)]))
     if creator_index is not None:
         return creator_index.match(hay, only_non_jav_creators)
 
@@ -1219,10 +1281,34 @@ class CreatorHubService:
             )
         return {"ok": True, "token": key}
 
+    def bootstrap_creators(self) -> dict[str, int]:
+        """Claim seeded names even when a folder contains only one item."""
+        claimed = 0
+        with self.db.catalog_db() as conn:
+            index = CreatorMatchIndex(conn)
+            initial = len(index.rows)
+            rows = conn.execute(
+                "SELECT ci.id, ci.title, cs.file_path, ci.locked_fields_json FROM catalog_items ci "
+                "JOIN catalog_sources cs ON cs.item_id=ci.id "
+                "WHERE ci.content_type IN ('cn','cn_selfie','clip','cn_studio')"
+            ).fetchall()
+            for row in rows:
+                if {"actors", "actors_json"} & set(_parse_aliases_json(row["locked_fields_json"])):
+                    continue
+                path = Path(row["file_path"].replace(chr(92), "/"))
+                hay = " / ".join([path.stem, path.parent.name, path.parent.parent.name, row["title"] or ""])
+                for seed in match_cn_seeds(hay, index.blocked):
+                    name = _claim_seed(conn, index, seed)
+                    actor = index.lookup(name, set()) if name else None
+                    if actor and self._bind_creator_to_item(conn, row["id"], actor["id"], name, utc_now_iso()):
+                        claimed += 1
+            created = len(index.rows) - initial
+        return {"created": created, "claimed": claimed}
+
     def suggest_unclaimed_creators(
         self,
         *,
-        content_types: tuple[str, ...] = ("cn_selfie", "cn", "clip", "comic_3d", "western"),
+        content_types: tuple[str, ...] = ("cn_selfie", "cn", "cn_studio", "clip", "comic_3d", "western"),
         min_count: int = 2,
         limit: int = 20,
         allowed_library_keys: set[str] | None = None,
@@ -1315,6 +1401,7 @@ class CreatorHubService:
             disp = f"@{body}" if is_handle else simp
             return norm, disp
 
+        seeds_by_token: dict[str, dict[str, Any]] = {}
         token_items: dict[str, set[int]] = defaultdict(set)
         token_score: dict[str, int] = defaultdict(int)
         token_display: dict[str, Counter[str]] = defaultdict(Counter)
@@ -1348,6 +1435,16 @@ class CreatorHubService:
                 if p.parent.name and to_simplified_zh(p.parent.name).casefold() not in roots:
                     folders.append(p.parent.name)
 
+            if ct_here in ("cn", "cn_selfie", "clip", "cn_studio"):
+                seeds = match_cn_seeds(" / ".join(stems + folders), known_names)
+                for seed in seeds:
+                    tok = seed["canonical_name"].casefold()
+                    seeds_by_token[tok] = seed
+                    token_items[tok].add(iid)
+                    token_score[tok] = 100
+                    token_display[tok][seed["canonical_name"]] += 1
+                if seeds:
+                    continue
             seen_here: set[str] = set()
             clean_stems = [_NOISE_WORD_RE.sub(" ", _NOISE_BRACKET_RE.sub(" ", strip_ad_domains(t))).strip() for t in stems]
             clean_folders = [_NOISE_WORD_RE.sub(" ", _NOISE_BRACKET_RE.sub(" ", strip_ad_domains(f))).strip() for f in folders]
@@ -1389,7 +1486,7 @@ class CreatorHubService:
 
         # Stage 3: Rank by (count, structural score) & collapse identical / >=80%-overlapping item sets!
         raw_ranked = sorted(
-            [(tok, iids, token_score[tok]) for tok, iids in token_items.items() if len(iids) >= max(2, int(min_count))],
+            [(tok, iids, token_score[tok]) for tok, iids in token_items.items() if tok in seeds_by_token or len(iids) >= max(2, int(min_count))],
             key=lambda kv: (-len(kv[1]), -kv[2], len(kv[0]), kv[0]),
         )
 
@@ -1421,6 +1518,10 @@ class CreatorHubService:
                 "sample_titles": [title_by_id[i] for i in sorted_ids[:4]],
                 "creator_kind": "western_star" if iids <= western_ids else "cn_selfie",
             })
+            if tok in seeds_by_token:
+                seed = seeds_by_token[tok]
+                suggestions[-1].update(creator_kind=seed["kind"], aliases=seed["aliases"],
+                                       social_handle=next(iter(seed["handles"]), ""))
             if len(suggestions) >= limit:
                 break
         return suggestions

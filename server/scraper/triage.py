@@ -32,6 +32,15 @@ class TriageInboxService:
 
     def list_items(self, status: str = "open") -> list[dict[str, Any]]:
         with self.db.catalog_db() as conn:
+            if status in ("open", "red", "yellow", "all"):
+                conn.execute(
+                    "WITH ignored_keys(k) AS ("
+                    " SELECT upper(extracted_number) FROM scrape_triage_inbox WHERE status='ignored' AND extracted_number<>''"
+                    " UNION SELECT upper(file_path) FROM scrape_triage_inbox WHERE status='ignored' AND file_path<>'') "
+                    "UPDATE scrape_triage_inbox SET status='ignored', updated_at=? WHERE status IN ('red','yellow') "
+                    "AND (upper(extracted_number) IN ignored_keys OR upper(file_path) IN ignored_keys)",
+                    (utc_now_iso(),),
+                )
             if status == "open":
                 rows = conn.execute(
                     "SELECT * FROM scrape_triage_inbox WHERE status IN ('red', 'yellow') ORDER BY updated_at DESC"
@@ -174,7 +183,8 @@ class TriageInboxService:
                 info["migrated_from"].append(old_ck)
                 info["removed_orphan_items"].append(old_id)
             conn.executemany(
-                "UPDATE scrape_triage_inbox SET status='resolved', resolved_canonical_key=?, updated_at=? WHERE file_path=?",
+                "UPDATE scrape_triage_inbox SET status='resolved', resolved_canonical_key=?, updated_at=? "
+                "WHERE file_path=? AND status NOT IN ('ignored','non_standard')",
                 [(target_ck, now, fp) for fp in paths],
             )
         if info["migrated_from"]:
@@ -501,6 +511,9 @@ class TriageInboxService:
             )
         return {"ok": True, "triage_id": triage_id, "canonical_key": ck, "item_id": item_id, "title": title}
 
+    def ignore(self, triage_id: int) -> dict[str, Any]:
+        return self.batch_action([triage_id], "ignore")
+
     def batch_action(self, ids: list[int], action: str) -> dict[str, Any]:
         """Batch-process triage inbox items (`ignore` | `non_standard` | `retry` | `purge_sidecars`)."""
         from server.providers.local_dir import is_sidecar_video_file, purge_misclassified_sidecar_items
@@ -546,6 +559,15 @@ class TriageInboxService:
                     (now, *clean_ids),
                 )
                 n = cur.rowcount
+                conn.execute(
+                    f"WITH targets AS (SELECT extracted_number, file_path FROM scrape_triage_inbox WHERE id IN ({ph})), "
+                    "keys(k) AS (SELECT upper(extracted_number) FROM targets WHERE extracted_number<>'' "
+                    "UNION SELECT upper(file_path) FROM targets WHERE file_path<>'') "
+                    "UPDATE scrape_triage_inbox SET status='ignored', updated_at=? "
+                    "WHERE status NOT IN ('ignored','non_standard') AND "
+                    "(upper(extracted_number) IN keys OR upper(file_path) IN keys)",
+                    (*clean_ids, now),
+                )
             return {"ok": True, "action": act, "processed": n, "succeeded": n, "failed": 0}
 
         succeeded = 0

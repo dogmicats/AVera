@@ -1,7 +1,7 @@
 import { isTauriRuntime } from './transport';
 import { desktopBridge, type NativeMpvInfo } from './desktop';
 
-export type ExternalPlayerProtocol = 'mpv' | 'potplayer' | 'iina';
+export type ExternalPlayerProtocol = 'mpv' | 'potplayer' | 'iina' | 'vlc' | 'infuse';
 
 export interface PlayerCapabilities {
   engine: 'web-html5' | 'tauri-libmpv';
@@ -63,6 +63,10 @@ export function buildExternalPlayerUri(
       return `potplayer://${absoluteStreamUrl}`;
     case 'iina':
       return `iina://weblink?url=${encodeURIComponent(absoluteStreamUrl)}`;
+    case 'vlc':
+      return `vlc://${absoluteStreamUrl}`;
+    case 'infuse':
+      return `infuse://x-callback-url/play?url=${encodeURIComponent(absoluteStreamUrl)}`;
   }
 }
 
@@ -70,7 +74,7 @@ export async function launchExternalPlayer(
   protocol: ExternalPlayerProtocol,
   targetUrlOrSmbPath: string,
 ): Promise<boolean> {
-  if (isTauriRuntime()) {
+  if (isTauriRuntime() && (protocol === 'mpv' || protocol === 'potplayer' || protocol === 'iina')) {
     const ok = await desktopBridge.openExternalPlayer(protocol, targetUrlOrSmbPath);
     if (ok) return true;
   }

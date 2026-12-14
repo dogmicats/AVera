@@ -591,7 +591,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                             value={prefs.defaultExternalPlayer}
                             onChange={(e) =>
                               updatePrefs({
-                                defaultExternalPlayer: e.target.value as 'mpv' | 'potplayer' | 'iina',
+                                defaultExternalPlayer: e.target.value as 'mpv' | 'potplayer' | 'iina' | 'vlc' | 'infuse',
                               })
                             }
                             className="px-2 py-1 rounded-lg bg-white/10 border border-[var(--stroke)] text-[11px] text-white focus:outline-none"
@@ -599,6 +599,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                             <option value="mpv" className="bg-[#161215]">mpv://</option>
                             <option value="potplayer" className="bg-[#161215]">potplayer://</option>
                             <option value="iina" className="bg-[#161215]">iina://</option>
+                            <option value="vlc" className="bg-[#161215]">vlc://</option>
+                            <option value="infuse" className="bg-[#161215]">infuse://</option>
                           </select>
                         </div>
                         <div className="pt-2 border-t border-[var(--stroke)] flex items-center justify-between gap-2">

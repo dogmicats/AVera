@@ -1333,6 +1333,9 @@ class AutoCreatorBootstrapService:
         llm_merged = 0
         llm_dropped = 0
         avatars_extracted = 0
+        seeded = self.creators.bootstrap_creators()
+        auto_created += seeded["created"]
+        auto_claimed += seeded["claimed"]
         reparsed = self.reparse_non_jav_catalog()
 
         # Stage 0: Built-in gfriends avatar index auto-sync (zero-click, 7-day cache)

@@ -7,6 +7,32 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+AD_PREFIXES = (
+    "hhd800.com@", "bbs2048.org@", "2048论坛@fun2048.com", "fun2048.com@", "icao.me@", "22-sht.me",
+    "4k2.com@", "kcf9.com@", "zzpp01.com@", "freedl.org@", "www.98T.la@", "www.98T.la", "rh2048.com@",
+    "big2048.com@", "guochan2048.com@", "x1080x.com@", "fulibl.com@", "sexinsex.net@", "sis001.com@",
+    "h_720", "hhb_000", "7mmtv.tv@", "missav.com@", "jable.tv@", "supjav.com@", "netflav.com@",
+)
+AD_MARKERS = ("[456k.me]", "[ThZu.Cc]", "[Thz.la]", "[98t.tv]", "[LTX]", "【破解】", "【中字】", "【无码】", "[无码破解]")
+AD_SUFFIXES = (
+    "at Streamtape.com", "at Doodstream.com", "_restored", "(有水印)", "（有水印）",
+    "-HD", "-FHD", "-whole", "-gg5", "-uncensored", "-cracked", "-leaked",
+)
+_SITE_MARKER_RE = re.compile("|".join(map(re.escape, sorted(AD_PREFIXES + AD_MARKERS, key=len, reverse=True))), re.I)
+_AD_SUFFIX_RE = re.compile(
+    r"\s+at\s+[a-z0-9.-]+\.(?:com|net|org|co|cc|tv|me|io|to)\b|_restored|[(（]\s*有水印\s*[)）]"
+    r"|[-_](?:HD|FHD|whole|gg5|uncensored|cracked|leaked)\b", re.I,
+)
+_JUNK_VIDEO_RE = re.compile(
+    r"直播盒子|最新情报|最新位址|最新地址|注册免费送|房间火爆|美女荷官|妹妹直播|精彩直播|澳门威尼斯|葡京赌场"
+    r"|uur76\.mp4|uur93\.com\.mp4|广告视频", re.I,
+)
+
+
+def is_junk_ad_video(filename: str) -> bool:
+    return bool(_JUNK_VIDEO_RE.search(filename))
+
+
 # Strip common download-site ad prefixes such as "hhd800.com@", "[site.cc]", "www.xxx.com-"
 _AD_HOST = r"(?i:(?:https?://)?(?:www\.)?[a-z0-9-]+\.)"
 _AD_TLD = (
@@ -31,6 +57,7 @@ _COUNTER_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2,6}-\d{3})\d+(?=[発人本
 
 
 def _clean_candidate(text: str) -> str:
+    text = _AD_SUFFIX_RE.sub("", _SITE_MARKER_RE.sub("", text)).strip(" -_@.")
     text = _AD_PREFIX_RE.sub("", text).strip()
     text = _GLUED_AD_PREFIX_RE.sub("", text)
     text = _LTX_SUFFIX_RE.sub(r"\1", text)

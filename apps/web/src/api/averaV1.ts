@@ -976,20 +976,76 @@ export async function fetchTriageDiagnostics(triageId: number): Promise<Record<s
   return transport.request(`/api/v1/triage/${triageId}/diagnostics`);
 }
 
-export async function fetchAffixRules(): Promise<Array<{ id: number; pattern: string; kind: string; sample_filename?: string }>> {
-  const res = await transport.request<{ items?: Array<{ id: number; pattern: string; kind: string; sample_filename?: string }> }>('/api/v1/scraper/affixes');
+export interface AffixRuleEntry {
+  id: number;
+  pattern: string;
+  kind: 'prefix' | 'suffix' | 'contains' | string;
+  source?: 'builtin' | 'auto' | 'manual' | string;
+  sample_filename?: string;
+  hit_count?: number;
+}
+
+export async function fetchAffixRules(): Promise<AffixRuleEntry[]> {
+  const res = await transport.request<{ items?: AffixRuleEntry[] }>('/api/v1/scraper/affixes');
   return Array.isArray(res.items) ? res.items : [];
 }
 
-export async function createAffixRule(pattern: string, kind = 'strip'): Promise<void> {
+export async function createAffixRule(pattern: string, kind: 'prefix' | 'suffix' | 'contains' = 'prefix'): Promise<void> {
   await transport.request('/api/v1/scraper/affixes', {
     method: 'POST',
     body: JSON.stringify({ pattern, kind, sample_filename: '' }),
   });
 }
 
+export async function autoDiscoverAffixRules(): Promise<{ ok: boolean; added: number; total_scanned: number; items: AffixRuleEntry[] }> {
+  return transport.request('/api/v1/scraper/affixes/auto-discover', { method: 'POST', body: JSON.stringify({}) });
+}
+
 export async function deleteAffixRule(id: number): Promise<void> {
   await transport.request(`/api/v1/scraper/affixes/${id}`, { method: 'DELETE' });
+}
+
+export interface CreatorSniffItem {
+  uri: string;
+  title: string;
+  label?: string;
+  protocol?: string;
+  kind?: string;
+  size_text?: string;
+  file_size?: number;
+  badges?: string[];
+  score?: number;
+  source?: string;
+}
+
+export interface CreatorSniffResponse {
+  ok: boolean;
+  creator_id?: number;
+  creator_name: string;
+  queries: string[];
+  items: CreatorSniffItem[];
+  note?: string;
+}
+
+export async function sniffCreatorResourcesV1(creatorId: number, limit = 20): Promise<CreatorSniffResponse> {
+  return transport.request(`/api/v1/creators/${creatorId}/sniff`, {
+    method: 'POST',
+    body: JSON.stringify({ limit }),
+  });
+}
+
+export async function toggleCreatorSubscribeV1(
+  creatorId: number,
+  subscribed?: boolean,
+): Promise<{ ok: boolean; creator_id: number; subscribed: boolean; pool_channel: string }> {
+  return transport.request(`/api/v1/creators/${creatorId}/subscribe`, {
+    method: 'POST',
+    body: JSON.stringify(subscribed === undefined ? {} : { subscribed }),
+  });
+}
+
+export async function fetchCreatorSubscriptionsV1(): Promise<{ ok: boolean; creator_ids: number[] }> {
+  return transport.request('/api/v1/creators/subscriptions');
 }
 
 // --- 6. Smart Quality Wash-Up & Recycle Bin ---

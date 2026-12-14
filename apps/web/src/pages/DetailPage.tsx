@@ -680,6 +680,8 @@ export const DetailPage: React.FC = () => {
                       ['mpv', '用 mpv 播放'],
                       ['potplayer', '用 PotPlayer 播放'],
                       ['iina', '用 IINA 播放'],
+                      ['vlc', '用 VLC 播放'],
+                      ['infuse', '用 Infuse 播放'],
                     ] as const).map(([proto, lbl]) => (
                       <button
                         key={proto}

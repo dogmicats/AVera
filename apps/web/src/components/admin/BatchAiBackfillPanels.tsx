@@ -336,7 +336,7 @@ export const BatchAiBackfillPanels: React.FC = () => {
             </div>
 
             <p className="text-xs text-[var(--text-dim)] leading-relaxed">
-              分析本地剧照的构图、光影与服装造型，驱动人设衣橱、视觉画廊与以图找图（仅读取本地缓存，不触发网盘下载）。
+              分析全库影片剧照（含网盘影片已缓存或在线剧照，绝不读取网盘视频原文件）的人物构图、光影与服装造型，驱动人设衣橱与视觉画廊。
             </p>
 
             {/* 覆盖率条 */}

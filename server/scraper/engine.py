@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -34,6 +35,21 @@ from server.scraper.rule_packs import RulePackManager
 from server.scraper.translator import needs_translation
 
 RAW_CACHE_TTL_DAYS = 14
+
+
+def find_triage_tombstone(
+    conn: sqlite3.Connection, file_path: str, extracted_number: str = "", canonical_key: str = "",
+) -> sqlite3.Row | None:
+    keys = tuple(dict.fromkeys(v.strip().upper() for v in (file_path, extracted_number, canonical_key) if v and v.strip()))
+    if not keys:
+        return None
+    ph = ",".join("?" for _ in keys)
+    return conn.execute(
+        "SELECT * FROM scrape_triage_inbox WHERE status IN ('ignored','non_standard') "
+        f"AND (file_path=? OR upper(file_path) IN ({ph}) OR upper(extracted_number) IN ({ph}) "
+        f"OR upper(resolved_canonical_key) IN ({ph})) ORDER BY (file_path=?) DESC, id LIMIT 1",
+        (file_path, *keys, *keys, *keys, file_path),
+    ).fetchone()
 
 
 class ScraperEngine:
@@ -540,7 +556,8 @@ class ScraperEngine:
                 # If file previously sat in red triage inbox, mark it resolved!
                 if file_path:
                     conn.execute(
-                        "UPDATE scrape_triage_inbox SET status='resolved', resolved_canonical_key=?, updated_at=? WHERE file_path=?",
+                        "UPDATE scrape_triage_inbox SET status='resolved', resolved_canonical_key=?, updated_at=? "
+                        "WHERE file_path=? AND status NOT IN ('ignored','non_standard')",
                         (ck, now, file_path),
                     )
             # Localize ALL single-best-source stills to crisp local WebP asynchronously (keeps Tier 0 < 3s!)
@@ -679,11 +696,24 @@ class ScraperEngine:
         impact_scope: str,
         suggested_fixes: list[dict[str, str]],
         diagnostics: dict[str, Any],
+        force_reopen: bool = False,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         # Sanitize diagnostics to guarantee zero secret/token/cookie leakage
         safe_diag = sanitize_diagnostics(diagnostics)
         with self.db.catalog_db() as conn:
+            if not force_reopen:
+                # Serialize the check with concurrent ignores and sibling inserts.
+                conn.execute("BEGIN IMMEDIATE")
+                prior = find_triage_tombstone(conn, file_path, extracted_number)
+                if prior:
+                    return {
+                        "ok": False, "triage_id": int(prior["id"]), "triage_state": prior["status"],
+                        "reason_code": prior["reason_code"], "reason_human": prior["reason_human"],
+                        "impact_scope": prior["impact_scope"],
+                        "suggested_fixes": json.loads(prior["suggested_fixes_json"] or "[]"),
+                        "diagnostics": sanitize_diagnostics(json.loads(prior["diagnostics_json"] or "{}")),
+                    }
             conn.execute(
                 "INSERT INTO scrape_triage_inbox("
                 "file_path, library_key, extracted_number, status, reason_code, reason_human, "

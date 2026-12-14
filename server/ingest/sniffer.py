@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import datetime as dt
+import html
 import json
+import os
 import re
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
-from urllib.parse import quote_plus, unquote
+from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
 from xml.sax.saxutils import escape
 
 import httpx
@@ -218,6 +222,101 @@ def parse_resource_links(raw_text: str, target_canonical_key: str) -> list[dict[
     return out
 
 
+_CREATOR_SPAM = re.compile(r"澳门|葡京|威尼斯人|直播盒子|美女荷官|广告视频")
+_CREATOR_BADGES = {
+    "无水印": r"无水印|無水印|watermark[- ]?free", "原画": r"原画|原畫|原版|original",
+    "4K": r"4k|2160p", "高清": r"高清|1080p|full[ -]?hd", "合集": r"合集|全套|collection",
+    "露脸": r"露脸|露臉", "定制": r"定制|訂製|custom",
+}
+_PUBLIC_INDEXERS = {
+    "sukebei": "https://sukebei.nyaa.si/?page=rss&q={query}",
+    "btdig": "https://btdig.com/search?q={query}",
+    "bt4g": "https://bt4gprx.com/search/{query}",
+}
+
+
+def _feed_resources(text: str) -> list[dict[str, Any]]:
+    """RSS/Torznab, including feeds with a torrent enclosure or just an info hash."""
+    if "<!ENTITY" in text.upper():
+        return []
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        # HTML search pages may carry magnets directly in result rows.
+        rows = re.split(r"(?i)<tr\b|<div[^>]*class=['\"]torrent_name", text)
+        return [
+            {"uri": m[0], "title": _clean_html_text(row)[:260], "file_size": _parse_size_to_bytes(row)}
+            for row in rows[:100] for regex in (_MAGNET_RE, _ED2K_RE) for m in regex.finditer(html.unescape(row))
+        ]
+    out = []
+    for node in root.iter():
+        if node.tag.split("}")[-1] not in ("item", "entry"):
+            continue
+        fields: dict[str, str] = {}
+        for child in node:
+            tag = child.tag.split("}")[-1].lower()
+            if tag == "attr":
+                fields[child.get("name", "").lower()] = child.get("value", "")
+            elif tag == "enclosure":
+                fields["url"] = child.get("url", "")
+                fields["length"] = child.get("length", "")
+            else:
+                fields[tag] = child.get("href") or (child.text or "").strip()
+        title = fields.get("title", "")
+        size = fields.get("size") or fields.get("length") or ""
+        uri = fields.get("magneturl") or fields.get("magnet")
+        if not uri and fields.get("infohash"):
+            uri = "magnet:?xt=urn:btih:" + fields["infohash"]
+        if not uri:
+            body = html.unescape(fields.get("description", ""))
+            match = _MAGNET_RE.search(body) or _ED2K_RE.search(body)
+            uri = match[0] if match else fields.get("url") or fields.get("link")
+        out.append({"title": title, "uri": uri, "size": size})
+    return out
+
+
+def _creator_resource(entry: Any, source: str, queries: list[str]) -> tuple[str, dict[str, Any]] | None:
+    if isinstance(entry, str):
+        entry = {"uri": entry}
+    if not isinstance(entry, dict):
+        return None
+    uri = html.unescape(str(entry.get("uri") or entry.get("url") or entry.get("link") or entry.get("magnet") or "")).strip()
+    title = str(entry.get("title") or entry.get("name") or "")
+    size = str(entry.get("file_size") or entry.get("size_bytes") or entry.get("size") or entry.get("size_text") or "")
+    nbytes = int(size) if size.isdigit() else _parse_size_to_bytes(size or title)
+    if _MAGNET_RE.fullmatch(uri):
+        proto = "magnet"
+        args = parse_qs(urlsplit(uri).query)
+        key = uri.split("&", 1)[0].lower()
+        title = title or args.get("dn", [""])[0]
+        if args.get("xl"):
+            nbytes = int(args["xl"][0])
+    elif m := _ED2K_RE.fullmatch(uri):
+        proto, key, nbytes = "ed2k", m[3].lower(), int(m[2])
+        title = title or unquote(m[1])
+    else:
+        parts = urlsplit(uri)
+        if parts.scheme not in ("https", "http") or not parts.hostname or parts.username or parts.password:
+            return None
+        if re.search(r"(?i)[?&](api_?key|token|password|passkey|access_token)=", uri):
+            return None
+        proto, key = "http", parts._replace(fragment="").geturl()
+        title = title or unquote(parts.path.rsplit("/", 1)[-1])
+    evidence = f"{title} {unquote(uri)}"
+    if not nbytes:
+        nbytes = _parse_size_to_bytes(title)
+    if (nbytes and nbytes < MIN_VIDEO_BYTES) or _CREATOR_SPAM.search(evidence):
+        return None
+    if not source.startswith("plugin:") and not any(q.casefold() in evidence.casefold() for q in queries):
+        return None
+    tags = [tag for tag, pat in _CREATOR_BADGES.items() if re.search(pat, evidence, re.I)]
+    score = sum({"无水印": 25, "原画": 20, "4K": 20, "高清": 10}.get(t, 8) for t in tags)
+    return key, _format_link_entry({
+        "title": title or queries[0], "uri": uri, "url": uri, "protocol": proto, "source": source,
+        "file_size": nbytes, "tags": tags, "badges": tags, "quality_score": score + (5 if nbytes else 0),
+    })
+
+
 class ResourceSnifferService:
     def __init__(
         self,
@@ -229,6 +328,109 @@ class ResourceSnifferService:
         self.db = db
         self.proxy_router = proxy_router
         self._transport = transport
+
+    def sniff_creator_resources(
+        self, creator_name: str, *, aliases: list[str] | None = None, handles: list[str] | None = None,
+        kind: str = "cn_selfie", limit: int = 20, plugin_manager: Any = None,
+    ) -> dict[str, Any]:
+        limit = max(1, min(100, int(limit)))
+        unique: dict[str, str] = {}
+        for raw in [creator_name, *(aliases or [])[:4], *(handles or [])[:3]]:
+            term = str(raw or "").strip().lstrip("@").strip()
+            if term:
+                unique.setdefault(term.casefold(), term)
+        queries = list(unique.values())
+        if not queries:
+            raise ValueError("请输入创作者名称或账号")
+        tried: list[str] = []
+        found: dict[str, dict[str, Any]] = {}
+
+        def collect(source: str, result: Any) -> None:
+            if isinstance(result, dict):
+                result = result.get("items", result.get("links", [result]))
+            for entry in result if isinstance(result, list) else [result]:
+                try:
+                    parsed = _creator_resource(entry, source, queries)
+                except (ValueError, TypeError, OverflowError):
+                    continue
+                if parsed:
+                    key, item = parsed
+                    if key not in found or item["score"] > found[key]["score"]:
+                        found[key] = item
+
+        payload = {"creator_name": creator_name, "aliases": aliases or [], "handles": handles or [],
+                   "kind": kind, "queries": queries, "limit": limit}
+        hook = "sniff_creator_resources"
+        if plugin_manager is not None:
+            for pid, mod in list(getattr(plugin_manager, "_loaded_modules", {}).items()):
+                fn = getattr(mod, hook, None)
+                action = f"{pid}:{hook}" in getattr(plugin_manager, "_action_handlers", {})
+                if not action and not callable(fn):
+                    continue
+                tried.append(f"plugin:{pid}")
+                try:
+                    result = plugin_manager.invoke_action(pid, hook, payload).get("result") if action else fn(payload)
+                    collect(f"plugin:{pid}", result)
+                except Exception:
+                    continue
+            if callable(getattr(plugin_manager, "emit_event", None)):
+                try:
+                    for event in plugin_manager.emit_event(hook, payload):
+                        source = f"plugin:{event['plugin_id']}"
+                        tried.append(source)
+                        collect(source, event.get("result"))
+                except Exception:
+                    pass
+
+        # Operators opt into third-party searches with a list of public names or
+        # {url, type, enabled} entries. Never send library names to unconfigured hosts.
+        with self.db.user_db() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM app_settings WHERE key='creator_sniff_indexers' AND is_secret=0"
+            ).fetchone()
+        try:
+            config = json.loads(row[0] if row else os.getenv("AVERA_CREATOR_SNIFF_INDEXERS", "[]"))
+        except (ValueError, TypeError):
+            config = []
+        tasks: list[tuple[str, str]] = []
+        for i, spec in enumerate(config[:6] if isinstance(config, list) else []):
+            if isinstance(spec, str):
+                spec = {"url": spec}
+            if not isinstance(spec, dict) or not spec.get("enabled", True):
+                continue
+            raw = str(spec.get("url") or "").strip()
+            template = _PUBLIC_INDEXERS.get(raw, raw)
+            if not template.lower().startswith(("http://", "https://")) or "@" in template.split("/", 3)[2]:
+                continue
+            source = raw if raw in _PUBLIC_INDEXERS else f"indexer:{i + 1}"
+            tried.append(source)
+            if str(spec.get("type", "")).lower() == "torznab" and "{query}" not in template:
+                template += ("&" if "?" in template else "?") + "t=search&q={query}"
+            for q in queries if "{query}" in template else queries[:1]:
+                tasks.append((source, template.replace("{query}", quote_plus(q))))
+
+        def fetch(task: tuple[str, str]) -> tuple[str, list[dict[str, Any]]]:
+            source, url = task
+            try:
+                with httpx.Client(**self._make_client_kw(url, 6.0)) as client, client.stream("GET", url) as resp:
+                    resp.raise_for_status()
+                    data = bytearray()
+                    for chunk in resp.iter_bytes():
+                        if len(data) + len(chunk) > 2_000_000:
+                            return source, []
+                        data.extend(chunk)
+                    return source, _feed_resources(data.decode("utf-8", "replace"))
+            except Exception:
+                return source, []
+
+        if tasks:
+            with ThreadPoolExecutor(max_workers=6) as executor:
+                for source, results in executor.map(fetch, tasks):
+                    collect(source, results)
+        items = sorted(found.values(), key=lambda item: (-item["score"], -item["file_size"]))[:limit]
+        note = "" if items else ("没有匹配资源，请检查索引源连接或补充别名。" if tried else "请启用创作者嗅探插件或配置索引源。")
+        return {"ok": True, "creator_name": creator_name, "queries": queries, "items": items,
+                "sources_tried": list(dict.fromkeys(tried)), "note": note}
 
     def _lookup_release_date(self, ck: str) -> str:
         with self.db.catalog_db() as cconn:

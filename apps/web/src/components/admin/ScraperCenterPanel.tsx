@@ -26,6 +26,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  autoDiscoverAffixRules,
   batchTriageAction,
   createAffixRule,
   deleteAffixRule,
@@ -312,6 +313,8 @@ export const ScraperCenterPanel: React.FC<{
   const [checkingKey, setCheckingKey] = useState('');
   const [fieldDrafts, setFieldDrafts] = useState<Record<string, string>>({});
   const [newAffix, setNewAffix] = useState('');
+  const [newAffixKind, setNewAffixKind] = useState<'prefix' | 'suffix' | 'contains'>('prefix');
+  const [affixDiscovering, setAffixDiscovering] = useState(false);
 
   useEffect(() => {
     if (libs.length && !libs.some(l => l.library_key === webhookLibKey)) {
@@ -1506,20 +1509,54 @@ export const ScraperCenterPanel: React.FC<{
                 </div>
               </div>
 
-              <div className="pt-3 border-t border-[var(--stroke)] space-y-2">
-                <div className="font-semibold text-white">文件名广告前缀 / 噪词自动剔除 ({affixes.length})</div>
-                <div className="flex gap-2">
+              <div className="pt-3 border-t border-[var(--stroke)] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-white">文件名广告前后缀 / 噪词自动剔除 ({affixes.length})</div>
+                  <GlassCapsule
+                    size="sm"
+                    disabled={affixDiscovering}
+                    onClick={async () => {
+                      setAffixDiscovering(true);
+                      try {
+                        const res = await autoDiscoverAffixRules();
+                        pushToast(
+                          res.added > 0
+                            ? `已自动挖掘并新增 ${res.added} 条高频广告前后缀规则`
+                            : `已巡检 ${res.total_scanned} 个文件名，暂无新的重复广告前后缀`,
+                          res.added > 0 ? 'accent' : 'info',
+                        );
+                        await refetchAffix();
+                      } catch (e) {
+                        pushToast(e instanceof Error ? e.message : '自动挖掘规则失败', 'danger');
+                      } finally {
+                        setAffixDiscovering(false);
+                      }
+                    }}
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> {affixDiscovering ? '挖掘中…' : '自动挖掘新前后缀'}
+                  </GlassCapsule>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <select
+                    value={newAffixKind}
+                    onChange={(e) => setNewAffixKind(e.target.value as 'prefix' | 'suffix' | 'contains')}
+                    className="px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white text-xs"
+                  >
+                    <option value="prefix" className="bg-[#161215]">前缀</option>
+                    <option value="suffix" className="bg-[#161215]">后缀</option>
+                    <option value="contains" className="bg-[#161215]">任意位置</option>
+                  </select>
                   <input
                     value={newAffix}
                     onChange={(e) => setNewAffix(e.target.value)}
-                    placeholder="添加要剔除的网站前缀或广告词（如 hhd800.com@、at Streamtape.com）"
-                    className="flex-1 px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                    placeholder="添加要剔除的网站前缀、后缀或广告词（如 hhd800.com@、at Streamtape.com、_restored）"
+                    className="flex-1 min-w-[220px] px-3 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
                   />
                   <GlassCapsule
                     size="sm"
                     onClick={async () => {
                       if (!newAffix.trim()) return;
-                      await createAffixRule(newAffix.trim());
+                      await createAffixRule(newAffix.trim(), newAffixKind);
                       setNewAffix('');
                       pushToast('已添加清洗规则', 'accent');
                       await refetchAffix();
@@ -1529,21 +1566,31 @@ export const ScraperCenterPanel: React.FC<{
                   </GlassCapsule>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {affixes.map((a) => (
-                    <span key={a.id} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.06] text-[11px] text-white/90">
-                      {a.pattern}
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await deleteAffixRule(a.id);
-                          await refetchAffix();
-                        }}
-                        className="text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </span>
-                  ))}
+                  {affixes.map((a) => {
+                    const kindLbl = a.kind === 'suffix' ? '后缀' : a.kind === 'contains' ? '包含' : '前缀';
+                    const srcLbl = a.source === 'auto' ? '自动' : a.source === 'builtin' ? '内置' : '';
+                    return (
+                      <span key={a.id} className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.06] text-[11px] text-white/90">
+                        <span className="text-[10px] text-[var(--text-faint)]">{kindLbl}</span>
+                        <span>{a.pattern}</span>
+                        {srcLbl ? (
+                          <span className={`text-[9px] px-1.5 py-0.2 rounded-full ${a.source === 'auto' ? 'bg-[var(--soft)] text-[var(--ink)]' : 'bg-white/[0.08] text-[var(--text-dim)]'}`}>
+                            {srcLbl}
+                          </span>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await deleteAffixRule(a.id);
+                            await refetchAffix();
+                          }}
+                          className="text-[var(--text-faint)] hover:text-[var(--danger)] cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </span>
+                    );
+                  })}
                 </div>
               </div>
             </div>

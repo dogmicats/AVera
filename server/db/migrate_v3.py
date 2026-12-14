@@ -23,6 +23,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from urllib.parse import unquote
 from pathlib import Path
 from typing import Any, Callable
 
@@ -2100,6 +2101,8 @@ class LegacyMigrationEngine:
                 "done",
                 f"新增 {total_copied_f:,} 份 · 跳过已存在 {total_skipped_f:,} 份{res_note}",
             )
+        with self.db.user_db() as uconn:
+            self._relink_migrated_stills(uconn)
         self._set_progress(phase="done", phase_label="迁移完成", percent=100, eta_sec=0.0, detail="", force_persist=True)
 
         return {
@@ -2264,6 +2267,47 @@ class LegacyMigrationEngine:
             save(mid, [])
         rec("media_chapters", total, migrated, ghosts, total - migrated)
 
+    def _local_still_ref(self, ref: str) -> str:
+        if ref.lower().startswith(("http://", "https://")):
+            return ref
+        path = unquote(ref.split("?", 1)[0]).replace("\\", "/")
+        if path.startswith("file://"):
+            local = Path(path[7:])
+            if local.is_absolute() and local.is_relative_to(self.assets_dir) and ".." not in local.parts:
+                if local.is_file() and local.resolve().is_relative_to(self.assets_dir.resolve()):
+                    return local.as_posix()
+        if "/resources/" in path:
+            rel = path.split("/resources/", 1)[1]
+        elif path.startswith("file://"):
+            rel = path[7:].lstrip("/")
+        else:
+            return ref
+        root = self.assets_dir / "resources"
+        if not rel or ":" in rel or ".." in Path(rel).parts or rel.startswith("/"):
+            return ref
+        target = root / rel
+        if target == root or not target.name:
+            return ref
+        for candidate in (target.with_suffix(".webp"), target):
+            if candidate.is_file() and candidate.resolve().is_relative_to(root.resolve()):
+                return candidate.as_posix()
+        return ref
+
+    def _relink_migrated_stills(self, uconn: sqlite3.Connection) -> None:
+        # Asset copying/transcoding runs after the AI tables. Keep vector keys in sync.
+        rows = uconn.execute(
+            "SELECT canonical_key, still_ref FROM still_attrs WHERE still_ref LIKE 'file://%' "
+            "OR still_ref LIKE '/resources/%' OR still_ref LIKE '/api/resources/%'"
+        ).fetchall()
+        for ck, ref in rows:
+            local = self._local_still_ref(ref)
+            if local != ref:
+                for table in ("still_attrs", "still_embeddings"):
+                    uconn.execute(
+                        f"UPDATE OR IGNORE {table} SET still_ref=? WHERE canonical_key=? AND still_ref=?",
+                        (local, ck, ref),
+                    )
+
     def _migrate_ai_tables(
         self,
         lconn: sqlite3.Connection,
@@ -2274,6 +2318,21 @@ class LegacyMigrationEngine:
         now: str,
         user_id: int,
     ) -> None:
+        from server.ai.subtitles import prune_exploded_plot_tags
+
+        with self.db.catalog_db() as catalog:
+            has_catalog = catalog.execute("SELECT 1 FROM catalog_items LIMIT 1").fetchone() is not None
+            valid_legacy = {r[0] for r in catalog.execute(
+                "SELECT canonical_key FROM catalog_items WHERE canonical_key GLOB 'LEGACY-ID-*'"
+            )}
+
+        def orphan(ck: str) -> bool:
+            return has_catalog and ck.startswith("LEGACY-ID-") and ck not in valid_legacy
+
+        def chapter_key(mid: Any) -> tuple[str, bool]:
+            ck, ghost = resolve_ck(mid)
+            return ("" if orphan(ck) else ck), ghost
+
         if "media_palettes" in tbls:
             rows = lconn.execute("SELECT * FROM media_palettes").fetchall()
             for r in rows:
@@ -2291,27 +2350,32 @@ class LegacyMigrationEngine:
             rec("media_palettes", len(rows), len(rows))
 
         columns = {r[1] for r in lconn.execute("PRAGMA table_info(media_chapters)")}
-        if "media_plot_meta" in tbls or (columns and "chapters_json" not in columns):
-            self._migrate_normalized_chapters(lconn, uconn, tbls, columns, resolve_ck, rec, now)
+        normalized = "metadata_id" in columns and ("media_plot_meta" in tbls or "chapters_json" not in columns)
+        if normalized or (not columns and "media_plot_meta" in tbls):
+            self._migrate_normalized_chapters(lconn, uconn, tbls, columns, chapter_key, rec, now)
         elif "media_chapters" in tbls:
             rows = lconn.execute("SELECT * FROM media_chapters").fetchall()
+            migrated = 0
             for r in rows:
                 d = dict(r)
-                ck = str(d.get("canonical_key") or "")
+                ck = str(d.get("canonical_key") or "").strip()
                 if not ck:
-                    ck, _ = resolve_ck(d.get("metadata_id"))
-                uconn.execute(
+                    ck, _ = resolve_ck(d.get("metadata_id", d.get("item_id")))
+                if not ck or orphan(ck):
+                    continue
+                migrated += uconn.execute(
                     "INSERT OR IGNORE INTO media_chapters(canonical_key, subtitle_sha256, prompt_ver, summary, chapters_json, status, updated_at) "
                     "VALUES(?,?,?,?,?,?,?)",
                     (ck, str(d.get("subtitle_sha256") or ""), str(d.get("prompt_ver") or "v1"),
                      str(d.get("summary") or ""), str(d.get("chapters_json") or "[]"),
                      str(d.get("status") or "ok"), str(d.get("updated_at") or now)),
-                )
-            rec("media_chapters", len(rows), len(rows))
+                ).rowcount
+            rec("media_chapters", len(rows), migrated, 0, len(rows) - migrated)
 
         def media_key(d):
             key = str(d.get("canonical_key") or "").strip()
-            return key or (resolve_ck(d["metadata_id"])[0] if d.get("metadata_id") is not None else "")
+            mid = d.get("metadata_id", d.get("item_id"))
+            return key or (resolve_ck(mid)[0] if mid is not None else "")
 
         tag_id_to_name = {}
         if "plot_tags" in tbls:
@@ -2361,7 +2425,7 @@ class LegacyMigrationEngine:
                         name = tag_id_to_name.get(int(d["tag_id"]), "")
                     except (TypeError, ValueError):
                         continue
-                if not ck or not name:
+                if not ck or orphan(ck) or not name:
                     continue
                 migrated += uconn.execute(
                     "INSERT OR IGNORE INTO media_plot_tags(canonical_key, tag_name, confidence, created_at) VALUES(?,?,?,?)",
@@ -2369,6 +2433,17 @@ class LegacyMigrationEngine:
                      d.get("created_at") or d.get("updated_at") or now),
                 ).rowcount
             rec("media_plot_tags", total, migrated, 0, total - migrated)
+
+        for table in ("media_plot_tags", "media_chapters", "still_attrs"):
+            stale = [
+                (r[0],) for r in uconn.execute(
+                    f"SELECT DISTINCT canonical_key FROM {table} WHERE canonical_key GLOB 'LEGACY-ID-*'"
+                ) if orphan(r[0])
+            ]
+            if stale:
+                uconn.executemany(f"DELETE FROM {table} WHERE canonical_key=?", stale)
+
+        prune_exploded_plot_tags(uconn)
 
         # Prefer v2 on style collisions. Pages remain an array for story-mode clients.
         for table in ("story_scripts_v2", "story_scripts"):
@@ -2433,7 +2508,7 @@ class LegacyMigrationEngine:
                 ck = str(d.get("canonical_key") or "") or resolve_ck(d.get("metadata_id"))[0]
                 uconn.execute(
                     "INSERT OR IGNORE INTO still_embeddings(canonical_key, still_ref, model, vector_blob, updated_at) VALUES(?,?,?,?,?)",
-                    (ck, str(d.get("still_ref") or ""), str(d.get("model") or ""), d.get("vector_blob"), str(d.get("updated_at") or now)),
+                    (ck, self._local_still_ref(str(d.get("still_ref") or "")), str(d.get("model") or ""), d.get("vector_blob"), str(d.get("updated_at") or now)),
                 )
             rec("still_embeddings", len(rows), len(rows))
 
@@ -2444,8 +2519,9 @@ class LegacyMigrationEngine:
                 d = dict(r)
                 ck = media_key(d)
                 ref = str(d.get("still_ref") or d.get("still_key") or d.get("url") or "")
-                if not ck or not ref:
+                if not ck or orphan(ck) or not ref:
                     continue
+                ref = self._local_still_ref(ref)
                 updated = d.get("updated_at") or now
                 raw = d.get("attrs_json")
                 if not raw:

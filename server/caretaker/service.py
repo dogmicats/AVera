@@ -89,6 +89,23 @@ def _parse_iso(ts: str) -> dt.datetime | None:
         return None
 
 
+# Apply before LIMIT so a few permanent exclusions cannot starve the retry queue.
+_SCRAPE_ELIGIBLE = """
+    ci.is_non_standard=0 AND ci.id NOT IN (
+        WITH blocked(k) AS (
+            SELECT upper(file_path) FROM scrape_triage_inbox
+            WHERE status IN ('ignored','non_standard') AND file_path<>''
+            UNION SELECT upper(extracted_number) FROM scrape_triage_inbox
+            WHERE status IN ('ignored','non_standard') AND extracted_number<>''
+            UNION SELECT upper(resolved_canonical_key) FROM scrape_triage_inbox
+            WHERE status IN ('ignored','non_standard') AND resolved_canonical_key<>''
+        )
+        SELECT item_id FROM catalog_sources WHERE upper(file_path) IN blocked
+        UNION SELECT id FROM catalog_items WHERE upper(canonical_key) IN blocked OR upper(number) IN blocked
+    )
+"""
+
+
 class CaretakerService:
     def __init__(
         self,
@@ -445,7 +462,7 @@ class CaretakerService:
                 pending_rows = cconn.execute(
                     "SELECT ci.id, ci.canonical_key, ci.number FROM item_completeness ic "
                     "JOIN catalog_items ci ON ci.id = ic.item_id "
-                    "WHERE ic.tier1_json LIKE '%pending_enrich%' OR ic.tier0_status != 'complete' "
+                    f"WHERE (ic.tier1_json LIKE '%pending_enrich%' OR ic.tier0_status != 'complete') AND {_SCRAPE_ELIGIBLE} "
                     "ORDER BY ic.updated_at ASC LIMIT 8"
                 ).fetchall()
                 pending_t1 = int(
@@ -528,14 +545,14 @@ class CaretakerService:
 
             with self.db.catalog_db() as cconn:
                 rows = cconn.execute(
-                    "SELECT id, canonical_key, poster_path, fanart_path, locked_fields_json, is_non_standard FROM catalog_items "
+                    f"SELECT id, canonical_key, poster_path, fanart_path, locked_fields_json, ({_SCRAPE_ELIGIBLE}) AS can_scrape FROM catalog_items ci "
                     "WHERE id > ? ORDER BY CASE WHEN poster_path = '' OR poster_path LIKE '%v3_temp_poster_%' OR poster_path LIKE 'http%' THEN 0 ELSE 1 END, id ASC LIMIT ?",
                     (cursor, batch_size),
                 ).fetchall()
                 if not rows and cursor > 0:
                     cursor = 0
                     rows = cconn.execute(
-                        "SELECT id, canonical_key, poster_path, fanart_path, locked_fields_json, is_non_standard FROM catalog_items "
+                        f"SELECT id, canonical_key, poster_path, fanart_path, locked_fields_json, ({_SCRAPE_ELIGIBLE}) AS can_scrape FROM catalog_items ci "
                         "ORDER BY CASE WHEN poster_path = '' OR poster_path LIKE '%v3_temp_poster_%' OR poster_path LIKE 'http%' THEN 0 ELSE 1 END, id ASC LIMIT ?",
                         (batch_size,),
                     ).fetchall()
@@ -576,7 +593,7 @@ class CaretakerService:
 
                 # Step A: If missing vertical poster OR currently using a temporary fanart crop, try AVera's own
                 # scraper first to backfill an official vertical poster (gentle batch cap)!
-                if (not p or is_temp_crop) and not int(r["is_non_standard"] or 0) and self.scraper is not None and scraper_attempts < max_scraper_attempts:
+                if (not p or is_temp_crop) and r["can_scrape"] and self.scraper is not None and scraper_attempts < max_scraper_attempts:
                     scraper_attempts += 1
                     try:
                         sres = self.scraper.scrape_number(ck, use_cache=True, persist=False)

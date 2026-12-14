@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
@@ -10,7 +12,8 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from server.api.v1.m2_router import LLMConfigPayload, LLM_PRESETS, update_llm_config
-from server.api.v1.router import get_ctx, require_admin, require_user
+from server.api.v1.router import get_ctx, require_admin, require_admin_or_curate, require_user
+from server.db.connection import utc_now_iso
 from server.auth import AuthPrincipal
 from server.context import AppContext
 from server.rbac import assert_can_download, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
@@ -134,6 +137,14 @@ class PoolBatchDecidePayload(BaseModel):
     trigger_action: str = ""
 
 
+class CreatorSniffPayload(BaseModel):
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class CreatorSubscribePayload(BaseModel):
+    subscribed: bool | None = None
+
+
 class SniffIngestPayload(BaseModel):
     canonical_key: str
     raw_text: str = ""
@@ -242,6 +253,21 @@ def mount_ai_routes(router: APIRouter, *, compat: bool = False) -> None:
 
     for alias in (("/chapters/analyzed", "/plot_tags/analyzed") if compat else ("/ai/chapters",)):
         router.add_api_route(alias, analyzed, methods=["GET"])
+
+
+def _creator_subscription_ids(conn: sqlite3.Connection) -> set[int]:
+    row = conn.execute("SELECT value_json FROM app_settings WHERE key='creator_sniff_subscriptions'").fetchone()
+    values = json.loads(row[0]) if row else []
+    return {int(v) for v in values if str(v).isdigit()}
+
+
+def _creator_profile(ctx: AppContext, principal: AuthPrincipal, creator_id: int) -> dict[str, Any]:
+    try:
+        return ctx.creators.get_creator_detail(
+            creator_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )["creator"]
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="找不到该创作者") from exc
 
 
 def build_m3_router() -> APIRouter:
@@ -1179,6 +1205,70 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.pool.restore_tombstone(canonical_key)
+
+    @router.get("/creators/subscriptions")
+    def creator_subscriptions(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        with ctx.db.user_db() as conn:
+            ids = _creator_subscription_ids(conn)
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        if ids:
+            with ctx.db.catalog_db() as conn:
+                if allowed is None:
+                    ids.intersection_update(r[0] for r in conn.execute("SELECT id FROM actors"))
+                else:
+                    ids.intersection_update(r[0] for r in conn.execute(
+                        "SELECT DISTINCT ia.actor_id FROM item_actors ia JOIN catalog_sources cs ON cs.item_id=ia.item_id "
+                        "WHERE cs.library_key IN (SELECT value FROM json_each(?))", (json.dumps(sorted(allowed)),),
+                    ))
+        return {"ok": True, "creator_ids": sorted(ids)}
+
+    @router.post("/creators/{creator_id}/sniff")
+    def sniff_creator(
+        creator_id: int,
+        payload: CreatorSniffPayload | None = None,
+        limit: int = Query(default=20, ge=1, le=100),
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        creator = _creator_profile(ctx, principal, creator_id)
+        handle = creator["social_handle"]
+        result = ctx.sniffer.sniff_creator_resources(
+            creator["name"], aliases=creator["aliases"], handles=[handle] if handle else [],
+            kind=creator["creator_kind"], limit=payload.limit if payload else limit, plugin_manager=ctx.plugins,
+        )
+        return {**result, "creator_id": creator_id}
+
+    @router.post("/creators/{creator_id}/subscribe")
+    def subscribe_creator(
+        creator_id: int,
+        payload: CreatorSubscribePayload | None = None,
+        principal: AuthPrincipal = Depends(require_admin_or_curate),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        _creator_profile(ctx, principal, creator_id)
+        now = utc_now_iso()
+        with ctx.db.user_db() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO pool_channels(channel, name, updated_at) VALUES('creator_selfie', '创作者订阅', ?)",
+                (now,),
+            )
+            ids = _creator_subscription_ids(conn)
+            subscribed = payload.subscribed if payload else None
+            if subscribed is None:
+                subscribed = creator_id not in ids
+            if subscribed:
+                ids.add(creator_id)
+            else:
+                ids.discard(creator_id)
+            conn.execute(
+                "INSERT INTO app_settings(key, value_json, updated_at) VALUES('creator_sniff_subscriptions', ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                (json.dumps(sorted(ids)), now),
+            )
+        return {"ok": True, "creator_id": creator_id, "subscribed": creator_id in ids, "pool_channel": "creator_selfie"}
 
     @router.post("/ingest/sniff")
     def sniff_ingest(

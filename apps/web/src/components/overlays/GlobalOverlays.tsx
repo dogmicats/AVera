@@ -31,6 +31,14 @@ import {
 import { isTauriRuntime, transport } from '@/adapters/transport';
 import type { DiscoveredServer } from '@/adapters/desktop';
 import { formatMs } from '@/adapters/player';
+import {
+  EXTERNAL_HARNESS_OPTIONS,
+  handoffToExternalHarness,
+  loadExternalHarnessConfig,
+  saveExternalHarnessConfig,
+  type ExternalHarnessConfig,
+  type ExternalHarnessId,
+} from '@/adapters/harness';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
 import {
   DEFAULT_SHORTCUTS,
@@ -158,6 +166,8 @@ const SmartSearchModal: React.FC = () => {
   });
   const [dropChips, setDropChips] = useState<string[]>([]);
   const [activeTab, setActiveTab] = useState<'movies' | 'stills' | 'scenes'>('movies');
+  const [harnessCfg, setHarnessCfg] = useState<ExternalHarnessConfig>(() => loadExternalHarnessConfig());
+  const [harnessMenuOpen, setHarnessMenuOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<SmartSearchResponse | null>(null);
   const [relaxedNotice, setRelaxedNotice] = useState<{ strictTotal: number; relaxedTotal: number } | null>(null);
@@ -887,6 +897,80 @@ const SmartSearchModal: React.FC = () => {
               )}
             </div>
           )}
+        </div>
+
+        {/* 角落极克制「交给我的 AI 助手 ↗」外置 Harness 交接栏 */}
+        <div className="px-5 py-2.5 border-t border-[var(--stroke)] bg-black/30 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <span className="text-[var(--text-faint)]">
+            按 Enter 全局搜索 · 复杂整理或排障可一键交由外部 AI 助手处理
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {harnessMenuOpen ? (
+              <>
+                <select
+                  value={harnessCfg.preset}
+                  onChange={(e) => {
+                    const next: ExternalHarnessConfig = {
+                      ...harnessCfg,
+                      preset: e.target.value as ExternalHarnessId,
+                    };
+                    setHarnessCfg(next);
+                    saveExternalHarnessConfig(next);
+                  }}
+                  className="px-2 py-1 rounded-lg bg-white/10 border border-[var(--stroke)] text-[11px] text-white focus:outline-none"
+                >
+                  {EXTERNAL_HARNESS_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id} className="bg-[#161215]">
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                {harnessCfg.preset === 'custom' ? (
+                  <input
+                    value={harnessCfg.customUri}
+                    onChange={(e) => {
+                      const next = { ...harnessCfg, customUri: e.target.value };
+                      setHarnessCfg(next);
+                      saveExternalHarnessConfig(next);
+                    }}
+                    placeholder="如 myapp://"
+                    className="w-28 px-2 py-1 rounded-lg bg-white/10 border border-[var(--stroke)] text-[11px] text-white focus:outline-none"
+                  />
+                ) : null}
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setHarnessMenuOpen(true)}
+                className="px-2 py-1 rounded-full text-[var(--text-faint)] hover:text-white transition-colors cursor-pointer"
+              >
+                切换助手 ({EXTERNAL_HARNESS_OPTIONS.find((o) => o.id === harnessCfg.preset)?.label || '仅复制'})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await handoffToExternalHarness(
+                  {
+                    title: query.trim() ? `检索与片库协助：${query.trim()}` : '片库整理与协助',
+                    route: typeof window !== 'undefined' ? window.location.pathname + window.location.search : '',
+                    query: query.trim(),
+                  },
+                  harnessCfg,
+                );
+                if (res.launched) {
+                  pushToast(`已复制脱敏上下文并唤起 ${res.label}`, 'accent');
+                } else if (res.copied) {
+                  pushToast('已复制脱敏上下文提示词，粘贴到你的 AI 助手即可继续', 'accent');
+                } else {
+                  pushToast('复制失败，请检查浏览器剪贴板权限', 'danger');
+                }
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-[var(--ink)] font-medium transition-colors cursor-pointer"
+            >
+              <Sparkles className="w-3 h-3" /> 交给我的 AI 助手 ↗
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -30,7 +30,7 @@ from server.media.cloud_guard import is_library_cloud_mount
 from server.providers.fs_probe import PathState, probe_path
 from server.plugins.manager import PluginManager
 from server.providers.local_dir import LocalDirProvider, is_ignored_subdir
-from server.scraper.engine import ScraperEngine
+from server.scraper.engine import ScraperEngine, find_triage_tombstone
 from server.scraper.organizer import FileOrganizerService
 from server.scraper.quality import QualityVersionManager
 from server.scraper.translator import MetadataTranslator, needs_translation
@@ -758,7 +758,8 @@ class AutoIngestPipeline:
                 if item
                 else None
             )
-        number = str(item["number"]) if item else ck
+            number = str(item["number"]) if item else ck
+            tombstone = find_triage_tombstone(cconn, fp, number, ck)
         t0_status = str(comp["tier0_status"]) if comp else ""
         content_type = str(item["content_type"] or "").strip().lower() if item else ""
         existing_meta = self._has_existing_metadata(item)
@@ -800,6 +801,8 @@ class AutoIngestPipeline:
                             self._bump_daily(auto_scraped=1)
                 except Exception:
                     pass
+        elif tombstone:
+            out["triage_state"] = tombstone["status"]
         elif is_ns:
             # Dirty/ambiguous JAV filename directly routed into Scrape Triage Inbox
             self.scraper._record_triage(

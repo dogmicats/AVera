@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Building2, Camera, Check, Clock, Copy, Film, Layers, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
+import { ArrowLeft, Bell, Building2, Camera, Check, Clock, Copy, Film, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
 import { formatBytes, formatTime } from '@/adapters/player';
 import { transport } from '@/adapters/transport';
+import { copyToClipboard } from '@/utils/clipboard';
 import {
   claimCreatorSuggestionV1,
   claimItemToCreatorV1,
@@ -11,12 +12,16 @@ import {
   dismissCreatorSuggestionV1,
   fetchCategoryStudiosV1,
   fetchCreatorDetailV1,
+  fetchCreatorSubscriptionsV1,
   fetchCreatorSuggestionsV1,
   fetchCreatorsV1,
   fetchDedupCandidatesV1,
   fetchUnassignedItemsV1,
   resolveDedupCandidateV1,
+  sniffCreatorResourcesV1,
+  toggleCreatorSubscribeV1,
   unlinkCreatorWorkV1,
+  type CreatorSniffResponse,
   type CreatorV1,
   type StudioCardV1,
 } from '@/api/averaV1';
@@ -101,6 +106,43 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   };
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [busyKey, setBusyKey] = useState('');
+  const [sniffModal, setSniffModal] = useState<{ creatorName: string; loading: boolean; data: CreatorSniffResponse | null; error: string } | null>(null);
+
+  const { data: subResp, refetch: refetchSubs } = useQuery({
+    queryKey: ['v1-creator-subscriptions'],
+    queryFn: () => fetchCreatorSubscriptionsV1(),
+    enabled: creatorKind === 'cn_selfie' || creatorKind === 'creators',
+  });
+  const subscribedIds = new Set<number>(subResp?.creator_ids ?? []);
+
+  const handleSniffCreator = async (creatorId: number, creatorName: string) => {
+    setSniffModal({ creatorName, loading: true, data: null, error: '' });
+    try {
+      const res = await sniffCreatorResourcesV1(creatorId, 20);
+      setSniffModal({ creatorName, loading: false, data: res, error: '' });
+    } catch (e) {
+      setSniffModal({
+        creatorName,
+        loading: false,
+        data: null,
+        error: e instanceof Error ? e.message : '嗅探请求失败',
+      });
+    }
+  };
+
+  const handleToggleSubscribe = async (creatorId: number, creatorName: string) => {
+    setBusyKey(`sub-${creatorId}`);
+    try {
+      const nextSub = !subscribedIds.has(creatorId);
+      const res = await toggleCreatorSubscribeV1(creatorId, nextSub);
+      pushToast(res.subscribed ? `已将「${creatorName}」加入自动追更嗅探` : `已取消追更「${creatorName}」`, res.subscribed ? 'accent' : 'info');
+      await refetchSubs();
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '订阅操作失败', 'danger');
+    } finally {
+      setBusyKey('');
+    }
+  };
 
   const { data: unassignedResp, isLoading: unassignedLoading } = useQuery({
     queryKey: ['v1-unassigned-items', creatorKind, searchQuery.trim()],
@@ -245,6 +287,91 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     );
   }
 
+  function renderSniffModal() {
+    if (!sniffModal) return null;
+    const items = sniffModal.data?.items ?? [];
+    return (
+      <div
+        className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        onClick={() => setSniffModal(null)}
+      >
+        <div
+          className="w-full max-w-2xl rounded-3xl glass-bar edge-light p-5 space-y-4 max-h-[82vh] flex flex-col"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-sm font-bold text-white flex items-center gap-2">
+                <Magnet className="w-4 h-4 text-[var(--ink)] shrink-0" />
+                <span className="truncate">自动嗅探资源 · {sniffModal.creatorName}</span>
+              </div>
+              {sniffModal.data?.queries?.length ? (
+                <div className="text-[11px] text-[var(--text-faint)] mt-0.5 truncate">
+                  检索词：{sniffModal.data.queries.join(' · ')}
+                </div>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              onClick={() => setSniffModal(null)}
+              className="p-1.5 rounded-full hover:bg-white/10 text-[var(--text-dim)] hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="overflow-y-auto space-y-2 pr-1">
+            {sniffModal.loading ? (
+              <div className="py-10 text-center text-xs text-[var(--text-dim)]">
+                正在扩展别名与社交账号，跨公开索引源嗅探并过滤水印垃圾…
+              </div>
+            ) : sniffModal.error ? (
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-400/25 text-xs text-rose-200">
+                {sniffModal.error}
+              </div>
+            ) : items.length === 0 ? (
+              <EmptyGlassState
+                title="暂未嗅探到可用直链或磁力"
+                desc={sniffModal.data?.note || '可在设置中配置刮削代理或安装自定义嗅探源插件扩展抓取渠道。'}
+              />
+            ) : (
+              items.map((it, idx) => (
+                <div
+                  key={`${it.uri}-${idx}`}
+                  className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="text-xs font-medium text-white line-clamp-2">{it.title || it.label || it.uri}</div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                      {it.size_text ? (
+                        <span className="px-1.5 py-0.5 rounded bg-white/[0.08] text-white/85 tabular-nums">{it.size_text}</span>
+                      ) : null}
+                      {it.source ? (
+                        <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[var(--text-dim)]">{it.source}</span>
+                      ) : null}
+                      {(it.badges ?? []).map((b) => (
+                        <span key={b} className="px-1.5 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)]">{b}</span>
+                      ))}
+                    </div>
+                  </div>
+                  <GlassCapsule
+                    size="sm"
+                    onClick={async () => {
+                      const ok = await copyToClipboard(it.uri);
+                      pushToast(ok ? '已复制磁力/资源链接' : '复制失败，请手动复制', ok ? 'accent' : 'danger');
+                    }}
+                  >
+                    <Copy className="w-3 h-3" /> 复制
+                  </GlassCapsule>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // Sub-view B: Drilled-down creator works
   if (selectedId !== null) {
     const cr = detailResp?.creator;
@@ -280,27 +407,43 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               ) : null}
             </div>
           </div>
-          {isAdmin && cr ? (
+          {cr ? (
             <div className="flex flex-wrap items-center gap-2">
               <GlassCapsule
                 size="sm"
-                disabled={busyKey === `crop-${cr.id}`}
-                onClick={async () => {
-                  setBusyKey(`crop-${cr.id}`);
-                  try {
-                    await cropCreatorAvatarV1(cr.id);
-                    pushToast(`已为「${cr.name}」重新裁切头像`, 'accent');
-                    invalidateAll();
-                  } catch {
-                    pushToast('重裁头像失败，请确认存在本地清晰帧', 'danger');
-                  } finally {
-                    setBusyKey('');
-                  }
-                }}
+                onClick={() => void handleSniffCreator(cr.id, cr.name)}
               >
-                <Camera className="w-3.5 h-3.5" /> 重裁头像
+                <Magnet className="w-3.5 h-3.5 text-[var(--ink)]" /> 嗅探资源
               </GlassCapsule>
-              {cr.open_duplicates > 0 ? (
+              <GlassCapsule
+                size="sm"
+                active={subscribedIds.has(cr.id)}
+                disabled={busyKey === `sub-${cr.id}`}
+                onClick={() => void handleToggleSubscribe(cr.id, cr.name)}
+              >
+                <Bell className="w-3.5 h-3.5" /> {subscribedIds.has(cr.id) ? '追更中' : '追更新作'}
+              </GlassCapsule>
+              {isAdmin ? (
+                <GlassCapsule
+                  size="sm"
+                  disabled={busyKey === `crop-${cr.id}`}
+                  onClick={async () => {
+                    setBusyKey(`crop-${cr.id}`);
+                    try {
+                      await cropCreatorAvatarV1(cr.id);
+                      pushToast(`已为「${cr.name}」重新裁切头像`, 'accent');
+                      invalidateAll();
+                    } catch {
+                      pushToast('重裁头像失败，请确认存在本地清晰帧', 'danger');
+                    } finally {
+                      setBusyKey('');
+                    }
+                  }}
+                >
+                  <Camera className="w-3.5 h-3.5" /> 重裁头像
+                </GlassCapsule>
+              ) : null}
+              {isAdmin && cr.open_duplicates > 0 ? (
                 <GlassCapsule
                   size="sm"
                   active={showDedup}
@@ -382,6 +525,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
             })}
           </div>
         )}
+        {renderSniffModal()}
       </div>
     );
   }
@@ -758,6 +902,9 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                     <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] tabular-nums">
                       {c.item_count} 部
                     </span>
+                    {subscribedIds.has(c.id) ? (
+                      <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300">追更中</span>
+                    ) : null}
                     {c.open_duplicates > 0 ? (
                       <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-[var(--gold)] tabular-nums">
                         {c.open_duplicates} 重复
@@ -786,6 +933,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
           ) : null}
         </div>
       )}
+      {renderSniffModal()}
     </div>
   );
 };

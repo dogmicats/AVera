@@ -23,6 +23,15 @@ import {
   type MediaSlimProgress,
 } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
+import {
+  EXTERNAL_HARNESS_OPTIONS,
+  handoffToExternalHarness,
+  loadExternalHarnessConfig,
+  saveExternalHarnessConfig,
+  type ExternalHarnessConfig,
+  type ExternalHarnessId,
+} from '@/adapters/harness';
+import { copyToClipboard } from '@/utils/clipboard';
 import { EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
 export { MigrationWizardPanel } from '@/components/admin/MigrationWizardPanel';
 
@@ -145,6 +154,7 @@ export const CaretakerPanel: React.FC = () => {
   const { pushToast } = useApp();
   const [runningJob, setRunningJob] = useState('');
   const [diagModal, setDiagModal] = useState<{ title: string; json: string } | null>(null);
+  const [harnessCfg, setHarnessCfg] = useState<ExternalHarnessConfig>(() => loadExternalHarnessConfig());
   const [mergeSrc, setMergeSrc] = useState('');
   const [mergeDst, setMergeDst] = useState('');
 
@@ -353,17 +363,59 @@ export const CaretakerPanel: React.FC = () => {
             className="w-full max-w-2xl rounded-3xl glass-bar edge-light p-6 space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between">
-              <div className="text-sm font-bold text-white">脱敏 MCP 诊断交接包 · {diagModal.title}</div>
-              <GlassCapsule
-                size="sm"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(diagModal.json);
-                  pushToast('已复制脱敏诊断包，可直接粘贴给 AI 助手排障', 'accent');
-                }}
-              >
-                <ClipboardCopy className="w-3.5 h-3.5" /> 复制 JSON
-              </GlassCapsule>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-bold text-white">脱敏诊断交接包 · {diagModal.title}</div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  value={harnessCfg.preset}
+                  onChange={(e) => {
+                    const next: ExternalHarnessConfig = {
+                      ...harnessCfg,
+                      preset: e.target.value as ExternalHarnessId,
+                    };
+                    setHarnessCfg(next);
+                    saveExternalHarnessConfig(next);
+                  }}
+                  className="px-2 py-1 rounded-lg bg-white/10 border border-[var(--stroke)] text-[11px] text-white focus:outline-none"
+                >
+                  {EXTERNAL_HARNESS_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id} className="bg-[#161215]">
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <GlassCapsule
+                  size="sm"
+                  onClick={async () => {
+                    const res = await handoffToExternalHarness(
+                      {
+                        title: `排障交接：${diagModal.title}`,
+                        route: typeof window !== 'undefined' ? window.location.pathname + window.location.search : '',
+                        diagnosticJson: diagModal.json,
+                      },
+                      harnessCfg,
+                    );
+                    if (res.launched) {
+                      pushToast(`已复制脱敏诊断并唤起 ${res.label}`, 'accent');
+                    } else if (res.copied) {
+                      pushToast('已复制脱敏诊断提示词，可直接粘贴给 AI 助手排障', 'accent');
+                    } else {
+                      pushToast('复制失败，请手动选中复制', 'danger');
+                    }
+                  }}
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[var(--ink)]" /> 交给 AI 助手 ↗
+                </GlassCapsule>
+                <GlassCapsule
+                  size="sm"
+                  onClick={async () => {
+                    const ok = await copyToClipboard(diagModal.json);
+                    pushToast(ok ? '已复制脱敏诊断包，可直接粘贴给 AI 助手排障' : '复制失败，请手动复制', ok ? 'accent' : 'danger');
+                  }}
+                >
+                  <ClipboardCopy className="w-3.5 h-3.5" /> 复制 JSON
+                </GlassCapsule>
+              </div>
             </div>
             <pre className="p-4 rounded-xl bg-black/50 text-[11px] text-[var(--text-dim)] max-h-[55vh] overflow-auto">
               {diagModal.json}
