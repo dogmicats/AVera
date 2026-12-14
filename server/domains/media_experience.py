@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from uuid import uuid4
 from typing import Any, Callable
@@ -27,7 +28,7 @@ from PIL import Image, ImageFilter, ImageStat
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.discovery import decode_base64_image
-from server.media.cloud_guard import is_library_cloud_mount
+from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.streaming import CloudBlockCache
 from server.providers.base import source_filename
 from server.providers.fs_probe import PathState, probe_path
@@ -184,6 +185,7 @@ class MediaExperienceDomainService:
         self.image_url_fn: Callable[[str], str] | None = None
         self._sprite_lock = threading.Lock()
         self._sprite_inflight: set[int] = set()
+        self._sprite_failure: dict[int, float] = {}
         self._sprite_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="avera-sprite")
 
     def _resolve_local(self, raw: str) -> Path:
@@ -223,22 +225,31 @@ class MediaExperienceDomainService:
     # 1. Highlights, Frame Picks, Preview Sprite Sheet & Temp Cover
     # ------------------------------------------------------------------
 
-    def _pick_source_for_item(self, canonical_key: str, source_id: int = 0) -> dict[str, Any] | None:
-        with self.db.catalog_db() as cconn:
-            if source_id > 0:
-                row = cconn.execute(
-                    "SELECT cs.*, ci.runtime_sec, ci.id AS cid FROM catalog_sources cs "
-                    "JOIN catalog_items ci ON ci.id = cs.item_id WHERE cs.id = ?",
-                    (source_id,),
-                ).fetchone()
-                return dict(row) if row else None
-            row = cconn.execute(
-                "SELECT cs.*, ci.runtime_sec, ci.id AS cid FROM catalog_sources cs "
-                "JOIN catalog_items ci ON ci.id = cs.item_id "
-                "WHERE ci.canonical_key = ? AND cs.is_online = 1 ORDER BY cs.is_strm ASC, cs.file_size DESC LIMIT 1",
-                (canonical_key,),
-            ).fetchone()
-            return dict(row) if row else None
+    def _pick_source_for_item(self, canonical_key: str, source_id: int = 0, *, user_id: int = 1) -> dict[str, Any] | None:
+        """Select a visible edition. Never silently substitute a different requested cut."""
+        from server.ingest.inventory import inventory_scope
+        allowed = inventory_scope(self.db, user_id)
+        clouds, roots = get_cloud_mount_scope(self.db)
+        with self.db.catalog_db() as conn:
+            rows = conn.execute(
+                "SELECT cs.*,ci.runtime_sec,ci.id AS cid FROM catalog_sources cs "
+                "JOIN catalog_items ci ON ci.id=cs.item_id WHERE ci.canonical_key=? "
+                "AND cs.is_online=1 AND (?=0 OR cs.id=?) ORDER BY cs.is_strm ASC, cs.file_size DESC, cs.id",
+                (canonical_key, source_id, source_id),
+            ).fetchall()
+        fallback = None
+        for row in rows:
+            if allowed is not None and row["library_key"] not in allowed:
+                continue
+            guarded = bool(row["is_strm"] or row["library_key"] in clouds
+                           or is_path_on_cloud_mount(row["file_path"], roots)
+                           or row["provider"] not in ("local", "legacy_amane")
+                           or str(row["file_path"]).lower().endswith(".strm"))
+            entry = dict(row, guarded=guarded)
+            if not guarded:
+                return entry
+            fallback = fallback or entry
+        return fallback
 
     @staticmethod
     def _positions(duration: float, count: int, seed: int) -> list[int]:
@@ -292,13 +303,13 @@ class MediaExperienceDomainService:
         user_id: int = 1,
     ) -> dict[str, Any]:
         count = max(1, min(16, int(n or 6)))
-        src = self._pick_source_for_item(canonical_key, source_id=source_id)
+        src = self._pick_source_for_item(canonical_key, source_id=source_id, user_id=user_id)
         if not src:
             return {"ok": False, "canonical_key": canonical_key, "items": [], "pending": 0, "reason": "未找到可用本地片源"}
         fid = int(src["id"])
         dur = float(src.get("duration_sec") or src.get("runtime_sec") or 0)
         eff_seed = fid if seed is None else int(seed)
-        is_cloud = bool(src.get("is_strm")) or is_library_cloud_mount(self.db, str(src.get("library_key") or ""))
+        is_cloud = src["guarded"]
 
         items: list[dict[str, Any]] = []
         pending = 0
@@ -352,8 +363,10 @@ class MediaExperienceDomainService:
             "count": count,
             "seed": eff_seed,
             "items": items,
-            "pending": pending,
-            "reason": "网盘防风控模式已跳过后台抽帧" if (is_cloud and pending > 0) else "",
+            # Local extraction above is synchronous. A skipped frame is not a live
+            # job, and advertising one would keep an open detail page polling forever.
+            "pending": 0,
+            "reason": "网盘片源没有自动截帧，已有画面仍可查看。" if (is_cloud and pending > 0) else "",
         }
 
     def snap_highlight(
@@ -367,7 +380,7 @@ class MediaExperienceDomainService:
     ) -> dict[str, Any]:
         from server.media.live_portrait import generate_live_highlight_clip, resolve_local_item_video
 
-        src = self._pick_source_for_item(canonical_key, source_id=source_id)
+        src = self._pick_source_for_item(canonical_key, source_id=source_id, user_id=user_id)
         if not src:
             return {"ok": False, "reason": "未找到可用片源"}
         fid = int(src["id"])
@@ -375,7 +388,11 @@ class MediaExperienceDomainService:
         t_clamped = max(0.0, min(float(t_sec), max(0.0, dur - 0.5))) if dur > 0 else max(0.0, float(t_sec))
         ms = int(round(t_clamped * 1000))
         dst = self.picks_dir / str(fid) / f"{ms}.jpg"
+        if src["is_strm"] or src["provider"] not in ("local", "legacy_amane"):
+            return {"ok": False, "reason": "此链接不支持直接截帧。可以从本地文件截取画面。"}
         extracted = self._extract_frame(self._resolve_local(src["file_path"]), ms, dst, width=1280)
+        if source_id and (not extracted or not dst.is_file()):
+            return {"ok": False, "reason": "当前版本暂时无法截帧，请检查片源后重试。"}
         luma = 120.0
         strong = 0
         if extracted and dst.is_file():
@@ -384,7 +401,7 @@ class MediaExperienceDomainService:
             strong = 1 if (25.0 <= luma <= 240.0 and dst.stat().st_size >= 40000) else 0
         live_clip_url = ""
         resolved_local = resolve_local_item_video(self.db, int(src["cid"]), source_id=fid)
-        if resolved_local:
+        if resolved_local and resolved_local[0] == fid:
             _sid, local_path, _ldur = resolved_local
             lc_res = generate_live_highlight_clip(
                 local_path,
@@ -522,8 +539,8 @@ class MediaExperienceDomainService:
             items.append(entry)
         return {"items": items, "total": total}
 
-    def get_preview_meta(self, canonical_key: str, *, source_id: int = 0) -> dict[str, Any]:
-        src = self._pick_source_for_item(canonical_key, source_id=source_id)
+    def get_preview_meta(self, canonical_key: str, *, source_id: int = 0, user_id: int = 1) -> dict[str, Any]:
+        src = self._pick_source_for_item(canonical_key, source_id=source_id, user_id=user_id)
         if not src:
             return {"ok": False, "pending": False, "file_id": 0, "reason": "无可用片源"}
         fid = int(src["id"])
@@ -537,35 +554,64 @@ class MediaExperienceDomainService:
                     return {"ok": True, **cached}
             except Exception:
                 pass
-        if bool(src.get("is_strm")) or is_library_cloud_mount(self.db, str(src.get("library_key") or "")):
+        if src["guarded"]:
             return {"ok": False, "pending": False, "file_id": fid, "reason": "网盘防风控模式不自动生成进度条雪碧图"}
-        local_src = self._resolve_local(src["file_path"])
-        dur = float(src.get("duration_sec") or src.get("runtime_sec") or 0)
-        if not local_src.is_file() or dur <= 0:
-            return {"ok": False, "pending": False, "file_id": fid, "reason": "本地视频不可读或时长未知"}
-        self._kick_preview_sprite(fid, local_src, dur)
+        from server.media.live_portrait import resolve_local_item_video
+        selected = resolve_local_item_video(self.db, src["cid"], source_id=fid)
+        if not selected or selected[0] != fid:
+            return {"ok": False, "pending": False, "file_id": fid, "reason": "这版影片暂时无法生成本地预览"}
+        if not self._kick_preview_sprite(fid, selected[1], float(src.get("duration_sec") or 0)):
+            return {"ok": False, "pending": False, "file_id": fid, "reason": "这版影片的预览暂不可用，可稍后再试。"}
         return {"ok": False, "pending": True, "file_id": fid, "reason": "预览图生成中"}
 
-    def _kick_preview_sprite(self, fid: int, src_path: Path, dur_sec: float) -> None:
+    def _kick_preview_sprite(self, fid: int, src_path: Path, dur_sec: float) -> bool:
         with self._sprite_lock:
             if fid in self._sprite_inflight:
-                return
+                return True
+            if len(self._sprite_inflight) >= 16 or time.monotonic() < self._sprite_failure.get(fid, 0):
+                return False
             self._sprite_inflight.add(fid)
 
         def _worker() -> None:
+            completed = False
             try:
-                self._build_preview_sprite(fid, src_path, dur_sec)
+                measured = dur_sec
+                if measured <= 0:
+                    # NFO runtime describes the work, not necessarily this cut. Probe only
+                    # the selected local file, outside the request and outside SQL locks.
+                    from server.media.fingerprint import probe_video_meta
+                    before = src_path.stat()
+                    meta = probe_video_meta(src_path)
+                    after = src_path.stat()
+                    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                        return
+                    measured = int(meta.get("duration_sec", 0))
+                    if measured > 0:
+                        with self.db.catalog_db() as conn:
+                            conn.execute(
+                                "UPDATE catalog_sources SET duration_sec=?,video_width=?,video_height=? "
+                                "WHERE id=? AND duration_sec=0 AND is_strm=0 AND is_online=1 AND file_size=?",
+                                (measured, int(meta.get("width", 0)), int(meta.get("height", 0)), fid, after.st_size),
+                            )
+                completed = self._build_preview_sprite(fid, src_path, measured)
             except Exception:
                 pass
             finally:
                 with self._sprite_lock:
                     self._sprite_inflight.discard(fid)
+                    self._sprite_failure.pop(fid, None)
+                    if not completed:
+                        if len(self._sprite_failure) >= 256:
+                            self._sprite_failure.pop(next(iter(self._sprite_failure)))
+                        self._sprite_failure[fid] = time.monotonic() + 90
 
         try:
             self._sprite_pool.submit(_worker)
-        except Exception:
+            return True
+        except RuntimeError:
             with self._sprite_lock:
                 self._sprite_inflight.discard(fid)
+            return False
 
     def _build_preview_sprite(self, fid: int, src_path: Path, dur_sec: float) -> bool:
         if not shutil.which("ffmpeg") or not src_path.is_file() or dur_sec <= 5:
@@ -704,8 +750,8 @@ class MediaExperienceDomainService:
         ex = self.get_temp_cover_path(canonical_key, user_id=user_id)
         if ex:
             return ex
-        src = self._pick_source_for_item(canonical_key)
-        if not src or bool(src.get("is_strm")) or is_library_cloud_mount(self.db, str(src.get("library_key") or "")):
+        src = self._pick_source_for_item(canonical_key, user_id=user_id)
+        if not src or src["guarded"]:
             return None
         fid = int(src["id"])
         dur = float(src.get("duration_sec") or src.get("runtime_sec") or 60)

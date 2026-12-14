@@ -54,11 +54,40 @@ import {
   saveSubtitleChoice,
   snapHighlightFrame,
 } from '@/api/client';
+import { fetchLocalCopies, type CopySource } from '@/api/localCopies';
 import { useApp } from '@/state/appStore';
 import { GlassCapsule, GlassIconButton } from '@/components/ui/GlassKit';
 import type { MediaChapter } from '@/types/amane';
 
 const RATES = [0.75, 1, 1.25, 1.5, 2];
+const UNSTABLE_BUFFER_DELAY_MS = 8000;
+
+function getSourceKindLabel(kind?: CopySource['kind']): string {
+  switch (kind) {
+    case 'link':
+      return '网盘链接';
+    case 'mounted':
+      return '挂载';
+    case 'local':
+      return '本地';
+    case 'provider':
+      return '外部库';
+    default:
+      return '';
+  }
+}
+
+function formatVersionLabel(
+  source: { version_tags?: string[] },
+  idx: number,
+  copy?: CopySource,
+): string {
+  const parts = [`版本 ${idx + 1}`];
+  const kindLabel = getSourceKindLabel(copy?.kind);
+  if (kindLabel) parts.push(kindLabel);
+  if (source.version_tags?.length) parts.push(source.version_tags.join('/'));
+  return parts.join(' · ');
+}
 
 interface PlaybackSessionState {
   sourceToken: string;
@@ -115,7 +144,8 @@ export const PlayerPage: React.FC = () => {
   const metaId = Number(id || 0);
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { pushToast, prefs, updatePrefs, setMiniPlayer, mpvInfo } = useApp();
+  const { pushToast, prefs, updatePrefs, setMiniPlayer, mpvInfo, authUser } = useApp();
+  const copyScope = [authUser?.local_scope ?? authUser?.id, authUser?.role];
   const { data: expCap } = useExperienceCapabilities(metaId);
 
   const startSec = Number(searchParams.get('t') || 0);
@@ -200,17 +230,16 @@ export const PlayerPage: React.FC = () => {
     enabled: metaId > 0 && !fileKey,
   });
 
-  const { data: previewMeta } = useQuery({
-    queryKey: ['preview-meta', metaId],
-    queryFn: () => fetchPreviewMeta(metaId),
-    enabled: metaId > 0,
-    refetchInterval: (q) => (q.state.data?.pending ? 4000 : false),
-  });
-
   const { data: annotations = [], refetch: refetchAnns } = useQuery({
     queryKey: ['annotations', metaId],
     queryFn: () => fetchAnnotations(metaId, fileKey),
     enabled: metaId > 0,
+  });
+
+  const { data: localCopies } = useQuery({
+    queryKey: ['local-copies', 'player', metaId, ...copyScope],
+    queryFn: () => fetchLocalCopies(metaId),
+    enabled: metaId > 0 && !transport.isDemoMode(),
   });
 
   const chapters = chaptersData?.chapters ?? [];
@@ -227,17 +256,71 @@ export const PlayerPage: React.FC = () => {
     duration_sec?: number;
     is_strm?: boolean | number;
   }> | undefined) ?? detail?.sources ?? [];
+  const copySourceById = useMemo(() => {
+    const map = new Map<number, CopySource>();
+    if (!localCopies || (localCopies.item_id && localCopies.item_id !== metaId)) return map;
+    for (const src of localCopies.sources ?? []) {
+      if (typeof src.source_id === 'number' && Number.isFinite(src.source_id) && src.source_id > 0) {
+        map.set(src.source_id, src);
+      }
+    }
+    return map;
+  }, [localCopies, metaId]);
   const effectiveKey = activeKeyOverride || fileKey || savedStreamKey;
   const matchedSource = effectiveKey ? v1Sources.find((s) => matchesSourceKey(s, effectiveKey)) : undefined;
   const primarySource = matchedSource ?? v1Sources[0];
+  const primarySourceId = typeof primarySource?.id === 'number' && Number.isFinite(primarySource.id) && primarySource.id > 0
+    ? primarySource.id
+    : 0;
+  const { data: previewMeta } = useQuery({
+    queryKey: ['preview-meta', metaId, primarySourceId, ...copyScope],
+    queryFn: () => fetchPreviewMeta(metaId, primarySourceId),
+    enabled: metaId > 0 && primarySourceId > 0,
+    refetchInterval: (q) => (q.state.data?.pending ? 4000 : false),
+  });
+
   const primarySourceFileKey = getSourceFileKey(primarySource);
+  const primaryCopySource = primarySourceId > 0 ? copySourceById.get(primarySourceId) : undefined;
+  const isCloudSource =
+    primaryCopySource?.kind === 'link' ||
+    primaryCopySource?.kind === 'mounted' ||
+    primaryCopySource?.kind === 'provider';
+  const isUnstableEligibleSource =
+    !useNativeMpv && (primaryCopySource?.kind === 'link' || primaryCopySource?.kind === 'mounted');
   const alternativeVersions = v1Sources
-    .map((s, idx) => ({
-      key: getSourceFileKey(s),
-      label: `版本 ${idx + 1}${s.version_tags?.length ? ` · ${s.version_tags.join('/')}` : ''}`,
-      isOnline: s.is_online == null || Boolean(s.is_online),
-    }))
-    .filter((opt) => Boolean(opt.key) && opt.key !== primarySourceFileKey && opt.isOnline);
+    .map((s, idx) => {
+      const copy = typeof s.id === 'number' ? copySourceById.get(s.id) : undefined;
+      const isAvailable = (s.is_online == null || Boolean(s.is_online)) && (copy ? Boolean(copy.available) : true);
+      return {
+        key: getSourceFileKey(s),
+        label: formatVersionLabel(s, idx, copy),
+        isAvailable,
+      };
+    })
+    .filter((opt) => Boolean(opt.key) && opt.key !== primarySourceFileKey && opt.isAvailable);
+  const sameCutLocalTargets = useMemo(() => {
+    if (useNativeMpv || !isCloudSource || !primarySourceId || !Array.isArray(primaryCopySource?.same_cut_ids)) {
+      return [] as Array<{ id: number; key: string; index: number }>;
+    }
+    const seen = new Set<number>();
+    const targets: Array<{ id: number; key: string; index: number }> = [];
+    for (const cutId of primaryCopySource.same_cut_ids) {
+      if (typeof cutId !== 'number' || !Number.isFinite(cutId) || cutId <= 0 || cutId === primarySourceId || seen.has(cutId)) {
+        continue;
+      }
+      seen.add(cutId);
+      const copy = copySourceById.get(cutId);
+      if (!copy || copy.kind !== 'local' || !copy.available) continue;
+      const sourceIndex = v1Sources.findIndex((s) => s.id === cutId);
+      if (sourceIndex < 0) continue;
+      const source = v1Sources[sourceIndex];
+      if (source.is_online != null && !Boolean(source.is_online)) continue;
+      const key = getSourceFileKey(source);
+      if (!key || key === primarySourceFileKey) continue;
+      targets.push({ id: cutId, key, index: sourceIndex });
+    }
+    return targets;
+  }, [useNativeMpv, isCloudSource, primarySourceId, primaryCopySource, copySourceById, v1Sources, primarySourceFileKey]);
   const requestedSourceMissing =
     Boolean(fileKey) && !activeKeyOverride && !detailLoading && (!canonicalKey || !v1Loading) && !matchedSource;
   const canApplyStartSec = validStartSec > 0 && !activeKeyOverride && (!fileKey || Boolean(matchedSource));
@@ -283,11 +366,84 @@ export const PlayerPage: React.FC = () => {
   totalSecRef.current = { token: activeSourceToken, seconds: totalSec };
   const useNativeMpvRef = useRef(useNativeMpv);
   useNativeMpvRef.current = useNativeMpv;
+  const isUnstableEligibleSourceRef = useRef(isUnstableEligibleSource);
+  isUnstableEligibleSourceRef.current = isUnstableEligibleSource;
   const initialSeekConsumedRef = useRef(false);
   const missingKeyNotifiedRef = useRef('');
   const lastKeepaliveSigRef = useRef('');
   const retryPosition = useRef<{ token: string; time: number } | null>(null);
+  const pendingHandoffSeekRef = useRef<{ metaId: number; targetFileKey: string; time: number } | null>(null);
+  const confirmedPlayedRef = useRef<{ token: string; pos: number } | null>(null);
+  const [confirmedPlayed, setConfirmedPlayed] = useState<{ token: string; pos: number } | null>(null);
+  const stallTimerRef = useRef<number | null>(null);
+  const waitingAtPosRef = useRef<number | null>(null);
+  const [bufferingUnstable, setBufferingUnstable] = useState(false);
+  const [unstableOptionsOpen, setUnstableOptionsOpen] = useState(false);
   const unmountedRef = useRef(false);
+
+  const clearUnstableBuffer = () => {
+    if (stallTimerRef.current !== null) {
+      window.clearTimeout(stallTimerRef.current);
+      stallTimerRef.current = null;
+    }
+    waitingAtPosRef.current = null;
+    setBufferingUnstable(false);
+    setUnstableOptionsOpen(false);
+  };
+
+  const clearConfirmedPosition = () => {
+    confirmedPlayedRef.current = null;
+    setConfirmedPlayed(null);
+  };
+
+  const recordConfirmedPosition = (token: string, pos: number) => {
+    if (!token || token !== activeSourceTokenRef.current) return;
+    if (!Number.isFinite(pos) || pos < 1) {
+      if (confirmedPlayedRef.current?.token === token) {
+        clearConfirmedPosition();
+      }
+      return;
+    }
+    confirmedPlayedRef.current = { token, pos };
+    setConfirmedPlayed((prev) =>
+      prev && prev.token === token && Math.floor(prev.pos) === Math.floor(pos)
+        ? prev
+        : { token, pos },
+    );
+  };
+
+  const armUnstableBufferTimer = (v: HTMLVideoElement) => {
+    if (useNativeMpvRef.current || !isUnstableEligibleSourceRef.current) return;
+    if (v.paused || v.ended || v.error) return;
+    const expectedToken = activeSourceTokenRef.current;
+    const session = playbackSessionRef.current;
+    if (!expectedToken || session.sourceToken !== expectedToken || !session.hasPlayed || session.ended) return;
+    if (stallTimerRef.current !== null) return;
+    waitingAtPosRef.current = Number.isFinite(v.currentTime) ? v.currentTime : null;
+    stallTimerRef.current = window.setTimeout(() => {
+      stallTimerRef.current = null;
+      if (unmountedRef.current || useNativeMpvRef.current || !isUnstableEligibleSourceRef.current) return;
+      if (activeSourceTokenRef.current !== expectedToken) return;
+      const curVideo = videoRef.current;
+      if (!curVideo || curVideo !== v || curVideo.paused || curVideo.ended || curVideo.error) return;
+      const curSession = playbackSessionRef.current;
+      if (curSession.sourceToken !== expectedToken || !curSession.hasPlayed || curSession.ended) return;
+      setBuffering(true);
+      setBufferingUnstable(true);
+    }, UNSTABLE_BUFFER_DELAY_MS);
+  };
+
+  const validResumeSec =
+    !useNativeMpv &&
+    activeSourceToken &&
+    confirmedPlayed &&
+    confirmedPlayed.token === activeSourceToken &&
+    Number.isFinite(confirmedPlayed.pos) &&
+    confirmedPlayed.pos >= 1
+      ? confirmedPlayed.pos
+      : 0;
+  const hasSameCutResume = sameCutLocalTargets.length > 0 && validResumeSec >= 1;
+  const hasOtherVersionOptions = hasSameCutResume || alternativeVersions.length > 0;
 
   const isCurrentVideoEvent = (v: HTMLVideoElement): boolean =>
     Boolean(
@@ -306,6 +462,7 @@ export const PlayerPage: React.FC = () => {
     if (activeSourceToken && last.sourceToken === activeSourceToken && last.position > 0) {
       retryPosition.current = { token: activeSourceToken, time: last.position };
     }
+    clearUnstableBuffer();
     setPlayError('');
     setBuffering(true);
     v.load();
@@ -329,7 +486,10 @@ export const PlayerPage: React.FC = () => {
         session.metadataReady &&
         session.streamUrl &&
         v.getAttribute('src') === session.streamUrl &&
-        v.readyState >= 1 &&
+        // During a seek currentTime is the requested time even when that frame
+        // never arrives. Persist the last rendered position until data is ready.
+        !v.seeking &&
+        v.readyState >= 2 &&
         Number.isFinite(v.currentTime)
       ) {
         pos = v.currentTime;
@@ -362,7 +522,7 @@ export const PlayerPage: React.FC = () => {
     });
   };
 
-  const handleSwitchSource = (nextKey: string) => {
+  const switchToSource = (nextKey: string, options?: { resumeAtSec?: number; hudText?: string }) => {
     if (!nextKey || nextKey === primarySourceFileKey) return;
     const prevSession = playbackSessionRef.current;
     flushPlaybackSession(prevSession, true);
@@ -370,6 +530,13 @@ export const PlayerPage: React.FC = () => {
     playbackSessionRef.current = createEmptyPlaybackSession('', metaId, '', '');
     initialSeekConsumedRef.current = true;
     retryPosition.current = null;
+    const resumeAtSec = options?.resumeAtSec;
+    pendingHandoffSeekRef.current =
+      typeof resumeAtSec === 'number' && Number.isFinite(resumeAtSec) && resumeAtSec >= 1
+        ? { metaId, targetFileKey: nextKey, time: resumeAtSec }
+        : null;
+    clearUnstableBuffer();
+    clearConfirmedPosition();
     videoRef.current?.pause();
     setCurrentTime(0);
     setDuration(0);
@@ -383,7 +550,24 @@ export const PlayerPage: React.FC = () => {
     updated.delete('t');
     navigate({ search: updated.toString() }, { replace: true });
     void saveStreamChoice(metaId, nextKey);
-    flashHud('已切换片源版本');
+    flashHud(options?.hudText || '已切换片源版本');
+  };
+
+  const handleSwitchSource = (nextKey: string) => {
+    switchToSource(nextKey);
+  };
+
+  const handleResumeSameCutLocal = (targetKey: string) => {
+    if (useNativeMpv || !targetKey || targetKey === primarySourceFileKey) return;
+    const snapshot = confirmedPlayedRef.current;
+    if (!snapshot || !activeSourceToken || snapshot.token !== activeSourceToken) return;
+    const resumeSec = Number.isFinite(snapshot.pos) ? snapshot.pos : 0;
+    if (resumeSec < 1) return;
+    if (!sameCutLocalTargets.some((t) => t.key === targetKey)) return;
+    switchToSource(targetKey, {
+      resumeAtSec: resumeSec,
+      hudText: `已切至本地同版 · 从 ${formatTime(resumeSec)} 接着看`,
+    });
   };
 
   const routeKey = `${metaId}|${fileKey}|${validStartSec}`;
@@ -391,12 +575,20 @@ export const PlayerPage: React.FC = () => {
   useEffect(() => {
     if (prevRouteKeyRef.current === routeKey) return;
     prevRouteKeyRef.current = routeKey;
+    if (
+      pendingHandoffSeekRef.current &&
+      (pendingHandoffSeekRef.current.metaId !== metaId ||
+        pendingHandoffSeekRef.current.targetFileKey !== fileKey)
+    ) {
+      pendingHandoffSeekRef.current = null;
+    }
+    clearUnstableBuffer();
     setActiveKeyOverride('');
     initialSeekConsumedRef.current = false;
     missingKeyNotifiedRef.current = '';
     setCurrentTime(fileKey ? 0 : validStartSec);
     setDuration(0);
-  }, [routeKey, fileKey, validStartSec]);
+  }, [routeKey, metaId, fileKey, validStartSec]);
 
   useEffect(() => {
     if (!requestedSourceMissing) return;
@@ -415,6 +607,8 @@ export const PlayerPage: React.FC = () => {
       prev.flushed = true;
     }
     lastKeepaliveSigRef.current = '';
+    clearUnstableBuffer();
+    clearConfirmedPosition();
     setPlayError('');
     playbackSessionRef.current = createEmptyPlaybackSession(
       activeSourceToken,
@@ -428,9 +622,20 @@ export const PlayerPage: React.FC = () => {
   }, [activeSourceToken, metaId, primarySourceFileKey, streamUrl, absPlayUrl, useNativeMpv]);
 
   useEffect(() => {
+    if (!isUnstableEligibleSource) {
+      clearUnstableBuffer();
+    }
+  }, [isUnstableEligibleSource]);
+
+  useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      pendingHandoffSeekRef.current = null;
+      if (stallTimerRef.current !== null) {
+        window.clearTimeout(stallTimerRef.current);
+        stallTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -679,7 +884,9 @@ export const PlayerPage: React.FC = () => {
 
   const handleSnap = async () => {
     try {
-      await snapHighlightFrame(metaId, currentTime * 1000);
+      if (!primarySourceId) return pushToast('等待片源准备好后再试', 'info');
+      if (primaryCopySource?.kind === 'link') return pushToast('当前链接不支持截帧，可从本地文件截取', 'info');
+      await snapHighlightFrame(metaId, currentTime * 1000, primarySourceId);
       pushToast(`已截帧 ${formatTime(currentTime)} 并收藏到亮点墙`, 'accent');
     } catch {
       pushToast('截帧失败，请稍后重试', 'danger');
@@ -775,6 +982,47 @@ export const PlayerPage: React.FC = () => {
       backgroundRepeat: 'no-repeat',
     };
   }
+
+  const renderVersionRecoveryOptions = () => {
+    if (!hasOtherVersionOptions) return null;
+    return (
+      <div className="space-y-2 pt-1">
+        {hasSameCutResume ? (
+          <div className="flex flex-wrap items-center justify-center gap-1.5">
+            {sameCutLocalTargets.map((target) => (
+              <GlassCapsule
+                key={`same-cut-${target.key}`}
+                size="sm"
+                active
+                onClick={() => handleResumeSameCutLocal(target.key)}
+              >
+                <HardDrive className="w-3 h-3" />
+                {sameCutLocalTargets.length > 1
+                  ? `从 ${formatTime(validResumeSec)} 接着看本地同版（版本 ${target.index + 1}）`
+                  : `从 ${formatTime(validResumeSec)} 接着看本地同版`}
+              </GlassCapsule>
+            ))}
+          </div>
+        ) : null}
+        {alternativeVersions.length > 0 ? (
+          <div className="space-y-1.5">
+            <div className="text-[11px] text-[var(--text-dim)]">手动切换其他版本（从头播放）</div>
+            <div className="flex flex-wrap items-center justify-center gap-1.5 max-h-28 overflow-y-auto">
+              {alternativeVersions.map((opt) => (
+                <GlassCapsule
+                  key={opt.key}
+                  size="sm"
+                  onClick={() => handleSwitchSource(opt.key)}
+                >
+                  {opt.label}
+                </GlassCapsule>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
 
   return (
     <div
@@ -921,6 +1169,7 @@ export const PlayerPage: React.FC = () => {
                 autoPlay
                 onLoadStart={(e) => {
                   if (!isCurrentVideoEvent(e.currentTarget)) return;
+                  clearUnstableBuffer();
                   setBuffering(true);
                   setPlayError('');
                   if (activeSourceToken) {
@@ -945,17 +1194,28 @@ export const PlayerPage: React.FC = () => {
                   }
                 }}
                 onWaiting={(e) => {
-                  if (!isCurrentVideoEvent(e.currentTarget)) return;
+                  const v = e.currentTarget;
+                  if (!isCurrentVideoEvent(v)) return;
                   setBuffering(true);
+                  armUnstableBufferTimer(v);
+                }}
+                onStalled={(e) => {
+                  const v = e.currentTarget;
+                  if (!isCurrentVideoEvent(v)) return;
+                  if (v.readyState < 3 && !v.paused && !v.ended && !v.error) {
+                    armUnstableBufferTimer(v);
+                  }
                 }}
                 onCanPlay={(e) => {
                   if (!isCurrentVideoEvent(e.currentTarget)) return;
+                  clearUnstableBuffer();
                   setBuffering(false);
                   setPlayError('');
                 }}
                 onPlaying={(e) => {
                   const v = e.currentTarget;
                   if (!isCurrentVideoEvent(v)) return;
+                  clearUnstableBuffer();
                   setBuffering(false);
                   setPlayError('');
                   setPlaying(true);
@@ -971,6 +1231,14 @@ export const PlayerPage: React.FC = () => {
                 onError={(e) => {
                   const v = e.currentTarget;
                   if (!isCurrentVideoEvent(v)) return;
+                  clearUnstableBuffer();
+                  if (
+                    pendingHandoffSeekRef.current &&
+                    pendingHandoffSeekRef.current.metaId === metaId &&
+                    pendingHandoffSeekRef.current.targetFileKey === primarySourceFileKey
+                  ) {
+                    pendingHandoffSeekRef.current = null;
+                  }
                   v.pause();
                   if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
                   setChromeVisible(true);
@@ -1011,7 +1279,26 @@ export const PlayerPage: React.FC = () => {
                     session.ended = false;
                     session.paused = v.paused;
                   }
-                  if (retryPosition.current && retryPosition.current.token === activeSourceToken) {
+                  const handoff = pendingHandoffSeekRef.current;
+                  if (
+                    handoff &&
+                    handoff.metaId === metaId &&
+                    handoff.targetFileKey === primarySourceFileKey &&
+                    handoff.time > 0
+                  ) {
+                    pendingHandoffSeekRef.current = null;
+                    retryPosition.current = null;
+                    const maxSeek =
+                      Number.isFinite(v.duration) && v.duration > 0
+                        ? Math.max(0, v.duration - 1)
+                        : handoff.time;
+                    const targetTime = Math.min(handoff.time, maxSeek);
+                    if (targetTime > 0) {
+                      v.currentTime = targetTime;
+                      setCurrentTime(v.currentTime);
+                    }
+                    initialSeekConsumedRef.current = true;
+                  } else if (retryPosition.current && retryPosition.current.token === activeSourceToken) {
                     v.currentTime = retryPosition.current.time;
                     setCurrentTime(v.currentTime);
                     retryPosition.current = null;
@@ -1025,13 +1312,14 @@ export const PlayerPage: React.FC = () => {
                   if (!isCurrentVideoEvent(v)) return;
                   const session = playbackSessionRef.current;
                   if (session.sourceToken !== activeSourceToken || !session.metadataReady || v.error) return;
-                  if (!Number.isFinite(v.currentTime)) return;
+                  if (v.seeking || v.readyState < 2 || !Number.isFinite(v.currentTime)) return;
                   if (!session.hasPlayed) {
                     session.playingStartedAtPos = v.currentTime;
                     session.playingStartedAtMs = v.paused ? null : Date.now();
                   } else {
                     session.position = v.currentTime;
                     session.ended = v.ended;
+                    if (!v.ended) recordConfirmedPosition(activeSourceToken, v.currentTime);
                   }
                 }}
                 onTimeUpdate={(e) => {
@@ -1042,6 +1330,16 @@ export const PlayerPage: React.FC = () => {
                   if (session.sourceToken !== activeSourceToken || !session.metadataReady || v.error) return;
                   const t = v.currentTime;
                   if (!Number.isFinite(t)) return;
+                  if (
+                    !v.paused &&
+                    !v.seeking &&
+                    v.readyState >= 2 &&
+                    (stallTimerRef.current !== null || bufferingUnstable) &&
+                    (waitingAtPosRef.current === null || Math.abs(t - waitingAtPosRef.current) >= 0.25)
+                  ) {
+                    clearUnstableBuffer();
+                    setBuffering(false);
+                  }
                   if (Number.isFinite(v.duration) && v.duration > 0) session.duration = v.duration;
                   session.paused = v.paused;
                   if (!session.hasPlayed) {
@@ -1057,11 +1355,13 @@ export const PlayerPage: React.FC = () => {
                         initialSeekConsumedRef.current = true;
                         session.position = t;
                         session.ended = v.ended;
+                        if (!v.ended) recordConfirmedPosition(activeSourceToken, t);
                       }
                     }
-                  } else if (!v.seeking) {
+                  } else if (!v.seeking && v.readyState >= 2) {
                     session.position = t;
                     session.ended = v.ended;
+                    if (!v.ended) recordConfirmedPosition(activeSourceToken, t);
                   }
                 }}
                 onPlay={(e) => {
@@ -1071,19 +1371,23 @@ export const PlayerPage: React.FC = () => {
                 onPause={(e) => {
                   const v = e.currentTarget;
                   if (!isCurrentVideoEvent(v)) return;
+                  clearUnstableBuffer();
                   setPlaying(false);
                   const session = playbackSessionRef.current;
                   if (session.sourceToken === activeSourceToken && session.metadataReady) {
                     session.paused = true;
-                    if (session.hasPlayed && !v.error && Number.isFinite(v.currentTime)) {
+                    if (session.hasPlayed && !v.error && !v.seeking && v.readyState >= 2 && Number.isFinite(v.currentTime)) {
                       session.position = v.currentTime;
                       session.ended = v.ended;
+                      if (!v.ended && v.currentTime >= 1) recordConfirmedPosition(activeSourceToken, v.currentTime);
                     }
                   }
                 }}
                 onEnded={(e) => {
                   const v = e.currentTarget;
                   if (!isCurrentVideoEvent(v)) return;
+                  clearUnstableBuffer();
+                  clearConfirmedPosition();
                   setPlaying(false);
                   const session = playbackSessionRef.current;
                   if (session.sourceToken === activeSourceToken && session.metadataReady && session.hasPlayed) {
@@ -1111,11 +1415,51 @@ export const PlayerPage: React.FC = () => {
               ) : null}
               </video>
               {buffering && !playError ? (
-                <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
-                  <div className="px-4 py-2.5 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-xs text-white/90 inline-flex items-center gap-2.5 shadow-xl">
-                    <span className="w-3.5 h-3.5 rounded-full border-2 border-[var(--accent)] border-t-transparent animate-spin" />
-                    正在缓冲影片…
+                <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 px-4">
+                  <div
+                    className={[
+                      'px-4 py-2.5 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-xs text-white/90 inline-flex items-center gap-2.5 shadow-xl',
+                      bufferingUnstable ? 'pointer-events-auto' : '',
+                    ].join(' ')}
+                    onClick={bufferingUnstable ? (e) => e.stopPropagation() : undefined}
+                  >
+                    <span className="w-3.5 h-3.5 rounded-full border-2 border-[var(--accent)] border-t-transparent animate-spin shrink-0" />
+                    {bufferingUnstable ? (
+                      <span className="inline-flex flex-wrap items-center gap-1.5">
+                        <span>播放不稳定</span>
+                        <span className="text-white/40">·</span>
+                        <button
+                          type="button"
+                          onClick={handleRetryPlay}
+                          className="text-[var(--ink)] hover:underline font-medium cursor-pointer"
+                        >
+                          重试
+                        </button>
+                        {hasOtherVersionOptions ? (
+                          <>
+                            <span className="text-white/40">/</span>
+                            <button
+                              type="button"
+                              onClick={() => setUnstableOptionsOpen((open) => !open)}
+                              className="text-[var(--ink)] hover:underline font-medium cursor-pointer"
+                            >
+                              查看其他版本
+                            </button>
+                          </>
+                        ) : null}
+                      </span>
+                    ) : (
+                      '正在缓冲影片…'
+                    )}
                   </div>
+                  {bufferingUnstable && unstableOptionsOpen && hasOtherVersionOptions ? (
+                    <div
+                      className="pointer-events-auto glass-bar edge-light rounded-2xl p-3.5 max-w-md text-center shadow-2xl"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {renderVersionRecoveryOptions()}
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
               {playError ? (
@@ -1125,22 +1469,7 @@ export const PlayerPage: React.FC = () => {
                 >
                   <div className="glass-bar edge-light rounded-3xl p-5 max-w-md text-center space-y-3">
                     <div className="text-sm font-semibold text-white">{playError}</div>
-                    {alternativeVersions.length > 0 ? (
-                      <div className="space-y-1.5 pt-1">
-                        <div className="text-[11px] text-[var(--text-dim)]">手动切换其他版本（从头播放）</div>
-                        <div className="flex flex-wrap items-center justify-center gap-1.5 max-h-28 overflow-y-auto">
-                          {alternativeVersions.map((opt) => (
-                            <GlassCapsule
-                              key={opt.key}
-                              size="sm"
-                              onClick={() => handleSwitchSource(opt.key)}
-                            >
-                              {opt.label}
-                            </GlassCapsule>
-                          ))}
-                        </div>
-                      </div>
-                    ) : null}
+                    {renderVersionRecoveryOptions()}
                     <div className="flex flex-wrap items-center justify-center gap-2">
                       <GlassCapsule size="sm" onClick={handleRetryPlay}>
                         <RotateCcw className="w-3 h-3" /> 重试
@@ -1320,7 +1649,7 @@ export const PlayerPage: React.FC = () => {
                 >
                   {v1Sources.map((s, idx) => (
                     <option key={s.id ?? idx} value={s.id ? `f${s.id}` : ''} className="bg-[#141219] text-white">
-                      版本 {idx + 1}{s.version_tags?.length ? ` · ${s.version_tags.join('/')}` : ''}
+                      {formatVersionLabel(s, idx, typeof s.id === 'number' ? copySourceById.get(s.id) : undefined)}
                     </option>
                   ))}
                 </select>

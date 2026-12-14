@@ -1381,7 +1381,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             t_sec = float(body["ms"]) / 1000.0
         else:
             t_sec = 0.0
-        return ctx.media_exp.snap_highlight(ck, t_sec=t_sec, user_id=principal.user_id)
+        source_id = body.get("source_id", 0)
+        if type(source_id) is not int or source_id < 0:
+            raise HTTPException(400, "请重新选择片源")
+        if source_id:
+            assert_source_allowed(ctx, principal, source_id)
+        return ctx.media_exp.snap_highlight(ck, t_sec=t_sec, source_id=source_id, user_id=principal.user_id)
 
     @router.put("/highlights/{item_id}/snap/{ms}")
     async def compat_hl_snap_put(item_id: int, ms: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1418,9 +1423,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
     @router.get("/preview/{item_id}")
-    def compat_prev_meta(item_id: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_prev_meta(item_id: int, source_id: int = Query(0, ge=0), _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        return ctx.media_exp.get_preview_meta(ck)
+        return ctx.media_exp.get_preview_meta(ck, source_id=source_id, user_id=_user.user_id)
 
     # --- Comments & Annotations ---
 

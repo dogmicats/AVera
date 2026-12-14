@@ -95,7 +95,9 @@ def application(dst: Path):
         "packages/design-tokens/assets/avera-icon-1024.png", "apps/web/index.html",
         "apps/web/dist/index.html", "apps/web/dist/app-icon.png", "apps/web/dist/assets/avera-app.js",
         "apps/web/dist/assets/avera-app.css", "server/domains/playback_history.py", "server/ai/radar_sources.py",
-        "server/providers/strm.py",
+        "server/providers/strm.py", "server/ingest/copy_files.py", "server/ingest/local_copies.py",
+        "server/ingest/source_clues.py", "server/api/v1/local_copies.py", "server/plugins/available/owned_http_export/plugin.py",
+        "server/plugins/available/owned_http_export/manifest.json",
     }
     assets.update(rel for rel in tracked if Path(rel).suffix in {".py", ".js", ".css", ".html", ".json", ".onnx"})
     for rel in sorted(assets):

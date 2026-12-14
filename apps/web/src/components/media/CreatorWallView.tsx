@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, ArrowUpRight, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
@@ -17,10 +17,12 @@ import {
   fetchCreatorsV1,
   fetchDedupCandidatesV1,
   fetchUnassignedItemsV1,
+  keepCreatorClue,
   resolveDedupCandidateV1,
   sniffCreatorResourcesV1,
   toggleCreatorSubscribeV1,
   unlinkCreatorWorkV1,
+  type CreatorSniffItem,
   type CreatorSniffResponse,
   type CreatorV1,
   type StudioCardV1,
@@ -47,7 +49,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
-  const { pushToast } = useApp();
+  const { pushToast, authUser } = useApp();
 
   const [sort, setSort] = useState<'count_desc' | 'name_asc' | 'recent'>(() => {
     try {
@@ -107,6 +109,30 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [busyKey, setBusyKey] = useState('');
   const [sniffModal, setSniffModal] = useState<{ creatorName: string; loading: boolean; data: CreatorSniffResponse | null; error: string } | null>(null);
+  const [clueStates, setClueStates] = useState<Record<string, string>>({});
+  const clueGenRef = useRef(0), clueBusyRef = useRef(new Set<string>());
+  useEffect(() => { clueGenRef.current += 1; clueBusyRef.current.clear(); setClueStates({}); }, [authUser, sniffModal?.creatorName, !sniffModal]);
+  useEffect(() => () => { clueGenRef.current += 1; clueBusyRef.current.clear(); }, []);
+  const isClueItem = (it: CreatorSniffItem) => /^(magnet:|ed2k:)/i.test(String(it.uri || '').trim()) && /^(|magnet|ed2k)$/i.test(String(it.protocol || it.kind || '').trim());
+  const clueLabels: Record<string, string> = { pending: '保存中…', wanted: '已想看', owned: '已入库', ignored: '已忽略', deferred: '已延后', shared: '已保留' };
+  const handleKeepClue = async (it: CreatorSniffItem) => {
+    const uri = String(it.uri || '').trim();
+    if (!isClueItem(it) || clueBusyRef.current.has(uri) || clueStates[uri]) return;
+    const gen = clueGenRef.current;
+    clueBusyRef.current.add(uri);
+    setClueStates((p) => ({ ...p, [uri]: 'pending' }));
+    try {
+      const res = await keepCreatorClue(it);
+      if (clueGenRef.current !== gen) return;
+      setClueStates((p) => ({ ...p, [uri]: res.state || 'wanted' }));
+      pushToast(res.message || '已保留线索', res.state === 'wanted' || res.state === 'shared' ? 'accent' : 'info');
+      for (const queryKey of [['v1-pool-items'], ['v1-pool-channels'], ['radar', 'feed']]) void qc.invalidateQueries({ queryKey });
+    } catch {
+      if (clueGenRef.current !== gen) return;
+      setClueStates((p) => { const n = { ...p }; delete n[uri]; return n; });
+      pushToast('保留线索失败，请稍后重试', 'danger');
+    } finally { if (clueGenRef.current === gen) clueBusyRef.current.delete(uri); }
+  };
 
   const { data: subResp, refetch: refetchSubs } = useQuery({
     queryKey: ['v1-creator-subscriptions'],
@@ -354,15 +380,18 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
                       ))}
                     </div>
                   </div>
-                  <GlassCapsule
-                    size="sm"
-                    onClick={async () => {
-                      const ok = await copyToClipboard(it.uri);
-                      pushToast(ok ? '已复制磁力/资源链接' : '复制失败，请手动复制', ok ? 'accent' : 'danger');
-                    }}
-                  >
-                    <Copy className="w-3 h-3" /> 复制
-                  </GlassCapsule>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {isClueItem(it) && <button type="button" disabled={Boolean(clueStates[String(it.uri || '').trim()])} title="仅保留线索到我的待审池，不触发下载" onClick={() => void handleKeepClue(it)} className="cursor-pointer whitespace-nowrap rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-1 text-[11px] font-medium text-[var(--ink)] hover:border-[var(--stroke-hi)] disabled:cursor-not-allowed disabled:opacity-60">{clueLabels[clueStates[String(it.uri || '').trim()]] || '想看'}</button>}
+                    <GlassCapsule
+                      size="sm"
+                      onClick={async () => {
+                        const ok = await copyToClipboard(it.uri);
+                        pushToast(ok ? '已复制磁力/资源链接' : '复制失败，请手动复制', ok ? 'accent' : 'danger');
+                      }}
+                    >
+                      <Copy className="w-3 h-3" /> 复制
+                    </GlassCapsule>
+                  </div>
                 </div>
               ))
             )}

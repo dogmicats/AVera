@@ -54,6 +54,7 @@ import {
 } from '@/api/averaV1';
 import { CategorySourceConfigPanel } from '@/components/admin/CategorySourceConfigPanel';
 import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
+import { OrganizerLocalCopiesPanel } from '@/components/LocalCopies';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
 import { EmptyGlassState, GlassCapsule, PrimaryCta, SectionHeader } from '@/components/ui/GlassKit';
@@ -761,6 +762,9 @@ const CleanupSections: React.FC<{ libs: AveraLibrary[] }> = ({ libs }) => {
           </div>
         ) : null}
       </AdvancedFold>
+
+      {/* 3b. 手动入库（仅管理员有可用本地目标或历史记录时折叠展示，复用同一队列） */}
+      <OrganizerLocalCopiesPanel />
 
       {/* 4. 剧照与缓存无损瘦身 */}
       <MediaSlimmerCard />

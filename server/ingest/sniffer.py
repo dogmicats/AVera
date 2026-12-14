@@ -538,6 +538,7 @@ class ResourceSnifferService:
         release_date: str = "",
         extra_urls: list[str] | None = None,
         timeout_sec: float = 10.0,
+        user_id: int = 1,
     ) -> dict[str, Any]:
         """Active on-demand Magnet/ED2K sniffer (JavDB + JavBus AJAX + Sukebei RSS) with proxy & unreleased guard."""
         ck = normalize_number(canonical_key) or canonical_key.strip().upper()
@@ -608,9 +609,9 @@ class ResourceSnifferService:
             ck,
             "\n".join(blobs),
             source_plugin="active_sniffer",
-            release_date=rel,
+            release_date=rel, user_id=user_id,
         )
-        all_items = self.list_resources(ck, limit=8)
+        all_items = self.list_resources(ck, limit=8, user_id=user_id)
         return {
             **saved_res,
             "links": all_items,
@@ -625,6 +626,7 @@ class ResourceSnifferService:
         *,
         source_plugin: str = "manual_or_userscript",
         release_date: str = "",
+        user_id: int = 1,
     ) -> dict[str, Any]:
         ck = normalize_number(canonical_key) or canonical_key
         # Skip unreleased films (anti-empty-request guard)
@@ -648,11 +650,12 @@ class ResourceSnifferService:
         with self.db.user_db() as uconn:
             for r in parsed:
                 uconn.execute(
-                    "INSERT INTO sniff_resources(canonical_key, protocol, title, uri, file_size, badges_json, quality_score, source_plugin, published_at, created_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(canonical_key, uri) DO UPDATE SET quality_score=excluded.quality_score, badges_json=excluded.badges_json, file_size=MAX(sniff_resources.file_size, excluded.file_size)",
+                    "INSERT INTO sniff_scoped(user_id, canonical_key, protocol, title, uri, file_size, badges_json, quality_score, source_plugin, published_at, created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(user_id, canonical_key, uri) DO UPDATE SET quality_score=excluded.quality_score,"
+                    " badges_json=excluded.badges_json, file_size=MAX(sniff_scoped.file_size, excluded.file_size)",
                     (
-                        ck,
+                        user_id, ck,
                         r["protocol"],
                         r["title"],
                         r["uri"],
@@ -673,16 +676,18 @@ class ResourceSnifferService:
             "items": parsed[:8],
         }
 
-    def list_resources(self, canonical_key: str, *, limit: int = 8) -> list[dict[str, Any]]:
+    def list_resources(self, canonical_key: str, *, limit: int = 8, user_id: int = 1) -> list[dict[str, Any]]:
         ck = normalize_number(canonical_key) or canonical_key
         with self.db.user_db() as uconn:
             rows = uconn.execute(
-                "SELECT * FROM sniff_resources WHERE canonical_key = ? ORDER BY quality_score DESC, file_size DESC LIMIT ?",
-                (ck, limit),
+                "SELECT * FROM sniff_scoped WHERE user_id=? AND canonical_key=? "
+                "ORDER BY quality_score DESC, file_size DESC LIMIT ?",
+                (user_id, ck, limit),
             ).fetchall()
         out = []
         for r in rows:
             d = dict(r)
+            d.pop("user_id", None)
             d["badges"] = json.loads(d.pop("badges_json", "[]") or "[]")
             out.append(_format_link_entry(d))
         return out
@@ -693,6 +698,8 @@ class ResourceSnifferService:
             rows = uconn.execute(
                 "SELECT canonical_key, meta_json, ingest_note, channel, updated_at "
                 "FROM subscription_pool_items WHERE user_id = ? AND decision IN ('wanted', 'upgrade_available') "
+                # A private version watch is not an instruction to an external downloader.
+                "AND json_extract(meta_json,'$.wait_target') IS NULL "
                 "ORDER BY updated_at DESC LIMIT 100",
                 (user_id,),
             ).fetchall()
@@ -703,7 +710,7 @@ class ResourceSnifferService:
             meta = json.loads(r["meta_json"] or "{}")
             title_txt = str(meta.get("title") or "")
             title = escape(f"{r['canonical_key']} {title_txt}".strip())
-            res_list = self.list_resources(r["canonical_key"], limit=1)
+            res_list = self.list_resources(r["canonical_key"], limit=1, user_id=user_id)
             mag = res_list[0]["uri"] if res_list else ""
             desc = escape(r["ingest_note"] or (f"{mag}" if mag else f"来源：{r['channel']}"))
             link = escape(mag or f"{base_url.rstrip('/')}/#/item/{r['canonical_key']}")

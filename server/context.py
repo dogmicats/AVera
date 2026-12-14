@@ -43,6 +43,7 @@ from server.domains.query_builder import UnifiedQueryBuilder
 from server.domains.search_stats_tier import SearchStatsTierService
 from server.domains.smart_groups import SmartGroupService
 from server.domains.task_logs import TaskLogService
+from server.ingest.local_copies import LocalCopyService
 from server.ingest.pipeline import AutoIngestPipeline
 from server.ingest.pool import SubscriptionPoolService
 from server.ingest.sniffer import ResourceSnifferService
@@ -189,6 +190,7 @@ class AppContext:
         self.pool.event_emitter = self.plugins.emit_event
         self.caretaker.event_emitter = self.plugins.emit_event
         self.plugins.reload_all()
+        self.local_copies = LocalCopyService(self)
         self.ingest_pipeline = AutoIngestPipeline(
             self.db,
             local_provider=self.local_provider,
@@ -423,6 +425,7 @@ class AppContext:
 
         backup_res = self.backup.create_hot_backup(kind="scheduled")
         house_res = self.housekeeping.run_all()
+        self.local_copies.maintain()
         stamp = ref.replace(microsecond=0).isoformat().replace("+00:00", "Z")
         summary = {
             "last_run_at": stamp,

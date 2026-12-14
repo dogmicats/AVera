@@ -108,3 +108,51 @@ class Edition:
         # File size breaks ranking ties. It cannot replace a missing subtitle or resolution.
         return (self.quality >= target.quality and self.resolution >= target.resolution
                 and (self.subtitled or not target.subtitled))
+
+
+@dataclass(frozen=True)
+class OwnedEdition:
+    """Evidence from exactly one visible file, never the union of a title's marks."""
+    item_id: int
+    source_id: int
+    edition: Edition
+    local: bool
+    online: bool
+    score: int
+    measured: Edition
+    remote: bool
+
+    @classmethod
+    def from_source(cls, row, edition: Edition, score: int, cloud_keys: set, roots: list[str]):
+        from server.media.cloud_guard import is_path_on_cloud_mount
+
+        path = str(row["file_path"] or "")
+        local = bool(
+            row["provider"] in ("local", "legacy_amane")
+            and row["library_kind"] in ("local", "legacy_amane", "strm")
+            and row["library_key"] not in cloud_keys and not row["is_strm"]
+            and row["file_size"] > 0 and path and not path.lower().endswith(".strm")
+            and "://" not in path and not path.startswith(("//", "\\\\"))
+            and not is_path_on_cloud_mount(path, roots)
+        )
+        width, height = int(row["video_width"] or 0), int(row["video_height"] or 0)
+        res = edition.resolution
+        if min(width, height) > 0:
+            longest = max(width, height)
+            res = 2160 if longest >= 3840 else 1080 if longest >= 1920 else 720 if longest >= 1280 else 0
+        zh = row["zh_subtitle"]
+        measured = Edition(edition.quality, res, edition.subtitled if zh is None else bool(zh))
+        remote = (bool(row["is_strm"]) or row["provider"] in ("emby", "jellyfin")
+                  or row["library_key"] in cloud_keys or is_path_on_cloud_mount(path, roots))
+        return cls(row["item_id"], row["source_id"], edition, local, bool(row["is_online"]), score,
+                   measured, remote)
+
+    def matches(self, target: Edition, advanced: dict | None) -> bool:
+        if not advanced:
+            return self.edition.meets(target)
+        if advanced.get("require_local") and not self.local:
+            return False
+        # Selecting advanced conditions does not discard a quality tag on the original clue.
+        requested = Edition(target.quality, max(target.resolution, int(advanced.get("min_resolution") or 0)),
+                            target.subtitled or bool(advanced.get("subtitled")))
+        return self.measured.meets(requested)

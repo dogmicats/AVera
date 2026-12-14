@@ -685,12 +685,13 @@ export async function fetchHighlights(id: number): Promise<HighlightsPayload> {
   return transport.request<HighlightsPayload>(`/api/user/highlights/${id}`);
 }
 
-export async function snapHighlightFrame(id: number, ms: number): Promise<void> {
+export async function snapHighlightFrame(id: number, ms: number, sourceId = 0): Promise<void> {
   if (demo()) return;
-  await transport.request(`/api/user/highlights/${id}/snap`, {
+  const result = await transport.request<{ok?: boolean; reason?: string}>(`/api/user/highlights/${id}/snap`, {
     method: 'POST',
-    body: JSON.stringify({ ms: Math.floor(ms) }),
+    body: JSON.stringify({ ms: Math.floor(ms), source_id: sourceId }),
   });
+  if (result?.ok === false) throw new Error(result.reason || '此片源暂时无法截帧');
 }
 
 export async function fetchHighlightPicks(): Promise<HighlightsPayload['items']> {
@@ -701,9 +702,9 @@ export async function fetchHighlightPicks(): Promise<HighlightsPayload['items']>
   return Array.isArray(res.items) ? res.items : [];
 }
 
-export async function fetchPreviewMeta(id: number): Promise<PreviewMeta> {
+export async function fetchPreviewMeta(id: number, sourceId = 0): Promise<PreviewMeta> {
   if (demo()) return { ok: false, reason: '离线预览使用高光截帧擦洗' };
-  return transport.request<PreviewMeta>(`/api/user/preview/${id}`);
+  return transport.request<PreviewMeta>(`/api/user/preview/${id}${sourceId ? "?source_id=" + sourceId : ""}`);
 }
 
 /** 对齐 subtitles/server_ext.py: GET /api/user/subtitles?item_id=<id> */

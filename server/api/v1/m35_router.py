@@ -14,7 +14,7 @@ from server.auth import AuthPrincipal
 from server.compat.m35_compat import annotation_list, require_user_or_cast, write_annotation
 from server.context import AppContext
 from server.domains.query_builder import BadFilterError
-from server.rbac import assert_can_cast, assert_can_edit_meta, assert_can_use_ai, assert_item_allowed, resolve_allowed_library_keys
+from server.rbac import assert_can_cast, assert_can_edit_meta, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
 
 
 def _parse_age_days_strict(body: dict[str, Any]) -> int | None:
@@ -510,7 +510,12 @@ def build_m35_router() -> APIRouter:
             t_sec = float(body["ms"]) / 1000.0
         else:
             t_sec = 0.0
-        return ctx.media_exp.snap_highlight(canonical_key, t_sec=t_sec, user_id=principal.user_id)
+        source_id = body.get("source_id", 0)
+        if type(source_id) is not int or source_id < 0:
+            raise HTTPException(400, "请重新选择片源")
+        if source_id:
+            assert_source_allowed(ctx, principal, source_id)
+        return ctx.media_exp.snap_highlight(canonical_key, t_sec=t_sec, source_id=source_id, user_id=principal.user_id)
 
     @router.put("/highlights/{canonical_key}/snap/{ms}")
     async def v1_snap_still(canonical_key: str, ms: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -537,8 +542,8 @@ def build_m35_router() -> APIRouter:
         return ctx.media_exp.purge_preview_cache(what=what)
 
     @router.get("/preview/{canonical_key}")
-    def v1_preview(canonical_key: str, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.media_exp.get_preview_meta(canonical_key)
+    def v1_preview(canonical_key: str, source_id: int = Query(0, ge=0), _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        return ctx.media_exp.get_preview_meta(canonical_key, source_id=source_id, user_id=_user.user_id)
 
     @router.get("/comments/mine")
     def v1_my_comments(limit: int = 200, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

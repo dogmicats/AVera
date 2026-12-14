@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from server.api.v1.creators_router import build_creators_router
 from server.api.v1.groups_router import build_groups_router
+from server.api.v1.local_copies import build_local_copies_router
 from server.api.v1.m2_router import build_m2_router
 from server.api.v1.m3_router import build_m3_router
 from server.api.v1.m35_router import build_m35_router
@@ -54,6 +55,8 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                     continue
 
         ctx.creator_enrichment.resume_sweeps()
+        ctx.local_copies.start()
+        ctx.pool.interrupt_deliveries()
         ctx.ingest_pipeline.start_worker()
         ctx.lan_discovery.start()
         if interval >= 1.0:
@@ -63,6 +66,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             yield
         finally:
             stop_evt.set()
+            await asyncio.to_thread(ctx.local_copies.close)
             ctx.discovery.stop_gallery_prewarm()
             await asyncio.to_thread(ctx.creator_visuals.close)
             await asyncio.to_thread(ctx.creator_enrichment.stop_background_sweep)
@@ -95,6 +99,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
         )
 
     app.include_router(build_v1_router())
+    app.include_router(build_local_copies_router())
     app.include_router(build_groups_router())
     app.include_router(build_creators_router())
     app.include_router(build_m2_router())

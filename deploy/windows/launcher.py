@@ -68,6 +68,19 @@ def restore_copy(source: Path, destination: Path) -> None:
         staging.rename(destination)
 
 
+def local_server(app, settings):
+    import uvicorn
+    # Closing a tab during a Range response can leave a Windows socket in
+    # asyncio.Server.wait_closed() even after all ASGI requests have finished.
+    # Bound the network drain only. Uvicorn still awaits lifespan shutdown,
+    # including the copy worker and database cleanup, before returning.
+    return uvicorn.Server(uvicorn.Config(
+        app, host=settings.host, port=settings.port,
+        access_log=False, log_level="warning", log_config=None, server_header=False,
+        timeout_graceful_shutdown=8,
+    ))
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[3]
     restore = os.environ.pop("AVERA_RESTORE_FROM", "") if "--restore" in sys.argv else ""
@@ -96,15 +109,11 @@ def main() -> int:
                 restore_copy(Path(restore), root / "data")
             except Exception:
                 return 16
-        import uvicorn
         from server.app import create_app
         from server.config import AveraSettings
 
         settings = AveraSettings.from_env()
-        server = uvicorn.Server(uvicorn.Config(
-            create_app(settings), host=settings.host, port=settings.port,
-            access_log=False, log_level="warning", log_config=None, server_header=False,
-        ))
+        server = local_server(create_app(settings), settings)
         finished = threading.Event()
 
         def supervise():

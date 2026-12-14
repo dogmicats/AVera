@@ -1,0 +1,17 @@
+{
+  "id": "owned_http_export",
+  "name": "自有媒体库 · 保存完整视频",
+  "slot": "sources",
+  "version": "1.0.0",
+  "entry": "plugin.py",
+  "default_enabled": false,
+  "description": "仅用于自己管理、明确允许保存的完整视频直链。从文件页选定版本和目标后才读取。不会跟随跳转，不适用于只能播放的地址。",
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "library": {"type": "string", "title": "来源库名称或标识"},
+      "export_prefix": {"type": "string", "title": "允许保存的目录网址（以 / 结尾，不含密钥）"},
+      "allow_export": {"type": "boolean", "title": "我已获准保存此目录中的完整文件", "default": false}
+    }
+  }
+}

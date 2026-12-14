@@ -99,6 +99,7 @@ class PluginManager:
         self._loaded_modules: dict[str, Any] = {}
         self._action_handlers: dict[str, dict[str, Any]] = {}
         self._creator_trend_providers: dict[str, Any] = {}
+        self._media_exports: dict[str, dict[str, Any]] = {}
         self.creator_trends_ingestor: Any = None
         self._event_hooks: dict[str, list[tuple[str, Any]]] = {}
         self._schedule_handlers: dict[str, dict[str, Any]] = {}
@@ -133,6 +134,21 @@ class PluginManager:
                 items, source_name=source_name or plugin_name or plugin_id, source_kind="plugin",
                 source_plugin=plugin_id, distill_with_llm=distill_with_llm,
             )
+
+        def register_media_export(library_key: str, open_export: Any, *, url_prefix: str) -> None:
+            """Explicitly grant full-file exports for one paired source, never for every link.
+
+            Registration is local. open_export runs only in a user-requested transfer and
+            returns a context manager with a finite byte iterator and expected size or hash.
+            """
+            from server.ingest.copy_files import ExportProvider
+            from hashlib import sha256
+            lib = str(library_key or "").strip()
+            rev = sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+            provider = ExportProvider(plugin_id, rev, str(url_prefix), open_export)
+            if not lib or not callable(open_export) or not provider.valid():
+                raise ValueError("本地保存需要指定媒体库、授权范围和完整媒体读取方法。")
+            self._media_exports.setdefault(plugin_id, {})[lib] = provider
 
         def register_creator_trend_provider(fn: Any) -> None:
             if not callable(fn):
@@ -170,7 +186,7 @@ class PluginManager:
                     ck = str(it.get("number") or it.get("canonical_key") or "").strip()
                     if ck and links:
                         try:
-                            self.sniffer.ingest_links_for_item(ck, links, source_plugin=eff_channel)
+                            self.sniffer.ingest_links_for_item(ck, links, source_plugin=eff_channel, user_id=user_id)
                         except Exception:
                             pass
             return self.pool.ingest_items(
@@ -392,6 +408,7 @@ class PluginManager:
             query_catalog_status=query_catalog_status,
             register_action=register_action,
             register_creator_trend_provider=register_creator_trend_provider,
+            register_media_export=register_media_export,
             ingest_creator_trends=ingest_creator_trends,
             http_client=get_http_client,
             on_event=on_event,
@@ -407,7 +424,8 @@ class PluginManager:
         dirs: list[tuple[str, Path]] = []
         seen_ids: set[str] = set()
         for src_type, root in (("local", self.plugins_dir), ("builtin_example", self.examples_dir),
-                               ("builtin_example", self.extra_examples_dir)):
+                               ("builtin_example", self.extra_examples_dir),
+                               ("builtin_example", Path(__file__).parent / "available")):
             if not root or not root.is_dir():
                 continue
             for child in sorted(root.iterdir()):
@@ -422,6 +440,7 @@ class PluginManager:
         self._loaded_modules.clear()
         self._action_handlers.clear()
         self._creator_trend_providers.clear()
+        self._media_exports.clear()
         self._event_hooks.clear()
         self._schedule_handlers.clear()
         self._wash_filters.clear()
@@ -485,6 +504,7 @@ class PluginManager:
                 except Exception as exc:
                     unregister_plugin_content_types(pid)
                     self._creator_trend_providers.pop(pid, None)
+                    self._media_exports.pop(pid, None)
                     status = "error"
                     last_error = f"{type(exc).__name__}: {exc}"
                     failed_n += 1
@@ -532,6 +552,12 @@ class PluginManager:
             "registered_actions": sorted(self._action_handlers.keys()),
             "registered_schedules": sorted(self._schedule_handlers.keys()),
         }
+
+    def media_export_provider(self, library_key: str, link: str):
+        """Resolve only one enabled declaration. Browsing never runs a plugin or probes media."""
+        matches = [by_lib[library_key] for pid, by_lib in self._media_exports.copy().items()
+                   if pid in self._loaded_modules and library_key in by_lib and by_lib[library_key].covers(link)]
+        return matches[0] if len(matches) == 1 else None
 
     def list_creator_trend_providers(self) -> list[dict]:
         return [{"plugin_id": pid, "name": provider["name"]}
@@ -673,6 +699,7 @@ class PluginManager:
             query_catalog_status=host_proto.query_catalog_status,
             register_action=_sb_register_action,
             register_creator_trend_provider=lambda fn: None,
+            register_media_export=lambda *args, **kw: None,
             ingest_creator_trends=lambda items, **kw: {"ok": True, "sandbox": True, "ingested": 0},
             http_client=host_proto.http_client,
             on_event=_sb_on_event,
@@ -810,6 +837,16 @@ class PluginManager:
                     # Keep existing write-only secret when left blank
                     continue
                 merged_cfg[k] = v
+            if plugin_id == "owned_http_export":
+                from server.ingest.copy_files import ExportProvider
+                prefix = merged_cfg.get("export_prefix", "")
+                library = merged_cfg.get("library", "")
+                if (set(merged_cfg) - {"library", "allow_export", "export_prefix"}
+                        or not isinstance(library, str) or "://" in library
+                        or not isinstance(prefix, str) or prefix and not ExportProvider.valid_prefix(prefix)):
+                    raise PluginManifestError(
+                        "请填写库名称及以 / 结尾的目录网址，不要粘贴带有账号、参数或签名的播放地址。"
+                    )
             updates.append("config_json = ?")
             params.append(json.dumps(merged_cfg, ensure_ascii=False))
         if not updates:

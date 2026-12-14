@@ -107,6 +107,8 @@ interface FolderDraft {
   writeback_enabled: boolean;
   auto_scan_interval_sec: number;
   default_content_type: string;
+  local_placeholders: boolean;
+  accept_local_copies: boolean;
 }
 
 export const CategorySourceConfigPanel: React.FC<{
@@ -200,14 +202,38 @@ export const CategorySourceConfigPanel: React.FC<{
     }
     setSelectedLibKey(lib.library_key);
     setEditPathPickerOpen(false);
+    const isCloud = Boolean(lib.is_cloud_mount);
+    const isReadOnly = Boolean(lib.read_only);
+    const isMountRo = Boolean(lib.mount_read_only);
     setDraft({
       name: lib.name || folderBaseName(lib.root_path),
       root_path: lib.root_path || '',
-      is_cloud_mount: Boolean(lib.is_cloud_mount),
-      read_only: Boolean(lib.read_only),
-      writeback_enabled: Boolean(lib.writeback_enabled) && !Boolean(lib.read_only),
-      auto_scan_interval_sec: Number(lib.config?.auto_scan_interval_sec ?? (lib.is_cloud_mount ? 0 : 600)),
+      is_cloud_mount: isCloud,
+      read_only: isReadOnly,
+      writeback_enabled: Boolean(lib.writeback_enabled) && !isReadOnly,
+      auto_scan_interval_sec: Number(lib.config?.auto_scan_interval_sec ?? (isCloud ? 0 : 600)),
       default_content_type: String(lib.config?.default_content_type ?? inferCategoryId(lib, customIds)),
+      local_placeholders: lib.provider === 'strm' && !isCloud && lib.config?.local_placeholders === true,
+      accept_local_copies:
+        lib.provider === 'local' &&
+        !isCloud &&
+        !isReadOnly &&
+        !isMountRo &&
+        lib.config?.accept_local_copies === true,
+    });
+  };
+
+  const updateDraftRootPath = (lib: AveraLibrary, nextPath: string) => {
+    setDraft((prev) => {
+      if (!prev || nextPath === prev.root_path) return prev;
+      return {
+        ...prev,
+        root_path: nextPath,
+        ...(lib.provider === 'strm'
+          ? { is_cloud_mount: true, local_placeholders: false }
+          : { local_placeholders: false }),
+        accept_local_copies: false,
+      };
     });
   };
 
@@ -260,6 +286,21 @@ export const CategorySourceConfigPanel: React.FC<{
     if (!draft) return;
     setSavingKey(lib.library_key);
     try {
+      const canAcceptCopies =
+        lib.provider === 'local' &&
+        !draft.is_cloud_mount &&
+        !draft.read_only &&
+        !Boolean(lib.mount_read_only);
+      const nextConfig: Record<string, unknown> = {
+        default_content_type: draft.default_content_type === 'mixed' ? '' : draft.default_content_type,
+      };
+      if (lib.provider === 'strm') {
+        nextConfig.local_placeholders = !draft.is_cloud_mount && draft.local_placeholders;
+        nextConfig.accept_local_copies = false;
+      } else if (lib.provider === 'local') {
+        nextConfig.accept_local_copies = canAcceptCopies ? draft.accept_local_copies : false;
+        nextConfig.local_placeholders = false;
+      }
       await updateV1Library(lib.library_key, {
         name: draft.name.trim() || lib.name,
         root_path: draft.root_path.trim() || lib.root_path,
@@ -267,12 +308,11 @@ export const CategorySourceConfigPanel: React.FC<{
         read_only: draft.read_only,
         writeback_enabled: draft.read_only ? false : draft.writeback_enabled,
         auto_scan_interval_sec: draft.auto_scan_interval_sec,
-        config: {
-          default_content_type: draft.default_content_type === 'mixed' ? '' : draft.default_content_type,
-        },
+        config: nextConfig,
       });
       setEditPathPickerOpen(false);
       await refetchLibs();
+      void queryClient.invalidateQueries({ queryKey: ['local-copies'] });
       pushToast(`已保存「${draft.name.trim() || lib.name}」配置`, 'accent');
     } catch (e) {
       pushToast(e instanceof Error ? e.message : '保存失败', 'danger');
@@ -321,6 +361,7 @@ export const CategorySourceConfigPanel: React.FC<{
         setDraft(null);
       }
       await refetchLibs();
+      void queryClient.invalidateQueries({ queryKey: ['local-copies'] });
       pushToast(`已安全移除「${lib.name}」`, 'info');
     } catch (e) {
       pushToast(e instanceof Error ? e.message : '移除失败', 'danger');
@@ -563,7 +604,7 @@ export const CategorySourceConfigPanel: React.FC<{
                     </div>
                     <input
                       value={draft.root_path}
-                      onChange={(e) => setDraft({ ...draft, root_path: e.target.value })}
+                      onChange={(e) => updateDraftRootPath(activeLibInCat, e.target.value)}
                       placeholder="/media/..."
                       className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white font-mono text-[11px]"
                     />
@@ -592,7 +633,7 @@ export const CategorySourceConfigPanel: React.FC<{
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setDraft({ ...draft, root_path: ent.path });
+                                  updateDraftRootPath(activeLibInCat, ent.path);
                                   setEditPathPickerOpen(false);
                                 }}
                                 className="flex items-center gap-1.5 min-w-0 flex-1 text-left text-[11px] text-white cursor-pointer"
@@ -640,14 +681,40 @@ export const CategorySourceConfigPanel: React.FC<{
                     </label>
                     <label className="space-y-1">
                       <span className="text-[11px] text-[var(--text-dim)]">盘符模式</span>
-                      <select
-                        value={draft.is_cloud_mount ? 'cloud' : 'local'}
-                        onChange={(e) => setDraft({ ...draft, is_cloud_mount: e.target.value === 'cloud' })}
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white"
-                      >
-                        <option value="local" className="bg-[#161215]">本地磁盘（支持快速扫帧）</option>
-                        <option value="cloud" className="bg-[#161215]">网盘防风控（零探针）</option>
-                      </select>
+                      {activeLibInCat.provider === 'strm' ? (
+                        <select
+                          value={draft.local_placeholders && !draft.is_cloud_mount ? 'local' : 'cloud'}
+                          onChange={(e) => {
+                            const pickedLocal = e.target.value === 'local';
+                            setDraft({
+                              ...draft,
+                              is_cloud_mount: !pickedLocal,
+                              local_placeholders: pickedLocal,
+                              accept_local_copies: false,
+                            });
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white"
+                        >
+                          <option value="cloud" className="bg-black text-white">网盘 / 真实挂载（不高频扫）</option>
+                          <option value="local" className="bg-black text-white">本地硬盘（仅读占位和资料）</option>
+                        </select>
+                      ) : (
+                        <select
+                          value={draft.is_cloud_mount ? 'cloud' : 'local'}
+                          onChange={(e) => {
+                            const nextCloud = e.target.value === 'cloud';
+                            setDraft({
+                              ...draft,
+                              is_cloud_mount: nextCloud,
+                              accept_local_copies: nextCloud ? false : draft.accept_local_copies,
+                            });
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white"
+                        >
+                          <option value="local" className="bg-black text-white">本地磁盘（支持快速扫帧）</option>
+                          <option value="cloud" className="bg-black text-white">网盘防风控（零探针）</option>
+                        </select>
+                      )}
                     </label>
                     <label className="space-y-1">
                       <span className="text-[11px] text-[var(--text-dim)]">自动扫描间隔</span>
@@ -665,18 +732,32 @@ export const CategorySourceConfigPanel: React.FC<{
                     </label>
                   </div>
 
+                  {activeLibInCat.provider === 'strm' ? (
+                    <p className="text-[11px] text-[var(--text-faint)] leading-relaxed">
+                      {draft.local_placeholders && !draft.is_cloud_mount
+                        ? '本地硬盘 STRM 仅读取本地 .strm 占位文件与旁挂资料，不探测远端视频流；更换根目录后需重新确认。'
+                        : '真实挂载 / 网盘模式不会高频扫描目录，以防触发风控；若 .strm 占位文件位于本地硬盘，请明确选择「本地硬盘」。'}
+                    </p>
+                  ) : draft.is_cloud_mount ? (
+                    <p className="text-[11px] text-[var(--text-faint)] leading-relaxed">
+                      真实挂载 / 网盘模式不会高频扫描目录，以降低风控与接口压力。
+                    </p>
+                  ) : null}
+
                   <div className="flex flex-wrap items-center gap-4 pt-1">
                     <label className="inline-flex items-center gap-1.5 text-[var(--text-dim)] cursor-pointer">
                       <input
                         type="checkbox"
                         checked={draft.read_only}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const nextRo = e.target.checked;
                           setDraft({
                             ...draft,
-                            read_only: e.target.checked,
-                            writeback_enabled: e.target.checked ? false : draft.writeback_enabled,
-                          })
-                        }
+                            read_only: nextRo,
+                            writeback_enabled: nextRo ? false : draft.writeback_enabled,
+                            accept_local_copies: nextRo ? false : draft.accept_local_copies,
+                          });
+                        }}
                         className="accent-[var(--accent)]"
                       />
                       <ShieldCheck className="w-3.5 h-3.5 text-emerald-300" /> 只读保护
@@ -696,6 +777,33 @@ export const CategorySourceConfigPanel: React.FC<{
                       允许整理重命名写回
                     </label>
                   </div>
+
+                  {activeLibInCat.provider === 'local' &&
+                  !draft.is_cloud_mount &&
+                  !draft.read_only &&
+                  !activeLibInCat.mount_read_only ? (
+                    <div className="p-2.5 rounded-xl bg-white/[0.03] border border-[var(--stroke)] space-y-1">
+                      <label className="inline-flex items-center gap-1.5 text-white cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draft.accept_local_copies}
+                          onChange={(e) => setDraft({ ...draft, accept_local_copies: e.target.checked })}
+                          className="accent-[var(--accent)]"
+                        />
+                        <HardDrive className="w-3.5 h-3.5 text-[var(--ink)]" /> 接收手动保存的副本
+                      </label>
+                      <p className="text-[11px] text-[var(--text-faint)] leading-relaxed">
+                        只将用户明确选中的版本新增副本到此目录，绝不处理原件；与「允许整理重命名写回」相互独立。
+                      </p>
+                    </div>
+                  ) : activeLibInCat.provider === 'local' &&
+                    !draft.is_cloud_mount &&
+                    draft.read_only &&
+                    !activeLibInCat.mount_read_only ? (
+                    <p className="text-[11px] text-[var(--text-faint)] leading-relaxed">
+                      如需允许此目录接收手动保存的副本，请先手动取消上方「只读保护」后再单独开启。
+                    </p>
+                  ) : null}
 
                   {activeLibInCat.last_error && (
                     <p role="status" className="text-[var(--gold)]">

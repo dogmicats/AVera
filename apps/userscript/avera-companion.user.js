@@ -225,10 +225,21 @@
             source_channel: "userscript_import",
             items: [{ number: code, title: pageTitle, links: magnets, state: "wanted" }],
           });
-          if (r.upgrade_available) {
+          const result = r.results?.[0];
+          if (r.skipped_channel_disabled) {
+            addBtn.textContent = "导入已停用，可在订阅池开启";
+          } else if (r.skipped_tombstone) {
+            addBtn.textContent = "已忽略 · 可在订阅池恢复";
+          } else if (result?.status === "deferred") {
+            addBtn.textContent = "已延后 · 保留原安排";
+          } else if (result?.linked) {
+            addBtn.textContent = "✓ 已合入原条目";
+          } else if (r.skipped_filtered && !r.inserted_new) {
+            addBtn.textContent = "未新增 · 请查看订阅池条件";
+          } else if (r.upgrade_available) {
             addBtn.textContent = "↑ 已入池（可洗版升级）";
           } else if (r.skipped_owned) {
-            addBtn.textContent = "✓ 库内已有更优版";
+            addBtn.textContent = "✓ 库内已有片源";
           } else {
             addBtn.textContent = "✓ 已加入订阅池";
           }

@@ -1019,6 +1019,14 @@ export interface CreatorSniffItem {
   source?: string;
 }
 
+export function keepCreatorClue(item: CreatorSniffItem) {
+  return transport.request<{state: 'wanted' | 'owned' | 'ignored' | 'deferred' | 'shared'; message: string}>(
+    '/api/v1/pool/clues', {
+      method: 'POST', body: JSON.stringify({ title: item.title || item.label || '', uri: item.uri }),
+    },
+  );
+}
+
 export interface CreatorSniffResponse {
   ok: boolean;
   creator_id?: number;
@@ -1387,7 +1395,33 @@ export async function rollbackOrganizerBatch(batchId: string): Promise<Record<st
 }
 
 // --- 8. Multi-Channel Subscription Pool + Swipe Decision + Tombstones + Magnet/ED2K Sniffer ---
+export interface WaitTarget {
+  require_local: boolean;
+  min_resolution: 0 | 720 | 1080 | 2160;
+  subtitled: boolean;
+}
+
+export function setPoolTarget(itemId: number, target: WaitTarget | null) {
+  return transport.request<{ state: 'wanted' | 'fulfilled'; target_met: boolean; target_online: boolean }>(
+    '/api/v1/pool/items/' + itemId + '/target',
+    { method: 'PUT', body: JSON.stringify({ target }) },
+  );
+}
+
 export interface PoolItem {
+  wait_target?: WaitTarget | null;
+  origins?: string[];
+  delivery?: {state: 'sent' | 'failed' | 'unknown' | 'sending'; message: string; can_retry: boolean};
+  clue_notes?: string[];
+  target_met?: boolean;
+  target_online?: boolean;
+  owned?: boolean;
+  is_online?: boolean;
+  has_local?: boolean;
+  cloud_only?: boolean;
+  local_online?: boolean;
+  matched_item_id?: number;
+  matched_source_id?: number;
   id: number;
   canonical_key: string;
   number: string;
@@ -2419,6 +2453,12 @@ export async function updatePoolChannel(channel: string, patch: Partial<PoolChan
   return transport.request(`/api/v1/pool/channels/${encodeURIComponent(channel)}`, {
     method: 'PUT',
     body: JSON.stringify(patch),
+  });
+}
+
+export function retryPoolDelivery(itemId: number) {
+  return transport.request<{state: string; message: string}>('/api/v1/pool/items/' + itemId + '/retry-delivery', {
+    method: 'POST', body: '{}',
   });
 }
 

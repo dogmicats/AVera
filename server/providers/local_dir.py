@@ -22,6 +22,7 @@ from server.db.canonical import is_junk_ad_video, parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.creator_enrichment import resolve_cn_studio_by_code
 from server.domains.local_metadata import parse_local_metadata, register_local_creators, rekey_local_item
+from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.metadata_common import fingerprint_key
 from server.domains.creators import (
     clean_selfie_filename,
@@ -411,17 +412,18 @@ def find_companion_art_for_file(
 
 
 def _has_companion_subtitle(video_path: Path, snap: _DirSnapshot | None = None) -> bool:
-    stem_lower = video_path.stem.lower()
-    if snap is not None:
-        return any(s.startswith(stem_lower) for s in snap.subtitle_stems)
-    try:
-        for child in video_path.parent.iterdir():
-            if child.is_file() and child.suffix.lower() in SUBTITLE_EXTS:
-                if child.stem.lower().startswith(stem_lower):
-                    return True
-    except OSError:
-        pass
-    return False
+    stem = video_path.stem.lower()
+    if snap is None:
+        snap = _scan_dir_once(video_path.parent, {})
+    return any(s == stem or s.startswith((stem + ".", stem + "_", stem + "-zh", stem + "-chs",
+                                         stem + "-cht", stem + "-cn")) for s in snap.subtitle_stems)
+
+
+def has_zh_companion(stem: str, stems: list[str]) -> bool:
+    """A different cut or an English-only subtitle cannot meet a Chinese-language wish."""
+    prefix = re.escape(stem)
+    return any(re.fullmatch(prefix + r"[._-](?:zh(?:[-_](?:cn|tw|hans|hant))?|chs|cht|chi|chinese|zho|cn|简体|繁体|中文|中字)"
+                            r"(?:[._-](?:forced|default|sdh))?", name, re.I) for name in stems)
 
 
 class LocalDirProvider:
@@ -450,6 +452,13 @@ class LocalDirProvider:
         root = Path(root_path)
         effective_limit = limit if limit is not None else self.sandbox_limit
         now = utc_now_iso()
+
+        # A nested cloud directory always belongs to the guarded scanner. In particular
+        # a local "all media" parent must not turn it into a normal background target.
+        cloud_keys, cloud_paths = get_cloud_mount_scope(self.db)
+        is_cloud_mount = (is_cloud_mount or library_key in cloud_keys
+                          or is_path_on_cloud_mount(root, cloud_paths))
+        excluded_mounts = [] if is_cloud_mount else cloud_paths
 
         # FUSE / SMB mount-safe probe (DESIGN_ENGINEERING_GOVERNANCE.md §5.1):
         # Transient ENOTCONN/EIO MUST abort safely without altering existing online state!
@@ -505,6 +514,8 @@ class LocalDirProvider:
         if (subpath or "").strip():
             raw_sub = subpath.strip().replace("\\", "/")
             cand = Path(raw_sub) if Path(raw_sub).is_absolute() else (root / raw_sub.lstrip("/"))
+            if is_path_on_cloud_mount(cand, excluded_mounts):
+                raise PermissionError("请从对应的挂载库刷新这个目录")
             try:
                 root_res = root.resolve()
                 cand_res = cand.resolve()
@@ -568,8 +579,13 @@ class LocalDirProvider:
             walked_dirs = 0
             candidate_index = 0
             for cur_dir, subdirs, files in os.walk(scan_root, onerror=walk_error):
-                subdirs[:] = sorted(d for d in subdirs if not is_ignored_subdir(d))
                 dp = Path(cur_dir)
+                subdirs[:] = sorted(d for d in subdirs if not is_ignored_subdir(d)
+                                    and not is_path_on_cloud_mount(dp / d, excluded_mounts))
+                if ".avera-awaiting-index" in files and re.fullmatch(r"AVera-[0-9a-f]{32}", dp.name):
+                    # A completed transfer is still private until the original item is linked.
+                    subdirs.clear()
+                    continue
                 norm_dir = canonical_source_path(dp)
                 try:
                     cur_mtime = int(dp.stat().st_mtime_ns)
@@ -584,7 +600,10 @@ class LocalDirProvider:
                             continue
                         # A small text file can change without changing the parent mtime.
                         # Revisit only the local placeholders, never the videos in this folder.
-                        files = [fn for fn in files if fn.lower().endswith(".strm")]
+                        seen_paths.update(canonical_source_path(dp / name) for name in files
+                                          if Path(name).suffix.lower() in VIDEO_EXTS)
+                        files = [fn for fn in files if fn.lower().endswith(".strm")
+                                 or canonical_source_path(dp / fn) in confirmed_copies]
                         if not files:
                             continue
                         unchanged.add(norm_dir)
@@ -638,10 +657,17 @@ class LocalDirProvider:
             creator_index = CreatorMatchIndex(conn)
             placeholders = {
                 r["file_path"]: r for r in conn.execute(
-                    "SELECT id,item_id,file_path,stream_ref,is_online,updated_at FROM catalog_sources "
+                    "SELECT id,item_id,file_path,stream_ref,is_online,updated_at,media_info_json FROM catalog_sources "
                     "WHERE library_key=? AND is_strm=1 AND provider='strm'", (library_key,),
                 )
             }
+            confirmed_copies = {
+                r["file_path"]: r for r in conn.execute(
+                    "SELECT s.id,s.item_id,s.file_path,s.is_online,p.bytes,p.mtime_ns,p.sha256 "
+                    "FROM catalog_sources s JOIN local_copy_proofs p ON p.local_source_id=s.id "
+                    "WHERE s.library_key=?", (library_key,),
+                )
+            } if not is_cloud_mount else {}
             known_cloud_sources: dict[str, tuple[int, int, int]] = {}
             if is_cloud_mount:
                 for kr in conn.execute(
@@ -665,7 +691,34 @@ class LocalDirProvider:
             norm_path = canonical_source_path(file_path)
             rel_path = compute_rel_path(file_path, root)
             # Cloud-mount zero-risk fast path: NEVER open .nfo or stat() already-known files!
+            if any(p.startswith(".avera-incoming-") for p in file_path.parts):
+                continue
+            if is_targeted and re.fullmatch(r"AVera-[0-9a-f]{32}", file_path.parent.name) and (
+                file_path.parent / ".avera-awaiting-index"
+            ).is_file():
+                continue
             previous = placeholders.get(norm_path)
+            saved = confirmed_copies.get(norm_path)
+            if saved:
+                # These copies have a durable, explicit work binding (including unnumbered
+                # clips). Never re-infer it from the exported file name or a sidecar.
+                from server.ingest.copy_files import digest_file, regular
+                try:
+                    st = file_path.stat()
+                    ok = (regular(file_path) and st.st_size == saved["bytes"] and
+                          (st.st_mtime_ns == saved["mtime_ns"] and saved["is_online"]
+                           or digest_file(file_path) == saved["sha256"]))
+                except OSError:
+                    # Do not invalidate a verified copy for a transient I/O error.
+                    ok = saved["is_online"] if probe_path(file_path).state != PathState.MISSING else False
+                if bool(ok) != bool(saved["is_online"]):
+                    with self.db.catalog_db() as conn:
+                        conn.execute("UPDATE catalog_sources SET is_online=?,updated_at=? WHERE id=? AND file_path=?",
+                                     (int(ok), now, saved["id"], norm_path))
+                seen_paths.add(norm_path)
+                items_seen.add(saved["item_id"])
+                scanned += 1
+                continue
             if (is_cloud_mount and norm_path in known_cloud_sources
                     and not (previous and is_targeted and watch_files is None)):
                 src_id, known_iid, was_online = known_cloud_sources[norm_path]
@@ -706,7 +759,8 @@ class LocalDirProvider:
                         stream_ref = ""
                     # Preserve the work and the last valid identity through replacement
                     # windows. Never make a failed read fall back to playing the text.
-                    if not stream_ref or canonical_source_path(file_path.parent) in unchanged:
+                    conflict = json.loads(previous["media_info_json"] or "{}").get("strm_identity_conflict")
+                    if not stream_ref or (not conflict and canonical_source_path(file_path.parent) in unchanged):
                         seen_paths.add(norm_path)
                         items_seen.add(previous["item_id"])
                         if stream_ref != before or bool(previous["is_online"]) != bool(stream_ref):
@@ -725,10 +779,14 @@ class LocalDirProvider:
             else:
                 stream_ref = ""
                 try:
-                    file_size = file_path.stat().st_size
+                    file_stat = file_path.stat()
+                    file_size = file_stat.st_size
                 except OSError:
+                    file_stat = None
                     file_size = 0
                 media_info = {"container": ext.lstrip(".")}
+                if file_stat and is_cloud_mount:
+                    media_info["mount_stamp_ns"] = file_stat.st_mtime_ns
                 # OSHash fast fingerprint ONLY on local physical drives (STRICTLY skipped on cloud mounts!)
                 if not is_cloud_mount:
                     oshash = compute_oshash(file_path)
@@ -819,6 +877,9 @@ class LocalDirProvider:
             poster, fanart, stills = _find_companion_art(file_path, parent_snap, canonical_key=identity.canonical_key)
             has_sub = _has_companion_subtitle(file_path, parent_snap)
             vtags = list(identity.version_tags)
+            if has_sub:
+                media_info["zh_subtitle"] = ("中字" in vtags or "SUB" in vtags or
+                                             has_zh_companion(file_path.stem, parent_snap.subtitle_stems))
             if has_sub and "中字" not in vtags:
                 vtags.append("中字")
 
@@ -954,8 +1015,12 @@ class LocalDirProvider:
                 # A replacement with conflicting companion identity requires reconciliation.
                 seen_paths.add(norm_path)
                 with self.db.catalog_db() as conn:
-                    conn.execute("UPDATE catalog_sources SET is_online=0,updated_at=? WHERE id=? AND updated_at=?",
-                                 (now, previous["id"], previous["updated_at"]))
+                    conn.execute(
+                        "UPDATE catalog_sources SET is_online=0,updated_at=?,media_info_json=json_set("
+                        "COALESCE(NULLIF(media_info_json,''),'{}'),'$.strm_identity_conflict',json('true')) "
+                        "WHERE id=? AND updated_at=? AND item_id=? AND stream_ref=?",
+                        (now, previous["id"], previous["updated_at"], previous["item_id"], previous["stream_ref"]),
+                    )
                 continue
             if non_jav_identity and existing_source and existing_source["canonical_key"] != eff_ck:
                 if not rekey_local_item(self.db, int(existing_source["item_id"]), eff_ck):
@@ -1143,26 +1208,27 @@ class LocalDirProvider:
         marked_offline = 0
         mount_protected = 0
         offline_ids = []
-        if not failed_dirs and effective_limit == 0 and not is_targeted and prev_dir_mtimes is None and not is_cloud_mount:
+        if not failed_dirs and effective_limit == 0 and not is_targeted and not is_cloud_mount and not truncated:
             with self.db.catalog_db() as conn:
                 existing_rows = conn.execute(
-                    "SELECT id, file_path FROM catalog_sources WHERE library_key = ? AND is_online = 1",
+                    "SELECT id, file_path, updated_at FROM catalog_sources WHERE library_key = ? AND is_online = 1",
                     (library_key,),
                 ).fetchall()
             for r in existing_rows:
-                if canonical_source_path(r["file_path"]) not in seen_paths:
+                if (canonical_source_path(r["file_path"]) not in seen_paths
+                        and not is_path_on_cloud_mount(r["file_path"], excluded_mounts)):
                     fp = probe_path(r["file_path"])
                     if fp.state == PathState.MISSING:
-                        offline_ids.append(r["id"])
+                        offline_ids.append((now, r["id"], r["file_path"], r["updated_at"]))
                     elif fp.state == PathState.MOUNT_UNAVAILABLE:
                         mount_protected += 1
             for offset in range(0, len(offline_ids), 50):
                 with self.db.catalog_db() as conn:
-                    conn.executemany(
-                        "UPDATE catalog_sources SET is_online = 0, updated_at = ? WHERE id = ?",
-                        [(now, sid) for sid in offline_ids[offset:offset + 50]],
-                    )
-            marked_offline = len(offline_ids)
+                    marked_offline += conn.executemany(
+                        "UPDATE catalog_sources SET is_online = 0, updated_at = ? "
+                        "WHERE id = ? AND file_path=? AND updated_at=? AND is_online=1",
+                        offline_ids[offset:offset + 50],
+                    ).rowcount
 
         with self.db.catalog_db() as conn:
             conn.execute(

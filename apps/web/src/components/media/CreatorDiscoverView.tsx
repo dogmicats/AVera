@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -25,10 +25,12 @@ import {
   dismissDiscoveredCreatorV1,
   fetchCreatorDiscoverSourcesV1,
   fetchCreatorDiscoverV1,
+  keepCreatorClue,
   refreshCreatorDiscoverV1,
   sniffDiscoveredCreatorV1,
   subscribeDiscoveredCreatorV1,
   type CreatorDiscoverProfile,
+  type CreatorSniffItem,
   type CreatorSniffResponse,
 } from '@/api/averaV1';
 import {
@@ -61,7 +63,7 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
 }) => {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { pushToast, openLightbox } = useApp();
+  const { pushToast, authUser, openLightbox } = useApp();
 
   // Default strictly to 'unowned' (站外热榜 · 未收录) so external leaderboard is NEVER confused with local NAS library!
   const [scope, setScope] = useState<'unowned' | 'owned' | 'all'>('unowned');
@@ -79,6 +81,30 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
     data: CreatorSniffResponse | null;
     error: string;
   } | null>(null);
+  const [clueStates, setClueStates] = useState<Record<string, string>>({});
+  const clueGenRef = useRef(0), clueBusyRef = useRef(new Set<string>());
+  useEffect(() => { clueGenRef.current += 1; clueBusyRef.current.clear(); setClueStates({}); }, [authUser, sniffModal?.creatorName, !sniffModal]);
+  useEffect(() => () => { clueGenRef.current += 1; clueBusyRef.current.clear(); }, []);
+  const isClueItem = (it: CreatorSniffItem) => /^(magnet:|ed2k:)/i.test(String(it.uri || '').trim()) && /^(|magnet|ed2k)$/i.test(String(it.protocol || it.kind || '').trim());
+  const clueLabels: Record<string, string> = { pending: '保存中…', wanted: '已想看', owned: '已入库', ignored: '已忽略', deferred: '已延后', shared: '已保留' };
+  const handleKeepClue = async (it: CreatorSniffItem) => {
+    const uri = String(it.uri || '').trim();
+    if (!isClueItem(it) || clueBusyRef.current.has(uri) || clueStates[uri]) return;
+    const gen = clueGenRef.current;
+    clueBusyRef.current.add(uri);
+    setClueStates((p) => ({ ...p, [uri]: 'pending' }));
+    try {
+      const res = await keepCreatorClue(it);
+      if (clueGenRef.current !== gen) return;
+      setClueStates((p) => ({ ...p, [uri]: res.state || 'wanted' }));
+      pushToast(res.message || '已保留线索', res.state === 'wanted' || res.state === 'shared' ? 'accent' : 'info');
+      for (const queryKey of [['v1-pool-items'], ['v1-pool-channels'], ['radar', 'feed']]) void qc.invalidateQueries({ queryKey });
+    } catch {
+      if (clueGenRef.current !== gen) return;
+      setClueStates((p) => { const n = { ...p }; delete n[uri]; return n; });
+      pushToast('保留线索失败，请稍后重试', 'danger');
+    } finally { if (clueGenRef.current === gen) clueBusyRef.current.delete(uri); }
+  };
 
   const effectiveQ = (localQ || externalSearch).trim();
 
@@ -960,15 +986,18 @@ export const CreatorDiscoverView: React.FC<CreatorDiscoverViewProps> = ({
                         {it.source ? <span>{it.source}</span> : null}
                       </div>
                     </div>
-                    <GlassCapsule
-                      size="sm"
-                      onClick={async () => {
-                        const ok = await copyToClipboard(it.uri);
-                        pushToast(ok ? '已复制链接到剪贴板' : '复制失败', ok ? 'accent' : 'danger');
-                      }}
-                    >
-                      <Copy className="w-3 h-3" /> 复制链接
-                    </GlassCapsule>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {isClueItem(it) && <button type="button" disabled={Boolean(clueStates[String(it.uri || '').trim()])} title="仅保留线索到我的待审池，不触发下载" onClick={() => void handleKeepClue(it)} className="cursor-pointer whitespace-nowrap rounded-full border border-[var(--stroke)] bg-[var(--soft)] px-2 py-1 text-[11px] font-medium text-[var(--ink)] hover:border-[var(--stroke-hi)] disabled:cursor-not-allowed disabled:opacity-60">{clueLabels[clueStates[String(it.uri || '').trim()]] || '想看'}</button>}
+                      <GlassCapsule
+                        size="sm"
+                        onClick={async () => {
+                          const ok = await copyToClipboard(it.uri);
+                          pushToast(ok ? '已复制链接到剪贴板' : '复制失败', ok ? 'accent' : 'danger');
+                        }}
+                      >
+                        <Copy className="w-3 h-3" /> 复制链接
+                      </GlassCapsule>
+                    </div>
                   </div>
                 ))}
               </div>

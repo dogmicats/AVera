@@ -52,6 +52,25 @@ import {
   translateItemV1,
   uploadCustomCover,
 } from '@/api/averaV1';
+import {
+  fetchLocalCopies,
+  requestLocalCopy,
+  retryLocalCopy,
+  type CopySource,
+  type LocalCopyJob,
+} from '@/api/localCopies';
+import {
+  formatLocalCopyError,
+  getAllowedCopyTargets,
+  getLocalCopiesUserScope,
+  isActiveLocalCopyState,
+  LocalCopyConfirmPanel,
+  LocalCopyJobCard,
+  LocalCopySourceLine,
+  LocalCopyTabStrip,
+  pickJobForSource,
+  usePageVisible,
+} from '@/components/LocalCopies';
 import { useExperienceCapabilities, useExperienceFocus } from '@/api/firstRun';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { copyToClipboard } from '@/utils/clipboard';
@@ -315,6 +334,17 @@ export const DetailPage: React.FC = () => {
   const [resumePickerOpen, setResumePickerOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const localCopiesUserScope = getLocalCopiesUserScope(authUser, capabilities);
+  const pageVisible = usePageVisible();
+  const [copyConfirmSourceId, setCopyConfirmSourceId] = useState<number | null>(null);
+  const [copySubmitError, setCopySubmitError] = useState('');
+  const [copySubmittingSourceId, setCopySubmittingSourceId] = useState<number | null>(null);
+  const [retryingCopyJobs, setRetryingCopyJobs] = useState<Record<string, boolean>>({});
+  const copySubmittingRef = useRef<Set<number>>(new Set());
+  const copyRetryingRef = useRef<Set<string>>(new Set());
+  const prevCopyUserScopeRef = useRef(localCopiesUserScope);
+  const refreshedReadyCopyJobsRef = useRef<Set<string>>(new Set());
+  const hadActiveCopyJobRef = useRef(false);
 
   useEffect(() => {
     if (!resumePickerOpen) return;
@@ -379,6 +409,64 @@ export const DetailPage: React.FC = () => {
     enabled: metaId > 0,
   });
 
+  const { data: localCopies } = useQuery({
+    queryKey: ['local-copies', 'item', metaId, localCopiesUserScope],
+    queryFn: () => fetchLocalCopies(metaId),
+    enabled: metaId > 0 && !transport.isDemoMode(),
+    retry: false,
+    refetchInterval: (q) => {
+      if (!pageVisible) return false;
+      const jobs = q.state.data?.jobs ?? [];
+      return jobs.some((j) => isActiveLocalCopyState(j.state)) ? 3500 : false;
+    },
+  });
+
+  const canManageLocalCopies = isAdmin && Boolean(localCopies?.can_manage);
+
+  useEffect(() => {
+    if (prevCopyUserScopeRef.current !== localCopiesUserScope) {
+      prevCopyUserScopeRef.current = localCopiesUserScope;
+      qc.removeQueries({ queryKey: ['local-copies'] });
+      setCopyConfirmSourceId(null);
+      setCopySubmitError('');
+      refreshedReadyCopyJobsRef.current.clear();
+      hadActiveCopyJobRef.current = false;
+    }
+  }, [localCopiesUserScope, qc]);
+
+  useEffect(() => {
+    if (!canManageLocalCopies) {
+      setCopyConfirmSourceId(null);
+      setCopySubmitError('');
+    }
+  }, [canManageLocalCopies]);
+
+  useEffect(() => {
+    const jobs = localCopies?.jobs ?? [];
+    if (jobs.length === 0) return;
+    const knownIds = new Set<number>([
+      ...streams.map((s) => s.file_id),
+      ...(detail?.files ?? []).map((f) => f.id),
+    ]);
+    let shouldInvalidate = false;
+    for (const job of jobs) {
+      if (isActiveLocalCopyState(job.state)) {
+        hadActiveCopyJobRef.current = true;
+      }
+      if (job.state !== 'ready') continue;
+      if (refreshedReadyCopyJobsRef.current.has(job.job_id)) continue;
+      const missingInCurrent = job.local_source_id != null && !knownIds.has(job.local_source_id);
+      if (hadActiveCopyJobRef.current || missingInCurrent) {
+        shouldInvalidate = true;
+      }
+      refreshedReadyCopyJobsRef.current.add(job.job_id);
+    }
+    if (shouldInvalidate && metaId > 0) {
+      void qc.invalidateQueries({ queryKey: ['item', metaId] });
+      void qc.invalidateQueries({ queryKey: ['streams', metaId] });
+    }
+  }, [localCopies?.jobs, streams, detail?.files, metaId, qc]);
+
   const canonicalKey = detail?.canonical_key || detail?.number || '';
   const fanartUrl = transport.resolveMediaUrl(detail?.fanart || detail?.poster);
   const posterUrl = transport.resolveMediaUrl(detail?.poster || detail?.fanart);
@@ -387,6 +475,10 @@ export const DetailPage: React.FC = () => {
   useEffect(() => {
     setRescrapeOpen(null);
     setResumePickerOpen(false);
+    setCopyConfirmSourceId(null);
+    setCopySubmitError('');
+    refreshedReadyCopyJobsRef.current.clear();
+    hadActiveCopyJobRef.current = false;
   }, [metaId]);
 
   const { data: siblings = [] } = useQuery({
@@ -557,6 +649,68 @@ export const DetailPage: React.FC = () => {
       pushToast('发布评价失败', 'danger');
     }
   };
+
+  const handleConfirmLocalCopy = async (src: CopySource, targetKey: string) => {
+    if (!canManageLocalCopies || !detail) return;
+    if (copySubmittingRef.current.has(src.source_id)) return;
+    const activeForSource = (localCopies?.jobs ?? []).some(
+      (j) => j.source_id === src.source_id && isActiveLocalCopyState(j.state),
+    );
+    if (activeForSource) {
+      setCopySubmitError('该版本已有进行中的入库任务，请勿重复提交');
+      return;
+    }
+    copySubmittingRef.current.add(src.source_id);
+    setCopySubmittingSourceId(src.source_id);
+    setCopySubmitError('');
+    try {
+      await requestLocalCopy(detail.id, src, targetKey);
+      setCopyConfirmSourceId(null);
+      pushToast('已加入手动入库队列', 'accent');
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['local-copies', 'item', metaId, localCopiesUserScope] }),
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage', localCopiesUserScope] }),
+      ]);
+    } catch (e) {
+      setCopySubmitError(formatLocalCopyError(e, '提交手动入库失败，请稍后重试'));
+    } finally {
+      copySubmittingRef.current.delete(src.source_id);
+      setCopySubmittingSourceId((cur) => (cur === src.source_id ? null : cur));
+    }
+  };
+
+  const handleRetryLocalCopy = async (job: LocalCopyJob) => {
+    if (!canManageLocalCopies || !job.can_retry || copyRetryingRef.current.has(job.job_id)) return;
+    copyRetryingRef.current.add(job.job_id);
+    setRetryingCopyJobs((prev) => ({ ...prev, [job.job_id]: true }));
+    try {
+      await retryLocalCopy(job.job_id);
+      pushToast('已重新提交该项入库任务', 'accent');
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['local-copies', 'item', metaId, localCopiesUserScope] }),
+        qc.invalidateQueries({ queryKey: ['local-copies', 'manage', localCopiesUserScope] }),
+      ]);
+    } catch (e) {
+      pushToast(formatLocalCopyError(e, '重试失败，请稍后重试'), 'danger');
+    } finally {
+      copyRetryingRef.current.delete(job.job_id);
+      setRetryingCopyJobs((prev) => {
+        const next = { ...prev };
+        delete next[job.job_id];
+        return next;
+      });
+    }
+  };
+
+  const copySourceById = new Map<number, CopySource>();
+  for (const src of localCopies?.sources ?? []) {
+    copySourceById.set(src.source_id, src);
+  }
+  const copyTargets = localCopies?.targets ?? [];
+  const itemCopyJobs = localCopies?.jobs ?? [];
+  const playableFileIds = new Set(playableStreams.map((st) => st.file_id));
+  const unmatchedCopyJobs = itemCopyJobs.filter((j) => !playableFileIds.has(j.source_id));
+  const needsCopyTarget = localCopies?.sources.some((source) => source.needs_target);
 
   const stillLightboxList = (detail.stills || []).map((url, i) => ({
     url,
@@ -876,27 +1030,32 @@ export const DetailPage: React.FC = () => {
           needsScrape={needsScrape} onClose={() => setRescrapeOpen(false)} />
       )}
 
-      <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light w-fit">
-        <GlassCapsule size="sm" active={tab === 'overview'} onClick={() => setTab('overview')}>
-          概览
-        </GlassCapsule>
-        {showChaptersTab ? (
-          <GlassCapsule size="sm" active={tab === 'chapters'} onClick={() => setTab('chapters')}>
-            <Sparkles className="w-3.5 h-3.5" /> 剧情章节 ({chapters?.chapters?.length ?? detail.chapter_count ?? 0})
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-full glass-bar edge-light-subtle edge-light w-fit">
+          <GlassCapsule size="sm" active={tab === 'overview'} onClick={() => setTab('overview')}>
+            概览
           </GlassCapsule>
+          {showChaptersTab ? (
+            <GlassCapsule size="sm" active={tab === 'chapters'} onClick={() => setTab('chapters')}>
+              <Sparkles className="w-3.5 h-3.5" /> 剧情章节 ({chapters?.chapters?.length ?? detail.chapter_count ?? 0})
+            </GlassCapsule>
+          ) : null}
+          <GlassCapsule size="sm" active={tab === 'stills'} onClick={() => setTab('stills')}>
+            <ImageIcon className="w-3.5 h-3.5" /> 剧照 ({detail.stills?.length || 0})
+          </GlassCapsule>
+          <GlassCapsule size="sm" active={tab === 'highlights'} onClick={() => setTab('highlights')}>
+            <Star className="w-3.5 h-3.5" /> 高光 ({highlights?.items?.length || 0})
+          </GlassCapsule>
+          <GlassCapsule size="sm" active={tab === 'files'} onClick={() => setTab('files')}>
+            <HardDrive className="w-3.5 h-3.5" /> 文件 ({streams.length || detail.files?.length || 0})
+          </GlassCapsule>
+          <GlassCapsule size="sm" active={tab === 'reviews'} onClick={() => setTab('reviews')}>
+            <MessageSquare className="w-3.5 h-3.5" /> 评价 ({(detail.comments?.length || 0) + annotations.length})
+          </GlassCapsule>
+        </div>
+        {itemCopyJobs.length > 0 && tab !== 'files' ? (
+          <LocalCopyTabStrip jobs={itemCopyJobs} onOpenFilesTab={() => setTab('files')} />
         ) : null}
-        <GlassCapsule size="sm" active={tab === 'stills'} onClick={() => setTab('stills')}>
-          <ImageIcon className="w-3.5 h-3.5" /> 剧照 ({detail.stills?.length || 0})
-        </GlassCapsule>
-        <GlassCapsule size="sm" active={tab === 'highlights'} onClick={() => setTab('highlights')}>
-          <Star className="w-3.5 h-3.5" /> 高光 ({highlights?.items?.length || 0})
-        </GlassCapsule>
-        <GlassCapsule size="sm" active={tab === 'files'} onClick={() => setTab('files')}>
-          <HardDrive className="w-3.5 h-3.5" /> 文件 ({streams.length || detail.files?.length || 0})
-        </GlassCapsule>
-        <GlassCapsule size="sm" active={tab === 'reviews'} onClick={() => setTab('reviews')}>
-          <MessageSquare className="w-3.5 h-3.5" /> 评价 ({(detail.comments?.length || 0) + annotations.length})
-        </GlassCapsule>
       </div>
 
       {/* Tab 1: 概览 */}
@@ -1456,6 +1615,16 @@ export const DetailPage: React.FC = () => {
       {tab === 'files' ? (
         <div className="glass-card p-5 space-y-4">
           <SectionHeader title="可播版本" badge={`${streams.length || detail.files?.length || 0} 个`} />
+          {canManageLocalCopies && copyTargets.length === 0 && needsCopyTarget ? (
+            <div className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-[var(--text-dim)] leading-relaxed">
+                请先在「管理片源」选一个可写的本地文件夹，开启「接收手动保存的副本」。
+              </span>
+              <GlassCapsule size="sm" onClick={() => navigate('/admin?tab=sources')}>
+                前往管理片源
+              </GlassCapsule>
+            </div>
+          ) : null}
           {momentMs !== null && momentSec !== null ? (
             <div className="p-3.5 rounded-2xl bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.4)] flex flex-wrap items-center justify-between gap-2.5 text-xs">
               <div className="space-y-0.5 min-w-0 flex-1">
@@ -1496,6 +1665,14 @@ export const DetailPage: React.FC = () => {
                 canContinueVer || (hasMultipleVersions && (resumeVersionMap.size > 0 || canResume))
                   ? `/play/${detail.id}?t=0&key=${encodeURIComponent(st.key)}`
                   : `/play/${detail.id}?key=${encodeURIComponent(st.key)}`;
+              const copySrc = copySourceById.get(st.file_id);
+              const sourceJob = pickJobForSource(itemCopyJobs, st.file_id);
+              const allowedTargets = getAllowedCopyTargets(copySrc, copyTargets);
+              const hasActiveCopy = Boolean(sourceJob && isActiveLocalCopyState(sourceJob.state));
+              const canSaveToLocal = Boolean(
+                canManageLocalCopies && copySrc?.can_save && allowedTargets.length > 0 && !hasActiveCopy,
+              );
+              const isCopyConfirmOpen = copyConfirmSourceId === st.file_id && canSaveToLocal;
               return (
                 <div
                   key={st.key}
@@ -1504,13 +1681,14 @@ export const DetailPage: React.FC = () => {
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-white truncate" title={label}>{label}</span>
                     <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">
-                      {formatBytes(st.size)}
+                      {st.size > 0 ? formatBytes(st.size) : (copySrc?.kind === 'link' ? '大小未知' : '')}
                     </span>
                   </div>
+                  {copySrc ? <LocalCopySourceLine source={copySrc} /> : null}
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
                     <div className="flex items-center gap-2">
-                      <span>{st.definition || 'HD'}</span>
-                      <span>· {st.library}</span>
+                      {copySrc?.definition || st.definition ? <span>{copySrc?.definition || st.definition} ·</span> : null}
+                      <span>{st.library}</span>
                       {st.has_subtitle ? <span className="text-emerald-400">· 外挂字幕</span> : null}
                       {verHist?.finished ? <span className="text-[var(--ink)]">· 已看完</span> : null}
                       {needExt ? <span className="text-[var(--gold)]">· 建议 libmpv / 外部播</span> : null}
@@ -1560,12 +1738,76 @@ export const DetailPage: React.FC = () => {
                       >
                         mpv://
                       </a>
+                      {canSaveToLocal ? (
+                        <GlassCapsule
+                          size="sm"
+                          active={isCopyConfirmOpen}
+                          onClick={() => {
+                            setCopySubmitError('');
+                            setCopyConfirmSourceId((cur) => (cur === st.file_id ? null : st.file_id));
+                          }}
+                        >
+                          <HardDrive className="w-3 h-3 text-[var(--ink)]" />
+                          {isCopyConfirmOpen ? '收起' : '存到本地库'}
+                        </GlassCapsule>
+                      ) : null}
                     </div>
                   </div>
+                  {isCopyConfirmOpen && copySrc ? (
+                    <LocalCopyConfirmPanel
+                      source={copySrc}
+                      fallbackLabel={label}
+                      fallbackSize={st.size}
+                      targets={allowedTargets}
+                      submitting={copySubmittingSourceId === st.file_id}
+                      errorText={copySubmitError}
+                      onConfirm={(targetKey) => void handleConfirmLocalCopy(copySrc, targetKey)}
+                      onCancel={() => {
+                        setCopyConfirmSourceId(null);
+                        setCopySubmitError('');
+                      }}
+                    />
+                  ) : null}
+                  {sourceJob ? (
+                    <LocalCopyJobCard
+                      job={sourceJob}
+                      compact
+                      canManage={canManageLocalCopies}
+                      retrying={Boolean(retryingCopyJobs[sourceJob.job_id])}
+                      onRetry={(j) => void handleRetryLocalCopy(j)}
+                      onPlayReady={(j) => {
+                        if (j.local_source_id == null) return;
+                        const readyStream = playableStreams.find((s) => s.file_id === j.local_source_id);
+                        const readyKey = readyStream?.key ?? `f${j.local_source_id}`;
+                        navigate(`/play/${detail.id}?key=${encodeURIComponent(readyKey)}`);
+                      }}
+                    />
+                  ) : null}
                 </div>
               );
             })}
           </div>
+          {unmatchedCopyJobs.length > 0 ? (
+            <div className="pt-2 border-t border-[var(--stroke)] space-y-2">
+              <div className="text-xs font-semibold text-white">手动入库任务</div>
+              {unmatchedCopyJobs.map((job) => (
+                <LocalCopyJobCard
+                  key={job.job_id}
+                  job={job}
+                  compact
+                  canManage={canManageLocalCopies}
+                  retrying={Boolean(retryingCopyJobs[job.job_id])}
+                  onRetry={(j) => void handleRetryLocalCopy(j)}
+                  onPlayReady={(j) => {
+                    if (j.local_source_id == null) return;
+                    const readyStream = playableStreams.find((s) => s.file_id === j.local_source_id);
+                    const readyKey = readyStream?.key ?? `f${j.local_source_id}`;
+                    navigate(`/play/${detail.id}?key=${encodeURIComponent(readyKey)}`);
+                  }}
+                />
+              ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
 

@@ -1106,12 +1106,12 @@ class SubtitlePlotService:
 
         hardsub = any("中字" in json.loads(s["version_tags_json"] or "[]") for s in srcs)
 
-        # Tier 1: Local sidecar via non-recursive os.scandir (skips .strm AND cloud mounts by default to prevent QPS spikes & FUSE ENOTCONN!)
+        # A local text sidecar can be used without resolving or opening its STRM target.
         for s in srcs:
-            if not s["is_online"] or s["is_strm"] or not s["file_path"]:
+            if not s["file_path"] or (not s["is_online"] and not s["is_strm"]):
                 continue
             vp = Path(s["file_path"])
-            if not include_cloud and (
+            if (not include_cloud or s["is_strm"]) and (
                 str(s["library_key"] or "") in cloud_keys or is_path_on_cloud_mount(vp, cloud_roots)
             ):
                 continue
@@ -1126,7 +1126,8 @@ class SubtitlePlotService:
                         ep = Path(entry.path)
                         if ep.suffix.lower() not in SUB_EXTS:
                             continue
-                        if ep.stem.lower().startswith(stem_low) or canonical_key.lower() in ep.stem.lower():
+                        same = ep.stem.lower() == stem_low or ep.stem.lower().startswith((stem_low + ".", stem_low + "_"))
+                        if same or (not s["is_strm"] and canonical_key.lower() in ep.stem.lower()):
                             if str(ep) not in seen:
                                 seen.add(str(ep))
                                 found.append({
@@ -1500,6 +1501,8 @@ class SubtitlePlotService:
         cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
         for s in srcs:
             if not s["is_online"] or s["is_strm"] or str(s["library_key"] or "") in cloud_keys:
+                continue
+            if is_path_on_cloud_mount(s["file_path"], _cloud_roots):
                 continue
             txt = self.extract_embedded_subtitle(Path(s["file_path"]))
             if txt:

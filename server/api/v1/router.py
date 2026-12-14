@@ -1164,10 +1164,15 @@ def build_v1_router() -> APIRouter:
             cfg_data["is_cloud_mount"] = bool(payload.is_cloud_mount)
         cfg_data["is_cloud_mount"] = configured_cloud_mount(payload.provider, payload.name, root_path_val, cfg_data)
         with ctx.db.catalog_db() as conn:
+            existing = conn.execute("SELECT root_path, provider FROM libraries WHERE library_key=?",
+                                    (payload.library_key,)).fetchone()
+            if (payload.provider != "local" or cfg_data["is_cloud_mount"] or payload.read_only
+                    or existing and (existing["root_path"] != root_path_val or existing["provider"] != "local")):
+                cfg_data.pop("accept_local_copies", None)
             first_local = (
                 payload.initial_scan and payload.provider in ("local", "strm") and bool(payload.root_path.strip())
                 and not cfg_data["is_cloud_mount"]
-                and not conn.execute("SELECT 1 FROM libraries WHERE library_key=?", (payload.library_key,)).fetchone()
+                and existing is None
             )
             conn.execute(
                 "INSERT INTO libraries(library_key, name, provider, root_path, read_only, writeback_enabled, config_json, created_at, updated_at) "
@@ -1265,6 +1270,8 @@ def build_v1_router() -> APIRouter:
                 new_root = canonical_source_path(rp) if provider in ("local", "strm") else rp
                 if provider in ("emby", "jellyfin"):
                     cfg["base_url"] = new_root
+            if new_root != row["root_path"] or new_ro or cfg.get("is_cloud_mount") or provider != "local":
+                cfg.pop("accept_local_copies", None)
             if provider == "strm":
                 if new_root != row["root_path"] and (payload.config or {}).get("local_placeholders") is not True:
                     cfg.pop("local_placeholders", None)
@@ -1667,6 +1674,9 @@ def build_v1_router() -> APIRouter:
                 s["desktop_smb_path"] = ctx.path_mapper.to_desktop_smb(s["file_path"])
             s["play_direct"] = ctx.signer.signed_stream_url(f"/api/v1/media/play/{s['id']}?mode=direct")
             s["play_remux"] = ctx.signer.signed_stream_url(f"/api/v1/media/play/{s['id']}?mode=remux")
+            if s["is_strm"]:
+                # The upstream URL is needed only by the actual playback response.
+                s["stream_ref"] = s["play_direct"] if s["stream_ref"] else ""
 
         with ctx.db.user_db() as uconn:
             fav = uconn.execute(

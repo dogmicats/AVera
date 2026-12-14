@@ -21,6 +21,7 @@ from server.domains.creators import (
 )
 from server.auth import AuthPrincipal
 from server.context import AppContext
+from server.plugins.manager import PluginManifestError
 from server.rbac import assert_can_download, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
 
 
@@ -116,6 +117,11 @@ class LocalizePostersPayload(BaseModel):
     include_all_remote_fanart: bool = False
 
 
+class CreatorCluePayload(BaseModel):
+    title: str = Field(default="", max_length=1024)
+    uri: str = Field(min_length=1, max_length=8192)
+
+
 class PoolImportPayload(BaseModel):
     source_channel: str = "manual_mcp"
     blocked_keywords: list[str] = Field(default_factory=list)
@@ -125,6 +131,16 @@ class PoolImportPayload(BaseModel):
 class PoolDecisionPayload(BaseModel):
     decision: str  # want | tombstone | defer
     reason: str = "user_skipped"
+
+
+class WaitTarget(BaseModel, extra="forbid"):
+    require_local: bool = False
+    min_resolution: Literal[0, 720, 1080, 2160] = 0
+    subtitled: bool = False
+
+
+class PoolTargetPayload(BaseModel, extra="forbid"):
+    target: WaitTarget | None
 
 
 class PoolChannelUpdatePayload(BaseModel):
@@ -1225,13 +1241,47 @@ def build_m3_router() -> APIRouter:
             links = it.get("links") or []
             ck = str(it.get("number") or it.get("canonical_key") or "")
             if ck and links:
-                ctx.sniffer.ingest_links_for_item(ck, links, source_plugin=payload.source_channel)
+                ctx.sniffer.ingest_links_for_item(ck, links, source_plugin=payload.source_channel, user_id=principal.user_id)
         return ctx.pool.ingest_items(
             payload.items,
             source_channel=payload.source_channel,
             blocked_keywords=payload.blocked_keywords,
             user_id=principal.user_id,
         )
+
+    @router.post("/pool/clues")
+    def save_creator_clue(payload: CreatorCluePayload, principal: AuthPrincipal = Depends(require_user),
+                          ctx: AppContext = Depends(get_ctx)) -> dict:
+        from server.ingest.source_clues import keep_creator_clue
+        try:
+            return keep_creator_clue(ctx.pool, principal.user_id, payload.title, payload.uri)
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+
+    def _delivery_runner(ctx, principal):
+        def run(spec, data):
+            entries = ctx.plugins._action_handlers.copy()
+            # A retry uses the exact plugin selected on the initial request.
+            matches = [v for name, v in entries.items() if name == spec and ":" in spec]
+            if len(matches) != 1:
+                raise FileNotFoundError("未能确定唯一的接收工具")
+            pid, aid = matches[0]["plugin_id"], matches[0]["action_id"]
+            if pid == "local_delete" or matches[0].get("requires_admin") and not principal.is_admin:
+                raise PermissionError("此操作不能用于交付")
+            result = ctx.plugins.invoke_action(pid, aid, data)
+            # An exception after sending is not evidence that nothing reached the tool.
+            if isinstance(result, dict) and result.get("ok") is False and result.get("error"):
+                return {"ok": False, "uncertain": True}
+            return result
+        return run
+
+    @router.post("/pool/items/{item_id}/retry-delivery")
+    def retry_pool_delivery(item_id: int, principal: AuthPrincipal = Depends(require_user),
+                            ctx: AppContext = Depends(get_ctx)) -> dict:
+        try:
+            return ctx.pool.retry_delivery(principal.user_id, item_id, _delivery_runner(ctx, principal))
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
 
     @router.post("/pool/items/batch-decide")
     def pool_batch_decide(
@@ -1241,23 +1291,14 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         act_spec = (payload.trigger_action or "").strip()
         if act_spec:
-            pid_part = act_spec.split(":", 1)[0] if ":" in act_spec else act_spec
+            if ":" not in act_spec:
+                candidates = [k for k, v in ctx.plugins._action_handlers.copy().items() if v["action_id"] == act_spec]
+                if len(candidates) != 1:
+                    raise HTTPException(409, detail="请重新选择接收工具，原选择已不可用或有重名。")
+                act_spec = candidates[0]
+            pid_part = act_spec.split(":", 1)[0]
             if pid_part in ("local_delete",) and principal.role != "admin":
                 raise HTTPException(status_code=403, detail="危险插件动作需要管理员权限")
-
-        def _run_action(spec: str, act_payload: dict[str, Any]) -> dict[str, Any]:
-            if ":" in spec:
-                pid, aid = spec.split(":", 1)
-                return ctx.plugins.invoke_action(pid.strip(), aid.strip(), act_payload)
-            # Allow matching by unique action_id across loaded plugins
-            matches = [
-                (v["plugin_id"], v["action_id"])
-                for v in ctx.plugins._action_handlers.values()
-                if v["action_id"] == spec or f"{v['plugin_id']}:{v['action_id']}" == spec
-            ]
-            if not matches:
-                raise FileNotFoundError(f"插件动作 {spec} 未加载或不存在")
-            return ctx.plugins.invoke_action(matches[0][0], matches[0][1], act_payload)
 
         try:
             return ctx.pool.batch_decide(
@@ -1266,10 +1307,19 @@ def build_m3_router() -> APIRouter:
                 reason=payload.reason,
                 trigger_action=act_spec,
                 user_id=principal.user_id,
-                action_runner=_run_action if act_spec else None,
+                action_runner=_delivery_runner(ctx, principal) if act_spec else None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.put("/pool/items/{item_id}/target")
+    def set_pool_target(item_id: int, payload: PoolTargetPayload, principal: AuthPrincipal = Depends(require_user),
+                        ctx: AppContext = Depends(get_ctx)) -> dict:
+        try:
+            target = payload.target.model_dump() if payload.target else None
+            return ctx.pool.set_target(item_id, target, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
 
     @router.post("/pool/items/{item_id}/decide")
     def pool_decide(
@@ -1460,7 +1510,7 @@ def build_m3_router() -> APIRouter:
         return ctx.sniffer.ingest_links_for_item(
             payload.canonical_key,
             payload.links or payload.raw_text,
-            release_date=payload.release_date,
+            release_date=payload.release_date, user_id=_user.user_id,
         )
 
     @router.post("/ingest/sniff/{canonical_key}/active")
@@ -1470,7 +1520,7 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.sniffer.sniff_for_item(canonical_key, release_date=release_date)
+        return ctx.sniffer.sniff_for_item(canonical_key, release_date=release_date, user_id=_user.user_id)
 
     @router.get("/ingest/sniff/{canonical_key}")
     def sniff_list(
@@ -1478,7 +1528,7 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        items = ctx.sniffer.list_resources(canonical_key)
+        items = ctx.sniffer.list_resources(canonical_key, user_id=_user.user_id)
         return {"ok": True, "canonical_key": canonical_key, "items": items}
 
     @router.get("/ingest/wanted.xml")
@@ -1547,6 +1597,8 @@ def build_m3_router() -> APIRouter:
     ) -> dict[str, Any]:
         try:
             return ctx.plugins.update_plugin(plugin_id, enabled=payload.enabled, config=payload.config)
+        except PluginManifestError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

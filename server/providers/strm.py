@@ -60,6 +60,9 @@ def refresh_link(ctx, row) -> str:
     previous = str(row["stream_ref"] or "")
     path = str(row["file_path"] or "")
     info = json.loads(row["media_info_json"] or "{}")
+    if info.get("strm_identity_conflict"):
+        # Only a metadata scan can prove that the conflicting companion was corrected.
+        return ""
     marker = bool(info.get("strm_zero_probe"))
     placeholder = ctx.resolve_local_media_path(path) if path.lower().endswith(".strm") else None
     if not marker and previous and (placeholder is None or not placeholder.is_file()):

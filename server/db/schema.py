@@ -1256,12 +1256,27 @@ CREATE INDEX IF NOT EXISTS idx_catalog_items_ep_sort ON catalog_items(episode_gr
 CREATE INDEX IF NOT EXISTS idx_actors_profile_source ON actors(profile_source);
 """
 
+CATALOG_SCHEMA_V6 = """
+-- Public media linkage only. Task ownership and activity are stored in user.db.
+CREATE TABLE IF NOT EXISTS local_copy_proofs (
+    local_source_id INTEGER PRIMARY KEY REFERENCES catalog_sources(id) ON DELETE CASCADE,
+    origin_source_id INTEGER NOT NULL,
+    origin_revision TEXT NOT NULL,
+    same_cut INTEGER NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    sha256 TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_copy_origin ON local_copy_proofs(origin_source_id);
+"""
+
 CATALOG_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial dual-DB catalog schema with canonical_key & FTS5", CATALOG_SCHEMA_V1),
     (2, "M2 scraper triage inbox, learned affixes, source circuit breaker, rule packs, recycle bin", CATALOG_SCHEMA_V2),
     (3, "Unified Media Chassis V2: oshash fingerprints, 7-type classifier, multi-episode groups & materialized smart_groups", CATALOG_SCHEMA_V3),
     (4, "Creator Hub & Local Perceptual Video Dedup (vHash, keyframe sliding-window & duplicate_candidates)", CATALOG_SCHEMA_V4),
     (5, "Zero-Touch Creator Metadata Engine: actor locks/sources, external_ids, AI comic-drama episode_sort_num, creator_packs & blocklist", CATALOG_SCHEMA_V5),
+    (6, "Verified independent copies and edition evidence", CATALOG_SCHEMA_V6),
 ]
 
 USER_SCHEMA_V7 = """
@@ -1448,6 +1463,76 @@ CREATE TABLE history_versions (
 );
 """
 
+USER_SCHEMA_V13 = """
+-- A task is an explicit action. Never replay legacy_ext_records, including on upgrade.
+CREATE TABLE IF NOT EXISTS local_copy_jobs (
+    job_id TEXT PRIMARY KEY,
+    identity TEXT NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL,
+    item_id INTEGER NOT NULL,
+    source_id INTEGER NOT NULL,
+    target_key TEXT NOT NULL,
+    choice TEXT NOT NULL,
+    label TEXT NOT NULL,
+    title TEXT NOT NULL,
+    target_name TEXT NOT NULL,
+    state TEXT NOT NULL,
+    failure TEXT NOT NULL DEFAULT '',
+    bytes_done INTEGER NOT NULL DEFAULT 0,
+    bytes_total INTEGER NOT NULL DEFAULT 0,
+    local_source_id INTEGER,
+    generation INTEGER NOT NULL DEFAULT 1,
+    manifest_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_local_copies_owner ON local_copy_jobs(user_id, item_id, updated_at);
+"""
+
+USER_SCHEMA_V14 = """
+-- Per-person clues. Keep pre-upgrade rows and the original ids in the single-user account.
+-- The separately stored private pool payload remains attached to its actual owner.
+CREATE TABLE IF NOT EXISTS sniff_scoped (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL DEFAULT 1,
+    canonical_key TEXT NOT NULL,
+    protocol TEXT NOT NULL DEFAULT 'magnet',
+    title TEXT NOT NULL DEFAULT '',
+    uri TEXT NOT NULL,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    badges_json TEXT NOT NULL DEFAULT '[]',
+    quality_score INTEGER NOT NULL DEFAULT 0,
+    source_plugin TEXT NOT NULL DEFAULT 'builtin',
+    published_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(user_id,canonical_key,uri)
+);
+INSERT OR IGNORE INTO sniff_scoped(id,user_id,canonical_key,protocol,title,uri,file_size,badges_json,
+                                   quality_score,source_plugin,published_at,created_at)
+SELECT id,1,canonical_key,protocol,title,uri,file_size,badges_json,quality_score,source_plugin,published_at,created_at
+FROM sniff_resources s
+WHERE NOT EXISTS(SELECT 1 FROM subscription_pool_items p WHERE p.canonical_key=s.canonical_key
+ AND json_valid(p.meta_json) AND EXISTS (SELECT 1 FROM json_each(p.meta_json,'$.links') WHERE value=s.uri));
+INSERT OR IGNORE INTO sniff_scoped(user_id,canonical_key,protocol,title,uri,file_size,badges_json,
+                                    quality_score,source_plugin,published_at,created_at)
+SELECT p.user_id,s.canonical_key,s.protocol,s.title,s.uri,s.file_size,s.badges_json,s.quality_score,
+       s.source_plugin,s.published_at,s.created_at
+FROM subscription_pool_items p JOIN sniff_resources s ON s.canonical_key=p.canonical_key
+WHERE json_valid(p.meta_json)
+AND EXISTS (SELECT 1 FROM json_each(p.meta_json,'$.links') WHERE value=s.uri);
+CREATE INDEX IF NOT EXISTS idx_sniff_scoped_rank ON sniff_scoped(user_id,canonical_key,quality_score DESC);
+CREATE TABLE IF NOT EXISTS pool_deliveries (
+    user_id INTEGER NOT NULL,
+    item_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(user_id,item_id),
+    FOREIGN KEY(item_id) REFERENCES subscription_pool_items(id) ON DELETE CASCADE
+);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1461,4 +1546,6 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (10, "Annotation provenance and per-source timeline lookup", USER_SCHEMA_V10),
     (11, "Account-scoped radar results and per-target polling history", USER_SCHEMA_V11),
     (12, "Source-bound playback progress and saved moments", USER_SCHEMA_V12),
+    (13, "Owner-scoped manual library saves", USER_SCHEMA_V13),
+    (14, "Private source clues and explicit delivery receipts", USER_SCHEMA_V14),
 ]

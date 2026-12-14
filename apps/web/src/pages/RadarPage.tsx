@@ -40,10 +40,13 @@ import {
   fetchPoolItems,
   fetchPoolTombstones,
   restoreTombstone,
+  retryPoolDelivery,
+  setPoolTarget,
   sniffLinksForItem,
   updatePoolChannel,
   type PoolChannelConfig,
   type PoolItem,
+  type WaitTarget,
 } from '@/api/averaV1';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
@@ -346,6 +349,49 @@ const STATE_LABELS: Record<string, string> = {
   wanted: '已想看', deferred: '已延后', tombstoned: '已忽略',
   owned_sufficient: '已入库', fulfilled: '已入库',
 };
+
+const MIN_RES_OPTIONS: ReadonlyArray<[WaitTarget['min_resolution'], string]> = [[0, '画质不限'], [720, '至少720p'], [1080, '至少1080p'], [2160, '至少4K']];
+const canEditWaitTarget = (it: PoolItem) => !['tombstoned', 'ignored', 'deferred'].includes(it.state);
+const normalizeWaitTarget = (t?: WaitTarget | null): WaitTarget => ({
+  require_local: Boolean(t?.require_local),
+  min_resolution: t?.min_resolution === 720 || t?.min_resolution === 1080 || t?.min_resolution === 2160 ? t.min_resolution : 0,
+  subtitled: Boolean(t?.subtitled),
+});
+const formatWaitTarget = (t?: WaitTarget | null) => t ? [
+  t.require_local ? '本地' : '',
+  t.min_resolution === 2160 ? '4K+' : t.min_resolution === 1080 ? '1080p+' : t.min_resolution === 720 ? '720p+' : '',
+  t.subtitled ? '中字' : '',
+].filter(Boolean).join('·') : '';
+
+function getPoolStatusTags(it: PoolItem): Array<[string, string]> {
+  const tags: Array<[string, string]> = [];
+  const hasTarget = Boolean(formatWaitTarget(it.wait_target));
+  const targetOffline = hasTarget && Boolean(it.target_met) && it.target_online === false;
+  const ownedOffline = Boolean(it.owned) && (it.is_online === false || (Boolean(it.wait_target?.require_local) && Boolean(it.has_local) && it.local_online === false));
+  const isOffline = targetOffline || ownedOffline;
+  const cloudOnly = it.cloud_only === true && !isOffline;
+  if (hasTarget) {
+    if (it.target_met && !targetOffline) tags.push(['目标版已到', 'bg-[var(--soft)] text-[var(--ink)]']);
+    else if (isOffline) tags.push(['已拥有但暂离线', 'bg-[var(--gold)]/15 text-[var(--gold)]']);
+    if (!it.target_met && it.wait_target?.require_local && !it.has_local) tags.push(['本地未到', 'bg-[var(--stroke)] text-[var(--text-primary)]']);
+    if (cloudOnly) tags.push(['只有云端', 'bg-[var(--stroke)] text-[var(--text-dim)]']);
+  } else {
+    if (ownedOffline) tags.push(['已拥有但暂离线', 'bg-[var(--gold)]/15 text-[var(--gold)]']);
+    else if (cloudOnly) tags.push(['只有云端', 'bg-[var(--stroke)] text-[var(--text-dim)]']);
+  }
+  return tags;
+}
+
+const RAW_URI_RE = /(?:magnet:|ed2k:|https?:\/\/|ftp:\/\/|thunder:\/\/|urn:btih:|xt=urn:btih:)\S*/gi;
+const stripRawUri = (s: unknown) => String(s || '').replace(RAW_URI_RE, '').replace(/\s+/g, ' ').trim();
+const formatOrigin = (raw: string, chs: PoolChannelConfig[]) => {
+  const v = stripRawUri(raw);
+  if (!v) return '';
+  if (Object.hasOwn(CHANNEL_LABELS, v)) return CHANNEL_LABELS[v];
+  const name = chs.find(c => c.channel === v)?.name;
+  return name && name !== v ? name : v.startsWith('custom:') ? v.slice(7) : v === 'creator_clue' || v === 'creator_sniff' ? '创作者线索' : v;
+};
+const safeClueNotes = (notes?: string[]) => Array.from(new Set((notes ?? []).map(stripRawUri).filter(Boolean)));
 
 function ignoredReason(reason: unknown) {
   const value = String(reason || '').trim();
@@ -661,7 +707,15 @@ export const RadarPage: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [batchActionSpec, setBatchActionSpec] = useState('');
   const [batchBusy, setBatchBusy] = useState(false);
-  const busy = deciding || batchBusy;
+  const [targetOpenId, setTargetOpenId] = useState<number | null>(null);
+  const [targetDraft, setTargetDraft] = useState<WaitTarget>(() => normalizeWaitTarget());
+  const [savingTargetId, setSavingTargetId] = useState<number | null>(null);
+  const targetBusyRef = React.useRef(false);
+  const targetReqRef = React.useRef(0);
+  const [retryConfirmId, setRetryConfirmId] = useState<number | null>(null);
+  const [retryingId, setRetryingId] = useState<number | null>(null);
+  const retryBusyRef = React.useRef(false), retryReqRef = React.useRef(0);
+  const busy = deciding || batchBusy || savingTargetId !== null || retryingId !== null;
   const [sniffedMap, setSniffedMap] = useState<Record<string, PoolLink[]>>({});
 
   // Custom sub-pool creation & channel policy drawer state
@@ -762,8 +816,13 @@ export const RadarPage: React.FC = () => {
         trigger_action: decision === 'want' && batchActionSpec ? batchActionSpec : undefined,
       });
       const failed = Number(result.failed || 0);
+      const deliveryFailed = Number(result.delivery_failed || 0);
+      const deliveryUnknown = Number(result.delivery_unknown || 0);
       const action = decision === 'want' ? '加入想看' : decision === 'tombstone' ? '忽略' : '延后';
-      if (failed) pushToast(`有 ${failed} 部未能${action}，请刷新后重试`, 'danger');
+      const toolIssue = [deliveryFailed > 0 ? `${deliveryFailed} 部交付失败` : '', deliveryUnknown > 0 ? `${deliveryUnknown} 部结果不明` : ''].filter(Boolean).join('、');
+      if (failed) pushToast(toolIssue ? `有 ${failed} 部未能${action}；其余仅想看已保留（${toolIssue}）` : `有 ${failed} 部未能${action}，请刷新后重试`, 'danger');
+      else if (toolIssue) pushToast(`仅想看已保留：${toolIssue}，未确认交付完成`, deliveryFailed > 0 ? 'danger' : 'info');
+      else if (decision === 'want' && batchActionSpec) pushToast(`已将 ${selectedOnPage.length} 部加入想看并交给工具，待文件出现`, 'accent');
       else pushToast(`已将 ${selectedOnPage.length} 部作品${action}`, 'accent');
       exitBatch();
       await refreshPoolAndRadar();
@@ -822,8 +881,65 @@ export const RadarPage: React.FC = () => {
     }
   };
 
+  useEffect(() => { targetReqRef.current += 1; retryReqRef.current += 1; retryBusyRef.current = false; setTargetOpenId(null); setRetryConfirmId(null); setRetryingId(null); }, [mode, channel, stateFilter, poolView, currentSwipe?.id, authUser]);
+  useEffect(() => () => { targetReqRef.current += 1; retryReqRef.current += 1; }, []);
   useEffect(() => {
-    if (mode !== 'pool' || poolView !== 'swipe' || !currentSwipe || busy || drawer || createPoolOpen || policyOpen) return;
+    if (targetOpenId !== null && !poolItems.some(x => x.id === targetOpenId && canEditWaitTarget(x))) setTargetOpenId(null);
+    if (retryConfirmId !== null && !poolItems.some(x => x.id === retryConfirmId && x.delivery?.state === 'failed' && x.delivery.can_retry)) setRetryConfirmId(null);
+  }, [poolItems, targetOpenId, retryConfirmId]);
+
+  const handleRetryDelivery = async (item: PoolItem) => {
+    if (retryBusyRef.current || busy || poolError || transport.isDemoMode() || item.delivery?.state !== 'failed' || !item.delivery.can_retry) return;
+    const reqId = ++retryReqRef.current;
+    retryBusyRef.current = true;
+    setRetryingId(item.id);
+    try {
+      const res = await retryPoolDelivery(item.id);
+      if (retryReqRef.current === reqId) {
+        setRetryConfirmId(null);
+        const st = String(res?.state || '');
+        pushToast(st === 'sent' ? '已重新交给工具，待文件出现' : st === 'unknown' ? '重试结果不明，请到工具核对' : st === 'failed' ? '重试交付失败，仅想看已保留' : stripRawUri(res?.message) || '已提交重试交付', st === 'sent' ? 'accent' : st === 'failed' ? 'danger' : 'info');
+        await refreshPoolAndRadar();
+      }
+    } catch {
+      if (retryReqRef.current === reqId) { pushToast('重试交付失败，请稍后重试', 'danger'); void refreshPool(); }
+    } finally { if (retryReqRef.current === reqId) { retryBusyRef.current = false; setRetryingId(null); } }
+  };
+
+  const toggleTargetEditor = (item: PoolItem) => {
+    if (!canEditWaitTarget(item) || transport.isDemoMode() || busy) return;
+    if (targetOpenId === item.id) { setTargetOpenId(null); return; }
+    setTargetOpenId(item.id);
+    setTargetDraft(normalizeWaitTarget(item.wait_target));
+  };
+
+  const handleSaveTarget = async (item: PoolItem, next: WaitTarget | null) => {
+    if (targetBusyRef.current || busy || poolError || transport.isDemoMode() || !canEditWaitTarget(item)) return;
+    if (next && !next.require_local && next.min_resolution === 0 && !next.subtitled) return;
+    const reqId = ++targetReqRef.current;
+    const label = item.number || item.canonical_key;
+    const isOwned = Boolean(item.owned) || item.state === 'owned_sufficient' || item.state === 'fulfilled';
+    targetBusyRef.current = true;
+    setSavingTargetId(item.id);
+    try {
+      const res = await setPoolTarget(item.id, next);
+      if (targetReqRef.current === reqId) {
+        setTargetOpenId(null);
+        const msg = !next ? '已恢复普通想看' : res.target_met && res.target_online === false ? '已设目标（已拥有但暂离线）' : res.target_met ? '已满足目标版本' : isOwned ? '已设为只等目标版' : '已加入特定版本等待';
+        pushToast(`${label} ${msg}`, !next || (res.target_met && res.target_online === false) ? 'info' : 'accent');
+      }
+      await refreshPoolAndRadar();
+    } catch (e) {
+      if (targetReqRef.current === reqId) pushToast(`设置等待条件失败，${radarError(e)}`, 'danger');
+      void refreshPool();
+    } finally {
+      targetBusyRef.current = false;
+      setSavingTargetId(null);
+    }
+  };
+
+  useEffect(() => {
+    if (mode !== 'pool' || poolView !== 'swipe' || !currentSwipe || busy || drawer || createPoolOpen || policyOpen || targetOpenId !== null) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.repeat || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented) return;
       if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('input, textarea, select, [role="dialog"]'))) return;
@@ -834,7 +950,7 @@ export const RadarPage: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [mode, poolView, currentSwipe, busy, drawer, createPoolOpen, policyOpen]);
+  }, [mode, poolView, currentSwipe, busy, drawer, createPoolOpen, policyOpen, targetOpenId]);
 
   const handleSniff = async (ck: string) => {
     setSniffing(ck);
@@ -1202,8 +1318,15 @@ export const RadarPage: React.FC = () => {
 
   const renderPoolCard = (item: ReviewItem) => {
     const it = { ...item, cover: item.cover || item.payload?.poster_url };
-    const number = it.number || it.canonical_key;
+    const untitledClue = /^CR-[0-9A-F]{24}$/.test(it.canonical_key);
+    const number = untitledClue ? '待确认作品' : it.number || it.canonical_key;
     const source = channelLabel(it.source_channel, poolChannels.find(ch => ch.channel === it.source_channel)?.name);
+    const uniqueOrigins = Array.from(new Set((it.origins ?? []).map(o => formatOrigin(o, poolChannels)).filter(Boolean)));
+    const displaySource = source === '其他来源' && uniqueOrigins[0] ? uniqueOrigins[0] : source;
+    const extraOrigins = uniqueOrigins.filter(o => o !== displaySource);
+    const clueNotes = safeClueNotes(it.clue_notes);
+    const delivery = it.delivery;
+    const deliveryDetail = delivery ? stripRawUri(delivery.message) : '';
     const swipe = poolView === 'swipe';
     const checked = selectedIds.includes(it.id);
     const comparison = it.payload?.compare;
@@ -1212,12 +1335,18 @@ export const RadarPage: React.FC = () => {
     const existingLinks = it.links?.length ? it.links : importedLinks
       .filter(uri => /^(magnet:|ed2k:)/i.test(uri)).map(uri => ({ uri }));
     const resources: PoolLink[] = sniffedMap[it.canonical_key]?.length ? sniffedMap[it.canonical_key] : existingLinks;
-    const sniffButton = (
+    const sniffButton = !untitledClue && (
       <GlassCapsule size="sm" disabled={!!sniffing || transport.isDemoMode()} onClick={() => void handleSniff(it.canonical_key)}>
         <Magnet className="size-3.5" />
         {sniffing === it.canonical_key ? '嗅探中…' : swipe ? '嗅探磁力' : '磁力'}
       </GlassCapsule>
     );
+    const canWaitTarget = canEditWaitTarget(it);
+    const targetSummary = formatWaitTarget(it.wait_target);
+    const statusTags = getPoolStatusTags(it);
+    const canOpenFiles = Boolean(it.owned && it.matched_item_id && it.matched_item_id > 0);
+    const targetOpen = canWaitTarget && targetOpenId === it.id;
+    const isOwned = Boolean(it.owned) || it.state === 'owned_sufficient' || it.state === 'fulfilled';
 
     return (
       <article key={it.id} className={`group glass-card flex min-w-0 flex-col overflow-hidden ${swipe ? 'mx-auto max-w-xl edge-light' : ''} ${checked ? 'ring-2 ring-[var(--ink)]' : ''}`}>
@@ -1230,7 +1359,7 @@ export const RadarPage: React.FC = () => {
             className="absolute inset-0 w-full h-full object-cover object-[50%_20%]" />}
           <div className="absolute inset-x-0 top-0 flex items-start justify-between gap-1.5 p-2.5 text-[11px] font-medium">
             <div className="flex min-w-0 items-center gap-1.5">
-              <span className="truncate rounded-full bg-[var(--bg-root)]/80 px-2 py-1 backdrop-blur-md" title={source}>{source}</span>
+              <span className="truncate rounded-full bg-[var(--bg-root)]/80 px-2 py-1 backdrop-blur-md" title={displaySource}>{displaySource}</span>
               <span className="shrink-0 rounded-full bg-[var(--soft)] px-2 py-1 text-[var(--ink)]">{STATE_LABELS[it.state] || '待审'}</span>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
@@ -1261,6 +1390,26 @@ export const RadarPage: React.FC = () => {
             {!!it.owned_marks?.length && <MarkBadges marks={it.owned_marks} size="xs" />}
             <span>→ {comparison?.incoming_label || '更高画质'}</span>
           </div>}
+          {(statusTags.length > 0 || targetSummary || canOpenFiles) && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] leading-4">
+              {statusTags.map(([text, tone]) => <span key={text} className={`rounded-full px-2 py-0.5 font-medium ${tone}`}>{text}</span>)}
+              {targetSummary && <span className="rounded-full border border-[var(--stroke-hi)] bg-[var(--bg-root)]/45 px-2 py-0.5 text-[var(--text-dim)]" title="已选等待条件">{it.target_met ? '' : '等 '}{targetSummary}</span>}
+              {canOpenFiles && <button type="button" onClick={() => navigate(`/item/${it.matched_item_id}?tab=files`)} className="ml-auto shrink-0 cursor-pointer text-[var(--ink)] hover:underline">查看文件 ›</button>}
+            </div>
+          )}
+          {extraOrigins.length > 0 && <div className="flex flex-wrap items-center gap-1 text-[11px] text-[var(--text-dim)]" title={uniqueOrigins.join(' · ')}><span className="max-w-full truncate rounded-full bg-[var(--stroke)] px-2 py-0.5">另见：{extraOrigins.slice(0, 2).join(' · ')}{extraOrigins.length > 2 ? ` +${extraOrigins.length - 2}` : ''}</span></div>}
+          {clueNotes.length > 0 && <p className="truncate text-[11px] text-[var(--text-dim)]" title={clueNotes.join(' · ')}>线索：{clueNotes.slice(0, 2).join(' · ')}{clueNotes.length > 2 ? ` +${clueNotes.length - 2}` : ''}</p>}
+          {delivery && (
+            <div className={`flex flex-wrap items-center justify-between gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] ${delivery.state === 'failed' ? 'border-[var(--danger)]/30 bg-[var(--danger)]/10 text-[var(--danger)]' : delivery.state === 'unknown' ? 'border-[var(--gold)]/30 bg-[var(--gold)]/10 text-[var(--gold)]' : 'border-[var(--stroke-hi)] bg-[var(--bg-root)]/45 text-[var(--text-dim)]'}`}>
+              <span className="min-w-0 flex-1 break-words" title={deliveryDetail || undefined}>{delivery.state === 'sent' ? '已交给工具，待文件出现' : delivery.state === 'sending' ? '正在交给工具…' : delivery.state === 'unknown' ? '交付结果不明，请到工具核对' : `交付失败${deliveryDetail ? `：${deliveryDetail}` : '，仅想看已保留'}`}</span>
+              {delivery.state === 'failed' && delivery.can_retry && !transport.isDemoMode() && (retryConfirmId === it.id ? (
+                <span className="flex shrink-0 items-center gap-1">
+                  <button type="button" disabled={busy || poolError} onClick={() => void handleRetryDelivery(it)} className="cursor-pointer rounded-full bg-[var(--soft)] px-2 py-0.5 font-medium text-[var(--ink)] disabled:opacity-50">{retryingId === it.id ? '重试中…' : '确认重试'}</button>
+                  <button type="button" disabled={busy} onClick={() => setRetryConfirmId(null)} className="cursor-pointer rounded-full bg-[var(--stroke)] px-2 py-0.5 text-[var(--text-dim)]">取消</button>
+                </span>
+              ) : <button type="button" disabled={busy || poolError} onClick={() => setRetryConfirmId(it.id)} className="shrink-0 cursor-pointer rounded-full border border-[var(--stroke-hi)] bg-[var(--bg-root)]/55 px-2 py-0.5 font-medium text-[var(--text-primary)] hover:border-[var(--ink)] disabled:opacity-50">重试交付</button>)}
+            </div>
+          )}
 
           {resources.length > 0 && <div className="space-y-1 text-xs">
             <div className="flex items-center justify-between pb-1 text-[var(--text-dim)]">
@@ -1293,6 +1442,37 @@ export const RadarPage: React.FC = () => {
             <GlassCapsule size="sm" disabled={busy} onClick={() => void handleDecision(it, 'ignored')}>忽略</GlassCapsule>
             {sniffButton}
           </div>}
+          {canWaitTarget && (
+            <div className="border-t border-[var(--stroke)]/60 pt-2">
+              <button type="button" aria-expanded={targetOpen} disabled={busy || transport.isDemoMode()} onClick={() => toggleTargetEditor(it)}
+                className="flex w-full cursor-pointer items-center justify-between text-[11px] text-[var(--text-dim)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50">
+                <span>等特定版本</span>
+                <ChevronDown className={`size-3 transition-transform ${targetOpen ? 'rotate-180' : ''}`} />
+              </button>
+              {targetOpen && (
+                <div className="mt-2 space-y-2 rounded-xl border border-[var(--stroke)] bg-[var(--bg-root)]/55 p-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[var(--text-primary)]">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5"><input type="checkbox" checked={targetDraft.require_local} disabled={busy} onChange={e => setTargetDraft(d => ({ ...d, require_local: e.target.checked }))} className="accent-[var(--accent)]" />只等本地文件</label>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5"><input type="checkbox" checked={targetDraft.subtitled} disabled={busy} onChange={e => setTargetDraft(d => ({ ...d, subtitled: e.target.checked }))} className="accent-[var(--accent)]" />有中文字幕</label>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1" role="group" aria-label="最低画质">
+                    {MIN_RES_OPTIONS.map(([val, label]) => (
+                      <button type="button" key={val} disabled={busy} aria-pressed={targetDraft.min_resolution === val} onClick={() => setTargetDraft(d => ({ ...d, min_resolution: val }))}
+                        className={`cursor-pointer rounded-full px-2 py-0.5 text-[11px] ${targetDraft.min_resolution === val ? 'bg-[var(--soft)] font-medium text-[var(--ink)]' : 'bg-[var(--stroke)] text-[var(--text-dim)] hover:text-[var(--text-primary)]'}`}>{label}</button>
+                    ))}
+                  </div>
+                  <p className="text-[10px] leading-4 text-[var(--text-dim)]">选填 · 仅同一版本同时满足，仅影响本账号此条</p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <PrimaryCta size="sm" disabled={busy || !(targetDraft.require_local || targetDraft.min_resolution > 0 || targetDraft.subtitled) || poolError || transport.isDemoMode()} onClick={() => void handleSaveTarget(it, targetDraft)}>
+                      {savingTargetId === it.id ? '提交中…' : isOwned || it.state === 'wanted' ? '只等目标版' : '加入等待'}
+                    </PrimaryCta>
+                    {Boolean(it.wait_target) && <GlassCapsule size="sm" disabled={busy || poolError || transport.isDemoMode()} onClick={() => void handleSaveTarget(it, null)}>恢复普通想看</GlassCapsule>}
+                    <GlassCapsule size="sm" disabled={busy} onClick={() => setTargetOpenId(null)}>取消</GlassCapsule>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </article>
     );

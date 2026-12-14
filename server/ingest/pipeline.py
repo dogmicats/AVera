@@ -305,6 +305,7 @@ class AutoIngestPipeline:
                     "library_key=excluded.library_key, file_path=excluded.file_path, "
                     "has_nfo=excluded.has_nfo, is_non_standard=excluded.is_non_standard, "
                     "stage=CASE WHEN ingest_pipeline_jobs.state IN ('done','failed') THEN 0 ELSE ingest_pipeline_jobs.stage END, "
+                    "stage_results_json=json_remove(ingest_pipeline_jobs.stage_results_json,'$.warmup_only'), "
                     "state='pending', last_error='', updated_at=excluded.updated_at",
                     (ck, lkey, fp, has_nfo, is_ns, now, now),
                 )
@@ -318,6 +319,26 @@ class AutoIngestPipeline:
                 else:
                     self.start_worker()
         return {"ok": True, "enqueued": len(enqueued_cks), "canonical_keys": enqueued_cks}
+
+    def enqueue_local_warmup(self, key: str, library_key: str, path: str) -> None:
+        """After a verified save, fill in local-only assets without another scrape or auto-organize."""
+        now = utc_now_iso()
+        with self.db.user_db() as conn:
+            conn.execute(
+                "INSERT INTO ingest_pipeline_jobs(canonical_key,library_key,file_path,stage,state,"
+                "stage_results_json,created_at,updated_at) VALUES(?,?,?,1,'pending',?, ?, ?) "
+                "ON CONFLICT(canonical_key) DO UPDATE SET "
+                "stage=CASE WHEN state='done' THEN 1 ELSE MIN(stage,1) END, "
+                "stage_results_json=CASE WHEN state='done' THEN "
+                "json_set(stage_results_json,'$.warmup_only',json('true')) ELSE stage_results_json END,"
+                "state='pending',updated_at=excluded.updated_at,finished_at='' "
+                "WHERE state IN ('done','pending','deferred_night')",
+                (key, library_key, path, '{"warmup_only":true}', now, now),
+            )
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._wake.set()
+        else:
+            self.start_worker()
 
     @staticmethod
     def _error_group_key(raw_error: str) -> str:
@@ -670,7 +691,7 @@ class AutoIngestPipeline:
         )
         try:
             for st_num, cfg_key, fn in stages_plan:
-                if stage >= st_num:
+                if stage >= st_num or results.get("warmup_only") and st_num != 2:
                     continue
                 decision = self._stage_allowed_now(str(cfg.get(cfg_key) or "immediate"), cfg, force_night=force_night)
                 if decision == "defer":
@@ -689,6 +710,8 @@ class AutoIngestPipeline:
                     return {"ok": True, "stage": stage, "state": "pending", "canonical_key": canonical_key}
                 self._save_job_progress(canonical_key, stage, "running", results)
 
+            if not deferred and results.pop("warmup_only", False):
+                stage = 4
             final_state = "deferred_night" if deferred else "done"
             self._save_job_progress(
                 canonical_key,
@@ -995,18 +1018,29 @@ class AutoIngestPipeline:
     def _run_stage2(self, job: dict[str, Any], _cfg: dict[str, Any], *, user_id: int = 1) -> dict[str, Any]:
         ck = str(job["canonical_key"])
         lkey = str(job.get("library_key") or "")
-        is_cloud, is_strm = self._item_cloud_flags(ck, lkey)
+        # A title can have several mounted, link and local sources. Only feed a
+        # verified local file to local analysis, even if the queue saw the link last.
+        from server.media.live_portrait import resolve_local_item_video
+
+        with self.db.catalog_db() as conn:
+            item = conn.execute("SELECT id FROM catalog_items WHERE canonical_key=?", (ck,)).fetchone()
+            preferred = conn.execute(
+                "SELECT id FROM catalog_sources WHERE item_id=? AND library_key=? AND file_path=?",
+                (item["id"], lkey, job.get("file_path") or ""),
+            ).fetchone() if item else None
+        selected = resolve_local_item_video(self.db, item["id"], preferred["id"] if preferred else 0) if item else None
+        guarded = not selected
         out: dict[str, Any] = {
             "palette_ok": False,
             "banner_ok": False,
             "frame_poster_ok": False,
             "local_subtitles": 0,
             "embedded_sub_extracted": False,
-            "cloud_guarded": is_cloud or is_strm,
+            "cloud_guarded": guarded,
         }
 
         # 0. Auto non-black skip-intro frame thumbnail for unscraped local videos missing poster_path (STRICTLY skipped on cloud/strm!)
-        if not is_cloud and not is_strm:
+        if not guarded:
             try:
                 from server.media.fingerprint import extract_skip_intro_previews, extract_smart_frame_poster
                 with self.db.catalog_db() as cconn:
@@ -1014,14 +1048,8 @@ class AutoIngestPipeline:
                         "SELECT id, poster_path, extrafanart_json, runtime_sec, content_type FROM catalog_items WHERE canonical_key = ?",
                         (ck,),
                     ).fetchone()
-                    src_fp = str(job.get("file_path") or "")
+                    src_fp = str(selected[1])
                     if prow and not str(prow["poster_path"] or "").strip():
-                        if not src_fp:
-                            srow = cconn.execute(
-                                "SELECT file_path FROM catalog_sources WHERE item_id = ? AND is_online = 1 AND is_strm = 0 LIMIT 1",
-                                (int(prow["id"]),),
-                            ).fetchone()
-                            src_fp = str(srow["file_path"]) if srow else ""
                         if src_fp and Path(src_fp).is_file() and Path(src_fp).stat().st_size >= 16_384:
                             frame_dir = self.db.db_dir.parent / "assets" / "frame_posters"
                             out_poster = extract_smart_frame_poster(
@@ -1042,10 +1070,11 @@ class AutoIngestPipeline:
                                     if prevs:
                                         upd_extra = json.dumps(prevs, ensure_ascii=False)
                                 cconn.execute(
-                                    "UPDATE catalog_items SET poster_path = ?, extrafanart_json = ?, updated_at = ? WHERE id = ?",
-                                    (out_poster, upd_extra, utc_now_iso(), int(prow["id"])),
+                                    "UPDATE catalog_items SET poster_path = ?, extrafanart_json = ?, updated_at = ? "
+                                    "WHERE id=? AND COALESCE(poster_path,'')='' AND extrafanart_json=?",
+                                    (out_poster, upd_extra, utc_now_iso(), int(prow["id"]), prow["extrafanart_json"]),
                                 )
-                                out["frame_poster_ok"] = True
+                                out["frame_poster_ok"] = bool(cconn.execute("SELECT changes()").fetchone()[0])
             except Exception:
                 pass
 
@@ -1096,7 +1125,7 @@ class AutoIngestPipeline:
         try:
             subs = self.subtitles.discover_subtitles(ck, include_cloud=False)
             out["local_subtitles"] = len(subs)
-            if not subs and not is_cloud and not is_strm:
+            if not subs and not guarded:
                 ext_res = self.subtitles.extract_embedded_soft_sub(ck)
                 if ext_res and ext_res.get("ok"):
                     out["embedded_sub_extracted"] = True
@@ -1104,7 +1133,7 @@ class AutoIngestPipeline:
             pass
 
         # 4. Auto perceptual video fingerprinting for local non-JAV videos (STRICTLY skipped on cloud/strm!)
-        if self.perceptual_dedup is not None and not is_cloud and not is_strm:
+        if self.perceptual_dedup is not None and not guarded:
             try:
                 vres = self.perceptual_dedup.index_single_item(ck)
                 if vres and int(vres.get("indexed") or 0) > 0:

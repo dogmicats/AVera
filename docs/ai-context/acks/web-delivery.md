@@ -40,3 +40,30 @@
 - 真实 NAS 另起只读隔离实例，首次可查约 0.15 秒，范围请求 206，确认解码。首轮触发内存保护主动撤销。加 1 GiB 约束后独立重跑，10、30、60 秒累计 56、184、338 来源，101.729 秒 498 来源 481 作品，7 组多版。复登收藏与 38 秒对应原版。匿名内存约 193 MiB，未发生 OOM。实例和网络已撤，原服务标识、卷及重启计数不变。不并作同一次真实冷盘浏览器成绩。
 - 协作记录：Neon 经本机订阅 CLI 在隔离副本主责 startlocal、continuous、radar、report、resumeui、private、cloudentry、syncui。Codex 采纳两入口刷新和手动换版，去掉多余的重复成功判断与限制手动重试次数，保留原请求代际与手势，不改核心播放参数。Neon 复核要求恢复实测和图证，补齐真实截图由整合端核看，未向评审发送媒体或原图。最终意见为 Windows 首份无新阻断，未替其他客户端确认视觉。
 - 本地证据均在 `.avera-local/delivery/`。delivery-suite3、verify-index01、rc01-late、rc01-backup、rc01-migrate、rc01-interrupted、成品 验证01-AVera-switch、nas-cap 等日志。中断、无权限、断链与重启均已实际触发。以合成数据验证外站中断分支，不声称联网覆盖；弹幕沿用用户豁免，不作通过记录。
+
+### 02 在制 · 2026-12-14 18:52 · 持续到达、云端与本地
+
+- 重读本机 STRM 全文、T01–T08、旧 self IngestCard 及服务器 enqueue、triage、worker 原分支。旧代码、私有部署和配置不入本仓，不将已迁入的历史表变为执行队列。当前示例 favorite_ingest 仅向暂存表写记录，不能宣称真实搬运。沿用现有公开的来源、整理和插件接口。Neon 赞成按原详情及整理接续，要求未授权入口不空转，落位和确认分开。
+- 开发范围接续上一批，补充 server/ingest/{local_copies,copy_files}.py、server/api/v1/local_copies.py、server/app.py、server/plugins/manager.py、server/scraper/organizer.py、server/providers/base.py、server/ai/{subtitles,vision}.py、server/media/ 下本地处理与缓存、来源选用，相关库表、路由、连接与测试 tests/test_local_copies.py、tests/test_cloud_materials.py，以及现有来源接入、管理与订阅。服务端只对管理员明确允许的接收库进行逐次、单源、非覆盖式新增。实际试验只用可丢弃的独立目录和人工生成视频。通用储存核对在核心，特定直链取数仅走有授权声明的可停用外部提供方。无执行方只保留播放。无自动转存、不改内核或删除、重命名原件。
+- Web 由 Neon 在隔离副本实作，整合范围 apps/web/src/api/{localCopies,averaV1}.ts、components/{LocalCopies,admin/CategorySourceConfigPanel,admin/ScraperQualityOrganizerPanels}.tsx、pages/{DetailPage,PlayerPage,RadarPage,LibraryPage}.tsx 及本机迁移面板、必要类型与状态。目标是原入口可用，不重排已满意布局。第一份始终独立，后续测试不能在其目录运行。
+
+- 19:04 补充 server/plugins/available/owned_http_export 公开可选来源适配及现有插件页。只有管理员配置确切媒体库、自有或获完整保存授权的地址范围并启用后，才允许显式读取一个普通完整文件。不开默认获取，不跟随跳转，不借用播放权限、会话或凭据。上游登录、特定厂商及个人挂载仍走外部扩展。人工测试的临时来源独立本地，样本清理仅限自建目录。
+
+- 第二份补充登记（2026-12-14 19:30）。B02、B04、P05 与 S03 联动，纳入 server/ingest/{pool,inventory,sniffer,source_clues}.py、server/api/v1/{m3,m35}_router.py、server/compat/m35_compat.py、server/domains/media_experience.py、apps/web 的 RadarPage、CreatorWallView、CreatorDiscoverView、伴侣入口 apps/userscript/ 的状态反馈、对应测试及前述相关文件。仅对明确保存的个人线索留来源与回执，不自动请求资源或启用第三方工具。
+
+- P03/P04、P08 与 S01–S03｜01、02 管理与播放｜UX-02-a，2026-12-14 19:36 新增巡检规约后复核本机专用队列为 HIGH_NOT_STARTED，待办和回执为空。不向普通账号转派额外检查。待独立核对关注后检查的实际范围、来源类型选择和观看中断的选择。主线已复现跳往管理首页、拖到未解码处误记秒数，改为来源设置直达和确认画面后再更新位置，分别用实际挂载式受控分段和直链对照。下一步按新证据复核，主线继续，不将专用体验巡检列作通过。
+
+- 19:51 联调发现旧交付日志重复标题（合并为同版本前批小节）及 Windows 本机版关闭窗口后用托盘退出偶发常驻。增补 deploy/windows/launcher.py、tests/test_portable_exit.py，限定本次服务优雅停止和退出复验，不动播放内核、端口、恢复方式或旧归档。02 Neon 正式复核要求消除回归，补齐成品冷启动、跨版恢复、空态及无权限、切源、一键想看与拒收重试证据，明确真实网盘未测。19:47 专用巡检通道仍 HIGH_NOT_STARTED，未借用常规账号。
+
+### 03 衔接准备 · 2026-12-14 19:51 · 打开就知道有哪些值得看
+
+- 正式双端策划已对读 B05、C02–04、P03/04/07。Codex 主张把实际到达、关注原因和未查完的来源带回原页面，看片候选与长期态分离。Neon 独立同意首页/雷达辅助入口、原卡片与详情轻入口，补充以手动确认代替曝光清零、单标签会话保留、未查完分开。保留主视觉、排序、播放、收藏路径，核实手感后回写。
+- 接续 02 只在封存后集成。开发范围 server/{db/schema,app,context}.py、server/ingest/{pool,inventory}.py、server/ai/search_and_curate.py、server/domains 与 server/api/v1 下发现、内容变化、选择及本地证据模块，相关测试、便携封装与开发台账。Web 由 Neon 在隔离副本实作，涉及 apps/web/src 下首页、发现、雷达、卡片、详情、路由外壳、原有返回/会话和配套类型、组件、查询；主线复核和实测。不得将单次操作变成默认偏好、代用户阅完或新增强制退出步骤。
+
+### 02 留存 · 2026-12-14 19:59:42 · 内容到达与本地保存
+
+- Windows 本机程序、独立压缩包及 25 张截图留存于第 02 份目录。SHA256 26abed9e30d4940aac3f13e22c8c7490873bdf0bf38160d28c2bb6e5843fe506。解压核对 2527 个文件，实测页 390 / 1366 宽度内容齐全，无横向溢出。开发仓无成品和私人数据。
+- 以同源本机样本运行创作者页及伴侣脚本，接收 1 条 2 来源，拒收→确认重试→待文件→实际扫描。非确定作品不误关联。空池和一键想看、普通账号可见与不可保存核对，无越权接收目录。进阶等待从独立的远端 4K、本地 720 中字和 1080 外语，到同一份 1080 中字文件。断开再接入不增条。HTTP 22/22，含拒绝和冲突应答。
+- 复现拖动到 89 秒未到达时，旧逻辑错误地把 89 写成已看；仅用解码就绪且非 seeking 的位置，暂停无提示，挂载约 8.49 秒手动接上 7 秒、两版各记 7 和 14；自管 HTTP 206 长等待另剪辑从头，离开无新请求。48,099,813 字节全量保存，合并重复请求，远端关闭后本地按红、蓝、绿画面复核并从 46 秒续播，评级收藏独立保留。双剪辑预览和截帧逐像素取样核对。
+- 复现托盘偶发退出迟滞，现场只剩 Server.wait_closed 等待传输收尾，应用未进入关闭回调。Windows 本机限定网络排空，保留生命周期关闭。最终包从 01 跨版带入两账号只读副本，拒损坏拒覆盖。另从原版带入四星、收藏、备注、进度，新版改五星实播重启 5 次再回原版仍四星，未运行的目录内容摘要始终不变。5 次退出 2.78 / 2.69 / 2.57 / 10.06 / 8.75 秒。
+- Neon 原意见有条件放行，要求清零回归、整包冷启动、迁入、空态权限、旧想看及异常手动切换证据。主线已逐项复验并留图。上述样本不代表商业网盘或第三方工具兼容认证。专用额外巡检通道留存前仍为 HIGH_NOT_STARTED，待该通道复核。
