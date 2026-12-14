@@ -705,6 +705,8 @@ class ContrastPair {
     required this.frontUrl,
     required this.frontKind,
     required this.backUrl,
+    this.liveCoverWide = '',
+    this.liveCover = '',
   });
 
   final int id;
@@ -716,21 +718,69 @@ class ContrastPair {
   final String frontUrl;
   final String frontKind;
   final String backUrl;
+  final String liveCoverWide;
+  final String liveCover;
 
   factory ContrastPair.fromJson(Map<String, dynamic> json) {
-    final front = (json['front'] as Map<String, dynamic>?) ?? const {};
-    final back = (json['back'] as Map<String, dynamic>?) ?? const {};
-    final ar = ((json['aspect_ratio'] as num?)?.toDouble() ?? 1.5).clamp(0.45, 2.4);
+    final front = json['front'] is Map ? json['front'] as Map : const {};
+    final back = json['back'] is Map ? json['back'] as Map : const {};
+    final rawAr = _parseFiniteNum(json['aspect_ratio']);
+    final ar = (rawAr != null && rawAr > 0 ? rawAr : 1.5).clamp(0.45, 2.4);
     return ContrastPair(
-      id: (json['id'] as num?)?.toInt() ?? 0,
-      canonicalKey: '${json['canonical_key'] ?? ''}',
-      number: '${json['number'] ?? ''}',
+      id: _parseFiniteNum(json['id'])?.toInt() ?? 0,
+      canonicalKey: '${json['canonical_key'] ?? ''}'.trim(),
+      number: '${json['number'] ?? ''}'.trim(),
       title: '${json['title'] ?? ''}',
       actor: '${json['actor'] ?? ''}',
       aspectRatio: ar,
-      frontUrl: '${front['url'] ?? ''}',
+      frontUrl: _optTrimmedString(front['url']),
       frontKind: '${front['kind'] ?? 'sfw_photo'}',
-      backUrl: '${back['url'] ?? ''}',
+      backUrl: _optTrimmedString(back['url']),
+      liveCoverWide: _optTrimmedString(json['live_cover_wide']),
+      liveCover: _optTrimmedString(json['live_cover']),
+    );
+  }
+}
+
+class ActorStill {
+  const ActorStill({
+    required this.id,
+    this.canonicalKey = '',
+    this.number = '',
+    required this.url,
+    this.ratio = 1.5,
+    this.liveCoverWide = '',
+    this.liveCover = '',
+  });
+
+  final int id;
+  final String canonicalKey;
+  final String number;
+  final String url;
+  final double ratio;
+  final String liveCoverWide;
+  final String liveCover;
+
+  String get workKey {
+    if (id > 0) return 'm:$id';
+    if (canonicalKey.isNotEmpty) return 'k:$canonicalKey';
+    if (number.isNotEmpty) return 'n:$number';
+    return 'u:$url';
+  }
+
+  static ActorStill? tryFromJson(Map<String, dynamic> json) {
+    final url = _optTrimmedString(json['url']);
+    if (url.isEmpty) return null;
+    final rawRatio = _parseFiniteNum(json['ratio']);
+    final ratio = (rawRatio != null && rawRatio > 0) ? rawRatio : 1.5;
+    return ActorStill(
+      id: _parseFiniteNum(json['id'])?.toInt() ?? 0,
+      canonicalKey: _optTrimmedString(json['canonical_key']),
+      number: _optTrimmedString(json['number']),
+      url: url,
+      ratio: ratio,
+      liveCoverWide: _optTrimmedString(json['live_cover_wide']),
+      liveCover: _optTrimmedString(json['live_cover']),
     );
   }
 }
@@ -1084,6 +1134,8 @@ int _parseRuntimeSec(Map<String, dynamic> json) {
   final sec = hasCanonical ? rawRuntime.round() : (rawRuntime * 60).round();
   return sec > 0 ? sec : 1;
 }
+
+String _optTrimmedString(dynamic raw) => raw is String ? raw.trim() : '';
 
 List<String> _strList(dynamic raw) {
   if (raw is List) {

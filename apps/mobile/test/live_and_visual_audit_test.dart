@@ -19,6 +19,9 @@ import 'package:avera/pages/tools_settings_pages.dart';
 import 'package:avera/theme/avera_theme.dart';
 import 'package:avera/theme/avera_tokens.dart';
 import 'package:avera/widgets/glass_kit.dart';
+import 'package:avera/widgets/contrast_flip_card.dart';
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -181,10 +184,10 @@ MockClient _buildFixtureClient() {
       body = {
         'ok': true,
         'items': [
-          {'id': 101, 'canonical_key': 'AVERA-101', 'number': 'AVERA-101', 'title': '午夜星海', 'actor': '林初夏', 'aspect_ratio': 1.5, 'front': {'kind': 'sfw_photo', 'url': ''}, 'back': {'kind': 'nsfw_still', 'url': ''}},
-          {'id': 102, 'canonical_key': 'AVERA-204', 'number': 'AVERA-204', 'title': '秋日胶片', 'actor': '白石葵', 'aspect_ratio': 0.72, 'front': {'kind': 'sfw_photo', 'url': ''}, 'back': {'kind': 'nsfw_still', 'url': ''}},
-          {'id': 103, 'canonical_key': 'AVERA-309', 'number': 'AVERA-309', 'title': '霓虹雨夜', 'actor': '浅川璃', 'aspect_ratio': 1.33, 'front': {'kind': 'sfw_photo', 'url': ''}, 'back': {'kind': 'nsfw_still', 'url': ''}},
-          {'id': 104, 'canonical_key': 'AVERA-412', 'number': 'AVERA-412', 'title': '清晨海岸', 'actor': '星野遥', 'aspect_ratio': 1.5, 'front': {'kind': 'sfw_photo', 'url': ''}, 'back': {'kind': 'nsfw_still', 'url': ''}},
+          {'id': 101, 'canonical_key': 'AVERA-101', 'number': 'AVERA-101', 'title': '午夜星海', 'actor': '林初夏', 'aspect_ratio': 1.5, 'front': {'kind': 'sfw_photo', 'url': '/audit/front/101'}, 'back': {'kind': 'nsfw_still', 'url': '/audit/back/101'}},
+          {'id': 102, 'canonical_key': 'AVERA-204', 'number': 'AVERA-204', 'title': '秋日胶片', 'actor': '白石葵', 'aspect_ratio': 0.72, 'front': {'kind': 'sfw_photo', 'url': '/audit/front/102'}, 'back': {'kind': 'nsfw_still', 'url': '/audit/back/102'}},
+          {'id': 103, 'canonical_key': 'AVERA-309', 'number': 'AVERA-309', 'title': '霓虹雨夜', 'actor': '浅川璃', 'aspect_ratio': 1.33, 'front': {'kind': 'sfw_photo', 'url': '/audit/front/103'}, 'back': {'kind': 'nsfw_still', 'url': '/audit/back/103'}},
+          {'id': 104, 'canonical_key': 'AVERA-412', 'number': 'AVERA-412', 'title': '清晨海岸', 'actor': '星野遥', 'aspect_ratio': 1.5, 'front': {'kind': 'sfw_photo', 'url': '/audit/front/104'}, 'back': {'kind': 'nsfw_still', 'url': '/audit/back/104'}},
         ],
       };
     } else if (p == '/api/v1/actors') {
@@ -640,12 +643,41 @@ void main() {
     await tester.pump(const Duration(milliseconds: 250));
     expect(find.text('完整剧情时间线'), findsOneWidget);
 
+    // Empty URLs represent missing material, not valid flip cards.
+    // Use real frames in the image cache, with no network or disk access.
+    final cache = PaintingBinding.instance.imageCache;
+    for (var k = 101; k <= 104; k++) {
+      for (final side in ['front', 'back']) {
+        final rec = ui.PictureRecorder();
+        final canvas = Canvas(rec);
+        canvas.drawColor(AveraTokens.bgRoot, BlendMode.src);
+        final fill = Paint()
+          ..color = side == 'front' ? AveraTokens.gold : AveraTokens.textDim;
+        canvas.drawCircle(Offset(26.0 + (k - 101) * 20, 32), 19, fill);
+        final picture = rec.endRecording();
+        final frame = picture.toImageSync(112, 64);
+        picture.dispose();
+        final key = CachedNetworkImageProvider(api.resolveUrl('/audit/$side/$k'));
+        cache.putIfAbsent(key, () => OneFrameImageStreamCompleter(
+            SynchronousFuture(ImageInfo(image: frame))));
+        addTearDown(() { cache.evict(key); });
+      }
+    }
     // 5. Discover -> Contrast 3D Flip Card Blindbox
     await pumpScreen(
       const DiscoverPage(initialTab: 3),
       '05_discover_3d_contrast_flip.png',
     );
     expect(find.text('整墙波浪翻转'), findsOneWidget);
+    expect(find.byType(ContrastFlipCard), findsNWidgets(4));
+    await pumpScreen(
+      Scaffold(body: ContrastFlipWall(pairs: [
+        ContrastPair.fromJson({'id': 42, 'front': {'url': ''}, 'back': {'url': ''}}),
+      ], onOpenDetail: (_) {})),
+      '05_contrast_no_art.png',
+    );
+    expect(find.text('暂无可配对的反差翻卡素材'), findsOneWidget);
+    expect(find.byType(ContrastFlipCard), findsNothing);
 
     // 6. Actors Wall
     await pumpScreen(const ActorsPage(), '06_actors_wall.png');

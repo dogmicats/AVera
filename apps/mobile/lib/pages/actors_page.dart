@@ -11,9 +11,31 @@ import '../widgets/contrast_flip_card.dart';
 import '../widgets/glass_kit.dart';
 import '../widgets/list_sheets.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/still_motion.dart';
 import '../widgets/stills_wall.dart';
 import 'detail_page.dart';
 import 'image_viewer_page.dart';
+
+Map<String, dynamic> _asMap(dynamic raw) =>
+    raw is Map ? Map<String, dynamic>.from(raw) : const <String, dynamic>{};
+
+List<Map<String, dynamic>> _asMapList(dynamic raw) {
+  if (raw is! List) return const <Map<String, dynamic>>[];
+  return raw
+      .whereType<Map>()
+      .map((e) => Map<String, dynamic>.from(e))
+      .toList(growable: false);
+}
+
+List<String> _asUrlList(dynamic raw) {
+  if (raw is! List) return const <String>[];
+  return raw
+      .map((e) => e is Map ? e['url'] : e)
+      .whereType<String>()
+      .map((e) => e.trim())
+      .where((e) => e.isNotEmpty)
+      .toList(growable: false);
+}
 
 /// Top-Level Tab #3: Actors Wall (演员墙) + Living Actor Universe Detail Page.
 class ActorsPage extends StatefulWidget {
@@ -32,6 +54,8 @@ class _ActorsPageState extends State<ActorsPage> {
   bool _onlyFav = false;
   String _sort = 'count';
   String _order = 'desc';
+  String? _sessionKey;
+  int _loadSeq = 0;
 
   static const _actorSorts = [
     SortOption('count', '作品数量', 'desc'),
@@ -41,9 +65,23 @@ class _ActorsPageState extends State<ActorsPage> {
   ];
 
   @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final app = AveraAppScope.of(context);
+    final nextKey = app.isLoggedIn ? app.api.sessionKey : '';
+    if (nextKey == _sessionKey) return;
+    _sessionKey = nextKey;
+    _loadSeq++;
+    _actors = const [];
+    if (nextKey.isEmpty) {
+      _loading = false;
+      return;
+    }
+    _loading = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _sessionKey != nextKey) return;
+      _load();
+    });
   }
 
   @override
@@ -54,10 +92,17 @@ class _ActorsPageState extends State<ActorsPage> {
 
   Future<void> _load() async {
     final app = AveraAppScope.of(context);
-    if (!app.isLoggedIn) {
-      setState(() => _loading = false);
+    final sessionKey = app.isLoggedIn ? app.api.sessionKey : '';
+    if (sessionKey.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _actors = const [];
+          _loading = false;
+        });
+      }
       return;
     }
+    final seq = ++_loadSeq;
     setState(() => _loading = true);
     try {
       final res = await app.api.getJson('/api/v1/actors', query: {
@@ -68,14 +113,16 @@ class _ActorsPageState extends State<ActorsPage> {
         if (_gender.isNotEmpty) 'gender': _gender,
         if (_onlyFav) 'favorite': 'true',
       });
-      final raw = (res['items'] as List?) ?? const [];
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq || !app.isLoggedIn || app.api.sessionKey != sessionKey) {
+        return;
+      }
+      final parsed = _asMapList(res['items']).map(ActorSummary.fromJson).toList();
       setState(() {
-        _actors = raw.whereType<Map<String, dynamic>>().map(ActorSummary.fromJson).toList();
+        _actors = parsed;
         _loading = false;
       });
     } catch (_) {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && seq == _loadSeq) setState(() => _loading = false);
     }
   }
 
@@ -362,85 +409,204 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
   List<MediaItem> _works = const [];
   List<ContrastPair> _blindbox = const [];
   List<String> _gallery = const [];
-  List<Map<String, dynamic>> _stills = const [];
+  List<ActorStill> _stills = const [];
+  List<String> _stillUrls = const [];
+  List<double> _stillRatios = const [];
+  List<String> _stillLiveUrls = const [];
   bool _fav = false;
   bool _loading = true;
+  String? _sessionKey;
+  int _loadSeq = 0;
 
   @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final app = AveraAppScope.of(context);
+    final nextKey = app.isLoggedIn ? app.api.sessionKey : '';
+    if (nextKey == _sessionKey) return;
+    _sessionKey = nextKey;
+    _loadSeq++;
+    _clearData();
+    if (nextKey.isEmpty) {
+      _loading = false;
+      return;
+    }
+    _loading = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _sessionKey != nextKey) return;
+      _load();
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant ActorDetailPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.actorId != widget.actorId || oldWidget.actorName != widget.actorName) {
+      _loadSeq++;
+      _clearData();
+      _loading = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _load();
+      });
+    }
+  }
+
+  void _clearData() {
+    _detail = const {};
+    _universe = const {};
+    _works = const [];
+    _blindbox = const [];
+    _gallery = const [];
+    _syncStillView(const []);
+    _fav = false;
+  }
+
+  void _syncStillView(List<ActorStill> list) {
+    _stills = list;
+    _stillUrls = list.map((e) => e.url).toList(growable: false);
+    _stillRatios = list.map((e) => e.ratio).toList(growable: false);
+    _stillLiveUrls = spacedStillMotion(
+      list
+          .map((e) => pickStillLiveUrl(e.liveCoverWide, e.liveCover))
+          .toList(growable: false),
+      list.map((e) => e.workKey).toList(growable: false),
+    );
+  }
+
+  void _removeStill(String badUrl) {
+    final target = badUrl.trim();
+    if (target.isEmpty) return;
+    final next = _stills.where((s) => s.url != target).toList(growable: false);
+    if (next.length == _stills.length) return;
+    setState(() => _syncStillView(next));
+  }
+
+  void _removeBlindboxPair(ContrastPair bad) {
+    final next = _blindbox
+        .where(
+          (p) =>
+              !(p.id == bad.id &&
+                  p.canonicalKey == bad.canonicalKey &&
+                  p.frontUrl == bad.frontUrl &&
+                  p.backUrl == bad.backUrl),
+        )
+        .toList(growable: false);
+    if (next.length == _blindbox.length) return;
+    setState(() => _blindbox = next);
   }
 
   Future<void> _load() async {
     final app = AveraAppScope.of(context);
+    final sessionKey = app.isLoggedIn ? app.api.sessionKey : '';
+    if (sessionKey.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _clearData();
+          _loading = false;
+        });
+      }
+      return;
+    }
+    final seq = ++_loadSeq;
     setState(() => _loading = true);
     try {
       final results = await Future.wait<dynamic>([
-        app.api.getJson('/api/v1/actors/${widget.actorId}').catchError((_) => <String, dynamic>{}),
-        app.api
-            .getJson('/api/v1/actors/${Uri.encodeComponent(widget.actorName)}/universe')
-            .catchError((_) => <String, dynamic>{}),
-        app.api
-            .listCatalogItems({'actor': widget.actorName, 'limit': '30'})
-            .then((r) => r.items)
-            .catchError((_) => <MediaItem>[]),
-        app.api
-            .getContrastBlindbox(limit: 12, actor: widget.actorName)
-            .catchError((_) => <ContrastPair>[]),
-        app.api
-            .getJson('/api/v1/actors/${widget.actorId}/stills', query: {'limit': '12'})
-            .catchError((_) => <String, dynamic>{}),
+        widget.actorId > 0
+            ? app.api.getJson('/api/v1/actors/${widget.actorId}').catchError((_) => <String, dynamic>{})
+            : Future<Map<String, dynamic>>.value(const <String, dynamic>{}),
+        widget.actorName.isNotEmpty
+            ? app.api
+                .getJson('/api/v1/actors/${Uri.encodeComponent(widget.actorName)}/universe')
+                .catchError((_) => <String, dynamic>{})
+            : Future<Map<String, dynamic>>.value(const <String, dynamic>{}),
+        widget.actorName.isNotEmpty
+            ? app.api
+                .listCatalogItems({'actor': widget.actorName, 'limit': '30'})
+                .then((r) => r.items)
+                .catchError((_) => <MediaItem>[])
+            : Future<List<MediaItem>>.value(const <MediaItem>[]),
+        widget.actorName.isNotEmpty
+            ? app.api
+                .getContrastBlindbox(limit: 12, actor: widget.actorName)
+                .catchError((_) => <ContrastPair>[])
+            : Future<List<ContrastPair>>.value(const <ContrastPair>[]),
+        widget.actorId > 0
+            ? app.api
+                .getJson('/api/v1/actors/${widget.actorId}/stills', query: {'limit': '12'})
+                .catchError((_) => <String, dynamic>{})
+            : Future<Map<String, dynamic>>.value(const <String, dynamic>{}),
       ]);
-      final det = results[0] as Map<String, dynamic>;
-      final stMap = results[4] as Map<String, dynamic>;
-      if (!mounted) return;
+      if (!mounted || seq != _loadSeq || !app.isLoggedIn || app.api.sessionKey != sessionKey) {
+        return;
+      }
+      final det = _asMap(results[0]);
+      final uni = _asMap(results[1]);
+      final works = results[2] is List<MediaItem> ? results[2] as List<MediaItem> : const <MediaItem>[];
+      final rawBlindbox =
+          results[3] is List<ContrastPair> ? results[3] as List<ContrastPair> : const <ContrastPair>[];
+      final blindbox = rawBlindbox
+          .where((p) => p.frontUrl.isNotEmpty && p.backUrl.isNotEmpty)
+          .toList(growable: false);
+      final stMap = _asMap(results[4]);
+      final stills = _asMapList(stMap['items'])
+          .map(ActorStill.tryFromJson)
+          .whereType<ActorStill>()
+          .toList(growable: false);
+      final gallery = _asUrlList(det['photos'] ?? det['gallery'] ?? det['avatars']);
       setState(() {
         _detail = det;
-        _universe = results[1] as Map<String, dynamic>;
-        _works = results[2] as List<MediaItem>;
-        _blindbox = results[3] as List<ContrastPair>;
+        _universe = uni;
+        _works = works;
+        _blindbox = blindbox;
         _fav = det['is_favorite'] == true || det['favorite'] == true;
-        _gallery = ((det['gallery'] as List?) ?? const []).map((e) => '$e').toList();
-        _stills = ((stMap['items'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
+        _gallery = gallery;
+        _syncStillView(stills);
         _loading = false;
       });
     } catch (_) {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && seq == _loadSeq) setState(() => _loading = false);
     }
   }
 
   Future<void> _toggleFav() async {
     final app = AveraAppScope.of(context);
+    final sessionKey = app.isLoggedIn ? app.api.sessionKey : '';
+    if (sessionKey.isEmpty) return;
     final want = !_fav;
     setState(() => _fav = want);
     try {
       await app.api.postJson('/api/v1/actors/${widget.actorId}/favorite', body: {'favorite': want});
     } catch (_) {
-      if (mounted) setState(() => _fav = !want);
+      if (mounted && app.isLoggedIn && app.api.sessionKey == sessionKey) {
+        setState(() => _fav = !want);
+      }
     }
   }
 
   Future<void> _uploadGalleryPhoto() async {
     final app = AveraAppScope.of(context);
-    final picker = ImagePicker();
-    final file = await picker.pickImage(source: ImageSource.gallery, imageQuality: 90);
-    if (file == null) return;
-    final bytes = await file.readAsBytes();
-    final ext = file.path.toLowerCase().endsWith('.png') ? 'png' : 'jpg';
+    final sessionKey = app.isLoggedIn ? app.api.sessionKey : '';
+    if (sessionKey.isEmpty) return;
+    final id = widget.actorId;
+    bool current() => mounted && app.isLoggedIn && app.api.sessionKey == sessionKey && id == widget.actorId;
     try {
+      final file = await ImagePicker().pickImage(source: ImageSource.gallery, imageQuality: 90);
+      if (file == null || !current()) return;
+      final bytes = await file.readAsBytes();
+      if (!current()) return;
+      final ext = file.path.toLowerCase().endsWith('.png') ? 'png' : 'jpg';
       await app.api.postJson(
-        '/api/v1/actors/${widget.actorId}/gallery/upload',
+        '/api/v1/actors/$id/gallery/upload',
         body: {'data': base64Encode(bytes), 'ext': ext},
       );
+      if (!current()) return;
       _load();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已上传写真到演员画廊')));
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('上传失败：$e')));
-      }
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已上传写真到演员画廊')));
+    } catch (_) {
+      if (!current()) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('未能添加写真，请检查图片和相册权限后再试。'),
+      ));
     }
   }
 
@@ -448,14 +614,14 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
   Widget build(BuildContext context) {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
-    final span = _universe['career_span'] as Map<String, dynamic>?;
-    final wardrobe = ((_universe['wardrobe'] as List?) ?? const [])
-        .whereType<Map<String, dynamic>>()
-        .toList();
-    final costars = ((_universe['costars'] as List?) ?? const [])
-        .whereType<Map<String, dynamic>>()
-        .toList();
-    final avatar = '${_detail['image'] ?? _detail['avatar'] ?? ''}';
+    final rawSpan = _universe['career_span'];
+    final span = rawSpan is Map ? Map<String, dynamic>.from(rawSpan) : null;
+    final hasSpan = span != null && span['from_year'] != null && span['to_year'] != null;
+    final wardrobe = _asMapList(_universe['wardrobe']);
+    final costars = _asMapList(_universe['costars']);
+    final avatar = '${_detail['image'] ?? _detail['avatar'] ?? ''}'.trim();
+    final liveActive =
+        !_loading && app.isLoggedIn && (ModalRoute.of(context)?.isCurrent ?? true);
 
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
@@ -464,7 +630,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
           children: [
             NavHeader(
               title: widget.actorName,
-              subtitle: span != null
+              subtitle: hasSpan
                   ? '活跃年份 ${span['from_year']}–${span['to_year']} · ${_works.length} 部'
                   : '${_works.length} 部作品',
               trailing: Row(
@@ -521,7 +687,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                                       ),
                                     ),
                                     const SizedBox(height: 4),
-                                    if (span != null)
+                                    if (hasSpan)
                                       Text(
                                         '生涯跨度：${span['from_year']} — ${span['to_year']}',
                                         style: TextStyle(fontSize: 12, color: pal.ink),
@@ -534,11 +700,19 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                                       padH: 10,
                                       padV: 5,
                                       onTap: () async {
-                                        await app.api.postJson('/api/v1/radar/follows', body: {'actor_key': widget.actorName});
-                                        if (context.mounted) {
-                                          ScaffoldMessenger.of(context).showSnackBar(
-                                            SnackBar(content: Text('已将 ${widget.actorName} 加入追更雷达')),
-                                          );
+                                        try {
+                                          await app.api.postJson('/api/v1/radar/follows', body: {'actor_key': widget.actorName});
+                                          if (context.mounted) {
+                                            ScaffoldMessenger.of(context).showSnackBar(
+                                              SnackBar(content: Text('已将 ${widget.actorName} 加入追更雷达')),
+                                            );
+                                          }
+                                        } catch (e) {
+                                          if (context.mounted) {
+                                            ScaffoldMessenger.of(context).showSnackBar(
+                                              SnackBar(content: Text('追更失败：$e')),
+                                            );
+                                          }
                                         }
                                       },
                                     ),
@@ -628,11 +802,16 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                           const SizedBox(height: 8),
                           ContrastFlipWall(
                             pairs: _blindbox,
-                            onOpenDetail: (pair) => Navigator.of(context).push(
-                              MaterialPageRoute(
-                                builder: (_) => DetailPage(canonicalKey: pair.canonicalKey),
-                              ),
-                            ),
+                            liveActive: liveActive,
+                            onInvalid: _removeBlindboxPair,
+                            onOpenDetail: (pair) {
+                              if (pair.canonicalKey.isEmpty) return;
+                              Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => DetailPage(canonicalKey: pair.canonicalKey),
+                                ),
+                              );
+                            },
                           ),
                         ],
 
@@ -642,18 +821,20 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                           const SectionHead(title: '精选剧照'),
                           const SizedBox(height: 8),
                           StillsWall(
-                            urls: _stills.map((e) => '${e['url'] ?? ''}').toList(),
-                            ratios: _stills
-                                .map((e) => (e['ratio'] as num?)?.toDouble() ?? 1.5)
-                                .toList(),
+                            urls: _stillUrls,
+                            ratios: _stillRatios,
+                            liveUrls: _stillLiveUrls,
+                            liveActive: liveActive,
                             onPick: (i) {
-                              final ck = '${_stills[i]['canonical_key'] ?? ''}';
+                              if (i < 0 || i >= _stills.length) return;
+                              final ck = _stills[i].canonicalKey;
                               if (ck.isNotEmpty) {
                                 Navigator.of(context).push(
                                   MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: ck)),
                                 );
                               }
                             },
+                            onImageError: (_, url) => _removeStill(url),
                           ),
                         ],
 

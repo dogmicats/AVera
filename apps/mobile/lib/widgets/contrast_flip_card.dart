@@ -8,6 +8,7 @@ import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import 'edge_light.dart';
 import 'glass_kit.dart';
+import 'still_motion.dart';
 
 /// Hard Bone #3: Contrast 3D Flip Card Blindbox Wall (反差 3D 翻卡盲盒).
 ///
@@ -21,19 +22,65 @@ class ContrastFlipWall extends StatefulWidget {
     super.key,
     required this.pairs,
     required this.onOpenDetail,
+    this.liveActive = true,
+    this.onInvalid,
   });
 
   final List<ContrastPair> pairs;
   final ValueChanged<ContrastPair> onOpenDetail;
+  final bool liveActive;
+  final ValueChanged<ContrastPair>? onInvalid;
 
   @override
   State<ContrastFlipWall> createState() => _ContrastFlipWallState();
 }
 
 class _ContrastFlipWallState extends State<ContrastFlipWall> {
-  final Set<int> _flipped = <int>{};
+  final Set<String> _flippedKeys = <String>{};
+  final Set<String> _invalidKeys = <String>{};
   final List<Timer> _waveTimers = <Timer>[];
   bool _allFlipped = false;
+
+  static String _pairKey(ContrastPair pair) =>
+      '${pair.id}|${pair.canonicalKey}|${pair.frontUrl}|${pair.backUrl}';
+
+  static String _workKey(ContrastPair pair, int index) {
+    if (pair.id > 0) return 'm:${pair.id}';
+    if (pair.canonicalKey.trim().isNotEmpty) return 'k:${pair.canonicalKey.trim()}';
+    if (pair.number.trim().isNotEmpty) return 'n:${pair.number.trim()}';
+    return 'p:$index:${pair.backUrl}';
+  }
+
+  List<ContrastPair> _visiblePairs() {
+    final out = <ContrastPair>[];
+    for (final p in widget.pairs) {
+      if (p.frontUrl.trim().isEmpty || p.backUrl.trim().isEmpty) continue;
+      if (_invalidKeys.contains(_pairKey(p))) continue;
+      out.add(p);
+    }
+    return out;
+  }
+
+  @override
+  void didUpdateWidget(covariant ContrastFlipWall oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(oldWidget.pairs, widget.pairs)) return;
+    final oldKeys = oldWidget.pairs.map(_pairKey).toSet();
+    final newKeys = widget.pairs.map(_pairKey).toSet();
+    final hasOverlap = oldKeys.isNotEmpty && newKeys.isNotEmpty && oldKeys.any(newKeys.contains);
+    if (!hasOverlap) {
+      _cancelTimers();
+      _flippedKeys.clear();
+      _invalidKeys.clear();
+      _allFlipped = false;
+      return;
+    }
+    _flippedKeys.retainWhere(newKeys.contains);
+    _invalidKeys.retainWhere(newKeys.contains);
+    if (_flippedKeys.isEmpty) {
+      _allFlipped = false;
+    }
+  }
 
   @override
   void dispose() {
@@ -50,17 +97,19 @@ class _ContrastFlipWallState extends State<ContrastFlipWall> {
 
   void _triggerWaveFlip() {
     _cancelTimers();
+    final visible = _visiblePairs();
     final target = !_allFlipped;
     setState(() => _allFlipped = target);
-    for (int i = 0; i < widget.pairs.length; i++) {
+    for (int i = 0; i < visible.length; i++) {
+      final key = _pairKey(visible[i]);
       // Staggered 48ms wave (within 40–60ms spec)
       final timer = Timer(Duration(milliseconds: i * 48), () {
-        if (!mounted) return;
+        if (!mounted || _invalidKeys.contains(key)) return;
         setState(() {
           if (target) {
-            _flipped.add(i);
+            _flippedKeys.add(key);
           } else {
-            _flipped.remove(i);
+            _flippedKeys.remove(key);
           }
         });
       });
@@ -68,9 +117,20 @@ class _ContrastFlipWallState extends State<ContrastFlipWall> {
     }
   }
 
+  void _handleInvalid(ContrastPair pair) {
+    final key = _pairKey(pair);
+    if (!_invalidKeys.add(key)) return;
+    _flippedKeys.remove(key);
+    if (mounted) {
+      setState(() {});
+    }
+    widget.onInvalid?.call(pair);
+  }
+
   @override
   Widget build(BuildContext context) {
-    if (widget.pairs.isEmpty) {
+    final visible = _visiblePairs();
+    if (visible.isEmpty) {
       return const AveraEmptyState(
         icon: Icons.flip_rounded,
         title: '暂无可配对的反差翻卡素材',
@@ -78,12 +138,19 @@ class _ContrastFlipWallState extends State<ContrastFlipWall> {
       );
     }
 
+    final liveUrls = spacedStillMotion(
+      visible
+          .map((p) => pickStillLiveUrl(p.liveCoverWide, p.liveCover))
+          .toList(growable: false),
+      [for (int i = 0; i < visible.length; i++) _workKey(visible[i], i)],
+    );
+
     final app = AveraAppScope.of(context);
     final cols = app.preferences.stillColumns.clamp(1, 3);
     final buckets = List<List<int>>.generate(cols, (_) => <int>[]);
     final heights = List<double>.filled(cols, 0);
-    for (int i = 0; i < widget.pairs.length; i++) {
-      final ar = widget.pairs[i].aspectRatio.clamp(0.45, 2.4);
+    for (int i = 0; i < visible.length; i++) {
+      final ar = visible[i].aspectRatio.clamp(0.45, 2.4);
       int pick = 0;
       for (int c = 1; c < cols; c++) {
         if (heights[c] < heights[pick] - 0.001) pick = c;
@@ -101,7 +168,7 @@ class _ContrastFlipWallState extends State<ContrastFlipWall> {
             children: [
               Expanded(
                 child: Text(
-                  '共 ${widget.pairs.length} 组反差盲盒 · 单击翻转，长按详情',
+                  '共 ${visible.length} 组反差盲盒 · 单击翻转，长按详情',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 11, color: AveraTokens.textFaint),
@@ -130,20 +197,30 @@ class _ContrastFlipWallState extends State<ContrastFlipWall> {
                   children: [
                     for (int j = 0; j < buckets[c].length; j++) ...[
                       if (j > 0) const SizedBox(height: 8),
-                      ContrastFlipCard(
-                        pair: widget.pairs[buckets[c][j]],
-                        flipped: _flipped.contains(buckets[c][j]),
-                        onTap: () {
+                      Builder(
+                        builder: (_) {
                           final idx = buckets[c][j];
-                          setState(() {
-                            if (_flipped.contains(idx)) {
-                              _flipped.remove(idx);
-                            } else {
-                              _flipped.add(idx);
-                            }
-                          });
+                          final pair = visible[idx];
+                          final key = _pairKey(pair);
+                          return ContrastFlipCard(
+                            key: ValueKey<String>(key),
+                            pair: pair,
+                            flipped: _flippedKeys.contains(key),
+                            liveUrl: liveUrls[idx],
+                            liveActive: widget.liveActive,
+                            onTap: () {
+                              setState(() {
+                                if (_flippedKeys.contains(key)) {
+                                  _flippedKeys.remove(key);
+                                } else {
+                                  _flippedKeys.add(key);
+                                }
+                              });
+                            },
+                            onLongPress: () => widget.onOpenDetail(pair),
+                            onInvalid: () => _handleInvalid(pair),
+                          );
                         },
-                        onLongPress: () => widget.onOpenDetail(widget.pairs[buckets[c][j]]),
                       ),
                     ],
                   ],
@@ -164,12 +241,18 @@ class ContrastFlipCard extends StatefulWidget {
     required this.flipped,
     required this.onTap,
     this.onLongPress,
+    this.liveUrl = '',
+    this.liveActive = false,
+    this.onInvalid,
   });
 
   final ContrastPair pair;
   final bool flipped;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
+  final String liveUrl;
+  final bool liveActive;
+  final VoidCallback? onInvalid;
 
   @override
   State<ContrastFlipCard> createState() => _ContrastFlipCardState();
@@ -180,16 +263,27 @@ class _ContrastFlipCardState extends State<ContrastFlipCard>
   late final AnimationController _ctrl;
   late final Animation<double> _anim;
   bool _backPrecached = false;
+  bool _backSettled = false;
+  bool _reportedInvalid = false;
 
   @override
   void initState() {
     super.initState();
+    _backSettled = widget.flipped;
     _ctrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 460),
       value: widget.flipped ? 1.0 : 0.0,
     );
+    _ctrl.addStatusListener(_onAnimStatus);
     _anim = CurvedAnimation(parent: _ctrl, curve: Curves.easeInOutCubic);
+  }
+
+  void _onAnimStatus(AnimationStatus status) {
+    final settled = widget.flipped && status == AnimationStatus.completed;
+    if (settled != _backSettled && mounted) {
+      setState(() => _backSettled = settled);
+    }
   }
 
   @override
@@ -201,34 +295,55 @@ class _ContrastFlipCardState extends State<ContrastFlipCard>
   @override
   void didUpdateWidget(covariant ContrastFlipCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.pair.backUrl != widget.pair.backUrl) {
+    if (oldWidget.pair.frontUrl != widget.pair.frontUrl ||
+        oldWidget.pair.backUrl != widget.pair.backUrl) {
+      _reportedInvalid = false;
       _backPrecached = false;
       _predecodeBackImage();
     }
     if (oldWidget.flipped != widget.flipped) {
       if (widget.flipped) {
+        _backSettled = _ctrl.isCompleted;
         _ctrl.forward();
       } else {
+        _backSettled = false;
         _ctrl.reverse();
       }
     }
+  }
+
+  void _reportInvalid() {
+    if (_reportedInvalid) return;
+    _reportedInvalid = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.onInvalid?.call();
+    });
   }
 
   /// Silent background pre-decoding of back side -> 0ms flip with zero white flash!
   void _predecodeBackImage() {
     if (_backPrecached) return;
     final app = AveraAppScope.of(context);
-    final backResolved = app.api.resolveUrl(widget.pair.backUrl);
-    if (backResolved.isEmpty) return;
+    final rawBack = widget.pair.backUrl.trim();
+    final backResolved = rawBack.isNotEmpty ? app.api.resolveUrl(rawBack) : '';
+    if (backResolved.isEmpty) {
+      _reportInvalid();
+      return;
+    }
     _backPrecached = true;
     unawaited(
-      precacheImage(CachedNetworkImageProvider(backResolved), context)
-          .catchError((_) {}),
+      precacheImage(
+        CachedNetworkImageProvider(backResolved),
+        context,
+        onError: (_, _) => _reportInvalid(),
+      ).catchError((_) => _reportInvalid()),
     );
   }
 
   @override
   void dispose() {
+    _ctrl.removeStatusListener(_onAnimStatus);
     _ctrl.dispose();
     super.dispose();
   }
@@ -237,8 +352,12 @@ class _ContrastFlipCardState extends State<ContrastFlipCard>
   Widget build(BuildContext context) {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
-    final frontUrl = app.api.resolveUrl(widget.pair.frontUrl);
-    final backUrl = app.api.resolveUrl(widget.pair.backUrl);
+    final rawFront = widget.pair.frontUrl.trim();
+    final rawBack = widget.pair.backUrl.trim();
+    final frontUrl = rawFront.isNotEmpty ? app.api.resolveUrl(rawFront) : '';
+    final backUrl = rawBack.isNotEmpty ? app.api.resolveUrl(rawBack) : '';
+    final rawLive = widget.liveUrl.trim();
+    final liveUrl = rawLive.isNotEmpty ? app.api.resolveUrl(rawLive) : '';
     final lockedAr = widget.pair.aspectRatio.clamp(0.45, 2.4);
 
     return GestureDetector(
@@ -271,6 +390,7 @@ class _ContrastFlipCardState extends State<ContrastFlipCard>
                           transform: Matrix4.identity()..rotateY(math.pi),
                           child: _buildFace(
                             url: backUrl,
+                            liveUrl: liveUrl,
                             badge: widget.pair.number,
                             accent: pal.accent,
                             isBack: true,
@@ -278,6 +398,7 @@ class _ContrastFlipCardState extends State<ContrastFlipCard>
                         )
                       : _buildFace(
                           url: frontUrl,
+                          liveUrl: '',
                           badge: widget.pair.actor.isNotEmpty
                               ? widget.pair.actor
                               : widget.pair.number,
@@ -295,6 +416,7 @@ class _ContrastFlipCardState extends State<ContrastFlipCard>
 
   Widget _buildFace({
     required String url,
+    required String liveUrl,
     required String badge,
     required Color accent,
     required bool isBack,
@@ -302,7 +424,13 @@ class _ContrastFlipCardState extends State<ContrastFlipCard>
     return Stack(
       fit: StackFit.expand,
       children: [
-        AveraCachedImage(url: url, fit: BoxFit.cover),
+        StillMotionImage(
+          staticUrl: url,
+          liveUrl: isBack ? liveUrl : '',
+          liveActive: isBack && widget.liveActive && _backSettled,
+          fit: BoxFit.cover,
+          onStaticError: _reportInvalid,
+        ),
         Positioned(
           left: 0,
           right: 0,
