@@ -241,3 +241,47 @@
 - 05 · 观影记录搜索去重　两端同一条批注在命中和摘要中重复。对齐 Web 折叠时仅展示命中的一句，展开后看全文。鸿蒙点搜索时释放输入焦点。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/pages/my_memories_page.dart`、`apps/mobile/test/my_memories_test.dart`。
 
 - 05 · 带盘迁移后的本地封面与坏图补位　本机从 s05c 资料副本迁至 s05e 时，三张自动截帧实际已随资料复制，引用仍指向旧目录，导致新服务拒绝，首页与列表六处破图。按归属只使用当前资料目录，不放宽读取边界，不覆盖手改，不触碰相邻旧副本。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/pages/HomePage.tsx`、`apps/web/src/components/media/PosterCard.tsx`、`apps/web/src/components/media/CardArtwork.tsx`、`server/media/managed_paths.py`、`server/db/connection.py`、`server/context.py`、`tests/test_managed_paths.py`、`tests/test_api_smoke.py`。
+
+- 05 · S 路径补登记　截帧生成写入与播放同一已配置的图片目录，旧库只读、按需解析，不自动改库根和文件记录。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/ingest/pipeline.py`。
+
+- 05 · T 本地动态肖像与无照片静态回退　实测新建片库只有作品没有写真，Web 首次与换一帧均有 29 帧，切回静态却空白。复核旧 self 与 Web，缺照片时用已生成片段同源静帧，保留原有写真和静态优先，补齐鸿蒙与 Flutter 从本地作品显式生成、重试与静态切换，过多本地作品重试不会总查同六部。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/ext/actors/ActorDetailPage.ets`、`apps/harmony/entry/src/main/ets/ext/actors/ActorTypes.ets`、`apps/mobile/lib/pages/actors_page.dart`、`server/media/live_portrait.py`、`server/domains/discovery.py`、`server/compat/m35_compat.py`、`tests/test_live_previews.py`、`tests/test_actor_portrait_copy.py`、`apps/mobile/test/actor_portrait_test.dart`。
+
+- 05 · T 同一肖像的取图范围补登记　两套现役入口沿用既有账号片库权限。旧动态肖像无来源标记时，不给无法确定权限的账号增加作品画面入口。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/api/v1/m35_router.py`。
+
+- 05 · T 动图复用　整合删去重复的滚动和生命周期监听。头像使用已有剧照组件的可见性检测和服务端已签名图片，保留初始字和静态图，原有剧照默认行为保持不变。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/widgets/still_motion.dart`。
+
+- 05 · U 演员入口实际空页　鸿蒙样本 12 位，默认女且有头像时显示换搜索词，选「不限」实际只查无头像。保留默认，修正错误条件和无结果指引，避免旧请求覆盖新条件。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/ext/actors/ActorsTab.ets`。
+
+- 05 · U 对齐有头像筛选　合成演员生成后详情中动静都有，按「有头像」仍是 0 项，提交「无头像」反而收回首帧。将可阅读的本地首帧计入筛选，区分账号可见范围，保留未指定筛选时分页与手选头像优先。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/domains/discovery.py`、`server/media/live_portrait.py`、`tests/test_actor_portrait_copy.py`。
+
+- 05 · U 返回演员墙的头像　鸿蒙同页生成后第一次返回仍显示姓名首字，重筛才看到静态首帧。只替换当前账号及同一位演员的头像，不全量刷新清空后续分页或更改筛选。Flutter 同步，网页沿用原有刷新。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/ext/actors/ActorDetailPage.ets`、`apps/harmony/entry/src/main/ets/ext/actors/ActorTypes.ets`、`apps/harmony/entry/src/main/ets/ext/actors/ActorsTab.ets`、`apps/mobile/lib/pages/actors_page.dart`、`apps/mobile/test/actor_portrait_test.dart`。
+
+- 05 · V 同人缺图、动图出错及系统减弱动态　与两端同一演员对照时发现电脑未悬停前是黑框，已有动态时静态图节点直接被换掉，失败后点回动态无法重试。保留有图布局、生成与手动选择，按现有剧照减少动态策略收口。真实桌面与网页分别复测。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/pages/ActorDetailPage.tsx`。
+
+- 05 · W 多来源短剧分集与榜位　同一份带明示剧名、季集和榜位的条目，经一般创作者索引会丢掉剧集字段，同集多来源只存一份，无法核对排名。按用户多来源短剧要求，限定在短剧保留上游证据、按文件去重并按来源指明榜位，保留原有创作者查询行为。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/ingest/sniffer.py`、`server/ingest/short_dramas.py`、`tests/test_short_dramas.py`。
+
+- 05 · X 来源管理同一口径　安卓实包同张卡显示两家来源，管理页只有「站外索引」一项，单独移除会同时丢另一家。按来源单列结果、更新时间与失败提示，真实移除只影响所选结果。保留由用户显式手动嗅探已启用索引、订阅池独立和旧快照兼容。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/ingest/short_dramas.py`、`tests/test_short_dramas.py`。
+
+- 05 · Y Windows 本地图片读取与用户移动副本　增量复查实测 WinError 32，来源已关闭、入库已完成，后台海报取帧仍持有本地副本。以实际 FFmpeg 读到第一帧后移动对照，原路径不能移动，只读且允许移动的同文件输入在相同时间点得到一致画面。限定为本地后台海报与预览帧，不触及播放、源类型、授权或保存算法。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/media/ffmpeg_guard.py`、`server/media/fingerprint.py`、`tests/test_windows_local_frames.py`。
+
+- 05 · V 演员参演作品窄屏　同一演员实测网红页宽度 390，演员页实际内容 522，参演作品的搜索与排序被整体强制不收缩。只处理演员页窄屏的工具位置，不全局改公共页头，不改宽屏操作。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/pages/ActorDetailPage.tsx`。
+
+- 05 · Z 桥段没有可确认图片时的请求　跨端同一部双剪辑样片，库里只有海报，网页仍向单一版本的取帧入口请求，复现 404。保留原台词、版本选择和过滤范围。按当前页元数据排除已知取不到的帧，优先有画面的同桥段作品，横图回退也过校验，保留无图桥段可进。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/media/scene_art.py`、`server/ai/subtitles.py`、`tests/test_scene_art.py`。
+
+- 05 · V 首页个人动态入口　同页对表时从我的观影记录返回首页，左上角今日动态实际被后绘制的整宽工具栏挡住。保留现有入口、抽屉、行为、触控和宽屏布局，让它和同排工具一起自适应换行，再测有无提示、换一批、挑片范围和继续观看。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/pages/HomePage.tsx`、`apps/web/src/components/Arrivals.tsx`。
+
+- 05 · V 跨演员的迟到结果与剧照开关　单一挂起的肖像提交切到下一位，下一位按钮变为生成中、收到上一人的成功提示且静态偏好 0 变 1。肖像失败后点暂停剧照，剧照仍在动，并意外重试肖像。沿用 Neon 已提交的独立叠层、首字、无障碍与布局，将迟到操作按演员身份隔离，保留两处正常的共享偏好，验证旧页和返回。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/pages/ActorDetailPage.tsx`。
+
+- 05 · Z 无时间码旧桥段兼容　全量对照发现，旧库只有横图没有片段时间时仍约定为 /api/v1/media/thumb/ 下的作品级图片。保留旧的路由契约和普通封面行为，作品级桥段图增加单独的 scene 档，复用横向剧照校验，不兜底海报。补充无时间码实图验证，不改原断言。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/api/v1/router.py`、`server/ai/subtitles.py`、`tests/test_scene_art.py`。
+
+### 05 留存 · 2026-12-15 07:14:53 · 在不同设备找回同一部作品
+
+整合依据 `c76a3b4`。Codex 主责服务端与整合，Gemini 4 Neon 经本机 CLI 使用订阅，不启用额外付费额度。中途额度不足时保留待复核项，恢复后使用隔离源码副本继续实作。最后一批演员页的八段候选与首页工具经独立审阅和实测整合，另补跨演员请求与剧照开关互不串扰。没有传送用户资料。原本机五份弹幕相关草稿没有进主线提交，体验包保留这部分原样，干净主线另做运行验证。按用户决定免验弹幕。未改规划文档、既有服务、播放参数或数字版本，未推送、打标或发布。
+
+**意见和裁定**　普通交付评审 peer-release5、peer-rc5T、peer-verifiedV5 要求补首页亮度和预览、三端同页、权限回退、NAS 导入与浏览器选目录、实包和手机后台证据。Neon 认为只有补足可恢复的实包证据后才可本机留存，反对以模拟器和合成数据代替全端终验。整合采纳。复核覆盖八档宽度、慢图、无图、禁用动态、演员切换、无权限、真实 NAS 隔离目录、同一片库同一资料的三端对比和最终解压。留存后再将实包结果脱敏交由 Neon 复核，peer-complete5 同意限定本机可回退交付，维持不同意正式放行。Neon 未亲阅整套截图与成品，对齐及异常判断只据本次材料。专用体验巡检 B03-01-v1（动画系列的单项重试与全部检查）仍在保留额度等待，未据此修改默认行为，接手先核对回执。
+
+**运行与恢复**　完整体验包 2,655 个文件，另存 Windows、桌面、NAS、Android 与鸿蒙单件，96 张实屏和 18 组可点击的场景说明，随附逐件校验与可逆步骤。Windows 便携服务只在本机使用。手机和桌面联看用相同 NAS 与账号。选择本机盘符或容器内 /media 由正在提供服务的一端决定。Windows 两次从解压副本重做资料隔离，真实 NAS 离线镜像 15 层归档前与重新导入后复测，每轮 HTTP PASS 117 / FAIL 0。退回原资料为 18.25 秒的红帧，新副本为 41.50 秒的蓝帧。临时卷已清理，媒体只读，原服务未切换。七份 Windows 包已重新核对校验值及解压。证据只存本机，见 .avera-local/成品/05/使用与实测.html、.avera-local/成品/成品目录.html 与 .avera-local/delivery/ 下 s5twin03、nas05F、vwallFinal、dt05win 和 delivery-suite18 等对应记录。
+
+**跨端证据**　同一份调试 APK 在 Android 模拟器两次切后台无响应，现场线程经 FlutterJNI.nativeSurfaceChanged、WindowSurfaceVk::destroy 到模拟器 libvulkan_enc 的 on_vkWaitForFences。只调整模拟器图形设置后，连续四轮实播、切后台、返回、暂停、退出与重开通过。保留真机复核，不推断硬件结果。桌面原生播放与网页重新打开同一长版，短版 54.9 秒未被覆盖。鸿蒙 x64 模拟器核过界面、权限相关可见状态、数据联动和版本选择，无 ARM 播放库。留存后于 2026-12-15 07:21:37 复核设备门、授权目标、操作锁、API 26、ARM64、旧包不存在和交付包签名。使用未加覆盖、降级或授权选项的首次安装。设备核对到唯一目标包，构建号与架构相符，屏幕仍休眠。保留本机调试包，未唤醒或启动，真机播放未验。安装摘要仅存本机 phone05gate.log。Flutter 测试 47 项、鸿蒙脚本 9 项及冻结校验通过，不能替代真机。
+
+**接续**　使用各端真机补 Android 切后台与鸿蒙 ARM 实播，补苹果端。用具备来源和使用许可的实际热门成人短剧榜单检验分季、分集、去重及更新，覆盖跨日变化。当前只用两路受控榜、两路索引和三份普通公开短片源，不填假名次或默认订阅。NAS 只读 20 部抽样只说明肖像候选范围扩大，未判定真人身份命中。真实商业网盘还需单独核验。以上均为本机阶段留存，完整产品验收仍开放。
