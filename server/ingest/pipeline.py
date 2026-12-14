@@ -90,6 +90,7 @@ class AutoIngestPipeline:
         quality: QualityVersionManager,
         organizer: FileOrganizerService,
         plugins: PluginManager,
+        assets_dir: Path,
     ) -> None:
         self.db = db
         self.local_provider = local_provider
@@ -102,6 +103,7 @@ class AutoIngestPipeline:
         self.quality = quality
         self.organizer = organizer
         self.plugins = plugins
+        self.assets_dir = assets_dir
         self.perceptual_dedup: Any = None
 
         self._lock = threading.Lock()
@@ -1051,7 +1053,7 @@ class AutoIngestPipeline:
                     src_fp = str(selected[1])
                     if prow and not str(prow["poster_path"] or "").strip():
                         if src_fp and Path(src_fp).is_file() and Path(src_fp).stat().st_size >= 16_384:
-                            frame_dir = self.db.db_dir.parent / "assets" / "frame_posters"
+                            frame_dir = self.assets_dir / "frame_posters"
                             out_poster = extract_smart_frame_poster(
                                 Path(src_fp),
                                 frame_dir,

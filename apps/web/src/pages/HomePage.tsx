@@ -43,6 +43,7 @@ import {
   SectionHeader,
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
+import { CardArtwork, getArtworkAccountScope } from '@/components/media/CardArtwork';
 import { CategoryCoverCard } from '@/components/media/CategoryCoverCard';
 import { PosterCard } from '@/components/media/PosterCard';
 import { SceneArt, collectPlotTagArt } from '@/components/media/SceneArt';
@@ -57,6 +58,7 @@ export const HomePage: React.FC = () => {
   const { cloudPrefs, authUser, pushToast } = useApp();
   const tonight = useTonight();
   const isAdmin = !authUser || authUser.role === 'admin';
+  const artworkAccountScope = getArtworkAccountScope(authUser);
   const { data: expCap, hasLoaded: expCapLoaded } = useExperienceCapabilities();
   const canConfigureAi = expCapLoaded ? expCap.can_configure : isAdmin;
   const [heroIdx, setHeroIdx] = useState(0);
@@ -983,10 +985,11 @@ export const HomePage: React.FC = () => {
                   onClick={() => openResumeItem(resumeMeta)}
                   className="block w-full relative aspect-video bg-black/50 overflow-hidden cursor-pointer"
                 >
-                  <img
-                    src={transport.resolveMediaUrl(item.fanart || item.poster)}
-                    alt={item.title}
-                    className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
+                  <CardArtwork
+                    scopeKey={`${artworkAccountScope}:continue:${item.id}`}
+                    sources={[item.fanart, item.poster]}
+                    fallbackMode="resume"
+                    imgClassName="object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
                   <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
@@ -1479,10 +1482,12 @@ export const HomePage: React.FC = () => {
                   }}
                   className="w-full p-3 rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] border border-[var(--stroke)] flex items-center gap-3.5 text-left cursor-pointer transition-colors"
                 >
-                  <img
-                    src={transport.resolveMediaUrl(item.poster || item.fanart)}
-                    alt={item.number}
-                    className="w-12 h-16 rounded-lg object-cover shrink-0 bg-black/50"
+                  <CardArtwork
+                    scopeKey={`${artworkAccountScope}:reason:${item.id}`}
+                    sources={[item.poster, item.fanart]}
+                    loading="lazy"
+                    fallbackMode="thumb"
+                    className="relative w-12 h-16 rounded-lg shrink-0 border border-[var(--stroke)]"
                   />
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex items-center gap-2 text-xs">

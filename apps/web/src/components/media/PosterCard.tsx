@@ -6,12 +6,23 @@ import { transport } from '@/adapters/transport';
 import { ensureItemLiveCover } from '@/api/client';
 import { observePosterCardFocus } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
+import { CardArtwork, getArtworkAccountScope } from '@/components/media/CardArtwork';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
 import { useTonight } from '@/components/Tonight';
 import type { MediaItem } from '@/types/amane';
 
 // Session cache for on-demand Living Cover URLs (null = cloud/unavailable, never re-asked)
 const liveCoverCache = new Map<string, string | null>();
+const EMPTY_URLS: string[] = [];
+
+function rememberLiveCover(key: string, value: string | null) {
+  liveCoverCache.delete(key);
+  liveCoverCache.set(key, value);
+  if (liveCoverCache.size > 512) {
+    const oldest = liveCoverCache.keys().next();
+    if (!oldest.done) liveCoverCache.delete(oldest.value);
+  }
+}
 let liveCoverInflightCount = 0;
 
 function formatSize(bytes: number) {
@@ -34,42 +45,49 @@ export const PosterCard: React.FC<PosterCardProps> = ({
   onQuickFav,
 }) => {
   const navigate = useNavigate();
-  const { setHoverContext, openQuickLook, prefs, cardTitleFields } = useApp();
+  const { setHoverContext, openQuickLook, prefs, cardTitleFields, authUser } = useApp();
   const tonight = useTonight();
   const inTonight = tonight.has(item.id);
 
+  const accountScope = getArtworkAccountScope(authUser);
   const liveVariant: 'poster' | 'wide' = variant === 'landscape' ? 'wide' : 'poster';
-  const cacheKey = `${item.id}:${liveVariant}`;
+  const scopeKey = `${accountScope}:${item.id}:${variant}`;
+  const cacheKey = `${accountScope}:${item.id}:${liveVariant}`;
   const serverLiveRaw = liveVariant === 'wide' ? item.live_cover_wide || item.live_cover : item.live_cover;
+  const serverLiveUrl = serverLiveRaw?.trim() ? transport.resolveMediaUrl(serverLiveRaw.trim()) : '';
 
   const [hovered, setHovered] = useState(false);
-  const [liveActive, setLiveActive] = useState(false);
-  const [liveLoading, setLiveLoading] = useState(false);
-  const [liveUrl, setLiveUrl] = useState<string>(() => {
-    if (serverLiveRaw) return transport.resolveMediaUrl(serverLiveRaw);
-    const cached = liveCoverCache.get(cacheKey);
-    return cached || '';
-  });
+  const [liveActiveKey, setLiveActiveKey] = useState('');
+  const [liveLoadingKey, setLiveLoadingKey] = useState('');
+  const [fetchedLive, setFetchedLive] = useState<{ key: string; url: string }>({ key: '', url: '' });
+  const [failedLive, setFailedLive] = useState<{ key: string; urls: string[] }>({ key: '', urls: EMPTY_URLS });
+  const [exhaustedSig, setExhaustedSig] = useState('');
   const cardRef = useRef<HTMLDivElement | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const hoveredRef = useRef(false);
-
-  const imgRaw = variant === 'landscape' ? item.fanart || item.poster : item.poster || item.fanart;
-  const baseImg = transport.resolveMediaUrl(imgRaw);
-
-  useEffect(() => {
-    if (serverLiveRaw) {
-      const resolved = transport.resolveMediaUrl(serverLiveRaw);
-      liveCoverCache.set(cacheKey, resolved);
-      setLiveUrl(resolved);
-    }
-  }, [cacheKey, serverLiveRaw]);
-
-  useEffect(() => {
-    return () => {
-      if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
-    };
+  const hoverTokenRef = useRef(0);
+  const activeRef = useRef({ key: cacheKey, account: accountScope });
+  activeRef.current = { key: cacheKey, account: accountScope };
+  const clearHoverTimer = useCallback(() => {
+    if (hoverTimerRef.current) { window.clearTimeout(hoverTimerRef.current); hoverTimerRef.current = null; }
   }, []);
+
+  const failedLiveUrls = failedLive.key === cacheKey ? failedLive.urls : EMPTY_URLS;
+  const rawLiveUrl = serverLiveUrl || (fetchedLive.key === cacheKey ? fetchedLive.url : '') || liveCoverCache.get(cacheKey) || '';
+  const liveUrl = rawLiveUrl && !failedLiveUrls.includes(rawLiveUrl) ? rawLiveUrl : '';
+  const liveActive = hovered && liveActiveKey === cacheKey && Boolean(liveUrl);
+  const liveLoading = hovered && liveLoadingKey === cacheKey;
+
+  const staticSources = variant === 'landscape' ? [item.fanart, item.poster] : [item.poster, item.fanart];
+  const artworkSig = `${scopeKey}|${staticSources[0] || ''}|${staticSources[1] || ''}`;
+  const hasArtwork = Boolean(liveActive || ((staticSources[0]?.trim() || staticSources[1]?.trim()) && exhaustedSig !== artworkSig));
+
+  useEffect(() => {
+    if (serverLiveUrl) rememberLiveCover(cacheKey, serverLiveUrl);
+    clearHoverTimer();
+    hoverTokenRef.current += 1;
+    return () => { clearHoverTimer(); hoverTokenRef.current += 1; };
+  }, [cacheKey, clearHoverTimer, serverLiveUrl]);
 
   useEffect(() => {
     const el = cardRef.current;
@@ -77,57 +95,72 @@ export const PosterCard: React.FC<PosterCardProps> = ({
     return observePosterCardFocus(el, item.id);
   }, [item.id]);
 
+  const handleLiveError = useCallback((url: string) => {
+    if (liveCoverCache.get(cacheKey) === url) liveCoverCache.delete(cacheKey);
+    setFailedLive((prev) => {
+      const urls = prev.key === cacheKey ? prev.urls : EMPTY_URLS;
+      return urls.includes(url) ? prev : { key: cacheKey, urls: [...urls, url] };
+    });
+    setLiveActiveKey((prev) => (prev === cacheKey ? '' : prev));
+  }, [cacheKey]);
+
   const handleMouseEnter = useCallback(() => {
     setHovered(true);
     hoveredRef.current = true;
     setHoverContext(item, list);
     if (!prefs.hoverScrub) return;
 
+    clearHoverTimer();
+    const reqToken = ++hoverTokenRef.current;
+    const reqCacheKey = cacheKey;
+    const reqAccount = accountScope;
+
     // 悬停 320ms 呈现防砍头动图：已有缓存立即播，未预热的本地片源按需静默生成（网盘自动跳过）
     hoverTimerRef.current = window.setTimeout(async () => {
-      if (!hoveredRef.current) return;
-      const existing = liveUrl || liveCoverCache.get(cacheKey);
+      hoverTimerRef.current = null;
+      if (!hoveredRef.current || hoverTokenRef.current !== reqToken || activeRef.current.key !== reqCacheKey) return;
+      const existing = rawLiveUrl || liveCoverCache.get(reqCacheKey);
       if (existing) {
-        setLiveUrl(existing);
-        setLiveActive(true);
+        if (failedLiveUrls.includes(existing)) return;
+        setFetchedLive({ key: reqCacheKey, url: existing });
+        setLiveActiveKey(reqCacheKey);
         return;
       }
-      if (liveCoverCache.get(cacheKey) === null) return;
+      if (liveCoverCache.get(reqCacheKey) === null) return;
       if (liveCoverInflightCount >= 1) return;
 
       liveCoverInflightCount += 1;
-      setLiveLoading(true);
+      setLiveLoadingKey(reqCacheKey);
       try {
         const res = await ensureItemLiveCover(item.id, liveVariant);
         if (res.ok && res.url) {
           const resolved = transport.resolveMediaUrl(res.url);
-          liveCoverCache.set(cacheKey, resolved);
-          setLiveUrl(resolved);
-          if (hoveredRef.current) setLiveActive(true);
-        } else if (!res.busy) {
-          liveCoverCache.set(cacheKey, null);
+          if (activeRef.current.account === reqAccount) rememberLiveCover(reqCacheKey, resolved);
+          if (activeRef.current.key === reqCacheKey && hoverTokenRef.current === reqToken) {
+            setFetchedLive({ key: reqCacheKey, url: resolved });
+            if (hoveredRef.current) setLiveActiveKey(reqCacheKey);
+          }
+        } else if (!res.busy && activeRef.current.account === reqAccount) {
+          rememberLiveCover(reqCacheKey, null);
         }
       } catch {
-        liveCoverCache.set(cacheKey, null);
+        // A temporary connection error must not suppress later hovers for this session.
       } finally {
         liveCoverInflightCount = Math.max(0, liveCoverInflightCount - 1);
-        setLiveLoading(false);
+        if (activeRef.current.key === reqCacheKey && hoverTokenRef.current === reqToken) setLiveLoadingKey('');
       }
     }, 320);
-  }, [cacheKey, item, list, liveUrl, liveVariant, prefs.hoverScrub, setHoverContext]);
+  }, [accountScope, cacheKey, clearHoverTimer, failedLiveUrls, item, list, liveVariant, prefs.hoverScrub, rawLiveUrl, setHoverContext]);
 
   const handleMouseLeave = useCallback(() => {
     setHovered(false);
     hoveredRef.current = false;
-    setLiveActive(false);
+    hoverTokenRef.current += 1;
+    setLiveActiveKey('');
+    setLiveLoadingKey('');
     setHoverContext(null);
-    if (hoverTimerRef.current) {
-      window.clearTimeout(hoverTimerRef.current);
-      hoverTimerRef.current = null;
-    }
-  }, [setHoverContext]);
-
-  const displaySrc = hovered && liveActive && liveUrl ? liveUrl : baseImg;
+    clearHoverTimer();
+  }, [clearHoverTimer, setHoverContext]);
   const progress =
     item.duration && item.duration > 0 && item.position && item.position > 0
       ? Math.min(100, Math.round((item.position / item.duration) * 100))
@@ -153,32 +186,27 @@ export const PosterCard: React.FC<PosterCardProps> = ({
           aspectClass,
         ].join(' ')}
       >
-        {displaySrc ? (
-          <img
-            src={displaySrc}
-            alt={item.title || item.number}
-            loading="lazy"
-            className={[
-              'w-full h-full object-cover transition-transform duration-500 group-hover:scale-[1.03]',
-              variant === 'landscape' ? 'object-[50%_18%]' : 'object-top',
-            ].join(' ')}
-          />
-        ) : (
-          <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-3 text-center text-xs text-[var(--text-dim)]">
-            {item.local_hint ? (
-              <>
-                <span className="max-w-full truncate text-[var(--text-faint)]">{item.local_hint.folder}</span>
-                <span className="line-clamp-2 break-all font-semibold text-[var(--text-primary)]">{item.local_hint.filename}</span>
-                <span className="tabular-nums">
-                  {[
-                    item.local_hint.seconds > 0 ? formatTime(item.local_hint.seconds) : '',
-                    item.local_hint.size > 0 ? formatSize(item.local_hint.size) : '',
-                  ].filter(Boolean).join(' · ')}
-                </span>
-              </>
-            ) : item.number}
-          </div>
-        )}
+        <CardArtwork
+          scopeKey={scopeKey}
+          sources={staticSources}
+          liveSrc={liveActive ? liveUrl : ''}
+          loading="lazy"
+          imgClassName={`transition-transform duration-500 group-hover:scale-[1.03] ${variant === 'landscape' ? 'object-[50%_18%]' : 'object-top'}`}
+          fallback={item.local_hint ? (
+            <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-3 text-center text-xs text-[var(--text-dim)]">
+              <span className="max-w-full truncate text-[var(--text-faint)]">{item.local_hint.folder}</span>
+              <span className="line-clamp-2 break-all font-semibold text-[var(--text-primary)]">{item.local_hint.filename}</span>
+              <span className="tabular-nums">
+                {[
+                  item.local_hint.seconds > 0 ? formatTime(item.local_hint.seconds) : '',
+                  item.local_hint.size > 0 ? formatSize(item.local_hint.size) : '',
+                ].filter(Boolean).join(' · ')}
+              </span>
+            </div>
+          ) : undefined}
+          onLiveError={handleLiveError}
+          onExhausted={() => setExhaustedSig(artworkSig)}
+        />
 
         {/* 底部渐隐暗角 */}
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/35 to-transparent" />
@@ -315,7 +343,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
         <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
           <span className="truncate">
             {(item.actors && item.actors.length > 0 ? item.actors.slice(0, 2).join(' · ') : item.studio) ||
-              (displaySrc && item.local_hint ? [
+              (hasArtwork && item.local_hint ? [
                 item.local_hint.filename,
                 item.local_hint.seconds > 0 ? formatTime(item.local_hint.seconds) : '',
                 item.local_hint.folder,

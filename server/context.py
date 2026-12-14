@@ -50,6 +50,7 @@ from server.ingest.sniffer import ResourceSnifferService
 from server.mcp.events import ClientEventHub
 from server.mcp.server import AveraMCPServer
 from server.media.housekeeping import HousekeepingService
+from server.media.managed_paths import ManagedArtwork
 from server.media.signing import MediaSigner
 from server.media.media_optimizer import MediaSlimmerService
 from server.media.streaming import CloudBlockCache
@@ -99,6 +100,7 @@ class AppContext:
 
         self.signer = MediaSigner(settings.signing_secret)
         self.path_mapper = PathMapper()
+        self.managed_artwork = ManagedArtwork(self.db, settings.assets_dir)
         self.proxy_router = ProxyRouter(ProxyChannelsConfig())
         self.reload_path_mappings()
         self.reload_proxy_config()
@@ -193,6 +195,7 @@ class AppContext:
         self.local_copies = LocalCopyService(self)
         self.ingest_pipeline = AutoIngestPipeline(
             self.db,
+            assets_dir=settings.assets_dir,
             local_provider=self.local_provider,
             scraper=_BackgroundScraper(self.triage, "ingest"),
             subtitles=self.subtitles,
@@ -351,6 +354,10 @@ class AppContext:
 
     def resolve_local_media_path(self, raw_path: str) -> Path:
         mapped = self.path_mapper.to_local(raw_path)
+        if mapped == raw_path and raw_path and raw_path.endswith((".webp", ".jpg")):
+            moved = self.managed_artwork.moved_copy(raw_path)
+            if moved is not None:
+                return moved
         return Path(mapped)
 
     def sign_media_urls(self, item_id: int, source_id: int | None = None) -> dict[str, Any]:
@@ -383,6 +390,8 @@ class AppContext:
         eff_raw = raw
         try:
             p = self.resolve_local_media_path(raw)
+            if p != Path(raw) and p.is_relative_to(self.settings.assets_dir):
+                eff_raw = p.as_posix()
             if not p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp"):
                 wp = p.with_suffix(".webp")
                 if wp.is_file():
