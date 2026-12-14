@@ -1,4 +1,4 @@
-import { promptAction, router } from '@kit.ArkUI';
+import { router } from '@kit.ArkUI';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { Theme } from '../common/Theme';
 import { AccountSession, Store } from '../common/Store';
@@ -370,29 +370,14 @@ struct SceneMomentCard {
             })
             .hitTestBehavior(HitTestMode.None)
         } else {
-          Column({ space: 6 }) {
-            Text(this.displayTitle())
-              .fontSize(14)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(Theme.TEXT)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .width('100%')
-            if (this.sc.quote_text.length > 0) {
-              Text(`「${this.sc.quote_text}」`)
-                .fontSize(12)
-                .fontColor(Theme.TEXT_DIM)
-                .lineHeight(17)
-                .maxLines(2)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .width('100%')
-            }
+          Column() {
+            SymbolGlyph($r('sys.symbol.play_circle'))
+              .fontSize(38)
+              .fontColor([Theme.ACCENT_INK])
           }
           .width('100%')
           .height('100%')
-          .padding({ left: 14, right: 14, top: 14, bottom: 44 })
           .justifyContent(FlexAlign.Center)
-          .alignItems(HorizontalAlign.Start)
           .borderRadius(11)
           .linearGradient({
             angle: 135,
@@ -420,7 +405,7 @@ struct SceneMomentCard {
             .borderRadius(8)
 
           Blank()
-          Text(this.jumping ? '定位中…' : '点图直跳该幕')
+          Text(this.jumping ? '定位中…' : '播放这一幕')
             .fontSize(10)
             .fontColor(Theme.TEXT_DIM)
             .padding({ left: 7, right: 7, top: 3.5, bottom: 3.5 })
@@ -673,7 +658,7 @@ struct PlotTagPage {
     }
     this.jumpingKey = '';
 
-    if (fileKey.length > 0) {
+    if (/^f[1-9]\d*$/.test(fileKey)) {
       const dp: DetailParams = {
         id: sc.metadata_id,
         autoplay: true,
@@ -683,8 +668,10 @@ struct PlotTagPage {
       router.pushUrl({ url: 'pages/DetailPage', params: dp });
       return;
     }
-    promptAction.showToast({ message: '版本待选，已进入作品详情', duration: 2200 });
-    const fallbackDp: DetailParams = { id: sc.metadata_id };
+    const fallbackDp: DetailParams = {
+      id: sc.metadata_id, autoplay: true, chapterJump: 'choose',
+      position: Math.max(0, sc.start_ms / 1000)
+    };
     router.pushUrl({ url: 'pages/DetailPage', params: fallbackDp });
   }
 

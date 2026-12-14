@@ -56,7 +56,7 @@ import { PlayerView } from '../view/PlayerView';
 import { PlotChaptersBlock } from '../view/PlotChaptersBlock';
 import {
   ChaptersPayload, MediaChapter, PlotTagItem, PlotTagPageParams, StoryModeParams,
-  fetchChapters, formatMs
+  ChapterTargetResp, fetchChapterTarget, fetchChapters, formatMs
 } from '../common/ChaptersApi';
 import {
   ExperienceCapabilities, ExperienceFocus, canShowStoryEntry,
@@ -95,6 +95,9 @@ export struct DetailPage {
   @State pExitSig: number = 0;
   /** 带 autoplay 参数进来：详情就绪后自动开播。 */
   private pendingAuto: boolean = false;
+  private chapterJump: string = '';
+  private jumpRequest: number = 0;
+  @State chapterChoice: number = -1;
   /** autoplay 入参是否显式带了 position（区分「未传位置」与「显式指定某秒」）。 */
   private autoHasPos: boolean = false;
   /** 沉浸光效强度（0 关 / 1 轻 / 2 强），见 `view/Fx.ets`。 */
@@ -299,6 +302,7 @@ export struct DetailPage {
     // 带 autoplay 进来：等详情就绪后原地开播（观看记录 / 弹幕 / 截帧的跳转入口）
     if (params !== undefined && params !== null && params.autoplay === true) {
       this.pendingAuto = true;
+      this.chapterJump = params.chapterJump ?? '';
       this.autoHasPos = params.position !== undefined && params.position !== null;
       const pos: number = this.autoHasPos ? Number(params.position) : 0;
       this.pPos = isFinite(pos) && pos > 0 ? pos : 0;
@@ -361,6 +365,8 @@ export struct DetailPage {
   }
 
   private clearDetailFocus(): void {
+    this.jumpRequest++;
+    if (this.chapterJump.length > 0) { this.pendingAuto = false; this.chapterJump = ''; }
     if (this.focusKey.length > 0) {
       ExperienceFocus.clearDetailActive(this.focusKey);
     }
@@ -1688,6 +1694,13 @@ export struct DetailPage {
   }
 
   private runAutoplay(): void {
+    const jump: string = this.chapterJump;
+    this.chapterJump = '';
+    if (jump.length > 0 && this.autoHasPos) {
+      this.autoHasPos = false;
+      this.playChapter(this.pPos, jump === 'choose');
+      return;
+    }
     const plan: DetailPlayPlan = resolveAutoplayPlan(
       this.detail,
       this.pKey,
@@ -1723,9 +1736,33 @@ export struct DetailPage {
     return this.primaryPlayPlan().position;
   }
 
-  private play(fromStart: boolean, explicitStart: number = -1): void {
-    // 从头播 = 位置 0；显式秒数（章节跳转）优先；否则 -1 让 playFile 按所选版本进度自己决定
-    this.startAt = fromStart ? 0 : (explicitStart >= 0 ? explicitStart : -1);
+  private async playChapter(sec: number, choose: boolean = false): Promise<void> {
+    if (!isFinite(sec) || sec < 0 || this.metaId <= 0) { return; }
+    const seq: number = ++this.jumpRequest;
+    const mid: number = this.metaId;
+    const session: AccountSession = Store.I.captureSession();
+    this.startAt = -1;
+    let key: string = '';
+    if (!choose) {
+      try {
+        const target: ChapterTargetResp = await fetchChapterTarget(mid);
+        key = target.file_key ?? '';
+      } catch (_) {
+        // An unavailable lookup is not proof that the preferred cut matches.
+      }
+    }
+    if (seq !== this.jumpRequest || mid !== this.metaId || !Store.I.isSessionCurrent(session)) { return; }
+    if (/^f[1-9]\d*$/.test(key) && this.detail.files.length === 1 &&
+      fileKeyOfId(this.detail.files[0].id) === key && this.isKeyPlayable(key)) {
+      this.playAt(sec, key, '');
+      return;
+    }
+    this.openVersions(`原版本未确定。选择一个版本从 ${clock(sec)} 播放，仅这次使用。`, sec);
+  }
+
+  private play(fromStart: boolean): void {
+    this.jumpRequest++;
+    this.startAt = fromStart ? 0 : -1;
     const plan: DetailPlayPlan = this.primaryPlayPlan();
     if (plan.needPicker || plan.fileKey.length === 0) {
       if (plan.hint.length > 0) {
@@ -2000,6 +2037,8 @@ export struct DetailPage {
   }
 
   private playFile(fileKey: string, fileName: string): void {
+    this.jumpRequest++;
+    this.chapterChoice = -1;
     // 一次性 startAt：消费即清；显式起播点（从头 0 / 亮点 / 章节 / 浮窗接回）优先于续播记录
     const explicitStart: number = this.startAt;
     this.startAt = -1;
@@ -2141,7 +2180,9 @@ export struct DetailPage {
   }
 
   /** 拉取该条目的全部可播版本（含分辨率/体积/时长/所在库）。 */
-  private async openVersions(hint: string = ''): Promise<void> {
+  private async openVersions(hint: string = '', chapter: number = -1): Promise<void> {
+    this.jumpRequest++;
+    this.chapterChoice = chapter;
     this.versionHint = hint;
     this.showVersions = true;
     await this.loadStreams();
@@ -2287,7 +2328,11 @@ export struct DetailPage {
         this.flash('该版本当前离线，暂不可播放');
         return;
       }
-      this.rememberStream(s.key);
+      if (this.chapterChoice >= 0) {
+        this.startAt = this.chapterChoice;
+      } else {
+        this.rememberStream(s.key);
+      }
       this.playFile(s.key, s.name);
     })
   }
@@ -2360,10 +2405,14 @@ export struct DetailPage {
             Text('没有拿到可播版本')
               .fontSize(12)
               .fontColor(Theme.TEXT_DIM)
-            Text('直接用默认文件播放')
+            Text(this.chapterChoice >= 0 ? '重新获取可播版本' : '直接用默认文件播放')
               .fontSize(11)
               .fontColor(Theme.ACCENT_INK)
               .onClick(() => {
+                if (this.chapterChoice >= 0) {
+                  this.loadStreams();
+                  return;
+                }
                 const plan: DetailPlayPlan = this.primaryPlayPlan();
                 if (plan.fileKey.length > 0) {
                   this.playFile(plan.fileKey, plan.fileName);
@@ -3193,7 +3242,7 @@ export struct DetailPage {
                     glowColor: this.palGlowColor(),
                     showStoryEntry: this.showStoryEntry(),
                     onJump: (sec: number) => {
-                      this.play(false, Math.max(0, sec));
+                      this.playChapter(Math.max(0, sec));
                     },
                     onOpenStory: () => {
                       const sp: StoryModeParams = {
@@ -3323,7 +3372,7 @@ export struct DetailPage {
                           .borderRadius(10)
                           .clip(true)
                           .onClick(() => {
-                            this.play(false, Math.max(0, Math.floor(ch.start_ms / 1000)));
+                            this.playChapter(Math.max(0, ch.start_ms / 1000));
                           })
                         }, (ch: MediaChapter) => `ovc-${this.metaId}-${ch.idx}`)
                       }

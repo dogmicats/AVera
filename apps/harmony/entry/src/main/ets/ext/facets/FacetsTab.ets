@@ -659,9 +659,14 @@ export struct FacetsTab {
               })
           } else if (f.posters.length === 0) {
             Column() {
-              Text(this.kind === 'series' ? '系' : '#')
-                .fontSize(18)
-                .fontColor(Theme.TEXT_FAINT)
+              if (this.kind === 'plot') {
+                SymbolGlyph($r('sys.symbol.play_circle'))
+                  .fontSize(22).fontColor([Theme.TEXT_DIM])
+              } else {
+                Text(this.kind === 'series' ? '系' : '#')
+                  .fontSize(18)
+                  .fontColor(Theme.TEXT_FAINT)
+              }
             }
             .width('100%')
             .height('100%')

@@ -656,7 +656,7 @@ struct StoryModePage {
       this.pressingKey = '';
       this.jumpToastText = '';
       this.jumpTimer = -1;
-      this.enterFilm(Math.floor(frameMs / 1000));
+      this.enterFilm(frameMs / 1000);
     }, 240);
   }
 
@@ -664,6 +664,7 @@ struct StoryModePage {
     const dp: DetailParams = {
       id: this.metaId,
       autoplay: true,
+      chapterJump: startSec > 0 ? 'resolve' : undefined,
       position: Math.max(0, startSec)
     };
     router.replaceUrl({ url: 'pages/DetailPage', params: dp });
@@ -1912,7 +1913,7 @@ struct StoryModePage {
                         .onAction(() => {
                           const tMs: number = li < this.lightboxTimes.length ? this.lightboxTimes[li] : 0;
                           this.closeLightbox();
-                          this.enterFilm(Math.floor(tMs / 1000));
+                          this.enterFilm(tMs / 1000);
                         }),
                       TapGesture({ count: 1 })
                         .onAction(() => {
@@ -2023,7 +2024,7 @@ struct StoryModePage {
             .onClick(() => {
               const tMs: number = this.lightboxIdx < this.lightboxTimes.length ? this.lightboxTimes[this.lightboxIdx] : 0;
               this.closeLightbox();
-              this.enterFilm(Math.floor(tMs / 1000));
+              this.enterFilm(tMs / 1000);
             })
           }
           .width('100%')

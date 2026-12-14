@@ -270,7 +270,7 @@ export struct PlotChaptersBlock {
               .width(146)
               .alignItems(HorizontalAlign.Start)
               .onClick(() => {
-                this.onJump(Math.floor(ch.start_ms / 1000));
+                this.onJump(ch.start_ms / 1000);
               })
             }, (ch: MediaChapter) => `ch-${this.metaId}-${ch.idx}-${this.revealSpoiler ? 1 : 0}`)
           }
@@ -319,7 +319,7 @@ export struct PlotChaptersBlock {
             .backgroundColor(Theme.BG_RAISED)
             .borderRadius(10)
             .onClick(() => {
-              this.onJump(Math.floor(ch.start_ms / 1000));
+              this.onJump(ch.start_ms / 1000);
             })
           }, (ch: MediaChapter) => `tl-${this.metaId}-${ch.idx}-${this.revealSpoiler ? 1 : 0}`)
         }

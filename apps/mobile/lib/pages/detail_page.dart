@@ -37,6 +37,7 @@ class DetailPage extends StatefulWidget {
     this.previewItem,
     this.initialStartSec = -1,
     this.initialFileKey = '',
+    this.chooseSceneVersion = false,
     this.autoPlayOnEnter = false,
   });
 
@@ -44,6 +45,7 @@ class DetailPage extends StatefulWidget {
   final MediaItem? previewItem;
   final double initialStartSec;
   final String initialFileKey;
+  final bool chooseSceneVersion;
   final bool autoPlayOnEnter;
 
   @override
@@ -62,6 +64,7 @@ class _DetailPageState extends State<DetailPage> {
   bool _userPickedVersion = false;
   String _error = '';
   int _loadSeq = 0;
+  int _jumpRequest = 0;
   int _progressRefreshSeq = 0;
   String _loadedScopeKey = '';
   final Object _focusToken = Object();
@@ -112,6 +115,7 @@ class _DetailPageState extends State<DetailPage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _routeCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    if (!_routeCurrent) _jumpRequest++;
     final app = AveraAppScope.of(context);
     final nextScope = _scopeKey(app);
     if (_loadedScopeKey.isEmpty) {
@@ -121,6 +125,9 @@ class _DetailPageState extends State<DetailPage> {
     }
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
+      _jumpRequest++;
+      _autoPlayConsumed = true;
+      _startAt = -1;
       _loadSeq++;
       _progressRefreshSeq++;
       _detail = null;
@@ -146,6 +153,7 @@ class _DetailPageState extends State<DetailPage> {
   void didUpdateWidget(covariant DetailPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.canonicalKey != oldWidget.canonicalKey) {
+      _jumpRequest++;
       _loadSeq++;
       _progressRefreshSeq++;
       _detail = null;
@@ -266,7 +274,7 @@ class _DetailPageState extends State<DetailPage> {
         _loading = false;
       });
       _syncDetailFocus(currentApp);
-      if (widget.autoPlayOnEnter && !_autoPlayConsumed) {
+      if (widget.autoPlayOnEnter && !_autoPlayConsumed && _routeCurrent) {
         _autoPlayConsumed = true;
         if (widget.initialFileKey.isNotEmpty) {
           _playExplicitTarget(
@@ -274,7 +282,7 @@ class _DetailPageState extends State<DetailPage> {
             fileKey: widget.initialFileKey,
           );
         } else if (_startAt >= 0) {
-          _playAt(_startAt);
+          _playAt(_startAt, choose: widget.chooseSceneVersion);
         } else {
           _triggerPlay(fromStart: false);
         }
@@ -293,10 +301,45 @@ class _DetailPageState extends State<DetailPage> {
   void _triggerPlay({required bool fromStart}) =>
       _playExplicitTarget(sec: fromStart ? 0 : null);
 
-  void _playAt(double sec, {String fileKey = ''}) =>
+  Future<void> _playAt(double sec, {String fileKey = '', bool choose = false}) async {
+    if (!sec.isFinite || sec < 0) return;
+    if (fileKey.trim().isNotEmpty) {
       _playExplicitTarget(sec: sec, fileKey: fileKey);
+      return;
+    }
+    final app = AveraAppScope.of(context);
+    final d = _detail;
+    if (d == null || !app.isLoggedIn || _loadedScopeKey != _scopeKey(app)) return;
+    final seq = ++_jumpRequest;
+    final scope = _scopeKey(app);
+    _startAt = -1;
+    String key = '';
+    if (!choose && d.item.id > 0) {
+      try {
+        final res = await app.api.getJson('/api/v1/memories/${d.item.id}/chapter-target',
+            timeout: const Duration(seconds: 10));
+        key = '${res['file_key'] ?? ''}'.trim();
+      } catch (_) {
+        // Keep the target time visible. No guess based on the preferred cut.
+      }
+    }
+    if (!mounted || !_routeCurrent || seq != _jumpRequest ||
+        !identical(d, _detail) || !app.isLoggedIn || scope != _scopeKey(app)) {
+      return;
+    }
+    if (RegExp(r'^f[1-9]\d*$').hasMatch(key) &&
+        d.sources.length == 1 && d.sourceByKey(key) != null) {
+      _playExplicitTarget(sec: sec, fileKey: key);
+      return;
+    }
+    _showVersionSheet(
+      notice: '原版本未确定。选择一个版本从 ${clock(sec)} 播放，仅这次使用。',
+      chapterStart: sec,
+    );
+  }
 
   void _playExplicitTarget({double? sec, String fileKey = ''}) {
+    _jumpRequest++;
     final d = _detail;
     if (d == null) return;
     final app = AveraAppScope.of(context);
@@ -447,7 +490,8 @@ class _DetailPageState extends State<DetailPage> {
     }
   }
 
-  void _showVersionSheet({String? notice}) {
+  void _showVersionSheet({String? notice, double? chapterStart}) {
+    _jumpRequest++;
     final d = _detail;
     if (d == null) return;
     final app = AveraAppScope.of(context);
@@ -516,6 +560,11 @@ class _DetailPageState extends State<DetailPage> {
                         final statusLabel = src.isOnline
                             ? '在线'
                             : (hasOffline ? '已缓存' : '离线');
+                        final edition = <String>[
+                          if (src.libraryName.isNotEmpty && !RegExp(r'[\\/\r\n]').hasMatch(src.libraryName))
+                            src.libraryName,
+                          if (src.durationSec > 0) clock(src.durationSec.toDouble()),
+                        ].join(' · ');
                         final progressLabel = verPos > 5
                             ? (playable
                                 ? ' · 续播 ${clock(verPos)}'
@@ -545,7 +594,10 @@ class _DetailPageState extends State<DetailPage> {
                                 style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary),
                               ),
                               subtitle: Text(
-                                '$statusLabel · ${sizeText(src.fileSize)} ${src.versionTags.join(" ")}$progressLabel',
+                                [
+                                  if (edition.isNotEmpty) edition,
+                                  '$statusLabel · ${sizeText(src.fileSize)} ${src.versionTags.join(" ")}$progressLabel',
+                                ].join('\n'),
                                 style: const TextStyle(fontSize: 11, color: AveraTokens.textDim),
                               ),
                               trailing: Row(
@@ -593,11 +645,15 @@ class _DetailPageState extends State<DetailPage> {
                                     !identical(d, _detail)) {
                                   return;
                                 }
-                                setState(() {
-                                  _defaultFileKey = src.fileKey;
-                                  _userPickedVersion = true;
-                                });
-                                unawaited(app.api.saveStreamChoice(d.item.canonicalKey, src.fileKey).catchError((_) {}));
+                                if (chapterStart == null) {
+                                  setState(() {
+                                    _defaultFileKey = src.fileKey;
+                                    _userPickedVersion = true;
+                                  });
+                                  unawaited(app.api.saveStreamChoice(d.item.canonicalKey, src.fileKey).catchError((_) {}));
+                                } else {
+                                  _startAt = chapterStart;
+                                }
                                 _playSource(src);
                               },
                             ),

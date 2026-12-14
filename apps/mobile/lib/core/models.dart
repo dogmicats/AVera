@@ -283,6 +283,7 @@ class MediaSource {
     required this.fileName,
     required this.filePath,
     required this.libraryKey,
+    this.libraryName = '',
     this.fileSize = 0,
     this.durationSec = 0,
     this.isOnline = true,
@@ -297,6 +298,7 @@ class MediaSource {
   final String fileName;
   final String filePath;
   final String libraryKey;
+  final String libraryName;
   final int fileSize;
   final int durationSec;
   final bool isOnline;
@@ -317,6 +319,7 @@ class MediaSource {
       fileName: '${json['name'] ?? (seg.isNotEmpty ? seg : '文件 #$id')}',
       filePath: path,
       libraryKey: '${json['library_key'] ?? ''}',
+      libraryName: '${json['library_name'] ?? ''}'.trim(),
       fileSize: (json['file_size'] as num?)?.toInt() ?? (json['size'] as num?)?.toInt() ?? 0,
       durationSec: (json['duration_sec'] as num?)?.toInt() ?? 0,
       isOnline: json['is_online'] != false && json['is_online'] != 0 && json['available'] != false,

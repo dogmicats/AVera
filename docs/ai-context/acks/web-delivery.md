@@ -229,3 +229,7 @@
 - 05 · 桥段、章节与版本对齐　沿用 Neon 主导的详情、版本选择与片段页面补齐进入条件。未能证明时间线唯一时，明确当前时间点和版本，再由用户单次选择，保留已选默认和退出习惯。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/pages/DetailPage.ets`、`apps/harmony/entry/src/main/ets/pages/PlotTagPage.ets`、`apps/harmony/entry/src/main/ets/common/Types.ets`、`apps/harmony/entry/src/main/ets/pages/SearchPage.ets`、`apps/harmony/entry/src/main/ets/pages/StoryModePage.ets`、`apps/mobile/lib/pages/detail_page.dart`、`apps/mobile/lib/pages/discover_page.dart`、`apps/mobile/lib/widgets/plot_wall.dart`、`apps/mobile/test/chapter_target_test.dart`。
 
 - 05 · 片段素材与准确时间　替代图只放可点开的提示，台词和标题仅在一处，保留桥段毫秒级原始位置。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/ext/facets/FacetsTab.ets`、`apps/harmony/entry/src/main/ets/view/PlotChaptersBlock.ets`。
+
+- 05 · 离开期间和今天　按 03 的既有事件语义和精确版本查看，未查完另列，只明确操作才标记本页或加想看。供移动端返回可见作品的定位键。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/pages/ArrivalsPage.ets`、`apps/mobile/lib/pages/arrivals_page.dart`、`apps/harmony/entry/src/main/ets/pages/HomeTab.ets`、`apps/mobile/lib/pages/home_page.dart`、`apps/harmony/entry/src/main/resources/base/profile/main_pages.json`、`server/domains/personal_updates.py`、`tests/test_personal_updates.py`、`apps/mobile/test/arrivals_test.dart`、`apps/harmony/entry/src/main/ets/common/Types.ets`、`apps/harmony/entry/src/main/ets/pages/DetailPage.ets`、`apps/mobile/lib/pages/detail_page.dart`。
+
+- 05 · 同名文件识别　安卓实装只读到同名文件和接近的体积，沿用服务已有片库可读名称和时长区分，不暴露底层路径。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/core/models.dart`。

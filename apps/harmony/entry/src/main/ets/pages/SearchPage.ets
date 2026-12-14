@@ -1521,7 +1521,8 @@ struct SearchPage {
     const dp: DetailParams = {
       id: mid,
       autoplay: true,
-      position: Math.max(0, Math.floor(startMs / 1000))
+      chapterJump: 'resolve',
+      position: Math.max(0, startMs / 1000)
     };
     router.pushUrl({ url: 'pages/DetailPage', params: dp });
   }

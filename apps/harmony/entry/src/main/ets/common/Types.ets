@@ -323,6 +323,8 @@ export interface DetailParams {
   position?: number;
   fileKey?: string;
   fileName?: string;
+  /** 作品级时间点。未能核对原版本时只允许本次显式选择。 */
+  chapterJump?: 'resolve' | 'choose';
   /** 从待下载标签 / 快选页进来：点完「要 / 不要」自动切下一部而不是退回列表（仅 self）。 */
   pendingFlow?: boolean;
 }

@@ -329,7 +329,7 @@ class _PlotWallState extends State<PlotWall> {
     final ck = _resolveCanonicalKey(sc, serverCk);
     if (ck.isEmpty) return;
 
-    if (fileKey.isNotEmpty) {
+    if (RegExp(r'^f[1-9]\d*$').hasMatch(fileKey)) {
       Navigator.of(context).push(
         MaterialPageRoute(
           builder: (_) => DetailPage(
@@ -343,15 +343,14 @@ class _PlotWallState extends State<PlotWall> {
       return;
     }
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('版本待选，已进入作品详情'),
-        duration: Duration(seconds: 2),
-      ),
-    );
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => DetailPage(canonicalKey: ck),
+        builder: (_) => DetailPage(
+          canonicalKey: ck,
+          initialStartSec: sc.startMs > 0 ? sc.startMs / 1000.0 : 0.0,
+          autoPlayOnEnter: true,
+          chooseSceneVersion: true,
+        ),
       ),
     );
   }
