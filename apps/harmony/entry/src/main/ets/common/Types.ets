@@ -12,6 +12,10 @@ export interface MediaItem {
   series: string;
   release: string;
   runtime: number;
+  /** AVera 明确以秒返回的片长；仅在 safeItem 归一化时读取，不透传给下游。 */
+  runtime_sec?: number;
+  /** AVera 条目唯一键；仅在 safeItem 判别旧字段 runtime 是否为秒时读取。 */
+  canonical_key?: string;
   content_type: string;
   score: number;
   poster: string;
@@ -115,6 +119,10 @@ export interface ItemDetail {
   series: string;
   release: string;
   runtime: number;
+  /** AVera 明确以秒返回的片长；仅在 safeDetail 归一化时读取，不透传给下游。 */
+  runtime_sec?: number;
+  /** AVera 条目唯一键；仅在 safeDetail 判别旧字段 runtime 是否为秒时读取。 */
+  canonical_key?: string;
   content_type: string;
   score: number;
   poster: string;

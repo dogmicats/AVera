@@ -20,11 +20,12 @@ export function clock(seconds: number): string {
 }
 
 export function runtimeText(minutes: number): string {
-  if (!minutes || minutes <= 0) {
+  if (!isFinite(minutes) || minutes <= 0) {
     return '';
   }
-  const h: number = Math.floor(minutes / 60);
-  const m: number = Math.round(minutes % 60);
+  const total: number = Math.max(1, Math.round(minutes));
+  const h: number = Math.floor(total / 60);
+  const m: number = total % 60;
   if (h <= 0) {
     return `${m} 分钟`;
   }

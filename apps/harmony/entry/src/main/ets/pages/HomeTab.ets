@@ -1233,7 +1233,7 @@ export struct HomeTab {
         // ★ 四十四改：左上角这一颗的**规范**（用户定的，之后每页都照这个来）★
         // 「位置和大小要参考媒体库这一颗」= 20 号 / Bold / 白 / 暗投影，装在 46 高的玻璃胶囊里。
         // 原来是 15 号 Medium + 字间距的品牌签名，用户要求放大加粗到标题量级。
-        PageTitle({ text: 'Amane', fs: 20 })
+        PageTitle({ text: 'AVera', fs: 20 })
       }
       Blank()
       Row({ space: 8 }) {
@@ -1840,7 +1840,7 @@ export struct HomeTab {
           }, (s: HomeSection) => s.key)
 
           ListItem() {
-            Text(`共 ${this.home.libraries.length} 个媒体库 · Amane`)
+            Text(`共 ${this.home.libraries.length} 个媒体库 · AVera`)
               .fontSize(11)
               .fontColor(Theme.TEXT_FAINT)
               .width('100%')

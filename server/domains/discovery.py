@@ -3784,6 +3784,7 @@ class DiscoveryDomainService:
             "series": str(r["series"] or ""),
             "release": str(r["release_date"] or ""),
             "runtime": int(r["runtime_sec"] or 0),
+            "runtime_sec": int(r["runtime_sec"] or 0),
             "content_type": str(r["content_type"] or ""),
             "score": _best_score_of(str(r["scores_json"] or "{}")),
             "poster": urls.get("thumb_md", "") if r.get("poster_path") else "",

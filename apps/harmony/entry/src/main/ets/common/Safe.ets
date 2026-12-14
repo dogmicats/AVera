@@ -23,6 +23,59 @@ function num(value: number): number {
   return isFinite(n) ? n : 0;
 }
 
+function safePositiveNum(value: number | undefined): number {
+  if (value === undefined || value === null) {
+    return 0;
+  }
+  const t: string = typeof value;
+  if (t !== 'number' && t !== 'string') {
+    return 0;
+  }
+  const n: number = Number(value);
+  return isFinite(n) && n > 0 ? n : 0;
+}
+
+function secondsToMinutes(sec: number): number {
+  if (!isFinite(sec) || sec <= 0) {
+    return 0;
+  }
+  const m: number = Math.round(sec / 60);
+  return m > 0 ? m : 1;
+}
+
+function hasNonEmptyStr(value: string | undefined): boolean {
+  if (value === undefined || value === null || typeof value !== 'string') {
+    return false;
+  }
+  return value.trim().length > 0;
+}
+
+/**
+ * 归一化片长为分钟：
+ * 1) 优先读明确为秒的 runtime_sec；
+ * 2) 其次 raw.canonical_key 非空时按 AVera 口径将 runtime 视为秒；
+ * 3) 否则按旧 Amane 口径将 runtime 视为分钟。
+ * 输出对象不回写 runtime_sec / canonical_key，确保二次传入 safeItem / safeDetail 不会重复除 60。
+ */
+function safeRuntimeMinutes(
+  runtimeSec: number | undefined,
+  runtime: number,
+  canonicalKey: string | undefined
+): number {
+  const sec: number = safePositiveNum(runtimeSec);
+  if (sec > 0) {
+    return secondsToMinutes(sec);
+  }
+  const raw: number = safePositiveNum(runtime);
+  if (raw <= 0) {
+    return 0;
+  }
+  if (hasNonEmptyStr(canonicalKey)) {
+    return secondsToMinutes(raw);
+  }
+  return raw;
+}
+
 function strList(value: string[]): string[] {
   if (value === undefined || value === null || !Array.isArray(value)) {
     return [];
@@ -55,7 +108,7 @@ export function safeItem(raw: MediaItem): MediaItem {
   item.studio = str(raw.studio);
   item.series = str(raw.series);
   item.release = str(raw.release);
-  item.runtime = num(raw.runtime);
+  item.runtime = safeRuntimeMinutes(raw.runtime_sec, raw.runtime, raw.canonical_key);
   item.content_type = str(raw.content_type);
   item.score = num(raw.score);
   item.poster = str(raw.poster);
@@ -169,7 +222,7 @@ export function safeDetail(raw: ItemDetail): ItemDetail {
   d.studio = str(raw.studio);
   d.series = str(raw.series);
   d.release = str(raw.release);
-  d.runtime = num(raw.runtime);
+  d.runtime = safeRuntimeMinutes(raw.runtime_sec, raw.runtime, raw.canonical_key);
   d.content_type = str(raw.content_type);
   d.score = num(raw.score);
   d.poster = str(raw.poster);

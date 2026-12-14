@@ -98,7 +98,7 @@ struct AboutPage {
 
   private versionLine(): string {
     const srv: string = this.serverVersion.length > 0 ? `v${this.serverVersion}` : '未知';
-    return `Amane for HarmonyOS ${this.appVersion} (${this.appCode}) · ${AppConfig.CHANNEL}\n`
+    return `AVera for HarmonyOS ${this.appVersion} (${this.appCode}) · ${AppConfig.CHANNEL}\n`
       + `构建 ${AppConfig.BUILD_TIME}\n`
       + `服务端 ${srv}（需 ≥ ${AppConfig.MIN_SERVER}）\n`
       + `设备 ${deviceInfo.productModel} · HarmonyOS ${deviceInfo.osFullName}\n`
@@ -270,7 +270,7 @@ struct AboutPage {
                 .height(64)
                 .borderRadius(16)
                 .objectFit(ImageFit.Contain)
-              Text('Amane')
+              Text('AVera')
                 .fontSize(20)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(Theme.TEXT)
@@ -349,13 +349,13 @@ struct AboutPage {
               }, false)
               this.LinkItem({
                 title: '项目主页',
-                desc: 'github.com/dogmicats/Amane-Harmony',
-                url: 'https://github.com/dogmicats/Amane-Harmony'
+                desc: 'github.com/dogmicats/AVera',
+                url: 'https://github.com/dogmicats/AVera'
               }, false)
               this.LinkItem({
                 title: '问题反馈',
-                desc: 'github.com/dogmicats/Amane-Harmony/issues',
-                url: 'https://github.com/dogmicats/Amane-Harmony/issues'
+                desc: 'github.com/dogmicats/AVera/issues',
+                url: 'https://github.com/dogmicats/AVera/issues'
               }, true)
             }
             .width('100%')

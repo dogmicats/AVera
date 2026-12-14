@@ -1433,6 +1433,7 @@ class UnifiedQueryBuilder:
                     "series": r["series"] or "",
                     "release": r["release_date"] or "",
                     "runtime": int(r["runtime_sec"] or 0),
+                    "runtime_sec": int(r["runtime_sec"] or 0),
                     "content_type": r["content_type"] or "",
                     "score": e["score"],
                     "poster": poster_url,

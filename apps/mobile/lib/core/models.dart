@@ -162,8 +162,7 @@ class MediaItem {
       series: '${json['series'] ?? ''}',
       director: '${json['director'] ?? ''}',
       releaseDate: '${json['release_date'] ?? json['release'] ?? ''}',
-      runtimeSec: (json['runtime_sec'] as num?)?.toInt() ??
-          (((json['runtime'] as num?)?.toInt() ?? 0) * 60),
+      runtimeSec: _parseRuntimeSec(json),
       score: score,
       myRating: (json['my_rating'] as num?)?.toInt() ??
           (json['rating'] as num?)?.toInt() ??
@@ -869,6 +868,34 @@ class OfflineTask {
         doneBytes: (json['done_bytes'] as num?)?.toInt() ?? 0,
         totalBytes: (json['total_bytes'] as num?)?.toInt() ?? 0,
       );
+}
+
+double? _parseFiniteNum(dynamic raw) {
+  if (raw is num) {
+    final d = raw.toDouble();
+    return d.isFinite ? d : null;
+  }
+  if (raw is String) {
+    final d = double.tryParse(raw.trim());
+    return (d != null && d.isFinite) ? d : null;
+  }
+  return null;
+}
+
+int _parseRuntimeSec(Map<String, dynamic> json) {
+  final explicitSec = _parseFiniteNum(json['runtime_sec']);
+  if (explicitSec != null && explicitSec > 0) {
+    final sec = explicitSec.round();
+    return sec > 0 ? sec : 1;
+  }
+  final rawRuntime = _parseFiniteNum(json['runtime']);
+  if (rawRuntime == null || rawRuntime <= 0) {
+    return 0;
+  }
+  final rawKey = json['canonical_key'];
+  final hasCanonical = rawKey is String && rawKey.trim().isNotEmpty;
+  final sec = hasCanonical ? rawRuntime.round() : (rawRuntime * 60).round();
+  return sec > 0 ? sec : 1;
 }
 
 List<String> _strList(dynamic raw) {

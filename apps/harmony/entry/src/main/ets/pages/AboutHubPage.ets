@@ -13,7 +13,7 @@ interface AboutRow {
 }
 
 const ROWS: AboutRow[] = [
-  { icon: $r('sys.symbol.info_circle'), title: '关于 Amane', desc: '版本、运行环境与项目信息', url: 'pages/AboutPage' },
+  { icon: $r('sys.symbol.info_circle'), title: '关于 AVera', desc: '版本、运行环境与项目信息', url: 'pages/AboutPage' },
   { icon: $r('sys.symbol.arrow_clockwise'), title: '检查更新', desc: '检测客户端与服务端新版本', url: 'pages/UpdatePage' },
   { icon: $r('sys.symbol.doc_text'), title: '更新日志', desc: '各版本更新记录', url: 'pages/ChangelogPage' }
 ];
@@ -155,7 +155,7 @@ struct AboutHubPage {
                 .objectFit(ImageFit.Contain)
                 .backgroundColor(Theme.accentAlpha(0.10))
                 .border({ width: 0.75, color: Theme.inkAlpha(0.32) })
-              Text('Amane')
+              Text('AVera')
                 .fontSize(20)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(Theme.TEXT)

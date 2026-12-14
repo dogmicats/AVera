@@ -99,7 +99,8 @@ String clock(num seconds) {
 /// Format runtime seconds into concise Chinese duration.
 String runtimeText(int runtimeSec) {
   if (runtimeSec <= 0) return '';
-  final minutes = runtimeSec >= 600 ? (runtimeSec / 60).round() : runtimeSec;
+  final rounded = (runtimeSec / 60).round();
+  final minutes = rounded > 0 ? rounded : 1;
   final h = minutes ~/ 60;
   final m = minutes % 60;
   if (h <= 0) return '$m 分钟';

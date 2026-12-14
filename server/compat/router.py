@@ -70,6 +70,7 @@ def _item_card(row: sqlite3.Row, ctx: AppContext, marks: list[str] | None = None
         "publisher": row["publisher"] or "",
         "release": row["release_date"] or "",
         "runtime": int(row["runtime_sec"] or 0),
+        "runtime_sec": int(row["runtime_sec"] or 0),
         "content_type": row["content_type"] or "",
         "score": round(score, 2),
         "poster": urls["thumb_md"] if row["poster_path"] else "",

@@ -109,3 +109,17 @@
 - 路径　导入范围为 git diff --name-only main...m4/harmony -- apps/harmony docs/ai-context/acks/agent-harmony.md 及 git diff --name-only main...m4/mobile -- apps/mobile docs/ai-context/acks/agent-mobile.md 的已有逐文件清单。原有构包流水线不发布、不触发、不改。首轮本地构包和同库对照。按实测差距在该登记补记后续具体文件。
 - 公共件　仅主线整合会话维护开发台账和当前交接。策划总纲只读，未提交规划和前端原有改动保留。阶段编号不改版本。:8780 与集成构建沿用已持锁，设备另取锁并逐次检查授权。
 - 并发与证据　已交付目录不动。发现正在运行的 02 后改用独立本机回环地址及独立合成资料。真机不删、不替换正在使用的个人安装或数据。无设备或授权时，明确区分可运行构包、桌面模拟渲染和真机证据。候选和异议不占用实际验收结论。
+
+- 05 · 同库时长与原版基线　主线 ebc8d19 与两分支原树逐文件相同。模拟器实际首页标题仍为旧名，合成条目 2 分钟显示 2 小时，保留原线格式与历史客户端，补秒的明确字段与读取换算，对原播放内核建校验。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/common/Safe.ets`、`apps/harmony/entry/src/main/ets/common/Types.ets`、`apps/harmony/entry/src/main/ets/common/Util.ets`、`apps/harmony/entry/src/main/ets/pages/HomeTab.ets`、`apps/harmony/entry/src/main/ets/pages/AboutHubPage.ets`、`apps/harmony/entry/src/main/ets/pages/AboutPage.ets`、`apps/mobile/lib/core/models.dart`、`apps/mobile/lib/core/formatters.dart`、`server/compat/router.py`、`server/compat/m35_compat.py`、`server/domains/discovery.py`、`tests/test_native_parity.py`、`tools/check_native_parity.py`、`apps/mobile/test/native_parity_test.dart`。
+
+- 05 · 片库列表　同一个作品的首页、列表、详情分三处组装，补列表的秒字段，旧字段和值不变。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/domains/query_builder.py`。
+
+- 05 · 观看记录与按版续看　同库 13 部 0 观看，但安卓继续观看与个人页都取回全库，稍后再看与收藏条件亦不正确。对齐已有真实取数、退出保存与选版逻辑。播放页仅保存进度/生命周期，不改播放器初始化、手势、画面或选项。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/core/api_client.dart`、`apps/mobile/lib/core/models.dart`、`apps/mobile/lib/pages/home_page.dart`、`apps/mobile/lib/pages/collections_tier_stats_pages.dart`、`apps/mobile/lib/pages/profile_page.dart`、`apps/mobile/lib/pages/player_page.dart`、`apps/mobile/lib/pages/detail_page.dart`。
+
+- 05 · 同作品不同剪辑　对照 self-3.0.1.0 的原始进度上报与切换两处，专项 S02、T08。播放器仅接进度的保存与读取，不变更取流内核、手势、解码、弹幕或播放配置，保留原完播位置、单次从头播和用户手选。仅原版号与授权来源，无自动替换。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/common/Types.ets`、`apps/harmony/entry/src/main/ets/common/Safe.ets`、`apps/harmony/entry/src/main/ets/common/Store.ets`、`apps/harmony/entry/src/main/ets/common/EditionProgress.ets`、`apps/harmony/entry/src/main/ets/pages/DetailPage.ets`、`apps/harmony/entry/src/main/ets/pages/PlayerPage.ets`、`apps/harmony/entry/src/main/ets/view/PlayerView.ets`。
+
+#### 05 第一轮同库证据　2026-12-14 22:55:54 HKT
+
+- 合入快照 ebc8d19。两开发分支已合入 93f10bd，主线索引逐个路径与两个原生工程、各自登记对照，366 文件零差异，未引入构包流水线。原播放参数首次单列指纹，守住正片、悬浮与刷一刷原有差别。Harmony SDK 的 hwdec 入参为布尔，无法据此断言底层实际 auto-safe / keep-open，仍需对应 ARM 真机。Flutter 也分开保留初始化与属性应用入口。检查仅证明与原代码一致。
+- 合成库 13 部 11 位。04 隔离副本，首屏 13 张、DEMO-501 在鸿蒙模拟器实版页面中收藏后在网页同一账号收藏与记录各返回 1 条，默认有图演员列表空、取消有图筛选的接口 11 位。鸿蒙模拟器 1320×2232 使用同页同资源，去掉不兼容 x86_64 的原 ARM 动态库，未替换播放器页面，不能算播放验收。原始首页及详情 2 分钟读成 2 小时，HomeTab.ets:1236 旧名；Safe.ets 原样读取 runtime，安卓同样混用秒/分。Neon nativeA 分支按服务端可选秒字段与旧 Amane 分钟区分，保留旧 runtime；秒字段由同一影片投影直接提供。构包与时长、列表、详情、收藏、稍后、观看记录、内核变化反例通过，需补端内复验。
+- Android 本机 x86_64，独立隔离。debug 包实装与安装文件字节一致，启动停在图标，Flutter 日志指向 kernel binary 无效；常规三架构 release 包有原 media_kit，能首次进入合成账号登录页。设备在资源压力时退出，不能归因为应用故障。登录、播放仍待实测。05 此处保留的是中间开发记录，不作为一份交付。

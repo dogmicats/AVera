@@ -271,6 +271,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "title": it.get("title", ""),
                 "chapter_title": it.get("chapter_title", ""),
                 "runtime": int(it.get("runtime_sec") or 0),
+                "runtime_sec": int(it.get("runtime_sec") or 0),
                 "poster": it.get("poster", ""),
                 "actor": it.get("actor", ""),
                 "actor_id": int(it.get("actor_id") or 0),
