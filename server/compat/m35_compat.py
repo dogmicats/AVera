@@ -816,6 +816,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.discovery.list_actors(
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
             offset=offset, limit=limit, sort_by=(sort_by or sort or "count"), order=order, search=(search or q),
             gender=gender, favorite=favorite, rating=rating, content_type=(content_type or ct),
             has_image=has_image, has_person=has_person, birthday_min=birthday_min, birthday_max=birthday_max,
@@ -832,7 +833,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/actors/{aid}")
     def compat_actor_detail(aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         try:
-            return ctx.discovery.get_actor_detail(aid, user_id=principal.user_id)
+            return ctx.discovery.get_actor_detail(
+                aid, user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -993,17 +996,33 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             max_actors=int(body.get("max_actors") or 0),
         )
 
+    def check_local_portrait(aid: int, principal: AuthPrincipal, ctx: AppContext) -> None:
+        from server.media.live_portrait import allowed_portrait_ids
+
+        libraries = resolve_allowed_library_keys(ctx, principal)
+        if aid not in allowed_portrait_ids(ctx.db, [aid], libraries):
+            raise HTTPException(status_code=403, detail="当前账号不能使用这位演员的本地作品肖像。")
+
     @router.get("/actors/{aid}/live-portrait")
     @router.head("/actors/{aid}/live-portrait", include_in_schema=False)
     def compat_actor_live_portrait(
         aid: int,
+        still: int = 0,
         _user: AuthPrincipal = Depends(require_user_or_cast),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
-        from server.media.live_portrait import get_live_portrait_path
+        from server.media.live_portrait import PORTRAIT_STILL_VERSION, get_live_portrait_path, static_portrait
+
+        check_local_portrait(aid, _user, ctx)
         p = get_live_portrait_path(ctx.discovery.assets_dir, aid)
         if not p:
             raise HTTPException(status_code=404, detail="Live portrait not found")
+        if still:
+            data = static_portrait(p) if still == PORTRAIT_STILL_VERSION else None
+            if not data:
+                raise HTTPException(status_code=404, detail="暂时没有可用的静态肖像。")
+            return Response(content=data, media_type="image/webp",
+                            headers={"Cache-Control": "private, max-age=604800"})
         return FileResponse(
             path=str(p),
             media_type="image/webp",
@@ -1018,6 +1037,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         body = payload or {}
+        check_local_portrait(aid, _user, ctx)
         return ctx.discovery.generate_live_portrait(aid, regenerate=bool(body.get("regenerate")))
 
     @router.delete("/actors/{aid}/live-portrait")
@@ -1026,6 +1046,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
+        check_local_portrait(aid, _user, ctx)
         return ctx.discovery.delete_live_portrait(aid)
 
     # --- Living Motion: Item Living Covers, Live Highlights & Player GIF/Clip 4-Way Capture ---

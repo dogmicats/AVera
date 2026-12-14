@@ -29,7 +29,8 @@ from server.cache import TTLCache
 from server.ai.vision import _is_placeholder_bytes, public_fetch, wiki_image
 from server.media.image_proxy import ALLOWED_IMAGE_EXTS
 from server.media.live_portrait import (
-    LIVE_PORTRAIT_VERSION, delete_actor_live_portrait, generate_actor_live_portrait,
+    LIVE_PORTRAIT_VERSION, PORTRAIT_STILL_VERSION, allowed_portrait_ids, portrait_image_ids,
+    delete_actor_live_portrait, generate_actor_live_portrait,
     get_live_portrait_path, local_actor_films,
 )
 from server.media.portrait_verify import extract_face_features, inspect_portrait_bytes, verify_actor_identity
@@ -1252,12 +1253,14 @@ class DiscoveryDomainService:
             raw = hits[0] if hits else fallback
         return self._pub_url(raw)
 
-    def _live_portrait(self, aid: int, gif: str) -> tuple[str, str]:
-        path = get_live_portrait_path(self.assets_dir, aid)
+    def _live_portrait(self, aid: int, gif: str, *, allow_local: bool = True, still: bool = False) -> tuple[str, str]:
+        path = get_live_portrait_path(self.assets_dir, aid) if allow_local else None
         if path:
             try:
                 stamp = int(path.stat().st_mtime)
                 url = f"/api/user/actors/{aid}/live-portrait?v={LIVE_PORTRAIT_VERSION}&t={stamp}"
+                if still:
+                    url += f"&still={PORTRAIT_STILL_VERSION}"
                 return self._pub_url(url), "local_video"
             except OSError:
                 pass  # Concurrent eviction.
@@ -1312,6 +1315,7 @@ class DiscoveryDomainService:
     def list_actors(
         self,
         *,
+        allowed_library_keys: set[str] | None = None,
         offset: int = 0,
         limit: int = 30,
         sort_by: str = "count",
@@ -1339,17 +1343,27 @@ class DiscoveryDomainService:
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        # “Has avatar” means the same picture the account can actually see. Count
+        # generated stills before pagination and scope the cached result to them.
+        portraits = frozenset(allowed_portrait_ids(
+            self.db, portrait_image_ids(self.assets_dir), allowed_library_keys,
+        )) if has_image is not None else frozenset()
         filters = (offset, limit, sort_by, order, search, gender, has_image, has_person, birthday_min,
                    birthday_max, height_min, height_max, bust_min, bust_max, waist_min, waist_max,
-                   hip_min, hip_max, cup_min, cup_max, birthplace, favorite, rating, content_type, user_id)
+                   hip_min, hip_max, cup_min, cup_max, birthplace, favorite, rating, content_type, user_id, portraits)
         version = self.db.version("actors", "item_actors", "catalog_items", "actor_gallery",
                                   "actor_favorites", "facet_rating")
         page = self._actors_pages.get_or_create(
             filters, lambda: self._filter_actors(*filters), version=(version, self._gf.get("at")),
         )
+        visible = portraits if has_image is not None else allowed_portrait_ids(
+            self.db, [c["id"] for c in page["items"]], allowed_library_keys,
+        )
         for card in page["items"]:
             gif = card.pop("_gif")
-            card["live_portrait"], _ = self._live_portrait(card["id"], gif)
+            card["live_portrait"], source = self._live_portrait(card["id"], gif, allow_local=card["id"] in visible)
+            if not card.get("avatar") and source == "local_video":
+                card["avatar"], _ = self._live_portrait(card["id"], "", still=True)
             samples = card.pop("_samples")
             if favorite and sign_fn:
                 card["posters"] = [{"id": iid, "url": sign_fn(iid).get("thumb_md", "")} for iid, _ in samples]
@@ -1382,6 +1396,7 @@ class DiscoveryDomainService:
         rating: str = "",
         content_type: str = "",
         user_id: int = 1,
+        portraits: frozenset[int] = frozenset(),
     ) -> dict[str, Any]:
         lim = max(1, min(int(limit or 30), 200))
         off = max(0, int(offset or 0))
@@ -1454,7 +1469,7 @@ class DiscoveryDomainService:
 
             fallback = gallery_first.get(nm) or gallery_first.get(str(aid), "")
             avatar = self._static_avatar(a, aliases, fallback) if has_image is not None else ""
-            if has_image is not None and bool(avatar) != has_image:
+            if has_image is not None and (bool(avatar) or aid in portraits) != has_image:
                 continue
             if has_person is not None and bool(a["birthday"] or bio or json.loads(a["external_ids_json"] or "{}")) != has_person:
                 continue
@@ -1536,7 +1551,8 @@ class DiscoveryDomainService:
                     return {"id": int(r["id"]), "name": str(r["canonical_name"])}
         return {"id": 0, "name": target}
 
-    def get_actor_detail(self, actor_id: int, *, user_id: int = 1) -> dict[str, Any]:
+    def get_actor_detail(self, actor_id: int, *, user_id: int = 1,
+                         allowed_library_keys: set[str] | None = None) -> dict[str, Any]:
         with self.db.catalog_db() as cconn:
             row = cconn.execute("SELECT * FROM actors WHERE id = ?", (actor_id,)).fetchone()
             if not row:
@@ -1586,10 +1602,15 @@ class DiscoveryDomainService:
         waist_v = int(bio.get("waist") or 0)
         hip_v = int(bio.get("hip") or 0)
         measurements = f"B{bust_v}-W{waist_v}-H{hip_v}" if (bust_v or waist_v or hip_v) else ""
-        live, source = self._live_portrait(actor_id, gif)
+        visible = actor_id in allowed_portrait_ids(self.db, [actor_id], allowed_library_keys)
+        live, source = self._live_portrait(actor_id, gif, allow_local=visible)
         avatar = self._static_avatar(row, aliases, fallback)
         if not avatar:
             avatar = next((p["url"] for p in gallery["photos"] if not _is_gif(p["raw_url"])), "")
+        if not avatar and source == "local_video":
+            # No reference photo: pausing the portrait must not leave an empty panel.
+            # This is view-only. Do not turn it into a gallery photo or face reference.
+            avatar, _ = self._live_portrait(actor_id, "", still=True)
         return {
             "id": actor_id,
             "name": nm,
@@ -1609,7 +1630,7 @@ class DiscoveryDomainService:
             "avatar": avatar,
             "live_portrait": live,
             "live_portrait_source": source,
-            "can_generate_live_portrait": bool(local_actor_films(self.db, actor_id)),
+            "can_generate_live_portrait": visible and bool(local_actor_films(self.db, actor_id)),
             "avatars": avatars,
             "photos": gallery["photos"],
             "updated_at": str(row["updated_at"] or ""),
@@ -2379,13 +2400,19 @@ class DiscoveryDomainService:
             pass
         return {}
 
-    def _save_live_rotation_entry(self, actor_id: int, seed: int) -> None:
+    def _save_live_rotation_entry(self, actor_id: int, seed: int, *, made: bool) -> None:
         try:
             state = self._load_live_rotation_state()
-            state[str(actor_id)] = {"seed": int(seed), "rotated_at": time.time()}
+            previous = state.get(str(actor_id)) or {}
+            state[str(actor_id)] = {
+                "seed": int(seed), "attempted_at": time.time(),
+                "rotated_at": time.time() if made else previous.get("rotated_at", 0.0),
+            }
             # Keep bounded to recent 1500 actors
             if len(state) > 1500:
-                ordered = sorted(state.items(), key=lambda kv: float((kv[1] or {}).get("rotated_at") or 0.0), reverse=True)
+                ordered = sorted(state.items(), key=lambda kv: float(
+                    (kv[1] or {}).get("attempted_at") or (kv[1] or {}).get("rotated_at") or 0.0
+                ), reverse=True)
                 state = dict(ordered[:1500])
             with self.db.user_db() as conn:
                 conn.execute(
@@ -2411,21 +2438,19 @@ class DiscoveryDomainService:
                 return {"ok": False, "error": "没有可用的本地影片，请添加已在线的本地视频后再试。"}
             if actor_id not in self._live_seeds:
                 saved = self._load_live_rotation_state().get(str(actor_id)) or {}
-                self._live_seeds[actor_id] = int(saved.get("seed") or 0)
-            if regenerate:
-                self._live_seeds[actor_id] += 1
+                # Store the last actual attempt, not the moment of a busy/failed request.
+                self._live_seeds[actor_id] = int(saved["seed"]) + 1 if "seed" in saved else int(regenerate)
             result = generate_actor_live_portrait(
                 self.db, self.assets_dir, actor_id, ref_features=self._get_actor_ref_features(actor, actor_id),
                 seed_offset=self._live_seeds[actor_id],
             )
             result.pop("path", None)  # Never expose server disk paths.
-            if result.get("ok"):
-                self._save_live_rotation_entry(actor_id, self._live_seeds[actor_id])
-                url, _ = self._live_portrait(actor_id, "")
-                result["live_portrait"] = url
-            elif result.get("reason") == "no_match":
-                # Next attempt visits different timestamps even when no portrait exists yet.
+            made = bool(result.get("ok"))
+            if made or result.get("reason") in ("no_match", "no_frames", "no_motion"):
+                self._save_live_rotation_entry(actor_id, self._live_seeds[actor_id], made=made)
                 self._live_seeds[actor_id] += 1
+            if made:
+                result["live_portrait"], _ = self._live_portrait(actor_id, "")
             return result
         finally:
             self._live_lock.release()

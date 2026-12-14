@@ -127,3 +127,55 @@ def test_portrait_gate_checks_actual_output_pixels_without_accepting_a_blurry_cr
     frame[220:376, 100:220] = frame[0:156, 0:120]
     monkeypatch.setattr(live, "verify_actor_identity", lambda *a, **kw: (False, .04))
     assert candidate() is None
+
+
+def test_first_pass_can_reach_more_works_without_spending_more_frames(monkeypatch, tmp_path):
+    def films(db, aid, limit, batch):
+        assert limit == 12
+        return [(i, Path(str(i)), 7200) for i in range(1, limit + 1)]
+
+    attempts = []
+
+    def snap(cmd, **_):
+        attempts.append((int(cmd[cmd.index("-i") + 1]), float(cmd[cmd.index("-ss") + 1])))
+        return SimpleNamespace(stdout=b"probe")
+
+    monkeypatch.setattr(live, "local_actor_films", films)
+    monkeypatch.setattr(live, "run_ffmpeg_guarded", snap)
+    monkeypatch.setattr(live, "inspect_portrait_bytes", lambda *_, **kw: {"ok": False, "reject_reason": "no_face"})
+    result = live.generate_actor_live_portrait(None, tmp_path, 9)
+    assert result["sampled_frames"] == len(attempts) == 24
+    assert result["sampled_films"] == 12
+    assert [iid for iid, _ in attempts] == list(range(1, 13)) * 2
+    assert max(t for _, t in attempts[:12]) < 3600 < min(t for _, t in attempts[12:])
+
+
+def test_single_frame_never_replaces_a_working_portrait(monkeypatch, tmp_path):
+    def still(path, moving):
+        image = Image.effect_noise((300, 400), 64).convert("RGB")
+        image.save(path, "WEBP", save_all=True,
+                   append_images=[Image.new("RGB", image.size, "blue")] if moving else [])
+        assert path.stat().st_size > 4096
+
+    dest = live._destination(tmp_path, 8)
+    dest.parent.mkdir()
+    still(dest, True)
+    original = dest.read_bytes()
+    encoded = []
+
+    def encode(cmd, mode, **_):
+        if mode == "snap":
+            return SimpleNamespace(stdout=b"frame")
+        encoded.append(cmd[-1])
+        still(Path(cmd[-1]), moving=len(encoded) == 5)
+
+    monkeypatch.setattr(live, "local_actor_films", lambda *_: [(1, Path("sample"), 600)])
+    monkeypatch.setattr(live, "run_ffmpeg_guarded", encode)
+    monkeypatch.setattr(live, "inspect_portrait_bytes", lambda *_, **kw: {"reject_reason": ""})
+    monkeypatch.setattr(live, "_evaluate", lambda *_, **kw: (.9, "crop=300:400:0:0"))
+    result = live.generate_actor_live_portrait(None, tmp_path, 8)
+    assert not result["ok"] and result["reason"] == "no_motion"
+    assert len(encoded) == 3 and original == dest.read_bytes()
+    assert live.generate_actor_live_portrait(None, tmp_path, 8)["ok"]
+    assert len(encoded) == 5 and dest.read_bytes() != original
+    assert list(dest.parent.iterdir()) == [dest]

@@ -309,6 +309,7 @@ def build_m35_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         return ctx.discovery.list_actors(
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
             offset=offset, limit=limit, sort_by=(sort_by or sort or "count"), order=order, search=(search or q),
             has_image=has_image, has_person=has_person, birthday_min=birthday_min, birthday_max=birthday_max,
             height_min=height_min, height_max=height_max, bust_min=bust_min, bust_max=bust_max,
@@ -325,7 +326,9 @@ def build_m35_router() -> APIRouter:
     @router.get("/actors/{actor_id}")
     def v1_actor_detail(actor_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         try:
-            return ctx.discovery.get_actor_detail(actor_id, user_id=principal.user_id)
+            return ctx.discovery.get_actor_detail(
+                actor_id, user_id=principal.user_id, allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

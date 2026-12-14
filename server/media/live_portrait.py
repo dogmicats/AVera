@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from io import BytesIO
 import os
 import subprocess
 import tempfile
 import threading
 import time
-from itertools import zip_longest
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from server.media.portrait_verify import inspect_portrait_bytes, verify_actor_id
 from server.providers.local_dir import VIDEO_EXTS
 
 LIVE_PORTRAIT_VERSION = 1
+PORTRAIT_STILL_VERSION = 1
 LIVE_PORTRAIT_MAX_FILES = 400
 LIVE_PORTRAIT_MAX_BYTES = 200 * 1024 * 1024
 LIVE_COVER_VERSION = 1
@@ -54,6 +56,81 @@ def get_live_portrait_path(assets_dir: Path, actor_id: int) -> Path | None:
     except OSError:
         pass
     return None
+
+
+def _playable_portrait(path: Path) -> bool:
+    """An encoder may collapse a still shot into one large, valid but static WebP."""
+    from PIL import Image
+
+    try:
+        with Image.open(path, formats=["WEBP"]) as src:
+            if src.size != (300, 400) or src.n_frames < 2:
+                return False
+            src.seek(1)
+            src.load()
+            return True
+    except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+        return False
+
+
+def static_portrait(path: Path) -> bytes | None:
+    """Read one frame of the user's current portrait. No new files or photo records."""
+    from PIL import Image
+
+    try:
+        with Image.open(path, formats=["WEBP"]) as src:
+            if src.width * src.height > 1920 * 1080:
+                return None
+            out = BytesIO()
+            src.convert("RGB").save(out, "WEBP", quality=86, method=2)
+            return out.getvalue()
+    except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+        return None
+
+
+def portrait_image_ids(assets_dir: Path) -> list[int]:
+    """Use only the bounded local cache. Never stat every actor's hypothetical file."""
+    ids: list[int] = []
+    suffix = f"_v{LIVE_PORTRAIT_VERSION}.webp"
+    try:
+        with os.scandir(live_portrait_dir(assets_dir)) as entries:
+            for entry in entries:
+                if not entry.name.startswith("actor_") or not entry.name.endswith(suffix):
+                    continue
+                digits = entry.name[6:-len(suffix)]
+                if not (digits.isascii() and digits.isdecimal() and 0 < len(digits) <= 18):
+                    continue
+                if digits.startswith("0"):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_size > 4096:
+                        ids.append(int(digits))
+                except OSError:
+                    continue  # Concurrent eviction.
+                if len(ids) >= LIVE_PORTRAIT_MAX_FILES:
+                    break
+    except OSError:
+        pass
+    return ids
+
+
+def allowed_portrait_ids(db, actor_ids: list[int], libraries: set[str] | None) -> set[int]:
+    """The shared file predates per-clip provenance. Don't mix partially visible libraries."""
+    if libraries is None:
+        return set(actor_ids)
+    if not libraries or not actor_ids:
+        return set()
+    allowed, hidden = set(), set()
+    with db.catalog_db() as conn:
+        args = ",".join("?" for _ in actor_ids)
+        rows = conn.execute(
+            f"SELECT DISTINCT ia.actor_id, s.library_key FROM item_actors ia "
+            f"LEFT JOIN catalog_sources s ON s.item_id=ia.item_id WHERE ia.actor_id IN ({args})",
+            actor_ids,
+        )
+        for aid, key in rows:
+            (allowed if key in libraries else hidden).add(aid)
+    return allowed - hidden
 
 
 def enforce_live_portrait_budget(lp_dir: Path) -> int:
@@ -90,7 +167,7 @@ def delete_actor_live_portrait(assets_dir: Path, actor_id: int) -> bool:
             return False
 
 
-def local_actor_films(db, actor_id: int, limit: int = 1) -> list[tuple[int, Path, int]]:
+def local_actor_films(db, actor_id: int, limit: int = 1, batch: int = 0) -> list[tuple[int, Path, int]]:
     """Check library metadata and overlapping cloud roots before touching any file."""
     try:
         cloud_keys, cloud_roots = get_cloud_mount_scope(db)
@@ -106,6 +183,17 @@ def local_actor_films(db, actor_id: int, limit: int = 1) -> list[tuple[int, Path
             "ORDER BY (SELECT COUNT(*) FROM item_actors ia2 WHERE ia2.item_id=ia.item_id), "
             "s.duration_sec DESC, s.id", (actor_id,),
         ).fetchall()
+    if batch and limit > 0 and len(rows) > limit:
+        # Rotate by work, not by file. One work can have several versions and
+        # cloud-only titles must not consume slots or cause any filesystem I/O.
+        works: dict[int, list] = {}
+        for row in rows:
+            if row[3] not in cloud_keys and not row[1].startswith(("//", "\\\\")):
+                works.setdefault(row[0], []).append(row)
+        if len(works) > limit:
+            grouped = list(works.values())
+            start = batch * limit % len(grouped)
+            rows = [r for group in grouped[start:] + grouped[:start] for r in group]
     films = []
     seen = set()
     for iid, raw, duration, key, root in rows:
@@ -205,56 +293,65 @@ def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
 
 def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                                  ref_features: list[Any] | None = None, seed_offset: int = 0,
-                                 max_films: int = 6) -> dict[str, Any]:
-    films = local_actor_films(db, actor_id, max_films)
+                                 max_films: int = 12) -> dict[str, Any]:
+    films = local_actor_films(db, actor_id, max_films, seed_offset)
     if not films:
         return {"ok": False, "error": "没有可用的本地影片，请添加已在线的本地视频后再试。"}
     # A retry should sample other moments, not re-sort the same first five shots.
     # Bound the read budget independently of the number of local works.
     deadline = time.monotonic() + 14
-    rounds = [_timestamps(_local_duration(path, length), seed_offset) for _, path, length in films]
+    # Open the next title only when we actually need a frame. In particular, never
+    # spend the whole deadline probing unknown durations before looking at film one.
+    todo = deque(films)
+    moments: dict[int, list[float]] = {}
     candidates = []
     attempted = decoded = busy = 0
     visited: set[int] = set()
     limit_cv2_threads()
-    for group in zip_longest(*rounds):
-        for (iid, path, _), ts in zip(films, group):
-            if ts is None:
-                continue
-            remaining = deadline - time.monotonic()
-            if attempted >= 24 or remaining < .2 or len(candidates) >= 3 or busy >= 2:
-                break
-            attempted += 1
-            try:
-                jpg = run_ffmpeg_guarded(
-                    [*_ffmpeg, "-ss", str(ts), "-i", str(path), "-frames:v", "1", "-q:v", "4",
-                     "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-                    mode="snap", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    timeout=min(remaining, 4.), wait_timeout=min(remaining, .65), check=True,
-                ).stdout
-            except FileNotFoundError:
-                return {"ok": False, "reason": "ffmpeg_missing", "error": "服务器未安装 FFmpeg，请安装后重试。"}
-            except FFmpegBusyError:
-                busy += 1
-                continue
-            except (OSError, subprocess.SubprocessError):
-                continue
-            if not jpg:
-                continue
-            info = inspect_portrait_bytes(jpg, video_frame=True)
-            if info["reject_reason"] == "detector_unavailable":
-                return {"ok": False, "reason": "detector_unavailable",
-                        "error": "本地人脸检测组件暂不可用。请检查安装文件后重试，原头像已保留。"}
-            if info["reject_reason"] == "invalid_image":
-                continue
-            visited.add(iid)
-            decoded += 1
-            result = _evaluate(jpg, ref_features, assets_dir, info=info)
-            if result:
-                score, crop = result
-                candidates.append((score, iid, path, ts, crop))
-        if attempted >= 24 or time.monotonic() >= deadline or len(candidates) >= 3 or busy >= 2:
+    while todo and attempted < 24 and len(candidates) < 3 and busy < 2:
+        remaining = deadline - time.monotonic()
+        if remaining < .2:
             break
+        iid, path, length = todo.popleft()
+        if iid not in moments:
+            if length <= 0 and remaining < 1.7:
+                continue
+            moments[iid] = _timestamps(_local_duration(path, length), seed_offset)
+            remaining = deadline - time.monotonic()
+            if remaining < .2:
+                break
+        ts = moments[iid].pop(0)
+        if moments[iid]:
+            todo.append((iid, path, length))
+        attempted += 1
+        try:
+            jpg = run_ffmpeg_guarded(
+                [*_ffmpeg, "-ss", str(ts), "-i", str(path), "-frames:v", "1", "-q:v", "4",
+                 "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+                mode="snap", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=min(remaining, 4.), wait_timeout=min(remaining, .65), check=True,
+            ).stdout
+        except FileNotFoundError:
+            return {"ok": False, "reason": "ffmpeg_missing", "error": "服务器未安装 FFmpeg，请安装后重试。"}
+        except FFmpegBusyError:
+            busy += 1
+            continue
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if not jpg:
+            continue
+        info = inspect_portrait_bytes(jpg, video_frame=True)
+        if info["reject_reason"] == "detector_unavailable":
+            return {"ok": False, "reason": "detector_unavailable",
+                    "error": "本地人脸检测组件暂不可用。请检查安装文件后重试，原头像已保留。"}
+        if info["reject_reason"] == "invalid_image":
+            continue
+        visited.add(iid)
+        decoded += 1
+        result = _evaluate(jpg, ref_features, assets_dir, info=info)
+        if result:
+            score, crop = result
+            candidates.append((score, iid, path, ts, crop))
     if not candidates:
         if busy:
             return {"ok": False, "busy": True, "reason": "busy", "error": "正在处理其他视频，请稍后重试。"}
@@ -265,27 +362,35 @@ def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
 
     # Rotating the probe order alone would always select the same highest score.
     candidates.sort(key=lambda c: c[0], reverse=True)
-    _, iid, path, ts, crop = candidates[seed_offset % len(candidates)]
+    first = seed_offset % len(candidates)
+    encode_deadline = time.monotonic() + 25
     dest = _destination(assets_dir, actor_id)
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".encode-", suffix=".webp", delete=False) as f:
             tmp = Path(f.name)
         try:
-            run_ffmpeg_guarded(
-                [*_ffmpeg, "-ss", str(ts), "-t", "2.4", "-i", str(path), "-vf",
-                 f"{crop},scale=300:400:flags=lanczos,fps=12", "-an", "-c:v", "libwebp_anim",
-                 "-loop", "0", "-lossless", "0", "-q:v", "68", "-compression_level", "4", "-y", str(tmp)],
-                mode="heavy",
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=25,
-                wait_timeout=3.0,
-                check=True,
-            )
-            size = tmp.stat().st_size
-            if not 4096 < size <= LIVE_PORTRAIT_MAX_BYTES:
-                return {"ok": False, "error": "肖像片段不可用，请换一帧再试。"}
+            for _, iid, path, ts, crop in candidates[first:] + candidates[:first]:
+                remaining = encode_deadline - time.monotonic()
+                if remaining < .2:
+                    return {"ok": False, "busy": True, "error": "动态肖像制作较慢，原图已保留。请稍后重试。"}
+                run_ffmpeg_guarded(
+                    [*_ffmpeg, "-ss", str(ts), "-t", "2.4", "-i", str(path), "-vf",
+                     f"{crop},scale=300:400:flags=lanczos,fps=12", "-an", "-c:v", "libwebp_anim",
+                     "-loop", "0", "-lossless", "0", "-q:v", "68", "-compression_level", "4", "-y", str(tmp)],
+                    mode="heavy",
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=remaining,
+                    wait_timeout=min(remaining, 3.0),
+                    check=True,
+                )
+                size = tmp.stat().st_size
+                if 4096 < size <= LIVE_PORTRAIT_MAX_BYTES and _playable_portrait(tmp):
+                    break
+            else:
+                return {"ok": False, "reason": "no_motion",
+                        "error": "这次没选到能动起来的片段，原图已保留。可以换一批画面再试。"}
             with _cache_lock:
                 if dest.exists() and int(tmp.stat().st_mtime) <= int(dest.stat().st_mtime):
                     stamp = int(dest.stat().st_mtime) + 1
