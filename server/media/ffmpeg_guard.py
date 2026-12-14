@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import subprocess
 import threading
+from functools import lru_cache
 from typing import Any
 
 # Hard global process concurrency caps (overrideable via env, bounded safely)
@@ -88,6 +89,36 @@ def _low_prio_preexec():
     return _nice
 
 
+@lru_cache(maxsize=8)
+def _supports_seekable_fd(executable: str, modified_ns: int) -> bool:
+    """Probe once per FFmpeg build. A pipe cannot seek to an MP4's trailing index."""
+    try:
+        result = subprocess.run(
+            [executable, "-v", "quiet", "-protocols"], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=3, check=False,
+        )
+        return result.returncode == 0 and b"fd" in result.stdout.partition(b"Output:")[0].split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _windows_frame_fd(path: str, flags: int) -> int:
+    """Read only, sharing read, write and delete so a background frame never pins the name."""
+    import _winapi
+    import msvcrt
+
+    share_read, share_write, share_delete = 1, 2, 4
+    handle = _winapi.CreateFile(
+        path, _winapi.GENERIC_READ, share_read | share_write | share_delete,
+        0, _winapi.OPEN_EXISTING, 0, 0,
+    )
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        _winapi.CloseHandle(handle)
+        raise
+
+
 def run_ffmpeg_guarded(
     cmd: list[str],
     *,
@@ -98,6 +129,7 @@ def run_ffmpeg_guarded(
     stdout: Any = subprocess.DEVNULL,
     stderr: Any = subprocess.DEVNULL,
     nice: bool = True,
+    movable_input: str | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Execute `ffmpeg` under the global concurrency semaphore, `-threads` cap, and low CPU priority."""
     global _active_heavy, _active_snap
@@ -126,6 +158,16 @@ def run_ffmpeg_guarded(
         preexec = _low_prio_preexec() if nice else None
         if preexec is not None:
             kw["preexec_fn"] = preexec
+        if os.name == "nt" and movable_input is not None:
+            pos = safe_cmd.index("-i") + 1
+            if safe_cmd[pos] != movable_input or safe_cmd.count("-i") != 1:
+                raise ValueError("预览取帧需要明确指定一个本地文件")
+            if _supports_seekable_fd(safe_cmd[0], os.stat(safe_cmd[0]).st_mtime_ns):
+                # fd: defaults to stdin for input. Give only this child a
+                # seekable file handle, retaining the same seek and codec flags.
+                with open(movable_input, "rb", buffering=0, opener=_windows_frame_fd) as stream:
+                    safe_cmd[pos] = "fd:"
+                    return subprocess.run(safe_cmd, stdin=stream, **kw)
         return subprocess.run(safe_cmd, **kw)
     finally:
         with _state_lock:

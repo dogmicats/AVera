@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import struct
+import tempfile
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -204,6 +206,47 @@ def probe_video_meta(path: Path, *, timeout: float = 3.0, timeout_sec: float | N
     }
 
 
+def _frame_source(path: Path) -> os.stat_result | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info if stat.S_ISREG(info.st_mode) else None
+
+
+def _same_frame_source(path: Path, before: os.stat_result) -> bool:
+    """An opened file can outlive its directory entry. Don't publish its old frames."""
+    now = _frame_source(path)
+    return (now is not None and os.path.samestat(now, before) and now.st_size == before.st_size
+            and now.st_mtime_ns == before.st_mtime_ns)
+
+
+def _has_frame(path: Path, threshold: int) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > threshold
+    except OSError:
+        return False
+
+
+def _capture_local_frame(
+    exe: str, src: Path, output: Path, at: float, *, width: int, quality: int, timeout: float,
+) -> bool:
+    from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
+
+    try:
+        result = run_ffmpeg_guarded(
+            [
+                exe, "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", str(at), "-i", str(src),
+                "-frames:v", "1", "-vf", f"scale='min({width},iw)':-2", "-c:v", "libwebp",
+                "-quality", str(quality), "-y", str(output),
+            ],
+            mode="snap", movable_input=str(src), timeout=timeout, wait_timeout=3.0, check=False,
+        )
+        return result.returncode == 0
+    except (FFmpegBusyError, OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
 def extract_smart_frame_poster(
     video_path: Path,
     dst_dir: Path,
@@ -221,12 +264,13 @@ def extract_smart_frame_poster(
     if not ffmpeg:
         return ""
     src = Path(video_path)
-    if not src.is_file():
+    original = _frame_source(src)
+    if original is None:
         return ""
     dst_dir.mkdir(parents=True, exist_ok=True)
-    key = (oshash or "").strip() or hashlib.sha256(f"{src.resolve()}|{src.stat().st_size}".encode("utf-8")).hexdigest()[:16]
+    key = (oshash or "").strip() or hashlib.sha256(f"{src.resolve()}|{original.st_size}".encode("utf-8")).hexdigest()[:16]
     out_path = dst_dir / f"v3_frame_{key}.webp"
-    if out_path.is_file() and out_path.stat().st_size > 200:
+    if _has_frame(out_path, 200):
         return str(out_path).replace("\\", "/")
 
     # Seek past black intro frames (~20% of duration, clamped 1..120s)
@@ -236,47 +280,15 @@ def extract_smart_frame_poster(
     elif duration_sec >= 4:
         seek_sec = max(1, int(duration_sec * 0.30))
 
-    tmp_path = out_path.with_suffix(".tmp.webp")
     try:
-        from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
-
-        proc = run_ffmpeg_guarded(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-ss",
-                str(seek_sec),
-                "-i",
-                str(src),
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale='min(960,iw)':-2",
-                "-c:v",
-                "libwebp",
-                "-quality",
-                "82",
-                "-y",
-                str(tmp_path),
-            ],
-            mode="snap",
-            timeout=timeout,
-            wait_timeout=3.0,
-            check=False,
-        )
-        if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 200:
-            os.replace(tmp_path, out_path)
-            return str(out_path).replace("\\", "/")
-    except (FFmpegBusyError, Exception):
+        with tempfile.TemporaryDirectory(dir=dst_dir, prefix=".avera-poster-") as staging:
+            tmp_path = Path(staging) / out_path.name
+            if (_capture_local_frame(ffmpeg, src, tmp_path, seek_sec, width=960, quality=82, timeout=timeout)
+                    and _has_frame(tmp_path, 200) and _same_frame_source(src, original)):
+                os.replace(tmp_path, out_path)
+                return out_path.as_posix()
+    except OSError:
         pass
-    finally:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
     return ""
 
 
@@ -297,10 +309,11 @@ def extract_skip_intro_previews(
     if not ffmpeg:
         return []
     src = Path(video_path)
-    if not src.is_file():
+    original = _frame_source(src)
+    if original is None:
         return []
     dst_dir.mkdir(parents=True, exist_ok=True)
-    key = (key_prefix or "").strip() or hashlib.sha256(f"{src.resolve()}|{src.stat().st_size}".encode("utf-8")).hexdigest()[:14]
+    key = (key_prefix or "").strip() or hashlib.sha256(f"{src.resolve()}|{original.st_size}".encode("utf-8")).hexdigest()[:14]
 
     n = max(1, min(6, int(count or 4)))
     dur = max(1, int(duration_sec or 0))
@@ -310,52 +323,26 @@ def extract_skip_intro_previews(
         # Spread cleanly across 18% .. 85% (skips opening 15% ad intros & closing credits!)
         ratios = [0.18 + (0.67 * i / max(1, n - 1)) for i in range(n)]
 
-    out_paths: list[str] = []
-    for idx, frac in enumerate(ratios):
-        out_p = dst_dir / f"v4_prev_{key}_{idx}.webp"
-        if out_p.is_file() and out_p.stat().st_size > 150:
-            out_paths.append(str(out_p).replace("\\", "/"))
-            continue
-        seek_t = round(max(0.0, dur * frac), 2)
-        tmp_p = out_p.with_suffix(".tmp.webp")
-        try:
-            from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
+    frames = [dst_dir / f"v4_prev_{key}_{idx}.webp" for idx in range(len(ratios))]
+    missing = [(path, frac) for path, frac in zip(frames, ratios) if not _has_frame(path, 150)]
+    if not missing:
+        return [path.as_posix() for path in frames]
 
-            proc = run_ffmpeg_guarded(
-                [
-                    ffmpeg,
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-nostdin",
-                    "-ss",
-                    str(seek_t),
-                    "-i",
-                    str(src),
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale='min(480,iw)':-2",
-                    "-c:v",
-                    "libwebp",
-                    "-quality",
-                    "76",
-                    "-y",
-                    str(tmp_p),
-                ],
-                mode="snap",
-                timeout=timeout,
-                wait_timeout=3.0,
-                check=False,
-            )
-            if proc.returncode == 0 and tmp_p.is_file() and tmp_p.stat().st_size > 150:
-                os.replace(tmp_p, out_p)
-                out_paths.append(str(out_p).replace("\\", "/"))
-        except Exception:
-            pass
-        finally:
-            try:
-                tmp_p.unlink(missing_ok=True)
-            except OSError:
-                pass
-    return out_paths
+    # Don't publish half a set from a moved or replaced video. Keep concurrent
+    # attempts separate and never remove images already present in the cache.
+    try:
+        with tempfile.TemporaryDirectory(dir=dst_dir, prefix=".avera-frames-") as staging:
+            ready = []
+            for path, frac in missing:
+                seek = round(max(0.0, dur * frac), 2)
+                tmp = Path(staging) / path.name
+                if (_capture_local_frame(ffmpeg, src, tmp, seek, width=480, quality=76, timeout=timeout)
+                        and _has_frame(tmp, 150)):
+                    ready.append((tmp, path))
+                if not _same_frame_source(src, original):
+                    return []
+            for tmp, path in ready:
+                os.replace(tmp, path)
+    except OSError:
+        pass
+    return [path.as_posix() for path in frames if _has_frame(path, 150)]
