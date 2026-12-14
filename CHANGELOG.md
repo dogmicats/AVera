@@ -3,7 +3,18 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-14 10:15
+## [0.3.5-m3.5.1] - 2026-12-14 10:25
+
+> 影响前序版本：① **已有元数据影片新增文件不再重复触发外网刮削**：`IngestPipeline._run_stage1` 新增 `_has_existing_metadata()` 检测，对已有标题+海报+演员/简介/标签/日期的影片自动复用既有档案（`reused_existing_meta: true`），只绑定新文件与更新版本/订阅池，零外网刮削；② **入库流水失败任务支持一键批量重试与同类批量重试 + 明确行内反馈**：新增 `POST /api/v1/ingest/pipeline/retry` 与 `GET /api/v1/ingest/pipeline/status?state=failed`，前端每条记录支持独立加载态与行内结果提示，并提供「仅看失败」「一键重试全部失败」「重试同类 (N)」与 2 秒自动进度刷新。
+
+### Upgraded (入库流水行内反馈、同类失败批量重试 & 已有元数据自动复用不重复刮削)
+- **后端入库管线 (`server/ingest/pipeline.py`, `server/api/v1/m3_router.py`, `tests/test_wave123_backend.py`)**:
+  - 新增 `_has_existing_metadata()` 跳过已有完整元数据影片的外网刮削，阶段 3 同时跳过已拆解章节影片的在线字幕搜索；
+  - 新增 `_error_group_key()`、`retry_jobs()` 与 `POST /api/v1/ingest/pipeline/retry` 接口支持单条、同类错误与全部失败批量重排，附回归单测。
+- **前端入库流水面板 (`apps/web/src/api/averaV1.ts`, `apps/web/src/components/admin/ScraperCenterPanel.tsx`)**:
+  - 新增「全部 / 仅看失败」筛选、「一键重试全部失败」「重试同类 (N)」、单行「重试 / 重刮」即时旋转状态与行内结果提示条，排队处理时每 2 秒自动刷新状态。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-14 10:15)
 
 > 影响前序版本：修复本地影片因同番号网盘备份目录短暂断开（`Errno 107 / ENOTCONN`）而被连带判定「处理失败」的 Bug：`IngestPipeline._run_stage3` 后台字幕扫描严格固定 `include_cloud=False` 不触碰网盘目录，`SubtitlePlotService.discover_subtitles` 将 `vp.parent.is_dir()` 纳入 `try/except OSError` 并补充路径级网盘判定，同时将底层 FUSE 断连错误翻译为可行动中文提示。
 

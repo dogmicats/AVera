@@ -2939,6 +2939,59 @@ def test_subtitle_discovery_and_ingest_survive_fuse_enotconn(client, tmp_path, m
     assert "网盘挂载连接暂时断开" in msg and "Errno 107" not in msg
 
 
+def test_ingest_reuses_existing_metadata_and_batch_retries_same_error(client, monkeypatch):
+    admin = login(client, "admin")
+    ctx = client.app.state.ctx
+
+    # 1. Existing film already has complete metadata (title + poster + actors) — NO NFO on new file, NO tier0_status!
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, poster_path, actors_json, created_at, updated_at) "
+            "VALUES('STAR-862', 'STAR-862', '已有完整标题', 'jav', '/data/assets/p.jpg', '[\"Actor\"]', '2026-12-14', '2026-12-14')"
+        )
+
+    scrape_calls = []
+    monkeypatch.setattr(ctx.scraper, "scrape_number", lambda *a, **kw: scrape_calls.append(a))
+
+    st1 = ctx.ingest_pipeline._run_stage1(
+        {"canonical_key": "STAR-862", "library_key": "lib-5", "file_path": "/media/破解/STAR-862.mp4", "has_nfo": False, "is_non_standard": False},
+        {},
+    )
+    assert st1["reused_existing_meta"] is True
+    assert st1["scraped"] is False
+    assert scrape_calls == []  # External scraper MUST NOT be called!
+
+    # 2. Batch retry by same error_group and state='failed'
+    with ctx.db.user_db() as uconn:
+        uconn.execute(
+            "INSERT INTO ingest_pipeline_jobs(canonical_key, library_key, file_path, has_nfo, is_non_standard, stage, state, stage_results_json, attempts, last_error, created_at, updated_at, finished_at) "
+            "VALUES('STAR-862', 'lib-5', '/media/破解/STAR-862.mp4', 1, 0, 2, 'failed', '{}', 1, \"[Errno 107] Transport endpoint is not connected: '/media2/a'\", '2026-12-14', '2026-12-14', ''),"
+            "('IPX-598', 'lib-5', '/media/破解/IPX-598.mp4', 1, 0, 2, 'failed', '{}', 1, \"[Errno 107] Transport endpoint is not connected: '/media2/b'\", '2026-12-14', '2026-12-14', ''),"
+            "('OTHER-1', 'lib-5', '/media/破解/OTHER-1.mp4', 0, 0, 1, 'failed', '{}', 1, '其他独立错误', '2026-12-14', '2026-12-14', '')"
+        )
+
+    st_res = client.get("/api/v1/ingest/pipeline/status", params={"state": "failed", "limit": 20}, headers=admin).json()
+    by_ck = {r["canonical_key"]: r for r in st_res["recent_jobs"]}
+    assert by_ck["STAR-862"]["error_group"] == "网盘挂载连接断开"
+    assert by_ck["STAR-862"]["same_error_count"] == 2
+    assert by_ck["OTHER-1"]["same_error_count"] == 1
+
+    # Retry ONLY the same error group ('网盘挂载连接断开') without touching OTHER-1
+    monkeypatch.setattr(ctx.ingest_pipeline, "start_worker", lambda: None)
+    r_same = client.post(
+        "/api/v1/ingest/pipeline/retry",
+        json={"state": "failed", "error_group": "网盘挂载连接断开", "reset_stage": False},
+        headers=admin,
+    ).json()
+    assert r_same["ok"] is True and r_same["retried"] == 2
+    assert set(r_same["canonical_keys"]) == {"STAR-862", "IPX-598"}
+
+    # Retry remaining failed ('OTHER-1')
+    r_all = client.post("/api/v1/ingest/pipeline/retry", json={"state": "failed"}, headers=admin).json()
+    assert r_all["ok"] is True and r_all["retried"] == 1 and r_all["canonical_keys"] == ["OTHER-1"]
+
+
+
 
 
 

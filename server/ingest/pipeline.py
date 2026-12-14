@@ -302,10 +302,89 @@ class AutoIngestPipeline:
                 self.start_worker()
         return {"ok": True, "enqueued": len(enqueued_cks), "canonical_keys": enqueued_cks}
 
-    def get_pipeline_status(self, *, recent_limit: int = 20):
-        return self.get_status(recent_limit=recent_limit)
+    @staticmethod
+    def _error_group_key(raw_error: str) -> str:
+        s = str(raw_error or "").strip()
+        if not s:
+            return ""
+        if "Transport endpoint is not connected" in s or "Errno 107" in s or "网盘挂载连接暂时断开" in s:
+            return "网盘挂载连接断开"
+        if "磁盘或网盘读取出错" in s or "Errno 5" in s:
+            return "存储读取异常"
+        if "权限" in s or "Permission denied" in s or "Errno 13" in s:
+            return "目录权限不足"
+        if "timed out" in s.lower() or "超时" in s:
+            return "网络请求超时"
+        return s[:28]
 
-    def get_status(self, *, recent_limit: int = 20) -> dict[str, Any]:
+    def retry_jobs(
+        self,
+        *,
+        canonical_keys: list[str] | None = None,
+        state: str = "failed",
+        error_group: str = "",
+        reset_stage: bool = False,
+        start_async: bool = True,
+    ) -> dict[str, Any]:
+        """Re-queue failed/selected ingest pipeline jobs (single, same-error batch, or all failed)."""
+        now = utc_now_iso()
+        want_keys = [str(k).strip() for k in (canonical_keys or []) if str(k).strip()]
+        eg = str(error_group or "").strip()
+        st_filter = str(state or "failed").strip().lower()
+        targets: list[str] = []
+        with self.db.user_db() as uconn:
+            if want_keys:
+                ph = ",".join("?" * len(want_keys))
+                rows = uconn.execute(
+                    f"SELECT canonical_key FROM ingest_pipeline_jobs WHERE canonical_key IN ({ph})",
+                    tuple(want_keys),
+                ).fetchall()
+                targets = [str(r["canonical_key"]) for r in rows]
+            else:
+                if st_filter == "all":
+                    rows = uconn.execute(
+                        "SELECT canonical_key, last_error, stage_results_json FROM ingest_pipeline_jobs "
+                        "WHERE state IN ('failed', 'deferred_night')"
+                    ).fetchall()
+                else:
+                    rows = uconn.execute(
+                        "SELECT canonical_key, last_error, stage_results_json FROM ingest_pipeline_jobs WHERE state = ?",
+                        (st_filter or "failed",),
+                    ).fetchall()
+                for r in rows:
+                    if eg:
+                        try:
+                            sr = json.loads(r["stage_results_json"] or "{}")
+                        except Exception:
+                            sr = {}
+                        st1 = sr.get("stage1") if isinstance(sr, dict) else {}
+                        err_txt = str((st1.get("scrape_error") if isinstance(st1, dict) else "") or r["last_error"] or "")
+                        if self._error_group_key(err_txt) != eg:
+                            continue
+                    targets.append(str(r["canonical_key"]))
+            if targets:
+                ph = ",".join("?" * len(targets))
+                if reset_stage:
+                    uconn.execute(
+                        f"UPDATE ingest_pipeline_jobs SET stage = 0, state = 'pending', stage_results_json = '{{}}', "
+                        f"last_error = '', updated_at = ? WHERE canonical_key IN ({ph})",
+                        (now, *targets),
+                    )
+                else:
+                    uconn.execute(
+                        f"UPDATE ingest_pipeline_jobs SET state = 'pending', last_error = '', updated_at = ? "
+                        f"WHERE canonical_key IN ({ph})",
+                        (now, *targets),
+                    )
+        if targets and start_async:
+            self.start_worker()
+        return {"ok": True, "retried": len(targets), "canonical_keys": targets[:50]}
+
+    def get_pipeline_status(self, *, recent_limit: int = 20, state_filter: str = ""):
+        return self.get_status(recent_limit=recent_limit, state_filter=state_filter)
+
+    def get_status(self, *, recent_limit: int = 20, state_filter: str = "") -> dict[str, Any]:
+        st_f = str(state_filter or "").strip().lower()
         with self.db.user_db() as uconn:
             counts = {
                 str(r["state"]): int(r["cnt"])
@@ -313,6 +392,21 @@ class AutoIngestPipeline:
                     "SELECT state, COUNT(*) AS cnt FROM ingest_pipeline_jobs GROUP BY state"
                 ).fetchall()
             }
+            lim = max(1, min(100, int(recent_limit or 20)))
+            if st_f in ("failed", "pending", "running", "deferred_night", "done"):
+                q_rows = uconn.execute(
+                    "SELECT canonical_key, library_key, file_path, has_nfo, is_non_standard, "
+                    "stage, state, stage_results_json, attempts, last_error, created_at, updated_at, finished_at "
+                    "FROM ingest_pipeline_jobs WHERE state = ? ORDER BY updated_at DESC LIMIT ?",
+                    (st_f, lim),
+                ).fetchall()
+            else:
+                q_rows = uconn.execute(
+                    "SELECT canonical_key, library_key, file_path, has_nfo, is_non_standard, "
+                    "stage, state, stage_results_json, attempts, last_error, created_at, updated_at, finished_at "
+                    "FROM ingest_pipeline_jobs ORDER BY updated_at DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
             recent = [
                 {
                     **dict(r),
@@ -320,13 +414,22 @@ class AutoIngestPipeline:
                     "is_non_standard": bool(r["is_non_standard"]),
                     "stage_results": json.loads(r["stage_results_json"] or "{}"),
                 }
-                for r in uconn.execute(
-                    "SELECT canonical_key, library_key, file_path, has_nfo, is_non_standard, "
-                    "stage, state, stage_results_json, attempts, last_error, created_at, updated_at, finished_at "
-                    "FROM ingest_pipeline_jobs ORDER BY updated_at DESC LIMIT ?",
-                    (max(1, min(100, int(recent_limit or 20))),),
-                ).fetchall()
+                for r in q_rows
             ]
+            # Count identical error groups across ALL failed jobs so UI can offer "重试同类 (N)"
+            err_group_counts: dict[str, int] = {}
+            for fr in uconn.execute(
+                "SELECT last_error, stage_results_json FROM ingest_pipeline_jobs WHERE state = 'failed'"
+            ).fetchall():
+                try:
+                    fsr = json.loads(fr["stage_results_json"] or "{}")
+                except Exception:
+                    fsr = {}
+                fst1 = fsr.get("stage1") if isinstance(fsr, dict) else {}
+                fe = str((fst1.get("scrape_error") if isinstance(fst1, dict) else "") or fr["last_error"] or "")
+                gk = self._error_group_key(fe)
+                if gk:
+                    err_group_counts[gk] = err_group_counts.get(gk, 0) + 1
         for r in recent:
             r.pop("stage_results_json", None)
             sr = r.get("stage_results") or {}
@@ -340,12 +443,16 @@ class AutoIngestPipeline:
                 outcome = "triage"
             elif r.get("is_non_standard"):
                 outcome = "non_standard"
-            elif st1.get("scraped") or r.get("has_nfo"):
+            elif st1.get("scraped") or st1.get("reused_existing_meta") or r.get("has_nfo"):
                 outcome = "scraped"
             else:
                 outcome = "done"
             r["outcome"] = outcome
-            r["scrape_error"] = str(st1.get("scrape_error") or r.get("last_error") or "")
+            err_txt = str(st1.get("scrape_error") or r.get("last_error") or "")
+            r["scrape_error"] = err_txt
+            gk = self._error_group_key(err_txt)
+            r["error_group"] = gk
+            r["same_error_count"] = err_group_counts.get(gk, 0) if (st_state == "failed" and gk) else 0
 
         # Attach item_id + library_name + per-library monitor state
         lib_monitors: list[dict[str, Any]] = []
@@ -587,6 +694,25 @@ class AutoIngestPipeline:
                         is_cloud = True
         return is_cloud, is_strm
 
+    @staticmethod
+    def _has_existing_metadata(item: Any) -> bool:
+        """True if catalog_items already has rich metadata (title + poster + actors/plot/tags/date),
+        so attaching a newly discovered duplicate/upgraded file MUST NOT trigger redundant external scraping."""
+        if not item:
+            return False
+        title = str(item["title"] or "").strip()
+        number = str(item["number"] or "").strip()
+        poster = str(item["poster_path"] or "").strip()
+        if not title or not poster:
+            return False
+        if title.lower() == number.lower():
+            return False
+        has_actors = str(item["actors_json"] or "[]").strip() not in ("", "[]", "null")
+        has_tags = str(item["tags_json"] or "[]").strip() not in ("", "[]", "null")
+        has_plot = bool(str(item["plot"] or "").strip())
+        has_date = bool(str(item["release_date"] or "").strip())
+        return has_actors or has_tags or has_plot or has_date
+
     # --- Stage 1: Route + Tier 0 Instant Scrape + Events + Pool Fulfillment + Upgrade Hint + Auto Organize ---
 
     def _run_stage1(self, job: dict[str, Any], _cfg: dict[str, Any], *, user_id: int = 1) -> dict[str, Any]:
@@ -598,6 +724,7 @@ class AutoIngestPipeline:
         out: dict[str, Any] = {
             "has_nfo": has_nfo,
             "is_non_standard": is_ns,
+            "reused_existing_meta": False,
             "scraped": False,
             "triage_routed": False,
             "pool_fulfilled": 0,
@@ -622,7 +749,9 @@ class AutoIngestPipeline:
 
         with self.db.catalog_db() as cconn:
             item = cconn.execute(
-                "SELECT id, number, is_non_standard, content_type FROM catalog_items WHERE canonical_key = ?", (ck,)
+                "SELECT id, number, title, poster_path, plot, actors_json, tags_json, release_date, "
+                "is_non_standard, content_type FROM catalog_items WHERE canonical_key = ?",
+                (ck,),
             ).fetchone()
             comp = (
                 cconn.execute("SELECT tier0_status FROM item_completeness WHERE item_id = ?", (int(item["id"]),)).fetchone()
@@ -632,9 +761,31 @@ class AutoIngestPipeline:
         number = str(item["number"]) if item else ck
         t0_status = str(comp["tier0_status"]) if comp else ""
         content_type = str(item["content_type"] or "").strip().lower() if item else ""
+        existing_meta = self._has_existing_metadata(item)
         is_non_jav_direct = bool(content_type) and content_type not in ("jav", "fc2") and t0_status != "triage"
 
-        if is_non_jav_direct:
+        if existing_meta:
+            # First-principles: film ALREADY has complete metadata (e.g. second local/cracked copy added) ->
+            # bind source only, NEVER trigger redundant external scraping!
+            out["reused_existing_meta"] = True
+            if item is not None and t0_status != "complete":
+                try:
+                    with self.db.catalog_db() as cconn:
+                        cconn.execute(
+                            "INSERT INTO item_completeness(item_id, tier0_status, updated_at) VALUES(?, 'complete', ?) "
+                            "ON CONFLICT(item_id) DO UPDATE SET tier0_status='complete', updated_at=excluded.updated_at",
+                            (int(item["id"]), utc_now_iso()),
+                        )
+                except Exception:
+                    pass
+            try:
+                self.plugins.emit_event(
+                    "on_scrape_done",
+                    {"canonical_key": ck, "ok": True, "source": "existing_meta", "library_key": lkey},
+                )
+            except Exception:
+                pass
+        elif is_non_jav_direct:
             # Lane C: Clear non-JAV content (anime/cn/cn_selfie/western/comic_3d/clip/custom) —
             # MUST run BEFORE `is_ns` because non-JAV items have `is_non_standard=1`!
             out["non_jav_direct"] = True
@@ -896,10 +1047,15 @@ class AutoIngestPipeline:
             return {"skipped": True, "reason": "non_standard"}
         is_cloud, is_strm = self._item_cloud_flags(ck, lkey)
 
-        # Already has local or cached subtitle? (NEVER scan cloud FUSE mounts during background Stage 3!)
+        # Already has local or cached subtitle, OR already split into chapters? (NEVER scan cloud FUSE mounts!)
         disc = self.subtitles.discover_subtitles(ck, include_cloud=False)
         cached = self.subtitles.list_item_subtitles(ck, user_id=user_id).get("cached") or []
-        if disc or cached:
+        with self.db.user_db() as uconn:
+            has_chapters = uconn.execute(
+                "SELECT 1 FROM media_chapters WHERE canonical_key = ? AND status = 'ok' LIMIT 1",
+                (ck,),
+            ).fetchone() is not None
+        if disc or cached or has_chapters:
             return {"skipped": True, "reason": "subtitle_already_present", "count": len(disc) + len(cached)}
 
         min_score = max(30, min(100, int(cfg.get("subtitle_min_score") or 75)))

@@ -40,6 +40,7 @@ import {
   notifyLibrarySubpath,
   resetScraperSource,
   resolveTriageCluster,
+  retryIngestPipelineJobs,
   rollbackScraperRules,
   runManualScrape,
   saveProxies,
@@ -80,6 +81,8 @@ interface RecentPipelineJob {
   state: string;
   outcome?: string;
   scrape_error?: string;
+  error_group?: string;
+  same_error_count?: number;
   has_nfo?: boolean;
   updated_at?: string;
   stage_results?: Record<string, Record<string, unknown>>;
@@ -229,10 +232,19 @@ export const ScraperCenterPanel: React.FC<{
     setParams(next);
   };
 
+  const [timelineFilter, setTimelineFilter] = useState<'all' | 'failed'>('all');
+  const [batchRetrying, setBatchRetrying] = useState(false);
+  const [jobRowFeedback, setJobRowFeedback] = useState<
+    Record<string, { busy?: boolean; kind?: 'retry' | 'rescrape'; ok?: boolean; msg?: string }>
+  >({});
+
   const { data: pipeStatus, refetch: refetchPipe } = useQuery({
-    queryKey: ['v1-ingest-pipeline-status'],
-    queryFn: () => fetchIngestPipelineStatus(20),
-    refetchInterval: 10000,
+    queryKey: ['v1-ingest-pipeline-status', timelineFilter],
+    queryFn: () => fetchIngestPipelineStatus(60, timelineFilter === 'failed' ? 'failed' : ''),
+    refetchInterval: (q) => {
+      const qq = (q.state.data?.queue || {}) as Record<string, number>;
+      return Number(qq.pending || 0) > 0 || Number(qq.running || 0) > 0 ? 2000 : 10000;
+    },
   });
   const { data: healthData, refetch: refetchHealth } = useQuery({
     queryKey: ['v1-scraper-health'],
@@ -422,6 +434,68 @@ export const ScraperCenterPanel: React.FC<{
       const msg = e instanceof Error && e.message ? e.message : action === 'fix' ? '所有数据源均未命中该番号' : '处理失败，请重试';
       update({ state: 'error', msg });
       pushToast(msg, 'danger');
+    }
+  };
+
+  const handleJobRetry = async (canonicalKey: string) => {
+    setJobRowFeedback((prev) => ({ ...prev, [canonicalKey]: { busy: true, kind: 'retry', msg: '正在重新排队…' } }));
+    try {
+      const res = await retryIngestPipelineJobs({ canonical_keys: [canonicalKey], reset_stage: false });
+      const msg = res.retried > 0 ? '已重新排队，后台处理中' : '当前无需重试';
+      setJobRowFeedback((prev) => ({ ...prev, [canonicalKey]: { busy: false, kind: 'retry', ok: true, msg } }));
+      pushToast(`${canonicalKey} ${msg}`, 'accent');
+      await refetchPipe();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '重试失败';
+      setJobRowFeedback((prev) => ({ ...prev, [canonicalKey]: { busy: false, kind: 'retry', ok: false, msg } }));
+      pushToast(`${canonicalKey} 重试失败：${msg}`, 'danger');
+    }
+  };
+
+  const handleBatchRetryFailed = async (errorGroup = '') => {
+    if (batchRetrying) return;
+    setBatchRetrying(true);
+    try {
+      const res = await retryIngestPipelineJobs({ state: 'failed', error_group: errorGroup, reset_stage: false });
+      if (res.retried > 0) {
+        pushToast(
+          errorGroup
+            ? `已批量重排 ${res.retried} 部同类失败影片（${errorGroup}），正在自动处理`
+            : `已批量重排全部 ${res.retried} 部失败影片，正在自动处理`,
+          'accent',
+        );
+      } else {
+        pushToast('当前没有可重试的失败任务', 'info');
+      }
+      await refetchPipe();
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : '批量重试失败', 'danger');
+    } finally {
+      setBatchRetrying(false);
+    }
+  };
+
+  const handleRowRescrape = async (job: RecentPipelineJob) => {
+    const ck = job.canonical_key;
+    setJobRowFeedback((prev) => ({ ...prev, [ck]: { busy: true, kind: 'rescrape', msg: '正在重新刮削…' } }));
+    try {
+      const r = await runManualScrape({ number: ck, use_cache: false, persist: true });
+      const merged = (r.merged || {}) as Record<string, unknown>;
+      const hits = Array.isArray(r.sources_hit)
+        ? (r.sources_hit as string[])
+        : Object.values((merged.field_sources as Record<string, string>) || {});
+      const ok = Boolean(merged.title || merged.studio || (Array.isArray(merged.actors) && merged.actors.length > 0));
+      if (job.state === 'failed') {
+        await retryIngestPipelineJobs({ canonical_keys: [ck], reset_stage: false }).catch(() => {});
+      }
+      const msg = ok ? `重刮命中 ${Math.max(1, hits.length)} 个数据源，已刷新入库` : '未命中新元数据，已保留原档案';
+      setJobRowFeedback((prev) => ({ ...prev, [ck]: { busy: false, kind: 'rescrape', ok, msg } }));
+      pushToast(`${ck}：${msg}`, ok ? 'accent' : 'info');
+      await Promise.all([refetchPipe(), refetchInbox()]);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '重刮请求失败';
+      setJobRowFeedback((prev) => ({ ...prev, [ck]: { busy: false, kind: 'rescrape', ok: false, msg } }));
+      pushToast(`${ck} 重刮失败：${msg}`, 'danger');
     }
   };
 
@@ -682,21 +756,64 @@ export const ScraperCenterPanel: React.FC<{
       {activeTab === 'timeline' ? (
         <div className="pt-3 border-t border-[var(--stroke)] space-y-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-semibold text-white">最近新发现与自动入库流水</span>
-            <span className="text-[11px] text-[var(--text-faint)]">每条清晰展示 4 步结果；未命中会标明真实原因，绝不报假喜</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-white">最近新发现与自动入库流水</span>
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setTimelineFilter('all')}
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] border cursor-pointer ${
+                    timelineFilter === 'all'
+                      ? 'bg-white/15 border-white/35 text-white'
+                      : 'bg-white/[0.04] border-[var(--stroke)] text-[var(--text-dim)] hover:text-white'
+                  }`}
+                >
+                  全部
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTimelineFilter('failed')}
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] border cursor-pointer tabular-nums ${
+                    timelineFilter === 'failed'
+                      ? 'bg-rose-500/25 border-rose-400/50 text-rose-100'
+                      : 'bg-white/[0.04] border-[var(--stroke)] text-[var(--text-dim)] hover:text-white'
+                  }`}
+                >
+                  仅看失败 ({Number(queue.failed || 0)})
+                </button>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {Number(queue.failed || 0) > 0 && (
+                <PrimaryCta
+                  size="sm"
+                  disabled={batchRetrying}
+                  onClick={() => void handleBatchRetryFailed('')}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${batchRetrying ? 'animate-spin' : ''}`} />
+                  {batchRetrying ? '正在批量重排…' : `一键重试全部失败 (${Number(queue.failed || 0)})`}
+                </PrimaryCta>
+              )}
+              <span className="text-[11px] text-[var(--text-faint)]">已有元数据的重复/升级文件会自动复用，不重复外网刮削</span>
+            </div>
           </div>
           {recentJobs.length === 0 ? (
             <div className="py-5 text-center text-[var(--text-dim)]">
-              暂无近期新增入库流水。往本地文件夹放入新片后，最多 10 分钟会自动出现在这里。
+              {timelineFilter === 'failed'
+                ? '当前没有处理失败的任务，所有入库流水均已正常。'
+                : '暂无近期新增入库流水。往本地文件夹放入新片后，最多 10 分钟会自动出现在这里。'}
             </div>
           ) : (
-            <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+            <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
               {recentJobs.map((job) => {
                 const outcome = job.outcome || job.state || 'done';
                 const badge = OUTCOME_BADGE[outcome] || OUTCOME_BADGE.done;
                 const st1 = job.stage_results?.stage1 || {};
                 const st3 = job.stage_results?.stage3 || {};
                 const st4 = job.stage_results?.stage4 || {};
+                const fb = jobRowFeedback[job.canonical_key];
+                const rowBusy = Boolean(fb?.busy);
+                const sameCount = Number(job.same_error_count || 0);
                 return (
                   <div
                     key={`${job.canonical_key}-${job.updated_at}`}
@@ -711,9 +828,42 @@ export const ScraperCenterPanel: React.FC<{
                         ) : null}
                         <span className="text-[10px] text-[var(--text-faint)] tabular-nums">{fmtShortTime(job.updated_at || '')}</span>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <GlassCapsule size="sm" disabled={scrapeBusy} onClick={() => void handleTestScrape(job.canonical_key, true)}>
-                          重刮
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {job.state === 'failed' && (
+                          <PrimaryCta
+                            size="sm"
+                            disabled={rowBusy || batchRetrying}
+                            onClick={() => void handleJobRetry(job.canonical_key)}
+                          >
+                            {rowBusy && fb?.kind === 'retry' ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <RotateCcw className="w-3 h-3" />
+                            )}
+                            {rowBusy && fb?.kind === 'retry' ? '重试中…' : '重试'}
+                          </PrimaryCta>
+                        )}
+                        {job.state === 'failed' && sameCount >= 2 && job.error_group && (
+                          <GlassCapsule
+                            size="sm"
+                            disabled={batchRetrying}
+                            onClick={() => void handleBatchRetryFailed(job.error_group!)}
+                          >
+                            <RefreshCw className={`w-3 h-3 ${batchRetrying ? 'animate-spin' : ''}`} />
+                            重试同类 ({sameCount})
+                          </GlassCapsule>
+                        )}
+                        <GlassCapsule
+                          size="sm"
+                          disabled={rowBusy}
+                          onClick={() => void handleRowRescrape(job)}
+                        >
+                          {rowBusy && fb?.kind === 'rescrape' ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <RefreshCw className="w-3 h-3" />
+                          )}
+                          {rowBusy && fb?.kind === 'rescrape' ? '重刮中…' : '重刮'}
                         </GlassCapsule>
                         {job.item_id && job.item_id > 0 ? (
                           <GlassCapsule size="sm" onClick={() => navigate(`/item/${job.item_id}`)}>
@@ -730,21 +880,31 @@ export const ScraperCenterPanel: React.FC<{
                       <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300">① 发现入库 ✓</span>
                       <span
                         className={`px-2 py-0.5 rounded ${
-                          st1.scraped || job.has_nfo
+                          st1.reused_existing_meta || st1.scraped || job.has_nfo
                             ? 'bg-emerald-500/10 text-emerald-300'
                             : st1.triage_routed
                               ? 'bg-amber-500/15 text-amber-200'
                               : 'bg-white/[0.05] text-[var(--text-faint)]'
                         }`}
                       >
-                        ② 刮削 {st1.scraped ? '命中 ✓' : job.has_nfo ? '读 NFO ✓' : st1.triage_routed ? '未命中 → 收件箱' : '跳过'}
+                        ② {st1.reused_existing_meta
+                          ? '复用已有元数据 ✓'
+                          : st1.scraped
+                            ? '刮削 命中 ✓'
+                            : job.has_nfo
+                              ? '刮削 读 NFO ✓'
+                              : st1.triage_routed
+                                ? '刮削 未命中 → 收件箱'
+                                : '刮削 跳过'}
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded ${
-                          st3.matched ? 'bg-emerald-500/10 text-emerald-300' : 'bg-white/[0.05] text-[var(--text-faint)]'
+                          st3.matched || st3.reason === 'subtitle_already_present'
+                            ? 'bg-emerald-500/10 text-emerald-300'
+                            : 'bg-white/[0.05] text-[var(--text-faint)]'
                         }`}
                       >
-                        ③ 字幕 {st3.matched ? '已配 ✓' : '无新字幕'}
+                        ③ 字幕 {st3.matched ? '已配 ✓' : st3.reason === 'subtitle_already_present' ? '已有 ✓' : '无新字幕'}
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded ${
@@ -754,6 +914,20 @@ export const ScraperCenterPanel: React.FC<{
                         ④ AI {st4.chapters_status === 'ok' ? '已拆解 ✓' : '按需/跳过'}
                       </span>
                     </div>
+                    {fb?.msg && (
+                      <div
+                        className={`text-[11px] px-2.5 py-1.5 rounded-lg flex items-center gap-1.5 ${
+                          fb.busy
+                            ? 'bg-sky-500/10 text-sky-200'
+                            : fb.ok
+                              ? 'bg-emerald-500/10 text-emerald-200'
+                              : 'bg-rose-500/10 text-rose-200'
+                        }`}
+                      >
+                        {fb.busy ? <Loader2 className="w-3 h-3 animate-spin shrink-0" /> : <CheckCircle2 className="w-3 h-3 shrink-0" />}
+                        <span>{fb.msg}</span>
+                      </div>
+                    )}
                     {job.scrape_error ? (
                       <div className="text-[11px] text-amber-200/90 bg-amber-500/10 px-2.5 py-1.5 rounded-lg">
                         原因：{job.scrape_error}

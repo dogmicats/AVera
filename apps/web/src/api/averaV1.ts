@@ -2101,8 +2101,22 @@ export async function updateIngestPipelineConfig(patch: Partial<IngestPipelineCo
   return res.config || (patch as IngestPipelineConfig);
 }
 
-export async function fetchIngestPipelineStatus(limit = 20): Promise<Record<string, unknown>> {
-  return transport.request(`/api/v1/ingest/pipeline/status?limit=${limit}`);
+export async function fetchIngestPipelineStatus(limit = 40, state = ''): Promise<Record<string, unknown>> {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (state) qs.set('state', state);
+  return transport.request(`/api/v1/ingest/pipeline/status?${qs.toString()}`);
+}
+
+export async function retryIngestPipelineJobs(payload: {
+  canonical_keys?: string[];
+  state?: string;
+  error_group?: string;
+  reset_stage?: boolean;
+}): Promise<{ ok: boolean; retried: number; canonical_keys: string[] }> {
+  return transport.request('/api/v1/ingest/pipeline/retry', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 // --- 16. Pool Channels (`auto_push` / `manual_review`) & Batch Decide ---

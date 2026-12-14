@@ -1409,16 +1409,38 @@ def build_m3_router() -> APIRouter:
     def ingest_pipeline_status(
         adaptive: bool = False,
         limit: int = Query(default=20, ge=1, le=100),
+        state: str = Query(default=""),
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        result = ctx.ingest_pipeline.get_pipeline_status(recent_limit=limit)
+        result = ctx.ingest_pipeline.get_pipeline_status(recent_limit=limit, state_filter=state)
         for monitor in result["library_monitors"]:
             if monitor["monitor_mode"] == "cloud_adaptive_ring":
                 monitor["watch_mode"] = "cloud_adaptive_ring"
                 if not adaptive:  # Older clients use a closed monitor_mode enum.
                     monitor["monitor_mode"] = "cloud_low_qps"
         return result
+
+    @router.post("/ingest/pipeline/retry")
+    async def ingest_pipeline_retry(
+        request: Request,
+        _admin: AuthPrincipal = Depends(require_admin),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        cks = body.get("canonical_keys") if isinstance(body, dict) and isinstance(body.get("canonical_keys"), list) else None
+        st = str((body or {}).get("state") or "failed")
+        eg = str((body or {}).get("error_group") or "")
+        reset = bool((body or {}).get("reset_stage", False))
+        return ctx.ingest_pipeline.retry_jobs(
+            canonical_keys=cks,
+            state=st,
+            error_group=eg,
+            reset_stage=reset,
+        )
 
     # --- 11. SSE Real-Time Remote Canvas, `ai_stage` Snapshots & 30s MCP Onboarding (§6.1-§6.2) ---
 
