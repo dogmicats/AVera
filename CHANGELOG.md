@@ -7,6 +7,10 @@ User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
 > 影响前序版本：① **彻底取消热门网黄 60 条硬上限与大模型凭空编造拓展**：基于真机实测确认纯大模型冷推荐易编造虚假人物，现废除 `creator_discover_extra` 60 条上限与冷编造流程，升级为独立无上限 `user.db:creator_discover_entries` 表（支持完整分页、趋势热度、来源溯源与永久隐藏墓碑），旧 `/api/v1/creators/discover/ai-expand` 优雅降级返回提示不再编造名单（大模型仅在接入真实外部榜单/帖子时可选做结构化简介与风格提炼）；② **防本地片库与站外热榜混淆的物理与视觉双重隔离**：从「片库 → 国产自拍/网黄」撤除嵌入式站外发现页签（恢复 100% 纯本地拥有片库，仅保留右上角外跳入口「去发现页逛站外热榜 ↗」），将「热门网黄榜」独立落位至「发现」页且默认只显示「站外热榜 · 未收录」，并以紫/琥珀色「站外热榜」与绿色「库内已收 N 部」严格区分；③ **新增自动真人预览图与外部实时热榜插件生态**：新增 `CreatorVisualsService`（后台 2 线程自动拉取并经 YuNet 人脸核验、dHash 去重与本地 WebP 缓存 + 容量清理，通过 `/api/v1/creators/discover/asset/{filename}` 零裂图直出）；`PluginManager` 新增 `register_creator_trend_provider` / `ingest_creator_trends` 宿主能力，Caretaker 新增 `creator_trends_refresh` 每 12 小时自动同步，并附开源示例插件 `plugins-examples/creator_trends_feed/`。
 
+**2026-12-14 15:00 · 既有体验保护与双入口接手演练（仅研发记录）**
+- 从 83c6336 保存四个分支并在独立裸仓验证还原。Codex 与 Gemini 4 Neon 完成双向 CLI 评审，统一产品取舍、验收场景、迁移对照与下一项。加强 Web 转封装参数、桌面播放默认值与绑定、包名及沙盒只读挂载检查，增加故意改坏样本。未修改业务行为、用户版本或播放器。
+- 隔离旧版 Web 首屏六张，HTTP 冒烟 PASS 22 / FAIL 0。另复现双版本弹幕丢一条和仅建档误判入库，均未放行。旧快照复现两处工具数量和一处网盘读取断言失败。详见 docs/DESIGN_AMANE_PARITY.md。未动用户片库。
+
 ### Upgraded (热门网黄系统 v2：无上限热榜表、YuNet 真人预览图缓存、外部实时热榜插件槽位与防混淆独立交互)
 - **后端热榜库、视觉缓存与插件槽位 (`server/db/schema.py`, `server/db/connection.py`, `server/domains/creator_visuals.py`, `server/domains/creators.py`, `server/plugins/manager.py`, `server/caretaker/service.py`, `server/context.py`, `server/app.py`, `server/api/v1/m3_router.py`, `plugins-examples/creator_trends_feed/`)**:
   - 新增 `creator_discover_entries` 表及 `user` 库自动迁移，支持任意规模分页、`scope=unowned|owned|all`、`source` 筛选、`/ingest`、`/refresh`、`/dismiss`、`/sources` 与 `/asset/{filename}`；

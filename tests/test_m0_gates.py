@@ -57,3 +57,25 @@ def test_secret_scanner_blocks_leaks_and_passes_clean_text() -> None:
     hits = scan_text("server/demo.py", f'API_KEY = "{fake_key}"')
     assert len(hits) >= 1
     assert scan_text("server/demo.py", 'API_KEY = "<REDACTED>"') == []
+
+
+def test_frozen_gate_rejects_changes_to_playback_and_media_mounts() -> None:
+    import json
+    from tools.check_frozen import check_codecs, check_desktop, check_mounts
+
+    manifest = json.loads((REPO_ROOT / "tools/frozen_manifest.json").read_text(encoding="utf-8"))
+    kernels = manifest["player_kernels"]
+    web = kernels["web"]["frozen_params"]
+    assert check_codecs(["-c:v", "copy", "-c:a", "aac"], web) == []
+    assert check_codecs(["-c:v", "libx264", "-c:a", "aac"], web)
+    assert check_codecs(["-c:v", "copy", "-c:a", "aac", "-c:v", "libx264"], web)
+    desktop = kernels["desktop"]["frozen_params"]
+    rust = (REPO_ROOT / "apps/desktop/src-tauri/src/mpv_engine.rs").read_text(encoding="utf-8")
+    assert check_desktop(rust, desktop) == []
+    assert check_desktop(rust.replace('"auto-safe"', '"no"'), desktop)
+    assert check_desktop(rust.replace('"vo", vo', '"vo", "other"'), desktop)
+    compose = (REPO_ROOT / "deploy/compose.dev-sandbox.yml").read_text(encoding="utf-8")
+    assert check_mounts(compose) == []
+    assert check_mounts(compose.replace(":/media:ro", ":/media:rw"))
+    assert check_mounts(compose.replace(":/legacy/amane-data:ro", ":/legacy/amane-data"))
+    assert check_mounts(compose + "\n      - ./other:/media:rw")
