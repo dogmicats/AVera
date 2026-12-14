@@ -1,0 +1,16 @@
+# HarmonyOS build artifacts, caches, dependencies & local signing (NEVER commit)
+oh_modules/
+entry/oh_modules/
+entry/build/
+build/
+dist/
+.hvigor/
+.idea/
+.sign/
+.emu/
+*.hap
+*.app
+*.hsp
+*.har
+build-profile.local.json5
+entry/src/main/ets/common/BuildConfig.ets

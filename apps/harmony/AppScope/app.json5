@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "io.github.dogmicats.avera",
+    "vendor": "dogmicats",
+    "versionCode": 400000,
+    "versionName": "0.4.0-m4",
+    "icon": "$media:layered_image",
+    "label": "$string:app_name"
+  }
+}

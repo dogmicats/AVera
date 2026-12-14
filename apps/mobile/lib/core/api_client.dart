@@ -1,0 +1,489 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:http/http.dart' as http;
+import 'models.dart';
+
+class ApiException implements Exception {
+  ApiException(this.statusCode, this.message);
+  final int statusCode;
+  final String message;
+
+  @override
+  String toString() => 'HTTP $statusCode: $message';
+}
+
+/// AVera `/api/v1/*` typed HTTP client with LAN/WAN dual-line switching.
+///
+/// Security invariant:
+/// - Auth uses `Authorization: Bearer <token>` header ONLY; NEVER `?token=`.
+class AveraApiClient {
+  AveraApiClient({http.Client? httpClient})
+      : _client = httpClient ?? http.Client();
+
+  final http.Client _client;
+
+  String lanUrl = '';
+  String wanUrl = '';
+  String mode = 'auto'; // auto | lan | wan
+  String activeBase = '';
+  bool onWan = false;
+  String token = '';
+
+  bool get isConfigured => lanUrl.isNotEmpty || wanUrl.isNotEmpty;
+  bool get hasAuth => token.isNotEmpty;
+
+  /// Resolve LAN vs WAN endpoint automatically on boot / network change.
+  Future<String> resolveEndpoint() async {
+    if (mode == 'lan' && lanUrl.isNotEmpty) {
+      activeBase = lanUrl;
+      onWan = false;
+      return activeBase;
+    }
+    if (mode == 'wan' && wanUrl.isNotEmpty) {
+      activeBase = wanUrl;
+      onWan = true;
+      return activeBase;
+    }
+    // Auto mode: probe LAN fast (1.2s), fall back to WAN seamlessly
+    if (lanUrl.isNotEmpty) {
+      final ok = await probeHealth(lanUrl, timeout: const Duration(milliseconds: 1200));
+      if (ok) {
+        activeBase = lanUrl;
+        onWan = false;
+        return activeBase;
+      }
+    }
+    if (wanUrl.isNotEmpty) {
+      activeBase = wanUrl;
+      onWan = true;
+      return activeBase;
+    }
+    activeBase = lanUrl;
+    onWan = false;
+    return activeBase;
+  }
+
+  /// Re-probe LAN right before starting playback so home playback never routes via WAN.
+  Future<bool> preferLanForPlay() async {
+    if (!onWan || lanUrl.isEmpty) return false;
+    final ok = await probeHealth(lanUrl, timeout: const Duration(milliseconds: 1200));
+    if (ok) {
+      activeBase = lanUrl;
+      onWan = false;
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> probeHealth(String baseUrl, {Duration timeout = const Duration(seconds: 2)}) async {
+    if (baseUrl.isEmpty) return false;
+    try {
+      final resp = await _client
+          .get(Uri.parse('$baseUrl/api/v1/health'))
+          .timeout(timeout);
+      return resp.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Turn relative signed media/image paths into absolute URLs (never appends `?token=`).
+  String resolveUrl(String raw) {
+    final s = raw.trim();
+    if (s.isEmpty) return '';
+    if (s.startsWith('http://') || s.startsWith('https://')) return s;
+    if (activeBase.isEmpty) return s;
+    if (s.startsWith('/')) return '$activeBase$s';
+    return '$activeBase/$s';
+  }
+
+  Map<String, String> _headers({bool jsonBody = false}) => {
+        'Accept': 'application/json',
+        if (jsonBody) 'Content-Type': 'application/json',
+        if (token.isNotEmpty) 'Authorization': 'Bearer $token',
+      };
+
+  Uri _uri(String path, [Map<String, String>? query]) {
+    final cleanBase = activeBase.isNotEmpty
+        ? activeBase
+        : (lanUrl.isNotEmpty ? lanUrl : wanUrl);
+    final base = Uri.parse('$cleanBase$path');
+    if (query == null || query.isEmpty) return base;
+    final filtered = <String, String>{};
+    for (final e in query.entries) {
+      if (e.value.isNotEmpty) filtered[e.key] = e.value;
+    }
+    if (filtered.isEmpty) return base;
+    return base.replace(queryParameters: {...base.queryParameters, ...filtered});
+  }
+
+  Future<Map<String, dynamic>> getJson(
+    String path, {
+    Map<String, String>? query,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final resp = await _client
+        .get(_uri(path, query), headers: _headers())
+        .timeout(timeout);
+    return _decode(resp);
+  }
+
+  Future<Map<String, dynamic>> postJson(
+    String path, {
+    Map<String, dynamic>? body,
+    Map<String, String>? query,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    final resp = await _client
+        .post(
+          _uri(path, query),
+          headers: _headers(jsonBody: true),
+          body: jsonEncode(body ?? const {}),
+        )
+        .timeout(timeout);
+    return _decode(resp);
+  }
+
+  Future<Map<String, dynamic>> putJson(
+    String path, {
+    Map<String, dynamic>? body,
+    Map<String, String>? query,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    final resp = await _client
+        .put(
+          _uri(path, query),
+          headers: _headers(jsonBody: true),
+          body: jsonEncode(body ?? const {}),
+        )
+        .timeout(timeout);
+    return _decode(resp);
+  }
+
+  Future<Map<String, dynamic>> patchJson(
+    String path, {
+    Map<String, dynamic>? body,
+    Map<String, String>? query,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    final resp = await _client
+        .patch(
+          _uri(path, query),
+          headers: _headers(jsonBody: true),
+          body: jsonEncode(body ?? const {}),
+        )
+        .timeout(timeout);
+    return _decode(resp);
+  }
+
+  Future<Map<String, dynamic>> deleteJson(
+    String path, {
+    Map<String, String>? query,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final resp = await _client
+        .delete(_uri(path, query), headers: _headers())
+        .timeout(timeout);
+    return _decode(resp);
+  }
+
+  Map<String, dynamic> _decode(http.Response resp) {
+    final text = utf8.decode(resp.bodyBytes);
+    Map<String, dynamic> data = const {};
+    if (text.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(text);
+        if (decoded is Map<String, dynamic>) {
+          data = decoded;
+        } else {
+          data = {'data': decoded};
+        }
+      } catch (_) {
+        data = {'raw': text};
+      }
+    }
+    if (resp.statusCode >= 400) {
+      final msg = '${data['detail'] ?? data['message'] ?? data['reason'] ?? '请求失败 (${resp.statusCode})'}';
+      throw ApiException(resp.statusCode, msg);
+    }
+    return data;
+  }
+
+  // --- System & Auth ---
+
+  Future<Map<String, dynamic>> health() => getJson('/api/v1/health');
+  Future<CapabilitiesInfo> capabilities() async =>
+      CapabilitiesInfo.fromJson(await getJson('/api/v1/capabilities'));
+
+  Future<Map<String, dynamic>> discoverPublic({String? baseOverride}) async {
+    final base = (baseOverride ?? activeBase).trim().replaceAll(RegExp(r'/+$'), '');
+    if (base.isEmpty) return const {};
+    final resp = await _client
+        .get(Uri.parse('$base/api/v1/discover'), headers: const {'Accept': 'application/json'})
+        .timeout(const Duration(seconds: 3));
+    return _decode(resp);
+  }
+
+  Future<({List<PublicUserCard> users, String hiddenReason})> getPublicUsers({String? baseOverride}) async {
+    final base = (baseOverride ?? (activeBase.isNotEmpty ? activeBase : (lanUrl.isNotEmpty ? lanUrl : wanUrl)))
+        .trim()
+        .replaceAll(RegExp(r'/+$'), '');
+    if (base.isEmpty) return (users: const <PublicUserCard>[], hiddenReason: '');
+    final resp = await _client
+        .get(Uri.parse('$base/api/v1/auth/public-users'), headers: const {'Accept': 'application/json'})
+        .timeout(const Duration(seconds: 4));
+    final data = _decode(resp);
+    final raw = (data['items'] as List?) ?? const [];
+    return (
+      users: raw.whereType<Map<String, dynamic>>().map(PublicUserCard.fromJson).toList(),
+      hiddenReason: '${data['hidden_reason'] ?? ''}',
+    );
+  }
+
+  Future<Map<String, dynamic>> setupInitialAdmin({
+    required String username,
+    required String password,
+  }) =>
+      postJson('/api/v1/auth/setup', body: {'username': username, 'password': password});
+
+  Future<List<PoolChannelInfo>> listPoolChannels() async {
+    final res = await getJson('/api/v1/pool/channels');
+    final raw = (res['channels'] as List?) ?? const [];
+    return raw.whereType<Map<String, dynamic>>().map(PoolChannelInfo.fromJson).toList();
+  }
+
+  Future<PoolChannelInfo> updatePoolChannel(String channel, Map<String, dynamic> patch) async {
+    final res = await putJson('/api/v1/pool/channels/${Uri.encodeComponent(channel)}', body: patch);
+    final ch = (res['channel'] as Map<String, dynamic>?) ?? res;
+    return PoolChannelInfo.fromJson(ch);
+  }
+
+  Future<Map<String, dynamic>> login({
+    required String username,
+    required String password,
+    String deviceName = 'AVera Mobile',
+  }) =>
+      postJson('/api/v1/auth/login', body: {
+        'username': username,
+        'password': password,
+        'device_name': deviceName,
+        'device_type': 'mobile',
+      });
+
+  Future<Map<String, dynamic>> setupAdmin({
+    required String username,
+    required String password,
+  }) =>
+      postJson('/api/v1/auth/setup', body: {
+        'username': username,
+        'password': password,
+      });
+
+  Future<Map<String, dynamic>> me() => getJson('/api/v1/auth/me');
+
+  Future<Map<String, dynamic>> createQrSession({String deviceName = 'AVera Mobile'}) =>
+      postJson('/api/v1/auth/qr/create', body: {'device_name': deviceName});
+
+  Future<Map<String, dynamic>> pollQrSession(String code) =>
+      getJson('/api/v1/auth/qr/poll', query: {'code': code});
+
+  Future<Map<String, dynamic>> approveQrSession(String code) =>
+      postJson('/api/v1/auth/qr/approve', body: {'code': code});
+
+  // --- Preferences ---
+
+  Future<UserPreferences> getPreferences() async {
+    final res = await getJson('/api/v1/user/preferences');
+    return UserPreferences.fromJson(res['preferences'] as Map<String, dynamic>?);
+  }
+
+  Future<UserPreferences> updatePreferences(Map<String, dynamic> patch) async {
+    final res = await putJson('/api/v1/user/preferences', body: patch);
+    return UserPreferences.fromJson(res['preferences'] as Map<String, dynamic>?);
+  }
+
+  // --- Libraries & Catalog ---
+
+  Future<List<LibraryInfo>> listLibraries() async {
+    final res = await getJson('/api/v1/libraries');
+    final list = (res['items'] ?? res['libraries'] ?? const []) as List;
+    return list.whereType<Map<String, dynamic>>().map(LibraryInfo.fromJson).toList();
+  }
+
+  Future<({List<MediaItem> items, int total})> listCatalogItems(
+    Map<String, String> query,
+  ) async {
+    final res = await getJson('/api/v1/catalog/items', query: query);
+    final raw = (res['items'] as List?) ?? const [];
+    final items = raw.whereType<Map<String, dynamic>>().map(MediaItem.fromJson).toList();
+    return (items: items, total: (res['total'] as num?)?.toInt() ?? items.length);
+  }
+
+  Future<MediaDetail> getItemDetail(String canonicalKey) async {
+    final res = await getJson('/api/v1/catalog/items/${Uri.encodeComponent(canonicalKey)}');
+    return MediaDetail.fromJson(res);
+  }
+
+  Future<List<MediaItem>> getSimilarItems(String canonicalKey, {int limit = 12}) async {
+    final res = await getJson(
+      '/api/v1/catalog/items/${Uri.encodeComponent(canonicalKey)}/similar',
+      query: {'limit': '$limit'},
+    );
+    return ((res['items'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(MediaItem.fromJson)
+        .toList();
+  }
+
+  Future<List<MediaItem>> getBanners({int limit = 8}) async {
+    final res = await getJson('/api/v1/banners', query: {'limit': '$limit'});
+    return ((res['items'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(MediaItem.fromJson)
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> getDaily({int limit = 16}) =>
+      getJson('/api/v1/daily', query: {'limit': '$limit'});
+
+  // --- User Actions (History, Favorites, Ratings, Watch Later, Comments, Annotations) ---
+
+  Future<void> upsertHistory({
+    required String canonicalKey,
+    required double position,
+    required double duration,
+    bool finished = false,
+  }) async {
+    final now = DateTime.now();
+    await postJson('/api/v1/user/history', body: {
+      'canonical_key': canonicalKey,
+      'position': position,
+      'duration': duration,
+      'finished': finished,
+      'client_ts': now.millisecondsSinceEpoch / 1000.0,
+      'local_date':
+          '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}',
+      'local_hour': now.hour,
+      'src': 'mobile_flutter',
+    });
+  }
+
+  Future<void> setFavorite(String canonicalKey, bool fav) async {
+    final enc = Uri.encodeComponent(canonicalKey);
+    if (fav) {
+      await putJson('/api/v1/user/favorites/$enc');
+    } else {
+      await deleteJson('/api/v1/user/favorites/$enc');
+    }
+  }
+
+  Future<void> setRating(String canonicalKey, int score) async {
+    await putJson(
+      '/api/v1/user/ratings/${Uri.encodeComponent(canonicalKey)}',
+      body: {'score': score},
+    );
+  }
+
+  Future<void> setWatchLater(String canonicalKey, bool add) async {
+    final enc = Uri.encodeComponent(canonicalKey);
+    if (add) {
+      await postJson('/api/v1/watch-later/$enc');
+    } else {
+      await deleteJson('/api/v1/watch-later/$enc');
+    }
+  }
+
+  Future<void> addComment(String canonicalKey, String body) =>
+      postJson('/api/v1/comments/${Uri.encodeComponent(canonicalKey)}', body: {'body': body});
+
+  Future<void> deleteComment(String canonicalKey, int cid) =>
+      deleteJson('/api/v1/comments/${Uri.encodeComponent(canonicalKey)}/$cid');
+
+  Future<void> addAnnotation(String canonicalKey, int tMs, String body, {String fileKey = ''}) =>
+      postJson('/api/v1/annotations/${Uri.encodeComponent(canonicalKey)}', body: {
+        't_ms': tMs,
+        'body': body,
+        'file_key': fileKey,
+      });
+
+  Future<void> snapHighlight(String canonicalKey, int ms, {String fileKey = ''}) =>
+      postJson('/api/v1/highlights/${Uri.encodeComponent(canonicalKey)}/snap', body: {
+        'ms': ms,
+        if (fileKey.isNotEmpty) 'file_key': fileKey,
+      });
+
+  // --- AI Experience (Palette, Chapters, Story, Shorts, Blindbox, Vision, 3D Search) ---
+
+  Future<ItemPalette> getPalette(String canonicalKey) async {
+    final res = await getJson('/api/v1/ai/palette/${Uri.encodeComponent(canonicalKey)}');
+    return ItemPalette.fromJson(res);
+  }
+
+  Future<List<PlotChapter>> getChapters(String canonicalKey) async {
+    final res = await getJson('/api/v1/ai/chapters/${Uri.encodeComponent(canonicalKey)}');
+    final data = res['data'] as Map<String, dynamic>?;
+    final raw = (data?['chapters'] ?? res['chapters'] ?? const []) as List;
+    return raw.whereType<Map<String, dynamic>>().map(PlotChapter.fromJson).toList();
+  }
+
+  Future<Map<String, dynamic>> getStoryMode(String canonicalKey, {String style = 'cinematic'}) =>
+      postJson('/api/v1/ai/story/${Uri.encodeComponent(canonicalKey)}', body: {'style': style});
+
+  Future<List<ShortClip>> getShortsFeed({
+    int limit = 12,
+    int dur = 15,
+    String pace = 'balanced',
+    Map<String, String> extra = const {},
+  }) async {
+    final res = await getJson('/api/v1/shorts/feed', query: {
+      'limit': '$limit',
+      'dur': '$dur',
+      'pace': pace,
+      ...extra,
+    });
+    return ((res['items'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(ShortClip.fromJson)
+        .toList();
+  }
+
+  Future<void> sendShortsFeedback(String canonicalKey, String action, {int watchMs = 0}) =>
+      postJson('/api/v1/shorts/feedback', body: {
+        'canonical_key': canonicalKey,
+        'action': action,
+        'watch_ms': watchMs,
+      });
+
+  Future<List<ContrastPair>> getContrastBlindbox({int limit = 12, String actor = ''}) async {
+    final res = await getJson('/api/v1/ai/contrast-blindbox', query: {
+      'limit': '$limit',
+      if (actor.isNotEmpty) 'actor': actor,
+    });
+    return ((res['items'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(ContrastPair.fromJson)
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> smartSearch(String q, {List<String> dropChips = const []}) =>
+      getJson('/api/v1/search/smart', query: {
+        'q': q,
+        if (dropChips.isNotEmpty) 'drop_chips': dropChips.join(','),
+      });
+
+  Future<Map<String, dynamic>> getSubtitlesForItem(String canonicalKey) =>
+      getJson('/api/v1/ai/subtitles/${Uri.encodeComponent(canonicalKey)}');
+
+  Future<void> saveStreamChoice(String canonicalKey, String fileKey) =>
+      putJson('/api/v1/stream-choice/${Uri.encodeComponent(canonicalKey)}',
+          body: {'file_key': fileKey});
+
+  Future<String> getStreamChoice(String canonicalKey) async {
+    try {
+      final res = await getJson('/api/v1/stream-choice/${Uri.encodeComponent(canonicalKey)}');
+      return '${res['file_key'] ?? ''}';
+    } catch (_) {
+      return '';
+    }
+  }
+}

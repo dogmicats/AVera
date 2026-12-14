@@ -1,0 +1,871 @@
+import 'dart:async';
+import 'dart:ui';
+import 'package:flutter/material.dart';
+import '../core/app_state.dart';
+import '../core/browse_options.dart';
+import '../core/models.dart';
+import '../theme/avera_theme.dart';
+import '../theme/avera_tokens.dart';
+import '../widgets/ambient_backdrop.dart';
+import '../widgets/fx.dart';
+import '../widgets/glass_kit.dart';
+import '../widgets/list_sheets.dart';
+import '../widgets/poster_card.dart';
+import '../widgets/stills_wall.dart';
+import 'detail_page.dart';
+
+/// Core Page #2: Library Tab (pixel-for-pixel 1:1 from amane-hap LibraryTab.ets + BrowseGrid.ets).
+///
+/// Exact amane-hap 60th-revision visual baseline:
+/// - Floating single-row 46px glass top bar (`BarStyle.STACK`):
+///   Left glass pill (`媒体库` + unboxed `‹` + unboxed library name + unboxed `›`)
+///   + right 42x42 search sphere + 3 independent glass pills (`排序` / `筛选` / fixed 58px `抽卡`/`抽卡中`)
+/// - Floating `SearchLayer` sliding directly beneath header with ZERO grid layout jump
+/// - Full-bleed virtualized `GridView` passing under the floating glass bar + two-finger pinch zoom (2–4 cols)
+/// - Bottom-right floating 46x46 glass orb (`SwipeOrb`) + quick advanced filter / playlists launcher
+class LibraryPage extends StatefulWidget {
+  const LibraryPage({
+    super.key,
+    this.initialLibraryKey,
+    required this.onOpenAdvancedFilter,
+    required this.onOpenPlaylists,
+    this.onScrollDelta,
+  });
+
+  final String? initialLibraryKey;
+  final VoidCallback onOpenAdvancedFilter;
+  final VoidCallback onOpenPlaylists;
+  final ValueChanged<double>? onScrollDelta;
+
+  @override
+  State<LibraryPage> createState() => _LibraryPageState();
+}
+
+class _LibraryPageState extends State<LibraryPage> {
+  final ScrollController _scrollCtrl = ScrollController();
+  Timer? _searchDebounce;
+
+  String _libraryKey = '';
+  String _keyword = '';
+  bool _searchOpen = false;
+  bool _gachaMode = false;
+  double _lastOffset = 0;
+
+  // Unified sort & filters
+  String _sort = 'recent';
+  String _order = 'desc';
+  String _fState = '';
+  String _fSub = '';
+  String _fMosaic = '';
+  String _fMulti = '';
+  String _fMyRating = '';
+  String _fScore = '';
+  String _fYear = '';
+  String _fMood = '';
+  String _fAge = '';
+
+  List<MediaItem> _items = const [];
+  List<Map<String, dynamic>> _gachaStills = const [];
+  int _total = 0;
+  bool _loading = true;
+  bool _loadingMore = false;
+  String _error = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _libraryKey = widget.initialLibraryKey ?? '';
+    _scrollCtrl.addListener(_onScroll);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load(reset: true));
+  }
+
+  @override
+  void didUpdateWidget(covariant LibraryPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialLibraryKey != oldWidget.initialLibraryKey &&
+        widget.initialLibraryKey != null) {
+      _libraryKey = widget.initialLibraryKey!;
+      _load(reset: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _searchDebounce?.cancel();
+    _scrollCtrl.dispose();
+    super.dispose();
+  }
+
+  void _onScroll() {
+    FxBudget.markScroll();
+    final cur = _scrollCtrl.offset;
+    final delta = cur - _lastOffset;
+    _lastOffset = cur;
+    if (cur <= 28) {
+      widget.onScrollDelta?.call(-999);
+    } else if (delta.abs() > 2) {
+      widget.onScrollDelta?.call(delta);
+    }
+    if (_gachaMode || _loadingMore || _items.length >= _total) return;
+    if (_scrollCtrl.position.pixels >= _scrollCtrl.position.maxScrollExtent - 420) {
+      _load(reset: false);
+    }
+  }
+
+  int get _filterCount {
+    var n = 0;
+    for (final v in [
+      _fState,
+      _fSub,
+      _fMosaic,
+      _fMulti,
+      _fMyRating,
+      _fScore,
+      _fYear,
+      _fMood,
+      _fAge,
+    ]) {
+      if (v.isNotEmpty) n++;
+    }
+    return n;
+  }
+
+  bool get _sortCustom => _sort != 'recent' || _order != 'desc';
+
+  String _sortLabel() {
+    for (final o in kSortOptions) {
+      if (o.key == _sort) return o.label;
+    }
+    return '排序';
+  }
+
+  String _currentLibName(AveraAppState app) {
+    if (_libraryKey.isEmpty) return '全部';
+    for (final lib in app.libraries) {
+      if (lib.libraryKey == _libraryKey) return lib.name;
+    }
+    return _libraryKey;
+  }
+
+  void _cycleLibrary(AveraAppState app, int dir) {
+    final keys = ['', ...app.libraries.map((l) => l.libraryKey)];
+    if (keys.length <= 1) return;
+    final cur = keys.indexOf(_libraryKey);
+    final next = (cur + dir).clamp(0, keys.length - 1);
+    if (next == cur) return;
+    setState(() => _libraryKey = keys[next]);
+    _load(reset: true);
+  }
+
+  bool _canSwipeLib(AveraAppState app, int dir) {
+    final keys = ['', ...app.libraries.map((l) => l.libraryKey)];
+    if (keys.length <= 1) return false;
+    final cur = keys.indexOf(_libraryKey);
+    if (dir < 0) return cur > 0;
+    return cur >= 0 && cur < keys.length - 1;
+  }
+
+  Future<void> _load({required bool reset}) async {
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn) {
+      setState(() => _loading = false);
+      return;
+    }
+    if (_gachaMode) {
+      await _loadGacha(reset: reset);
+      return;
+    }
+    if (reset) {
+      setState(() {
+        _loading = _items.isEmpty;
+        _error = '';
+      });
+    } else {
+      if (_loadingMore) return;
+      setState(() => _loadingMore = true);
+    }
+
+    try {
+      final offset = reset ? 0 : _items.length;
+      final params = <String, String>{
+        'sort': _sort,
+        'order': _order,
+        'offset': '$offset',
+        'limit': '36',
+        if (_libraryKey.isNotEmpty) 'library_key': _libraryKey,
+        if (_keyword.isNotEmpty) 'q': _keyword,
+        if (_fState.isNotEmpty) 'state': _fState,
+        if (_fSub.isNotEmpty) 'sub': _fSub,
+        if (_fMosaic.isNotEmpty) 'mosaic': _fMosaic,
+        if (_fMulti.isNotEmpty) 'multi': _fMulti,
+        if (_fMyRating.isNotEmpty) 'my_rating': _fMyRating,
+        if (_fScore.isNotEmpty) 'score': _fScore,
+        if (_fYear.isNotEmpty) 'year': _fYear,
+        if (_fMood.isNotEmpty) 'mood': _fMood,
+        if (_fAge.isNotEmpty) 'age': _fAge,
+      };
+      final page = await app.api.listCatalogItems(params);
+      if (!mounted) return;
+      setState(() {
+        _items = reset ? page.items : [..._items, ...page.items];
+        _total = page.total;
+        _loading = false;
+        _loadingMore = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = '$e';
+        _loading = false;
+        _loadingMore = false;
+      });
+    }
+  }
+
+  Future<void> _loadGacha({required bool reset}) async {
+    final app = AveraAppScope.of(context);
+    setState(() {
+      _loading = reset;
+      _error = '';
+    });
+    try {
+      final data = await app.api.getJson('/api/v1/stills/gacha', query: {
+        'count': '30',
+        if (_libraryKey.isNotEmpty) 'library_key': _libraryKey,
+      });
+      final list = ((data['items'] ?? data['stills'] ?? const []) as List<dynamic>)
+          .whereType<Map<String, dynamic>>()
+          .toList();
+      if (!mounted) return;
+      setState(() {
+        _gachaStills = reset ? list : [..._gachaStills, ...list];
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = '$e';
+        _loading = false;
+      });
+    }
+  }
+
+  void _openLibPicker(AveraAppState app) {
+    final pal = AveraThemeScope.paletteOf(context);
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Container(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+        decoration: BoxDecoration(
+          color: pal.bgRaised,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
+          border: Border.all(color: AveraTokens.strokeHi, width: 0.75),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              '按库浏览',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                VelvetChip(
+                  label: '全部',
+                  active: _libraryKey.isEmpty,
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    setState(() => _libraryKey = '');
+                    _load(reset: true);
+                  },
+                ),
+                for (final lib in app.libraries)
+                  VelvetChip(
+                    label: '${lib.name} (${lib.count})',
+                    active: _libraryKey == lib.libraryKey,
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      setState(() => _libraryKey = lib.libraryKey);
+                      _load(reset: true);
+                    },
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openSortSheet() {
+    showAveraSortSheet(
+      context,
+      options: kSortOptions,
+      current: _sort,
+      order: _order,
+      onChanged: (k, o) {
+        setState(() {
+          _sort = k;
+          _order = o;
+        });
+        _load(reset: true);
+      },
+    );
+  }
+
+  void _openFilterSheet() {
+    showAveraFilterSheet(
+      context,
+      title: '片库筛选',
+      onReset: () {
+        setState(() {
+          _fState = _fSub = _fMosaic = _fMulti = _fMyRating = _fScore = _fYear = _fMood = _fAge = '';
+        });
+        Navigator.of(context).pop();
+        _load(reset: true);
+      },
+      contentBuilder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModal) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ChipGroup(
+              title: '播放状态',
+              current: _fState,
+              options: kStateOptions,
+              onPick: (k) {
+                setModal(() => _fState = k);
+                setState(() {});
+                _load(reset: true);
+              },
+            ),
+            const SizedBox(height: 14),
+            ChipGroup(
+              title: '字幕',
+              current: _fSub,
+              options: kSubOptions,
+              onPick: (k) {
+                setModal(() => _fSub = k);
+                setState(() {});
+                _load(reset: true);
+              },
+            ),
+            const SizedBox(height: 14),
+            ChipGroup(
+              title: '清晰度 / 类型',
+              current: _fMosaic,
+              options: kMosaicOptions,
+              onPick: (k) {
+                setModal(() => _fMosaic = k);
+                setState(() {});
+                _load(reset: true);
+              },
+            ),
+            const SizedBox(height: 14),
+            ChipGroup(
+              title: '版本数',
+              current: _fMulti,
+              options: kVersionOptions,
+              onPick: (k) {
+                setModal(() => _fMulti = k);
+                setState(() {});
+                _load(reset: true);
+              },
+            ),
+            const SizedBox(height: 14),
+            ChipGroup(
+              title: '我的评分',
+              current: _fMyRating,
+              options: kMyRatingOptions,
+              onPick: (k) {
+                setModal(() => _fMyRating = k);
+                setState(() {});
+                _load(reset: true);
+              },
+            ),
+            const SizedBox(height: 14),
+            ChipGroup(
+              title: '综合评分',
+              current: _fScore,
+              options: kScoreOptions,
+              onPick: (k) {
+                setModal(() => _fScore = k);
+                setState(() {});
+                _load(reset: true);
+              },
+            ),
+            const SizedBox(height: 14),
+            ChipGroup(
+              title: '年份',
+              current: _fYear,
+              options: kYearOptions,
+              onPick: (k) {
+                setModal(() => _fYear = k);
+                setState(() {});
+                _load(reset: true);
+              },
+            ),
+            const SizedBox(height: 14),
+            ChipGroup(
+              title: '色卡氛围（OKLCH）',
+              current: _fMood,
+              options: kMoodOptions,
+              onPick: (k) {
+                setModal(() => _fMood = k);
+                setState(() {});
+                _load(reset: true);
+              },
+            ),
+            const SizedBox(height: 14),
+            ChipGroup(
+              title: '出演年龄段',
+              current: _fAge,
+              options: kAgeBands,
+              onPick: (k) {
+                setModal(() => _fAge = k);
+                setState(() {});
+                _load(reset: true);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openQuickHubSheet() {
+    final app = AveraAppScope.of(context);
+    final pal = AveraThemeScope.paletteOf(context);
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Container(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+        decoration: BoxDecoration(
+          color: pal.bgRaised,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
+          border: Border.all(color: AveraTokens.strokeHi, width: 0.75),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              '片库工具箱',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                VelvetChip(
+                  label: '高级筛选 / 甄选',
+                  active: true,
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    widget.onOpenAdvancedFilter();
+                  },
+                ),
+                VelvetChip(
+                  label: '智能片单 & 片段精选',
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    widget.onOpenPlaylists();
+                  },
+                ),
+                for (final c in const [2, 3, 4])
+                  VelvetChip(
+                    label: '$c 列海报',
+                    active: app.preferences.gridColumns == c,
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      app.setGridColumns(c);
+                    },
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = AveraAppScope.of(context);
+    final pal = AveraThemeScope.paletteOf(context);
+    final top = MediaQuery.paddingOf(context).top;
+    final barTopPad = top + 54;
+    final cols = app.preferences.gridColumns;
+    final pinchScale = <double>[1.0];
+
+    return Material(
+      color: AveraTokens.bgRoot,
+      child: DynamicAmbientBackdrop(
+        child: Stack(
+        children: [
+          // 1. Full-bleed Grid / Gacha Wall scrolling UNDER floating glass top bar (1:1 LibraryTab.ets)
+          GestureDetector(
+            onScaleStart: (_) => pinchScale[0] = 1.0,
+            onScaleUpdate: (d) => pinchScale[0] = d.scale,
+            onScaleEnd: (_) {
+              if (_gachaMode) {
+                app.zoomStillColumns(pinchScale[0]);
+              } else {
+                app.zoomGridColumns(pinchScale[0]);
+              }
+            },
+            child: _gachaMode
+                ? _buildGachaBody(app, pal, barTopPad)
+                : _buildFilmGridBody(app, pal, cols, barTopPad),
+          ),
+
+          // 2. Floating SearchLayer directly beneath 46px header — ZERO grid jump! (1:1 LibraryTab.ets:484-527)
+          Positioned(
+            top: top + 50,
+            left: 10,
+            right: 12,
+            child: IgnorePointer(
+              ignoring: !_searchOpen,
+              child: AnimatedOpacity(
+                duration: Duration(milliseconds: _searchOpen ? 240 : 180),
+                opacity: _searchOpen ? 1 : 0,
+                child: AnimatedSlide(
+                  duration: Duration(milliseconds: _searchOpen ? 260 : 200),
+                  curve: Curves.easeOutCubic,
+                  offset: _searchOpen ? Offset.zero : const Offset(0, -0.25),
+                  child: GlassSearchBar(
+                    placeholder: '搜索番号 / 标题 / 演员 / 系列',
+                    boxH: 42,
+                    radius: 21,
+                    iconSize: 18,
+                    forceOpen: _searchOpen,
+                    onCommit: (kw) {
+                      _searchDebounce?.cancel();
+                      _searchDebounce = Timer(const Duration(milliseconds: 240), () {
+                        if (!mounted) return;
+                        _keyword = kw;
+                        _load(reset: true);
+                      });
+                    },
+                    onClosed: () {
+                      setState(() {
+                        _searchOpen = false;
+                        if (_keyword.isNotEmpty) {
+                          _keyword = '';
+                          _load(reset: true);
+                        }
+                      });
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          // 3. Floating Single-Row 46px Glass Top Bar (1:1 LibraryTab.ets:437-829)
+          // Left block: `媒体库` + unboxed `‹ 库名 ›` (ZERO glass-on-glass!)
+          // Right side: 42x42 search sphere + 3 independent glass pills (`排序` / `筛选` / fixed 58px `抽卡`)
+          Positioned(
+            top: top + 4,
+            left: 10,
+            right: 10,
+            height: 46,
+            child: Row(
+              children: [
+                Flexible(
+                  child: GlassBox(
+                    height: 46,
+                    radius: 23,
+                    padH: 10,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const PageTitle(text: '媒体库', fs: 19),
+                        const SizedBox(width: 2),
+                        GestureDetector(
+                          onTap: _canSwipeLib(app, -1) ? () => _cycleLibrary(app, -1) : null,
+                          behavior: HitTestBehavior.opaque,
+                          child: SizedBox(
+                            width: 14,
+                            height: 30,
+                            child: Transform.translate(
+                              offset: const Offset(0, -2.5),
+                              child: Center(
+                                child: Text(
+                                  '‹',
+                                  style: TextStyle(
+                                    fontSize: 19,
+                                    color: _canSwipeLib(app, -1)
+                                        ? const Color(0xD9FFFFFF)
+                                        : const Color(0x3DFFFFFF),
+                                    shadows: const [
+                                      Shadow(color: Color(0x59000000), blurRadius: 3, offset: Offset(0, 1)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        Flexible(
+                          child: GestureDetector(
+                            onTap: () => _openLibPicker(app),
+                            behavior: HitTestBehavior.opaque,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minWidth: 28, maxWidth: 82),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
+                                child: Text(
+                                  _currentLibName(app),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w500,
+                                    color: Colors.white,
+                                    shadows: kPillTextShadows,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        GestureDetector(
+                          onTap: _canSwipeLib(app, 1) ? () => _cycleLibrary(app, 1) : null,
+                          behavior: HitTestBehavior.opaque,
+                          child: SizedBox(
+                            width: 14,
+                            height: 30,
+                            child: Transform.translate(
+                              offset: const Offset(0, -2.5),
+                              child: Center(
+                                child: Text(
+                                  '›',
+                                  style: TextStyle(
+                                    fontSize: 19,
+                                    color: _canSwipeLib(app, 1)
+                                        ? const Color(0xD9FFFFFF)
+                                        : const Color(0x3DFFFFFF),
+                                    shadows: const [
+                                      Shadow(color: Color(0x59000000), blurRadius: 3, offset: Offset(0, 1)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 5),
+                GlassIconButton(
+                  icon: Icons.search_rounded,
+                  size: 40,
+                  iconSize: 18,
+                  radius: 20,
+                  active: _searchOpen,
+                  onTap: () => setState(() => _searchOpen = !_searchOpen),
+                ),
+                const SizedBox(width: 5),
+                GlassCapsule(
+                  label: _sortCustom ? _sortLabel() : '排序',
+                  active: _sortCustom,
+                  fontSize: 13,
+                  padH: 8,
+                  padV: 7,
+                  radius: 16,
+                  maxWidth: 74,
+                  onTap: _openSortSheet,
+                ),
+                const SizedBox(width: 5),
+                GlassCapsule(
+                  label: '筛选',
+                  active: _filterCount > 0,
+                  badgeCount: _filterCount,
+                  fontSize: 13,
+                  padH: 8,
+                  padV: 7,
+                  radius: 16,
+                  onTap: _openFilterSheet,
+                ),
+                const SizedBox(width: 5),
+                // Fixed width 56px so `抽卡` <-> `抽卡中` NEVER jumps layout! (1:1 LibraryTab.ets:807-829)
+                GlassCapsule(
+                  label: _gachaMode ? '抽卡中' : '抽卡',
+                  active: _gachaMode,
+                  width: 56,
+                  fontSize: 13,
+                  padH: 4,
+                  padV: 7,
+                  radius: 16,
+                  onTap: () {
+                    setState(() => _gachaMode = !_gachaMode);
+                    _load(reset: true);
+                  },
+                ),
+              ],
+            ),
+          ),
+
+          // 4. Bottom-right floating 46x46 glass SwipeOrb (1:1 LibraryTab.ets:415-435 & 944-977)
+          if (!_gachaMode && !_searchOpen)
+            Positioned(
+              right: 16,
+              bottom: AveraTokens.bottomSafe + 6,
+              child: GestureDetector(
+                onTap: _openQuickHubSheet,
+                child: Container(
+                  width: 46,
+                  height: 46,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    boxShadow: const [
+                      BoxShadow(color: Color(0x80000000), blurRadius: 16, offset: Offset(0, 6)),
+                    ],
+                  ),
+                  child: ClipOval(
+                    child: BackdropFilter(
+                      filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                      child: Container(
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: const Color(0x2E1A161C),
+                          shape: BoxShape.circle,
+                          border: Border.all(color: const Color(0x38FFFFFF), width: 0.75),
+                        ),
+                        child: const Icon(Icons.style_rounded, size: 19, color: Colors.white),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    ),
+    );
+  }
+
+  Widget _buildFilmGridBody(AveraAppState app, AveraPalette pal, int cols, double topPad) {
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_error.isNotEmpty && _items.isEmpty) {
+      return AveraEmptyState(
+        icon: Icons.error_outline_rounded,
+        title: '加载失败',
+        subtitle: _error,
+        actionLabel: '重试',
+        onAction: () => _load(reset: true),
+      );
+    }
+    if (_items.isEmpty) {
+      return AveraEmptyState(
+        icon: Icons.filter_alt_off_rounded,
+        title: _keyword.isNotEmpty ? '没有找到「$_keyword」' : '暂无符合条件的影片',
+        subtitle: _filterCount > 0 ? '尝试清除部分筛选条件' : '请在服务端扫描媒体目录后下拉刷新',
+        actionLabel: _filterCount > 0 ? '重置筛选' : '刷新',
+        onAction: () {
+          if (_filterCount > 0) {
+            setState(() {
+              _fState = _fSub = _fMosaic = _fMulti = _fMyRating = _fScore = _fYear = _fMood = _fAge = '';
+            });
+          }
+          _load(reset: true);
+        },
+      );
+    }
+
+    return RefreshIndicator(
+      color: pal.accent,
+      backgroundColor: pal.card,
+      edgeOffset: topPad,
+      onRefresh: () => _load(reset: true),
+      child: GridView.builder(
+        controller: _scrollCtrl,
+        physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
+        padding: EdgeInsets.fromLTRB(
+          AveraTokens.pagePad,
+          topPad + 6,
+          AveraTokens.pagePad,
+          AveraTokens.bottomSafe + 12,
+        ),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: cols,
+          mainAxisSpacing: 14,
+          crossAxisSpacing: 10,
+          childAspectRatio: cols == 2 ? 0.55 : (cols == 3 ? 0.50 : 0.46),
+        ),
+        itemCount: _items.length + (_loadingMore ? 1 : 0),
+        itemBuilder: (_, idx) {
+          if (idx >= _items.length) {
+            return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+          }
+          final item = _items[idx];
+          return PosterCard(
+            item: item,
+            showDate: true,
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => DetailPage(canonicalKey: item.canonicalKey, previewItem: item),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildGachaBody(AveraAppState app, AveraPalette pal, double topPad) {
+    if (_loading) return const Center(child: CircularProgressIndicator());
+    if (_gachaStills.isEmpty) {
+      return AveraEmptyState(
+        icon: Icons.photo_library_outlined,
+        title: '暂无可抽取的剧照',
+        subtitle: '确保影片已刮削剧照或截帧',
+        actionLabel: '重新抽取',
+        onAction: () => _loadGacha(reset: true),
+      );
+    }
+    final urls = _gachaStills.map((m) => '${m['url'] ?? m['thumb'] ?? ''}').toList();
+    final ratios = _gachaStills
+        .map((m) => (m['aspect_ratio'] as num?)?.toDouble() ?? 1.5)
+        .toList();
+    return RefreshIndicator(
+      color: pal.accent,
+      backgroundColor: pal.card,
+      edgeOffset: topPad,
+      onRefresh: () => _loadGacha(reset: true),
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
+        padding: EdgeInsets.fromLTRB(
+          AveraTokens.pagePad,
+          topPad + 6,
+          AveraTokens.pagePad,
+          AveraTokens.bottomSafe + 12,
+        ),
+        child: StillsWall(
+          urls: urls,
+          ratios: ratios,
+          onPick: (i) {
+            final ck = '${_gachaStills[i]['canonical_key'] ?? ''}';
+            if (ck.isNotEmpty) {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: ck)),
+              );
+            }
+          },
+        ),
+      ),
+    );
+  }
+}

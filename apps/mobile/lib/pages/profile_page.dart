@@ -1,0 +1,693 @@
+import 'package:flutter/material.dart';
+import '../core/app_state.dart';
+import '../core/models.dart';
+import '../theme/avera_theme.dart';
+import '../theme/avera_tokens.dart';
+import '../widgets/ambient_backdrop.dart';
+import '../widgets/fx.dart';
+import '../widgets/glass_kit.dart';
+import '../widgets/poster_card.dart';
+import 'account_workbench_page.dart';
+import 'collections_tier_stats_pages.dart';
+import 'connection_page.dart';
+import 'detail_page.dart';
+import 'tools_settings_pages.dart';
+
+/// Top-Level Tab #6: Profile, Assets & Autonomous Caretaker Digest (1:1 from amane-hap ProfileTab.ets).
+class ProfilePage extends StatefulWidget {
+  const ProfilePage({super.key});
+
+  @override
+  State<ProfilePage> createState() => _ProfilePageState();
+}
+
+class _ProfilePageState extends State<ProfilePage> {
+  Map<String, dynamic> _stats = const {};
+  Map<String, dynamic> _digest = const {};
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  Future<void> _load() async {
+    final app = AveraAppScope.of(context);
+    if (!app.isLoggedIn) return;
+    try {
+      final res = await Future.wait([
+        app.api.getJson('/api/v1/stats').catchError((_) => <String, dynamic>{}),
+        if (app.capabilities.caretakerEnabled && app.isAdmin)
+          app.api.getJson('/api/v1/caretaker/digest').catchError((_) => <String, dynamic>{})
+        else
+          Future.value(<String, dynamic>{}),
+        app.refreshMe().catchError((_) {}),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _stats = res[0] as Map<String, dynamic>;
+        _digest = res[1] as Map<String, dynamic>;
+      });
+    } catch (_) {}
+  }
+
+  void _openSimpleMediaList(String title, Map<String, String> query) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => _FilteredListPage(title: title, query: query),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = AveraAppScope.of(context);
+    final pal = AveraThemeScope.paletteOf(context);
+    final top = MediaQuery.paddingOf(context).top;
+    final host = app.api.activeBase.replaceFirst('http://', '').replaceFirst('https://', '');
+
+    return Scaffold(
+      backgroundColor: AveraTokens.bgRoot,
+      body: Stack(
+        children: [
+          const SettingsAmbientGlow(glowHeight: 220),
+          RefreshIndicator(
+            color: pal.accent,
+            edgeOffset: top + 56,
+            onRefresh: _load,
+            child: ListView(
+              padding: EdgeInsets.fromLTRB(
+                AveraTokens.pagePad,
+                top + 60,
+                AveraTokens.pagePad,
+                AveraTokens.bottomSafe + 12,
+              ),
+              children: [
+                // Identity Card (3D Rose Ribbon A Icon + 135° theme wash + LAN/WAN dot + Version)
+                GestureDetector(
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const ConnectionPage()),
+                  ),
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: pal.card,
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [pal.accent.withValues(alpha: 0.12), Colors.transparent],
+                        stops: const [0.0, 0.65],
+                      ),
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(color: AveraTokens.stroke, width: 0.75),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 46,
+                          height: 46,
+                          decoration: BoxDecoration(
+                            color: pal.accent.withValues(alpha: 0.10),
+                            borderRadius: BorderRadius.circular(13),
+                            border: Border.all(color: pal.ink.withValues(alpha: 0.32), width: 0.75),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: Image.asset('assets/icon/avera-icon-1024.png', width: 46, height: 46),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      app.displayName.isNotEmpty
+                                          ? 'AVera · ${app.displayName}'
+                                          : 'AVera 私人影音库',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.bold,
+                                        color: AveraTokens.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  if (app.isLoggedIn) ...[
+                                    const SizedBox(width: 6),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                                      decoration: BoxDecoration(
+                                        color: app.isAdmin
+                                            ? pal.accent.withValues(alpha: 0.22)
+                                            : const Color(0x16FFFFFF),
+                                        borderRadius: BorderRadius.circular(999),
+                                        border: Border.all(
+                                          color: app.isAdmin
+                                              ? pal.ink.withValues(alpha: 0.35)
+                                              : AveraTokens.stroke,
+                                          width: 0.5,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        app.isAdmin ? '管理员' : '成员',
+                                        style: TextStyle(
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: app.isAdmin ? pal.ink : AveraTokens.textDim,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              Row(
+                                children: [
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: app.isLoggedIn
+                                          ? (app.api.onWan ? const Color(0xFFF4C97E) : const Color(0xFF45B075))
+                                          : AveraTokens.danger,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      app.isLoggedIn
+                                          ? '${app.api.onWan ? "外网已连接" : "局域网已连接"} · $host'
+                                          : '未登录或未连接，点此配置',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        color: AveraTokens.textFaint,
+                                        fontFeatures: [FontFeature.tabularFigures()],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: const Color(0x14FFFFFF),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: const Color(0x24FFFFFF), width: 0.5),
+                          ),
+                          child: Text(
+                            'v${app.capabilities.version.isNotEmpty ? app.capabilities.version : "0.4.0"}',
+                            style: const TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w500,
+                              color: AveraTokens.textDim,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+
+              // Bento Dual Tiles (Watch History & Watch Later)
+              Row(
+                children: [
+                  Expanded(
+                    child: _bentoTile(
+                      pal,
+                      icon: Icons.history_rounded,
+                      title: '观看记录',
+                      subtitle: '${_stats['history'] ?? 0} 条 · 可续播',
+                      onTap: () => _openSimpleMediaList('观看记录', {'state': 'playing', 'sort': 'recent'}),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _bentoTile(
+                      pal,
+                      icon: Icons.watch_later_outlined,
+                      title: '稍后再看',
+                      subtitle: '想看的先记下来',
+                      onTap: () => _openSimpleMediaList('稍后再看', {'watch_later': '1'}),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+
+              // Autonomous Caretaker Restrained Digest Card (Admin / Enabled)
+              if (app.capabilities.caretakerEnabled && _digest.isNotEmpty) ...[
+                GestureDetector(
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const CaretakerDetailPage()),
+                  ),
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: pal.card,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: pal.ink.withValues(alpha: 0.35)),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 38,
+                          height: 38,
+                          decoration: BoxDecoration(
+                            color: pal.accent.withValues(alpha: 0.18),
+                            borderRadius: BorderRadius.circular(11),
+                          ),
+                          child: Icon(Icons.shield_outlined, color: pal.ink, size: 20),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                '片库自治管家战报',
+                                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${_digest['headline'] ?? "所有后台任务运行健康 · 点击进入次级处理页"}',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const Icon(Icons.chevron_right_rounded, color: AveraTokens.textFaint),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+
+              // Grouped Obsidian Cards
+              _groupCard(pal, [
+                _row(
+                  Icons.favorite_outline_rounded,
+                  '六类收藏',
+                  '影片 / 剧照 / 演员 / 导演 / 标签 / 系列',
+                  () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const FavoritesPage())),
+                ),
+                _row(
+                  Icons.auto_awesome_mosaic_outlined,
+                  '动态智能片单 & 片段精选',
+                  '按规则自动刷新 · 片段连播',
+                  () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const PlaylistsPage())),
+                ),
+                _row(
+                  Icons.leaderboard_outlined,
+                  '个人天梯榜',
+                  'S/A/B/C 五档分级与快照管理',
+                  () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const TierPage())),
+                ),
+                _row(
+                  Icons.bar_chart_rounded,
+                  '观影统计与年度报告',
+                  '14 项统计引擎 · 趋势与双维口味',
+                  () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const StatsPage())),
+                ),
+              ]),
+              const SizedBox(height: 12),
+
+              _groupCard(pal, [
+                if (app.isLoggedIn)
+                  _row(
+                    Icons.manage_accounts_outlined,
+                    '账号安全与在线设备',
+                    '昵称头像 · 改密 · 在线设备下线与快速切换账号',
+                    () => Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const AccountSelfServicePage()),
+                    ),
+                  ),
+                if (app.isLoggedIn && app.isAdmin)
+                  _row(
+                    Icons.admin_panel_settings_outlined,
+                    '多用户与发现工作台',
+                    'Emby 级片库授权 · 权限配额 · 在线设备 · 局域网广播',
+                    () => Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const AdminWorkbenchPage()),
+                    ),
+                  ),
+                _row(
+                  Icons.subtitles_outlined,
+                  '在线字幕工作台',
+                  '健康度巡检 · 双源自动补全',
+                  () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SubtitleWorkbenchPage())),
+                ),
+                if (app.canDownload)
+                  _row(
+                    Icons.download_for_offline_outlined,
+                    '离线下载与缓存配额',
+                    '仅 Wi-Fi 开关 · ${app.offlineTasks.length} 个任务',
+                    () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const OfflinePage())),
+                  ),
+                if (app.canCast)
+                  _row(
+                    Icons.cast_rounded,
+                    '投屏与只读口令',
+                    '局域网电视 / 外部播放器临时直链',
+                    () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const CastTokenPage())),
+                  ),
+                _row(
+                  Icons.palette_outlined,
+                  '外观、标题模板与播放设置',
+                  '8 套宝石色 · 列数 · 画中画与云端同步',
+                  () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SettingsPage())),
+                ),
+              ]),
+              const SizedBox(height: 14),
+
+              if (app.isLoggedIn)
+                Row(
+                  children: [
+                    Expanded(
+                      child: GlassCapsule(
+                        label: '切换账号 / 搜服',
+                        icon: Icons.switch_account_rounded,
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute(builder: (_) => const ConnectionPage()),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: GlassCapsule(
+                        label: '退出当前账号',
+                        icon: Icons.logout_rounded,
+                        onTap: () => app.logout(),
+                      ),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ),
+        // Floating `我的` GlassBox header (1:1 ProfileTab.ets:295-308)
+        Positioned(
+          top: top + 4,
+          left: AveraTokens.pagePad,
+          height: 46,
+          child: const GlassBox(
+            height: 46,
+            radius: 23,
+            padH: 15,
+            child: PageTitle(text: '我的', fs: 20),
+          ),
+        ),
+      ],
+      ),
+    );
+  }
+
+  Widget _bentoTile(
+    AveraPalette pal, {
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+  }) =>
+      GestureDetector(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: pal.card,
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [pal.accent.withValues(alpha: 0.08), Colors.transparent],
+              stops: const [0.0, 0.62],
+            ),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: AveraTokens.stroke, width: 0.75),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  SettingsIconTile(icon: icon, tileSize: 36, iconSize: 17),
+                  const Spacer(),
+                  const Icon(Icons.chevron_right_rounded, size: 15, color: AveraTokens.textFaint),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: AveraTokens.textPrimary)),
+              const SizedBox(height: 3),
+              Text(
+                subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: AveraTokens.textFaint,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+  Widget _groupCard(AveraPalette pal, List<Widget> children) => Material(
+        color: pal.card,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: const BorderSide(color: AveraTokens.stroke, width: 0.75),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          children: [
+            for (int i = 0; i < children.length; i++) ...[
+              if (i > 0) const SettingsRowDivider(indent: 62),
+              children[i],
+            ],
+          ],
+        ),
+      );
+
+  Widget _row(IconData icon, String title, String desc, VoidCallback onTap) {
+    final pal = AveraThemeScope.paletteOf(context);
+    return ListTile(
+      leading: Container(
+        width: 34,
+        height: 34,
+        decoration: BoxDecoration(
+          color: pal.accent.withValues(alpha: 0.14),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Icon(icon, size: 18, color: pal.ink),
+      ),
+      title: Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: AveraTokens.textPrimary)),
+      subtitle: Text(desc, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, color: AveraTokens.textFaint)),
+      trailing: const Icon(Icons.chevron_right_rounded, size: 18, color: AveraTokens.textFaint),
+      onTap: onTap,
+    );
+  }
+}
+
+/// Secondary Caretaker & Triage Detail Page (DESIGN_CLIENTS_PARITY §5).
+class CaretakerDetailPage extends StatefulWidget {
+  const CaretakerDetailPage({super.key});
+
+  @override
+  State<CaretakerDetailPage> createState() => _CaretakerDetailPageState();
+}
+
+class _CaretakerDetailPageState extends State<CaretakerDetailPage> {
+  bool _loading = true;
+  List<Map<String, dynamic>> _jobs = const [];
+  List<Map<String, dynamic>> _triage = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  Future<void> _load() async {
+    final app = AveraAppScope.of(context);
+    setState(() => _loading = true);
+    try {
+      final res = await Future.wait([
+        app.api.getJson('/api/v1/caretaker/digest').catchError((_) => <String, dynamic>{}),
+        app.api.getJson('/api/v1/triage/inbox').catchError((_) => <String, dynamic>{}),
+      ]);
+      if (mounted) {
+        setState(() {
+          _jobs = ((res[0]['jobs'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
+          _triage = ((res[1]['items'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
+          _loading = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = AveraAppScope.of(context);
+    final pal = AveraThemeScope.paletteOf(context);
+    return Scaffold(
+      backgroundColor: AveraTokens.bgRoot,
+      body: DynamicAmbientBackdrop(
+        child: Column(
+          children: [
+            const NavHeader(title: '自治管家与异常处理', subtitle: 'SLA 看门狗 · 可行动解法四元组'),
+            Expanded(
+              child: _loading
+                  ? Center(child: CircularProgressIndicator(color: pal.accent))
+                  : ListView(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 36),
+                      children: [
+                        SectionHead(title: '内置自治服务', count: '${_jobs.length} 项'),
+                        const SizedBox(height: 8),
+                        for (final j in _jobs)
+                          Container(
+                            margin: const EdgeInsets.only(bottom: 10),
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: pal.card,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: AveraTokens.stroke),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        '${j['name'] ?? j['job_id']}',
+                                        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary),
+                                      ),
+                                    ),
+                                    GlassCapsule(
+                                      label: '立即巡检',
+                                      fontSize: 11,
+                                      padH: 9,
+                                      padV: 4,
+                                      onTap: () async {
+                                        await app.api.postJson('/api/v1/caretaker/jobs/${j['job_id']}/run');
+                                        _load();
+                                      },
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  '状态：${j['state'] ?? 'healthy'} · ${j['description'] ?? ''}',
+                                  style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim),
+                                ),
+                                if ('${j['fix_hint'] ?? ''}'.isNotEmpty) ...[
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    '建议解法：${j['fix_hint']}',
+                                    style: TextStyle(fontSize: 11, color: pal.ink),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        if (_triage.isNotEmpty) ...[
+                          const SizedBox(height: 14),
+                          SectionHead(title: '刮削异常收件箱', count: '${_triage.length} 条'),
+                          const SizedBox(height: 8),
+                          for (final t in _triage.take(20))
+                            ListTile(
+                              tileColor: pal.card,
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                              title: Text('${t['raw_filename'] ?? t['canonical_key'] ?? ''}', style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary)),
+                              subtitle: Text('${t['reason'] ?? ''}', style: const TextStyle(fontSize: 11, color: AveraTokens.textDim)),
+                            ),
+                        ],
+                      ],
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _FilteredListPage extends StatefulWidget {
+  const _FilteredListPage({required this.title, required this.query});
+  final String title;
+  final Map<String, String> query;
+
+  @override
+  State<_FilteredListPage> createState() => _FilteredListPageState();
+}
+
+class _FilteredListPageState extends State<_FilteredListPage> {
+  List<MediaItem> _items = const [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final app = AveraAppScope.of(context);
+      try {
+        final r = await app.api.listCatalogItems({...widget.query, 'limit': '60'});
+        if (mounted) setState(() => _items = r.items);
+      } catch (_) {}
+      if (mounted) setState(() => _loading = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pal = AveraThemeScope.paletteOf(context);
+    return Scaffold(
+      backgroundColor: AveraTokens.bgRoot,
+      body: DynamicAmbientBackdrop(
+        child: Column(
+          children: [
+            NavHeader(title: widget.title, subtitle: '${_items.length} 部'),
+            Expanded(
+              child: _loading
+                  ? Center(child: CircularProgressIndicator(color: pal.accent))
+                  : _items.isEmpty
+                      ? const AveraEmptyState(icon: Icons.inbox_outlined, title: '当前列表为空')
+                      : GridView.builder(
+                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
+                          itemCount: _items.length,
+                          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 3,
+                            crossAxisSpacing: 10,
+                            mainAxisSpacing: 12,
+                            childAspectRatio: 0.49,
+                          ),
+                          itemBuilder: (_, i) => PosterCard(
+                            item: _items[i],
+                            onTap: () => Navigator.of(context).push(
+                              MaterialPageRoute(builder: (_) => DetailPage(canonicalKey: _items[i].canonicalKey)),
+                            ),
+                          ),
+                        ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

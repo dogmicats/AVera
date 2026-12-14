@@ -1,0 +1,595 @@
+import { preferences } from '@kit.ArkData';
+import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { httpDelete, httpGet, httpPut, probe } from './Http';
+import { Downloader } from './Downloader';
+import { ClientConfig, ItemDetail, LibraryInfo, StreamItem, StreamList } from './Types';
+import { AppConfig } from './AppConfig';
+import { imgCacheUrl } from './ImgCache';
+import { SecureVault } from './SecureVault';
+import { safeStreams } from './Safe';
+import { DiscoveredServer, healLanUrlByServerId } from './LanDiscovery';
+
+export interface StoreUserMe {
+  user_id: number;
+  username: string;
+  display_name: string;
+  avatar_url: string;
+  role: string;
+  can_download: boolean;
+  can_use_ai: boolean;
+  ai_daily_budget_usd: number | null;
+  can_cast: boolean;
+  can_edit_meta: boolean;
+  max_concurrent_sessions: number;
+  allowed_library_ids: string[] | null;
+}
+
+const KEY_SERVER_ID: string = 'avera_server_id';
+
+const PREF_NAME: string = 'amane_pref';
+const KEY_LAN_AMANE: string = 'amane_base';
+const KEY_LAN_USER: string = 'user_base';
+const KEY_WAN: string = 'wan_base';
+const KEY_WAN_USER: string = 'wan_user_base';
+const KEY_TOKEN_LEGACY: string = 'api_token';
+const KEY_LEGACY: string = 'server_url';
+const KEY_MODE: string = 'net_mode';
+const KEY_GACHA_COUNT: string = 'gacha_count';
+const KEY_GACHA_AUTO: string = 'gacha_auto';
+
+export const DEFAULT_AMANE: string = AppConfig.DEFAULT_AMANE;
+export const DEFAULT_USER: string = AppConfig.DEFAULT_USER;
+export const DEFAULT_TOKEN: string = AppConfig.DEFAULT_TOKEN;
+export const DEFAULT_WAN_AMANE: string = AppConfig.DEFAULT_WAN;
+
+export const MODE_AUTO: string = 'auto';
+export const MODE_LAN: string = 'lan';
+export const MODE_WAN: string = 'wan';
+
+/** 10 小时内复用已签发的 HMAC 播放 URL（服务端签名有效期 12 小时）。 */
+const SIGNED_URL_TTL_MS: number = 10 * 3600 * 1000;
+
+interface SignedUrlEntry {
+  url: string;
+  at: number;
+}
+
+export function trimBase(raw: string): string {
+  let url: string = raw.trim();
+  while (url.endsWith('/')) {
+    url = url.substring(0, url.length - 1);
+  }
+  return url;
+}
+
+export function normalizeBase(raw: string, scheme: string): string {
+  let url: string = raw.trim();
+  if (url.length === 0) {
+    return '';
+  }
+  if (!url.startsWith('http://') && !url.startsWith('https://')) {
+    url = `${scheme}://${url}`;
+  }
+  return trimBase(url);
+}
+
+/**
+ * 全局状态：服务器地址、HUKS 托管凭据、短期 HMAC 签名流/图 URL、收藏集合。
+ *
+ * 安全红线：
+ * - 严禁任何 URL 拼接 `?token=`；
+ * - API Bearer Token 仅经 HUKS 硬件钥匙串 AES-256-GCM 加密落盘，绝不落明文。
+ */
+export class Store {
+  static I: Store = new Store();
+
+  lanAmane: string = DEFAULT_AMANE;
+  lanUser: string = DEFAULT_USER;
+  wanAmane: string = DEFAULT_WAN_AMANE;
+  wanUser: string = '';
+  serverId: string = '';
+  me: StoreUserMe | undefined = undefined;
+
+  amane: string = DEFAULT_AMANE;
+  user: string = DEFAULT_USER;
+  token: string = DEFAULT_TOKEN;
+  imageToken: string = '';
+  playbackSource: string = 'avera.local';
+  cacheDir: string = '';
+  libraries: LibraryInfo[] = [];
+  favIds: Set<number> = new Set<number>();
+  facetDirty: boolean = false;
+  itemRemoved: boolean = false;
+  coverDirty: boolean = false;
+  private detailCache: Map<number, ItemDetail> = new Map<number, ItemDetail>();
+  private signedPlayUrls: Map<string, SignedUrlEntry> = new Map<string, SignedUrlEntry>();
+  private vaultPromise: Promise<void> | undefined = undefined;
+  mode: string = MODE_AUTO;
+  ready: boolean = false;
+  onWan: boolean = false;
+  gachaCount: number = 10;
+  gachaAuto: boolean = false;
+
+  private store: preferences.Preferences | undefined = undefined;
+
+  configured(): boolean {
+    return this.lanUser.length > 0 || this.lanAmane.length > 0 || this.wanAmane.length > 0 || this.wanUser.length > 0;
+  }
+
+  init(context: common.UIAbilityContext): void {
+    this.cacheDir = context.cacheDir;
+    try {
+      this.store = preferences.getPreferencesSync(context, { name: PREF_NAME });
+      const legacy: string = this.store.getSync(KEY_LEGACY, DEFAULT_AMANE) as string;
+      this.lanAmane = trimBase(this.store.getSync(KEY_LAN_AMANE, legacy) as string);
+      this.lanUser = trimBase(this.store.getSync(KEY_LAN_USER, DEFAULT_USER) as string);
+      // AVera 单端口统一：若只填了一个局域网地址，另一端自动复用
+      if (this.lanUser.length === 0 && this.lanAmane.length > 0) {
+        this.lanUser = this.lanAmane;
+      } else if (this.lanAmane.length === 0 && this.lanUser.length > 0) {
+        this.lanAmane = this.lanUser;
+      }
+      this.wanAmane = trimBase(this.store.getSync(KEY_WAN, DEFAULT_WAN_AMANE) as string);
+      this.wanUser = trimBase(this.store.getSync(KEY_WAN_USER, '') as string);
+      this.serverId = (this.store.getSync(KEY_SERVER_ID, '') as string).trim();
+      const legacyTok: string = this.store.getSync(KEY_TOKEN_LEGACY, DEFAULT_TOKEN) as string;
+      if (this.token.length === 0 && legacyTok.length > 0) {
+        this.token = legacyTok;
+      }
+      this.mode = this.store.getSync(KEY_MODE, MODE_AUTO) as string;
+      const gc: number = Number(this.store.getSync(KEY_GACHA_COUNT, 10) as number);
+      this.gachaCount = gc >= 4 && gc <= 24 ? Math.trunc(gc) : 10;
+      this.gachaAuto = this.store.getSync(KEY_GACHA_AUTO, false) as boolean;
+    } catch (error) {
+      const err = error as BusinessError;
+      console.error(`[avera] read prefs: ${err.code} ${err.message}`);
+    }
+    this.useLan();
+    this.vaultPromise = this.hydrateTokenFromVault();
+  }
+
+  private async hydrateTokenFromVault(): Promise<void> {
+    const loaded: string = await SecureVault.loadToken(this.store, KEY_TOKEN_LEGACY);
+    if (loaded.length > 0 && this.token.length === 0) {
+      this.token = loaded;
+    }
+  }
+
+  /** 确保 HUKS 钥匙串中的 Token 已解密就绪（Index 启动 resolve 前调用）。 */
+  async ensureVaultReady(): Promise<void> {
+    if (this.vaultPromise !== undefined) {
+      await this.vaultPromise;
+    }
+  }
+
+  /** 异步保存全部连接配置并等待 HUKS 加密落盘完成，避免跳转首页竞态。 */
+  async saveAsync(): Promise<void> {
+    if (this.store === undefined) {
+      return;
+    }
+    try {
+      if (this.lanUser.length === 0 && this.lanAmane.length > 0) {
+        this.lanUser = this.lanAmane;
+      } else if (this.lanAmane.length === 0 && this.lanUser.length > 0) {
+        this.lanAmane = this.lanUser;
+      }
+      this.store.putSync(KEY_LAN_AMANE, this.lanAmane);
+      this.store.putSync(KEY_LAN_USER, this.lanUser);
+      this.store.putSync(KEY_WAN, this.wanAmane);
+      this.store.putSync(KEY_WAN_USER, this.wanUser);
+      this.store.putSync(KEY_SERVER_ID, this.serverId);
+      this.store.putSync(KEY_MODE, this.mode);
+      this.store.putSync(KEY_GACHA_COUNT, this.gachaCount);
+      this.store.putSync(KEY_GACHA_AUTO, this.gachaAuto);
+      await this.store.flush();
+      await SecureVault.saveToken(this.store, this.token, KEY_TOKEN_LEGACY);
+      this.signedPlayUrls.clear();
+    } catch (error) {
+      const err = error as BusinessError;
+      console.error(`[avera] saveAsync prefs: ${err.code} ${err.message}`);
+    }
+  }
+
+  save(): void {
+    if (this.store === undefined) {
+      return;
+    }
+    try {
+      if (this.lanUser.length === 0 && this.lanAmane.length > 0) {
+        this.lanUser = this.lanAmane;
+      } else if (this.lanAmane.length === 0 && this.lanUser.length > 0) {
+        this.lanAmane = this.lanUser;
+      }
+      this.store.putSync(KEY_LAN_AMANE, this.lanAmane);
+      this.store.putSync(KEY_LAN_USER, this.lanUser);
+      this.store.putSync(KEY_WAN, this.wanAmane);
+      this.store.putSync(KEY_WAN_USER, this.wanUser);
+      this.store.putSync(KEY_SERVER_ID, this.serverId);
+      this.store.putSync(KEY_MODE, this.mode);
+      this.store.putSync(KEY_GACHA_COUNT, this.gachaCount);
+      this.store.putSync(KEY_GACHA_AUTO, this.gachaAuto);
+      this.store.flush().catch((error: BusinessError) => {
+        console.error(`[avera] flush: ${error.code} ${error.message}`);
+      });
+      // Token 只存 HUKS 密文，绝不落明文
+      SecureVault.saveToken(this.store, this.token, KEY_TOKEN_LEGACY).catch((error: BusinessError) => {
+        console.error(`[avera] vault save: ${error.code} ${error.message}`);
+      });
+      this.signedPlayUrls.clear();
+    } catch (error) {
+      const err = error as BusinessError;
+      console.error(`[avera] save prefs: ${err.code} ${err.message}`);
+    }
+  }
+
+  prefString(key: string, def: string): string {
+    if (this.store === undefined) {
+      return def;
+    }
+    try {
+      const v: string = this.store.getSync(key, def) as string;
+      return v === undefined || v === null ? def : v;
+    } catch (error) {
+      const err = error as BusinessError;
+      console.error(`[avera] read pref ${key}: ${err.code} ${err.message}`);
+      return def;
+    }
+  }
+
+  prefSetString(key: string, value: string): void {
+    if (this.store === undefined) {
+      return;
+    }
+    try {
+      this.store.putSync(key, value);
+      this.store.flush().catch((error: BusinessError) => {
+        console.error(`[avera] flush pref: ${error.code} ${error.message}`);
+      });
+    } catch (error) {
+      const err = error as BusinessError;
+      console.error(`[avera] save pref ${key}: ${err.code} ${err.message}`);
+    }
+  }
+
+  useLan(): void {
+    const u: string = this.lanUser.length > 0 ? this.lanUser : this.lanAmane;
+    this.amane = this.lanAmane.length > 0 ? this.lanAmane : u;
+    this.user = u;
+    this.onWan = false;
+  }
+
+  async preferLanForPlay(): Promise<boolean> {
+    const lan: string = this.lanUser.length > 0 ? this.lanUser : this.lanAmane;
+    if (!this.onWan || lan.length === 0) {
+      return false;
+    }
+    const ok: boolean = await probe(`${lan}/api/v1/health`, 1200)
+      || await probe(`${lan}/api/user/ping`, 1200);
+    if (ok) {
+      this.useLan();
+      this.signedPlayUrls.clear();
+      return true;
+    }
+    return false;
+  }
+
+  useWan(): void {
+    this.amane = this.wanAmane;
+    this.user = this.wanUser.length > 0 ? this.wanUser : this.wanAmane;
+    this.onWan = true;
+  }
+
+  isAdmin(): boolean {
+    if (this.me === undefined) {
+      return true; // 兼容无 /api/v1/auth/me 的旧服务
+    }
+    return this.me.role === 'admin';
+  }
+
+  canDownload(): boolean {
+    return this.me === undefined ? true : (this.isAdmin() || this.me.can_download);
+  }
+
+  canUseAi(): boolean {
+    return this.me === undefined ? true : (this.isAdmin() || this.me.can_use_ai);
+  }
+
+  canCast(): boolean {
+    return this.me === undefined ? true : (this.isAdmin() || this.me.can_cast);
+  }
+
+  canEditMeta(): boolean {
+    return this.me === undefined ? true : (this.isAdmin() || this.me.can_edit_meta);
+  }
+
+  applyMe(me: StoreUserMe | undefined): void {
+    this.me = me;
+    const isAdm: boolean = this.isAdmin();
+    AppStorage.setOrCreate('averaUserRole', me !== undefined ? me.role : 'admin');
+    AppStorage.setOrCreate('averaUserName', me !== undefined ? me.username : '');
+    AppStorage.setOrCreate('averaDisplayName', me !== undefined ? (me.display_name || me.username) : '');
+    AppStorage.setOrCreate('averaAvatarUrl', me !== undefined ? me.avatar_url : '');
+    AppStorage.setOrCreate('averaIsAdmin', isAdm);
+    AppStorage.setOrCreate('averaCanDownload', this.canDownload());
+    AppStorage.setOrCreate('averaCanUseAi', this.canUseAi());
+    AppStorage.setOrCreate('averaCanCast', this.canCast());
+    AppStorage.setOrCreate('averaCanEditMeta', this.canEditMeta());
+  }
+
+  async clearAuthForSwitch(): Promise<void> {
+    this.token = '';
+    this.ready = false;
+    this.me = undefined;
+    this.libraries = [];
+    this.favIds.clear();
+    this.detailCache.clear();
+    this.signedPlayUrls.clear();
+    this.applyMe(undefined);
+    await this.saveAsync();
+  }
+
+  async resolve(): Promise<string> {
+    await this.ensureVaultReady();
+    if (this.mode === MODE_LAN) {
+      this.useLan();
+      return this.user;
+    }
+    if (this.mode === MODE_WAN) {
+      this.useWan();
+      return this.user;
+    }
+    const lanTarget: string = this.lanUser.length > 0 ? this.lanUser : this.lanAmane;
+    let lanOk: boolean = lanTarget.length > 0 && (
+      await probe(`${lanTarget}/api/v1/health`, 2500)
+      || await probe(`${lanTarget}/api/user/ping`, 2000)
+    );
+    // 换 IP 无感自愈：按永久 server_id 在局域网内重找，仅更新 LAN 地址，绝不覆盖外网地址
+    if (!lanOk && this.serverId.length > 0) {
+      try {
+        const healed: DiscoveredServer | undefined = await healLanUrlByServerId(this.serverId, lanTarget);
+        if (healed !== undefined && healed.url.length > 0) {
+          this.lanAmane = trimBase(healed.url);
+          this.lanUser = trimBase(healed.url);
+          this.save();
+          lanOk = true;
+          console.info(`[avera] LAN IP self-healed to ${this.lanAmane} (server_id=${this.serverId})`);
+        }
+      } catch (_ignored) {
+        // ignore healing failure and fall back to WAN
+      }
+    }
+    if (lanOk || this.wanAmane.length === 0) {
+      this.useLan();
+    } else {
+      this.useWan();
+    }
+    return this.user;
+  }
+
+  async loadConfig(): Promise<void> {
+    await this.ensureVaultReady();
+    // 1. 拉取服务端能力清单（预告片开关 / 管家 / 订阅池 / 插件发现）
+    try {
+      const capText: string = await httpGet(`${this.user}/api/v1/capabilities`, this.token);
+      const capObj = JSON.parse(capText) as Record<string, Object>;
+      if (capObj !== undefined && capObj !== null) {
+        AppConfig.applyCapabilities(capObj);
+      }
+    } catch (_ignored) {
+      // 兼容旧服务端无 /api/v1/capabilities
+    }
+    // 2. 拉取当前登录用户与 RBAC 能力边界（Emby 级多用户）
+    if (this.token.length > 0) {
+      try {
+        const meText: string = await httpGet(`${this.user}/api/v1/auth/me`, this.token);
+        const r = JSON.parse(meText) as Record<string, Object>;
+        if (r !== undefined && r !== null && typeof r['username'] === 'string') {
+          const allowedRaw = r['allowed_library_ids'];
+          const allowed: string[] | null = Array.isArray(allowedRaw) ? (allowedRaw as string[]) : null;
+          const budgetRaw = r['ai_daily_budget_usd'];
+          const budget: number | null = typeof budgetRaw === 'number' && isFinite(budgetRaw) ? budgetRaw : null;
+          this.applyMe({
+            user_id: typeof r['user_id'] === 'number' ? (r['user_id'] as number) : Number(r['id'] ?? 0),
+            username: r['username'] as string,
+            display_name: (typeof r['display_name'] === 'string' && (r['display_name'] as string).length > 0)
+              ? (r['display_name'] as string) : (r['username'] as string),
+            avatar_url: typeof r['avatar_url'] === 'string' ? (r['avatar_url'] as string) : '',
+            role: typeof r['role'] === 'string' ? (r['role'] as string) : 'viewer',
+            can_download: r['can_download'] === undefined ? true : Boolean(r['can_download']),
+            can_use_ai: r['can_use_ai'] === undefined ? true : Boolean(r['can_use_ai']),
+            ai_daily_budget_usd: budget,
+            can_cast: r['can_cast'] === undefined ? true : Boolean(r['can_cast']),
+            can_edit_meta: Boolean(r['can_edit_meta']),
+            max_concurrent_sessions: typeof r['max_concurrent_sessions'] === 'number' ? (r['max_concurrent_sessions'] as number) : 0,
+            allowed_library_ids: allowed
+          });
+        }
+      } catch (_ignored) {
+        // 兼容旧服务端无 /api/v1/auth/me
+      }
+    }
+    // 3. 拉取兼容配置（playback_source / libraries）
+    const text: string = await httpGet(`${this.user}/api/user/config`, this.token);
+    const cfg: ClientConfig = JSON.parse(text) as ClientConfig;
+    this.imageToken = cfg.image_token === undefined || cfg.image_token === null ? '' : cfg.image_token;
+    this.playbackSource = cfg.playback_source !== undefined && cfg.playback_source.length > 0
+      ? cfg.playback_source : 'avera.local';
+    this.libraries = Array.isArray(cfg.libraries) ? cfg.libraries : [];
+    this.ready = true;
+  }
+
+  async loadFavIds(): Promise<void> {
+    const text: string = await httpGet(`${this.user}/api/user/favorites/ids`, this.token);
+    const obj: Record<string, number[]> = JSON.parse(text) as Record<string, number[]>;
+    const ids: Set<number> = new Set<number>();
+    const list: number[] = obj.ids;
+    if (Array.isArray(list)) {
+      for (let i = 0; i < list.length; i++) {
+        ids.add(list[i]);
+      }
+    }
+    this.favIds = ids;
+  }
+
+  cacheDetail(detail: ItemDetail): void {
+    if (detail.id > 0) {
+      this.detailCache.set(detail.id, detail);
+    }
+  }
+
+  takeDetail(id: number): ItemDetail | undefined {
+    const hit: ItemDetail | undefined = this.detailCache.get(id);
+    if (hit !== undefined) {
+      this.detailCache.delete(id);
+    }
+    return hit;
+  }
+
+  isFav(id: number): boolean {
+    return this.favIds.has(id);
+  }
+
+  async toggleFav(id: number): Promise<boolean> {
+    const on: boolean = this.favIds.has(id);
+    if (on) {
+      await httpDelete(`${this.user}/api/user/favorites/${id}`, this.token);
+      this.favIds.delete(id);
+      return false;
+    }
+    await httpPut(`${this.user}/api/user/favorites/${id}`, this.token, '{}');
+    this.favIds.add(id);
+    return true;
+  }
+
+  /** 将服务端返回的短期 HMAC 签名流地址写入内存缓存。 */
+  cacheSignedStreams(metadataId: number, streams: StreamItem[]): void {
+    const now: number = Date.now();
+    for (let i = 0; i < streams.length; i++) {
+      const s: StreamItem = streams[i];
+      if (s.url !== undefined && s.url.length > 0) {
+        const full: string = s.url.startsWith('http://') || s.url.startsWith('https://')
+          ? s.url : `${this.user}${s.url}`;
+        this.signedPlayUrls.set(`${metadataId}:${s.key}`, { url: full, at: now });
+        if (i === 0) {
+          this.signedPlayUrls.set(`${metadataId}:`, { url: full, at: now });
+        }
+      }
+    }
+  }
+
+  /**
+   * 同步读取缓存中的短期 HMAC 签名流地址（绝不拼 `?token=`）。
+   * 未命中缓存时调用方应优先使用 `await ensurePlaySource(id, key)` 获取最新签名。
+   */
+  playUrl(metadataId: number, fileKey: string = ''): string {
+    const cacheKey: string = `${metadataId}:${fileKey}`;
+    const hit: SignedUrlEntry | undefined = this.signedPlayUrls.get(cacheKey);
+    if (hit !== undefined && Date.now() - hit.at < SIGNED_URL_TTL_MS) {
+      return hit.url;
+    }
+    const defHit: SignedUrlEntry | undefined = this.signedPlayUrls.get(`${metadataId}:`);
+    if (fileKey.length === 0 && defHit !== undefined && Date.now() - defHit.at < SIGNED_URL_TTL_MS) {
+      return defHit.url;
+    }
+    const base: string = `${this.user}/api/user/play/${this.playbackSource}/${metadataId}`;
+    return fileKey.length > 0 ? `${base}?key=${encodeURIComponent(fileKey)}` : base;
+  }
+
+  /**
+   * 异步获取短期 HMAC 签名播放地址（`/api/v1/media/play/{sid}?mode=direct&exp=&sig=`），零 `?token=`。
+   */
+  async resolveSignedPlayUrl(metadataId: number, fileKey: string = ''): Promise<string> {
+    const cacheKey: string = `${metadataId}:${fileKey}`;
+    const hit: SignedUrlEntry | undefined = this.signedPlayUrls.get(cacheKey);
+    if (hit !== undefined && Date.now() - hit.at < SIGNED_URL_TTL_MS) {
+      return hit.url;
+    }
+    try {
+      const text: string = await httpGet(
+        `${this.user}/api/user/streams/${encodeURIComponent(this.playbackSource)}/${metadataId}`,
+        this.token
+      );
+      const parsed = JSON.parse(text) as StreamList;
+      const items: StreamItem[] = safeStreams(parsed);
+      this.cacheSignedStreams(metadataId, items);
+      const exact: SignedUrlEntry | undefined = this.signedPlayUrls.get(cacheKey);
+      if (exact !== undefined) {
+        return exact.url;
+      }
+      const first: SignedUrlEntry | undefined = this.signedPlayUrls.get(`${metadataId}:`);
+      if (first !== undefined) {
+        return first.url;
+      }
+    } catch (error) {
+      const e = error as BusinessError;
+      console.info(`[avera] resolveSignedPlayUrl(${metadataId}): ${e.code} ${e.message}`);
+    }
+    return this.playUrl(metadataId, fileKey);
+  }
+
+  /** 同步播放源：优先本地离线缓存，其次已缓存的 HMAC 签名流。 */
+  playSource(metadataId: number, fileKey: string = ''): string {
+    if (fileKey.length > 0) {
+      const local: string = Downloader.localPathOf(metadataId, fileKey);
+      if (local.length > 0) {
+        Downloader.markOpened(metadataId, fileKey);
+        return `file://${local}`;
+      }
+    }
+    return this.playUrl(metadataId, fileKey);
+  }
+
+  /** 异步播放源：优先本地离线缓存，否则确保拿到有效 12h HMAC 签名直链再交由 mpv 起播。 */
+  async ensurePlaySource(metadataId: number, fileKey: string = ''): Promise<string> {
+    if (fileKey.length > 0) {
+      const local: string = Downloader.localPathOf(metadataId, fileKey);
+      if (local.length > 0) {
+        Downloader.markOpened(metadataId, fileKey);
+        return `file://${local}`;
+      }
+    }
+    return this.resolveSignedPlayUrl(metadataId, fileKey);
+  }
+
+  localSubtitle(id: string): string {
+    if (id.length === 0) {
+      return '';
+    }
+    const raw: string = this.prefString('offline_subs', '');
+    if (raw.length === 0) {
+      return '';
+    }
+    try {
+      const map = JSON.parse(raw) as Record<string, string>;
+      const p = map[id];
+      if (p === undefined || p === null || p.length === 0) {
+        return '';
+      }
+      return `file://${p}`;
+    } catch (err) {
+      return '';
+    }
+  }
+
+  /**
+   * 图片 URL 归一：AVera 服务端全量经 `public_image_url()` 下发分桶 HMAC 签名 URL（`?exp=&sig=`），
+   * 客户端直接拼接站点前缀，**严禁再追加 `?token=`**。
+   */
+  imgPlain(raw: string): string {
+    if (raw.length === 0) {
+      return '';
+    }
+    if (raw.startsWith('http://') || raw.startsWith('https://') || raw.startsWith('file://')) {
+      return raw;
+    }
+    if (raw.startsWith('/')) {
+      return `${this.user}${raw}`;
+    }
+    return raw;
+  }
+
+  img(raw: string): string {
+    return imgCacheUrl(this.imgPlain(raw));
+  }
+}
