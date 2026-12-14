@@ -197,7 +197,10 @@ void main() {
         );
         expect(find.text('晨风'), findsOneWidget);
         expect(find.textContaining('命中'), findsOneWidget);
+        expect(find.textContaining('忽然下雨'), findsNothing);
         await press(find.text('完整记录'));
+        expect(find.textContaining('命中'), findsNothing);
+        expect(find.textContaining('忽然下雨'), findsOneWidget);
         expect(find.text('再听一遍'), findsOneWidget);
         expect(find.text('回到这一幕'), findsOneWidget);
         expect(find.text('原文件离线'), findsOneWidget);

@@ -694,7 +694,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
   String _firstMomentPreview(_WorkMem w) {
     if (w.moments.isEmpty) return '';
     final m = w.moments.first, kind = m.kind == 'pick' ? '截帧' : '批注';
-    final tail = m.body.isNotEmpty ? m.body : m.label;
+    final tail = w.match.isEmpty && m.body.isNotEmpty ? m.body : m.label;
     return tail.isNotEmpty
         ? '$kind ${_formatMs(m.ms)} · $tail'
         : '$kind ${_formatMs(m.ms)}';
@@ -1172,7 +1172,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
               ],
             ),
           ),
-          if (w.match.isNotEmpty) ...[
+          if (!expanded && w.match.isNotEmpty) ...[
             const SizedBox(height: 7),
             Text(
               '命中：${w.match}',
@@ -1181,7 +1181,7 @@ class _MyMemoriesPageState extends State<MyMemoriesPage>
               style: TextStyle(fontSize: 12, color: pal.ink, height: 1.4),
             ),
           ],
-          if (!expanded && w.comments.isNotEmpty) ...[
+          if (!expanded && w.match.isEmpty && w.comments.isNotEmpty) ...[
             const SizedBox(height: 6),
             Text(
               w.comments.first.body,

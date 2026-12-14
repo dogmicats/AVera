@@ -285,12 +285,12 @@ struct ArrivalsPage {
   private subtitleText(): string { return this.period === 'unread' ? '打开动态不会自动标为已读' : '今天收到的动态，包括已读'; }
 
   @Builder
-  TabPill(label: string, key: string, count: number) {
+  TabPill(label: string, key: string) {
     Row({ space: 6 }) {
       Text(label).fontSize(13).fontWeight(this.period === key ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.period === key ? Theme.ACCENT_INK : Theme.TEXT_DIM)
       if (this.countsReady) {
-        Text(`${count}`).fontSize(11).fontColor(this.period === key ? Theme.ACCENT_INK : Theme.TEXT_FAINT)
+        Text(`${key === 'unread' ? this.unreadCount : this.todayCount}`).fontSize(11).fontColor(this.period === key ? Theme.ACCENT_INK : Theme.TEXT_FAINT)
           .padding({ left: 6, right: 6, top: 1, bottom: 1 }).backgroundColor(Theme.alphaOf(Theme.BG, 0.45)).borderRadius(Theme.R_PILL)
       }
     }.padding({ left: 14, right: 14, top: 7, bottom: 7 })
@@ -393,8 +393,8 @@ struct ArrivalsPage {
       }.width('100%').padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD, top: this.topInset + 8, bottom: 8 })
 
       Row({ space: 8 }) {
-        this.TabPill('离开期间', 'unread', this.unreadCount)
-        this.TabPill('今天', 'today', this.todayCount)
+        this.TabPill('离开期间', 'unread')
+        this.TabPill('今天', 'today')
         Blank()
         Text(this.loading ? '刷新中…' : '刷新').fontSize(12).fontColor(Theme.TEXT_DIM)
           .padding({ left: 10, right: 10, top: 6, bottom: 6 }).backgroundColor(Theme.CARD)

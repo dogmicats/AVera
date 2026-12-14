@@ -235,3 +235,9 @@
 - 05 · 同名文件识别　安卓实装只读到同名文件和接近的体积，沿用服务已有片库可读名称和时长区分，不暴露底层路径。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/core/models.dart`。
 
 - 05 · 个人记录找回　把作品、收藏、清单、笔记和喜欢的时点串回原版，普通观看记录保留。跨版、权限、晚到和空结果不误播，私密检索不进入地址栏。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/pages/MyMemoriesPage.ets`、`apps/mobile/lib/pages/my_memories_page.dart`、`apps/harmony/entry/src/main/ets/pages/MyContentPage.ets`、`apps/mobile/lib/pages/profile_page.dart`、`apps/harmony/entry/src/main/resources/base/profile/main_pages.json`、`server/domains/personal_memory.py`、`tests/test_personal_memory.py`、`apps/mobile/test/my_memories_test.dart`。
+
+- 05 · 鸿蒙角标与回看还原　同一条到达提醒，服务与内容 1 条未读、3 条今日动态，鸿蒙页签却常为 0。核实首次加载、切页、显式标记、保存版本与折返后更新。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/pages/ArrivalsPage.ets`、`apps/harmony/entry/src/main/ets/pages/MyMemoriesPage.ets`。
+
+- 05 · 观影记录搜索去重　两端同一条批注在命中和摘要中重复。对齐 Web 折叠时仅展示命中的一句，展开后看全文。鸿蒙点搜索时释放输入焦点。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/pages/my_memories_page.dart`、`apps/mobile/test/my_memories_test.dart`。
+
+- 05 · 带盘迁移后的本地封面与坏图补位　本机从 s05c 资料副本迁至 s05e 时，三张自动截帧实际已随资料复制，引用仍指向旧目录，导致新服务拒绝，首页与列表六处破图。按归属只使用当前资料目录，不放宽读取边界，不覆盖手改，不触碰相邻旧副本。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/pages/HomePage.tsx`、`apps/web/src/components/media/PosterCard.tsx`、`apps/web/src/components/media/CardArtwork.tsx`、`server/media/managed_paths.py`、`server/db/connection.py`、`server/context.py`、`tests/test_managed_paths.py`、`tests/test_api_smoke.py`。

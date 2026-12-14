@@ -294,6 +294,7 @@ struct MyMemoriesPage {
     this.loadList('', 0);
   }
   private submitSearch(): void {
+    this.getUIContext().getFocusController().clearFocus();
     if (!this.hasSession()) { return; }
     const q: string = this.inputText.trim();
     this.clearExpand();
@@ -302,6 +303,7 @@ struct MyMemoriesPage {
     this.loadList(q, 0);
   }
   private clearSearch(): void {
+    this.getUIContext().getFocusController().clearFocus();
     this.inputText = '';
     if (this.activeQuery.length > 0 || this.pageOffset > 0) {
       this.clearExpand();
@@ -355,6 +357,7 @@ struct MyMemoriesPage {
     }
   }
   private toggleExpand(itemId: number): void {
+    this.getUIContext().getFocusController().clearFocus();
     if (this.expandedItemId === itemId) { this.clearExpand(); return; }
     this.playSeq++; this.playingKey = ''; this.playNotice = '';
     this.expandedItemId = itemId; this.expandedReady = false;
@@ -425,6 +428,7 @@ struct MyMemoriesPage {
     }
   }
   private openDetail(itemId: number): void {
+    this.getUIContext().getFocusController().clearFocus();
     if (itemId <= 0) { return; }
     this.playSeq++;
     const params: MemoryDetailRouteParams = { id: itemId };
@@ -446,7 +450,7 @@ struct MyMemoriesPage {
     if (w.moments.length === 0) { return ''; }
     const m: MemoryMoment = w.moments[0];
     const kind: string = m.kind === 'pick' ? '截帧' : '批注';
-    const tail: string = m.body.length > 0 ? m.body : m.label;
+    const tail: string = w.match.length === 0 && m.body.length > 0 ? m.body : m.label;
     return tail.length > 0 ? `${kind} ${formatMs(m.ms)} · ${tail}` : `${kind} ${formatMs(m.ms)}`;
   }
 
@@ -586,11 +590,11 @@ struct MyMemoriesPage {
         Text('›').fontSize(18).fontColor(Theme.TEXT_FAINT).padding({ left: 4 })
       }.width('100%').alignItems(VerticalAlign.Top).onClick(() => { this.openDetail(w.item_id); })
 
-      if (w.match.length > 0) {
+      if (this.expandedItemId !== w.item_id && w.match.length > 0) {
         Text(`命中：${w.match}`).fontSize(12).fontColor(Theme.ACCENT_INK).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).lineHeight(17)
       }
       if (this.expandedItemId !== w.item_id) {
-        if (w.comments.length > 0) {
+        if (w.match.length === 0 && w.comments.length > 0) {
           Text(w.comments[0].body).fontSize(12).fontColor(Theme.TEXT_DIM).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).lineHeight(17)
         }
         if (this.firstMomentPreview(w).length > 0) {
