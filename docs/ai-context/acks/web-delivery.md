@@ -165,3 +165,13 @@
 - 05 · 部署环境与选盘　用服务端安装方式告知客户端本机盘符还是容器路径，Windows 只列可选盘符不自动读取内容，Docker 维持已授权挂载浏览，保护已配置路径与只读默认。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `deploy/windows/launcher.py`、`deploy/Dockerfile`、`server/api/v1/router.py`、`server/config.py`、`server/providers/install_paths.py`、`tests/test_install_paths.py`。
 
 - 05 · 短剧榜单格式　沿用既有 RSS 解析，短剧输入单独读取来源自带榜位与季集字段，排除图片附件，不改变创作者线索。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/ingest/sniffer.py`。
+
+- 05 · 鸿蒙首页视觉　同步已实测网页反馈。保留横滑、原按钮、色彩与现有选择范围，海报和资料独立，右侧或上方清晰预览，只有正在看的主卡上报。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/common/Types.ets`、`apps/harmony/entry/src/main/ets/common/Safe.ets`、`apps/harmony/entry/src/main/ets/view/HeroBanner.ets`、`apps/harmony/entry/src/main/ets/pages/HomeTab.ets`。
+
+- 05 · 鸿蒙前后台和账号切换　整合 Neon 回执后核对焦点和能力响应的并发隔离，在已登记源文件修正，按实际 ArkTS 适配器做回归。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/tests/experience_focus.test.cjs`、`apps/harmony/entry/src/main/ets/common/ExperienceFocus.ets`。
+
+- 05 · Flutter 首页预览　沿已整合的鸿蒙 HeroBanner、HomeTab 对齐，保持焦点、续看与手势。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/pages/home_page.dart`、`apps/mobile/lib/core/models.dart`。
+
+### 04R 留存 · 2026-12-15 00:55:00 · 首页观赏、短剧发现和个人标签
+
+对应 a54efa9。Neon 负责 Web 隔离补丁并给出有条件的本机留存意见，提出纯净版、慢图与离屏、故障保留、同浏览器部署区分以及归档重导缺口。Codex 后端与整合，按上述意见补测。带本机五处弹幕草稿的包仅供本机留存，主线未暂存它们。净版和随包页分别实测六条入口，含双来源、断图、超时、暂停和有续播窄屏。没有把前端模拟或假脸当成识别验证。保留缺口为真实外站与真人样本、移动端同步，继续 05。Windows SHA-256 29c99b160383c1a9a492d90aff89a54c380a6ccddc7fb7fea2a8dffc78efb1d3。NAS SHA-256 6a631e661cde39d6de483d6ff773e910f756745da01638e90421e61e0f30b8bb。离线归档恢复后再跑，独立数据，未替换原服务。
