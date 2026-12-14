@@ -3,7 +3,16 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-14 00:49
+## [0.3.5-m3.5.1] - 2026-12-14 10:15
+
+> 影响前序版本：修复本地影片因同番号网盘备份目录短暂断开（`Errno 107 / ENOTCONN`）而被连带判定「处理失败」的 Bug：`IngestPipeline._run_stage3` 后台字幕扫描严格固定 `include_cloud=False` 不触碰网盘目录，`SubtitlePlotService.discover_subtitles` 将 `vp.parent.is_dir()` 纳入 `try/except OSError` 并补充路径级网盘判定，同时将底层 FUSE 断连错误翻译为可行动中文提示。
+
+### Fixed (修复本地影片入库被网盘 FUSE 短暂断连 `Errno 107` 牵连报错)
+- **字幕发现与入库容错 (`server/ai/subtitles.py`, `server/ingest/pipeline.py`, `tests/test_wave123_backend.py`)**:
+  - `discover_subtitles()` 同时按 `library_key` 与 `is_path_on_cloud_mount()` 隔离网盘源，并将 `vp.parent.is_dir()` 收入 `try/except OSError`；
+  - `_run_stage3()` 不再对本地多源影片传入 `include_cloud=True`；新增 `_humanize_error()` 把 `ENOTCONN/ESTALE/EIO/EACCES` 转为清晰中文提示。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-14 00:49)
 
 > 影响前序版本：**紧急修复并发 FFmpeg 风暴导致 NAS 满载卡死的严重问题**：新增全服 FFmpeg 并发与线程总闸（`server/media/ffmpeg_guard.py`）——全服重编码（动态封面/动态肖像/GIF/预览雪碧图）严格限并发为 1（`-threads 2` + `nice +10`）、轻量截帧（章节帧/剧照探测/字幕提取/vHash）限并发为 2（`-threads 1` + `nice +10` + 0.35s 繁忙快速降级回剧照/海报），OpenCV 线程上限锁为 1，后台预热启动延后至 60s、每轮限 6 封面 + 3 肖像且间隔 3s 冷却。
 

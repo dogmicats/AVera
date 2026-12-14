@@ -43,7 +43,7 @@ from server.config import ProxyRouter
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.domains.query_builder import visible_categories
 from server.media.classifier import catalog_content_type, content_type_filter
-from server.media.cloud_guard import get_cloud_mount_scope
+from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 
 NATIVE_CN_TYPES = {"cn_selfie", "cn_studio", "cn", "clip", "comic_3d"}
 STORY_FALLBACK_WARNING = "AI 小说改写未能生成有效文本，当前仅展示章节概要。若使用 Gemini 等严格内容过滤模型，建议为「视觉小说」单独路由至 DeepSeek。"
@@ -951,7 +951,7 @@ class SubtitlePlotService:
         """Non-recursive 3-tier discovery: (1) local sidecar (os.scandir, skips cloud mounts unless manual), (2) AVera cached."""
         found: list[dict[str, Any]] = []
         seen: set[str] = set()
-        cloud_keys, _cloud_roots = get_cloud_mount_scope(self.db)
+        cloud_keys, cloud_roots = get_cloud_mount_scope(self.db)
 
         with self.db.catalog_db() as cconn:
             row = cconn.execute("SELECT id FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()
@@ -966,17 +966,19 @@ class SubtitlePlotService:
 
         hardsub = any("中字" in json.loads(s["version_tags_json"] or "[]") for s in srcs)
 
-        # Tier 1: Local sidecar via non-recursive os.scandir (skips .strm AND cloud mounts by default to prevent QPS spikes!)
+        # Tier 1: Local sidecar via non-recursive os.scandir (skips .strm AND cloud mounts by default to prevent QPS spikes & FUSE ENOTCONN!)
         for s in srcs:
             if not s["is_online"] or s["is_strm"] or not s["file_path"]:
                 continue
-            if not include_cloud and str(s["library_key"] or "") in cloud_keys:
-                continue
             vp = Path(s["file_path"])
-            if not vp.parent.is_dir():
+            if not include_cloud and (
+                str(s["library_key"] or "") in cloud_keys or is_path_on_cloud_mount(vp, cloud_roots)
+            ):
                 continue
             stem_low = vp.stem.lower()
             try:
+                if not vp.parent.is_dir():
+                    continue
                 with os.scandir(vp.parent) as it:
                     for entry in it:
                         if not entry.is_file():

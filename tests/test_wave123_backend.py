@@ -2892,6 +2892,54 @@ def test_ffmpeg_global_concurrency_and_thread_guard(monkeypatch):
     assert observed_cmds and observed_cmds[0][1:3] == ["-threads", str(ffmpeg_guard._HEAVY_THREADS)]
 
 
+def test_subtitle_discovery_and_ingest_survive_fuse_enotconn(client, tmp_path, monkeypatch):
+    import errno
+    from pathlib import Path
+
+    ctx = client.app.state.ctx
+    loc_dir = tmp_path / "local_cracked" / "ABF-338"
+    loc_dir.mkdir(parents=True)
+    loc_vid = loc_dir / "ABF-338-cracked.mp4"
+    loc_vid.write_bytes(b"0" * 1024)
+    cloud_vid = tmp_path / "cloud_fuse" / "ABF-338" / "ABF-338.mp4"
+
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, read_only, config_json, created_at, updated_at) "
+            "VALUES('lib-local', '本地破解', 'local', ?, 0, '{\"is_cloud_mount\":false}', '2026-12-14', '2026-12-14'),"
+            "('lib-cloud', '网盘破解', 'local', ?, 1, '{\"is_cloud_mount\":true}', '2026-12-14', '2026-12-14')",
+            (str(tmp_path / "local_cracked"), str(tmp_path / "cloud_fuse")),
+        )
+        iid = int(cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('ABF-338', 'ABF-338', 'Test Local+Cloud', 'jav', '2026-12-14', '2026-12-14')"
+        ).lastrowid)
+        cconn.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, file_size, is_online, is_strm, created_at, updated_at) "
+            "VALUES(?, 'lib-local', 'local', ?, 1024, 1, 0, '2026-12-14', '2026-12-14'),"
+            "(?, 'lib-cloud', 'local', ?, 2048, 1, 0, '2026-12-14', '2026-12-14')",
+            (iid, str(loc_vid), iid, str(cloud_vid)),
+        )
+
+    orig_is_dir = Path.is_dir
+
+    def _boom_on_cloud(self):
+        if "cloud_fuse" in str(self):
+            raise OSError(errno.ENOTCONN if hasattr(errno, "ENOTCONN") else 107, "Transport endpoint is not connected", str(self))
+        return orig_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", _boom_on_cloud)
+
+    # Both include_cloud=False and include_cloud=True MUST survive ENOTCONN cleanly!
+    assert ctx.subtitles.discover_subtitles("ABF-338", include_cloud=False) == []
+    assert ctx.subtitles.discover_subtitles("ABF-338", include_cloud=True) == []
+
+    # Humanized error helper translates Errno 107 into plain actionable Chinese
+    msg = ctx.ingest_pipeline._humanize_error(OSError(107, "Transport endpoint is not connected", "/media2/破解/ABF-338"))
+    assert "网盘挂载连接暂时断开" in msg and "Errno 107" not in msg
+
+
+
 
 
 

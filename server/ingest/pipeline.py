@@ -525,11 +525,31 @@ class AutoIngestPipeline:
                     pass
             return {"ok": True, "canonical_key": canonical_key, "stage": stage, "state": final_state, "results": results}
         except Exception as exc:
-            last_error = str(exc)[:300]
+            last_error = self._humanize_error(exc)
             self._save_job_progress(canonical_key, stage, "failed", results, last_error=last_error)
             return {"ok": False, "canonical_key": canonical_key, "stage": stage, "state": "failed", "error": last_error}
         finally:
             self._active_ck = ""
+
+    @staticmethod
+    def _humanize_error(exc: Exception) -> str:
+        """Convert raw OS / FUSE errors into plain actionable Chinese messages (AGENTS.md §4.4)."""
+        import errno as _errno
+
+        if isinstance(exc, OSError):
+            eno = getattr(exc, "errno", None)
+            if eno in (_errno.ENOTCONN, getattr(_errno, "ESTALE", 116), 107, 116):
+                return "网盘挂载连接暂时断开，请检查网盘挂载服务是否正常后点击「重刮」重试"
+            if eno in (_errno.EIO, 5):
+                return "磁盘或网盘读取出错，请检查存储连接后点击「重刮」重试"
+            if eno in (_errno.EACCES, _errno.EPERM, 13, 1):
+                return "目录缺少读取权限，请检查挂载权限后重试"
+            if eno in (_errno.ENOENT, 2):
+                return "源文件或目录已不存在，请刷新扫描后重试"
+        raw = str(exc).strip()
+        if "Transport endpoint is not connected" in raw or "Errno 107" in raw:
+            return "网盘挂载连接暂时断开，请检查网盘挂载服务是否正常后点击「重刮」重试"
+        return raw[:300]
 
     def _save_job_progress(
         self,
@@ -876,8 +896,8 @@ class AutoIngestPipeline:
             return {"skipped": True, "reason": "non_standard"}
         is_cloud, is_strm = self._item_cloud_flags(ck, lkey)
 
-        # Already has local or cached subtitle?
-        disc = self.subtitles.discover_subtitles(ck, include_cloud=not (is_cloud or is_strm))
+        # Already has local or cached subtitle? (NEVER scan cloud FUSE mounts during background Stage 3!)
+        disc = self.subtitles.discover_subtitles(ck, include_cloud=False)
         cached = self.subtitles.list_item_subtitles(ck, user_id=user_id).get("cached") or []
         if disc or cached:
             return {"skipped": True, "reason": "subtitle_already_present", "count": len(disc) + len(cached)}
