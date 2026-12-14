@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useNavigationType, useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query';
-import { useWindowVirtualizer } from '@tanstack/react-virtual';
+import { useWindowVirtualizer, type VirtualItem } from '@tanstack/react-virtual';
 import {
   fetchV1Libraries as fetchV1LibrariesForDiscovery,
   type AveraLibrary as AveraLibraryDiscovery,
@@ -121,6 +121,18 @@ function useGridCols(layout: LayoutMode, densityPref: number): number {
   if (w >= 640) return Math.max(2, 3 + Math.min(0, delta));
   return 2;
 }
+
+// Keep only layout geometry for the most recent visit. A POP must not
+// re-estimate the already measured rows above the chosen poster.
+let lastGrid: {
+  key: string;
+  width: number;
+  cols: number;
+  layout: LayoutMode;
+  margin: number;
+  y: number;
+  rows: VirtualItem[];
+} | null = null;
 
 export const LibraryPage: React.FC = () => {
   const navigate = useNavigate();
@@ -961,12 +973,30 @@ export const LibraryPage: React.FC = () => {
   const rowCount = creatorKind || layout === 'masonry' ? 0 : Math.ceil(items.length / Math.max(1, cols));
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const nav = useNavigationType();
+  const [resumeGrid] = useState(() => (
+    nav === 'POP' && lastGrid?.key === location.key && lastGrid.cols === cols
+    && lastGrid.layout === layout && lastGrid.width === window.innerWidth ? lastGrid : null
+  ));
   const rowVirtualizer = useWindowVirtualizer({
     count: rowCount,
     estimateSize: () => (layout === 'list' ? 84 : layout === 'justified' ? 245 : 330),
     overscan: 4,
-    scrollMargin: listContainerRef.current?.offsetTop ?? 0,
+    scrollMargin: listContainerRef.current?.offsetTop ?? resumeGrid?.margin ?? 0,
+    ...(resumeGrid ? { initialMeasurementsCache: resumeGrid.rows, initialOffset: resumeGrid.y } : {}),
   });
+  React.useLayoutEffect(() => () => {
+    if (rowVirtualizer.options.count && (rowVirtualizer.scrollOffset ?? 0) > 0) {
+      lastGrid = {
+        key: location.key, width: window.innerWidth, cols, layout,
+        margin: rowVirtualizer.options.scrollMargin,
+        y: rowVirtualizer.scrollOffset ?? 0,
+        rows: rowVirtualizer.takeSnapshot(),
+      };
+    } else {
+      lastGrid = null;
+    }
+  }, [rowVirtualizer, location.key, cols, layout]);
 
   useEffect(() => {
     if (isFetchingNextPage || countBeforeAutoFetchRef.current === null) return;

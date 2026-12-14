@@ -110,6 +110,14 @@ class Edition:
                 and (self.subtitled or not target.subtitled))
 
 
+def measured_resolution(width, height, fallback: int) -> int:
+    width, height = int(width or 0), int(height or 0)
+    if min(width, height) <= 0:
+        return fallback
+    longest = max(width, height)
+    return 2160 if longest >= 3840 else 1080 if longest >= 1920 else 720 if longest >= 1280 else 0
+
+
 @dataclass(frozen=True)
 class OwnedEdition:
     """Evidence from exactly one visible file, never the union of a title's marks."""
@@ -135,11 +143,7 @@ class OwnedEdition:
             and "://" not in path and not path.startswith(("//", "\\\\"))
             and not is_path_on_cloud_mount(path, roots)
         )
-        width, height = int(row["video_width"] or 0), int(row["video_height"] or 0)
-        res = edition.resolution
-        if min(width, height) > 0:
-            longest = max(width, height)
-            res = 2160 if longest >= 3840 else 1080 if longest >= 1920 else 720 if longest >= 1280 else 0
+        res = measured_resolution(row["video_width"], row["video_height"], edition.resolution)
         zh = row["zh_subtitle"]
         measured = Edition(edition.quality, res, edition.subtitled if zh is None else bool(zh))
         remote = (bool(row["is_strm"]) or row["provider"] in ("emby", "jellyfin")

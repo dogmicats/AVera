@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from server.api.v1.creators_router import build_creators_router
 from server.api.v1.groups_router import build_groups_router
 from server.api.v1.local_copies import build_local_copies_router
+from server.api.v1.personal_updates import build_personal_updates_router
 from server.api.v1.m2_router import build_m2_router
 from server.api.v1.m3_router import build_m3_router
 from server.api.v1.m35_router import build_m35_router
@@ -100,6 +101,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
 
     app.include_router(build_v1_router())
     app.include_router(build_local_copies_router())
+    app.include_router(build_personal_updates_router())
     app.include_router(build_groups_router())
     app.include_router(build_creators_router())
     app.include_router(build_m2_router())

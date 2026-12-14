@@ -234,6 +234,8 @@ class AppContext:
             self.play_cache,
             local_resolver=self.resolve_local_media_path,
         )
+        from server.domains.local_samples import LocalSamples
+        self.local_samples = LocalSamples(self.media_exp)
         self.search_stats_tier = SearchStatsTierService(
             self.db,
             settings.assets_dir,

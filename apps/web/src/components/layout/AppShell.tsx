@@ -36,6 +36,7 @@ import { useApp } from '@/state/appStore';
 import { setMyRating, toggleFavorite, toggleWatchLater } from '@/api/client';
 import { GlassIconButton } from '@/components/ui/GlassKit';
 import { GlobalOverlays } from '@/components/overlays/GlobalOverlays';
+import { TonightDock, TonightProvider, useTonight } from '@/components/Tonight';
 
 const NAV_ITEMS = [
   { to: '/', label: '首页', icon: Home, end: true },
@@ -55,11 +56,12 @@ function isTypingTarget(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
-export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+const AppShellInner: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const navigate = useNavigate();
   const location = useLocation();
   const navType = useNavigationType();
   const qc = useQueryClient();
+  const tonight = useTonight();
   const {
     themeKey,
     setThemeKey,
@@ -141,6 +143,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       // 全局三维智能搜索（默认 Ctrl/Cmd + F，兼容用户自定义组合键）
       if (eventMatchesShortcut(e, sc.search)) {
         e.preventDefault();
+        tonight.closeDrawer();
         setSearchOpen((v) => !v);
         return;
       }
@@ -150,6 +153,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'b')
       ) {
         e.preventDefault();
+        tonight.closeDrawer();
         toggleBossMode();
         return;
       }
@@ -158,6 +162,10 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           e.preventDefault();
           toggleBossMode();
         }
+        return;
+      }
+
+      if (tonight.drawerOpen) {
         return;
       }
 
@@ -281,6 +289,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     stepQuickLook,
     toggleBossMode,
     toggleRail,
+    tonight.closeDrawer,
+    tonight.drawerOpen,
   ]);
 
   const isImmersiveRoute =
@@ -360,7 +370,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             ))}
 
             {/* 常用筛选快捷入口区 */}
-            {!railCollapsed && savedViews.length > 0 ? (
+            {connected && authUser && !railCollapsed && savedViews.length > 0 ? (
               <div className="pt-5 mt-4 border-t border-[var(--stroke)]">
                 <div className="px-3 mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-faint)]">
                   <span>常用筛选</span>
@@ -465,7 +475,10 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
               <button
                 type="button"
-                onClick={() => setSearchOpen(true)}
+                onClick={() => {
+                  tonight.closeDrawer();
+                  setSearchOpen(true);
+                }}
                 className="flex-1 min-w-0 max-w-xl h-10 px-3.5 rounded-full glass-bar edge-light-subtle edge-light flex items-center justify-between gap-3 text-left text-[13px] text-[var(--text-dim)] hover:text-white transition-colors cursor-pointer"
               >
                 <span className="inline-flex items-center gap-2.5 min-w-0">
@@ -483,7 +496,10 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               {/* 连接状态与成员头像胶囊 */}
               <button
                 type="button"
-                onClick={openConnectModal}
+                onClick={() => {
+                  tonight.closeDrawer();
+                  openConnectModal();
+                }}
                 title="切换账号或调整服务器连接"
                 className="hidden sm:inline-flex items-center gap-2 h-9 pl-2 pr-3 rounded-full glass-capsule text-xs cursor-pointer"
               >
@@ -619,6 +635,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                               type="button"
                               onClick={() => {
                                 setPaletteMenuOpen(false);
+                                tonight.clearOnLogout();
                                 void logoutSession();
                               }}
                               className="inline-flex items-center gap-1 text-[11px] text-[var(--danger)] hover:underline cursor-pointer"
@@ -642,7 +659,10 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 round
                 className="hidden sm:inline-flex"
                 title={`快捷键设置与指南 (${formatShortcutLabel(sc.shortcutsHelp)})`}
-                onClick={() => setShortcutsOpen(true)}
+                onClick={() => {
+                  tonight.closeDrawer();
+                  setShortcutsOpen(true);
+                }}
               >
                 <Keyboard className="w-4 h-4" />
               </GlassIconButton>
@@ -697,7 +717,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
         {/* 页面内容 */}
         <main className={isImmersiveRoute ? 'flex-1' : 'flex-1 px-4 md:px-7 pb-24 md:pb-12'}>
-          {children}
+          {connected && authUser ? children : null}
         </main>
       </div>
 
@@ -723,8 +743,17 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         </nav>
       ) : null}
 
+      {/* 今晚候选浮条与并排比对抽屉 */}
+      <TonightDock />
+
       {/* 全局浮层：老板键 / QuickLook / Ctrl+K 三维搜索 / 快捷清单 / 连接配置 / 快捷键指南 / Toast */}
       <GlobalOverlays />
     </div>
   );
 };
+
+export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => (
+  <TonightProvider>
+    <AppShellInner>{children}</AppShellInner>
+  </TonightProvider>
+);

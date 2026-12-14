@@ -1,0 +1,770 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { Clock, Film, Info, Layers, Play, RefreshCw, Trash2, Users, X } from 'lucide-react';
+import { transport } from '@/adapters/transport';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
+import { EmptyGlassState, GlassCapsule, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
+import { MarkBadges } from '@/components/media/MarkBadges';
+import { LocalPreview } from '@/components/LocalPreview';
+import type { MediaItem } from '@/types/amane';
+
+type TonightMediaItem = MediaItem & { preview_source_id?: number };
+
+const STORAGE_PREFIX = 'avera_tonight_ids:v1:';
+const MAX_TONIGHT_IDS = 24;
+
+type HeroSkipAction =
+  | { type: 'id'; id: number }
+  | { type: 'tag'; prev: string | null; next: string | null };
+
+interface HeroSkipState {
+  ids: number[];
+  tag: string | null;
+  history: HeroSkipAction[];
+}
+
+const EMPTY_HERO_SKIP: HeroSkipState = { ids: [], tag: null, history: [] };
+
+interface TonightContextValue {
+  available: boolean;
+  suppressed: boolean;
+  ids: number[];
+  count: number;
+  drawerOpen: boolean;
+  has: (id: number) => boolean;
+  toggle: (id: number) => boolean;
+  add: (id: number) => boolean;
+  remove: (id: number) => void;
+  pruneMissing: (requestedIds: number[], visibleIds: Set<number>) => void;
+  clear: () => void;
+  clearOnLogout: () => void;
+  openDrawer: () => void;
+  closeDrawer: () => void;
+  // In-memory temporary hero skips (never persisted, never modifies heroPool or preferences)
+  skipHeroIds: number[];
+  skipHeroTag: string | null;
+  hasHeroSkips: boolean;
+  skipHeroItem: (id: number) => void;
+  toggleSkipHeroTag: (tag: string | null) => void;
+  undoHeroSkip: () => void;
+  clearHeroSkips: () => void;
+}
+
+const NOOP_CONTEXT: TonightContextValue = {
+  available: false,
+  suppressed: true,
+  ids: [],
+  count: 0,
+  drawerOpen: false,
+  has: () => false,
+  toggle: () => false,
+  add: () => false,
+  remove: () => {},
+  pruneMissing: () => {},
+  clear: () => {},
+  clearOnLogout: () => {},
+  openDrawer: () => {},
+  closeDrawer: () => {},
+  skipHeroIds: [],
+  skipHeroTag: null,
+  hasHeroSkips: false,
+  skipHeroItem: () => {},
+  toggleSkipHeroTag: () => {},
+  undoHeroSkip: () => {},
+  clearHeroSkips: () => {},
+};
+
+const TonightContext = createContext<TonightContextValue>(NOOP_CONTEXT);
+
+export function useTonight(): TonightContextValue {
+  return useContext(TonightContext);
+}
+
+function sanitizeIds(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return [];
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const val of raw) {
+    if (typeof val !== 'number' || !Number.isInteger(val) || val <= 0 || seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+    if (out.length >= MAX_TONIGHT_IDS) break;
+  }
+  return out;
+}
+
+function readIdsFromStorage(key: string): number[] {
+  try {
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return [];
+    return sanitizeIds(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+function writeIdsToStorage(key: string, ids: number[]): void {
+  try {
+    const clean = sanitizeIds(ids);
+    if (clean.length === 0) {
+      window.sessionStorage.removeItem(key);
+    } else {
+      window.sessionStorage.setItem(key, JSON.stringify(clean));
+    }
+  } catch {
+    // ignore storage quota/privacy restrictions
+  }
+}
+
+function purgeTonightStorage(keepKey?: string): void {
+  try {
+    const toDelete: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const k = window.sessionStorage.key(i);
+      if (k && k.startsWith(STORAGE_PREFIX) && k !== keepKey) {
+        toDelete.push(k);
+      }
+    }
+    for (const k of toDelete) {
+      window.sessionStorage.removeItem(k);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function isImmersiveOrPlayerPath(pathname: string): boolean {
+  return (
+    pathname === '/play' ||
+    pathname.startsWith('/play/') ||
+    pathname === '/story' ||
+    pathname.startsWith('/story/') ||
+    pathname === '/shorts' ||
+    pathname.startsWith('/shorts/')
+  );
+}
+
+function formatRuntimeMinutes(runtime?: number): string {
+  if (typeof runtime !== 'number' || !Number.isFinite(runtime) || runtime <= 0) return '';
+  return runtime < 60 ? `${Math.floor(runtime)} 秒` : `${Math.round(runtime / 60)} 分钟`;
+}
+
+export const TonightProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const location = useLocation();
+  const app = useApp();
+  const { authUser, connected, bossMode, quickLookItem, transportCfg, pushToast } = app;
+  const isDemo = transport.isDemoMode();
+  const realScopeKey = authUser ? STORAGE_PREFIX + getAccountSessionKey(authUser, transportCfg) : null;
+  const activeStorageKey = connected && !isDemo ? realScopeKey : null;
+  const available = Boolean(activeStorageKey);
+  const hasBlockingOverlay = Boolean(
+    bossMode || quickLookItem || app.searchOpen || app.shortcutsOpen || app.connectModalOpen ||
+    app.tagModalItem || app.lightbox,
+  );
+
+  const suppressed = !available || hasBlockingOverlay || isImmersiveOrPlayerPath(location.pathname);
+
+  const [ids, setIds] = useState<number[]>([]);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  // In-memory hero temporary skips (atomic state for StrictMode safety)
+  const [heroSkip, setHeroSkip] = useState<HeroSkipState>(EMPTY_HERO_SKIP);
+
+  // Tracks the last resolved authenticated (server + user) scope in this mounted session.
+  // Remains null during initial startup hydration so an empty authUser before boot completes never clears storage.
+  const lastAuthScopeRef = useRef<string | null>(null);
+  const idsRef = useRef<number[]>(ids);
+  idsRef.current = ids;
+
+  const resetHeroSkips = useCallback(() => {
+    setHeroSkip(EMPTY_HERO_SKIP);
+  }, []);
+
+  const clearOnLogout = useCallback(() => {
+    lastAuthScopeRef.current = null;
+    purgeTonightStorage();
+    setIds([]);
+    setDrawerOpen(false);
+    resetHeroSkips();
+  }, [resetHeroSkips]);
+
+  React.useLayoutEffect(() => {
+    if (isDemo) {
+      if (lastAuthScopeRef.current !== null) {
+        lastAuthScopeRef.current = null;
+        purgeTonightStorage();
+        resetHeroSkips();
+      }
+      setIds([]);
+      setDrawerOpen(false);
+      return;
+    }
+
+    // Authenticated user resolved
+    if (realScopeKey) {
+      const prev = lastAuthScopeRef.current;
+      if (prev === null) {
+        // First time resolving after mount/refresh: restore this user's session IDs and drop any other account's stale keys
+        purgeTonightStorage(realScopeKey);
+        setIds(readIdsFromStorage(realScopeKey));
+        lastAuthScopeRef.current = realScopeKey;
+      } else if (prev !== realScopeKey) {
+        // Account or server switch: immediately clear old & new session storage and memory
+        purgeTonightStorage();
+        setIds([]);
+        setDrawerOpen(false);
+        resetHeroSkips();
+        lastAuthScopeRef.current = realScopeKey;
+      }
+      return;
+    }
+
+    // No authUser currently:
+    // If we previously had an authenticated user in this live session, treat transition to null authUser as logout/session end.
+    if (lastAuthScopeRef.current !== null || (app.connectModalOpen && !app.connecting && !app.connectionError)) {
+      lastAuthScopeRef.current = null;
+      purgeTonightStorage();
+      setIds([]);
+      setDrawerOpen(false);
+      resetHeroSkips();
+      return;
+    }
+
+  }, [isDemo, realScopeKey, resetHeroSkips, app.connectModalOpen, app.connecting, app.connectionError]);
+
+  // Automatically close drawer when suppressed (boss mode, overlays, player/immersive route, disconnected)
+  useEffect(() => {
+    if (suppressed && drawerOpen) {
+      setDrawerOpen(false);
+    }
+  }, [suppressed, drawerOpen]);
+
+  // Escape closes drawer only when open and active; never steals keys when closed
+  useEffect(() => {
+    if (!drawerOpen || suppressed) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (document.body.dataset.recordingShortcut === '1') return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [drawerOpen, suppressed]);
+
+  const idSet = useMemo(() => new Set(ids), [ids]);
+
+  const has = useCallback((id: number) => idSet.has(id), [idSet]);
+
+  const add = useCallback(
+    (id: number): boolean => {
+      if (!available || !activeStorageKey || !Number.isInteger(id) || id <= 0) return false;
+      const cur = idsRef.current;
+      if (cur.includes(id)) return true;
+      if (cur.length >= MAX_TONIGHT_IDS) {
+        pushToast(`今晚候选最多 ${MAX_TONIGHT_IDS} 部，请先移出几部再加入`, 'info');
+        return false;
+      }
+      const next = [...cur, id];
+      setIds(next);
+      writeIdsToStorage(activeStorageKey, next);
+      return true;
+    },
+    [activeStorageKey, available, pushToast],
+  );
+
+  const remove = useCallback(
+    (id: number) => {
+      const cur = idsRef.current;
+      if (!cur.includes(id)) return;
+      const next = cur.filter((x) => x !== id);
+      setIds(next);
+      if (activeStorageKey) writeIdsToStorage(activeStorageKey, next);
+    },
+    [activeStorageKey],
+  );
+
+  const pruneMissing = useCallback(
+    (requestedIds: number[], visibleIds: Set<number>) => {
+      const requestedSet = new Set(requestedIds);
+      const cur = idsRef.current;
+      const next = cur.filter((id) => !requestedSet.has(id) || visibleIds.has(id));
+      if (next.length === cur.length) return;
+      setIds(next);
+      if (activeStorageKey) writeIdsToStorage(activeStorageKey, next);
+    },
+    [activeStorageKey],
+  );
+
+  const toggle = useCallback(
+    (id: number): boolean => {
+      if (!available || !activeStorageKey || !Number.isInteger(id) || id <= 0) return false;
+      if (idsRef.current.includes(id)) {
+        const next = idsRef.current.filter((x) => x !== id);
+        setIds(next);
+        writeIdsToStorage(activeStorageKey, next);
+        pushToast('已移出今晚候选', 'info');
+        return false;
+      }
+      return add(id);
+    },
+    [activeStorageKey, add, available, pushToast],
+  );
+
+  const clear = useCallback(() => {
+    setIds([]);
+    if (activeStorageKey) writeIdsToStorage(activeStorageKey, []);
+    pushToast('已清空今晚候选', 'info');
+  }, [activeStorageKey, pushToast]);
+
+  const openDrawer = useCallback(() => {
+    if (suppressed) return;
+    setDrawerOpen(true);
+  }, [suppressed]);
+
+  const closeDrawer = useCallback(() => {
+    setDrawerOpen(false);
+  }, []);
+
+  const skipHeroItem = useCallback((id: number) => {
+    if (!Number.isInteger(id) || id <= 0) return;
+    setHeroSkip((prev) => {
+      if (prev.ids.includes(id)) return prev;
+      return {
+        ...prev,
+        ids: [...prev.ids, id],
+        history: [...prev.history, { type: 'id', id }],
+      };
+    });
+  }, []);
+
+  const toggleSkipHeroTag = useCallback((tag: string | null) => {
+    const clean = tag ? tag.trim() : null;
+    setHeroSkip((prev) => {
+      const next = clean && prev.tag === clean ? null : clean;
+      if (prev.tag === next) return prev;
+      return {
+        ...prev,
+        tag: next,
+        history: [...prev.history, { type: 'tag', prev: prev.tag, next }],
+      };
+    });
+  }, []);
+
+  const undoHeroSkip = useCallback(() => {
+    setHeroSkip((prev) => {
+      if (prev.history.length === 0) return EMPTY_HERO_SKIP;
+      const last = prev.history[prev.history.length - 1];
+      const nextHistory = prev.history.slice(0, -1);
+      if (last.type === 'id') {
+        return { ...prev, ids: prev.ids.filter((x) => x !== last.id), history: nextHistory };
+      }
+      return { ...prev, tag: last.prev, history: nextHistory };
+    });
+  }, []);
+
+  const value = useMemo<TonightContextValue>(
+    () => ({
+      available,
+      suppressed,
+      ids,
+      count: ids.length,
+      drawerOpen,
+      has,
+      toggle,
+      add,
+      remove,
+      pruneMissing,
+      clear,
+      clearOnLogout,
+      openDrawer,
+      closeDrawer,
+      skipHeroIds: heroSkip.ids,
+      skipHeroTag: heroSkip.tag,
+      hasHeroSkips: heroSkip.ids.length > 0 || Boolean(heroSkip.tag),
+      skipHeroItem,
+      toggleSkipHeroTag,
+      undoHeroSkip,
+      clearHeroSkips: resetHeroSkips,
+    }),
+    [
+      available,
+      suppressed,
+      ids,
+      drawerOpen,
+      has,
+      toggle,
+      add,
+      remove,
+      pruneMissing,
+      clear,
+      clearOnLogout,
+      openDrawer,
+      closeDrawer,
+      heroSkip,
+      skipHeroItem,
+      toggleSkipHeroTag,
+      undoHeroSkip,
+      resetHeroSkips,
+    ],
+  );
+
+  return <TonightContext.Provider value={value}>{children}</TonightContext.Provider>;
+};
+
+export const TonightDock: React.FC = () => {
+  const navigate = useNavigate();
+  const { available, suppressed, ids, count, drawerOpen, openDrawer, closeDrawer, remove, pruneMissing, clear } =
+    useTonight();
+
+  const [itemsById, setItemsById] = useState<Record<number, TonightMediaItem>>({});
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [brokenPosters, setBrokenPosters] = useState<Record<number, boolean>>({});
+  const [retryTick, setRetryTick] = useState(0);
+  const fetchSeqRef = useRef(0);
+  const fetchedSessionIdsRef = useRef<Set<number> | null>(null);
+  const idsRef = useRef<number[]>(ids);
+  idsRef.current = ids;
+
+  // Clear ephemeral in-memory details when drawer closes or becomes suppressed
+  useEffect(() => {
+    if (!drawerOpen || suppressed) {
+      fetchSeqRef.current += 1;
+      fetchedSessionIdsRef.current = null;
+      setLoading(false);
+      setErrorMsg('');
+      setItemsById({});
+      setBrokenPosters({});
+    }
+  }, [drawerOpen, suppressed]);
+
+  // Fetch visible metadata ONLY when the drawer is opened (or retried), never in demo mode, never while closed
+  useEffect(() => {
+    if (!drawerOpen || suppressed || !available || transport.isDemoMode()) return;
+    const reqIds = idsRef.current;
+    if (reqIds.length === 0) {
+      setItemsById({});
+      setLoading(false);
+      setErrorMsg('');
+      return;
+    }
+
+    // If this open session already fetched all currently remaining IDs (e.g. after removing an item), skip refetch
+    if (
+      fetchedSessionIdsRef.current &&
+      reqIds.every((id) => fetchedSessionIdsRef.current!.has(id))
+    ) {
+      return;
+    }
+
+    const seq = fetchSeqRef.current + 1;
+    fetchSeqRef.current = seq;
+    setLoading(true);
+    setErrorMsg('');
+
+    void transport
+      .request<{ items: TonightMediaItem[] }>('/api/v1/discovery/tonight', {
+        method: 'POST',
+        body: JSON.stringify({ ids: reqIds }),
+      })
+      .then((res) => {
+        if (fetchSeqRef.current !== seq) return;
+        const map: Record<number, TonightMediaItem> = {};
+        const visibleSet = new Set<number>();
+        const list = Array.isArray(res?.items) ? res.items : [];
+        for (const item of list) {
+          if (item && typeof item.id === 'number') {
+            map[item.id] = item;
+            visibleSet.add(item.id);
+          }
+        }
+        fetchedSessionIdsRef.current = visibleSet;
+        setItemsById(map);
+        setLoading(false);
+        pruneMissing(reqIds, visibleSet);
+      })
+      .catch(() => {
+        if (fetchSeqRef.current !== seq) return;
+        setErrorMsg('暂时取不到这些片，已为你留好选择。检查连接后重试。');
+        setLoading(false);
+      });
+  }, [available, drawerOpen, ids, pruneMissing, retryTick, suppressed]);
+
+  const orderedItems = useMemo(() => {
+    const out: TonightMediaItem[] = [];
+    for (const id of ids) {
+      const hit = itemsById[id];
+      if (hit) out.push(hit);
+    }
+    return out;
+  }, [ids, itemsById]);
+
+  if (suppressed || !available) return null;
+
+  return (
+    <>
+      {/* 仅选过才显示的紧凑浮条，避开桌面侧栏/顶栏与窄屏底栏 */}
+      {!drawerOpen && count > 0 ? (
+        <div className="fixed bottom-20 right-3 md:bottom-5 md:right-6 z-30">
+          <button
+            type="button"
+            onClick={openDrawer}
+            aria-label={`打开今晚候选，当前 ${count} 部`}
+            className="inline-flex items-center gap-2 h-10 pl-3.5 pr-2.5 rounded-full glass-bar edge-light edge-light-accent text-xs font-semibold text-[var(--text-primary)] hover:text-white shadow-2xl cursor-pointer transition-transform hover:-translate-y-0.5"
+          >
+            <Layers className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+            <span>今晚候选</span>
+            <span className="min-w-5 h-5 px-1.5 rounded-full bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-bold tabular-nums inline-flex items-center justify-center">
+              {count}
+            </span>
+          </button>
+        </div>
+      ) : null}
+
+      {/* 今晚候选并排比对抽屉 */}
+      {drawerOpen ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="今晚候选"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-end md:items-center justify-center md:p-6"
+          onClick={closeDrawer}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full md:max-w-5xl max-h-[86vh] md:max-h-[84vh] rounded-t-3xl md:rounded-3xl glass-bar edge-light flex flex-col overflow-hidden shadow-2xl"
+          >
+            {/* 头部 */}
+            <div className="px-4 sm:px-6 py-4 border-b border-[var(--stroke)] flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Layers className="w-4 h-4 text-[var(--ink)] shrink-0" />
+                  <h2 className="text-sm sm:text-base font-bold text-[var(--text-primary)] truncate">今晚候选</h2>
+                  <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] font-semibold tabular-nums">
+                    {loading ? count : orderedItems.length} / {MAX_TONIGHT_IDS}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[var(--text-dim)] mt-0.5 truncate">
+                  看完回来，其他候选还在
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {count > 0 ? (
+                  <GlassCapsule size="sm" onClick={clear}>
+                    <Trash2 className="w-3.5 h-3.5" /> 清空
+                  </GlassCapsule>
+                ) : null}
+                <button
+                  type="button"
+                  aria-label="关闭今晚候选"
+                  onClick={closeDrawer}
+                  className="p-1.5 rounded-full text-[var(--text-dim)] hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* 内容区 */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+              {loading && orderedItems.length === 0 ? (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
+                  {Array.from({ length: Math.min(Math.max(count, 2), 4) }).map((_, idx) => (
+                    <div key={idx} className="glass-card p-2.5 space-y-2.5">
+                      <SkeletonBlock className="w-full aspect-[116/164] rounded-xl" />
+                      <SkeletonBlock className="h-3.5 w-3/4 rounded" />
+                      <SkeletonBlock className="h-3 w-1/2 rounded" />
+                    </div>
+                  ))}
+                </div>
+              ) : errorMsg ? (
+                <EmptyGlassState
+                  title="今晚候选暂时加载失败"
+                  desc={errorMsg}
+                  action={
+                    <PrimaryCta
+                      size="sm"
+                      onClick={() => {
+                        fetchedSessionIdsRef.current = null;
+                        setRetryTick((v) => v + 1);
+                      }}
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" /> 重试
+                    </PrimaryCta>
+                  }
+                />
+              ) : orderedItems.length === 0 ? (
+                <EmptyGlassState
+                  icon={<Layers className="w-6 h-6" />}
+                  title="暂无可查看的今晚候选"
+                  desc="在海报悬停操作、首页挑片范围或影片详情「更多」中加入想看的影片，即可在这里并排比较。"
+                  action={
+                    count > 0 ? (
+                      <GlassCapsule size="sm" onClick={clear}>
+                        清空候选记录
+                      </GlassCapsule>
+                    ) : undefined
+                  }
+                />
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4">
+                  {orderedItems.map((item) => {
+                    const posterUrl = item.poster ? transport.resolveMediaUrl(item.poster) : '';
+                    const showPoster = Boolean(posterUrl && !brokenPosters[item.id]);
+                    const runtimeLabel = formatRuntimeMinutes(item.runtime);
+                    const actors = Array.isArray(item.actors) ? item.actors.filter(Boolean) : [];
+                    const tags = Array.isArray(item.tags) ? item.tags.filter(Boolean) : [];
+                    const sid =
+                      typeof item.preview_source_id === 'number' &&
+                      Number.isInteger(item.preview_source_id) &&
+                      item.preview_source_id > 0
+                        ? item.preview_source_id
+                        : 0;
+
+                    return (
+                      <article
+                        key={item.id}
+                        className="tonight-choice glass-card overflow-hidden flex flex-col border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.45)] transition-colors"
+                      >
+                        {/* 封面与快捷移除 */}
+                        <div className="relative aspect-[116/164] bg-[var(--card)] overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              closeDrawer();
+                              navigate(`/item/${item.id}`);
+                            }}
+                            className="block w-full h-full text-left cursor-pointer"
+                          >
+                            {showPoster ? (
+                              <img
+                                src={posterUrl}
+                                alt={item.title || item.number}
+                                loading="lazy"
+                                onError={() => setBrokenPosters((prev) => ({ ...prev, [item.id]: true }))}
+                                className="w-full h-full object-cover object-top"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-3 text-center text-[var(--text-dim)] bg-white/[0.03]">
+                                <Film className="w-7 h-7 opacity-60" strokeWidth={1.4} />
+                                <span className="text-[11px] tracking-wide truncate max-w-full">
+                                  {item.number || '暂无封面'}
+                                </span>
+                              </div>
+                            )}
+                          </button>
+
+                          {Array.isArray(item.marks) && item.marks.length > 0 ? (
+                            <div className="absolute top-2 left-2 z-10 pointer-events-none">
+                              <MarkBadges marks={item.marks} size="xs" max={3} />
+                            </div>
+                          ) : null}
+
+                          <button
+                            type="button"
+                            title="移出今晚候选"
+                            aria-label={`移出 ${item.number || item.title}`}
+                            onClick={() => remove(item.id)}
+                            className="absolute top-2 right-2 z-20 w-7 h-7 rounded-full bg-black/65 hover:bg-[var(--danger)]/80 border border-white/20 text-white flex items-center justify-center cursor-pointer transition-colors"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        {/* 比对信息：番号、时长、片名、主演、标签 */}
+                        <div className="p-2.5 sm:p-3 flex-1 flex flex-col gap-2 min-w-0">
+                          <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                            <span className="font-bold text-[var(--ink)] tabular-nums truncate">
+                              {item.number}
+                            </span>
+                            {runtimeLabel ? (
+                              <span className="inline-flex items-center gap-1 text-[var(--text-dim)] tabular-nums shrink-0">
+                                <Clock className="w-3 h-3" />
+                                {runtimeLabel}
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              closeDrawer();
+                              navigate(`/item/${item.id}`);
+                            }}
+                            title={item.title || item.number}
+                            className="text-left text-xs font-semibold text-[var(--text-primary)] hover:text-[var(--ink)] line-clamp-2 leading-snug cursor-pointer transition-colors"
+                          >
+                            {item.title || item.number}
+                          </button>
+
+                          <div className="flex items-center gap-1 text-[11px] text-[var(--text-dim)] min-w-0">
+                            <Users className="w-3 h-3 shrink-0 text-[var(--text-faint)]" />
+                            <span className="truncate">
+                              {actors.length > 0 ? actors.slice(0, 3).join(' · ') : '暂无主演'}
+                            </span>
+                          </div>
+
+                          {tags.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {tags.slice(0, 4).map((tag) => (
+                                <span
+                                  key={tag}
+                                  className="px-1.5 py-0.5 rounded-full text-[10px] bg-white/[0.06] border border-[var(--stroke)] text-[var(--text-dim)] truncate max-w-full"
+                                >
+                                  {tag}
+                                </span>
+                              ))}
+                              {tags.length > 4 ? (
+                                <span className="px-1.5 py-0.5 rounded-full text-[10px] text-[var(--text-faint)] tabular-nums">
+                                  +{tags.length - 4}
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : (
+                            <div className="text-[10px] text-[var(--text-faint)]">暂无标签</div>
+                          )}
+
+                          <div className="mt-auto pt-2 border-t border-[var(--stroke)] space-y-2">
+                            <div className="flex items-center gap-1.5">
+                              <PrimaryCta
+                                size="sm"
+                                onClick={() => {
+                                  closeDrawer();
+                                  navigate(`/play/${item.id}`);
+                                }}
+                                className="flex-1 justify-center !px-2"
+                              >
+                                <Play className="w-3 h-3 fill-current" /> 播放
+                              </PrimaryCta>
+                              <GlassCapsule
+                                size="sm"
+                                onClick={() => {
+                                  closeDrawer();
+                                  navigate(`/item/${item.id}`);
+                                }}
+                                className="flex-1 justify-center !px-2"
+                              >
+                                <Info className="w-3 h-3" /> 详情
+                              </GlassCapsule>
+                            </div>
+                          </div>
+                        </div>
+                        {sid > 0 ? (
+                          <div className="col-span-full px-2.5 pb-2.5 sm:px-3 sm:pb-3">
+                            <LocalPreview itemId={item.id} sourceId={sid} onPlay={closeDrawer} />
+                          </div>
+                        ) : null}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+};

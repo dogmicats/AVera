@@ -42,6 +42,7 @@ from server.media.classifier import (
 )
 from server.media.fingerprint import compute_oshash, compute_rel_path, probe_video_meta
 from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
+from server.ingest.edition_alerts import FavouriteChanges
 from server.providers.fs_probe import PathState, probe_path
 from server.providers.strm import compatible_reference, read_reference
 from server.scraper.affix_learner import AffixLearner
@@ -680,6 +681,7 @@ class LocalDirProvider:
                         int(kr["is_online"] or 0),
                     )
 
+        favourites = FavouriteChanges(self.db)
         published = 0
         processed = 0
         seen_filenames: list[str] = []
@@ -1132,7 +1134,8 @@ class LocalDirProvider:
                     if creator_index.lookup(name, set()) is None:
                         creator_index.refresh(conn, name)
                 seen_paths.add(norm_path)
-                upsert_catalog_source(
+                prior = favourites.before(conn, item_id, eff_ck)
+                source_id = upsert_catalog_source(
                     conn,
                     item_id=item_id,
                     provider=source_provider,
@@ -1153,6 +1156,7 @@ class LocalDirProvider:
                     video_width=video_width,
                     video_height=video_height,
                 )
+                change = favourites.after(conn, prior, item_id, source_id, eff_ck)
                 if is_new_item or is_new_source:
                     ck = eff_ck
                     if ck not in seen_new_cks:
@@ -1178,6 +1182,7 @@ class LocalDirProvider:
                 items_seen.add(item_id)
                 scanned += 1
 
+            favourites.publish(change)
             # The catalog transaction above has committed. Never wake a worker
             # inside the SQLite writer or make a small first batch wait for a slow sibling.
             if publish and len(new_entries) - published >= (1 if published < 12 else 24):

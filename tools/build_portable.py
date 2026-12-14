@@ -96,6 +96,8 @@ def application(dst: Path):
         "apps/web/dist/index.html", "apps/web/dist/app-icon.png", "apps/web/dist/assets/avera-app.js",
         "apps/web/dist/assets/avera-app.css", "server/domains/playback_history.py", "server/ai/radar_sources.py",
         "server/providers/strm.py", "server/ingest/copy_files.py", "server/ingest/local_copies.py",
+        "server/domains/local_samples.py",
+        "server/ingest/edition_alerts.py", "server/domains/personal_updates.py", "server/api/v1/personal_updates.py",
         "server/ingest/source_clues.py", "server/api/v1/local_copies.py", "server/plugins/available/owned_http_export/plugin.py",
         "server/plugins/available/owned_http_export/manifest.json",
     }

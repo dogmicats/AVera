@@ -332,7 +332,7 @@ def _enforce_dir_budget(target_dir: Path, *, max_files: int, max_bytes: int) -> 
         return removed
 
 
-def resolve_local_item_video(db: Any, item_id: int, source_id: int = 0) -> tuple[int, Path, int] | None:
+def resolve_local_item_video(db: Any, item_id: int, source_id: int = 0, *, exact: bool = False) -> tuple[int, Path, int] | None:
     """Resolve a strictly local, online, non-cloud, non-strm video file for an item (fails closed on cloud)."""
     try:
         cloud_keys, cloud_roots = get_cloud_mount_scope(db)
@@ -345,8 +345,8 @@ def resolve_local_item_video(db: Any, item_id: int, source_id: int = 0) -> tuple
                 "FROM catalog_sources s JOIN libraries l ON l.library_key=s.library_key "
                 "WHERE s.item_id=? AND s.is_online=1 AND s.is_strm=0 AND s.file_path!='' "
                 "AND s.provider IN ('local','legacy_amane') AND l.provider IN ('local','legacy_amane') "
-                "ORDER BY (s.id=?) DESC, s.duration_sec DESC, s.id ASC",
-                (int(item_id), int(source_id)),
+                "AND (?=0 OR s.id=?) ORDER BY (s.id=?) DESC, s.duration_sec DESC, s.id ASC",
+                (int(item_id), int(exact), int(source_id), int(source_id)),
             ).fetchall()
         else:
             rows = conn.execute(

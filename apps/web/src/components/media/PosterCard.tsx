@@ -1,12 +1,13 @@
 import { formatTime } from '@/adapters/player';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Eye, Heart, Play, Star } from 'lucide-react';
+import { Check, Eye, Heart, Play, Plus, Star } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { ensureItemLiveCover } from '@/api/client';
 import { observePosterCardFocus } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
+import { useTonight } from '@/components/Tonight';
 import type { MediaItem } from '@/types/amane';
 
 // Session cache for on-demand Living Cover URLs (null = cloud/unavailable, never re-asked)
@@ -34,6 +35,8 @@ export const PosterCard: React.FC<PosterCardProps> = ({
 }) => {
   const navigate = useNavigate();
   const { setHoverContext, openQuickLook, prefs, cardTitleFields } = useApp();
+  const tonight = useTonight();
+  const inTonight = tonight.has(item.id);
 
   const liveVariant: 'poster' | 'wide' = variant === 'landscape' ? 'wide' : 'poster';
   const cacheKey = `${item.id}:${liveVariant}`;
@@ -208,7 +211,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
         {/* 右上角悬停快捷按钮 */}
         <div
           className={[
-            'absolute top-2 right-2 flex items-center gap-1 z-20 transition-opacity duration-150',
+            'absolute top-2 right-2 flex flex-wrap justify-end items-center gap-1 max-w-[calc(100%-3rem)] z-20 transition-opacity duration-150',
             hovered ? 'opacity-100' : 'opacity-0 pointer-events-none',
           ].join(' ')}
         >
@@ -245,6 +248,27 @@ export const PosterCard: React.FC<PosterCardProps> = ({
               className="w-7 h-7 rounded-lg bg-black/65 backdrop-blur-md border border-white/20 text-white hover:text-[var(--ink)] flex items-center justify-center cursor-pointer"
             >
               <Heart className={`w-3.5 h-3.5 ${item.favorite ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />
+            </button>
+          ) : null}
+          {tonight.available ? (
+            <button
+              type="button"
+              title={inTonight ? '移出今晚候选' : '加入今晚候选'}
+              aria-label={inTonight ? '移出今晚候选' : '加入今晚候选'}
+              aria-pressed={inTonight}
+              onClick={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                tonight.toggle(item.id);
+              }}
+              className={[
+                'w-7 h-7 rounded-lg backdrop-blur-md border flex items-center justify-center cursor-pointer transition-colors',
+                inTonight
+                  ? 'bg-[rgba(var(--accent-rgb),0.85)] border-[rgba(var(--ink-rgb),0.6)] text-[var(--on-accent)]'
+                  : 'bg-black/65 border-white/20 text-white hover:text-[var(--ink)]',
+              ].join(' ')}
+            >
+              {inTonight ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
             </button>
           ) : null}
         </div>

@@ -59,6 +59,7 @@ import {
   PrimaryCta,
   SectionHeader,
 } from '@/components/ui/GlassKit';
+import { ArrivalsEntry } from '@/components/Arrivals';
 
 type MainMode = 'radar' | 'pool' | 'tombstones';
 type PoolView = 'cards' | 'swipe';
@@ -1010,7 +1011,7 @@ export const RadarPage: React.FC = () => {
     staleTime: 0,
   });
 
-  const refreshPool = () => Promise.all(['v1-pool-items', 'v1-pool-channels', 'v1-pool-tombstones'].map(key =>
+  const refreshPool = () => Promise.all(['v1-pool-items', 'v1-pool-channels', 'v1-pool-tombstones', 'discovery-updates'].map(key =>
     qc.invalidateQueries({ queryKey: [key] })));
   const refreshPoolAndRadar = () => Promise.all([
     refreshPool(),
@@ -1028,7 +1029,7 @@ export const RadarPage: React.FC = () => {
   const ignoredItems = tombstones.filter(t =>
     [t.number, t.canonical_key].some(value => String(value || '').toLowerCase().includes(ignoredQuery)));
 
-  const refreshRadar = () => Promise.all(['radar', 'actor'].map(key =>
+  const refreshRadar = () => Promise.all(['radar', 'actor', 'discovery-updates'].map(key =>
     qc.invalidateQueries({ queryKey: [key] })));
 
   // 同步结束后统一刷新订阅、雷达与待审池；结合时间戳与非请求中态，避免切换 tab/演员时串态误触发。
@@ -1499,6 +1500,7 @@ export const RadarPage: React.FC = () => {
               已忽略
             </GlassCapsule>
           </nav>
+          <ArrivalsEntry variant="radar" />
         </div>
         <div className="flex max-w-full items-center gap-1.5 overflow-x-auto whitespace-nowrap py-1.5 sm:overflow-visible [&>button]:shrink-0">
           <GlassCapsule size="sm" active={drawer === 'subscribe'} aria-expanded={drawer === 'subscribe'} disabled={saving}

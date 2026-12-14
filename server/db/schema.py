@@ -1533,6 +1533,25 @@ CREATE TABLE IF NOT EXISTS pool_deliveries (
 );
 """
 
+USER_SCHEMA_V15 = """
+-- One current change per account and work. A newer delivery has a new id so
+-- acknowledging an older page cannot also clear the newly arrived version.
+CREATE TABLE IF NOT EXISTS personal_updates (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL,
+    canonical_key TEXT NOT NULL,
+    kind          TEXT NOT NULL CHECK(kind IN ('follow','ready')),
+    pool_item_id  INTEGER,
+    source_id     INTEGER,
+    feature       TEXT NOT NULL DEFAULT '',
+    observed_at   TEXT NOT NULL,
+    seen_at       TEXT,
+    UNIQUE(user_id, canonical_key)
+);
+CREATE INDEX IF NOT EXISTS idx_personal_unread ON personal_updates(user_id,id DESC) WHERE seen_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_personal_day ON personal_updates(user_id,observed_at);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1548,4 +1567,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (12, "Source-bound playback progress and saved moments", USER_SCHEMA_V12),
     (13, "Owner-scoped manual library saves", USER_SCHEMA_V13),
     (14, "Private source clues and explicit delivery receipts", USER_SCHEMA_V14),
+    (15, "First observation and explicit personal acknowledgements", USER_SCHEMA_V15),
 ]

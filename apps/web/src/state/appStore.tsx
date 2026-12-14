@@ -20,13 +20,20 @@ import type {
   ServerCapabilities,
 } from '@/types/amane';
 
+// Same-origin browser tabs use the same login, but their picks remain private
+// to each tab. Signal only the end of that login, never an identity or token.
+const END_LOGIN = 'avera.web.end-login';
+function sharedBrowserLogin() {
+  return !isTauriRuntime() && transport.getConfig().mode === 'proxy';
+}
+
 const THEME_STORAGE_KEY = 'avera.web.theme';
 const SAVED_VIEWS_KEY = 'avera.web.savedViews.v1';
 const RAIL_COLLAPSED_KEY = 'avera.web.railCollapsed';
 const USER_PREFS_KEY = 'avera.web.prefs.v1';
 const CARD_TITLE_FIELDS_KEY = 'avera.web.cardTitleFields.v1';
 
-function getAccountSessionKey(me: AuthUser, cfg: TransportConfig): string {
+export function getAccountSessionKey(me: AuthUser, cfg: TransportConfig): string {
   const scope = typeof me.local_scope === 'string' ? me.local_scope.trim() : '';
   if (scope) return `scope:${scope}`;
   const base = cfg.serverId || cfg.serverBase;
@@ -585,7 +592,51 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [connectServer],
   );
 
+  const loginChannel = useRef<BroadcastChannel | null>(null);
+
+  useEffect(() => {
+    if (isTauriRuntime()) return;
+    const endElsewhere = () => {
+      if (!sharedBrowserLogin()) return;
+      nextSessionSeq();
+      activeSessionKeyRef.current = null;
+      clearSessionCache('wipe');
+      transport.setCsrfToken('');
+      setToasts([]);
+      setAuthUser(null);
+      setConnected(false);
+      setConnecting(false);
+      setCapabilities(null);
+      setConnectionError('');
+      setConnectModalOpen(true);
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === END_LOGIN && e.newValue) endElsewhere();
+    };
+    window.addEventListener('storage', onStorage);
+    try {
+      const channel = new BroadcastChannel(END_LOGIN);
+      channel.onmessage = (e) => { if (e.data === 'end') endElsewhere(); };
+      loginChannel.current = channel;
+    } catch { /* older WebViews use the storage event */ }
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      loginChannel.current?.close();
+      loginChannel.current = null;
+    };
+  }, [clearSessionCache, nextSessionSeq]);
+
   const logoutSession = useCallback(async () => {
+    if (sharedBrowserLogin()) {
+      try {
+        if (loginChannel.current) loginChannel.current.postMessage('end');
+        else {
+          localStorage.setItem(END_LOGIN, '1');
+          localStorage.removeItem(END_LOGIN);
+        }
+      } catch { /* storage may be unavailable, always finish this logout */ }
+    }
+    setToasts([]);
     const seq = nextSessionSeq();
     activeSessionKeyRef.current = null;
     clearSessionCache('wipe');

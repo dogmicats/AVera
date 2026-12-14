@@ -1750,6 +1750,16 @@ class SearchAndCurateService:
             "state=excluded.state,updated_at=excluded.updated_at "
             "WHERE state!=excluded.state OR meta_json!=excluded.meta_json OR source!=excluded.source",
             (user_id, kind, ck, actor, source, json.dumps(merged, ensure_ascii=False), state, now))
+        if not prev and state == "new":
+            # A changed title, rerun, second performer or other matching rule
+            # is not a fresh release. Never redate the historic radar on import.
+            conn.execute(
+                "INSERT OR IGNORE INTO personal_updates(user_id,canonical_key,kind,observed_at) "
+                "SELECT ?,?,'follow',? WHERE NOT EXISTS (SELECT 1 FROM radar_items "
+                "WHERE user_id=? AND canonical_key=? AND (kind<>? OR actor_key<>?) "
+                "AND state NOT IN ('ignored','folded_compilation'))",
+                (user_id, ck, now, user_id, ck, kind, actor),
+            )
         return dict(ok=True, canonical_key=ck, is_compilation=bool(reason), noise_reason=reason, state=state)
 
     @staticmethod

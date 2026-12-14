@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   BookOpen,
   Cast,
+  Check,
   Clock,
   Copy,
   Download,
@@ -21,6 +22,7 @@ import {
   MessageSquare,
   MoreHorizontal,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -118,6 +120,8 @@ import {
   SkeletonBlock,
 } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
+import { LocalPreview } from '@/components/LocalPreview';
+import { useTonight } from '@/components/Tonight';
 import type { ItemDetail, SubtitleSearchResult } from '@/types/amane';
 
 const detailTabs = ['overview', 'chapters', 'stills', 'highlights', 'files', 'reviews'] as const;
@@ -268,6 +272,7 @@ export const DetailPage: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { openTagModal, openLightbox, pushToast, capabilities, cloudPrefs, authUser } = useApp();
+  const tonight = useTonight();
   const isAdmin = !authUser || authUser.role === 'admin';
   const canCast = isAdmin || authUser?.can_cast !== false;
   const canEditMeta = isAdmin || authUser?.can_edit_meta === true;
@@ -276,6 +281,8 @@ export const DetailPage: React.FC = () => {
 
   const [params, setParams] = useSearchParams();
   const tab = detailTabs.find((key) => key === params.get('tab')) ?? 'overview';
+  const arrivalId = Number(params.get('arrival') || 0);
+  const arrivalNode = useRef<HTMLDivElement | null>(null);
   const rawMomentMs = params.get('moment_ms');
   const parsedMomentMs = rawMomentMs !== null && rawMomentMs.trim() !== '' ? Number(rawMomentMs) : NaN;
   const momentMs = Number.isFinite(parsedMomentMs) && parsedMomentMs >= 0 ? Math.floor(parsedMomentMs) : null;
@@ -391,6 +398,11 @@ export const DetailPage: React.FC = () => {
     enabled: metaId > 0,
   });
 
+  useEffect(() => {
+    if (tab !== 'files' || !arrivalId || streamsLoading || !detail) return;
+    const frame = requestAnimationFrame(() => arrivalNode.current?.scrollIntoView({ block: 'center' }));
+    return () => cancelAnimationFrame(frame);
+  }, [arrivalId, detail?.id, streamsLoading, tab]);
   const { data: savedStreamKey = '' } = useQuery({
     queryKey: ['stream-choice', metaId],
     queryFn: () => fetchStreamChoice(metaId),
@@ -522,6 +534,8 @@ export const DetailPage: React.FC = () => {
   if (!detail) {
     return <EmptyGlassState title="未找到影片详情" />;
   }
+
+  const inTonight = tonight.has(detail.id);
 
   const needsScrape = Boolean(detail.needs_scrape || canonicalKey.startsWith('NONSTD-') ||
     (!posterUrl && !detail.plot && !detail.actors?.length));
@@ -935,6 +949,31 @@ export const DetailPage: React.FC = () => {
                 </GlassCapsule>
                 {moreMenuOpen ? (
                   <div className="absolute right-0 mt-2 w-56 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] edge-light p-2 shadow-2xl z-50 space-y-1 text-xs">
+                    {tonight.available ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            tonight.toggle(detail.id);
+                            setMoreMenuOpen(false);
+                          }}
+                          className="w-full px-2.5 py-2 rounded-xl hover:bg-white/[0.08] text-left text-white/90 flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            {inTonight ? (
+                              <Check className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                            ) : (
+                              <Plus className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
+                            )}
+                            <span>{inTonight ? '移出今晚候选' : '加入今晚候选'}</span>
+                          </span>
+                          {tonight.count > 0 ? (
+                            <span className="text-[10px] text-[var(--text-faint)] tabular-nums">{tonight.count}</span>
+                          ) : null}
+                        </button>
+                        <div className="my-1 border-t border-[var(--stroke)]" />
+                      </>
+                    ) : null}
                     <div className="px-2.5 py-1 text-[10px] text-[var(--text-faint)]">外部播放器</div>
                     {([
                       ['mpv', '用 mpv 播放'],
@@ -1676,8 +1715,14 @@ export const DetailPage: React.FC = () => {
               return (
                 <div
                   key={st.key}
-                  className="p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2"
+                  ref={arrivalId > 0 && arrivalId === st.file_id ? arrivalNode : undefined}
+                  className={`p-3.5 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] space-y-2 ${
+                    arrivalId > 0 && arrivalId === st.file_id ? 'ring-1 ring-[var(--ink)]' : ''
+                  }`}
                 >
+                  {arrivalId > 0 && arrivalId === st.file_id ? (
+                    <span className="text-xs font-semibold text-[var(--ink)]">个人动态提到的版本</span>
+                  ) : null}
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-white truncate" title={label}>{label}</span>
                     <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">
@@ -1685,6 +1730,9 @@ export const DetailPage: React.FC = () => {
                     </span>
                   </div>
                   {copySrc ? <LocalCopySourceLine source={copySrc} /> : null}
+                  {copySrc?.kind === 'local' && copySrc.available ? (
+                    <LocalPreview itemId={detail.id} sourceId={st.file_id} />
+                  ) : null}
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-dim)]">
                     <div className="flex items-center gap-2">
                       {copySrc?.definition || st.definition ? <span>{copySrc?.definition || st.definition} ·</span> : null}

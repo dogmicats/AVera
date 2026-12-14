@@ -297,3 +297,15 @@ body,
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* Four stills need room for the cut label and clock, even on a narrow phone. */
+.tonight-choice:has([data-samples]) {
+  grid-column: span 2;
+  align-self: start;
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: start;
+}
+.tonight-choice:has([data-samples]) > :first-child {
+  width: 100%;
+}

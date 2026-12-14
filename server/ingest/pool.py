@@ -25,6 +25,8 @@ _RADAR_CHANNELS = ("actor_radar", "western_radar")
 
 def apply_radar_choice(conn, user_id: int, ck: str, state: str, now: str) -> None:
     """Run inside the radar transaction. A choice never dispatches to a downloader."""
+    if state in ("ignored", "new"):
+        conn.execute("DELETE FROM personal_updates WHERE user_id=? AND canonical_key=?", (user_id, ck))
     if state == "ignored":
         conn.execute(
             "INSERT OR IGNORE INTO tombstone_ledger(user_id, canonical_key, reason, source, created_at) "
@@ -37,6 +39,21 @@ def apply_radar_choice(conn, user_id: int, ck: str, state: str, now: str) -> Non
             (now, user_id, ck),
         )
     elif state in ("new", "wanted"):
+        if state == "wanted":
+            # An explicit wish can precede the channel's next import. Keep only
+            # the title here. No guessed URLs, downloader hooks or new rule.
+            conn.execute(
+                "INSERT OR IGNORE INTO subscription_pool_items("
+                "user_id,canonical_key,channel,decision,ingest_note,meta_json,created_at,updated_at) "
+                "SELECT r.user_id,r.canonical_key,CASE WHEN json_extract(r.meta_json,'$.is_western') "
+                "THEN 'western_radar' ELSE 'actor_radar' END,'wanted','',"
+                "json_object('title',json_extract(r.meta_json,'$.title')),?,? FROM radar_items r "
+                "WHERE r.user_id=? AND r.canonical_key=? AND r.state='wanted' "
+                "AND NOT EXISTS(SELECT 1 FROM tombstone_ledger WHERE user_id=? AND canonical_key=?) "
+                "AND NOT EXISTS(SELECT 1 FROM subscription_pool_items "
+                "WHERE user_id=? AND canonical_key=? AND channel IN (?,?)) LIMIT 1",
+                (now, now, user_id, ck, user_id, ck, user_id, ck, *_RADAR_CHANNELS),
+            )
         # A manual wish (including a specifically requested edition) has its own intent.
         conn.execute(
             "UPDATE subscription_pool_items SET decision=?, updated_at=? WHERE user_id=? AND canonical_key=? "
@@ -343,7 +360,7 @@ class SubscriptionPoolService:
                     if matches:
                         aliases[row["canonical_key"]] = matches
             for row in conn.execute(
-                "SELECT ci.canonical_key, cs.version_tags_json, cs.file_size, cs.has_external_sub, cs.is_online,"
+                "SELECT ci.canonical_key, ci.title, ci.number, cs.version_tags_json, cs.file_size, cs.has_external_sub, cs.is_online,"
                 "cs.item_id,cs.id AS source_id,cs.provider,cs.library_key,cs.file_path,cs.is_strm,cs.video_width,"
                 "cs.video_height,l.provider AS library_kind,CASE WHEN json_valid(cs.media_info_json) THEN "
                 "json_extract(cs.media_info_json,'$.zh_subtitle') END AS zh_subtitle "
@@ -358,7 +375,8 @@ class SubscriptionPoolService:
                 score, label = quality_score_of(tags, int(row["file_size"] or 0), sub)
                 evidence = OwnedEdition.from_source(row, Edition.from_tags(tags, sub), score, cloud_keys, cloud_roots)
                 for ck in ({key} | aliases.get(key, set())) & keys:
-                    entry = snap.setdefault(ck, {"score": -1, "editions": [], "is_online": False})
+                    entry = snap.setdefault(ck, {"score": -1, "editions": [], "is_online": False,
+                                                  "title": row["title"], "number": row["number"]})
                     entry["editions"].append(evidence)
                     entry["is_online"] |= evidence.online
                     if score > entry["score"]:
@@ -411,11 +429,12 @@ class SubscriptionPoolService:
             ).rowcount
             if not changed:
                 raise ValueError("这条内容已经变化，请刷新后重试。")
+            conn.execute("DELETE FROM personal_updates WHERE user_id=? AND pool_item_id=?", (user_id, item_id))
             if row["channel"] in _RADAR_CHANNELS:
                 conn.execute("UPDATE radar_items SET state='wanted',updated_at=? WHERE user_id=? AND canonical_key=? "
                              "AND state NOT IN ('ignored','folded_compilation')", (now, user_id, ck))
         if owned and evidence["target_met"]:
-            self._reconcile(user_id, {ck: owned})
+            self._reconcile(user_id, {ck: owned}, announce=False)
         return {"state": "fulfilled" if evidence["target_met"] else "wanted", **evidence}
 
     def _classify_vs_inventory(
@@ -771,6 +790,7 @@ class SubscriptionPoolService:
                     (now, item_id),
                 )
             elif decision == "defer":
+                uconn.execute("DELETE FROM personal_updates WHERE user_id=? AND canonical_key=?", (user_id, ck))
                 uconn.execute(
                     "UPDATE subscription_pool_items SET decision='deferred', updated_at=? WHERE id=?",
                     (now, item_id),
@@ -911,7 +931,7 @@ class SubscriptionPoolService:
                 )}
         return self._reconcile(user_id, self._inventory_snapshot(user_id, keys))
 
-    def _reconcile(self, user_id: int, inv: dict[str, dict[str, Any]]) -> int:
+    def _reconcile(self, user_id: int, inv: dict[str, dict[str, Any]], *, announce: bool = True, only_wanted: bool = False) -> int:
         if not inv:
             return 0
         now = utc_now_iso()
@@ -922,8 +942,8 @@ class SubscriptionPoolService:
             rows = uconn.execute(
                 "SELECT id, canonical_key, decision, ingest_note, meta_json FROM subscription_pool_items "
                 "WHERE user_id = ? AND decision IN ('new', 'pending', 'wanted', 'upgrade_available', 'deferred') "
-                "AND canonical_key IN (SELECT value FROM json_each(?))",
-                (user_id, json.dumps(list(inv))),
+                "AND (?=0 OR decision='wanted') AND canonical_key IN (SELECT value FROM json_each(?))",
+                (user_id, int(only_wanted), json.dumps(list(inv))),
             ).fetchall()
             for r in rows:
                 ck = r["canonical_key"]
@@ -941,6 +961,11 @@ class SubscriptionPoolService:
                 if not updated.rowcount:
                     continue
                 promoted += 1
+                if announce and r["decision"] == "wanted":
+                    uconn.execute(
+                        "INSERT OR REPLACE INTO personal_updates(user_id,canonical_key,kind,pool_item_id,observed_at) "
+                        "VALUES(?,?,'ready',?,?)", (user_id, ck, r["id"], now),
+                    )
                 if str(r["ingest_note"] or "").strip():
                     notes_to_inherit.append((ck, str(r["ingest_note"]).strip()))
 
