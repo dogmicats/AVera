@@ -1,3 +1,4 @@
+import { useChapterJump } from '@/components/PersonalMemory';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -100,6 +101,7 @@ const VALID_VIEWS = new Set<string>([
 
 export const DiscoverPage: React.FC = () => {
   const navigate = useNavigate();
+  const jumpChapter = useChapterJump("discovery");
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const { pushToast, openLightbox, cloudPrefs, authUser } = useApp();
@@ -1091,7 +1093,7 @@ export const DiscoverPage: React.FC = () => {
                       {plotTagDetail.scenes.map((sc, i) => (
                         <div
                           key={`${sc.metadata_id}-${sc.chapter_idx}-${i}`}
-                          onClick={() => navigate(`/play/${sc.metadata_id}?t=${Math.floor(sc.start_ms / 1000)}`)}
+                          onClick={() => void jumpChapter(sc.metadata_id, sc.start_ms)}
                           className="glass-card overflow-hidden cursor-pointer group"
                         >
                           <div className="relative aspect-video bg-black/50">

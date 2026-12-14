@@ -27,13 +27,13 @@ from PIL import Image, ImageFilter, ImageStat
 
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.domains.discovery import decode_base64_image
+from server.domains.discovery import ConcurrentMemoryEdit, decode_base64_image
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.streaming import CloudBlockCache
 from server.providers.base import source_filename
 from server.providers.fs_probe import PathState, probe_path
 
-PREVIEW_VERSION = 3
+PREVIEW_VERSION = 4
 SCAN_VERSION = 2
 COVER_KINDS = ("series", "tag", "studio", "actor", "library")
 _SAFE_PHOTO_RE = re.compile(r"^[0-9a-f]{8,64}\.(?:jpg|png|webp|gif)$")
@@ -184,6 +184,8 @@ class MediaExperienceDomainService:
         self.local_resolver = local_resolver
         self.image_url_fn: Callable[[str], str] | None = None
         self._sprite_lock = threading.Lock()
+        self._frame_locks = [threading.Lock() for _ in range(32)]
+        self._pick_locks = [threading.Lock() for _ in range(32)]
         self._sprite_inflight: set[int] = set()
         self._sprite_failure: dict[int, float] = {}
         self._sprite_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="avera-sprite")
@@ -216,10 +218,14 @@ class MediaExperienceDomainService:
     def resolve_photo_path(self, filename: str) -> Path | None:
         if not _SAFE_PHOTO_RE.match(filename or ""):
             return None
-        p = (self.photos_dir / filename).resolve()
-        if self.photos_dir.resolve() not in p.parents or not p.is_file():
-            return None
-        return p
+        # Self stored user covers and actor pictures together in photos/.
+        # Older AVera migrations copied that tree to actors/. Accept only
+        # the original content-addressed filename, never an arbitrary subpath.
+        for parent in (self.photos_dir, self.assets_dir / "actors"):
+            p = (parent / filename).resolve()
+            if p.parent == parent.resolve() and p.is_file():
+                return p
+        return None
 
     # ------------------------------------------------------------------
     # 1. Highlights, Frame Picks, Preview Sprite Sheet & Temp Cover
@@ -293,6 +299,72 @@ class MediaExperienceDomainService:
         tmp.unlink(missing_ok=True)
         return False
 
+    def preview_source(self, fid: int, *, iid: int = 0):
+        """Bind existing preview assets to a current local file, without probing remote media."""
+        from server.media.live_portrait import resolve_local_item_video
+        from server.domains.local_samples import local_revision
+        if not iid:
+            with self.db.catalog_db() as conn:
+                row = conn.execute("SELECT item_id FROM catalog_sources WHERE id=?", (fid,)).fetchone()
+            if not row:
+                return None
+            iid = row["item_id"]
+        resolved = resolve_local_item_video(self.db, iid, source_id=fid, exact=True)
+        try:
+            if resolved and resolved[0] == fid:
+                return resolved[1], local_revision(fid, resolved[1])
+        except OSError:
+            pass
+        return None
+
+    def preview_asset(self, fid: int, ms: int | None, version: int, revision: str):
+        """A stale address cannot display a new cut, even when its source ID is reused."""
+        selected = self.preview_source(fid)
+        if not selected or (version and version != PREVIEW_VERSION) or (revision and revision != selected[1]):
+            return None
+        if ms is not None:
+            path = self.frames_dir / str(fid) / f"{ms}.v{PREVIEW_VERSION}.{selected[1]}.jpg"
+        else:
+            folder = self.preview_dir / str(fid)
+            try:
+                data = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+                if data.get("v") != PREVIEW_VERSION or data.get("revision") != selected[1]:
+                    return None
+            except (OSError, ValueError, AttributeError):
+                return None
+            path = folder / "sprite.jpg"
+        return path if path.is_file() else None
+
+    def _sample_highlights(self, src, positions):
+        from server.domains.local_samples import local_revision
+        fid = int(src["id"])
+        selected = None if src["guarded"] else self.preview_source(fid, iid=src["cid"])
+        if not selected:
+            return []
+        path, revision = selected
+        folder = self.frames_dir / str(fid)
+        samples = []
+        with self._frame_locks[fid % len(self._frame_locks)]:
+            try:
+                for ms in positions:
+                    fp = folder / f"{ms}.v{PREVIEW_VERSION}.{revision}.jpg"
+                    if not fp.is_file() and not self._extract_frame(path, ms, fp, width=320):
+                        continue
+                    if fp.is_file():
+                        url = f"/api/user/highlights/{fid}/{ms}.jpg?v={PREVIEW_VERSION}&rev={revision}"
+                        samples.append({"t": round(ms / 1000, 3), "ms": ms, "url": self._pub_url(url),
+                                        "picked": False, "file_id": fid, "file_key": f"f{fid}", "revision": revision})
+                if revision != local_revision(fid, path):
+                    return []
+                # Restrict rotation to generated previews. Never reclaim picks or custom covers.
+                files = sorted(folder.glob("*.v*.*.jpg"), key=lambda f: f.stat().st_mtime_ns, reverse=True)
+                keep = {f"{ms}.v{PREVIEW_VERSION}.{revision}.jpg" for ms in positions}
+                for old in [p for p in files if p.name not in keep][max(0, 96-len(keep)):]:
+                    old.unlink(missing_ok=True)
+            except OSError:
+                return []
+        return samples
+
     def get_highlights(
         self,
         canonical_key: str,
@@ -311,47 +383,45 @@ class MediaExperienceDomainService:
         eff_seed = fid if seed is None else int(seed)
         is_cloud = src["guarded"]
 
-        items: list[dict[str, Any]] = []
-        pending = 0
-        if dur > 0:
-            ms_list = self._positions(dur, count, eff_seed)
-            for ms in ms_list:
-                fp = self.frames_dir / str(fid) / f"{ms}.jpg"
-                if not fp.is_file() and not is_cloud:
-                    self._extract_frame(self._resolve_local(src["file_path"]), ms, fp, width=320)
-                if fp.is_file():
-                    items.append({"t": round(ms / 1000.0, 1), "ms": ms, "url": self._pub_url(f"/api/user/highlights/{fid}/{ms}.jpg"), "picked": False})
-                else:
-                    pending += 1
+        from server.domains import playback_history
+        from server.domains.personal_memory import locate, pick_url
+        from server.ingest.inventory import inventory_scope
+        allowed = inventory_scope(self.db, user_id)
+        versions = playback_history.sources_for(self.db, [canonical_key], allowed)[canonical_key]
+        positions = self._positions(dur, count, eff_seed) if dur > 0 else []
+        items = self._sample_highlights(src, positions) if positions else []
+        pending = len(positions) - len(items)
 
         # Merge user picks
         with self.db.user_db() as uconn:
             picks = uconn.execute(
-                "SELECT file_id, ms, strong FROM frame_picks WHERE user_id = ? AND canonical_key = ? ORDER BY ms ASC",
+                "SELECT file_id, ms, strong, source_stamp, file_revision FROM frame_picks WHERE user_id = ? AND canonical_key = ? ORDER BY ms ASC",
                 (user_id, canonical_key),
             ).fetchall()
         from server.media.live_portrait import get_live_highlight_path
 
-        by_ms = {it["ms"]: it for it in items}
+        by_time = {(it["file_id"], it["ms"]): it for it in items}
         for pk in picks:
-            pms = int(pk["ms"])
-            pfid = int(pk["file_id"]) or fid
-            lc_path = get_live_highlight_path(self.assets_dir, pfid, pms)
-            lc_url = self._pub_url(f"/api/user/highlights/live/{pfid}/{pms}.webp") if lc_path else ""
-            if pms in by_ms:
-                by_ms[pms]["picked"] = True
-                if lc_url:
-                    by_ms[pms]["live_clip"] = lc_url
-            else:
-                entry = {
-                    "t": round(pms / 1000.0, 1),
-                    "ms": pms,
-                    "url": self._pub_url(f"/api/user/highlights/pick/{pfid}/{pms}.jpg"),
-                    "picked": True,
-                }
-                if lc_url:
-                    entry["live_clip"] = lc_url
+            pms, pfid = int(pk["ms"]), int(pk["file_id"])
+            if pfid <= 0 or (source_id and pfid != fid):
+                continue
+            fk = f"f{pfid}" if pfid else ""
+            if allowed is not None and fk not in versions:
+                continue
+            sid, state, label = locate({"fk": fk, "stamp": pk["source_stamp"], "revision": pk["file_revision"]}, versions)
+            exact = bool(sid == pfid and state == "matched")
+            entry = by_time.get((pfid, pms))
+            if entry is None:
+                entry = {"t": round(pms / 1000.0, 3), "ms": pms, "url": ""}
                 items.append(entry)
+            entry.pop("revision", None)
+            entry.update(picked=True, file_id=pfid, file_key=fk, file_label=label,
+                         version_status="matched" if exact else "unmatched")
+            entry["url"] = ""
+            if pfid > 0 and (self.picks_dir / str(pfid) / f"{pms}.jpg").is_file():
+                entry["url"] = pick_url(pfid, pms)
+            if pfid > 0 and get_live_highlight_path(self.assets_dir, pfid, pms):
+                entry["live_clip"] = pick_url(pfid, pms, live=True)
         items.sort(key=lambda x: x["ms"])
         return {
             "ok": True,
@@ -384,120 +454,188 @@ class MediaExperienceDomainService:
         if not src:
             return {"ok": False, "reason": "未找到可用片源"}
         fid = int(src["id"])
-        dur = float(src.get("duration_sec") or src.get("runtime_sec") or 0)
+        # NFO runtime may refer to a shorter edit than the one playing.
+        dur = float(src.get("duration_sec") or 0)
         t_clamped = max(0.0, min(float(t_sec), max(0.0, dur - 0.5))) if dur > 0 else max(0.0, float(t_sec))
         ms = int(round(t_clamped * 1000))
-        dst = self.picks_dir / str(fid) / f"{ms}.jpg"
-        if src["is_strm"] or src["provider"] not in ("local", "legacy_amane"):
-            return {"ok": False, "reason": "此链接不支持直接截帧。可以从本地文件截取画面。"}
-        extracted = self._extract_frame(self._resolve_local(src["file_path"]), ms, dst, width=1280)
-        if source_id and (not extracted or not dst.is_file()):
-            return {"ok": False, "reason": "当前版本暂时无法截帧，请检查片源后重试。"}
-        luma = 120.0
-        strong = 0
-        if extracted and dst.is_file():
-            sc = score_image_frame(dst)
-            luma = sc["luma"]
-            strong = 1 if (25.0 <= luma <= 240.0 and dst.stat().st_size >= 40000) else 0
-        live_clip_url = ""
-        resolved_local = resolve_local_item_video(self.db, int(src["cid"]), source_id=fid)
-        if resolved_local and resolved_local[0] == fid:
-            _sid, local_path, _ldur = resolved_local
-            lc_res = generate_live_highlight_clip(
-                local_path,
-                self.assets_dir,
-                fid,
-                ms,
-                duration_sec=max(1.5, min(5.0, float(duration_sec or 2.5))),
-            )
-            if lc_res.get("ok"):
-                live_clip_url = self._pub_url(f"/api/user/highlights/live/{fid}/{ms}.webp")
-        url = f"/api/user/highlights/pick/{fid}/{ms}.jpg"
-        now = utc_now_iso()
-        with self.db.user_db() as uconn:
-            uconn.execute(
-                "INSERT INTO frame_picks(user_id, canonical_key, file_id, ms, strong, created_at) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(user_id, canonical_key, file_id, ms) DO UPDATE SET strong=excluded.strong",
-                (user_id, canonical_key, fid, ms, strong, now),
-            )
-            if strong == 1:
-                uconn.execute(
-                    "INSERT OR IGNORE INTO still_likes(user_id, canonical_key, url, ratio, created_at) VALUES(?,?,?,0.0,?)",
-                    (user_id, canonical_key, url, now),
-                )
-        out = {
-            "ok": True,
-            "id": int(src["cid"]),
-            "canonical_key": canonical_key,
-            "file_key": f"f{fid}",
-            "t": round(ms / 1000.0, 1),
-            "ms": ms,
-            "url": self._pub_url(url),
-            "picked": True,
-            "still": bool(strong),
-            "luma": luma,
-        }
-        if live_clip_url:
-            out["live_clip"] = live_clip_url
-        return out
+        with self._pick_locks[hash((canonical_key, ms)) % len(self._pick_locks)]:
+            dst = self.picks_dir / str(fid) / f"{ms}.jpg"
+            if src["is_strm"] or src["provider"] not in ("local", "legacy_amane"):
+                return {"ok": False, "reason": "此链接不支持直接截帧。可以从本地文件截取画面。"}
+            from server.domains import playback_history
+            from server.domains.local_samples import local_revision
+            from server.domains.personal_memory import pick_url
+            from server.ingest.inventory import inventory_scope
+            from server.media.fingerprint import compute_oshash
 
-    def set_snap_still(self, canonical_key: str, ms: int, still: bool, *, user_id: int = 1) -> dict[str, Any]:
-        strong = 1 if still is True else 0
+            _, stamp = playback_history.check_source(self.db, canonical_key, f"f{fid}", inventory_scope(self.db, user_id))
+            revision = ""
+            resolved_local = resolve_local_item_video(self.db, int(src["cid"]), source_id=fid, exact=True)
+            path = self._resolve_local(src["file_path"])
+            if resolved_local:
+                path = resolved_local[1]
+                try:
+                    revision = local_revision(fid, path)
+                    digest = compute_oshash(path)
+                    if digest:
+                        measured = f"{digest}:{path.stat().st_size}"
+                        if stamp and stamp != measured:
+                            return {"ok": False, "reason": "片源已变化，请重新扫描，再从新版本截取画面。"}
+                        stamp = measured
+                except OSError:
+                    return {"ok": False, "reason": "文件暂时离线，请重新连接后再试。"}
+            elif source_id and not src["guarded"]:
+                return {"ok": False, "reason": "当前版本暂时无法截帧，请检查片源后重试。"}
+            with self.db.user_db() as conn:
+                older = conn.execute(
+                    "SELECT file_revision,source_stamp FROM frame_picks WHERE file_id=? AND ms=?", (fid, ms),
+                ).fetchall()
+            if not older and dst.is_file():
+                # Never adopt a frame left by an uncommitted extraction.
+                from server.media.live_portrait import delete_live_highlight_clip
+                dst.unlink(missing_ok=True)
+                delete_live_highlight_clip(self.assets_dir, fid, ms)
+            if any((r["file_revision"] and r["file_revision"] != revision)
+                   or (r["source_stamp"] and stamp and r["source_stamp"] != stamp) for r in older):
+                return {"ok": False, "reason": "这一秒已有旧版画面。已为你保留，请换个位置截取。"}
+            extracted = self._extract_frame(path, ms, dst, width=1280)
+            if source_id and (not extracted or not dst.is_file()):
+                return {"ok": False, "reason": "当前版本暂时无法截帧，请检查片源后重试。"}
+            luma = 120.0
+            strong = 0
+            if extracted and dst.is_file():
+                sc = score_image_frame(dst)
+                luma = sc["luma"]
+                strong = 1 if (25.0 <= luma <= 240.0 and dst.stat().st_size >= 40000) else 0
+            live_clip_url = ""
+            if resolved_local and resolved_local[0] == fid:
+                _sid, local_path, _ldur = resolved_local
+                lc_res = generate_live_highlight_clip(
+                    local_path,
+                    self.assets_dir,
+                    fid,
+                    ms,
+                    duration_sec=max(1.5, min(5.0, float(duration_sec or 2.5))),
+                )
+                if lc_res.get("ok"):
+                    live_clip_url = pick_url(fid, ms, live=True)
+            if revision:
+                try:
+                    if local_revision(fid, path) != revision:
+                        return {"ok": False, "reason": "截帧期间源文件变了。请重新打开影片，再试一次。"}
+                except OSError:
+                    return {"ok": False, "reason": "文件已离线，请重新连接后再截帧。"}
+            url = f"/api/user/highlights/pick/{fid}/{ms}.jpg"
+            now = utc_now_iso()
+            with self.db.user_db() as uconn:
+                uconn.execute(
+                    "INSERT INTO frame_picks(user_id,canonical_key,file_id,ms,strong,created_at,source_stamp,file_revision) "
+                    "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id,canonical_key,file_id,ms) DO UPDATE SET "
+                    "strong=excluded.strong,source_stamp=excluded.source_stamp,file_revision=excluded.file_revision",
+                    (user_id, canonical_key, fid, ms, strong, now, stamp, revision),
+                )
+                if strong == 1:
+                    uconn.execute(
+                        "INSERT OR IGNORE INTO still_likes(user_id, canonical_key, url, ratio, created_at) VALUES(?,?,?,0.0,?)",
+                        (user_id, canonical_key, url, now),
+                    )
+            out = {
+                "ok": True,
+                "id": int(src["cid"]),
+                "canonical_key": canonical_key,
+                "file_key": f"f{fid}",
+                "t": round(ms / 1000.0, 1),
+                "ms": ms,
+                "url": pick_url(fid, ms) if extracted else "",
+                "file_id": fid,
+                "picked": True,
+                "still": bool(strong),
+                "luma": luma,
+            }
+            if live_clip_url:
+                out["live_clip"] = live_clip_url
+            return out
+
+    @staticmethod
+    def _picked_edition(conn, uid, ck, ms, sid):
+        matches = conn.execute(
+            "SELECT file_id FROM frame_picks WHERE user_id=? AND canonical_key=? AND ms=? AND (?=0 OR file_id=?)",
+            (uid, ck, int(ms), sid, sid),
+        ).fetchall()
+        if not matches:
+            raise FileNotFoundError("未找到对应截帧记录")
+        if len(matches) > 1:
+            raise ValueError("同一时刻留有多个版本的画面，请只选择其中一张。")
+        return int(matches[0]["file_id"])
+
+    def set_snap_still(self, canonical_key: str, ms: int, still: bool, *, user_id: int = 1,
+                       source_id: int = 0) -> dict[str, Any]:
+        strong = int(still is True)
         with self.db.user_db() as uconn:
-            row = uconn.execute(
-                "SELECT file_id FROM frame_picks WHERE user_id = ? AND canonical_key = ? AND ms = ?",
-                (user_id, canonical_key, int(ms)),
-            ).fetchone()
-            if not row:
-                raise FileNotFoundError("未找到对应截帧记录")
-            fid = int(row["file_id"])
+            uconn.execute("BEGIN IMMEDIATE")
+            fid = self._picked_edition(uconn, user_id, canonical_key, ms, source_id)
             uconn.execute(
-                "UPDATE frame_picks SET strong = ? WHERE user_id = ? AND canonical_key = ? AND ms = ?",
-                (strong, user_id, canonical_key, int(ms)),
+                "UPDATE frame_picks SET strong=? WHERE user_id=? AND canonical_key=? AND ms=? AND file_id=?",
+                (strong, user_id, canonical_key, int(ms), fid),
             )
             url = f"/api/user/highlights/pick/{fid}/{int(ms)}.jpg"
-            if strong == 1:
+            if strong:
                 uconn.execute(
                     "INSERT OR IGNORE INTO still_likes(user_id, canonical_key, url, ratio, created_at) VALUES(?,?,?,0.0,?)",
                     (user_id, canonical_key, url, utc_now_iso()),
                 )
             else:
-                uconn.execute(
-                    "DELETE FROM still_likes WHERE user_id = ? AND canonical_key = ? AND url = ?",
-                    (user_id, canonical_key, url),
-                )
+                uconn.execute("DELETE FROM still_likes WHERE user_id=? AND canonical_key=? AND url=?",
+                              (user_id, canonical_key, url))
         return {"ok": True, "still": bool(strong)}
 
-    def delete_snap(self, canonical_key: str, ms: int, *, user_id: int = 1) -> dict[str, Any]:
-        from server.media.live_portrait import delete_live_highlight_clip
+    def delete_snap(self, canonical_key: str, ms: int, *, user_id: int = 1, source_id: int = 0) -> dict[str, Any]:
+        with self._pick_locks[hash((canonical_key, ms)) % len(self._pick_locks)]:
+            from server.media.live_portrait import delete_live_highlight_clip
 
-        with self.db.user_db() as uconn:
-            rows = uconn.execute(
-                "SELECT file_id FROM frame_picks WHERE user_id = ? AND canonical_key = ? AND ms = ?",
-                (user_id, canonical_key, int(ms)),
-            ).fetchall()
-            uconn.execute(
-                "DELETE FROM frame_picks WHERE user_id = ? AND canonical_key = ? AND ms = ?",
-                (user_id, canonical_key, int(ms)),
-            )
-            for r in rows:
-                fid = int(r["file_id"])
-                url = f"/api/user/highlights/pick/{fid}/{int(ms)}.jpg"
+            with self.db.user_db() as uconn:
+                uconn.execute("BEGIN IMMEDIATE")
+                try:
+                    fid = self._picked_edition(uconn, user_id, canonical_key, ms, source_id)
+                except FileNotFoundError:
+                    return {"ok": True}
                 uconn.execute(
-                    "DELETE FROM still_likes WHERE user_id = ? AND canonical_key = ? AND url = ?",
-                    (user_id, canonical_key, url),
+                    "DELETE FROM frame_picks WHERE user_id=? AND canonical_key=? AND ms=? AND file_id=?",
+                    (user_id, canonical_key, int(ms), fid),
                 )
-                delete_live_highlight_clip(self.assets_dir, fid, int(ms))
-        return {"ok": True}
+                url = f"/api/user/highlights/pick/{fid}/{int(ms)}.jpg"
+                uconn.execute("DELETE FROM still_likes WHERE user_id=? AND canonical_key=? AND url=?",
+                              (user_id, canonical_key, url))
+                if not uconn.execute("SELECT 1 FROM frame_picks WHERE file_id=? AND ms=? LIMIT 1", (fid, int(ms))).fetchone():
+                    delete_live_highlight_clip(self.assets_dir, fid, int(ms))
+                    try:
+                        (self.picks_dir / str(fid) / f"{int(ms)}.jpg").unlink(missing_ok=True)
+                    except OSError:
+                        # The private image route no longer permits reading a removed pick.
+                        pass
+            return {"ok": True}
 
     def list_picks(self, *, limit: int = 200, user_id: int = 1, sign_fn: Callable[[int], dict[str, Any]] | None = None) -> dict[str, Any]:
+        from server.domains import playback_history
+        from server.domains.personal_memory import locate, pick_url
+        from server.ingest.inventory import inventory_scope
+
         lim = max(1, min(500, int(limit or 200)))
+        allowed = inventory_scope(self.db, user_id)
+        where, args = "user_id=?", (user_id,)
+        if allowed is not None:
+            with self.db.catalog_db() as catalog:
+                visible = [r[0] for r in catalog.execute(
+                    "SELECT id FROM catalog_sources WHERE library_key IN (SELECT value FROM json_each(?))",
+                    (json.dumps(sorted(allowed)),),
+                )]
+            where += " AND file_id IN (SELECT value FROM json_each(?))"
+            args += (json.dumps(visible),)
         with self.db.user_db() as uconn:
-            total = int(uconn.execute("SELECT COUNT(*) FROM frame_picks WHERE user_id = ?", (user_id,)).fetchone()[0])
+            total = int(uconn.execute("SELECT COUNT(*) FROM frame_picks WHERE " + where, args).fetchone()[0])
             rows = uconn.execute(
-                "SELECT canonical_key, file_id, ms, strong, created_at FROM frame_picks "
-                "WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
-                (user_id, lim),
+                "SELECT canonical_key,file_id,ms,strong,created_at,source_stamp,file_revision FROM frame_picks WHERE " + where +
+                " ORDER BY created_at DESC, ms DESC LIMIT ?", (*args, lim),
             ).fetchall()
         cks = list({str(r["canonical_key"]) for r in rows})
         meta: dict[str, dict[str, Any]] = {}
@@ -513,6 +651,7 @@ class MediaExperienceDomainService:
                         meta[str(cr["canonical_key"])] = dict(cr)
         from server.media.live_portrait import get_live_highlight_path
 
+        versions = playback_history.sources_for(self.db, cks, allowed)
         items = []
         for r in rows:
             ck = str(r["canonical_key"])
@@ -520,8 +659,13 @@ class MediaExperienceDomainService:
             iid = int(m.get("id") or 0)
             fid = int(r["file_id"])
             pms = int(r["ms"])
-            lc_path = get_live_highlight_path(self.assets_dir, fid, pms)
+            lc_path = get_live_highlight_path(self.assets_dir, fid, pms) if fid > 0 else None
+            target, status, label = locate({
+                "fk": f"f{fid}" if fid > 0 else "", "stamp": r["source_stamp"], "revision": r["file_revision"],
+            }, versions[ck])
+            fk = f"f{target}" if target else ""
             entry: dict[str, Any] = {
+                "file_key": fk, "file_label": label, "version_status": status,
                 "metadata_id": iid,
                 "canonical_key": ck,
                 "file_id": fid,
@@ -529,13 +673,13 @@ class MediaExperienceDomainService:
                 "t": round(pms / 1000.0, 1),
                 "still": bool(r["strong"]),
                 "created_at": str(r["created_at"]),
-                "url": self._pub_url(f"/api/user/highlights/pick/{fid}/{pms}.jpg"),
+                "url": pick_url(fid, pms) if fid > 0 and (self.picks_dir / str(fid) / f"{pms}.jpg").is_file() else "",
                 "number": str(m.get("number") or ck),
                 "title": str(m.get("title") or ""),
                 "poster": sign_fn(iid).get("thumb_md", "") if (sign_fn and iid and m.get("poster_path")) else "",
             }
             if lc_path:
-                entry["live_clip"] = self._pub_url(f"/api/user/highlights/live/{fid}/{pms}.webp")
+                entry["live_clip"] = pick_url(fid, pms, live=True)
             items.append(entry)
         return {"items": items, "total": total}
 
@@ -544,23 +688,23 @@ class MediaExperienceDomainService:
         if not src:
             return {"ok": False, "pending": False, "file_id": 0, "reason": "无可用片源"}
         fid = int(src["id"])
+        if src["guarded"]:
+            return {"ok": False, "pending": False, "file_id": fid, "reason": "网盘片源不自动生成预览，可以直接播放。"}
+        selected = self.preview_source(fid, iid=src["cid"])
+        if not selected:
+            return {"ok": False, "pending": False, "file_id": fid, "reason": "这版影片暂时无法生成本地预览"}
+        path, revision = selected
         meta_p = self.preview_dir / str(fid) / "meta.json"
         sprite_p = self.preview_dir / str(fid) / "sprite.jpg"
         if meta_p.is_file() and sprite_p.is_file():
             try:
                 cached = json.loads(meta_p.read_text(encoding="utf-8"))
-                if int(cached.get("v") or 0) == PREVIEW_VERSION:
-                    cached["url"] = self._pub_url(f"/api/user/preview/{fid}/sprite.jpg?v={PREVIEW_VERSION}")
+                if cached.get("v") == PREVIEW_VERSION and cached.get("revision") == revision:
+                    cached["url"] = self._pub_url(f"/api/user/preview/{fid}/sprite.jpg?v={PREVIEW_VERSION}&rev={revision}")
                     return {"ok": True, **cached}
             except Exception:
                 pass
-        if src["guarded"]:
-            return {"ok": False, "pending": False, "file_id": fid, "reason": "网盘防风控模式不自动生成进度条雪碧图"}
-        from server.media.live_portrait import resolve_local_item_video
-        selected = resolve_local_item_video(self.db, src["cid"], source_id=fid)
-        if not selected or selected[0] != fid:
-            return {"ok": False, "pending": False, "file_id": fid, "reason": "这版影片暂时无法生成本地预览"}
-        if not self._kick_preview_sprite(fid, selected[1], float(src.get("duration_sec") or 0)):
+        if not self._kick_preview_sprite(fid, path, float(src.get("duration_sec") or 0)):
             return {"ok": False, "pending": False, "file_id": fid, "reason": "这版影片的预览暂不可用，可稍后再试。"}
         return {"ok": False, "pending": True, "file_id": fid, "reason": "预览图生成中"}
 
@@ -616,6 +760,8 @@ class MediaExperienceDomainService:
     def _build_preview_sprite(self, fid: int, src_path: Path, dur_sec: float) -> bool:
         if not shutil.which("ffmpeg") or not src_path.is_file() or dur_sec <= 5:
             return False
+        from server.domains.local_samples import local_revision
+        revision = local_revision(fid, src_path)
         tile_w, tile_h = 160, 90
         interval = max(10, min(120, int(round(dur_sec / 60.0))))
         count = max(1, min(100, int(dur_sec // interval)))
@@ -645,9 +791,14 @@ class MediaExperienceDomainService:
 
             proc = run_ffmpeg_guarded(cmd, mode="heavy", timeout=90, wait_timeout=1.0)
             if proc.returncode == 0 and sprite_tmp.is_file() and sprite_tmp.stat().st_size > 1000:
+                if revision != local_revision(fid, src_path):
+                    sprite_tmp.unlink(missing_ok=True)
+                    return False
+                meta_dst.unlink(missing_ok=True)
                 os.replace(sprite_tmp, sprite_dst)
                 meta = {
                     "v": PREVIEW_VERSION,
+                    "revision": revision,
                     "file_id": fid,
                     "duration": round(dur_sec, 1),
                     "interval": interval,
@@ -719,7 +870,9 @@ class MediaExperienceDomainService:
                 continue
             for p in list(root.rglob("*")):
                 if p.is_file():
-                    if what == "frames" and (self.preview_dir in p.parents or self.picks_dir in p.parents):
+                    if self.picks_dir in p.parents or p.name.endswith(".cover.jpg"):
+                        continue
+                    if root == self.frames_dir and self.preview_dir in p.parents:
                         continue
                     try:
                         p.unlink(missing_ok=True)
@@ -819,41 +972,62 @@ class MediaExperienceDomainService:
         ext = [dict(r, mine=False) for r in self.list_catalog_comments(canonical_key, user_id=user_id)]
         return mine + ext
 
-    def add_comment(self, canonical_key: str, body: str, *, user_id: int = 1) -> dict[str, Any]:
+    def add_comment(self, canonical_key: str, body: str, *, user_id: int = 1, client_id: str = "") -> dict[str, Any]:
         text = (body or "").strip()
         if not text or len(text) > 4000:
             raise ValueError("影评内容需为 1–4000 字")
         now = utc_now_iso()
         with self.db.user_db() as uconn:
+            # A browser may lose the reply after the note was committed. A
+            # retry can refer only to that user's submission for this work.
+            if client_id and not re.fullmatch("[0-9a-f]{32}", client_id):
+                raise ValueError("请重新打开笔记后再试")
             cur = uconn.execute(
-                "INSERT INTO user_comments(user_id, canonical_key, body, created_at, updated_at) VALUES(?,?,?,?,?)",
-                (user_id, canonical_key, text, now, now),
+                "INSERT INTO user_comments(user_id,canonical_key,body,created_at,updated_at,client_id) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,canonical_key,client_id) WHERE client_id != '' DO NOTHING",
+                (user_id, canonical_key, text, now, now, client_id),
             )
+            if not cur.rowcount:
+                original = uconn.execute(
+                    "SELECT id,body,created_at FROM user_comments WHERE user_id=? AND canonical_key=? AND client_id=?",
+                    (user_id, canonical_key, client_id),
+                ).fetchone()
+                if original["body"] != text:
+                    raise ConcurrentMemoryEdit("这条笔记已经保存，之后又有改动。请先查看现在的内容。")
+                return {"ok": True, **dict(original)}
             cid = int(cur.lastrowid)
         return {"ok": True, "id": cid, "body": text, "created_at": now}
 
-    def update_comment(self, canonical_key: str, comment_id: int, body: str, *, user_id: int = 1) -> dict[str, Any]:
+    def update_comment(self, canonical_key: str, comment_id: int, body: str, *, user_id: int = 1,
+                       previous_body: str | None = None) -> dict[str, Any]:
         text = (body or "").strip()
         if not text or len(text) > 4000:
             raise ValueError("影评内容需为 1–4000 字")
         with self.db.user_db() as uconn:
             cur = uconn.execute(
-                "UPDATE user_comments SET body = ?, updated_at = ? WHERE id = ? AND user_id = ? AND canonical_key = ?",
-                (text, utc_now_iso(), comment_id, user_id, canonical_key),
+                "UPDATE user_comments SET body = ?, updated_at = ? WHERE id = ? AND user_id = ? AND canonical_key = ? "
+                "AND (? IS NULL OR body = ? OR body = ?)",
+                (text, utc_now_iso(), comment_id, user_id, canonical_key, previous_body, previous_body, text),
             )
             if cur.rowcount == 0:
+                if previous_body is not None:
+                    raise ConcurrentMemoryEdit("原笔记已经变更或被删除。你可以另存为新笔记。")
                 raise FileNotFoundError("影评不存在")
         return {"ok": True, "id": comment_id, "body": text}
 
-    def delete_comment(self, canonical_key: str, comment_id: int | None = None, *, user_id: int = 1) -> dict[str, Any]:
+    def delete_comment(self, canonical_key: str, comment_id: int | None = None, *, user_id: int = 1,
+                       previous_body: str | None = None) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             if comment_id is None:
                 uconn.execute("DELETE FROM user_comments WHERE user_id = ? AND canonical_key = ?", (user_id, canonical_key))
             else:
-                uconn.execute(
-                    "DELETE FROM user_comments WHERE id = ? AND user_id = ? AND canonical_key = ?",
-                    (comment_id, user_id, canonical_key),
+                cur = uconn.execute(
+                    "DELETE FROM user_comments WHERE id = ? AND user_id = ? AND canonical_key = ? "
+                    "AND (? IS NULL OR body = ?)",
+                    (comment_id, user_id, canonical_key, previous_body, previous_body),
                 )
+                if cur.rowcount == 0 and previous_body is not None:
+                    raise ConcurrentMemoryEdit("原笔记已经变更或被删除，请核对最新内容。")
         return {"ok": True}
 
     def list_my_comments(
@@ -1076,11 +1250,13 @@ class MediaExperienceDomainService:
         final_t_ms = max(0, min(86400000, times[0] if times else 0))
         sources = self._item_sources_map(canonical_key, allowed_library_keys)
         fk = self._annotation_file_key(file_key, sources)
+        from server.domains import playback_history
+        _, stamp = playback_history.check_source(self.db, canonical_key, fk, allowed_library_keys)
         now = utc_now_iso()
         with self.db.user_db() as uconn:
             cur = uconn.execute(
-                "INSERT INTO annotations(user_id, canonical_key, file_key, t_ms, body, created_at, source_uid) VALUES(?,?,?,?,?,?,?)",
-                (user_id, canonical_key, fk, final_t_ms, clean_text, now, f"local:{uuid4().hex}"),
+                "INSERT INTO annotations(user_id, canonical_key, file_key, t_ms, body, created_at, source_uid,source_stamp) VALUES(?,?,?,?,?,?,?,?)",
+                (user_id, canonical_key, fk, final_t_ms, clean_text, now, f"local:{uuid4().hex}", stamp),
             )
             aid = int(cur.lastrowid)
         return self._annotation_item({
@@ -1094,11 +1270,13 @@ class MediaExperienceDomainService:
     ) -> dict[str, Any]:
         sources = self._item_sources_map(canonical_key, allowed_library_keys)
         fk = self._annotation_file_key(file_key, sources, assigning=True)
+        from server.domains import playback_history
+        _, stamp = playback_history.check_source(self.db, canonical_key, fk, allowed_library_keys)
         with self.db.user_db() as uconn:
             row = uconn.execute(
-                "UPDATE annotations SET file_key=?, needs_version_match=0 WHERE id=? AND user_id=? AND canonical_key=? "
+                "UPDATE annotations SET file_key=?, source_stamp=?, needs_version_match=0 WHERE id=? AND user_id=? AND canonical_key=? "
                 "RETURNING id, canonical_key, file_key, legacy_file_key, needs_version_match, t_ms, body, created_at",
-                (fk, annotation_id, user_id, canonical_key),
+                (fk, stamp, annotation_id, user_id, canonical_key),
             ).fetchone()
             if row is None:
                 raise ValueError("弹幕不存在或不属于当前影片")
@@ -1252,12 +1430,25 @@ class MediaExperienceDomainService:
         lim = max(1, min(200, int(limit or 200)))
         off = max(0, int(offset or 0))
         ord_sql = "RANDOM()" if order == "random" else "created_at DESC, rowid DESC"
+        from server.ingest.inventory import inventory_scope, owned_condition
+        from server.domains.personal_memory import pick_url
+        allowed = inventory_scope(self.db, user_id)
+        filters = "user_id=? AND url NOT LIKE 'legacy:pick:%'"
+        args = (user_id,)
+        if allowed is not None:
+            where, params = owned_condition(allowed)
+            with self.db.catalog_db() as conn:
+                keys = [row[0] for row in conn.execute(
+                    "SELECT ci.canonical_key FROM catalog_items ci WHERE " + where, params,
+                )]
+            filters += " AND canonical_key IN (SELECT value FROM json_each(?))"
+            args += (json.dumps(keys),)
         with self.db.user_db() as uconn:
-            total = int(uconn.execute("SELECT COUNT(*) FROM still_likes WHERE user_id = ?", (user_id,)).fetchone()[0])
+            total = int(uconn.execute("SELECT COUNT(*) FROM still_likes WHERE " + filters, args).fetchone()[0])
             rows = uconn.execute(
                 f"SELECT canonical_key, url, ratio, created_at FROM still_likes "
-                f"WHERE user_id = ? ORDER BY {ord_sql} LIMIT ? OFFSET ?",
-                (user_id, lim, off),
+                f"WHERE {filters} ORDER BY {ord_sql} LIMIT ? OFFSET ?",
+                (*args, lim, off),
             ).fetchall()
         cks = list({str(r["canonical_key"]) for r in rows})
         meta: dict[str, dict[str, Any]] = {}
@@ -1275,12 +1466,14 @@ class MediaExperienceDomainService:
         for r in rows:
             ck = str(r["canonical_key"])
             m = meta.get(ck) or {}
+            raw = str(r["url"])
+            frame = re.fullmatch(r"/api/user/highlights/pick/(\d+)/(\d+)\.jpg(?:\?.*)?", raw)
             items.append({
                 "id": int(m.get("id") or 0),
                 "canonical_key": ck,
                 "number": str(m.get("number") or ck),
                 "title": str(m.get("title") or ""),
-                "url": self._pub_url(str(r["url"])),
+                "url": pick_url(int(frame[1]), int(frame[2])) if frame else self._pub_url(raw),
                 "ratio": round(float(r["ratio"] or 0.0), 3),
                 "created_at": str(r["created_at"]),
             })

@@ -374,6 +374,10 @@ def _sns_link(platform, url, handle="", label="", verified=1):
     return dict(platform=platform, url=url, handle=handle or label, label=label, verified=verified)
 
 
+class ConcurrentMemoryEdit(RuntimeError):
+    """A user is editing an old snapshot. Never include their notes in the error."""
+
+
 class DiscoveryDomainService:
     """Unified M3.5a service for facets, virtual facets, actors, relations, collections, watch-later, ratings & banners."""
 
@@ -3323,23 +3327,35 @@ class DiscoveryDomainService:
             ids = [
                 int(r["collection_id"])
                 for r in uconn.execute(
-                    "SELECT collection_id FROM collection_items WHERE user_id = ? AND canonical_key = ? ORDER BY collection_id ASC",
+                    "SELECT ci.collection_id FROM collection_items ci JOIN collections c "
+                    "ON ci.collection_id=c.id AND ci.user_id=c.user_id WHERE ci.user_id=? AND ci.canonical_key=? "
+                    "AND ci.start_ms=0 AND ci.end_ms=0 AND c.kind='static' ORDER BY ci.collection_id ASC",
                     (user_id, canonical_key),
                 )
             ]
         return {"ids": ids}
 
-    def set_item_collections(self, canonical_key: str, ids: list[int], *, user_id: int = 1) -> dict[str, Any]:
+    def set_item_collections(self, canonical_key: str, ids: list[int], *, user_id: int = 1,
+                             previous_ids: list[int] | None = None) -> dict[str, Any]:
         now = utc_now_iso()
         with self.db.user_db() as uconn:
-            valid = {
-                int(r["id"])
-                for r in uconn.execute("SELECT id FROM collections WHERE user_id = ?", (user_id,))
-            }
-            chosen = sorted({int(x) for x in ids if int(x) in valid})
-            uconn.execute(
-                "DELETE FROM collection_items WHERE user_id = ? AND canonical_key = ?",
+            uconn.execute("BEGIN IMMEDIATE")
+            valid = {r[0] for r in uconn.execute(
+                "SELECT id FROM collections WHERE user_id=? AND kind='static'", (user_id,),
+            )}
+            current = {row[0] for row in uconn.execute(
+                "SELECT collection_id FROM collection_items WHERE user_id=? AND canonical_key=? AND start_ms=0 AND end_ms=0",
                 (user_id, canonical_key),
+            )} & valid
+            desired = {int(x) for x in ids} & valid
+            # An older client supplies the complete selection. With a snapshot,
+            # apply only explicit toggles, preserving changes made on another device.
+            before = current if previous_ids is None else {int(x) for x in previous_ids} & valid
+            removed = before - desired
+            chosen = sorted((current - removed) | (desired - before))
+            uconn.executemany(
+                "DELETE FROM collection_items WHERE user_id=? AND canonical_key=? AND collection_id=? AND start_ms=0 AND end_ms=0",
+                ((user_id, canonical_key, cid) for cid in removed),
             )
             for cid in chosen:
                 uconn.execute(
@@ -3441,9 +3457,22 @@ class DiscoveryDomainService:
             ).fetchone()
         return {"score": int(r["score"]) if r else 0, "updated_at": str(r["updated_at"]) if r else ""}
 
-    def set_rating(self, canonical_key: str, score: int, *, user_id: int = 1) -> dict[str, Any]:
+    def set_rating(self, canonical_key: str, score: int, *, user_id: int = 1,
+                   previous_score: int | None = None) -> dict[str, Any]:
         sc = max(0, min(5, int(score)))
         with self.db.user_db() as uconn:
+            if previous_score is not None:
+                # The absence of a row is itself a visible value (unrated).
+                uconn.execute("BEGIN IMMEDIATE")
+                row = uconn.execute(
+                    "SELECT score FROM user_ratings WHERE user_id=? AND canonical_key=?",
+                    (user_id, canonical_key),
+                ).fetchone()
+                current = int(row["score"]) if row else 0
+                if current == sc:
+                    return {"ok": True, "score": sc}
+                if current != previous_score:
+                    raise ConcurrentMemoryEdit("这部作品的评分已经变了，请看下最新评分再选。")
             if sc == 0:
                 uconn.execute(
                     "DELETE FROM user_ratings WHERE user_id = ? AND canonical_key = ?",

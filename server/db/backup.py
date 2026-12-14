@@ -157,17 +157,29 @@ class BackupManager:
                 r["canonical_key"]: r["created_at"]
                 for r in uconn.execute("SELECT canonical_key, created_at FROM watch_later WHERE user_id = ?", (user_id,))
             }
-            rates = {
-                r["canonical_key"]: int(r["score"])
-                for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,))
-            }
+            ratings = list(uconn.execute(
+                "SELECT canonical_key, score, updated_at FROM user_ratings WHERE user_id = ?", (user_id,)
+            ))
+            rates = {r["canonical_key"]: int(r["score"]) for r in ratings}
+            rated_at = {r["canonical_key"]: r["updated_at"] for r in ratings}
+            folders = [dict(r) for r in uconn.execute(
+                "SELECT name,kind,rule_json,created_at FROM collections WHERE user_id=? ORDER BY id", (user_id,)
+            )]
             colls: dict[str, list[str]] = {}
+            entries: dict[str, list[dict[str, Any]]] = {}
             for r in uconn.execute(
-                "SELECT c.name AS name, i.canonical_key AS ck FROM collection_items i "
-                "JOIN collections c ON c.id = i.collection_id WHERE i.user_id = ? ORDER BY c.name",
-                (user_id,),
+                "SELECT c.name,i.canonical_key,i.start_ms,i.end_ms,i.note,i.created_at FROM collection_items i "
+                "JOIN collections c ON c.id=i.collection_id AND c.user_id=i.user_id "
+                "WHERE i.user_id=? ORDER BY c.name,i.start_ms,i.end_ms", (user_id,),
             ):
-                colls.setdefault(r["ck"], []).append(r["name"])
+                entry = dict(r)
+                ck = entry.pop("canonical_key")
+                entries.setdefault(ck, []).append(entry)
+                if not r["start_ms"] and not r["end_ms"]:
+                    colls.setdefault(ck, []).append(r["name"])
+            cover_overrides = [dict(r) for r in uconn.execute(
+                "SELECT kind,key,url,wide,updated_at FROM cover_override WHERE user_id=?", (user_id,)
+            )]
             tombstones = [
                 dict(r) for r in uconn.execute(
                     "SELECT canonical_key, reason, source, created_at FROM tombstone_ledger WHERE user_id = ?",
@@ -183,19 +195,21 @@ class BackupManager:
             annotations = [
                 dict(r) for r in uconn.execute(
                     "SELECT canonical_key, file_key, t_ms, body, created_at, source_uid, legacy_file_key, "
-                    "needs_version_match FROM annotations WHERE user_id = ? ORDER BY id",
+                    "needs_version_match, source_stamp FROM annotations WHERE user_id = ? ORDER BY id",
                     (user_id,),
                 )
             ]
             user_comments = [
                 dict(r) for r in uconn.execute(
-                    "SELECT canonical_key, body, created_at, updated_at FROM user_comments WHERE user_id = ?",
+                    "SELECT canonical_key,body,created_at,updated_at, "
+                    "CASE WHEN client_id LIKE 'legacy:%' THEN client_id ELSE '' END AS source_uid "
+                    "FROM user_comments WHERE user_id = ? ORDER BY id",
                     (user_id,),
                 )
             ]
             frame_picks = [
                 dict(r) for r in uconn.execute(
-                    "SELECT canonical_key, file_id, ms, strong, created_at FROM frame_picks WHERE user_id = ?",
+                    "SELECT canonical_key, file_id, ms, strong, created_at, source_stamp, file_revision, legacy_file_id FROM frame_picks WHERE user_id = ?",
                     (user_id,),
                 )
             ]
@@ -235,7 +249,7 @@ class BackupManager:
             ]
             meta_overrides = [
                 dict(r) for r in uconn.execute(
-                    "SELECT canonical_key, fields_json, cover, updated_at FROM meta_override WHERE user_id = ?",
+                    "SELECT canonical_key, fields_json, cover, wide, updated_at FROM meta_override WHERE user_id = ?",
                     (user_id,),
                 )
             ]
@@ -243,13 +257,17 @@ class BackupManager:
         events = list(hist.values())
         events.extend(v for h in hist.values() for v in h.get("versions", []))
         events.extend(m for p in moment_playlists for m in p["items"])
+        events.extend(annotations)
+        for pick in frame_picks:
+            pick["file_key"] = f'f{pick["file_id"]}' if pick["file_id"] > 0 else ""
+        events.extend(frame_picks)
         refs = self._source_refs({e["canonical_key"] for e in events})
         for event in events:
             proof, stamp = refs.get((event["canonical_key"], event["file_key"]), ("", ""))
             event["source_ref"] = proof
             event["source_stamp"] = event["source_stamp"] or stamp
 
-        keys = sorted(set(favs) | set(hist) | set(later) | set(rates) | set(colls))
+        keys = sorted(set(favs) | set(hist) | set(later) | set(rates) | set(entries))
         snap: dict[str, dict[str, Any]] = {}
         if keys:
             with self.db.catalog_db() as cconn:
@@ -279,6 +297,7 @@ class BackupManager:
                 "studio": s.get("studio", ""),
                 "favorite_at": favs.get(ck, ""),
                 "rating": rates.get(ck, 0),
+                "rating_at": rated_at.get(ck, ""),
                 "watch_later_at": later.get(ck, ""),
                 "history": None
                 if h is None
@@ -295,6 +314,7 @@ class BackupManager:
                     "plays": int(h.get("plays") or 0),
                 },
                 "collections": colls.get(ck, []),
+                "collection_entries": entries.get(ck, []),
             })
 
         return {
@@ -307,7 +327,7 @@ class BackupManager:
                 "ratings": len(rates),
                 "history": len(hist),
                 "watch_later": len(later),
-                "collections": len(colls),
+                "collections": len(entries),
                 "tombstones": len(tombstones),
                 "tier_snapshots": len(tier_snapshots),
                 "annotations": len(annotations),
@@ -330,6 +350,8 @@ class BackupManager:
             "moment_playlists": moment_playlists,
             "radar_follows": radar_follows,
             "meta_overrides": meta_overrides,
+            "cover_overrides": cover_overrides,
+            "collection_definitions": folders,
         }
 
     def _save_pre_import_snapshot(self, user_id: int = 1) -> str:
@@ -407,6 +429,8 @@ class BackupManager:
         progress_keys = {str(i.get("canonical_key") or "") for i in items if isinstance(i, dict) and i.get("history")}
         progress_keys.update(str(m.get("canonical_key") or "") for p in payload.get("moment_playlists") or []
                              for m in p.get("items") or [])
+        progress_keys.update(str(r.get("canonical_key") or "") for kind in ("annotations", "frame_picks")
+                             for r in payload.get(kind) or [])
         refs = self._source_refs(progress_keys)
         by_stamp: dict[tuple[str, str], list[str]] = {}
         for (key, fk), (_, stamp) in refs.items():
@@ -459,6 +483,19 @@ class BackupManager:
                         uconn.execute(f"DELETE FROM {tbl} WHERE user_id = ?", (user_id,))
                 if on("ai_chapters"):
                     uconn.execute("DELETE FROM media_chapters")
+                if on("meta_overrides") and isinstance(payload.get("cover_overrides"), list):
+                    uconn.execute("DELETE FROM cover_override WHERE user_id = ?", (user_id,))
+
+            if on("collections") and not dry_run:
+                for folder in payload.get("collection_definitions") or []:
+                    name = str(folder.get("name") or "").strip()
+                    kind = str(folder.get("kind") or "static")
+                    if not name or kind not in {"static", "smart", "moment"}:
+                        continue
+                    uconn.execute(
+                        "INSERT OR IGNORE INTO collections(user_id,name,kind,rule_json,created_at) VALUES(?,?,?,?,?)",
+                        (user_id, name, kind, str(folder.get("rule_json") or "{}"), str(folder.get("created_at") or now)),
+                    )
 
             for it in items:
                 if not isinstance(it, dict):
@@ -489,7 +526,7 @@ class BackupManager:
                         uconn.execute(
                             "INSERT INTO user_ratings(user_id, canonical_key, score, updated_at) VALUES(?,?,?,?) "
                             "ON CONFLICT(user_id, canonical_key) DO UPDATE SET score=excluded.score, updated_at=excluded.updated_at",
-                            (user_id, ck, score, now),
+                            (user_id, ck, score, str(it.get("rating_at") or now)),
                         )
                     applied["ratings"] += 1
 
@@ -517,8 +554,13 @@ class BackupManager:
                         applied["history"] += 1
 
                 if on("collections"):
-                    for cname in it.get("collections") or []:
-                        cname_s = str(cname or "").strip()
+                    memberships = it.get("collection_entries")
+                    if not isinstance(memberships, list):
+                        memberships = [{"name": name} for name in it.get("collections") or []]
+                    for member in memberships:
+                        if not isinstance(member, dict):
+                            continue
+                        cname_s = str(member.get("name") or "").strip()
                         if not cname_s:
                             continue
                         if not dry_run:
@@ -532,9 +574,11 @@ class BackupManager:
                             ).fetchone()
                             if crow:
                                 uconn.execute(
-                                    "INSERT OR IGNORE INTO collection_items(user_id, collection_id, canonical_key, start_ms, created_at) "
-                                    "VALUES(?,?,?,0,?)",
-                                    (user_id, int(crow["id"]), ck, now),
+                                    "INSERT OR IGNORE INTO collection_items(user_id,collection_id,canonical_key,start_ms,end_ms,note,created_at) "
+                                    "VALUES(?,?,?,?,?,?,?)",
+                                    (user_id, int(crow["id"]), ck, int(member.get("start_ms") or 0),
+                                     int(member.get("end_ms") or 0), str(member.get("note") or ""),
+                                     str(member.get("created_at") or now)),
                                 )
                         applied["collections"] += 1
 
@@ -586,7 +630,11 @@ class BackupManager:
                         continue
                     t_ms = int(an.get("t_ms") if an.get("t_ms") is not None else (an.get("time_ms") or 0))
                     body = str(an.get("body") or an.get("note") or an.get("label") or "")
-                    fkey = str(an.get("file_key") or "")
+                    mapped = remap(ck, an)
+                    raw_fk = str(an.get("file_key") or "")
+                    unmatched = bool(an.get("needs_version_match")) or mapped["file_key"].startswith("pending:")
+                    fkey = "" if unmatched else mapped["file_key"]
+                    old_fk = str(an.get("legacy_file_key") or (raw_fk if unmatched else ""))
                     uid = str(an.get("source_uid") or "")
                     key = (ck, fkey, t_ms, body, str(an.get("created_at") or ""))
                     if uid:
@@ -599,28 +647,52 @@ class BackupManager:
                     if not dry_run:
                         uconn.execute(
                             "INSERT INTO annotations(user_id, canonical_key, file_key, t_ms, body, created_at, "
-                            "source_uid, legacy_file_key, needs_version_match) VALUES(?,?,?,?,?,?,?,?,?)",
+                            "source_uid, legacy_file_key, needs_version_match, source_stamp) VALUES(?,?,?,?,?,?,?,?,?,?)",
                             (user_id, ck, fkey, t_ms, body, key[-1] or now, uid,
-                             str(an.get("legacy_file_key") or ""), int(bool(an.get("needs_version_match")))),
+                             old_fk, int(unmatched), mapped["source_stamp"]),
                         )
                     applied["annotations"] += 1
 
             if on("user_comments"):
+                # Count equal notes instead of collapsing all copies by text.
+                existing_notes = Counter()
+                imported_ids = set()
+                for old in uconn.execute(
+                    "SELECT canonical_key,body,created_at,client_id FROM user_comments WHERE user_id=?", (user_id,),
+                ):
+                    if old["client_id"].startswith("legacy:"):
+                        imported_ids.add((old["canonical_key"], old["client_id"]))
+                    else:
+                        existing_notes[old["canonical_key"], old["body"], old["created_at"]] += 1
                 for uc in payload.get("user_comments") or []:
                     ck = str(uc.get("canonical_key") or "").strip()
                     body = str(uc.get("body") or "")
                     if not ck or not body:
                         continue
-                    if not dry_run:
-                        dup = uconn.execute(
-                            "SELECT 1 FROM user_comments WHERE user_id=? AND canonical_key=? AND body=? LIMIT 1",
-                            (user_id, ck, body),
-                        ).fetchone()
-                        if not dup:
+                    created = str(uc.get("created_at") or now)
+                    key = (ck, body, created)
+                    uid = str(uc.get("source_uid") or "")
+                    if not re.fullmatch(r"legacy:[0-9a-f]{12}:note:-?[0-9]{1,20}", uid):
+                        uid = ""
+                    if uid and (ck, uid) in imported_ids:
+                        continue
+                    if existing_notes[key]:
+                        existing_notes[key] -= 1
+                        if uid and not dry_run:
                             uconn.execute(
-                                "INSERT INTO user_comments(user_id, canonical_key, body, created_at, updated_at) VALUES(?,?,?,?,?)",
-                                (user_id, ck, body, str(uc.get("created_at") or now), str(uc.get("updated_at") or now)),
+                                "UPDATE user_comments SET client_id=? WHERE id=(SELECT id FROM user_comments "
+                                "WHERE user_id=? AND canonical_key=? AND body=? AND created_at=? AND client_id='' LIMIT 1)",
+                                (uid, user_id, ck, body, created),
                             )
+                        continue
+                    if uid:
+                        imported_ids.add((ck, uid))
+                    if not dry_run:
+                        uconn.execute(
+                            "INSERT INTO user_comments(user_id,canonical_key,body,created_at,updated_at,client_id) "
+                            "VALUES(?,?,?,?,?,?)",
+                            (user_id, ck, body, created, str(uc.get("updated_at") or created), uid),
+                        )
                     applied["user_comments"] += 1
 
             if on("frame_picks"):
@@ -628,16 +700,34 @@ class BackupManager:
                     ck = str(fp.get("canonical_key") or "").strip()
                     if not ck:
                         continue
+                    raw_id = int(fp.get("file_id") or 0)
+                    raw_key = f"f{raw_id}" if raw_id > 0 else ""
+                    mapped = remap(ck, {**fp, "file_key": raw_key})
+                    proof, current = refs.get((ck, raw_key), ("", ""))
+                    same = bool(proof and proof == fp.get("source_ref"))
+                    revision = str(fp.get("file_revision") or "") if same else ""
+                    matched = mapped["file_key"]
+                    if raw_id > 0 and same and revision and not current:
+                        # The scan had not reached this source at export time. Recheck
+                        # the physical revision and bytes again before any jump.
+                        matched = raw_key
+                    if re.fullmatch(r"f[1-9][0-9]*", matched):
+                        sid = int(matched[1:])
+                    else:
+                        sid = -abs(raw_id)
                     if not dry_run:
                         uconn.execute(
-                            "INSERT OR IGNORE INTO frame_picks(user_id, canonical_key, file_id, ms, strong, created_at) VALUES(?,?,?,?,?,?)",
+                            "INSERT OR IGNORE INTO frame_picks(user_id, canonical_key, file_id, ms, strong, created_at, source_stamp, file_revision, legacy_file_id) VALUES(?,?,?,?,?,?,?,?,?)",
                             (
                                 user_id,
                                 ck,
-                                int(fp.get("file_id") or 0),
+                                sid,
                                 int(fp.get("ms") or 0),
                                 int(fp.get("strong") or 0),
                                 str(fp.get("created_at") or now),
+                                mapped["source_stamp"],
+                                revision if sid == raw_id else "",
+                                int(fp.get("legacy_file_id") or 0) if same else 0,
                             ),
                         )
                     applied["frame_picks"] += 1
@@ -728,14 +818,26 @@ class BackupManager:
                     applied["radar_follows"] += 1
 
             if on("meta_overrides"):
+                for co in payload.get("cover_overrides") or []:
+                    kind, key = str(co.get("kind") or ""), str(co.get("key") or "")
+                    if not kind or not key:
+                        continue
+                    if not dry_run:
+                        uconn.execute(
+                            "INSERT OR REPLACE INTO cover_override(user_id,kind,key,url,wide,updated_at) VALUES(?,?,?,?,?,?)",
+                            (user_id, kind, key, str(co.get("url") or ""), str(co.get("wide") or ""),
+                             str(co.get("updated_at") or now)),
+                        )
+                    applied["meta_overrides"] += 1
                 for mo in payload.get("meta_overrides") or []:
                     ck = str(mo.get("canonical_key") or "").strip()
                     if not ck:
                         continue
                     if not dry_run:
                         uconn.execute(
-                            "INSERT OR REPLACE INTO meta_override(user_id, canonical_key, fields_json, cover, updated_at) VALUES(?,?,?,?,?)",
-                            (user_id, ck, str(mo.get("fields_json") or "{}"), str(mo.get("cover") or ""), str(mo.get("updated_at") or now)),
+                            "INSERT OR REPLACE INTO meta_override(user_id, canonical_key, fields_json, cover, wide, updated_at) VALUES(?,?,?,?,?,?)",
+                            (user_id, ck, str(mo.get("fields_json") or "{}"), str(mo.get("cover") or ""),
+                             str(mo.get("wide") or ""), str(mo.get("updated_at") or now)),
                         )
                     applied["meta_overrides"] += 1
 

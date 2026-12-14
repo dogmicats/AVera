@@ -9,12 +9,13 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from server.api.v1.creators_router import build_creators_router
 from server.api.v1.groups_router import build_groups_router
 from server.api.v1.local_copies import build_local_copies_router
+from server.api.v1.personal_memory import build_personal_memory_router
 from server.api.v1.personal_updates import build_personal_updates_router
 from server.api.v1.m2_router import build_m2_router
 from server.api.v1.m3_router import build_m3_router
@@ -23,6 +24,7 @@ from server.api.v1.router import build_v1_router
 from server.compat.router import build_compat_router
 from server.config import REPO_ROOT, VERSION, AveraSettings
 from server.context import AppContext
+from server.domains.discovery import ConcurrentMemoryEdit
 from server.mcp.router import build_mcp_router
 
 
@@ -87,6 +89,10 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     )
     app.state.ctx = ctx
 
+    @app.exception_handler(ConcurrentMemoryEdit)
+    async def memory_conflict(_request: Request, exc: ConcurrentMemoryEdit) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=409, headers={"Cache-Control": "private, no-store"})
+
     # P0-1: Controlled CORS middleware for Tauri 2 WebView & dev frontends (never '*' with credentials)
     cors_origins = [o for o in (cfg.cors_allowed_origins or []) if o and o != "*"]
     if cors_origins:
@@ -102,6 +108,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     app.include_router(build_v1_router())
     app.include_router(build_local_copies_router())
     app.include_router(build_personal_updates_router())
+    app.include_router(build_personal_memory_router())
     app.include_router(build_groups_router())
     app.include_router(build_creators_router())
     app.include_router(build_m2_router())

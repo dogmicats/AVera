@@ -1552,6 +1552,40 @@ CREATE INDEX IF NOT EXISTS idx_personal_unread ON personal_updates(user_id,id DE
 CREATE INDEX IF NOT EXISTS idx_personal_day ON personal_updates(user_id,observed_at);
 """
 
+USER_SCHEMA_V16 = """
+-- The migration runner commits the version marker with this transaction.
+BEGIN IMMEDIATE;
+-- Existing records keep their recorded edition key. Never derive provenance
+-- from whatever happens to occupy the same path on upgrade.
+ALTER TABLE frame_picks ADD COLUMN source_stamp TEXT NOT NULL DEFAULT '';
+ALTER TABLE frame_picks ADD COLUMN file_revision TEXT NOT NULL DEFAULT '';
+ALTER TABLE frame_picks ADD COLUMN legacy_file_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE annotations ADD COLUMN source_stamp TEXT NOT NULL DEFAULT '';
+ALTER TABLE user_comments ADD COLUMN client_id TEXT NOT NULL DEFAULT '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_memory_retry ON user_comments(user_id,canonical_key,client_id)
+    WHERE client_id != '';
+CREATE INDEX IF NOT EXISTS idx_user_memory_comments ON user_comments(user_id,canonical_key,updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_user_memory_marks ON annotations(user_id,canonical_key,created_at DESC);
+-- A clip starting at the opening frame is not a whole-work membership.
+-- Both must be able to coexist and be removed independently.
+CREATE TABLE collection_items_v16 (
+    user_id       INTEGER NOT NULL DEFAULT 1,
+    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    canonical_key TEXT NOT NULL,
+    start_ms      INTEGER NOT NULL DEFAULT 0,
+    end_ms        INTEGER NOT NULL DEFAULT 0,
+    note          TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY(collection_id, canonical_key, start_ms, end_ms)
+);
+INSERT INTO collection_items_v16(user_id,collection_id,canonical_key,start_ms,end_ms,note,created_at)
+    SELECT user_id,collection_id,canonical_key,start_ms,end_ms,note,created_at FROM collection_items;
+DROP TABLE collection_items;
+ALTER TABLE collection_items_v16 RENAME TO collection_items;
+CREATE INDEX IF NOT EXISTS idx_user_memory_lists ON collection_items(user_id,canonical_key);
+"""
+
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1568,4 +1602,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (13, "Owner-scoped manual library saves", USER_SCHEMA_V13),
     (14, "Private source clues and explicit delivery receipts", USER_SCHEMA_V14),
     (15, "First observation and explicit personal acknowledgements", USER_SCHEMA_V15),
+    (16, "Record the original edition of personal stills and timed notes", USER_SCHEMA_V16),
 ]

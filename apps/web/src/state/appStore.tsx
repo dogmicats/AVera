@@ -289,6 +289,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [tagModalItem, setTagModalItem] = useState<MediaItem | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [bossMode, setBossMode] = useState(false);
+  useEffect(() => {
+    if (bossMode) qc.removeQueries({ queryKey: ['memory-return'] });
+  }, [qc, bossMode]);
 
   const [hoveredItem, setHoveredItem] = useState<MediaItem | null>(null);
   const [hoveredList, setHoveredList] = useState<MediaItem[]>([]);

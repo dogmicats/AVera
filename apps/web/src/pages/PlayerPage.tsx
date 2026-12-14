@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   Camera,
@@ -144,6 +144,7 @@ export const PlayerPage: React.FC = () => {
   const metaId = Number(id || 0);
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const { pushToast, prefs, updatePrefs, setMiniPlayer, mpvInfo, authUser } = useApp();
   const copyScope = [authUser?.local_scope ?? authUser?.id, authUser?.role];
   const { data: expCap } = useExperienceCapabilities(metaId);
@@ -887,6 +888,9 @@ export const PlayerPage: React.FC = () => {
       if (!primarySourceId) return pushToast('等待片源准备好后再试', 'info');
       if (primaryCopySource?.kind === 'link') return pushToast('当前链接不支持截帧，可从本地文件截取', 'info');
       await snapHighlightFrame(metaId, currentTime * 1000, primarySourceId);
+      void qc.invalidateQueries({ queryKey: ['highlights', metaId] });
+      void qc.invalidateQueries({ queryKey: ['highlight-picks'] });
+      void qc.invalidateQueries({ queryKey: ['personal-memory'] });
       pushToast(`已截帧 ${formatTime(currentTime)} 并收藏到亮点墙`, 'accent');
     } catch {
       pushToast('截帧失败，请稍后重试', 'danger');
@@ -1056,18 +1060,20 @@ export const PlayerPage: React.FC = () => {
         {/* 顶部悬浮信息栏 */}
         <div
           className={[
-            'relative z-20 px-5 py-4 flex items-center justify-between gap-3 bg-gradient-to-b from-black/85 via-black/45 to-transparent transition-opacity duration-300',
+            'relative z-20 px-2.5 py-2.5 md:px-5 md:py-4 flex flex-wrap md:flex-nowrap items-center justify-between gap-2 md:gap-3 bg-gradient-to-b from-black/85 via-black/45 to-transparent transition-opacity duration-300',
             chromeVisible ? 'opacity-100' : 'opacity-0 pointer-events-none',
           ].join(' ')}
         >
-          <div className="flex items-center gap-3 min-w-0">
-            <GlassIconButton round onClick={() => navigate(-1)} title="返回 (Esc)">
-              <ArrowLeft className="w-4 h-4" />
-            </GlassIconButton>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-bold text-[var(--ink)] tabular-nums">{detail?.number}</span>
-                <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-white/80">
+          <div className="flex items-center gap-2 md:gap-3 min-w-[min(100%,11rem)] flex-1 md:flex-initial md:min-w-0">
+            <div className="shrink-0">
+              <GlassIconButton round onClick={() => navigate(-1)} title="返回 (Esc)">
+                <ArrowLeft className="w-4 h-4" />
+              </GlassIconButton>
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 md:gap-2 min-w-0">
+                <span className="text-xs font-bold text-[var(--ink)] tabular-nums shrink-0">{detail?.number}</span>
+                <span className="px-2 py-0.5 rounded-full text-[10px] bg-white/10 text-white/80 truncate max-w-full">
                   {useNativeMpv
                     ? `libmpv 硬解${nativeState?.hwdec_current ? ` · ${nativeState.hwdec_current}` : ''}${usedSmb ? ' · SMB 直通' : ''}`
                     : effectiveRemux
@@ -1082,7 +1088,7 @@ export const PlayerPage: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap md:flex-nowrap items-center gap-1.5 md:gap-2 max-w-full md:shrink-0">
             {chapters.length > 0 || expCap.plot_split ? (
               <GlassCapsule
                 size="sm"
@@ -1536,7 +1542,7 @@ export const PlayerPage: React.FC = () => {
         {/* 底部液态玻璃播控条 */}
         <div
           className={[
-            'relative z-20 px-5 pb-5 pt-8 bg-gradient-to-t from-black/95 via-black/70 to-transparent space-y-3 transition-opacity duration-300',
+            'relative z-20 px-2.5 pb-3 pt-5 md:px-5 md:pb-5 md:pt-8 bg-gradient-to-t from-black/95 via-black/70 to-transparent space-y-2 md:space-y-3 transition-opacity duration-300',
             chromeVisible ? 'opacity-100' : 'opacity-0 pointer-events-none',
           ].join(' ')}
         >
@@ -1616,8 +1622,8 @@ export const PlayerPage: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 md:gap-3">
+            <div className="flex items-center gap-2 md:gap-3 min-w-0">
               <GlassIconButton round onClick={togglePlay} title="播放/暂停 (Space)">
                 {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current" />}
               </GlassIconButton>
@@ -1634,18 +1640,18 @@ export const PlayerPage: React.FC = () => {
                 {muted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </GlassIconButton>
 
-              <span className="text-xs text-white/90 tabular-nums">
+              <span className="text-xs text-white/90 tabular-nums whitespace-nowrap">
                 {formatTime(currentTime)} <span className="text-white/45">/ {totalSec > 0 ? formatTime(totalSec) : '—'}</span>
               </span>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap md:flex-nowrap items-center gap-1.5 md:gap-2 max-w-full min-w-0">
               {v1Sources.length > 1 ? (
                 <select
                   aria-label="切换片源版本"
                   value={primarySource?.id ? `f${primarySource.id}` : ''}
                   onChange={(e) => handleSwitchSource(e.target.value)}
-                  className="px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-xs text-white cursor-pointer"
+                  className="max-w-[min(100%,14rem)] md:max-w-none min-w-0 truncate px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-xs text-white cursor-pointer"
                 >
                   {v1Sources.map((s, idx) => (
                     <option key={s.id ?? idx} value={s.id ? `f${s.id}` : ''} className="bg-[#141219] text-white">
@@ -1685,7 +1691,7 @@ export const PlayerPage: React.FC = () => {
                 <Camera className="w-3.5 h-3.5 text-[var(--ink)]" /> 截帧 (S)
               </GlassCapsule>
 
-              <div className="relative">
+              <div className="md:relative">
                 <GlassCapsule
                   size="sm"
                   active={clipPanelOpen}
@@ -1704,7 +1710,7 @@ export const PlayerPage: React.FC = () => {
                 {clipPanelOpen ? (
                   <div
                     onClick={(e) => e.stopPropagation()}
-                    className="absolute bottom-11 right-0 w-80 rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-4 shadow-2xl space-y-3 text-xs z-40"
+                    className="absolute bottom-full mb-1 left-2.5 right-2.5 w-auto max-w-[20rem] mx-auto max-h-[calc(100vh-8rem)] overflow-y-auto md:bottom-11 md:mb-0 md:left-auto md:right-0 md:w-80 md:max-w-none md:mx-0 md:max-h-none md:overflow-visible rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-3.5 md:p-4 shadow-2xl space-y-3 text-xs z-40"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="font-semibold text-white flex items-center gap-1.5">
@@ -1899,7 +1905,31 @@ export const PlayerPage: React.FC = () => {
 
       {/* 右侧抽屉：外挂字幕 & 样式微调 + AI 章节 + 实时时间点笔记 */}
       {drawerOpen ? (
-        <aside className="flex w-80 shrink-0 flex-col bg-[#111016]/95 border-l border-[var(--stroke)] p-4 gap-4 overflow-y-auto z-30">
+        <aside className="absolute inset-y-0 right-0 flex w-[min(17.5rem,calc(100vw-4.5rem))] shrink-0 flex-col bg-[#111016]/95 border-l border-[var(--stroke)] p-3 gap-3 overflow-hidden shadow-2xl z-30 sm:static sm:inset-auto sm:w-[17rem] sm:shadow-none md:w-80 md:p-4 md:gap-4 md:overflow-y-auto">
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--stroke)] shrink-0 min-w-0 md:hidden">
+            <span className="min-w-0 flex-1 text-xs font-semibold text-white/90 truncate">章节与字幕</span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleSnap()}
+                title="截取当前画面"
+                aria-label="截取当前画面"
+                className="inline-flex items-center justify-center gap-1 min-h-9 px-2.5 py-1.5 rounded-full bg-[var(--soft)] hover:bg-white/15 border border-[var(--stroke-hi)] text-xs font-medium text-white/95 whitespace-nowrap shrink-0 touch-manipulation cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" /> 截帧
+              </button>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                title="收起章节与字幕侧栏"
+                aria-label="收起章节与字幕侧栏"
+                className="inline-flex items-center justify-center gap-1 min-h-9 px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-white/15 border border-[var(--stroke)] text-xs text-white/90 whitespace-nowrap shrink-0 touch-manipulation cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5 shrink-0" /> 收起
+              </button>
+            </div>
+          </div>
+          <div className="flex flex-col gap-4 flex-1 min-h-0 overflow-y-auto md:contents">
           {/* 1. 字幕轨 + 偏移 + 样式 */}
           <div className="space-y-2.5">
             <div className="text-xs font-bold text-[var(--ink)] flex items-center gap-1.5">
@@ -2126,6 +2156,7 @@ export const PlayerPage: React.FC = () => {
                 </button>
               ))}
             </div>
+          </div>
           </div>
         </aside>
       ) : null}

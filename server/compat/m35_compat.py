@@ -34,6 +34,7 @@ from server.domains.query_builder import BadFilterError
 from server.ingest.inventory import owned_condition
 from server.media.cloud_guard import is_library_cloud_mount
 from server.media.streaming import direct_play_response
+from server.api.v1.personal_memory import EditNote, EditStars, NoteBaseline, personal_picture, require_pick, preview_picture
 from server.rbac import assert_can_cast, assert_can_edit_meta, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
 
 
@@ -1058,19 +1059,17 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     def compat_highlight_live_clip(
         fid: int,
         ms: int,
-        _user: AuthPrincipal = Depends(require_user_or_cast),
+        inline: bool = False,
+        _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
         from server.media.live_portrait import get_live_highlight_path
 
+        require_pick(ctx, _user, fid, ms)
         p = get_live_highlight_path(ctx.discovery.assets_dir, fid, ms)
         if not p:
             raise HTTPException(status_code=404, detail="Live highlight clip not found")
-        return FileResponse(
-            path=str(p),
-            media_type="image/webp",
-            headers={"Cache-Control": "private, max-age=604800"},
-        )
+        return personal_picture(Path(p), "image/webp", inline)
 
     @router.post("/clips/{item_id}/export-gif")
     def compat_clip_export_gif(
@@ -1280,13 +1279,20 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/collections/of/{item_id}")
     def compat_coll_of(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
         return ctx.discovery.get_item_collections(ck, user_id=principal.user_id)
 
     @router.put("/collections/of/{item_id}")
     async def compat_coll_of_set(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
         body = await request.json()
-        return ctx.discovery.set_item_collections(ck, list(body.get("ids") or []), user_id=principal.user_id)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
+        ids = body.get("ids") if isinstance(body, dict) else None
+        previous = body.get("previous_ids") if isinstance(body, dict) else None
+        if any(not isinstance(group, list) or not all(str(v).isdecimal() for v in group)
+               for group in ([ids] if previous is None else [ids, previous])):
+            raise HTTPException(400, "没能读取清单选择，请重新打开后再试。")
+        return ctx.discovery.set_item_collections(ck, ids, user_id=principal.user_id, previous_ids=previous)
 
     @router.get("/watch_later")
     def compat_wl_list(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1311,18 +1317,20 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/ratings/{item_id}")
     def compat_rating_get(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
         return ctx.discovery.get_rating(ck, user_id=principal.user_id)
 
     @router.put("/ratings/{item_id}")
-    async def compat_rating_put(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_rating_put(item_id: int, body: EditStars, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        body = await request.json()
-        return ctx.discovery.set_rating(ck, int(body.get("score") or 0), user_id=principal.user_id)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
+        return ctx.discovery.set_rating(ck, body.score, user_id=principal.user_id, previous_score=body.previous_score)
 
     @router.delete("/ratings/{item_id}")
-    def compat_rating_del(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_rating_del(item_id: int, previous_score: int | None = Query(None, ge=0, le=5), principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        return ctx.discovery.set_rating(ck, 0, user_id=principal.user_id)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
+        return ctx.discovery.set_rating(ck, 0, user_id=principal.user_id, previous_score=previous_score)
 
     # ==================================================================
     # M3.5b: Highlights, Preview, TempCover, Annotations, Comments, Stills, Covers, Streams & Subtitles
@@ -1351,25 +1359,25 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return ctx.media_exp.list_picks(limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
 
     @router.get("/highlights/pick/{file_id}/{ms}.jpg")
-    def compat_hl_pick_img(file_id: int, ms: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
-        assert_source_allowed(ctx, _user, file_id)
+    def compat_hl_pick_img(file_id: int, ms: int, inline: bool = False, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> Response:
+        require_pick(ctx, _user, file_id, ms)
         p = ctx.media_exp.picks_dir / str(file_id) / f"{ms}.jpg"
         if not p.is_file():
-            raise HTTPException(status_code=404, detail="Pick frame not found")
-        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+            raise HTTPException(status_code=404, detail="这张截帧的图片暂时不可用。")
+        return personal_picture(p, "image/jpeg", inline)
 
     @router.get("/highlights/{file_id}/{ms}.jpg")
-    def compat_hl_frame_img(file_id: int, ms: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
-        assert_source_allowed(ctx, _user, file_id)
-        p = ctx.media_exp.frames_dir / str(file_id) / f"{ms}.jpg"
-        if not p.is_file():
-            raise HTTPException(status_code=404, detail="Highlight frame not found")
-        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+    def compat_hl_frame_img(file_id: int, ms: int, v: int = 0, rev: str = "",
+                            _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        return preview_picture(ctx, _user, file_id, ms, v, rev)
 
     @router.get("/highlights/{item_id}")
-    def compat_hl_get(item_id: int, n: int = 6, seed: int | None = None, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_hl_get(item_id: int, n: int = 6, seed: int | None = None, source_id: int = 0, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        return ctx.media_exp.get_highlights(ck, n=n, seed=seed, user_id=principal.user_id)
+        assert_item_allowed(ctx, principal, item_id=item_id, canonical_key=ck)
+        if source_id:
+            assert_source_allowed(ctx, principal, source_id)
+        return ctx.media_exp.get_highlights(ck, n=n, seed=seed, source_id=source_id, user_id=principal.user_id)
 
     @router.post("/highlights/{item_id}/snap")
     async def compat_hl_snap(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1382,7 +1390,15 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         else:
             t_sec = 0.0
         source_id = body.get("source_id", 0)
-        if type(source_id) is not int or source_id < 0:
+        file_key = str(body.get("file_key") or request.query_params.get("file") or "").strip()
+        if file_key:
+            if not re.fullmatch("f?[1-9][0-9]{0,15}", file_key):
+                raise HTTPException(400, "请重新选择片源")
+            file_id = int(file_key.removeprefix("f"))
+            if source_id and source_id != file_id:
+                raise HTTPException(409, "版本已变化，请重新选择。")
+            source_id = file_id
+        if type(source_id) is not int or source_id < 0 or source_id > 2**53 - 1:
             raise HTTPException(400, "请重新选择片源")
         if source_id:
             assert_source_allowed(ctx, principal, source_id)
@@ -1392,15 +1408,32 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     async def compat_hl_snap_put(item_id: int, ms: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
         body = await request.json()
+        assert_item_allowed(ctx, principal, item_id=item_id, canonical_key=ck)
+        source_id = body.get("source_id", 0)
+        if type(source_id) is not int or not 0 <= source_id <= 2**53 - 1:
+            raise HTTPException(400, "请重新选择片源")
+        if source_id:
+            assert_source_allowed(ctx, principal, source_id)
         try:
-            return ctx.media_exp.set_snap_still(ck, ms, body.get("still") is True, user_id=principal.user_id)
+            return ctx.media_exp.set_snap_still(ck, ms, body.get("still") is True,
+                                                user_id=principal.user_id, source_id=source_id)
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.delete("/highlights/{item_id}/snap/{ms}")
-    def compat_hl_snap_del(item_id: int, ms: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_hl_snap_del(item_id: int, ms: int, source_id: int = 0, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        return ctx.media_exp.delete_snap(ck, ms, user_id=principal.user_id)
+        assert_item_allowed(ctx, principal, item_id=item_id, canonical_key=ck)
+        if not 0 <= source_id <= 2**53 - 1:
+            raise HTTPException(400, "请重新选择片源")
+        if source_id:
+            assert_source_allowed(ctx, principal, source_id)
+        try:
+            return ctx.media_exp.delete_snap(ck, ms, user_id=principal.user_id, source_id=source_id)
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
 
     @router.get("/preview/settings")
     def compat_prev_settings(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1415,12 +1448,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         return ctx.media_exp.purge_preview_cache(what=what)
 
     @router.get("/preview/{file_id}/sprite.jpg")
-    def compat_prev_sprite(file_id: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
-        assert_source_allowed(ctx, _user, file_id)
-        p = ctx.media_exp.preview_dir / str(file_id) / "sprite.jpg"
-        if not p.is_file():
-            raise HTTPException(status_code=404, detail="Sprite not generated")
-        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+    def compat_prev_sprite(file_id: int, v: int = 0, rev: str = "",
+                           _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        return preview_picture(ctx, _user, file_id, None, v, rev)
 
     @router.get("/preview/{item_id}")
     def compat_prev_meta(item_id: int, source_id: int = Query(0, ge=0), _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1436,31 +1466,37 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.post("/item/{item_id}/comment")
     async def compat_comment_add(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
         body = await request.json()
         try:
-            return ctx.media_exp.add_comment(ck, str(body.get("body") or ""), user_id=principal.user_id)
+            return ctx.media_exp.add_comment(
+                ck, str(body.get("body") or ""), user_id=principal.user_id, client_id=str(body.get("client_id") or ""),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.put("/item/{item_id}/comment/{cid}")
-    async def compat_comment_put(item_id: int, cid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_comment_put(item_id: int, cid: int, body: EditNote, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        body = await request.json()
+        assert_item_allowed(ctx, principal, canonical_key=ck)
         try:
-            return ctx.media_exp.update_comment(ck, cid, str(body.get("body") or ""), user_id=principal.user_id)
+            return ctx.media_exp.update_comment(ck, cid, body.body, user_id=principal.user_id, previous_body=body.previous_body)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.delete("/item/{item_id}/comment/{cid}")
-    def compat_comment_del_one(item_id: int, cid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def compat_comment_del_one(item_id: int, cid: int, baseline: NoteBaseline | None = None, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        return ctx.media_exp.delete_comment(ck, cid, user_id=principal.user_id)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
+        return ctx.media_exp.delete_comment(ck, cid, user_id=principal.user_id,
+                                            previous_body=baseline.previous_body if baseline else None)
 
     @router.delete("/item/{item_id}/comment")
     def compat_comment_del_all(item_id: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
         return ctx.media_exp.delete_comment(ck, None, user_id=principal.user_id)
 
     @router.get("/annotations")

@@ -220,6 +220,13 @@ def _discover_legacy_paths(
             amane_base / "photos",
             amane_base / "data" / "photos",
         ]),
+        "picks_dir": find_first_nonempty_dir([
+            user_db.parent / "frames" / "picks" if user_db else None,
+            user_base / "frames" / "picks",
+            user_base / "data" / "frames" / "picks",
+            amane_base / "frames" / "picks",
+            amane_base / "data" / "frames" / "picks",
+        ]),
         "highlights_dir": find_first([
             user_base / "highlights",
             user_base / "data" / "highlights",
@@ -1152,7 +1159,7 @@ class LegacyMigrationEngine:
             self.db.db_dir,
             Path(legacy_dir),
         }
-        for k in ("resources_dir", "subtitles_dir", "photos_dir", "highlights_dir"):
+        for k in ("resources_dir", "subtitles_dir", "photos_dir", "highlights_dir", "picks_dir"):
             if paths.get(k):
                 exclude_dirs.add(paths[k])  # type: ignore[arg-type]
         if legacy_user_dir:
@@ -1206,7 +1213,7 @@ class LegacyMigrationEngine:
         self._set_progress(phase="disk_assets", phase_label="正在快速采样字幕、写真与缩略图目录…", percent=84, force_persist=True)
         disk_assets = {}
         total_bytes = 0
-        for key in ("resources_dir", "subtitles_dir", "photos_dir", "highlights_dir"):
+        for key in ("resources_dir", "subtitles_dir", "photos_dir", "highlights_dir", "picks_dir"):
             cnt, sz, truncated = _dir_stats(paths[key])
             disk_assets[key] = {"files": cnt, "bytes": sz, "truncated": truncated, "found": paths[key] is not None}
             total_bytes += sz
@@ -1521,7 +1528,7 @@ class LegacyMigrationEngine:
 
                 # 1. Core Watch Memory
                 legacy_file_id_to_source_id: dict[tuple[str, int], int] = {}
-                if {"annotations", "stream_choice", "history"} & tbls:
+                if {"annotations", "stream_choice", "history", "frame_picks", "still_likes"} & tbls:
                     legacy_file_id_to_source_id = self._legacy_file_sources(paths["amane_db"], cconn, id_to_ck)
 
                 def map_file_key(ck: str, raw_fk: str) -> str | None:
@@ -1618,25 +1625,37 @@ class LegacyMigrationEngine:
                     rec("user_ratings", len(rows), len(rows), ghosts)
 
                 if "user_comments" in tbls:
-                    rows = lconn.execute("SELECT metadata_id, body, created_at, updated_at FROM user_comments").fetchall()
-                    existing = {
-                        (r["canonical_key"], r["body"], r["created_at"])
-                        for r in uconn.execute("SELECT canonical_key, body, created_at FROM user_comments WHERE user_id = ?", (user_id,))
-                    }
-                    ghosts = 0
-                    mig = 0
+                    columns = {r[1] for r in lconn.execute("PRAGMA table_info(user_comments)")}
+                    identity = "id" if "id" in columns else "rowid"
+                    rows = lconn.execute(
+                        f"SELECT {identity} AS legacy_id,metadata_id,body,created_at,updated_at FROM user_comments"
+                    ).fetchall()
+                    origin = hashlib.sha1(str(paths["user_db"].resolve()).encode("utf-8")).hexdigest()[:12]
+                    ghosts = mig = 0
                     for r in rows:
                         ck, is_g = resolve_ck(r["metadata_id"])
                         ghosts += int(is_g)
-                        k = (ck, str(r["body"] or ""), str(r["created_at"] or now))
-                        if k in existing:
-                            continue
-                        existing.add(k)
+                        body, created = str(r["body"] or ""), str(r["created_at"] or now)
+                        updated = str(r["updated_at"] or created)
+                        ref = f"legacy:{origin}:note:{int(r['legacy_id'])}"
+                        # Claim one exact pre-v16 match. Equal text can be two
+                        # separately authored notes. A later edit on this side
+                        # must not cause the original text to be inserted again.
                         uconn.execute(
-                            "INSERT INTO user_comments(user_id, canonical_key, body, created_at, updated_at) VALUES(?,?,?,?,?)",
-                            (user_id, ck, k[1], k[2], str(r["updated_at"] or k[2])),
+                            "UPDATE user_comments SET client_id=? WHERE id=(SELECT id FROM user_comments "
+                            "WHERE user_id=? AND canonical_key=? AND client_id='' AND body=? AND created_at=? "
+                            "ORDER BY id LIMIT 1) AND NOT EXISTS(SELECT 1 FROM user_comments "
+                            "WHERE user_id=? AND canonical_key=? AND client_id=?)",
+                            (ref, user_id, ck, body, created, user_id, ck, ref),
                         )
-                        mig += 1
+                        cur = uconn.execute(
+                            "INSERT INTO user_comments(user_id,canonical_key,body,created_at,updated_at,client_id) "
+                            "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,canonical_key,client_id) WHERE client_id!='' "
+                            "DO UPDATE SET body=excluded.body, updated_at=excluded.updated_at "
+                            "WHERE excluded.updated_at>user_comments.updated_at",
+                            (user_id, ck, body, created, updated, ref),
+                        )
+                        mig += cur.rowcount
                     rec("user_comments", len(rows), mig, ghosts, len(rows) - mig)
 
                 if "annotations" in tbls:
@@ -1711,7 +1730,14 @@ class LegacyMigrationEngine:
                     rec("collections", len(crows), len(old_cid_to_new))
 
                     if "collection_items" in tbls:
-                        ci_rows = lconn.execute("SELECT collection_id, metadata_id, created_at FROM collection_items").fetchall()
+                        columns = {col[1] for col in lconn.execute("PRAGMA table_info(collection_items)")}
+                        optional = ", ".join(
+                            name if name in columns else f"{fallback} AS {name}"
+                            for name, fallback in (("start_ms", "0"), ("end_ms", "0"), ("note", "''"))
+                        )
+                        ci_rows = lconn.execute(
+                            f"SELECT collection_id, metadata_id, created_at, {optional} FROM collection_items"
+                        ).fetchall()
                         ghosts = 0
                         mig = 0
                         for r in ci_rows:
@@ -1721,9 +1747,10 @@ class LegacyMigrationEngine:
                             ck, is_g = resolve_ck(r["metadata_id"])
                             ghosts += int(is_g)
                             uconn.execute(
-                                "INSERT OR IGNORE INTO collection_items(user_id, collection_id, canonical_key, start_ms, created_at) "
-                                "VALUES(?,?,?,0,?)",
-                                (user_id, new_cid, ck, str(r["created_at"] or now)),
+                                "INSERT OR IGNORE INTO collection_items(user_id,collection_id,canonical_key,start_ms,end_ms,note,created_at) "
+                                "VALUES(?,?,?,?,?,?,?)",
+                                (user_id, new_cid, ck, int(r["start_ms"] or 0), int(r["end_ms"] or 0),
+                                 str(r["note"] or ""), str(r["created_at"] or now)),
                             )
                             mig += 1
                         rec("collection_items", len(ci_rows), mig, ghosts, len(ci_rows) - mig)
@@ -1848,7 +1875,9 @@ class LegacyMigrationEngine:
 
                 # 3. Manual Overrides -> auto-convert to locked_fields_json on catalog_items!
                 if "meta_override" in tbls:
-                    rows = lconn.execute("SELECT metadata_id, fields, cover, updated_at FROM meta_override").fetchall()
+                    has_wide = any(col[1] == "wide" for col in lconn.execute("PRAGMA table_info(meta_override)"))
+                    wide = "wide" if has_wide else "'' AS wide"
+                    rows = lconn.execute(f"SELECT metadata_id, fields, cover, {wide}, updated_at FROM meta_override").fetchall()
                     ghosts = 0
                     for r in rows:
                         ck, is_g = resolve_ck(r["metadata_id"])
@@ -1856,9 +1885,9 @@ class LegacyMigrationEngine:
                         fields_str = str(r["fields"] or "{}")
                         cover = str(r["cover"] or "")
                         uconn.execute(
-                            "INSERT OR REPLACE INTO meta_override(user_id, canonical_key, fields_json, cover, updated_at) "
-                            "VALUES(?,?,?,?,?)",
-                            (user_id, ck, fields_str, cover, str(r["updated_at"] or now)),
+                            "INSERT OR REPLACE INTO meta_override(user_id, canonical_key, fields_json, cover, wide, updated_at) "
+                            "VALUES(?,?,?,?,?,?)",
+                            (user_id, ck, fields_str, cover, str(r["wide"] or ""), str(r["updated_at"] or now)),
                         )
                         # Lock edited fields in catalog_items so future scrapes NEVER overwrite them
                         try:
@@ -1890,11 +1919,13 @@ class LegacyMigrationEngine:
                     rec("meta_override", len(rows), len(rows), ghosts)
 
                 if "cover_override" in tbls:
-                    rows = lconn.execute("SELECT kind, key, url, updated_at FROM cover_override").fetchall()
+                    has_wide = any(col[1] == "wide" for col in lconn.execute("PRAGMA table_info(cover_override)"))
+                    wide = "wide" if has_wide else "'' AS wide"
+                    rows = lconn.execute(f"SELECT kind, key, url, {wide}, updated_at FROM cover_override").fetchall()
                     for r in rows:
                         uconn.execute(
-                            "INSERT OR REPLACE INTO cover_override(user_id, kind, key, url, updated_at) VALUES(?,?,?,?,?)",
-                            (user_id, r["kind"], r["key"], r["url"], str(r["updated_at"] or now)),
+                            "INSERT OR REPLACE INTO cover_override(user_id, kind, key, url, wide, updated_at) VALUES(?,?,?,?,?,?)",
+                            (user_id, r["kind"], r["key"], r["url"], str(r["wide"] or ""), str(r["updated_at"] or now)),
                         )
                     rec("cover_override", len(rows), len(rows))
 
@@ -1961,9 +1992,18 @@ class LegacyMigrationEngine:
                     for r in rows:
                         ck, is_g = resolve_ck(r["metadata_id"])
                         ghosts += int(is_g)
+                        url = str(r["url"] or "")
+                        link = re.fullmatch(r"/api/user/highlights/pick/(\d+)/(\d+)\.jpg(?:\?.*)?", url)
+                        if link:
+                            mapped = legacy_file_id_to_source_id.get((ck, int(link[1])))
+                            if mapped:
+                                url = f"/api/user/highlights/pick/{mapped}/{link[2]}.jpg"
+                            else:
+                                # Unresolved IDs must not point to an unrelated current picture.
+                                url = f"legacy:pick:{int(link[1])}:{int(link[2])}"
                         uconn.execute(
                             "INSERT OR IGNORE INTO still_likes(user_id, canonical_key, url, ratio, created_at) VALUES(?,?,?,?,?)",
-                            (user_id, ck, r["url"], float(r["ratio"] or 0), str(r["created_at"] or now)),
+                            (user_id, ck, url, float(r["ratio"] or 0), str(r["created_at"] or now)),
                         )
                     rec("still_likes", len(rows), len(rows), ghosts)
 
@@ -1973,9 +2013,21 @@ class LegacyMigrationEngine:
                     for r in rows:
                         ck, is_g = resolve_ck(r["metadata_id"])
                         ghosts += int(is_g)
+                        legacy_id = abs(int(r["file_id"] or 0))
+                        ms = int(r["ms"] or 0)
+                        # Negative IDs never select a source. Two unmapped observations at
+                        # the same time must remain distinct without adopting a current ID.
+                        sid = legacy_file_id_to_source_id.get((ck, legacy_id), -legacy_id)
+                        if sid > 0:
+                            uconn.execute(
+                                "UPDATE OR IGNORE frame_picks SET file_id=? WHERE user_id=? AND canonical_key=? "
+                                "AND file_id=? AND legacy_file_id=? AND ms=?",
+                                (sid, user_id, ck, -legacy_id, legacy_id, ms),
+                            )
                         uconn.execute(
-                            "INSERT OR IGNORE INTO frame_picks(user_id, canonical_key, file_id, ms, strong, created_at) VALUES(?,?,?,?,?,?)",
-                            (user_id, ck, int(r["file_id"] or 0), int(r["ms"] or 0), int(r["strong"] or 0), str(r["created_at"] or now)),
+                            "INSERT OR IGNORE INTO frame_picks(user_id,canonical_key,file_id,ms,strong,created_at,legacy_file_id) "
+                            "VALUES(?,?,?,?,?,?,?)",
+                            (user_id, ck, sid, ms, int(r["strong"] or 0), str(r["created_at"] or now), legacy_id),
                         )
                     rec("frame_picks", len(rows), len(rows), ghosts)
 
@@ -2157,7 +2209,7 @@ class LegacyMigrationEngine:
                 include_resources=(eff_res_mode != "skip"),
                 resources_mode=eff_res_mode,
                 referenced_resource_rels=(referenced_all_rels if eff_res_mode == "smart_webp" else referenced_resource_rels),
-                skip_resource_shards=skip_shards,
+                skip_resource_shards=skip_shards, user_id=user_id,
             )
             total_copied_f = sum(int(v.get("migrated_files") or 0) for v in files_summary.values())
             total_skipped_f = sum(int(v.get("skipped_existing") or 0) for v in files_summary.values())
@@ -2684,6 +2736,39 @@ class LegacyMigrationEngine:
                 )
             rec("radar_items", len(rows), len(rows))
 
+    def _copy_saved_picks(self, src: Path | None, user_id: int, link_mode: str):
+        stats = {"migrated_files": 0, "skipped_existing": 0, "bytes": 0, "unavailable": 0}
+        with self.db.user_db() as conn:
+            rows = conn.execute(
+                "SELECT file_id,legacy_file_id,ms FROM frame_picks WHERE user_id=? AND legacy_file_id>0",
+                (user_id,),
+            ).fetchall()
+        for sid, legacy_id, ms in rows:
+            self._check_cancelled()
+            if sid <= 0 or not src:
+                stats["unavailable"] += 1
+                continue
+            target = self.assets_dir / "frames" / "picks" / str(sid) / f"{ms}.jpg"
+            if target.exists():
+                stats["skipped_existing"] += 1
+                continue
+            picture = src / str(legacy_id) / f"{ms}.jpg"
+            try:
+                if (not picture.is_file() or not picture.resolve().is_relative_to(src.resolve())
+                        or not 0 < picture.stat().st_size <= 24 * 1024 * 1024):
+                    stats["unavailable"] += 1
+                    continue
+                with picture.open("rb") as f:
+                    if f.read(3) != b"\xff\xd8\xff":
+                        stats["unavailable"] += 1
+                        continue
+                action, length = _copy_or_link(picture, target, link_mode)
+                stats["skipped_existing" if action == "skipped" else "migrated_files"] += 1
+                stats["bytes"] += length
+            except OSError:
+                stats["unavailable"] += 1
+        return stats
+
     def _migrate_disk_assets(
         self,
         paths: dict[str, Path | None],
@@ -2691,6 +2776,7 @@ class LegacyMigrationEngine:
         link_mode: str,
         now: str,
         *,
+        user_id: int = 1,
         include_resources: bool = True,
         resources_mode: str = "all",
         referenced_resource_rels: set[str] | None = None,
@@ -3085,6 +3171,7 @@ class LegacyMigrationEngine:
                         hl_count += 1
                     except Exception:
                         continue
+        summary["saved_picks"] = self._copy_saved_picks(paths.get("picks_dir"), user_id, link_mode)
         summary["highlight_scores"] = {"migrated_files": hl_count, "skipped_existing": 0, "bytes": 0}
         return summary
 

@@ -359,14 +359,15 @@ export async function toggleWatchLater(id: number, nextOn: boolean): Promise<voi
 }
 
 /** 对齐 ratings/server_ext.py: PUT /api/user/ratings/{id} body = { score } */
-export async function setMyRating(id: number, score: number): Promise<void> {
+export async function setMyRating(id: number, score: number, previousScore?: number): Promise<void> {
   if (demo()) return;
   if (score <= 0) {
-    await transport.request(`/api/user/ratings/${id}`, { method: 'DELETE' });
+    const baseline = previousScore == null ? '' : `?previous_score=${previousScore}`;
+    await transport.request(`/api/user/ratings/${id}${baseline}`, { method: 'DELETE' });
   } else {
     await transport.request(`/api/user/ratings/${id}`, {
       method: 'PUT',
-      body: JSON.stringify({ score }),
+      body: JSON.stringify({ score, previous_score: previousScore }),
     });
   }
 }
@@ -418,32 +419,33 @@ export async function reportHistory(
   }
 }
 
-export async function postItemComment(id: number, body: string): Promise<void> {
+export async function postItemComment(id: number, body: string, clientId?: string): Promise<void> {
   if (demo()) return;
   await transport.request(`/api/user/item/${id}/comment`, {
     method: 'POST',
-    body: JSON.stringify({ body }),
+    body: JSON.stringify({ body, client_id: clientId }),
   });
 }
 
-export async function updateItemComment(itemId: number, commentId: number, body: string): Promise<void> {
+export async function updateItemComment(itemId: number, commentId: number, body: string, previousBody?: string): Promise<void> {
   if (demo()) return;
   await transport.request(`/api/user/item/${itemId}/comment/${commentId}`, {
     method: 'PUT',
-    body: JSON.stringify({ body }),
+    body: JSON.stringify({ body, previous_body: previousBody }),
   });
 }
 
-export async function deleteItemComment(itemId: number, commentId: number): Promise<void> {
+export async function deleteItemComment(itemId: number, commentId: number, previousBody?: string): Promise<void> {
   if (demo()) return;
   await transport.request(`/api/user/item/${itemId}/comment/${commentId}`, {
     method: 'DELETE',
+    body: previousBody == null ? undefined : JSON.stringify({ previous_body: previousBody }),
   });
 }
 
-export async function deleteHighlightSnap(itemId: number, ms: number): Promise<void> {
+export async function deleteHighlightSnap(itemId: number, ms: number, sourceId?: number): Promise<void> {
   if (demo()) return;
-  await transport.request(`/api/user/highlights/${itemId}/snap/${Math.floor(ms)}`, {
+  await transport.request(`/api/user/highlights/${itemId}/snap/${Math.floor(ms)}${sourceId ? `?source_id=${sourceId}` : ""}`, {
     method: 'DELETE',
   });
 }
@@ -1849,11 +1851,11 @@ export async function deleteCollection(id: number): Promise<void> {
 }
 
 /** 对齐 collections/server_ext.py: PUT /api/user/collections/of/{id} body = { ids } */
-export async function setItemCollections(metadataId: number, ids: number[]): Promise<void> {
+export async function setItemCollections(metadataId: number, ids: number[], previousIds?: number[]): Promise<void> {
   if (demo()) return;
   await transport.request(`/api/user/collections/of/${metadataId}`, {
     method: 'PUT',
-    body: JSON.stringify({ ids }),
+    body: JSON.stringify({ ids, previous_ids: previousIds }),
   });
 }
 

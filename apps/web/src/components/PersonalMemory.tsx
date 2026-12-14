@@ -1,0 +1,398 @@
+import { MemoryImage } from './MemoryImage';
+import { transport } from '@/adapters/transport';
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useLocation, useNavigate, useNavigationType } from 'react-router-dom';
+import { Bookmark, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Heart, Loader2, Play, Search, Star, X } from 'lucide-react';
+import { getAccountSessionKey, useApp } from '@/state/appStore';
+import {
+  fetchWorkMemories, fetchWorkMemory, formatMemoryDate, formatMemoryMs, hasWorkMemory,
+  mapPlayFailureReason, momentKey, PERSONAL_MEMORY_PAGE_SIZE, personalMemoryItemKey, personalMemoryListKey,
+  verifyMemoryPlay, type MemoryMoment, type MemoryMomentStatus, type WorkMemory,
+} from '@/api/personalMemory';
+
+export interface PersonalMemoryProps { itemId: number; onLists?: () => void; onNotes?: () => void; onHighlights?: () => void; initialOpen?: boolean }
+
+const CARD = 'rounded-2xl border border-[var(--stroke)] bg-[var(--card)] backdrop-blur-md text-[var(--text-primary)]';
+const CHIP = 'inline-flex items-center gap-1 rounded-full border border-[var(--stroke)] bg-[color-mix(in_srgb,var(--text-primary)_7%,transparent)] px-2 py-0.5 text-[11px]';
+const FOCUS = 'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--text-primary)]';
+const LINK = `text-xs text-[var(--text-dim)] hover:text-[var(--text-primary)] px-2 py-1 rounded-lg hover:bg-[color-mix(in_srgb,var(--text-primary)_8%,transparent)] transition-colors ${FOCUS}`;
+const BTN_PAGE = `inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--stroke)] disabled:opacity-40 ${FOCUS}`;
+const STATUS_TEXT: Record<MemoryMomentStatus, string> = { matched: '回到这一幕', offline: '原文件离线', unknown: '版本不明', changed: '原版已变' };
+
+function useMemoryAccess() {
+  const { authUser, connected, bossMode, transportCfg } = useApp();
+  const ready = connected && !bossMode && authUser !== null && !transport.isDemoMode();
+  const scope = ready && authUser ? getAccountSessionKey(authUser, transportCfg) : '';
+  return { enabled: ready && Boolean(scope), scope };
+}
+
+function useMemoryPlay(opts: { enabled: boolean; scope: string; open: boolean; lockedItemId?: number; onLeave?: (itemId: number) => void }) {
+  const navigate = useNavigate();
+  const [pendingKey, setPendingKey] = useState<string | null>(null);
+  const [notice, setNotice] = useState('');
+  const seqRef = useRef(0), abortRef = useRef<AbortController | null>(null), mountedRef = useRef(true), liveRef = useRef(opts);
+  liveRef.current = opts;
+
+  const resetPlay = useCallback(() => {
+    seqRef.current += 1; abortRef.current?.abort(); abortRef.current = null;
+    setPendingKey(null); setNotice('');
+  }, []);
+
+  useEffect(() => { resetPlay(); }, [opts.enabled, opts.open, opts.scope, opts.lockedItemId, resetPlay]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; seqRef.current += 1; abortRef.current?.abort(); };
+  }, []);
+
+  const triggerPlay = useCallback(async (itemId: number, m: MemoryMoment) => {
+    if (m.status !== 'matched' || !liveRef.current.enabled || !liveRef.current.open) return;
+    abortRef.current?.abort();
+    const ctrl = new AbortController(); abortRef.current = ctrl;
+    const seq = ++seqRef.current, snapScope = liveRef.current.scope;
+    setPendingKey(`${itemId}:${momentKey(m)}`); setNotice('');
+    const valid = () =>
+      mountedRef.current && seq === seqRef.current && liveRef.current.enabled && liveRef.current.open &&
+      liveRef.current.scope === snapScope && (liveRef.current.lockedItemId === undefined || liveRef.current.lockedItemId === itemId);
+    try {
+      const res = await verifyMemoryPlay(itemId, { kind: m.kind, id: m.id, source_id: m.source_id, ms: m.ms }, ctrl.signal);
+      if (!valid()) return;
+      if (res?.ok === true && res.source_id === m.source_id && res.ms === m.ms) {
+        liveRef.current.onLeave?.(itemId);
+        navigate(`/play/${itemId}?key=f${res.source_id}&t=${res.ms / 1000}`);
+      } else setNotice(mapPlayFailureReason(res?.reason));
+    } catch {
+      if (valid()) setNotice(mapPlayFailureReason());
+    } finally {
+      if (mountedRef.current && seq === seqRef.current) setPendingKey(null);
+    }
+  }, [navigate]);
+
+  return { pendingKey, notice, triggerPlay, resetPlay };
+}
+
+// Keep the old single-version action. A work-level chapter has no cut of
+// its own, so multiple cuts use the existing time-and-version picker.
+export function useChapterJump(context: string) {
+  const navigate = useNavigate();
+  const { enabled, scope } = useMemoryAccess();
+  const current = useRef<AbortController | null>(null);
+  const location = useLocation();
+  useEffect(() => () => current.current?.abort(), [location.key, context, scope]);
+  return async (itemId: number, start: number, close?: () => void) => {
+    const ms = Math.max(0, Math.round(Number(start) || 0));
+    if (transport.isDemoMode()) { close?.(); navigate(`/play/${itemId}?t=${ms / 1000}`); return; }
+    if (!enabled || !itemId) return;
+    current.current?.abort();
+    const controller = new AbortController();
+    current.current = controller;
+    let key = '';
+    try {
+      const target = await transport.request<{ file_key: string }>(`/api/v1/memories/${itemId}/chapter-target`, { signal: controller.signal });
+      if (/^f[1-9]\d*$/.test(target.file_key)) key = target.file_key;
+    } catch { /* the existing picker can explain missing files */ }
+    if (controller.signal.aborted) return;
+    close?.();
+    navigate(key ? `/play/${itemId}?t=${ms / 1000}&key=${key}` : `/item/${itemId}?tab=files&moment_ms=${ms}`);
+  };
+}
+
+export function useReplayMoment(context: string) {
+  const { enabled, scope } = useMemoryAccess();
+  const { pushToast } = useApp();
+  const navigate = useNavigate();
+  const current = useRef<AbortController | null>(null);
+  useEffect(() => () => current.current?.abort(), [context, enabled, scope]);
+  return useCallback(async (
+    itemId: number, kind: 'annotation' | 'pick', id: number, key: string | undefined, ms: number,
+    onReady?: () => void,
+  ) => {
+    current.current?.abort();
+    const source_id = Number(key?.replace(/^f/, ''));
+    if (transport.isDemoMode()) {
+      onReady?.();
+      navigate(`/play/${itemId}?t=${ms / 1000}`);
+      return;
+    }
+    if (!enabled || !Number.isSafeInteger(source_id) || source_id < 1) {
+      pushToast('这条记录还没有对应的版本，请在影片详情查看。', 'info');
+      return;
+    }
+    const controller = new AbortController();
+    current.current = controller;
+    try {
+      const res = await verifyMemoryPlay(itemId, { kind, id, source_id, ms }, controller.signal);
+      if (controller.signal.aborted) return;
+      if (res.ok && res.source_id === source_id && res.ms === ms) {
+        onReady?.();
+        navigate(`/play/${itemId}?key=f${source_id}&t=${ms / 1000}`);
+        return;
+      }
+    } catch { /* leave the original control usable */ }
+    if (!controller.signal.aborted) pushToast(mapPlayFailureReason(), 'info');
+  }, [navigate, pushToast, enabled, scope]);
+}
+
+function MomentRow({ itemId, moment, pending, onPlay }: { itemId: number; moment: MemoryMoment; pending: boolean; onPlay: (id: number, m: MemoryMoment) => void }) {
+  const matched = moment.status === 'matched', kindLabel = moment.kind === 'pick' ? '截帧' : '批注';
+  const timeText = formatMemoryMs(moment.ms), dateText = formatMemoryDate(moment.at);
+  const inner = (
+    <div className="flex items-center gap-2.5 w-full min-w-0">
+      {moment.url && <MemoryImage loading="lazy" decoding="async" url={moment.url} alt={`${kindLabel} ${timeText}`} className="w-16 h-10 rounded-lg shrink-0 object-cover" />}
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--text-dim)]">
+          <span className="text-[var(--text-primary)] font-medium">{kindLabel}</span>
+          <span className="tabular-nums font-medium text-[var(--text-primary)]">{timeText}</span>
+          {dateText && <span>{dateText}</span>}
+          {moment.label && <span className="truncate max-w-[10rem]">{moment.label}</span>}
+          <span className={CHIP}>{STATUS_TEXT[moment.status]}</span>
+        </div>
+        {moment.body && <p className="text-xs text-[var(--text-primary)] line-clamp-2 break-words">{moment.body}</p>}
+        {!matched && <p className="text-[11px] text-[var(--text-dim)]">记录仍在，找到原版本后再回看。</p>}
+      </div>
+      {matched && (
+        <span className="shrink-0 w-7 h-7 rounded-full border border-[var(--stroke)] flex items-center justify-center text-[var(--text-primary)]" aria-hidden="true">
+          {pending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
+        </span>
+      )}
+    </div>
+  );
+  return matched ? (
+    <button
+      type="button" disabled={pending} aria-busy={pending}
+      aria-label={`回看${kindLabel} ${timeText} ${moment.label}${moment.body ? `：${moment.body}` : ''}`}
+      onClick={() => onPlay(itemId, moment)}
+      className={`w-full text-left rounded-xl border border-[var(--stroke)] bg-[color-mix(in_srgb,var(--card)_45%,transparent)] hover:bg-[color-mix(in_srgb,var(--text-primary)_8%,transparent)] px-2.5 py-2 min-h-[44px] transition-colors disabled:opacity-60 ${FOCUS}`}
+    >{inner}</button>
+  ) : (
+    <div className="w-full rounded-xl border border-[var(--stroke)] bg-[color-mix(in_srgb,var(--card)_30%,transparent)] px-2.5 py-2 opacity-85">{inner}</div>
+  );
+}
+
+function MemoryShell({ title, meta, summary, open, onToggle, notice, regionLabel, children, anchorId }: {
+  title: string; meta?: string; summary: string; open: boolean; onToggle: () => void; notice: string; regionLabel: string; children: ReactNode; anchorId?: string;
+}) {
+  const panelId = useId();
+  return (
+    <section id={anchorId} className={CARD} aria-label={title}>
+      <button type="button" aria-expanded={open} aria-controls={panelId} onClick={onToggle} className={`w-full text-left px-3.5 py-3 min-h-[48px] flex items-center gap-2.5 rounded-2xl hover:bg-[color-mix(in_srgb,var(--text-primary)_5%,transparent)] transition-colors ${FOCUS}`}>
+        <Bookmark className="w-4 h-4 shrink-0 text-[var(--text-dim)]" aria-hidden="true" />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <span className="text-sm font-medium truncate">{title}</span>
+            {meta && <span className="text-[11px] text-[var(--text-dim)] shrink-0">{meta}</span>}
+          </div>
+          {!open && summary && <p className="text-xs text-[var(--text-dim)] truncate mt-0.5">{summary}</p>}
+        </div>
+        {open ? <ChevronUp className="w-4 h-4 shrink-0 text-[var(--text-dim)]" aria-hidden="true" /> : <ChevronDown className="w-4 h-4 shrink-0 text-[var(--text-dim)]" aria-hidden="true" />}
+      </button>
+      {open && (
+        <div id={panelId} role="region" aria-label={regionLabel} className="border-t border-[var(--stroke)] px-3.5 py-3 space-y-3">
+          {children}
+          {notice && <p role="status" aria-live="polite" className="text-xs text-[var(--text-dim)] rounded-xl border border-[var(--stroke)] px-2.5 py-1.5">{notice}</p>}
+          <div className="flex items-center justify-between pt-1 text-[11px] text-[var(--text-dim)]">
+            <span>仅展示本人主动留下的记录</span>
+            <button type="button" onClick={onToggle} className={LINK}>收起</button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function buildSummary(item: WorkMemory): string {
+  const parts: string[] = [];
+  if (item.favorite) parts.push('已收藏');
+  if (item.score > 0) parts.push(`${item.score}★`);
+  if (item.collections.length) parts.push(`「${item.collections[0].name}」${item.collections.length > 1 ? `+${item.collections.length - 1}` : ''}`);
+  if (item.comment_count > 0) parts.push(`${item.comment_count} 条评价`);
+  if (item.moment_count > 0) parts.push(`${item.moment_count} 处标记`);
+  return parts.join(' · ');
+}
+
+export function PersonalMemory({ itemId, onLists, onNotes, onHighlights, initialOpen = false }: PersonalMemoryProps) {
+  const { enabled, scope } = useMemoryAccess();
+  const [open, setOpen] = useState(Boolean(initialOpen));
+  const [allNotes, setAllNotes] = useState(false);
+  const [allMoments, setAllMoments] = useState(false);
+  useEffect(() => { setOpen(Boolean(initialOpen)); setAllNotes(false); setAllMoments(false); }, [itemId, scope, initialOpen]);
+  const query = useQuery({ queryKey: personalMemoryItemKey(scope, itemId), queryFn: ({ signal }) => fetchWorkMemory(itemId, signal), enabled: enabled && Number.isFinite(itemId) && itemId > 0, retry: false, staleTime: 0, gcTime: 0 });
+  const { pendingKey, notice, triggerPlay, resetPlay } = useMemoryPlay({ enabled, scope, open, lockedItemId: itemId });
+  const item = query.data?.item;
+  const hasMemory = hasWorkMemory(item);
+  useEffect(() => {
+    if (initialOpen && hasMemory && enabled) {
+      const raf = requestAnimationFrame(() => document.getElementById('my-work-record')?.scrollIntoView({ block: 'center' }));
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [initialOpen, itemId, hasMemory, enabled]);
+  if (!enabled || query.isPending || query.isError || !hasWorkMemory(item)) return null;
+  const hasTags = item.favorite || item.score > 0 || item.collections.length > 0;
+  const visibleNotes = allNotes ? item.comments : item.comments.slice(0, 3);
+  const visibleMoments = allMoments ? item.moments : item.moments.slice(0, 4);
+  const toggleOpen = () => { if (open) { resetPlay(); setAllNotes(false); setAllMoments(false); } setOpen((v) => !v); };
+
+  return (
+    <MemoryShell anchorId="my-work-record" title="我与这部作品" meta={formatMemoryDate(item.updated_at)} summary={buildSummary(item)} open={open} onToggle={toggleOpen} notice={notice} regionLabel="我与这部作品的记录详情">
+      {hasTags && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            {item.favorite && <span className={CHIP}><Heart className="w-3 h-3" aria-hidden="true" />已收藏</span>}
+            {item.score > 0 && <span className={CHIP}><Star className="w-3 h-3" aria-hidden="true" />{item.score} / 5</span>}
+            {item.collections.map((c) => <span key={c.id} className={`${CHIP} max-w-[11rem] truncate`}>{c.name}</span>)}
+          </div>
+          {onLists && <button type="button" onClick={onLists} className={`${LINK} shrink-0`}>管理清单</button>}
+        </div>
+      )}
+      {item.comments.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[var(--text-dim)]">我的笔记（{item.comment_count || item.comments.length}）</span>
+            {onNotes && <button type="button" onClick={onNotes} className={LINK}>查看评价</button>}
+          </div>
+          {visibleNotes.map((c) => (
+            <div key={c.id} className="rounded-xl border border-[var(--stroke)] bg-[color-mix(in_srgb,var(--card)_38%,transparent)] px-2.5 py-2 space-y-1">
+              <p className="text-xs leading-relaxed whitespace-pre-wrap break-words line-clamp-4">{c.body}</p>
+              {formatMemoryDate(c.at) && <p className="text-[11px] text-[var(--text-dim)]">{formatMemoryDate(c.at)}</p>}
+            </div>
+          ))}
+          {item.comments.length > 3 && <button type="button" onClick={() => setAllNotes((v) => !v)} className={LINK}>{allNotes ? '收起部分笔记' : `展开其余 ${item.comments.length - 3} 条笔记`}</button>}
+        </div>
+      )}
+      {item.moments.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[var(--text-dim)]">标记与截帧（{item.moment_count || item.moments.length}）</span>
+            {onHighlights && item.moments.some(m => m.kind === "pick") && <button type="button" onClick={onHighlights} className={LINK}>查看高光</button>}
+          </div>
+          {visibleMoments.map((m) => <MomentRow key={momentKey(m)} itemId={item.item_id} moment={m} pending={pendingKey === `${item.item_id}:${momentKey(m)}`} onPlay={triggerPlay} />)}
+          {item.moments.length > 4 && <button type="button" onClick={() => setAllMoments((v) => !v)} className={LINK}>{allMoments ? '收起部分片段' : `展开其余 ${item.moments.length - 4} 处片段`}</button>}
+        </div>
+      )}
+    </MemoryShell>
+  );
+}
+
+type ReadingPosition = { query: string; offset: number; history: number[]; itemId: number };
+
+export function MyMemories() {
+  const { enabled, scope } = useMemoryAccess();
+  const navigate = useNavigate();
+  const qc = useQueryClient();
+  const loc = useLocation();
+  const nav = useNavigationType();
+  const [saved] = useState(() => enabled && nav === 'POP'
+    ? qc.getQueryData<ReadingPosition>(['memory-return', scope, loc.key]) : undefined);
+  const pendingScroll = useRef(saved?.itemId);
+  const [open, setOpen] = useState(Boolean(saved));
+  const [input, setInput] = useState(saved?.query ?? '');
+  const [queryText, setQueryText] = useState(saved?.query ?? '');
+  const [offset, setOffset] = useState(saved?.offset ?? 0);
+  const [history, setHistory] = useState<number[]>(saved?.history ?? []);
+  const remember = (itemId: number) => {
+    qc.setQueryData(['memory-return', scope, loc.key], { query: queryText, offset, history, itemId });
+  };
+  const { pendingKey, notice, triggerPlay, resetPlay } = useMemoryPlay({ enabled, scope, open, onLeave: remember });
+  const clearSearch = useCallback(() => { setInput(''); setQueryText(''); setOffset(0); setHistory([]); }, []);
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      const next = input.trim();
+      if (next !== queryText) { setOffset(0); setHistory([]); setQueryText(next); resetPlay(); }
+    }, 260);
+    return () => window.clearTimeout(t);
+  }, [input, queryText, resetPlay]);
+  const lastScope = useRef(scope);
+  useEffect(() => {
+    if (!enabled || lastScope.current !== scope) {
+      pendingScroll.current = undefined;
+      setOpen(false);
+      clearSearch();
+    }
+    lastScope.current = scope;
+    qc.removeQueries({ queryKey: ['memory-return', scope, loc.key] });
+  }, [enabled, scope, clearSearch, qc, loc.key]);
+  const baseQuery = useQuery({ queryKey: personalMemoryListKey(scope, '', 0), queryFn: ({ signal }) => fetchWorkMemories('', 0, signal), enabled, retry: false, staleTime: 0, gcTime: 0 });
+  const isFiltered = queryText !== '' || offset > 0;
+  const searchQuery = useQuery({ queryKey: personalMemoryListKey(scope, queryText, offset), queryFn: ({ signal }) => fetchWorkMemories(queryText, offset, signal), enabled: enabled && open && isFiltered, retry: false, staleTime: 0, gcTime: 0 });
+  const ready = (isFiltered ? searchQuery : baseQuery).isSuccess && baseQuery.isSuccess;
+  useEffect(() => {
+    if (!enabled || !ready || !open || !pendingScroll.current) return;
+    const raf = requestAnimationFrame(() => {
+      const el = document.getElementById(`memory-result-${pendingScroll.current}`);
+      el?.scrollIntoView({ block: 'center' });
+      pendingScroll.current = undefined;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [ready, open, enabled]);
+  const baseTotal = baseQuery.data?.total ?? 0;
+  if (!enabled || baseQuery.isPending || baseQuery.isError || baseTotal === 0) return null;
+  const active = isFiltered ? searchQuery : baseQuery;
+  const items = active.data?.items ?? [], total = active.data?.total ?? 0, nextOffset = active.data?.next_offset ?? null;
+  const toggleOpen = () => { if (open) { resetPlay(); clearSearch(); } setOpen((v) => !v); };
+
+  return (
+    <MemoryShell title="我的观影记录" summary={`共 ${baseTotal} 部 · 搜清单、评价或批注`} open={open} onToggle={toggleOpen} notice={notice} regionLabel="搜索与浏览我的作品记忆">
+      <div className="relative flex items-center">
+        <Search className="w-4 h-4 text-[var(--text-dim)] absolute left-3 pointer-events-none" aria-hidden="true" />
+        <input
+          type="search" maxLength={140} spellCheck={false} autoComplete="off" value={input} aria-label="按片名、编号、清单或笔记找回作品" placeholder="片名 / 编号 / 清单 / 当年写的一句话"
+          onChange={(e) => { resetPlay(); setInput(e.target.value); }}
+          onKeyDown={(e) => { if (e.key === 'Enter') { const next = input.trim(); if (next !== queryText) { setQueryText(next); setOffset(0); setHistory([]); } } }}
+          className={`[&::-webkit-search-cancel-button]:hidden w-full rounded-xl border border-[var(--stroke)] bg-[var(--card)] pl-9 pr-8 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-dim)] ${FOCUS}`}
+        />
+        {input && <button type="button" aria-label="清空搜索" onClick={clearSearch} className={`absolute right-1.5 p-1.5 rounded-lg text-[var(--text-dim)] hover:text-[var(--text-primary)] ${FOCUS}`}><X className="w-3.5 h-3.5" aria-hidden="true" /></button>}
+      </div>
+
+      {active.isPending ? (
+        <div className="flex items-center justify-center gap-2 py-6 text-xs text-[var(--text-dim)]"><Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />正在查找记录…</div>
+      ) : active.isError ? (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--stroke)] px-3 py-2.5 text-xs text-[var(--text-dim)]">
+          <span>暂时无法读取记录，请稍后再试</span>
+          <button type="button" onClick={() => active.refetch()} className={LINK}>重试</button>
+        </div>
+      ) : items.length === 0 ? (
+        <div className="text-center py-5 space-y-2 text-xs text-[var(--text-dim)]">
+          <p>{queryText ? `未找到与「${queryText}」相关的记录` : '暂无记录'}</p>
+          {queryText && <button type="button" onClick={clearSearch} className={LINK}>查看全部记录</button>}
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {items.map((work) => (
+            <article key={work.item_id} id={`memory-result-${work.item_id}`} className="rounded-xl border border-[var(--stroke)] bg-[color-mix(in_srgb,var(--card)_35%,transparent)] p-2.5 space-y-2">
+              <button type="button" onClick={() => { remember(work.item_id); navigate(`/item/${work.item_id}?memory=1`); }} className={`w-full text-left flex items-center gap-2.5 min-h-[44px] rounded-lg hover:bg-[color-mix(in_srgb,var(--text-primary)_6%,transparent)] p-1 -m-1 transition-colors ${FOCUS}`}>
+                {work.poster && <MemoryImage loading="lazy" decoding="async" url={work.poster} alt={work.title || work.number} className="w-11 h-14 rounded-lg shrink-0 object-cover" />}
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="text-sm font-medium line-clamp-1 break-all">{work.title || work.number}</p>
+                  <div className="flex flex-wrap items-center gap-1 text-[11px] text-[var(--text-dim)]">
+                    {work.number && <span className="truncate max-w-[8rem]">{work.number}</span>}
+                    {work.favorite && <span className={CHIP}><Heart className="w-3 h-3" aria-hidden="true" />收藏</span>}
+                    {work.score > 0 && <span className={CHIP}><Star className="w-3 h-3" aria-hidden="true" />{work.score}★</span>}
+                    {work.collections.slice(0, 2).map((c) => <span key={c.id} className={`${CHIP} max-w-[7rem] truncate`}>{c.name}</span>)}
+                    {work.collections.length > 2 && <span>+{work.collections.length - 2}</span>}
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 shrink-0 text-[var(--text-dim)]" aria-hidden="true" />
+              </button>
+              {(work.match || work.comments[0]?.body) && (
+                <p className="text-xs text-[var(--text-dim)] line-clamp-2 break-words">{work.match || work.comments[0].body}</p>
+              )}
+              {work.moments.length > 0 && (
+                <div className="space-y-1.5">
+                  {work.moments.map((m) => <MomentRow key={momentKey(m)} itemId={work.item_id} moment={m} pending={pendingKey === `${work.item_id}:${momentKey(m)}`} onPlay={triggerPlay} />)}
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
+      )}
+
+      {(offset > 0 || nextOffset !== null) && (
+        <div className="flex items-center justify-between gap-2 pt-1 text-xs text-[var(--text-dim)]">
+          <button type="button" disabled={offset === 0 || active.isFetching} className={BTN_PAGE} onClick={() => { setOffset(history.length ? history[history.length - 1] : Math.max(0, offset - PERSONAL_MEMORY_PAGE_SIZE)); setHistory((h) => h.slice(0, -1)); resetPlay(); }}><ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />上一页</button>
+          <span className="tabular-nums">第 {history.length + 1} 页 · 共 {total} 部</span>
+          <button type="button" disabled={nextOffset === null || active.isFetching} className={BTN_PAGE} onClick={() => { if (nextOffset === null) return; setHistory((h) => [...h, offset]); setOffset(nextOffset); resetPlay(); }}>下一页<ChevronRight className="w-3.5 h-3.5" aria-hidden="true" /></button>
+        </div>
+      )}
+    </MemoryShell>
+  );
+}

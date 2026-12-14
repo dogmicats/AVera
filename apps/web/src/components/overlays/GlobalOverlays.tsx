@@ -1,3 +1,4 @@
+import { useChapterJump } from '@/components/PersonalMemory';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -154,6 +155,7 @@ const SmartSearchModal: React.FC = () => {
   const { searchOpen, setSearchOpen, pushToast } = useApp();
   const { data: expCap } = useExperienceCapabilities(undefined, { enabled: searchOpen });
   const [query, setQuery] = useState('');
+  const jumpChapter = useChapterJump(`${searchOpen}-${query}`);
   const [scope, setScope] = useState<Array<SearchSuggestItem['kind']>>(() => {
     try {
       const saved = localStorage.getItem(SEARCH_SCOPE_KEY);
@@ -921,8 +923,7 @@ const SmartSearchModal: React.FC = () => {
                     <div
                       key={`${sc.metadata_id}-${sc.start_ms}-${idx}`}
                       onClick={() => {
-                        setSearchOpen(false);
-                        navigate(`/play/${sc.metadata_id}?t=${Math.floor(sc.start_ms / 1000)}`);
+                        void jumpChapter(sc.metadata_id, sc.start_ms, () => setSearchOpen(false));
                       }}
                       className="glass-card p-3 flex items-center gap-4 cursor-pointer"
                     >
@@ -1061,6 +1062,7 @@ const QuickLookModal: React.FC = () => {
     enabled: Boolean(quickLookItem),
   });
 
+  const jumpChapter = useChapterJump(String(quickLookItem?.id));
   if (!quickLookItem) return null;
 
   const merged = detail ?? quickLookItem;
@@ -1161,8 +1163,7 @@ const QuickLookModal: React.FC = () => {
                         key={ch.idx}
                         type="button"
                         onClick={() => {
-                          closeQuickLook();
-                          navigate(`/play/${merged.id}?t=${Math.floor(ch.start_ms / 1000)}`);
+                          void jumpChapter(merged.id, ch.start_ms, closeQuickLook);
                         }}
                         className="w-full px-2.5 py-1.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.10] flex items-center justify-between gap-2 text-left text-xs cursor-pointer"
                       >
@@ -1244,6 +1245,10 @@ const QuickTagModal: React.FC = () => {
   const qc = useQueryClient();
   const { tagModalItem, closeTagModal, pushToast } = useApp();
   const [selected, setSelected] = useState<number[]>([]);
+  const [previous, setPrevious] = useState<number[] | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const session = useRef(0);
   const [newName, setNewName] = useState('');
 
   const { data: collections = [], refetch } = useQuery({
@@ -1253,9 +1258,27 @@ const QuickTagModal: React.FC = () => {
   });
 
   useEffect(() => {
-    if (tagModalItem) {
-      setSelected(tagModalItem.collection_ids ?? []);
-    }
+    setPrevious(null);
+    setSelected([]);
+    setNewName('');
+    setSaving(false);
+    setUnavailable(false);
+    if (!tagModalItem) return;
+    const generation = ++session.current;
+    const controller = new AbortController();
+    const load = async () => {
+      try {
+        const { ids } = transport.isDemoMode()
+          ? { ids: tagModalItem.collection_ids ?? [] }
+          : await transport.request<{ ids: number[] }>(`/api/user/collections/of/${tagModalItem.id}`, { signal: controller.signal });
+        if (!Array.isArray(ids)) throw new Error('missing collection selection');
+        if (generation === session.current) { setPrevious(ids); setSelected(ids); }
+      } catch {
+        if (generation === session.current) setUnavailable(true);
+      }
+    };
+    void load();
+    return () => { ++session.current; controller.abort(); };
   }, [tagModalItem]);
 
   if (!tagModalItem) return null;
@@ -1283,12 +1306,17 @@ const QuickTagModal: React.FC = () => {
         </div>
 
         <div className="space-y-1.5 max-h-60 overflow-y-auto">
-          {collections.map((c) => {
+          {!previous && <p role="status" className="text-xs text-[var(--text-dim)]">
+            {unavailable ? '没有读到原来的归类。请检查连接后重新打开，原清单不会改变。' : '正在读取已有清单…'}
+          </p>}
+          {previous && collections.map((c) => {
             const on = selected.includes(c.id);
             return (
               <button
                 key={c.id}
                 type="button"
+                aria-pressed={on}
+                disabled={saving}
                 onClick={() => toggleId(c.id)}
                 className={[
                   'w-full px-3.5 py-2.5 rounded-2xl flex items-center justify-between text-sm transition-colors cursor-pointer',
@@ -1314,10 +1342,16 @@ const QuickTagModal: React.FC = () => {
           <GlassCapsule
             size="sm"
             onClick={async () => {
-              if (!newName.trim()) return;
-              await createCollection(newName.trim());
-              setNewName('');
-              await refetch();
+              if (!newName.trim() || saving) return;
+              const generation = session.current;
+              try {
+                await createCollection(newName.trim());
+                if (generation !== session.current) return;
+                setNewName('');
+                await refetch();
+              } catch {
+                if (generation === session.current) pushToast('未能新建清单，请检查名称或连接后重试。', 'danger');
+              }
             }}
           >
             <Plus className="w-3.5 h-3.5" /> 新建
@@ -1330,11 +1364,22 @@ const QuickTagModal: React.FC = () => {
           </GlassCapsule>
           <PrimaryCta
             size="sm"
+            disabled={!previous || saving}
             onClick={async () => {
-              await setItemCollections(tagModalItem.id, selected);
-              pushToast(`${tagModalItem.number} 清单已更新`, 'accent');
-              void qc.invalidateQueries();
-              closeTagModal();
+              if (!previous || saving) return;
+              const generation = session.current;
+              setSaving(true);
+              try {
+                await setItemCollections(tagModalItem.id, selected, previous);
+                if (generation !== session.current) return;
+                pushToast(`${tagModalItem.number} 清单已更新`, 'accent');
+                void qc.invalidateQueries();
+                closeTagModal();
+              } catch {
+                if (generation === session.current) pushToast('归类没有保存，请检查连接后重试。', 'danger');
+              } finally {
+                if (generation === session.current) setSaving(false);
+              }
             }}
           >
             保存归类

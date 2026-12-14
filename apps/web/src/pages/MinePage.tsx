@@ -1,3 +1,5 @@
+import { MyMemories, useReplayMoment } from '@/components/PersonalMemory';
+import { MemoryImage } from '@/components/MemoryImage';
 import React, { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
@@ -533,6 +535,7 @@ function Favorites({ active, onChange, movies, count }: {
 
   return (
     <div className="space-y-4">
+      <MyMemories />
       <SubPills label="收藏" options={favoriteTabs} active={active} onChange={onChange} counts={counts} />
       {queryNotice(queries[active]) ?? (
         active === 'movies' ? (
@@ -547,8 +550,8 @@ function Favorites({ active, onChange, movies, count }: {
                   onClick={() => openLightbox(images, idx)}
                   className="glass-card block mb-3 w-full break-inside-avoid overflow-hidden cursor-zoom-in"
                 >
-                  <img
-                    src={transport.resolveMediaUrl(image.url)}
+                  <MemoryImage
+                    url={image.url}
                     alt={image.title || image.subtitle || `剧照 ${idx + 1}`}
                     loading="lazy"
                     className="w-full block"
@@ -1037,6 +1040,7 @@ function Collections() {
 function Assets({ active }: { active: AssetTab }) {
   const navigate = useNavigate();
   const { pushToast } = useApp();
+  const replay = useReplayMoment(active);
   const { records: likedShorts, removeLikedShort } = useScopedShortLikes({
     enableMigration: active === 'shorts',
   });
@@ -1070,10 +1074,11 @@ function Assets({ active }: { active: AssetTab }) {
                 type="button"
                 key={`${h.url}-${i}`}
                 disabled={!h.metadata_id}
-                onClick={() => navigate(`/play/${h.metadata_id}?t=${Math.floor(h.t || ms / 1000)}`)}
+                onClick={() => h.metadata_id && void replay(h.metadata_id, 'pick', 0, h.file_key, ms)}
                 className="glass-card overflow-hidden enabled:cursor-pointer"
               >
-                <img src={transport.resolveMediaUrl(h.url)} loading="lazy" alt="" className="w-full aspect-video object-cover" />
+                <MemoryImage url={h.url} loading="lazy" alt="" className="w-full aspect-video object-cover" />
+                {h.file_label && <span className="block px-2 pt-2 text-xs text-[var(--text-dim)] truncate">{h.file_label}</span>}
                 <span className="p-2 flex justify-between gap-2 text-xs">
                   <span className="font-bold truncate">{h.number || h.title}</span>
                   <span className="text-[var(--ink)] tabular-nums">{formatMs(ms)}</span>
@@ -1089,13 +1094,13 @@ function Assets({ active }: { active: AssetTab }) {
           {annotations.data.map((a, idx) => {
             const mid = Number(a.item_id || a.metadata_id || 0);
             const ms = Number(a.t_ms ?? Number(a.time_sec || 0) * 1000);
-            const fk = a.file_key ? `&key=${encodeURIComponent(String(a.file_key))}` : '';
+            const matchedFk = a.version_status === 'matched' ? String(a.file_key || '') : '';
             return (
               <button
                 key={String(a.id ?? idx)}
                 type="button"
                 disabled={!mid}
-                onClick={() => navigate(`/play/${mid}?t=${Math.floor(ms / 1000)}${fk}`)}
+                onClick={() => void replay(mid, 'annotation', Number(a.id), matchedFk, ms)}
                 className="glass-card p-4 text-left enabled:cursor-pointer space-y-2 text-sm"
               >
                 <span className="flex items-center justify-between gap-2 text-xs text-[var(--ink)]">

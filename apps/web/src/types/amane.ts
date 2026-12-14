@@ -551,6 +551,11 @@ export interface StillItem {
 }
 
 export interface HighlightItem {
+  file_id?: number;
+  file_key?: string;
+  file_label?: string;
+  version_status?: string;
+  revision?: string;
   t: number;
   ms: number;
   url: string;
@@ -994,6 +999,11 @@ export interface LocalUserPrefs {
 }
 
 export interface LightboxImage {
+  stillIndex?: number;
+  fileKey?: string;
+  momentMs?: number;
+  picked?: boolean;
+  revision?: string;
   url: string;
   title?: string;
   subtitle?: string;

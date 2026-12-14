@@ -14,6 +14,7 @@ from server.auth import AuthPrincipal
 from server.compat.m35_compat import annotation_list, require_user_or_cast, write_annotation
 from server.context import AppContext
 from server.domains.query_builder import BadFilterError
+from server.api.v1.personal_memory import EditNote, EditStars, NoteBaseline, personal_picture, require_pick, preview_picture
 from server.rbac import assert_can_cast, assert_can_edit_meta, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
 
 
@@ -453,16 +454,18 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/ratings/{canonical_key}")
     def v1_get_rating(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         return ctx.discovery.get_rating(canonical_key, user_id=principal.user_id)
 
     @router.put("/ratings/{canonical_key}")
-    async def v1_put_rating(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
-        return ctx.discovery.set_rating(canonical_key, int(body.get("score") or 0), user_id=principal.user_id)
+    def v1_put_rating(canonical_key: str, body: EditStars, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        return ctx.discovery.set_rating(canonical_key, body.score, user_id=principal.user_id, previous_score=body.previous_score)
 
     @router.delete("/ratings/{canonical_key}")
-    def v1_del_rating(canonical_key: str, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.set_rating(canonical_key, 0, user_id=principal.user_id)
+    def v1_del_rating(canonical_key: str, previous_score: int | None = Query(None, ge=0, le=5), principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        return ctx.discovery.set_rating(canonical_key, 0, user_id=principal.user_id, previous_score=previous_score)
 
     @router.get("/daily")
     def v1_get_daily(principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -498,8 +501,11 @@ def build_m35_router() -> APIRouter:
         return ctx.media_exp.list_picks(limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
 
     @router.get("/highlights/{canonical_key}")
-    def v1_highlights(canonical_key: str, n: int = 6, seed: int | None = None, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.media_exp.get_highlights(canonical_key, n=n, seed=seed, user_id=principal.user_id)
+    def v1_highlights(canonical_key: str, n: int = 6, seed: int | None = None, source_id: int = 0, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        if source_id:
+            assert_source_allowed(ctx, principal, source_id)
+        return ctx.media_exp.get_highlights(canonical_key, n=n, seed=seed, source_id=source_id, user_id=principal.user_id)
 
     @router.post("/highlights/{canonical_key}/snap")
     async def v1_snap(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -521,13 +527,28 @@ def build_m35_router() -> APIRouter:
     async def v1_snap_still(canonical_key: str, ms: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         body = await request.json()
         try:
-            return ctx.media_exp.set_snap_still(canonical_key, ms, body.get("still") is True, user_id=principal.user_id)
+            assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+            sid = body.get("source_id", 0)
+            if type(sid) is not int or not 0 <= sid <= 2**53 - 1:
+                raise HTTPException(400, "请重新选择片源")
+            if sid:
+                assert_source_allowed(ctx, principal, sid)
+            return ctx.media_exp.set_snap_still(canonical_key, ms, body.get("still") is True,
+                                                source_id=sid, user_id=principal.user_id)
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.delete("/highlights/{canonical_key}/snap/{ms}")
-    def v1_snap_del(canonical_key: str, ms: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.media_exp.delete_snap(canonical_key, ms, user_id=principal.user_id)
+    def v1_snap_del(canonical_key: str, ms: int, source_id: int = Query(0, ge=0, le=2**53-1), principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        if source_id:
+            assert_source_allowed(ctx, principal, source_id)
+        try:
+            return ctx.media_exp.delete_snap(canonical_key, ms, user_id=principal.user_id, source_id=source_id)
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
 
     @router.get("/preview/settings")
     def v1_preview_settings(_user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -551,25 +572,30 @@ def build_m35_router() -> APIRouter:
 
     @router.post("/comments/{canonical_key}")
     async def v1_add_comment(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         body = await request.json()
         try:
-            return ctx.media_exp.add_comment(canonical_key, str(body.get("body") or ""), user_id=principal.user_id)
+            return ctx.media_exp.add_comment(
+                canonical_key, str(body.get("body") or ""), user_id=principal.user_id, client_id=str(body.get("client_id") or ""),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.put("/comments/{canonical_key}/{cid}")
-    async def v1_put_comment(canonical_key: str, cid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
+    def v1_put_comment(canonical_key: str, cid: int, body: EditNote, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         try:
-            return ctx.media_exp.update_comment(canonical_key, cid, str(body.get("body") or ""), user_id=principal.user_id)
+            return ctx.media_exp.update_comment(canonical_key, cid, body.body, user_id=principal.user_id, previous_body=body.previous_body)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.delete("/comments/{canonical_key}/{cid}")
-    def v1_del_comment(canonical_key: str, cid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.media_exp.delete_comment(canonical_key, cid, user_id=principal.user_id)
+    def v1_del_comment(canonical_key: str, cid: int, baseline: NoteBaseline | None = None, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        return ctx.media_exp.delete_comment(canonical_key, cid, user_id=principal.user_id,
+                                            previous_body=baseline.previous_body if baseline else None)
 
     @router.get("/annotations")
     def v1_all_annotations(limit: int = 300, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -1079,25 +1105,22 @@ def build_m35_router() -> APIRouter:
         return FileResponse(p, media_type=mt, headers={"Cache-Control": "public, max-age=604800"})
 
     @router.get("/media/highlights/pick/{file_id}/{ms}.jpg")
-    def v1_media_hl_pick(file_id: int, ms: int, _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+    def v1_media_hl_pick(file_id: int, ms: int, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> Response:
+        require_pick(ctx, _u, file_id, ms)
         p = ctx.media_exp.picks_dir / str(file_id) / f"{ms}.jpg"
         if not p.is_file():
-            raise HTTPException(status_code=404, detail="Pick frame not found")
-        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+            raise HTTPException(status_code=404, detail="这张截帧的图片暂时不可用。")
+        return personal_picture(p, "image/jpeg", False)
 
     @router.get("/media/highlights/{file_id}/{ms}.jpg")
-    def v1_media_hl_frame(file_id: int, ms: int, _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
-        p = ctx.media_exp.frames_dir / str(file_id) / f"{ms}.jpg"
-        if not p.is_file():
-            raise HTTPException(status_code=404, detail="Highlight frame not found")
-        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+    def v1_media_hl_frame(file_id: int, ms: int, v: int = 0, rev: str = "",
+                          _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        return preview_picture(ctx, _u, file_id, ms, v, rev)
 
     @router.get("/media/preview/{file_id}/sprite.jpg")
-    def v1_media_prev_sprite(file_id: int, _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
-        p = ctx.media_exp.preview_dir / str(file_id) / "sprite.jpg"
-        if not p.is_file():
-            raise HTTPException(status_code=404, detail="Sprite not generated")
-        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+    def v1_media_prev_sprite(file_id: int, v: int = 0, rev: str = "",
+                             _u: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
+        return preview_picture(ctx, _u, file_id, None, v, rev)
 
     @router.get("/media/tempcover/{canonical_key}.jpg")
     def v1_media_tempcover(canonical_key: str, principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:

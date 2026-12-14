@@ -1330,7 +1330,7 @@ class UnifiedQueryBuilder:
                     chunk = page_cks[i : i + _SQLITE_IN_BATCH]
                     ph = ",".join("?" * len(chunk))
                     for cr in uconn.execute(
-                        f"SELECT canonical_key, collection_id FROM collection_items "
+                        f"SELECT DISTINCT canonical_key, collection_id FROM collection_items "
                         f"WHERE user_id = ? AND canonical_key IN ({ph})",
                         (user_id, *chunk),
                     ):

@@ -336,6 +336,7 @@ class HistoryUpsertPayload(BaseModel):
 
 class RatingPayload(BaseModel):
     score: int = Field(ge=0, le=5)
+    previous_score: int | None = Field(default=None, ge=0, le=5)
 
 
 class CommentPayload(BaseModel):
@@ -396,6 +397,8 @@ class BackupImportPayload(BaseModel):
     moment_playlists: list[dict[str, Any]] = Field(default_factory=list)
     radar_follows: list[dict[str, Any]] = Field(default_factory=list)
     meta_overrides: list[dict[str, Any]] = Field(default_factory=list)
+    cover_overrides: list[dict[str, Any]] | None = None
+    collection_definitions: list[dict[str, Any]] = Field(default_factory=list)
     tables: list[str] | None = None
     mode: str = "merge"
     dry_run: bool = False
@@ -1915,19 +1918,10 @@ def build_v1_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        with ctx.db.user_db() as conn:
-            if payload.score == 0:
-                conn.execute(
-                    "DELETE FROM user_ratings WHERE user_id = ? AND canonical_key = ?",
-                    (principal.user_id, canonical_key),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO user_ratings(user_id, canonical_key, score, updated_at) VALUES(?,?,?,?) "
-                    "ON CONFLICT(user_id, canonical_key) DO UPDATE SET score=excluded.score, updated_at=excluded.updated_at",
-                    (principal.user_id, canonical_key, payload.score, utc_now_iso()),
-                )
-        return {"ok": True, "score": payload.score}
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
+        return ctx.discovery.set_rating(
+            canonical_key, payload.score, user_id=principal.user_id, previous_score=payload.previous_score,
+        )
 
     @router.put("/user/meta-override/{canonical_key}")
     def put_meta_override(
@@ -2242,7 +2236,14 @@ def build_v1_router() -> APIRouter:
                     used_fanart_fallback = is_fb
                     break
             else:
-                cand_p = ctx.resolve_local_media_path(raw_img)
+                if raw_img.startswith("/api/user/photo/"):
+                    # Legacy manual covers use the photo route, not a local path.
+                    filename = raw_img.removeprefix("/api/user/photo/").split("?", 1)[0]
+                    cand_p = ctx.media_exp.resolve_photo_path(filename)
+                    if cand_p is None:
+                        continue
+                else:
+                    cand_p = ctx.resolve_local_media_path(raw_img)
                 if not cand_p.is_file() and cand_p.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp"):
                     wp = cand_p.with_suffix(".webp")
                     if wp.is_file():
@@ -2748,6 +2749,8 @@ def build_v1_router() -> APIRouter:
             "moment_playlists": payload.moment_playlists,
             "radar_follows": payload.radar_follows,
             "meta_overrides": payload.meta_overrides,
+            "cover_overrides": payload.cover_overrides,
+            "collection_definitions": payload.collection_definitions,
         }
         kinds_set = set(payload.tables) if payload.tables else set(payload.kinds)
         return ctx.backup.import_portable(

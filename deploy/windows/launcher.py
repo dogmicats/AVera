@@ -88,8 +88,11 @@ def main() -> int:
     for name in list(os.environ):
         if name.upper().startswith("AVERA_"):
             os.environ.pop(name)
+    # The optional second address is loopback only. No arbitrary host or
+    # port override; both the preflight socket and the ASGI server agree.
+    host = "127.0.0.4" if "--isolated" in sys.argv else "127.0.0.1"
     os.environ.update(
-        AVERA_HOST="127.0.0.1", AVERA_PORT="8780", AVERA_DISCOVERY_ENABLED="0",
+        AVERA_HOST=host, AVERA_PORT="8780", AVERA_DISCOVERY_ENABLED="0",
         AVERA_DISCOVERY_MDNS="0", AVERA_DATA_DIR=str(root / "data"),
         AVERA_PLUGINS_DIR=str(root / "data" / "plugins"),
         OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", OPENCV_FOR_THREADS_NUM="1",
@@ -99,7 +102,7 @@ def main() -> int:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         try:
-            listener.bind(("127.0.0.1", 8780))
+            listener.bind((host, 8780))
         except OSError:
             return 12
         if restore:

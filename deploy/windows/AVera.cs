@@ -13,7 +13,7 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("AVera")]
 
 internal static class AVera {
-    const string Home = "http://127.0.0.1:8780/";
+    static string Home = "http://127.0.0.1:8780/";
     static readonly string Root = AppDomain.CurrentDomain.BaseDirectory;
     static volatile bool ready, missingTools;
     static bool stopping;
@@ -29,6 +29,11 @@ internal static class AVera {
         Application.EnableVisualStyles();
         bool quiet = Array.IndexOf(args, "--no-browser") >= 0;
         bool close = Array.IndexOf(args, "--stop") >= 0;
+        // A second, unpacked copy can run beside the original. Keep the
+        // per-directory mutex so both modes can never share a writable data folder.
+        bool isolated = Array.IndexOf(args, "--isolated") >= 0 ||
+            (!quiet && (Control.ModifierKeys & Keys.Shift) != 0);
+        if (isolated) Home = "http://127.0.0.4:8780/";
         string source = null;
         foreach (string arg in args) {
             if (arg.StartsWith("--")) continue;
@@ -71,6 +76,7 @@ internal static class AVera {
                         CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
                         RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
                     };
+                    if (isolated) child.StartInfo.Arguments += " --isolated";
                     if (source != null) {
                         child.StartInfo.Arguments += " --restore";
                         child.StartInfo.EnvironmentVariables["AVERA_RESTORE_FROM"] = source;
@@ -110,7 +116,7 @@ internal static class AVera {
                         if (activate.WaitOne(0)) requested = true;
                         if (!ready) return;
                         if (!shown) {
-                            tray.Text = "AVera";
+                            tray.Text = isolated ? "AVera · 并排体验" : "AVera";
                             open.Enabled = true;
                             shown = true;
                             if (missingTools && !quiet) tray.ShowBalloonTip(6500, "AVera",
@@ -125,7 +131,8 @@ internal static class AVera {
                     if (!child.HasExited) { child.StandardInput.Close(); child.WaitForExit(); }
                     if (!stopping && !quiet) {
                         MessageBox.Show(child.ExitCode == 12
-                            ? "本机端口 8780 已被占用。请先退出正在运行的实例，再打开本目录中的 AVera。"
+                            ? (isolated ? "已有并排体验在运行。请先从托盘退出该副本。"
+                                : "本机已有服务在运行。按住 Shift 再打开这份 AVera，可用独立目录并排体验。也可以从托盘退出旧版后再打开。")
                             : child.ExitCode == 15 ? "这里已经有 data，未覆盖任何记录。请把旧 data 拖到新解压、尚未启动过的程序上。"
                             : child.ExitCode == 16 ? "备份未能完整恢复，原件保留。请退出旧程序，检查磁盘空间，再拖入完整的 data 文件夹（不含链接目录）。"
                             : "本机服务未能继续运行。请确认已完整解压、目录可写且磁盘有空间。片库数据保留在 data 中。",
