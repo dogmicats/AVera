@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,8 @@ LIVE_PORTRAIT_VERSION = 1
 LIVE_PORTRAIT_MAX_FILES = 400
 LIVE_PORTRAIT_MAX_BYTES = 200 * 1024 * 1024
 LIVE_COVER_VERSION = 1
+LIVE_WIDE_VERSION = 2
+WIDE_PREVIEW_SECONDS = 8.0
 LIVE_COVER_MAX_FILES = 600
 LIVE_COVER_MAX_BYTES = 220 * 1024 * 1024
 LIVE_HIGHLIGHT_VERSION = 1
@@ -130,15 +133,25 @@ def local_actor_films(db, actor_id: int, limit: int = 1) -> list[tuple[int, Path
 
 
 def _timestamps(duration: int, seed: int) -> list[float]:
-    if duration and duration < 28:
-        return []
-    times = [45, 110, 180, 260, 360]
-    if duration:
-        times = [min(900, duration - 8, max(20, round(duration * f, 2)))
-                 for f in (.04, .08, .13, .19, .26)]
+    """Interleave distant scenes, including the second half. Never seek past a short film."""
+    if duration <= 0:
+        times = [3., 45., 180., 600., 1200., 2100., 3000., 4200.]
+    elif duration <= 3:
+        times = [0.]
+    else:
+        times = [max(0., min(duration - 3., round(duration * f, 2)))
+                 for f in (.13, .56, .32, .77, .07, .44, .66, .89, .20, .37, .50, .82)]
     times = list(dict.fromkeys(times))
-    offset = seed % len(times)
+    offset = (seed * 3) % len(times)
     return times[offset:] + times[:offset]
+
+
+def _local_duration(path: Path, duration: int) -> int:
+    if duration > 0:
+        return duration
+    from server.media.fingerprint import probe_video_meta
+    # Only called for files already validated by local_actor_films / resolve_local_item_video.
+    return int(probe_video_meta(path, timeout=1.5).get("duration_sec") or 0)
 
 
 def _crop(face, w: int, h: int) -> str:
@@ -151,9 +164,9 @@ def _crop(face, w: int, h: int) -> str:
     return f"crop={cw}:{ch}:{x // 2 * 2}:{y // 2 * 2}"
 
 
-def _evaluate(jpg: bytes, ref_features, assets_dir):
+def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
     limit_cv2_threads()
-    info = inspect_portrait_bytes(jpg)
+    info = info if info is not None else inspect_portrait_bytes(jpg, video_frame=True)
     if (not info["ok"] or info["face_count"] != 1 or
             info["max_face_score"] < .70 or info["max_face_ratio"] < .022):
         return None
@@ -172,38 +185,63 @@ def _evaluate(jpg: bytes, ref_features, assets_dir):
 
 def generate_actor_live_portrait(db, assets_dir: Path, actor_id: int, *,
                                  ref_features: list[Any] | None = None, seed_offset: int = 0,
-                                 max_films: int = 3) -> dict[str, Any]:
+                                 max_films: int = 6) -> dict[str, Any]:
     films = local_actor_films(db, actor_id, max_films)
     if not films:
         return {"ok": False, "error": "没有可用的本地影片，请添加已在线的本地视频后再试。"}
+    # A retry should sample other moments, not re-sort the same first five shots.
+    # Bound the read budget independently of the number of local works.
+    deadline = time.monotonic() + 14
+    rounds = [_timestamps(_local_duration(path, length), seed_offset) for _, path, length in films]
     candidates = []
-    for iid, path, duration in films:
-        if len(candidates) >= 3:
-            break
-        for ts in _timestamps(duration, seed_offset):
+    attempted = decoded = busy = 0
+    visited: set[int] = set()
+    limit_cv2_threads()
+    for group in zip_longest(*rounds):
+        for (iid, path, _), ts in zip(films, group):
+            if ts is None:
+                continue
+            remaining = deadline - time.monotonic()
+            if attempted >= 24 or remaining < .2 or len(candidates) >= 3 or busy >= 2:
+                break
+            attempted += 1
             try:
                 jpg = run_ffmpeg_guarded(
                     [*_ffmpeg, "-ss", str(ts), "-i", str(path), "-frames:v", "1", "-q:v", "4",
                      "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-                    mode="snap",
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    timeout=6,
-                    wait_timeout=4.0,
-                    check=True,
+                    mode="snap", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=min(remaining, 4.), wait_timeout=min(remaining, .65), check=True,
                 ).stdout
             except FileNotFoundError:
-                return {"ok": False, "error": "服务器未安装 FFmpeg，请安装后重试。"}
-            except (FFmpegBusyError, OSError, subprocess.SubprocessError):
+                return {"ok": False, "reason": "ffmpeg_missing", "error": "服务器未安装 FFmpeg，请安装后重试。"}
+            except FFmpegBusyError:
+                busy += 1
                 continue
-            result = _evaluate(jpg, ref_features, assets_dir)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if not jpg:
+                continue
+            info = inspect_portrait_bytes(jpg, video_frame=True)
+            if info["reject_reason"] == "detector_unavailable":
+                return {"ok": False, "reason": "detector_unavailable",
+                        "error": "本地人脸检测组件暂不可用。请检查安装文件后重试，原头像已保留。"}
+            if info["reject_reason"] == "invalid_image":
+                continue
+            visited.add(iid)
+            decoded += 1
+            result = _evaluate(jpg, ref_features, assets_dir, info=info)
             if result:
                 score, crop = result
                 candidates.append((score, iid, path, ts, crop))
-                if len(candidates) >= 3:
-                    break
+        if attempted >= 24 or time.monotonic() >= deadline or len(candidates) >= 3 or busy >= 2:
+            break
     if not candidates:
-        return {"ok": False, "error": "没找到清晰的单人正脸，请补充本地单人作品后再试。"}
+        if busy:
+            return {"ok": False, "busy": True, "reason": "busy", "error": "正在处理其他视频，请稍后重试。"}
+        if not decoded:
+            return {"ok": False, "reason": "no_frames", "error": "未能读取本地画面。请确认影片能正常播放，再试一次。"}
+        return {"ok": False, "reason": "no_match", "sampled_films": len(visited), "sampled_frames": decoded,
+                "error": f"这次查看了 {len(visited)} 部作品的 {decoded} 个画面，暂时没选到合适的肖像。可以换一批画面重试，或从播放器手选。"}
 
     # Rotating the probe order alone would always select the same highest score.
     candidates.sort(key=lambda c: c[0], reverse=True)
@@ -259,28 +297,66 @@ def live_highlight_dir(assets_dir: Path) -> Path:
 
 def _live_cover_dest(assets_dir: Path, item_id: int, *, wide: bool = False) -> Path:
     suffix = "_wide" if wide else ""
-    return live_cover_dir(assets_dir) / f"item_{int(item_id)}{suffix}_v{LIVE_COVER_VERSION}.webp"
+    version = LIVE_WIDE_VERSION if wide else LIVE_COVER_VERSION
+    return live_cover_dir(assets_dir) / f"item_{int(item_id)}{suffix}_v{version}.webp"
 
 
-def get_live_cover_path(assets_dir: Path, item_id: int, *, wide: bool = False) -> Path | None:
-    path = _live_cover_dest(assets_dir, item_id, wide=wide)
+def single_play_bytes(path: Path) -> bytes | None:
+    """Emit a one-play view of legacy artwork; never replace a user's chosen frames.
+
+    Animated WebP stores the repeat count in the six-byte ANIM chunk, after its
+    four-byte background. Do not decode or recompress frames, or look for a byte
+    sequence inside an image payload. Today's one-play wide files stay on sendfile.
+    """
     try:
-        if path.is_file() and path.stat().st_size > 4096:
-            return path
+        with path.open("rb") as f:
+            head = f.read(512)
+            if head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+                return None
+            off = 12
+            while off + 14 <= len(head):
+                length = int.from_bytes(head[off+4:off+8], "little")
+                if head[off:off+4] == b"ANIM" and length == 6:
+                    count = off + 12
+                    if head[count:count+2] == b"\x01\x00":
+                        return None
+                    rest = f.read((16 << 20) + 1)
+                    if len(rest) > 16 << 20:
+                        return None
+                    return head[:count] + b"\x01\x00" + head[count+2:] + rest
+                off += 8 + length + (length & 1)
     except OSError:
         pass
     return None
+
+
+def get_live_cover_path(assets_dir: Path, item_id: int, *, wide: bool = False) -> Path | None:
+    for path in _cover_paths(assets_dir, item_id, wide):
+        try:
+            if path.is_file() and path.stat().st_size > 4096:
+                return path
+        except OSError:
+            pass
+    return None
+
+
+def _cover_paths(assets_dir: Path, item_id: int, wide: bool):
+    yield _live_cover_dest(assets_dir, item_id, wide=wide)
+    if wide:
+        # v1 included hand-picked covers with no provenance marker. Preserve them.
+        yield live_cover_dir(assets_dir) / f"item_{int(item_id)}_wide_v1.webp"
 
 
 def delete_item_live_cover(assets_dir: Path, item_id: int) -> bool:
     removed = False
     with _cache_lock:
         for wide in (False, True):
-            try:
-                _live_cover_dest(assets_dir, item_id, wide=wide).unlink()
-                removed = True
-            except FileNotFoundError:
-                pass
+            for path in _cover_paths(assets_dir, item_id, wide):
+                try:
+                    path.unlink()
+                    removed = True
+                except FileNotFoundError:
+                    pass
     return removed
 
 
@@ -307,10 +383,10 @@ def delete_live_highlight_clip(assets_dir: Path, fid: int, ms: int) -> bool:
             return False
 
 
-def _enforce_dir_budget(target_dir: Path, *, max_files: int, max_bytes: int) -> int:
+def _enforce_dir_budget(target_dir: Path, *, max_files: int, max_bytes: int, pattern: str = "*.webp") -> int:
     with _cache_lock:
         files = []
-        for path in target_dir.glob("*.webp"):
+        for path in target_dir.glob(pattern):
             if path.name.startswith("."):
                 continue
             try:
@@ -400,7 +476,7 @@ def _portrait_crop_for_frame(jpg: bytes | None, *, ratio_w: int = 3, ratio_h: in
         sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
         if mean_luma < 22.0 or mean_luma > 242.0 or sharp < 18.0:
             return 0.05, None
-        info = inspect_portrait_bytes(jpg)
+        info = inspect_portrait_bytes(jpg, video_frame=True)
         if info.get("ok") and info.get("best_face") is not None and float(info.get("max_face_score") or 0) >= 0.62:
             crop = _crop(info["best_face"], w, h)
             score = 1.0 + float(info["max_face_score"]) * min(float(info.get("max_face_ratio") or 0.05), 0.30) * 4.0
@@ -427,6 +503,7 @@ def _encode_webp_atomic(
     max_files: int,
     max_bytes: int,
     quality: int = 66,
+    single_play: bool = False,
     timeout_sec: int = 25,
     wait_timeout: float = 1.5,
 ) -> tuple[bool, int, str]:
@@ -441,7 +518,7 @@ def _encode_webp_atomic(
                 "-ss",
                 f"{max(0.0, float(start_sec)):.2f}",
                 "-t",
-                f"{max(1.2, min(6.0, float(duration_sec))):.2f}",
+                f"{max(1.2, min(WIDE_PREVIEW_SECONDS if single_play else 6.0, float(duration_sec))):.2f}",
                 "-i",
                 str(video_path),
                 "-vf",
@@ -450,7 +527,7 @@ def _encode_webp_atomic(
                 "-c:v",
                 "libwebp_anim",
                 "-loop",
-                "0",
+                "1" if single_play else "0",
                 "-lossless",
                 "0",
                 "-q:v",
@@ -498,7 +575,7 @@ def _pick_best_cover_moment(video_path: Path, duration: int, *, seed_offset: int
     elif duration and duration >= 12:
         probes = [max(2.0, round(duration * 0.25, 1)), max(4.0, round(duration * 0.55, 1))]
     else:
-        probes = [25.0, 90.0, 210.0]
+        probes = [0., max(.1, duration / 4)] if duration else [3., 25., 90., 210.]
     probes = list(dict.fromkeys(probes))
     if seed_offset and probes:
         off = seed_offset % len(probes)
@@ -580,6 +657,7 @@ def generate_item_live_cover(
         if not resolved:
             return {"ok": False, "reason": "cloud_skip", "error": "仅支持在线本地影片生成动态封面（网盘片源已自动跳过防风控）。"}
         sid, video_path, duration = resolved
+        duration = _local_duration(video_path, duration)
 
         if start_sec is not None:
             ts = max(0.0, float(start_sec))
@@ -605,7 +683,7 @@ def generate_item_live_cover(
         for is_w in targets:
             dest = _live_cover_dest(assets_dir, item_id, wide=is_w)
             if is_w:
-                vf = "scale=640:-2:flags=lanczos,fps=12"
+                vf = "fps=12,scale=768:480:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
             else:
                 if crop:
                     vf = f"{crop},scale=300:420:flags=lanczos,fps=12"
@@ -614,12 +692,14 @@ def generate_item_live_cover(
             ok, size, err = _encode_webp_atomic(
                 video_path,
                 dest,
-                start_sec=ts,
-                duration_sec=duration_sec,
+                start_sec=min(ts, max(0., duration - WIDE_PREVIEW_SECONDS))
+                if is_w and start_sec is None and duration else ts,
+                duration_sec=WIDE_PREVIEW_SECONDS if is_w and start_sec is None else duration_sec,
+                single_play=is_w,
                 vf=vf,
                 max_files=LIVE_COVER_MAX_FILES,
                 max_bytes=LIVE_COVER_MAX_BYTES,
-                quality=66,
+                quality=71 if is_w else 66,
             )
             if not ok:
                 if err == "busy":

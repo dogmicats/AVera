@@ -16,7 +16,7 @@ from typing import Any
 from server.db.canonical import normalize_number
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.ingest.inventory import Edition, OwnedEdition, inventory_scope, library_aliases, remote_key, source_condition
-from server.ingest.source_clues import add_clue, dedup_links, delivery_info, public_notes, send_to_tool
+from server.ingest.source_clues import add_clue, clue_label, dedup_links, delivery_info, public_notes, send_to_tool
 from server.media.cloud_guard import get_cloud_mount_scope
 from server.scraper.quality import quality_score_of
 
@@ -552,9 +552,11 @@ class SubscriptionPoolService:
                 }
 
                 if clue_origin:
-                    meta_extra.update(origins=["创作者" if clue_origin == "creator" else "浏览器伴侣"],
+                    meta_extra.update(origins=[clue_label(clue_origin)],
                                       clue_notes=[note_txt[:400]] if note_txt else [],
-                                      creator_clue=clue_origin == "creator", links=dedup_links(entry_links)[:48])
+                                      creator_clue=clue_origin in ("creator", "drama"), links=dedup_links(entry_links)[:48])
+                    if clue_origin == "drama":
+                        meta_extra["drama_clue"] = True
                 for ck in numbers:
                     inv_state, cmp_info = self._classify_vs_inventory(ck, inc_tags, inc_size, inv, tombstones)
                     if inv_state == "tombstoned":

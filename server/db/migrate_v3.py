@@ -1394,7 +1394,7 @@ class LegacyMigrationEngine:
                 )
 
             cat_res = provider.import_catalog(
-                paths["amane_db"],
+                paths["amane_db"], user_id=user_id,
                 progress_cb=_on_cat_prog,
                 cancel_check=self._check_cancelled,
             )
@@ -1403,6 +1403,7 @@ class LegacyMigrationEngine:
             referenced_all_rels.update(cat_res.get("referenced_all_rels") or cat_res.get("referenced_resource_rels") or [])
             catalog_summary = {
                 "items_imported": cat_res["items_imported"],
+                "personal_tags_imported": cat_res["personal_tags_imported"],
                 "sources_imported": cat_res["sources_imported"],
                 "comments_imported": cat_res["comments_imported"],
                 "libraries_created": cat_res["libraries_created"],

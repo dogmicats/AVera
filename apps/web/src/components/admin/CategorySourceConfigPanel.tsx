@@ -28,6 +28,14 @@ import {
 } from '@/api/averaV1';
 import { useApp } from '@/state/appStore';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
+import {
+  getServerPathCopy,
+  isWindowsDriveRoot,
+  normalizeLocalDirPath,
+  ServerPathGuide,
+  useServerEnvironment,
+  validateLocalDirPath,
+} from '@/components/admin/ServerPathGuide';
 
 interface CategorySlot {
   id: string;
@@ -117,6 +125,8 @@ export const CategorySourceConfigPanel: React.FC<{
   onOpenMigration?: () => void;
 }> = ({ libs, refetchLibs, onOpenMigration }) => {
   const { pushToast } = useApp();
+  const serverEnv = useServerEnvironment();
+  const pathCopy = getServerPathCopy(serverEnv);
   const queryClient = useQueryClient();
   const { data: contentTypes = [] } = useQuery({
     queryKey: ['v1-content-types'],
@@ -128,12 +138,14 @@ export const CategorySourceConfigPanel: React.FC<{
   const [pickerCatId, setPickerCatId] = useState<string | null>(null);
   const [browsePath, setBrowsePath] = useState('');
   const [manualPath, setManualPath] = useState('');
+  const [manualPathError, setManualPathError] = useState('');
   const [addingPath, setAddingPath] = useState('');
 
   // Secondary folder config card state
   const [selectedLibKey, setSelectedLibKey] = useState<string | null>(null);
   const [draft, setDraft] = useState<FolderDraft | null>(null);
   const [editPathPickerOpen, setEditPathPickerOpen] = useState(false);
+  const [editPathError, setEditPathError] = useState('');
   const [savingKey, setSavingKey] = useState('');
   const [scanningKey, setScanningKey] = useState('');
 
@@ -198,10 +210,12 @@ export const CategorySourceConfigPanel: React.FC<{
       setSelectedLibKey(null);
       setDraft(null);
       setEditPathPickerOpen(false);
+      setEditPathError('');
       return;
     }
     setSelectedLibKey(lib.library_key);
     setEditPathPickerOpen(false);
+    setEditPathError('');
     const isCloud = Boolean(lib.is_cloud_mount);
     const isReadOnly = Boolean(lib.read_only);
     const isMountRo = Boolean(lib.mount_read_only);
@@ -224,6 +238,7 @@ export const CategorySourceConfigPanel: React.FC<{
   };
 
   const updateDraftRootPath = (lib: AveraLibrary, nextPath: string) => {
+    if (editPathError) setEditPathError('');
     setDraft((prev) => {
       if (!prev || nextPath === prev.root_path) return prev;
       return {
@@ -238,8 +253,15 @@ export const CategorySourceConfigPanel: React.FC<{
   };
 
   const handleQuickAddFolder = async (cat: CategorySlot, entry: { path: string; name?: string; is_cloud_hint?: boolean }) => {
-    const cleanPath = entry.path.trim();
-    if (!cleanPath) return;
+    const check = validateLocalDirPath(entry.path, serverEnv);
+    if (!check.ok) {
+      const msg = check.error || '目录路径格式不正确';
+      setManualPathError(msg);
+      pushToast(msg, 'danger');
+      return;
+    }
+    setManualPathError('');
+    const cleanPath = check.path;
     const normLow = cleanPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
     if (addedPaths.has(normLow)) {
       pushToast('这个文件夹已经添加过了', 'info');
@@ -284,6 +306,21 @@ export const CategorySourceConfigPanel: React.FC<{
 
   const handleSaveFolder = async (lib: AveraLibrary) => {
     if (!draft) return;
+    const originalPath = (lib.root_path || '').trim();
+    const normalizedDraftPath = normalizeLocalDirPath(draft.root_path);
+    const pathChanged = normalizedDraftPath !== originalPath;
+    let finalRootPath = originalPath;
+    if (pathChanged) {
+      const check = validateLocalDirPath(draft.root_path, serverEnv);
+      if (!check.ok) {
+        const msg = check.error || '目录路径格式不正确';
+        setEditPathError(msg);
+        pushToast(msg, 'danger');
+        return;
+      }
+      finalRootPath = check.path;
+    }
+    setEditPathError('');
     setSavingKey(lib.library_key);
     try {
       const canAcceptCopies =
@@ -303,7 +340,7 @@ export const CategorySourceConfigPanel: React.FC<{
       }
       await updateV1Library(lib.library_key, {
         name: draft.name.trim() || lib.name,
-        root_path: draft.root_path.trim() || lib.root_path,
+        root_path: finalRootPath,
         is_cloud_mount: draft.is_cloud_mount,
         read_only: draft.read_only,
         writeback_enabled: draft.read_only ? false : draft.writeback_enabled,
@@ -331,7 +368,7 @@ export const CategorySourceConfigPanel: React.FC<{
       const isFailed = res.ok === false || res.monitor_status === 'error';
       const isPartial = Boolean(res.partial) || res.monitor_status === 'partial';
       if (isOffline || isFailed) {
-        pushToast('无法读取片库，请检查挂载和目录读取权限后重试。', 'danger');
+        pushToast(pathCopy.offlineScanToast, 'danger');
       } else if (isPartial) {
         pushToast('部分文件夹无法读取，已保留可用影片。请检查目录权限后重试。', 'info');
       } else {
@@ -384,6 +421,8 @@ export const CategorySourceConfigPanel: React.FC<{
         </span>
       </div>
 
+      <ServerPathGuide variant="category_sources" env={serverEnv} compact />
+
       {/* 按大类平铺卡片 */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
         {categories.map((cat) => {
@@ -412,9 +451,11 @@ export const CategorySourceConfigPanel: React.FC<{
                   onClick={() => {
                     if (pickerOpen) {
                       setPickerCatId(null);
+                      setManualPathError('');
                     } else {
                       setPickerCatId(cat.id);
                       setBrowsePath('');
+                      setManualPathError('');
                     }
                   }}
                 >
@@ -423,29 +464,51 @@ export const CategorySourceConfigPanel: React.FC<{
                 </GlassCapsule>
               </div>
 
-              {/* 挂载目录浏览下拉选择器 */}
+              {/* 服务端目录浏览下拉选择器 */}
               {pickerOpen ? (
                 <div className="p-3 rounded-xl bg-black/40 border border-[var(--stroke-hi)] space-y-2.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-[var(--text-dim)] truncate">
-                      {browsePath ? `当前目录：${browsePath}` : '选择已挂载目录'}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-[var(--text-dim)] min-w-0 break-all">
+                      {browsePath ? `当前目录：${browsePath}` : pathCopy.pickerRootLabel}
                     </span>
-                    {browsePath ? (
-                      <button
-                        type="button"
-                        onClick={() => setBrowsePath(mountsResp?.parent_path || '')}
-                        className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer shrink-0"
-                      >
-                        返回上级
-                      </button>
-                    ) : null}
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {browsePath && !(serverEnv === 'windows' && isWindowsDriveRoot(browsePath)) ? (
+                        <button
+                          type="button"
+                          disabled={
+                            addedPaths.has(browsePath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()) ||
+                            Boolean(addingPath)
+                          }
+                          onClick={() => void handleQuickAddFolder(cat, { path: browsePath })}
+                          className="px-2 py-0.5 rounded-md bg-[var(--soft)] text-[var(--ink)] text-[11px] font-medium cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                        >
+                          添加当前目录
+                        </button>
+                      ) : null}
+                      {browsePath ? (
+                        <button
+                          type="button"
+                          onClick={() => setBrowsePath(mountsResp?.parent_path || '')}
+                          className="text-[11px] text-[var(--ink)] hover:underline cursor-pointer shrink-0 whitespace-nowrap"
+                        >
+                          返回上级
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
+
+                  {!browsePath ? (
+                    <div className="text-[11px] text-[var(--text-faint)] leading-relaxed break-words">
+                      {pathCopy.pickerRootHint}
+                    </div>
+                  ) : null}
 
                   {mountsLoading ? (
                     <div className="py-3 text-center text-[var(--text-faint)]">读取目录中…</div>
                   ) : mountEntries.length > 0 ? (
                     <div className="max-h-52 overflow-y-auto space-y-1 pr-1">
                       {mountEntries.map((ent) => {
+                        const isWinDrive = serverEnv === 'windows' && isWindowsDriveRoot(ent.path);
                         const normLow = ent.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
                         const already = addedPaths.has(normLow);
                         const busy = addingPath === ent.path;
@@ -456,12 +519,16 @@ export const CategorySourceConfigPanel: React.FC<{
                           >
                             <button
                               type="button"
-                              disabled={already || busy}
-                              onClick={() => void handleQuickAddFolder(cat, ent)}
+                              disabled={!isWinDrive && (already || busy)}
+                              onClick={() =>
+                                isWinDrive
+                                  ? setBrowsePath(ent.path)
+                                  : void handleQuickAddFolder(cat, ent)
+                              }
                               className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer disabled:opacity-60 disabled:cursor-default"
                             >
                               {ent.is_cloud_hint ? (
-                                <Cloud className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                                <Cloud className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
                               ) : (
                                 <HardDrive className="w-3.5 h-3.5 text-[var(--ink)] shrink-0" />
                               )}
@@ -471,59 +538,86 @@ export const CategorySourceConfigPanel: React.FC<{
                               </span>
                             </button>
                             <div className="flex items-center gap-1 shrink-0">
-                              {already ? (
-                                <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-300 px-1.5 py-0.5">
-                                  <Check className="w-3 h-3" /> 已添
-                                </span>
-                              ) : (
+                              {isWinDrive ? (
                                 <button
                                   type="button"
-                                  disabled={busy}
-                                  onClick={() => void handleQuickAddFolder(cat, ent)}
-                                  className="px-2 py-0.5 rounded-md bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-semibold cursor-pointer"
+                                  title="打开盘符查看子文件夹"
+                                  onClick={() => setBrowsePath(ent.path)}
+                                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-[var(--soft)] text-[var(--ink)] text-[11px] font-medium cursor-pointer whitespace-nowrap"
                                 >
-                                  {busy ? '…' : '添加'}
+                                  进入 <ChevronRight className="w-3 h-3" />
                                 </button>
+                              ) : (
+                                <>
+                                  {already ? (
+                                    <span className="inline-flex items-center gap-0.5 text-[10px] text-[var(--ink)] px-1.5 py-0.5 whitespace-nowrap">
+                                      <Check className="w-3 h-3" /> 已添
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => void handleQuickAddFolder(cat, ent)}
+                                      className="px-2 py-0.5 rounded-md bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                                    >
+                                      {busy ? '…' : '添加'}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    title="查看子文件夹"
+                                    onClick={() => setBrowsePath(ent.path)}
+                                    className="p-1 rounded-md text-[var(--text-dim)] hover:text-white hover:bg-white/[0.08] cursor-pointer"
+                                  >
+                                    <ChevronRight className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
                               )}
-                              <button
-                                type="button"
-                                title="查看子文件夹"
-                                onClick={() => setBrowsePath(ent.path)}
-                                className="p-1 rounded-md text-[var(--text-dim)] hover:text-white hover:bg-white/[0.08] cursor-pointer"
-                              >
-                                <ChevronRight className="w-3.5 h-3.5" />
-                              </button>
                             </div>
                           </div>
                         );
                       })}
                     </div>
                   ) : (
-                    <div className="text-[11px] text-[var(--text-faint)] py-1">
-                      未发现更多子目录，可在下方直接输入路径。
+                    <div className="text-[11px] text-[var(--text-faint)] py-1 leading-relaxed break-words">
+                      {pathCopy.pickerEmptyText}
                     </div>
                   )}
 
                   {/* 手动路径兜底 */}
-                  <div className="flex items-center gap-1.5 pt-1 border-t border-white/[0.06]">
-                    <input
-                      value={manualPath}
-                      onChange={(e) => setManualPath(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && manualPath.trim()) {
-                          void handleQuickAddFolder(cat, { path: manualPath.trim() });
-                        }
-                      }}
-                      placeholder="或手动输入目录路径，如 /media/JAV"
-                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white text-[11px]"
-                    />
-                    <PrimaryCta
-                      size="sm"
-                      disabled={!manualPath.trim() || Boolean(addingPath)}
-                      onClick={() => void handleQuickAddFolder(cat, { path: manualPath.trim() })}
-                    >
-                      添加
-                    </PrimaryCta>
+                  <div className="space-y-1.5 pt-1 border-t border-white/[0.06]">
+                    <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
+                      <input
+                        value={manualPath}
+                        onChange={(e) => {
+                          setManualPath(e.target.value);
+                          if (manualPathError) setManualPathError('');
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && manualPath.trim()) {
+                            void handleQuickAddFolder(cat, { path: manualPath });
+                          }
+                        }}
+                        placeholder={pathCopy.manualPlaceholder}
+                        className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white text-[11px]"
+                      />
+                      <PrimaryCta
+                        size="sm"
+                        disabled={!manualPath.trim() || Boolean(addingPath)}
+                        onClick={() => void handleQuickAddFolder(cat, { path: manualPath })}
+                      >
+                        添加
+                      </PrimaryCta>
+                    </div>
+                    {manualPathError ? (
+                      <p role="alert" className="text-[11px] text-[var(--danger)] leading-relaxed break-words">
+                        {manualPathError}
+                      </p>
+                    ) : serverEnv === 'windows' && manualPath.trim() && isWindowsDriveRoot(manualPath) ? (
+                      <p className="text-[11px] text-[var(--gold)] leading-relaxed break-words">
+                        建议指定盘内的具体影片文件夹（如 D:\影片），避免整盘扫描。
+                      </p>
+                    ) : null}
                   </div>
                 </div>
               ) : null}
@@ -581,6 +675,8 @@ export const CategorySourceConfigPanel: React.FC<{
                       onClick={() => {
                         setSelectedLibKey(null);
                         setDraft(null);
+                        setEditPathPickerOpen(false);
+                        setEditPathError('');
                       }}
                       className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer"
                     >
@@ -605,52 +701,102 @@ export const CategorySourceConfigPanel: React.FC<{
                     <input
                       value={draft.root_path}
                       onChange={(e) => updateDraftRootPath(activeLibInCat, e.target.value)}
-                      placeholder="/media/..."
+                      placeholder={pathCopy.editPlaceholder}
                       className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.06] border border-[var(--stroke)] text-white font-mono text-[11px]"
                     />
+                    {editPathError ? (
+                      <p role="alert" className="text-[11px] text-[var(--danger)] leading-relaxed break-words">
+                        {editPathError}
+                      </p>
+                    ) : serverEnv === 'windows' &&
+                      normalizeLocalDirPath(draft.root_path) !== (activeLibInCat.root_path || '').trim() &&
+                      isWindowsDriveRoot(draft.root_path) ? (
+                      <p className="text-[11px] text-[var(--gold)] leading-relaxed break-words">
+                        建议指定盘内的具体影片文件夹（如 D:\影片），避免整盘扫描。
+                      </p>
+                    ) : null}
                     {editPathPickerOpen ? (
-                      <div className="p-2.5 rounded-lg bg-black/50 border border-[var(--stroke)] space-y-1.5 max-h-44 overflow-y-auto">
-                        <div className="flex items-center justify-between text-[10px] text-[var(--text-faint)]">
-                          <span className="truncate">{browsePath || '已挂载目录'}</span>
-                          {browsePath ? (
-                            <button
-                              type="button"
-                              onClick={() => setBrowsePath(mountsResp?.parent_path || '')}
-                              className="text-[var(--ink)] hover:underline cursor-pointer shrink-0"
-                            >
-                              返回上级
-                            </button>
-                          ) : null}
-                        </div>
-                        {mountsLoading ? (
-                          <div className="text-[11px] text-[var(--text-faint)] py-1">读取目录中…</div>
-                        ) : (
-                          mountEntries.map((ent) => (
-                            <div
-                              key={ent.path}
-                              className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-white/[0.04] hover:bg-white/[0.08]"
-                            >
+                      <div className="p-2.5 rounded-lg bg-black/50 border border-[var(--stroke)] space-y-1.5 max-h-48 overflow-y-auto">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[var(--text-faint)]">
+                          <span className="min-w-0 break-all">{browsePath || pathCopy.pickerRootLabel}</span>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {browsePath && !(serverEnv === 'windows' && isWindowsDriveRoot(browsePath)) ? (
                               <button
                                 type="button"
                                 onClick={() => {
-                                  updateDraftRootPath(activeLibInCat, ent.path);
+                                  updateDraftRootPath(activeLibInCat, browsePath);
                                   setEditPathPickerOpen(false);
                                 }}
-                                className="flex items-center gap-1.5 min-w-0 flex-1 text-left text-[11px] text-white cursor-pointer"
+                                className="px-1.5 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] cursor-pointer whitespace-nowrap"
                               >
-                                <Folder className="w-3 h-3 text-[var(--ink)] shrink-0" />
-                                <span className="truncate font-mono">{ent.path}</span>
+                                选此目录
                               </button>
+                            ) : null}
+                            {browsePath ? (
                               <button
                                 type="button"
-                                title="进入子目录"
-                                onClick={() => setBrowsePath(ent.path)}
-                                className="p-0.5 text-[var(--text-dim)] hover:text-white cursor-pointer"
+                                onClick={() => setBrowsePath(mountsResp?.parent_path || '')}
+                                className="text-[var(--ink)] hover:underline cursor-pointer shrink-0 whitespace-nowrap"
                               >
-                                <ChevronRight className="w-3 h-3" />
+                                返回上级
                               </button>
-                            </div>
-                          ))
+                            ) : null}
+                          </div>
+                        </div>
+                        {!browsePath ? (
+                          <div className="text-[10px] text-[var(--text-faint)] leading-relaxed break-words">
+                            {pathCopy.pickerRootHint}
+                          </div>
+                        ) : null}
+                        {mountsLoading ? (
+                          <div className="text-[11px] text-[var(--text-faint)] py-1">读取目录中…</div>
+                        ) : mountEntries.length > 0 ? (
+                          mountEntries.map((ent) => {
+                            const isWinDrive = serverEnv === 'windows' && isWindowsDriveRoot(ent.path);
+                            return (
+                              <div
+                                key={ent.path}
+                                className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-white/[0.04] hover:bg-white/[0.08]"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (isWinDrive) {
+                                      setBrowsePath(ent.path);
+                                      return;
+                                    }
+                                    updateDraftRootPath(activeLibInCat, ent.path);
+                                    setEditPathPickerOpen(false);
+                                  }}
+                                  className="flex items-center gap-1.5 min-w-0 flex-1 text-left text-[11px] text-white cursor-pointer"
+                                >
+                                  {isWinDrive ? (
+                                    <HardDrive className="w-3 h-3 text-[var(--ink)] shrink-0" />
+                                  ) : (
+                                    <Folder className="w-3 h-3 text-[var(--ink)] shrink-0" />
+                                  )}
+                                  <span className="truncate font-mono">{ent.path}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  title={isWinDrive ? '进入盘符' : '进入子目录'}
+                                  onClick={() => setBrowsePath(ent.path)}
+                                  className={
+                                    isWinDrive
+                                      ? 'inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] text-[10px] cursor-pointer shrink-0 whitespace-nowrap'
+                                      : 'p-0.5 text-[var(--text-dim)] hover:text-white cursor-pointer shrink-0'
+                                  }
+                                >
+                                  {isWinDrive ? '进入' : null}
+                                  <ChevronRight className="w-3 h-3" />
+                                </button>
+                              </div>
+                            );
+                          })
+                        ) : (
+                          <div className="text-[11px] text-[var(--text-faint)] py-1 leading-relaxed break-words">
+                            {pathCopy.pickerEmptyText}
+                          </div>
                         )}
                       </div>
                     ) : null}
@@ -811,8 +957,8 @@ export const CategorySourceConfigPanel: React.FC<{
                     </p>
                   )}
                   {activeLibInCat.mount_read_only ? (
-                    <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200 leading-relaxed">
-                      Docker 容器当前以<strong>只读 (:ro)</strong> 挂载了此目录——即使取消上方「只读保护」，容器内也无法移动或清理文件。如需直接在 AVera 内洗版/整理，请先将 Docker 挂载配置中的 <code className="px-1 rounded bg-black/40">:ro</code> 改为读写并重启容器。
+                    <div className="px-3 py-2 rounded-lg bg-[var(--soft)] border border-[var(--stroke-hi)] text-[11px] text-[var(--gold)] leading-relaxed break-words">
+                      {pathCopy.readOnlyMountNotice}
                     </div>
                   ) : null}
 

@@ -539,6 +539,8 @@ class CreatorHubService:
                 for iid, raw in card.pop("_previews")
             ]
             card["preview_posters"] = [url for url in previews if url]
+            if "preview_images" in card:
+                card["preview_images"] = [self._pub_url(ref) for ref in card["preview_images"]]
             card["avatar_url"] = self._pub_url(card.pop("_avatar")) or next(iter(card["preview_posters"]), "")
         return result
 
@@ -659,6 +661,7 @@ class CreatorHubService:
                 "aliases": als,
                 "_avatar": a.get("avatar_path") or "",
                 "_previews": previews,
+                "_works": [int(it["item_id"]) for it in items[:8]],
                 "item_count": len(items),
                 "total_duration_sec": tot_dur,
                 "open_duplicates": dup_hits,
@@ -680,6 +683,14 @@ class CreatorHubService:
 
         total = len(out)
         page = out[offset : offset + limit]
+        if kind_filter in ("cn_selfie", "creators"):
+            from server.media.cloud_guard import get_cloud_mount_scope
+            _, roots = get_cloud_mount_scope(self.db)
+            with self.db.catalog_db() as conn:
+                _local_previews(conn, page, wall=True, cloud_roots=roots)
+        else:
+            for card in page:
+                card.pop("_works", None)
         return {"ok": True, "items": page, "total": total, "offset": offset, "limit": limit, "kind_counts": kind_counts}
 
     def get_creator_detail(
@@ -1913,7 +1924,10 @@ def _source_options(profiles: list[dict]) -> list[dict]:
     return options
 
 
-def _local_previews(conn: sqlite3.Connection, page: list[dict]) -> None:
+def _local_previews(conn: sqlite3.Connection, page: list[dict], *, wall: bool = False,
+                    cloud_roots: list[str] | None = None) -> None:
+    from server.media.cloud_guard import is_path_on_cloud_mount
+    from server.media.scene_art import still_refs
     # These IDs have already passed the same library visibility check as owned_count.
     ids = {iid for item in page for iid in item["_works"]}
     posters = {}
@@ -1922,7 +1936,28 @@ def _local_previews(conn: sqlite3.Connection, page: list[dict]) -> None:
             "SELECT id,poster_path,fanart_path,extrafanart_json FROM catalog_items "
             "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(ids)),),
         ):
-            posters[row["id"]] = [row["poster_path"], row["fanart_path"], *_parse_aliases_json(row["extrafanart_json"])]
+            if wall:
+                refs = [*still_refs(row["extrafanart_json"]), row["fanart_path"], row["poster_path"]]
+                usable = []
+                for ref in dict.fromkeys(refs):
+                    if not ref or ref.startswith(("//", "\\", "http:", "https:")):
+                        continue
+                    if is_path_on_cloud_mount(ref, cloud_roots or []):
+                        continue
+                    path = Path(ref)
+                    try:
+                        if not path.is_absolute() or is_path_on_cloud_mount(path.resolve(), cloud_roots or []):
+                            continue
+                        if not path.is_file() or path.stat().st_size == 0:
+                            continue
+                    except (OSError, RuntimeError, ValueError):
+                        continue
+                    usable.append(ref)
+                    if len(usable) >= 3:
+                        break
+                posters[row["id"]] = usable
+            else:
+                posters[row["id"]] = [row["poster_path"], row["fanart_path"], *_parse_aliases_json(row["extrafanart_json"])]
     for item in page:
         works = sorted(item.pop("_works"), reverse=True)
         local, extra = [], []
@@ -1939,7 +1974,8 @@ def _local_previews(conn: sqlite3.Connection, page: list[dict]) -> None:
                 break
         if local:
             item["preview_images"] = list(dict.fromkeys([*local, *extra]))[:3]
-            item["avatar_url"] = item["avatar_url"] or local[0]
+            if not wall:
+                item["avatar_url"] = item["avatar_url"] or local[0]
 
 
 def discover_popular_creators(

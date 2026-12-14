@@ -33,3 +33,42 @@ def test_socket_drain_has_a_bound_and_lifespan_shutdown_is_still_awaited():
         assert not server.force_exit
 
     asyncio.run(run())
+
+
+def test_quitting_during_subtitle_lookup_stops_at_the_source_and_resumes(tmp_path, monkeypatch):
+    import threading
+    from server.app import create_app
+    from server.config import AveraSettings
+    from server.providers.base import upsert_catalog_item
+
+    ctx = create_app(AveraSettings(
+        db_dir=tmp_path / "db", assets_dir=tmp_path / "assets", plugins_dir=tmp_path / "plugins",
+        discovery_enabled=False, sandbox_mode=True,
+    )).state.ctx
+    with ctx.db.catalog_db() as conn:
+        for name in ("TEST-991", "TEST-992"):
+            upsert_catalog_item(conn, canonical_key=name, number=name, title=name)
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE caretaker_jobs SET enabled=(job_id='subtitle_backfill'),schedule_mode='auto'")
+    stop = threading.Event()
+    calls = []
+
+    def provider(name):
+        def search(q):
+            calls.append((name, q))
+            if len(calls) == 1:
+                stop.set()
+            return []
+        return SimpleNamespace(provider_id=name, enabled_by_default=True, search=search)
+
+    monkeypatch.setattr(ctx.subtitles.providers, "all", lambda: [provider("one"), provider("two")])
+    monkeypatch.setattr(ctx.subtitles, "extract_embedded_soft_sub", lambda ck: {})
+    monkeypatch.setattr(ctx.subtitles, "discover_subtitles", lambda *a, **kw: [])
+    assert ctx.caretaker.run_due_scheduled_jobs(stop_event=stop) == []
+    assert calls == [("one", "TEST-991")]
+    assert ctx.caretaker._get_job_cursor("subtitle_backfill") == 0
+    stop.clear()
+    result = ctx.caretaker.run_due_scheduled_jobs(stop_event=stop)
+    assert result[0]["job_id"] == "subtitle_backfill" and result[0]["ok"]
+    assert calls[1:] == [(p, ck) for ck in ("TEST-991", "TEST-992") for p in ("one", "two")]
+    assert ctx.caretaker._get_job_cursor("subtitle_backfill") == 2

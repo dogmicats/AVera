@@ -661,7 +661,9 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.subtitles.list_plot_tags_summary(limit=limit)
+        return ctx.subtitles.list_plot_tags_summary(
+            limit=limit, sign_fn=ctx.sign_media_urls, allowed_library_keys=resolve_allowed_library_keys(ctx, _user),
+        )
 
     @router.get("/ai/plot-tags/{tag}/scenes")
     def list_ai_plot_tag_scenes(
@@ -670,7 +672,9 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.subtitles.list_plot_tag_scenes(tag, limit=limit, sign_fn=ctx.sign_media_urls)
+        return ctx.subtitles.list_plot_tag_scenes(
+            tag, limit=limit, sign_fn=ctx.sign_media_urls, allowed_library_keys=resolve_allowed_library_keys(ctx, _user),
+        )
 
     @router.get("/ai/vision/status")
     def ai_vision_status(

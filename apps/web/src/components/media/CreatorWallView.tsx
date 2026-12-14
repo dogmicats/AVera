@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, ArrowUpRight, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
@@ -40,6 +40,191 @@ interface CreatorWallViewProps {
   searchQuery: string;
   isAdmin: boolean;
 }
+
+function collectCreatorPreviewUrls(
+  previewImages?: string[],
+  previewPosters?: string[],
+  avatarUrl?: string,
+): string[] {
+  const rawCandidates: Array<string | undefined> = [
+    ...(Array.isArray(previewImages) ? previewImages : []),
+    ...(Array.isArray(previewPosters) ? previewPosters : []),
+    avatarUrl,
+  ];
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  for (const entry of rawCandidates) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const resolved = transport.resolveMediaUrl(trimmed).trim();
+    if (!resolved || seen.has(resolved)) continue;
+    seen.add(resolved);
+    urls.push(resolved);
+  }
+  return urls;
+}
+
+interface LocalInfluencerCardProps {
+  creator: CreatorV1;
+  isSubscribed: boolean;
+  onSelect: (creatorId: number) => void;
+}
+
+const LocalInfluencerCard: React.FC<LocalInfluencerCardProps> = ({
+  creator,
+  isSubscribed,
+  onSelect,
+}) => {
+  const candidates = useMemo(
+    () => collectCreatorPreviewUrls(creator.preview_images, creator.preview_posters, creator.avatar_url),
+    [creator.preview_images, creator.preview_posters, creator.avatar_url],
+  );
+  const candidatesKey = candidates.join('\n');
+  const [failedUrls, setFailedUrls] = useState<ReadonlySet<string>>(() => new Set());
+
+  useEffect(() => {
+    setFailedUrls((prev) => (prev.size === 0 ? prev : new Set()));
+  }, [candidatesKey]);
+
+  const markFailed = (url: string) => {
+    setFailedUrls((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  };
+
+  const handleImgLoad = (url: string) => (e: React.SyntheticEvent<HTMLImageElement>) => {
+    if (e.currentTarget.naturalWidth === 0) markFailed(url);
+  };
+
+  const visiblePreviews = candidates.filter((url) => !failedUrls.has(url)).slice(0, 3);
+  const initial = (creator.name || '?').trim().slice(0, 1).toUpperCase() || '?';
+
+  return (
+    <article
+      onClick={() => onSelect(creator.id)}
+      className="group glass-card overflow-hidden flex flex-col cursor-pointer hover:border-[rgba(var(--ink-rgb),0.55)] transition-all min-w-0"
+    >
+      <div className="relative aspect-[16/10] w-full bg-[var(--card)] overflow-hidden">
+        {visiblePreviews.length >= 3 ? (
+          <div className="grid grid-cols-12 gap-0.5 w-full h-full">
+            <div className="col-span-7 h-full min-h-0 min-w-0 overflow-hidden bg-black/30">
+              <img
+                key={visiblePreviews[0]}
+                src={visiblePreviews[0]}
+                alt={creator.name}
+                loading="lazy"
+                onLoad={handleImgLoad(visiblePreviews[0])}
+                onError={() => markFailed(visiblePreviews[0])}
+                className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
+              />
+            </div>
+            <div className="col-span-5 grid grid-rows-2 gap-0.5 h-full min-h-0 min-w-0">
+              <div className="h-full min-h-0 min-w-0 overflow-hidden bg-black/30">
+                <img
+                  key={visiblePreviews[1]}
+                  src={visiblePreviews[1]}
+                  alt=""
+                  loading="lazy"
+                  onLoad={handleImgLoad(visiblePreviews[1])}
+                  onError={() => markFailed(visiblePreviews[1])}
+                  className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
+                />
+              </div>
+              <div className="h-full min-h-0 min-w-0 overflow-hidden bg-black/30">
+                <img
+                  key={visiblePreviews[2]}
+                  src={visiblePreviews[2]}
+                  alt=""
+                  loading="lazy"
+                  onLoad={handleImgLoad(visiblePreviews[2])}
+                  onError={() => markFailed(visiblePreviews[2])}
+                  className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
+                />
+              </div>
+            </div>
+          </div>
+        ) : visiblePreviews.length === 2 ? (
+          <div className="grid grid-cols-2 gap-0.5 w-full h-full">
+            {visiblePreviews.map((url, idx) => (
+              <div key={url} className="h-full min-h-0 min-w-0 overflow-hidden bg-black/30">
+                <img
+                  src={url}
+                  alt={idx === 0 ? creator.name : ''}
+                  loading="lazy"
+                  onLoad={handleImgLoad(url)}
+                  onError={() => markFailed(url)}
+                  className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
+                />
+              </div>
+            ))}
+          </div>
+        ) : visiblePreviews.length === 1 ? (
+          <img
+            key={visiblePreviews[0]}
+            src={visiblePreviews[0]}
+            alt={creator.name}
+            loading="lazy"
+            onLoad={handleImgLoad(visiblePreviews[0])}
+            onError={() => markFailed(visiblePreviews[0])}
+            className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
+          />
+        ) : (
+          <div
+            className="w-full h-full pb-6 flex flex-col items-center justify-center gap-1.5 text-[var(--text-faint)]"
+            style={{
+              background:
+                'radial-gradient(circle at 25% 25%, rgba(var(--accent-rgb),0.22), transparent 65%)',
+            }}
+          >
+            <span className="text-2xl font-bold text-[var(--ink)] opacity-80">{initial}</span>
+            <span className="text-[11px] text-[var(--text-dim)]">暂无作品预览</span>
+          </div>
+        )}
+
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
+
+        <div className="absolute bottom-2.5 left-3 right-3 z-10 flex items-end justify-between gap-2 min-w-0">
+          <div className="min-w-0">
+            <div
+              className="text-sm font-bold text-white truncate pill-shadow-text"
+              title={creator.name}
+            >
+              {creator.name}
+            </div>
+            {creator.platform ? (
+              <div className="text-[11px] text-white/75 truncate">{creator.platform}</div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 min-w-0 border-t border-[var(--stroke)]">
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] min-w-0">
+          <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] font-medium tabular-nums shrink-0">
+            {creator.item_count} 部
+          </span>
+          {isSubscribed ? (
+            <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 shrink-0">
+              追更中
+            </span>
+          ) : null}
+          {creator.open_duplicates > 0 ? (
+            <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-[var(--gold)] tabular-nums shrink-0">
+              {creator.open_duplicates} 重复
+            </span>
+          ) : null}
+        </div>
+        <span className="text-[11px] text-[var(--text-dim)] group-hover:text-white transition-colors shrink-0">
+          查看作品 →
+        </span>
+      </div>
+    </article>
+  );
+};
 
 export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   creatorKind,
@@ -405,7 +590,7 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   if (selectedId !== null) {
     const cr = detailResp?.creator;
     const works = detailResp?.works ?? [];
-    const avatarSrc = cr?.avatar_url || cr?.preview_posters?.[0] || '';
+    const avatarSrc = cr?.avatar_url || cr?.preview_images?.[0] || cr?.preview_posters?.[0] || '';
     return (
       <div className="space-y-4">
         <div className="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
@@ -900,18 +1085,63 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
         </div>
       ) : null}
 
-      {/* Creator avatar card grid */}
+      {/* Creator card grid (cn_selfie uses multi-image gallery cards; others keep avatar cards) */}
       {isLoading ? (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-          {Array.from({ length: 12 }).map((_, i) => (
-            <SkeletonBlock key={i} className="aspect-[4/5] rounded-2xl" />
-          ))}
-        </div>
+        creatorKind === 'cn_selfie' ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-4">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <SkeletonBlock key={i} className="aspect-[16/12] rounded-2xl" />
+            ))}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+            {Array.from({ length: 12 }).map((_, i) => (
+              <SkeletonBlock key={i} className="aspect-[4/5] rounded-2xl" />
+            ))}
+          </div>
+        )
       ) : creators.length === 0 ? (
         <EmptyGlassState
           title={searchQuery.trim() ? '没有找到匹配的创作者' : '还没有归集到创作者档案'}
           desc="可切换到「全部视频」浏览，或在扫描本地目录后自动归集创作者。"
         />
+      ) : creatorKind === 'cn_selfie' ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-4">
+          {creators.map((c: CreatorV1) => (
+            <LocalInfluencerCard
+              key={c.id}
+              creator={c}
+              isSubscribed={subscribedIds.has(c.id)}
+              onSelect={setSelectedId}
+            />
+          ))}
+          {unassignedTotal > 0 ? (
+            <article
+              onClick={() => setViewingUnassigned(true)}
+              className="group glass-card overflow-hidden flex flex-col cursor-pointer border-dashed border-[rgba(var(--ink-rgb),0.45)] hover:border-[var(--accent)] transition-all min-w-0"
+            >
+              <div
+                className="relative aspect-[16/10] w-full bg-[var(--card)] overflow-hidden flex flex-col items-center justify-center gap-2 text-center px-4"
+                style={{
+                  background:
+                    'radial-gradient(circle at 25% 25%, rgba(var(--accent-rgb),0.16), transparent 65%)',
+                }}
+              >
+                <PackageOpen className="w-10 h-10 text-[var(--ink)] opacity-85 group-hover:scale-105 transition-transform duration-300" />
+                <div className="text-sm font-semibold text-white">未归属散片</div>
+                <div className="text-[11px] text-[var(--text-dim)]">直接播放或一键归入已有网黄</div>
+              </div>
+              <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 min-w-0 border-t border-[var(--stroke)]">
+                <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] font-medium tabular-nums shrink-0">
+                  {unassignedTotal} 部孤片
+                </span>
+                <span className="text-[11px] text-[var(--text-dim)] group-hover:text-white transition-colors shrink-0">
+                  查看散片 →
+                </span>
+              </div>
+            </article>
+          ) : null}
+        </div>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
           {creators.map((c: CreatorV1) => {
@@ -957,22 +1187,6 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
               </div>
             );
           })}
-          {creatorKind === 'cn_selfie' && unassignedTotal > 0 ? (
-            <div
-              onClick={() => setViewingUnassigned(true)}
-              className="group glass-card p-3.5 flex flex-col items-center justify-center text-center gap-2.5 cursor-pointer border-dashed border-[rgba(var(--ink-rgb),0.45)] hover:border-[var(--accent)] transition-all"
-            >
-              <div className="w-24 h-24 rounded-full border-2 border-dashed border-[var(--stroke-hi)] group-hover:border-[var(--accent)] bg-white/[0.04] flex items-center justify-center transition-colors">
-                <PackageOpen className="w-9 h-9 text-[var(--ink)]" />
-              </div>
-              <div className="space-y-1">
-                <div className="text-sm font-semibold text-white">未归属散片</div>
-                <span className="inline-block px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] tabular-nums">
-                  {unassignedTotal} 部孤片
-                </span>
-              </div>
-            </div>
-          ) : null}
         </div>
       )}
       {renderSniffModal()}

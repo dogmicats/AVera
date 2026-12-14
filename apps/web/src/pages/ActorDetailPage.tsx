@@ -353,6 +353,151 @@ function ActorGallery({ id, name, avatars, activeLivePortrait }: { id: number; n
   );
 }
 
+const MAX_VISIBLE_ACTOR_STILLS = 16;
+
+const STILL_PLACEHOLDER_RE =
+  /now[_\-\s]?printing|no[_\-\s]?image|no[_\-\s]?photo|coming[_\-\s]?soon|image[_\-\s]?not[_\-\s]?found|(?:^|[/_.-])(?:placeholder|default[_\-\s]?thumb)(?:$|[/_.-]|\.[a-z0-9]+)/i;
+
+function isPlaceholderStillUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  const checks = [trimmed];
+  try {
+    const decoded = decodeURIComponent(trimmed);
+    if (decoded !== trimmed) checks.push(decoded);
+  } catch {
+    // ignore malformed URI sequences
+  }
+  return checks.some((u) => STILL_PLACEHOLDER_RE.test(u));
+}
+
+interface ActorStillTileProps {
+  stillUrl: string;
+  liveUrl?: string;
+  allowMotion: boolean;
+  title?: string;
+  onClick: () => void;
+  onStillBroken: (url: string) => void;
+  onLiveBroken?: (url: string) => void;
+}
+
+const ActorStillTile: React.FC<ActorStillTileProps> = ({
+  stillUrl,
+  liveUrl,
+  allowMotion,
+  title,
+  onClick,
+  onStillBroken,
+  onLiveBroken,
+}) => {
+  const buttonRef = React.useRef<HTMLButtonElement | null>(null);
+  const stillImgRef = React.useRef<HTMLImageElement | null>(null);
+  const liveImgRef = React.useRef<HTMLImageElement | null>(null);
+  const [inView, setInView] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [liveLoadedSrc, setLiveLoadedSrc] = useState('');
+
+  React.useEffect(() => {
+    const img = stillImgRef.current;
+    if (img && img.complete && (img.naturalWidth < 32 || img.naturalHeight < 32)) {
+      onStillBroken(stillUrl);
+    }
+  }, [stillUrl, onStillBroken]);
+
+  const canPlayLive = Boolean(liveUrl && allowMotion);
+
+  React.useEffect(() => {
+    if (!canPlayLive) {
+      setInView(false);
+      return;
+    }
+    const el = buttonRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        setInView(entries.some((e) => e.isIntersecting));
+      },
+      { threshold: 0.35 },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [canPlayLive]);
+
+  const shouldPlayLive = Boolean(canPlayLive && (inView || hovered));
+  const liveReady = Boolean(shouldPlayLive && liveUrl && liveLoadedSrc === liveUrl);
+
+  React.useEffect(() => {
+    if (!shouldPlayLive || !liveUrl) {
+      setLiveLoadedSrc('');
+      return;
+    }
+    const img = liveImgRef.current;
+    if (img && img.complete) {
+      if (img.naturalWidth >= 32 && img.naturalHeight >= 32) {
+        setLiveLoadedSrc(liveUrl);
+      } else {
+        onLiveBroken?.(liveUrl);
+      }
+    }
+  }, [shouldPlayLive, liveUrl, onLiveBroken]);
+
+  return (
+    <button
+      ref={buttonRef}
+      type="button"
+      onClick={onClick}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setHovered(true)}
+      onBlur={() => setHovered(false)}
+      title={title}
+      className="relative block w-full text-left break-inside-avoid glass-card overflow-hidden cursor-pointer group hover:border-[rgba(var(--ink-rgb),0.55)] transition-colors"
+    >
+      <img
+        ref={stillImgRef}
+        src={stillUrl}
+        alt=""
+        loading="lazy"
+        decoding="async"
+        onLoad={(e) => {
+          if (e.currentTarget.naturalWidth < 32 || e.currentTarget.naturalHeight < 32) {
+            onStillBroken(stillUrl);
+          }
+        }}
+        onError={() => onStillBroken(stillUrl)}
+        className="w-full block group-hover:scale-[1.03] transition-transform duration-300 motion-reduce:transform-none"
+      />
+      {shouldPlayLive && liveUrl ? (
+        <img
+          ref={liveImgRef}
+          key={liveUrl}
+          src={liveUrl}
+          alt=""
+          decoding="async"
+          onLoad={(e) => {
+            if (e.currentTarget.naturalWidth < 32 || e.currentTarget.naturalHeight < 32) {
+              onLiveBroken?.(liveUrl);
+              return;
+            }
+            setLiveLoadedSrc(liveUrl);
+          }}
+          onError={() => onLiveBroken?.(liveUrl)}
+          className={[
+            'pointer-events-none absolute inset-0 w-full h-full object-cover transition-opacity duration-300 motion-reduce:transition-none',
+            liveReady ? 'opacity-100' : 'opacity-0',
+          ].join(' ')}
+        />
+      ) : null}
+      {liveReady ? (
+        <span className="pointer-events-none absolute bottom-2 left-2 z-10 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/90">
+          <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-[var(--accent-2)]" />
+          作品预览
+        </span>
+      ) : null}
+    </button>
+  );
+};
+
 export const ActorDetailPage: React.FC = () => {
   const { id } = useParams();
   const actorId = Number(id || 0);
@@ -373,6 +518,22 @@ export const ActorDetailPage: React.FC = () => {
     }
   });
   const [liveBroken, setLiveBroken] = useState(false);
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() => {
+    try {
+      return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    } catch {
+      return false;
+    }
+  });
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = (e: MediaQueryListEvent) => setPrefersReducedMotion(e.matches);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+  const [brokenStillUrls, setBrokenStillUrls] = useState<Set<string>>(() => new Set());
+  const [brokenLiveUrls, setBrokenLiveUrls] = useState<Set<string>>(() => new Set());
   React.useEffect(() => {
     setOutfit('');
     setAliasesExpanded(false);
@@ -382,6 +543,26 @@ export const ActorDetailPage: React.FC = () => {
     setLiveBroken(false);
   }, [actorId]);
   const [stillsSeed, setStillsSeed] = useState(0);
+  React.useEffect(() => {
+    setBrokenStillUrls(new Set());
+    setBrokenLiveUrls(new Set());
+  }, [actorId, stillsSeed]);
+  const markStillBroken = React.useCallback((url: string) => {
+    setBrokenStillUrls((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  }, []);
+  const markLiveBroken = React.useCallback((url: string) => {
+    setBrokenLiveUrls((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  }, []);
   const [activePluginAction, setActivePluginAction] = useState<{
     pluginId: string;
     actionId: string;
@@ -482,9 +663,89 @@ export const ActorDetailPage: React.FC = () => {
 
   const { data: actorStills = [], isFetching: stillsLoading } = useQuery({
     queryKey: ['actor-stills', actorId, stillsSeed],
-    queryFn: () => fetchActorStillsV1(actorId, 16),
+    queryFn: () => fetchActorStillsV1(actorId, 24),
     enabled: actorId > 0 && !transport.isDemoMode(),
   });
+
+  const normalizedStills = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Array<{
+      rawUrl: string;
+      stillUrl: string;
+      mid: number;
+      liveUrl: string;
+    }> = [];
+    for (const st of actorStills) {
+      const rawUrl = String(st.url || st.image || '').trim();
+      if (!rawUrl || isPlaceholderStillUrl(rawUrl)) continue;
+      const stillUrl = transport.resolveMediaUrl(rawUrl)?.trim() || '';
+      if (!stillUrl || isPlaceholderStillUrl(stillUrl) || seen.has(stillUrl) || brokenStillUrls.has(stillUrl)) {
+        continue;
+      }
+      seen.add(stillUrl);
+      const mid = Number(st.metadata_id || st.item_id || st.id || 0);
+      const liveCandidates = [
+        typeof st.live_cover_wide === 'string' ? st.live_cover_wide : '',
+        typeof st.live_cover === 'string' ? st.live_cover : '',
+      ];
+      let liveUrl = '';
+      for (const cand of liveCandidates) {
+        const trimmed = cand.trim();
+        if (!trimmed || isPlaceholderStillUrl(trimmed)) continue;
+        const resolved = transport.resolveMediaUrl(trimmed)?.trim() || '';
+        if (!resolved || isPlaceholderStillUrl(resolved) || brokenLiveUrls.has(resolved)) continue;
+        liveUrl = resolved;
+        break;
+      }
+      out.push({ rawUrl, stillUrl, mid, liveUrl });
+    }
+    return out;
+  }, [actorStills, brokenStillUrls, brokenLiveUrls]);
+
+  const visibleStills = useMemo(
+    () => normalizedStills.slice(0, MAX_VISIBLE_ACTOR_STILLS),
+    [normalizedStills],
+  );
+
+  const hasLiveStillCandidate = useMemo(
+    () => visibleStills.some((s) => Boolean(s.liveUrl)),
+    [visibleStills],
+  );
+
+  const allowStillMotion = liveMotion && !prefersReducedMotion;
+
+  const liveStillIndices = useMemo(() => {
+    const picked = new Set<number>();
+    if (!allowStillMotion || visibleStills.length === 0) return picked;
+    const eligible = visibleStills
+      .map((item, idx) => ({ idx, mid: item.mid, liveUrl: item.liveUrl }))
+      .filter((x) => Boolean(x.liveUrl));
+    if (eligible.length === 0) return picked;
+
+    const maxLiveCount = visibleStills.length >= 4 ? 2 : 1;
+    const first = eligible.find((x) => x.idx >= 1) ?? eligible[0];
+    picked.add(first.idx);
+    if (maxLiveCount < 2) return picked;
+
+    const second =
+      eligible.find(
+        (x) =>
+          x.idx >= first.idx + 3 &&
+          x.liveUrl !== first.liveUrl &&
+          (x.mid <= 0 || x.mid !== first.mid),
+      ) ??
+      eligible.find(
+        (x) =>
+          x.idx >= first.idx + 2 &&
+          x.liveUrl !== first.liveUrl &&
+          (x.mid <= 0 || x.mid !== first.mid),
+      ) ??
+      eligible.find((x) => x.idx >= first.idx + 3 && x.liveUrl !== first.liveUrl) ??
+      eligible.find((x) => x.idx >= first.idx + 2 && x.liveUrl !== first.liveUrl) ??
+      eligible.find((x) => Math.abs(x.idx - first.idx) >= 2 && x.liveUrl !== first.liveUrl);
+    if (second) picked.add(second.idx);
+    return picked;
+  }, [allowStillMotion, visibleStills]);
 
   // 生涯年份/年龄出品分布曲线
   const careerBars = useMemo(() => {
@@ -785,41 +1046,56 @@ export const ActorDetailPage: React.FC = () => {
         <section>
           <SectionHeader
             title="剧照"
-            badge={`${actorStills.length} 张`}
+            badge={`${visibleStills.length} 张`}
             action={
+              <div className="flex items-center gap-1.5">
+                {hasLiveStillCandidate && !prefersReducedMotion ? (
+                  <GlassCapsule
+                    size="sm"
+                    active={liveMotion}
+                    onClick={toggleLiveMotion}
+                    title={liveMotion ? '暂停剧照中的作品动态预览' : '开启少量作品动态预览'}
+                  >
+                    {liveMotion ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                    {liveMotion ? '动态预览' : '仅静态'}
+                  </GlassCapsule>
+                ) : null}
+                <GlassCapsule size="sm" onClick={() => setStillsSeed((s) => s + 1)}>
+                  <RefreshCw className={`w-3.5 h-3.5 ${stillsLoading ? 'animate-spin' : ''}`} /> 换一批
+                </GlassCapsule>
+              </div>
+            }
+          />
+          {visibleStills.length > 0 ? (
+            <div className="columns-2 sm:columns-3 md:columns-4 gap-3 space-y-3">
+              {visibleStills.map((st, idx) => (
+                <ActorStillTile
+                  key={st.stillUrl}
+                  stillUrl={st.stillUrl}
+                  liveUrl={liveStillIndices.has(idx) ? st.liveUrl : undefined}
+                  allowMotion={allowStillMotion}
+                  title={st.mid > 0 ? '点击前往对应影片详情' : undefined}
+                  onClick={() => {
+                    if (st.mid > 0) {
+                      navigate(`/item/${st.mid}`);
+                    } else {
+                      openLightbox([{ url: st.rawUrl, title: actor.name }]);
+                    }
+                  }}
+                  onStillBroken={markStillBroken}
+                  onLiveBroken={markLiveBroken}
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="glass-card px-5 py-8 flex flex-col items-center justify-center gap-3 text-center">
+              <ImageIcon className="w-6 h-6 text-[var(--text-faint)]" />
+              <p className="text-xs text-[var(--text-dim)]">这一批剧照暂不可用，可换一批继续浏览</p>
               <GlassCapsule size="sm" onClick={() => setStillsSeed((s) => s + 1)}>
                 <RefreshCw className={`w-3.5 h-3.5 ${stillsLoading ? 'animate-spin' : ''}`} /> 换一批
               </GlassCapsule>
-            }
-          />
-          <div className="columns-2 sm:columns-3 md:columns-4 gap-3 space-y-3">
-            {actorStills.map((st, idx) => {
-              const url = String(st.url || st.image || '');
-              const mid = Number(st.metadata_id || st.item_id || st.id || 0);
-              return (
-                <button
-                  key={`${url}-${idx}`}
-                  type="button"
-                  onClick={() => {
-                    if (mid > 0) {
-                      navigate(`/item/${mid}`);
-                    } else {
-                      openLightbox([{ url, title: actor.name }]);
-                    }
-                  }}
-                  title={mid > 0 ? '点击前往对应影片详情' : undefined}
-                  className="block w-full text-left break-inside-avoid glass-card overflow-hidden cursor-pointer group hover:border-[rgba(var(--ink-rgb),0.55)] transition-colors"
-                >
-                  <img
-                    src={transport.resolveMediaUrl(url)}
-                    alt=""
-                    loading="lazy"
-                    className="w-full block group-hover:scale-[1.03] transition-transform duration-300"
-                  />
-                </button>
-              );
-            })}
-          </div>
+            </div>
+          )}
         </section>
       ) : null}
 

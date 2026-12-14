@@ -240,7 +240,7 @@ class UnifiedQueryBuilder:
             "catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
             "smart_groups", "group_members", "favorites", "collection_items", "history",
             "user_ratings", "watch_later", "meta_override", "cover_override", "temp_cover",
-            "search_alias", "name_pinyin",
+            "search_alias", "name_pinyin", "personal_tags",
         )
 
     def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = ()) -> dict[str, Any]:
@@ -740,6 +740,19 @@ class UnifiedQueryBuilder:
             allowed_cks = s if allowed_cks is None else (allowed_cks & s)
 
         with self.db.user_db() as uconn:
+            facet = str(params.get("facet_kind") or "").strip().lower()
+            if facet in ("user_tag", "user_tag_id"):
+                name = str(params.get("facet_name") or "").strip()
+                if facet == "user_tag_id":
+                    from server.domains.discovery import stable_facet_id
+                    matches = [v for v, in uconn.execute(
+                        "SELECT DISTINCT name FROM personal_tags WHERE user_id=? AND removed=0", (user_id,),
+                    ) if str(stable_facet_id("user_tag", v)) == name]
+                    name = matches[0] if len(matches) == 1 else ""
+                _intersect_cks({row[0] for row in uconn.execute(
+                    "SELECT canonical_key FROM personal_tags WHERE user_id=? AND name=? AND removed=0",
+                    (user_id, name),
+                )})
             for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,)):
                 user_ratings_map[str(r["canonical_key"])] = int(r["score"])
 

@@ -127,3 +127,41 @@
 - 05 · 真实回包样例与生成物　原样核对款式常量，仅生成的 Dart 文件固定 LF，跨平台继续逐字节比对。补真实含续播版号的合成数据、不同版和无版号选择分开断言，不改原有详情的四条验收断言。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/test/live_and_visual_audit_test.dart`、`apps/mobile/lib/theme/avera_tokens.dart`、`apps/mobile/.gitattributes`、`packages/design-tokens/.gitattributes`。
 
 - 05 · 当前可见卡片与无模型　Flutter 只上报当前可见作品的本机整理优先级，能力未就绪不显示空入口，已有小说继续能读。保留原版选择、播放器选项及所有布局，播放器只加播放状态的优先级通知。测试补在 native_parity_test.dart。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/core/api_client.dart`、`apps/mobile/lib/core/experience_focus.dart`、`apps/mobile/lib/pages/detail_page.dart`、`apps/mobile/lib/pages/app_shell.dart`、`apps/mobile/lib/widgets/poster_card.dart`、`apps/mobile/lib/pages/home_page.dart`、`apps/mobile/lib/pages/library_page.dart`、`apps/mobile/lib/pages/player_page.dart`。
+
+- 05 · C 补充　同一部片跨端换版本后，首页和历史入口不沿用列表旧秒数。保留完整播放后的历史入口从头与手选、截帧、章节显式起点。对真实 ArkTS 纯函数固化回归。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/pages/HomeTab.ets`、`apps/harmony/entry/src/main/ets/pages/HistoryPage.ets`、`apps/harmony/tests/edition_progress.test.cjs`。
+
+- 05 · 用户网页复验 H　明确授权调整首页推荐，左侧竖海报与固定信息，右侧清晰长动图，继续观看不挡画面。保留已打磨操作及默认开关。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/pages/HomePage.tsx`。
+
+- 05 · 用户实测 · 首页与演员后台　首页长画幅单次舒展播放，与短竖封及旧手选片段并存。演员动态肖像按已入库的本地来源分轮取帧，区分信箱黑边、未取到帧、工具缺失与没有匹配，旧图库门槛不变。不读网盘或站外视频。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/media/live_portrait.py`、`server/media/portrait_verify.py`、`server/compat/m35_compat.py`、`server/compat/router.py`、`server/domains/query_builder.py`、`tests/test_live_previews.py`。
+
+- 05 追加用户实际复验（网页+同源多端）：① 站外热门网红图组取代原单头像，仅替换人物墙展示，不抹手选头像。② 按用户澄清热门成人短剧、多来源、站外热度与本人已收分离，沿用嗅探和追更。③ 桥段改用对应场景图，缺图不破，合并重复胶囊与卡片。④ 演员剧照过滤印刷占位、克制加动态预览，单人正脸误报查因。⑤ 公用标签与“我的标签”完全分开，包括旧 Amane 迁入、筛选和详情。⑥ 首页左侧固定竖海报及文字，长清晰动图与续看分区。⑦ Docker 挂载与 Windows 本机首次连接、建库、路径各自引导。仅以上体验获变更授权，旧包原样保留，修订版本单独可运行恢复，后续五端联动。
+
+- 05 · 演员重试　单次没有合适画面后，下次点选从别处继续抽看，不重复查同几秒。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/domains/discovery.py`。
+
+- 05 · 桥段与演员剧照　优先对应章节时间的画面，实拍剧照备选，坏图、印刷占位和不可见作品不填充。沿用已签名图片入口和本地动封缓存，限制并发和磁盘占用，不因打开页面读取网盘视频。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/media/scene_art.py`、`server/ai/subtitles.py`、`server/compat/m35_compat.py`、`server/api/v1/m35_router.py`、`server/api/v1/m3_router.py`、`server/domains/discovery.py`、`tests/test_scene_art.py`。
+
+- 05 · 桥段图片签发　桥段与原图、剧照共用现有的图片签发与权限检查，地址在响应阶段生成，缓存不保留签名。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/context.py`。
+
+- 05 · 用户实测 · 桥段和演员网页　桥段只保留一组相关入口，按章就绪后显示真实画面，无图可读可点。演员剧照剔除印刷占位及破图，轻量加入经用户已有开关允许的缓存动封。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/components/media/SceneArt.tsx`、`apps/web/src/pages/HomePage.tsx`、`apps/web/src/pages/DiscoverPage.tsx`、`apps/web/src/pages/ActorDetailPage.tsx`、`apps/web/src/pages/FacetsPage.tsx`。
+
+- 05 · 个人标签　实测意见明确要求“我的标签”和影片标签分开。对照 self 分类、剧照与旧 metadata_user_tags，保留自建分类功能。新增逐账号个人标签增减与查阅，同名不合并，来源不明的老记录不猜分，旧库可对照重导，不自动写原始库。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/db/schema.py`、`server/domains/personal_tags.py`、`server/providers/legacy_amane.py`、`server/db/migrate_v3.py`、`server/domains/query_builder.py`、`server/domains/discovery.py`、`server/api/v1/router.py`、`server/api/v1/m35_router.py`、`server/api/v1/personal_memory.py`、`server/compat/m35_compat.py`、`tests/test_personal_tags.py`、`tests/test_wave123_backend.py`。
+
+- 05 · 标签网页　在作品详情随手添加我的标签，标签页呈现本人专属分区，和公共分类同名时保持两组结果独立。个人标签正文不进入地址栏。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/components/PersonalTags.tsx`、`apps/web/src/components/PersonalMemory.tsx`、`apps/web/src/pages/DetailPage.tsx`、`apps/web/src/pages/FacetsPage.tsx`、`apps/web/src/pages/LibraryPage.tsx`。
+
+- 05 · 本地人物墙　按用户认可的站外网红多图效果，把片库网红的单头像卡改为多画面预览，手选和编辑入口保留，站外入口和其他演员布局不变。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/components/media/CreatorWallView.tsx`、`apps/web/src/components/media/CreatorDiscoverView.tsx`、`apps/web/src/api/averaV1.ts`。
+
+- 05 · 本地多图组　沿用站外榜已有按可见作品交错取图的方法，优先实际作品画面和去重，绝不拿站外未收录人物图充本库。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/domains/creators.py`、`tests/test_scene_art.py`。
+
+- 05 · 热门短剧界面　站外发现新增热门短剧，支持多份公开榜单及粘贴、嗅探更新、关注、分集核对与主动留存。可见动作按权限，既有网红热榜不变。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/pages/DiscoverPage.tsx`、`apps/web/src/components/media/ShortDramaView.tsx`。
+
+- 05 · 热门短剧多源嗅探　多来源公开榜单按剧名归组保留不同集和版本，按文件标识与订阅池及创作者线索去重。只对本人主动留存的明确条目进入订阅池，不猜自有、不自动下载；真实榜位与普通收集分开，旧结果失败时保留。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/app.py`、`server/db/schema.py`、`server/ingest/short_dramas.py`、`server/api/v1/short_dramas.py`、`server/ingest/pool.py`、`server/ingest/source_clues.py`、`tests/test_short_dramas.py`。
+
+- 05 · 安装与路径引导　区分 Windows 便携服务、Docker 与直连客户端，从首次设置、后台空库、旧库导入到已有目录编辑均以实际服务端为准。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/components/admin/ServerPathGuide.tsx`、`apps/web/src/components/admin/MigrationWizardPanel.tsx`、`apps/web/src/components/admin/CategorySourceConfigPanel.tsx`、`apps/web/src/pages/AdminConsolePage.tsx`、`apps/web/src/components/overlays/GlobalOverlays.tsx`、`apps/web/src/pages/MinePage.tsx`。
+
+- 05 · 退出与夜间任务　并排验收在夜间复现托盘退出卡住，已定位定时字幕任务仍在依次联网，允许当前读写收尾，退出不再接下一来源和作品，不能把未完成任务算成功。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/app.py`、`server/caretaker/service.py`、`server/ai/subtitles.py`、`tests/test_portable_exit.py`。
+
+- 05 · 鸿蒙首屏优先与无 Key 体验　按屏幕内实际可见卡片上报，播放中让路，无生成服务时保留已缓存故事，跨账号和切后台释放。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/common/ExperienceFocus.ets`、`apps/harmony/entry/src/main/ets/view/PosterCard.ets`、`apps/harmony/entry/src/main/ets/pages/HomeTab.ets`、`apps/harmony/entry/src/main/ets/pages/DetailPage.ets`、`apps/harmony/entry/src/main/ets/pages/StoryModePage.ets`、`apps/harmony/entry/src/main/ets/view/PlotChaptersBlock.ets`、`apps/harmony/entry/src/main/ets/entryability/EntryAbility.ets`、`apps/harmony/entry/src/main/ets/common/Store.ets`、`apps/harmony/entry/src/main/ets/pages/PlayerPage.ets`。
+
+- 05 · 部署环境与选盘　用服务端安装方式告知客户端本机盘符还是容器路径，Windows 只列可选盘符不自动读取内容，Docker 维持已授权挂载浏览，保护已配置路径与只读默认。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `deploy/windows/launcher.py`、`deploy/Dockerfile`、`server/api/v1/router.py`、`server/config.py`、`server/providers/install_paths.py`、`tests/test_install_paths.py`。
+
+- 05 · 短剧榜单格式　沿用既有 RSS 解析，短剧输入单独读取来源自带榜位与季集字段，排除图片附件，不改变创作者线索。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/ingest/sniffer.py`。

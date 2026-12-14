@@ -1,4 +1,5 @@
 import { PersonalMemory, useChapterJump, useReplayMoment } from '@/components/PersonalMemory';
+import { PersonalTags } from '@/components/PersonalTags';
 import { MemoryImage } from '@/components/MemoryImage';
 import React, { useEffect, useRef, useState } from 'react';
 import { filmSourceDisplay } from '../adapters/sourceDisplay.js';
@@ -1559,6 +1560,7 @@ export const DetailPage: React.FC = () => {
                   ))}
                 </div>
               ) : null}
+              <PersonalTags itemId={detail.id} returnLabel={`返回 ${detail.number}`} />
             </div>
 
             <div className="glass-card p-6 space-y-4">

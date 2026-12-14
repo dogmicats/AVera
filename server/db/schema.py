@@ -1586,6 +1586,47 @@ CREATE INDEX IF NOT EXISTS idx_user_memory_lists ON collection_items(user_id,can
 """
 
 
+USER_SCHEMA_V17 = """
+-- User-defined labels never enter the shared catalog, its search index or scraping output.
+-- Keep an explicit removal so a second Amane import cannot resurrect the user's old label.
+CREATE TABLE IF NOT EXISTS personal_tags (
+    user_id       INTEGER NOT NULL,
+    canonical_key TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    origin        TEXT NOT NULL DEFAULT 'manual',
+    removed       INTEGER NOT NULL DEFAULT 0,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY(user_id,canonical_key,name)
+);
+CREATE INDEX IF NOT EXISTS idx_personal_tags_by_name ON personal_tags(user_id,name,canonical_key)
+    WHERE removed=0;
+"""
+
+
+USER_SCHEMA_V18 = """
+-- Each source is a size-capped snapshot, replaced in place on an explicitly requested refresh.
+CREATE TABLE IF NOT EXISTS short_drama_sources (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    source_key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('paste','feed','index')),
+    url TEXT NOT NULL DEFAULT '',
+    items_json TEXT NOT NULL DEFAULT '[]',
+    warning TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(user_id,source_key)
+);
+CREATE TABLE IF NOT EXISTS short_drama_follows (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    series_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(user_id,series_key)
+);
+"""
+
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1603,4 +1644,6 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (14, "Private source clues and explicit delivery receipts", USER_SCHEMA_V14),
     (15, "First observation and explicit personal acknowledgements", USER_SCHEMA_V15),
     (16, "Record the original edition of personal stills and timed notes", USER_SCHEMA_V16),
+    (17, "Keep each account's own labels separate from shared catalog tags", USER_SCHEMA_V17),
+    (18, "Personal short series sources and follows", USER_SCHEMA_V18),
 ]

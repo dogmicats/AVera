@@ -317,8 +317,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/item/{item_id}/facets")
     def compat_item_facets(item_id: int, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, _user, item_id=item_id, canonical_key=ck)
         try:
-            return ctx.discovery.get_item_facets(ck, sign_fn=_sign_fn(ctx))
+            owner = _user.user_id if _user.auth_mode not in ("scoped_token", "cast") else 0
+            return ctx.discovery.get_item_facets(ck, user_id=owner, sign_fn=_sign_fn(ctx))
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -431,12 +433,19 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         item_id: int,
         idx: int,
         t: int = 0,
+        scene: bool = False,
         principal: AuthPrincipal = Depends(require_user_or_cast),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
         cid, ck = resolve_ck_by_id(ctx, item_id)
         if principal.auth_mode != "signed":
             assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
+        if scene:
+            from server.media.scene_art import scene_image
+            hit = scene_image(ctx, cid, idx, t)
+            if not hit:
+                raise HTTPException(status_code=404, detail="此桥段暂时没有可用画面")
+            return FileResponse(hit[0], media_type=hit[1], headers={"Cache-Control": "private, max-age=86400"})
         return _chapter_frame_response(ctx, cid, ck, idx, t_ms=t, slot=0)
 
     @router.get("/chapters/{item_id}/frame/{idx}")
@@ -735,7 +744,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/facets/{kind}/{fid}/tags")
     def compat_facet_tags(kind: str, fid: int, name: str = "", limit: int = 16, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_facet_co_tags(kind, fid, name=name, limit=limit, user_id=principal.user_id)
+        return ctx.discovery.get_facet_co_tags(
+            kind, fid, name=name, limit=limit, user_id=principal.user_id,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.post("/facets/{kind}/{fid}/favorite")
     async def compat_facet_fav(kind: str, fid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -840,7 +852,29 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/actors/{aid}/stills")
     def compat_actor_stills(aid: int, limit: int = 12, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_actor_stills(aid, limit=limit)
+        return ctx.discovery.get_actor_stills(
+            aid, limit=limit, allowed_library_keys=resolve_allowed_library_keys(ctx, _user), ctx=ctx,
+        )
+
+    @router.get("/items/{item_id}/still/{key}")
+    def compat_actor_scene_image(
+        item_id: int, key: str, principal: AuthPrincipal = Depends(require_user_or_cast),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> Response:
+        from server.media.cloud_guard import get_cloud_mount_scope
+        from server.media.scene_art import actor_image, still_id, still_refs
+
+        if principal.auth_mode != "signed":
+            assert_item_allowed(ctx, principal, item_id=item_id)
+        with ctx.db.catalog_db() as conn:
+            row = conn.execute("SELECT extrafanart_json FROM catalog_items WHERE id=?", (item_id,)).fetchone()
+        raw = next((u for u in still_refs(row[0]) if still_id(u) == key), "") if row else ""
+        if raw:
+            _, roots = get_cloud_mount_scope(ctx.db)
+            hit = actor_image(ctx, raw, roots)
+            if hit:
+                return FileResponse(hit[0], media_type=hit[1], headers={"Cache-Control": "private, max-age=86400"})
+        raise HTTPException(status_code=404, detail="该剧照暂不可用")
 
     @router.get("/actors/{aid}/series")
     def compat_actor_series(aid: int, limit: int = 24, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -993,6 +1027,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     def compat_item_live_cover(
         item_id: int,
         variant: str = Query(default="poster"),
+        once: bool = False,
         _user: AuthPrincipal = Depends(require_user_or_cast),
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
@@ -1005,6 +1040,12 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             p = get_live_cover_path(ctx.discovery.assets_dir, cid, wide=False)
         if not p:
             raise HTTPException(status_code=404, detail="Live cover not found")
+        if once:
+            from server.media.live_portrait import single_play_bytes
+
+            if view := single_play_bytes(p):
+                return Response(content=view, media_type="image/webp",
+                                headers={"Cache-Control": "private, max-age=604800"})
         return FileResponse(
             path=str(p),
             media_type="image/webp",
@@ -1035,6 +1076,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             regenerate=regen,
             seed_offset=seed_offset,
         )
+        for internal in ("path", "wide_path"):
+            res.pop(internal, None)
         if res.get("ok"):
             p = get_live_cover_path(ctx.discovery.assets_dir, cid, wide=is_wide)
             if p:
@@ -2367,7 +2410,9 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/ai/plot-tags")
     def compat_ai_plot_tags(limit: int = 80, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.subtitles.list_plot_tags_summary(limit=limit, sign_fn=_sign_fn(ctx))
+        return ctx.subtitles.list_plot_tags_summary(
+            limit=limit, sign_fn=_sign_fn(ctx), allowed_library_keys=resolve_allowed_library_keys(ctx, _u),
+        )
 
     @router.get("/plot-tags")
     def compat_plot_tags_alias(
@@ -2383,7 +2428,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             offset=offset,
             q=q,
             include_candidates=include_candidates,
-            sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, _u), sign_fn=_sign_fn(ctx),
         )
         items = list(res.get("items") or [])
         norm = [
@@ -2571,7 +2616,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                     break
         eff_lim = max(1, min(100, int(limit or page_size or 40)))
         eff_off = max(0, (max(1, int(page or 1)) - 1) * eff_lim)
-        return ctx.subtitles.list_plot_tag_scenes(want, limit=eff_lim, offset=eff_off, sign_fn=_sign_fn(ctx))
+        return ctx.subtitles.list_plot_tag_scenes(
+            want, limit=eff_lim, offset=eff_off, sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, _u),
+        )
 
     @router.get("/visual-channels")
     def compat_visual_channels_list(_u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:

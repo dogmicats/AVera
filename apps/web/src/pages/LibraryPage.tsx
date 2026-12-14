@@ -52,6 +52,8 @@ import {
 import { PosterCard } from '@/components/media/PosterCard';
 import { CreatorWallView, StudioWallView } from '@/components/media/CreatorWallView';
 import { ContentChannels, channelLabel } from '@/components/media/ContentChannels';
+import { useMemoryAccess } from '@/components/PersonalMemory';
+import { clearPersonalTagNames, getPersonalTagName } from '@/components/PersonalTags';
 import type { LayoutMode, LibraryInfo, MediaItem } from '@/types/amane';
 
 const SORT_OPTIONS = [
@@ -140,7 +142,15 @@ export const LibraryPage: React.FC = () => {
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const { savedViews, addSavedView, openQuickLook, pushToast, cloudPrefs, updateCloudPrefs, authUser } = useApp();
+  const memoryAccess = useMemoryAccess();
   const isAdmin = authUser?.role === 'admin';
+  const prevPersonalTagScopeRef = useRef(memoryAccess.scope);
+  useEffect(() => {
+    if (!memoryAccess.enabled || (prevPersonalTagScopeRef.current && prevPersonalTagScopeRef.current !== memoryAccess.scope)) {
+      clearPersonalTagNames();
+    }
+    prevPersonalTagScopeRef.current = memoryAccess.scope;
+  }, [memoryAccess.enabled, memoryAccess.scope]);
   const navState = (location.state as { returnTo?: string; returnLabel?: string } | null) || null;
 
   const savedView = savedViews.find((view) => view.id === searchParams.get('sv'));
@@ -519,6 +529,14 @@ export const LibraryPage: React.FC = () => {
   const from = [activeGroup?.filter.year_from, yearFrom.trim()].filter(Boolean).sort().at(-1);
   const to = [activeGroup?.filter.year_to, yearTo.trim()].filter(Boolean).sort()[0];
 
+  const isPersonalTagFacet = facetKind === 'user_tag_id';
+  const personalTagLabel = isPersonalTagFacet && memoryAccess.enabled
+    ? getPersonalTagName(memoryAccess.scope, facetName)
+    : undefined;
+  const facetDisplayLabel = isPersonalTagFacet
+    ? (personalTagLabel ? `我的标签 · ${personalTagLabel}` : '我的标签')
+    : facetName;
+
   const browseFilterKey = useMemo(
     () => ({
       effectiveQuery,
@@ -551,6 +569,7 @@ export const LibraryPage: React.FC = () => {
       collectionId,
       facetKind,
       facetName,
+      userTagScope: isPersonalTagFacet ? memoryAccess.scope : '',
     }),
     [
       effectiveQuery,
@@ -583,6 +602,8 @@ export const LibraryPage: React.FC = () => {
       collectionId,
       facetKind,
       facetName,
+      isPersonalTagFacet,
+      memoryAccess.scope,
     ],
   );
   const browseQueryKey = useMemo(() => ['browse', browseFilterKey] as const, [browseFilterKey]);
@@ -1079,7 +1100,7 @@ export const LibraryPage: React.FC = () => {
   const filters: typeof advancedFilters = [];
   if (contentType) filters.push({ label: channelLabel(contentType, cfg?.content_types), remove: () => selectChannel('') });
   if (q.trim()) filters.push({ label: `搜「${q.trim()}」`, remove: () => setQ('') });
-  if (facetName) filters.push({ label: facetName, remove: () => { setFacetKind(''); setFacetName(''); } });
+  if (facetName) filters.push({ label: facetDisplayLabel, remove: () => { setFacetKind(''); setFacetName(''); } });
   if (collectionId) filters.push({ label: `清单 #${collectionId}`, remove: () => setCollectionId(0) });
   for (const id of libraryIds) {
     const lib = libraries.find((l) => l.id === id);
@@ -1088,7 +1109,9 @@ export const LibraryPage: React.FC = () => {
   for (const mark of marks) filters.push({ label: mark, remove: () => toggleMark(mark) });
   if (minRating) filters.push({ label: minRating === 5 ? '仅5星' : `≥${minRating}星`, remove: () => setMinRating(0) });
   filters.push(...advancedFilters);
-  const currentFilterSummary = filters.map((f) => f.label);
+  const currentFilterSummary = filters.map((f) =>
+    isPersonalTagFacet && f.label === facetDisplayLabel ? '我的标签' : f.label,
+  );
 
   const buildGroupFilterSpec = () => {
     const libraryKeys = libraries.filter((lib) => libraryIds.includes(lib.id) && lib.key).map((lib) => lib.key);
@@ -1263,7 +1286,7 @@ export const LibraryPage: React.FC = () => {
               {activeGroup
                 ? `${activeGroup.icon || '✨'} ${activeGroup.name}`
                 : facetName
-                  ? `${facetName}`
+                  ? `${facetDisplayLabel}`
                   : collectionId > 0
                     ? `清单 #${collectionId}`
                     : '媒体库'}

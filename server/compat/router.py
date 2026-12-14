@@ -532,8 +532,24 @@ def build_compat_router() -> APIRouter:
         if not hero_pool:
             hero_pool = [dict(card) for card in cards[:5]]
             ctx.discovery.attach_history_progress(hero_pool, user_id=principal.user_id)
+        from server.media.live_portrait import LIVE_WIDE_VERSION, get_live_cover_path
         for hero in hero_pool:
             hero["palette"] = ctx.palettes.get_or_extract(hero["canonical_key"])
+            # v1 wides may be manual selections. Keep those frames and request
+            # one pass for the hero without changing their use in the library.
+            for wide, key in ((True, "live_cover_wide"), (False, "live_cover")):
+                iid = int(hero["id"])
+                path = get_live_cover_path(ctx.discovery.assets_dir, iid, wide=wide)
+                if not path:
+                    continue
+                try:
+                    revision = f"{LIVE_WIDE_VERSION}-{path.stat().st_mtime_ns}"
+                except OSError:
+                    continue
+                variant = "wide" if wide else "poster"
+                hero[key] = ctx.signer.signed_image_url(
+                    f"/api/user/items/{iid}/live-cover?variant={variant}&once=1&v={revision}"
+                )
 
         daily_recs = ctx.search_curate.build_daily_recommendations(
             user_id=principal.user_id,

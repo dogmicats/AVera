@@ -542,10 +542,20 @@ class DiscoveryDomainService:
         kind: str,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
         allowed_library_keys: set[str] | None = None,
+        user_id: int = 1,
     ) -> dict[str, dict[str, Any]]:
         """Aggregate catalog_items into facet buckets keyed by canonical facet name."""
         if allowed_library_keys is not None and len(allowed_library_keys) == 0:
             return {}
+        personal: dict[str, list[str]] = {}
+        if kind == "user_tag":
+            with self.db.user_db() as conn:
+                for ck, name in conn.execute(
+                    "SELECT canonical_key,name FROM personal_tags WHERE user_id=? AND removed=0", (user_id,),
+                ):
+                    personal.setdefault(ck, []).append(name)
+            if not personal:
+                return {}
         buckets: dict[str, dict[str, Any]] = {}
         with self.db.catalog_db() as cconn:
             allowed_ids: set[int] | None = None
@@ -563,7 +573,10 @@ class DiscoveryDomainService:
                     return {}
             rows = cconn.execute(
                 "SELECT id, canonical_key, number, tags_json, series, studio, publisher, director, "
-                "release_date, updated_at, poster_path FROM catalog_items ORDER BY release_date DESC, id DESC"
+                "release_date, updated_at, poster_path FROM catalog_items "
+                + ("WHERE canonical_key IN (SELECT value FROM json_each(?)) " if personal else "")
+                + "ORDER BY release_date DESC, id DESC",
+                (json.dumps(list(personal)),) if personal else (),
             ).fetchall()
 
         for r in rows:
@@ -571,7 +584,9 @@ class DiscoveryDomainService:
             if allowed_ids is not None and iid not in allowed_ids:
                 continue
             tags = json.loads(r["tags_json"] or "[]")
-            if kind in ("tag", "user_tag"):
+            if kind == "user_tag":
+                names = personal.get(r["canonical_key"], [])
+            elif kind == "tag":
                 names = [str(t).strip() for t in tags if str(t).strip()]
             elif kind in ("series", "studio", "publisher", "director"):
                 v = str(r[kind] or "").strip()
@@ -619,10 +634,10 @@ class DiscoveryDomainService:
                     slot["lastIngest"] = upd
         return buckets
 
-    def resolve_facet_name(self, kind: str, facet_id: int, explicit_name: str = "") -> str:
+    def resolve_facet_name(self, kind: str, facet_id: int, explicit_name: str = "", *, user_id: int = 1) -> str:
         if explicit_name.strip():
             return explicit_name.strip()
-        buckets = self._collect_native_facets(kind)
+        buckets = self._collect_native_facets(kind, user_id=user_id)
         for nm, b in buckets.items():
             if int(b["id"]) == int(facet_id):
                 return nm
@@ -649,7 +664,7 @@ class DiscoveryDomainService:
             raise ValueError(f"不支持的分类类型：{kind}")
         lim = max(1, min(int(limit or 40), 500))
         off = max(0, int(offset or 0))
-        buckets = self._collect_native_facets(kind, sign_fn=sign_fn, allowed_library_keys=allowed_library_keys)
+        buckets = self._collect_native_facets(kind, sign_fn=sign_fn, allowed_library_keys=allowed_library_keys, user_id=user_id)
 
         with self.db.user_db() as uconn:
             hidden_keys = {
@@ -811,7 +826,7 @@ class DiscoveryDomainService:
         allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         p = dict(params or {})
-        resolved_name = self.resolve_facet_name(kind, facet_id, explicit_name=name)
+        resolved_name = self.resolve_facet_name(kind, facet_id, explicit_name=name, user_id=user_id)
         is_virtual = facet_id == 0
         if not resolved_name:
             return {
@@ -828,16 +843,13 @@ class DiscoveryDomainService:
         qparams = dict(p)
         qparams.setdefault("sort_by", "release")
         qparams.setdefault("limit", 30)
-        if kind in ("series", "tag", "studio", "actor"):
+        if kind in ("series", "tag", "studio", "actor", "user_tag"):
             qparams["facet_kind"] = kind
             qparams["facet_name"] = resolved_name
         elif kind == "publisher":
             qparams["publisher_name"] = resolved_name
         elif kind == "director":
             qparams["director_name"] = resolved_name
-        elif kind == "user_tag":
-            qparams["facet_kind"] = "tag"
-            qparams["facet_name"] = resolved_name
 
         res = self.qb.query_items(
             qparams,
@@ -898,10 +910,15 @@ class DiscoveryDomainService:
         name: str = "",
         limit: int = 16,
         user_id: int = 1,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
-        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name)
+        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name, user_id=user_id)
         lim = max(1, min(int(limit or 16), 64))
         with self.db.user_db() as uconn:
+            tagged = {r[0] for r in uconn.execute(
+                "SELECT canonical_key FROM personal_tags WHERE user_id=? AND name=? AND removed=0",
+                (user_id, resolved),
+            )} if kind == "user_tag" else set()
             hidden_tags = {
                 str(r["facet_key"])
                 for r in uconn.execute(
@@ -913,10 +930,15 @@ class DiscoveryDomainService:
         total_films = 0
         if resolved:
             with self.db.catalog_db() as cconn:
-                for r in cconn.execute("SELECT tags_json, series, studio, publisher, director FROM catalog_items"):
+                query = "SELECT canonical_key,tags_json,series,studio,publisher,director FROM catalog_items"
+                if allowed_library_keys is not None:
+                    marks = ",".join("?" for _ in allowed_library_keys) or "NULL"
+                    query += f" WHERE id IN (SELECT item_id FROM catalog_sources WHERE library_key IN ({marks}))"
+                for r in cconn.execute(query, sorted(allowed_library_keys or [])):
                     tags = [str(t).strip() for t in json.loads(r["tags_json"] or "[]") if str(t).strip()]
                     hit = (
-                        (kind in ("tag", "user_tag") and resolved in tags)
+                        (kind == "tag" and resolved in tags)
+                        or (kind == "user_tag" and r["canonical_key"] in tagged)
                         or (kind in ("series", "studio", "publisher", "director") and str(r[kind] or "") == resolved)
                     )
                     if not hit:
@@ -995,7 +1017,7 @@ class DiscoveryDomainService:
         return {"items": items, "total": len(matched), "tags": parsed_ids}
 
     def set_facet_favorite(self, kind: str, facet_id: int, favorite: bool, *, name: str = "", user_id: int = 1) -> dict[str, Any]:
-        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name) or str(facet_id)
+        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name, user_id=user_id) or str(facet_id)
         key = f"facet_favorites:{user_id}:{kind}"
         now = utc_now_iso()
         with self.db.user_db() as uconn:
@@ -1019,7 +1041,7 @@ class DiscoveryDomainService:
             raise ValueError(f"不支持评分的维度：{kind}")
         st = max(0, min(5, int(stars)))
         resolved = name.strip() or (
-            self._resolve_actor_name_by_id(facet_id) if kind == "actor" else self.resolve_facet_name(kind, facet_id)
+            self._resolve_actor_name_by_id(facet_id) if kind == "actor" else self.resolve_facet_name(kind, facet_id, user_id=user_id)
         ) or str(facet_id)
         now = utc_now_iso()
         with self.db.user_db() as uconn:
@@ -1037,7 +1059,7 @@ class DiscoveryDomainService:
         return {"kind": kind, "id": facet_id, "stars": st}
 
     def set_facet_hidden(self, kind: str, facet_id: int, hidden: bool, *, name: str = "", user_id: int = 1) -> dict[str, Any]:
-        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name) or str(facet_id)
+        resolved = self.resolve_facet_name(kind, facet_id, explicit_name=name, user_id=user_id) or str(facet_id)
         now = utc_now_iso()
         with self.db.user_db() as uconn:
             if hidden:
@@ -2401,6 +2423,9 @@ class DiscoveryDomainService:
                 self._save_live_rotation_entry(actor_id, self._live_seeds[actor_id])
                 url, _ = self._live_portrait(actor_id, "")
                 result["live_portrait"] = url
+            elif result.get("reason") == "no_match":
+                # Next attempt visits different timestamps even when no portrait exists yet.
+                self._live_seeds[actor_id] += 1
             return result
         finally:
             self._live_lock.release()
@@ -2833,33 +2858,79 @@ class DiscoveryDomainService:
             )
         return {"ok": True, "items": self.list_actor_gallery(actor_id, user_id=user_id)["items"]}
 
-    def get_actor_stills(self, actor_id: int, *, limit: int = 12) -> dict[str, Any]:
+    def get_actor_stills(self, actor_id: int, *, limit: int = 12,
+                         allowed_library_keys: set[str] | None = None, ctx: Any = None) -> dict[str, Any]:
+        from server.media.cloud_guard import get_cloud_mount_scope
+        from server.media.live_portrait import get_live_cover_path
+        from server.media.scene_art import SCENE_VERSION, inspect_file, local_still, still_id, still_refs
+
         lim = max(1, min(int(limit or 12), 36))
-        with self.db.catalog_db() as cconn:
-            rows = cconn.execute(
-                "SELECT ci.id, ci.number, ci.extrafanart_json FROM item_actors ia "
-                "JOIN catalog_items ci ON ci.id = ia.item_id "
-                "WHERE ia.actor_id = ? AND ci.extrafanart_json != '[]' ORDER BY RANDOM() LIMIT ?",
-                (actor_id, max(lim * 3, 24)),
+        with self.db.catalog_db() as conn:
+            scope = ""
+            keys = sorted(allowed_library_keys or [])
+            if allowed_library_keys is not None:
+                ph = ",".join("?" for _ in keys) or "NULL"
+                scope = f" AND ci.id IN (SELECT item_id FROM catalog_sources WHERE library_key IN ({ph}))"
+            rows = conn.execute(
+                "SELECT ci.id,ci.number,ci.extrafanart_json FROM item_actors ia "
+                "JOIN catalog_items ci ON ci.id=ia.item_id "
+                "WHERE ia.actor_id=? AND ci.extrafanart_json!='[]'" + scope + " ORDER BY RANDOM() LIMIT ?",
+                (actor_id, *keys, max(lim * 3, 24)),
             ).fetchall()
-        lanes: list[tuple[int, str, list[str]]] = []
-        for r in rows:
-            urls = [str(u) for u in json.loads(r["extrafanart_json"] or "[]") if u]
+        lanes = []
+        for row in rows:
+            urls = still_refs(row["extrafanart_json"])
             if urls:
                 random.shuffle(urls)
-                lanes.append((int(r["id"]), str(r["number"]), urls))
+                lanes.append((int(row["id"]), str(row["number"] or ""), urls))
+        _, roots = get_cloud_mount_scope(self.db)
         items: list[dict[str, Any]] = []
-        for round_no in range(4):
+        seen: set[str] = set()
+        checked_motion: set[int] = set()
+        # Interleave works. A rejected image does not consume one of the visible places.
+        for round_no in range(min(48, max((len(urls) for _, _, urls in lanes), default=0))):
             for iid, num, urls in lanes:
-                if len(items) >= lim:
-                    break
-                if round_no < len(urls):
-                    u = urls[round_no]
-                    dims = self.vision.probe_image_dims(u, allow_remote=False)
-                    ratio = round(dims[0] / float(dims[1]), 3) if (dims and dims[1] > 0) else 0.0
-                    items.append({"id": iid, "number": num, "url": self._pub_url(u), "ratio": ratio})
-            if len(items) >= lim:
-                break
+                if len(items) >= lim or len(seen) >= lim * 6:
+                    return {"items": items, "actor_id": actor_id}
+                if round_no >= len(urls):
+                    continue
+                raw = urls[round_no]
+                key = still_id(raw)
+                if key in seen:
+                    continue
+                seen.add(key)
+                ratio = 0.
+                revision = str(SCENE_VERSION)
+                if ctx is not None and not raw.lower().startswith(("http://", "https://")):
+                    path = local_still(ctx, raw, roots)
+                    if not path:
+                        continue
+                    dims = inspect_file(path)
+                    if not dims:
+                        continue
+                    ratio = round(dims[0] / dims[1], 3)
+                    try:
+                        revision += "-" + str(path.stat().st_mtime_ns)
+                    except OSError:
+                        continue
+                item = {"id": iid, "number": num, "ratio": ratio, "url": self._pub_url(
+                    f"/api/user/items/{iid}/still/{key}?v={revision}" if ctx else raw
+                )}
+                if iid not in checked_motion:
+                    checked_motion.add(iid)
+                    for wide in (True, False):
+                        clip = get_live_cover_path(self.assets_dir, iid, wide=wide)
+                        if clip:
+                            try:
+                                stamp = clip.stat().st_mtime_ns
+                            except OSError:
+                                continue
+                            variant = "variant=wide&" if wide else ""
+                            item["live_cover_wide" if wide else "live_cover"] = self._pub_url(
+                                f"/api/user/items/{iid}/live-cover?{variant}v={stamp}"
+                            )
+                            break
+                items.append(item)
         return {"items": items, "actor_id": actor_id}
 
     def get_actor_series(
@@ -3090,6 +3161,7 @@ class DiscoveryDomainService:
         self,
         canonical_key: str,
         *,
+        user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         with self.db.catalog_db() as cconn:
@@ -3143,6 +3215,9 @@ class DiscoveryDomainService:
                 if str(t).strip()
             ]
             directors = [director_b] if director_b else []
+        from server.domains.personal_tags import item_labels
+        with self.db.user_db() as conn:
+            personal = item_labels(conn, user_id, canonical_key)
         return {
             "id": iid,
             "canonical_key": canonical_key,
@@ -3153,7 +3228,7 @@ class DiscoveryDomainService:
             "publisher": pub_b,
             "director": director_b,
             "tags": tags,
-            "user_tags": [],
+            "user_tags": personal,
             "directors": directors,
         }
 

@@ -45,6 +45,7 @@ import {
 } from '@/components/ui/GlassKit';
 import { CategoryCoverCard } from '@/components/media/CategoryCoverCard';
 import { PosterCard } from '@/components/media/PosterCard';
+import { SceneArt, collectPlotTagArt } from '@/components/media/SceneArt';
 import { formatDisplayTitle, MarkBadges } from '@/components/media/MarkBadges';
 import { ArrivalsEntry } from '@/components/Arrivals';
 import { useTonight } from '@/components/Tonight';
@@ -80,8 +81,13 @@ export const HomePage: React.FC = () => {
   };
   const [libCoverMenuId, setLibCoverMenuId] = useState<number | null>(null);
   const [libCoverBusy, setLibCoverBusy] = useState<number | null>(null);
-  const [heroRatios, setHeroRatios] = useState<Record<string, number>>({});
   const [heroLiveUrls, setHeroLiveUrls] = useState<Record<number, string>>({});
+  const [heroWideAttempted, setHeroWideAttempted] = useState<Record<number, boolean>>({});
+  const [heroLiveLoaded, setHeroLiveLoaded] = useState<Record<string, boolean>>({});
+  const [heroLiveFailed, setHeroLiveFailed] = useState<Record<string, boolean>>({});
+  const [heroLiveRatios, setHeroLiveRatios] = useState<Record<string, number>>({});
+  const [heroMediaFailed, setHeroMediaFailed] = useState<Record<string, boolean>>({});
+  const heroLiveImgRef = useRef<HTMLImageElement | null>(null);
   const [heroLiveEnabled, setHeroLiveEnabledState] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('avera_hero_live_motion');
@@ -100,6 +106,21 @@ export const HomePage: React.FC = () => {
       // ignore
     }
   };
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = (e: MediaQueryListEvent) => {
+      try {
+        const saved = localStorage.getItem('avera_hero_live_motion');
+        if (saved === '0' || saved === '1') return;
+      } catch {
+        // ignore
+      }
+      setHeroLiveEnabledState(!e.matches);
+    };
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
   const coverFileRef = useRef<HTMLInputElement | null>(null);
   const uploadTargetKeyRef = useRef<string>('');
   const [catalogMode, setCatalogModeState] = useState<'modern' | 'classic'>(() => {
@@ -160,7 +181,6 @@ export const HomePage: React.FC = () => {
     [rawHeroes, skipHeroIdSet, tonight.skipHeroTag],
   );
   const activeHero = heroes.length > 0 ? heroes[heroIdx % heroes.length] : undefined;
-  const heroAllSkipped = rawHeroes.length > 0 && heroes.length === 0;
   const activeHeroInTonight = activeHero ? tonight.has(activeHero.id) : false;
   const heroAvailableTags = React.useMemo(() => {
     const out: string[] = [];
@@ -188,39 +208,91 @@ export const HomePage: React.FC = () => {
     return out.slice(0, 6);
   }, [activeHero, rawHeroes, tonight.skipHeroTag]);
 
-  const artwork = transport.resolveMediaUrl(activeHero?.fanart || activeHero?.poster);
-  const heroServerLive = activeHero?.live_cover_wide || activeHero?.live_cover || '';
+  const rawPosterUrl = activeHero?.poster ? transport.resolveMediaUrl(activeHero.poster) : '';
+  const rawFanartUrl = activeHero?.fanart ? transport.resolveMediaUrl(activeHero.fanart) : '';
+  const heroPosterSrc =
+    rawPosterUrl && !heroMediaFailed[rawPosterUrl]
+      ? rawPosterUrl
+      : rawFanartUrl && !heroMediaFailed[rawFanartUrl]
+        ? rawFanartUrl
+        : '';
+  const heroBackdropSrc =
+    rawFanartUrl && !heroMediaFailed[rawFanartUrl]
+      ? rawFanartUrl
+      : rawPosterUrl && !heroMediaFailed[rawPosterUrl]
+        ? rawPosterUrl
+        : '';
+  const heroBackdropIsFanart = Boolean(heroBackdropSrc && heroBackdropSrc === rawFanartUrl);
+
+  const heroServerWide = activeHero?.live_cover_wide ? transport.resolveMediaUrl(activeHero.live_cover_wide) : '';
+  const heroServerLegacyLive = activeHero?.live_cover ? transport.resolveMediaUrl(activeHero.live_cover) : '';
+  const heroFetchedWide = activeHero ? heroLiveUrls[activeHero.id] || '' : '';
+  const heroWideDone = activeHero ? Boolean(heroWideAttempted[activeHero.id]) : false;
   const heroLiveSrc = activeHero
-    ? heroLiveUrls[activeHero.id] || (heroServerLive ? transport.resolveMediaUrl(heroServerLive) : '')
+    ? heroServerWide || heroFetchedWide || ((transport.isDemoMode() || heroWideDone) ? heroServerLegacyLive : '')
     : '';
-  const showHeroLive = Boolean(heroLiveEnabled && heroLiveSrc);
-  const artworkRatio = artwork ? heroRatios[artwork] : undefined;
-  const heroIsPortrait = !showHeroLive && typeof artworkRatio === 'number' && artworkRatio < 1.25;
+  const heroLiveSrcFailed = Boolean(heroLiveSrc && heroLiveFailed[heroLiveSrc]);
+  const showHeroLive = Boolean(heroLiveEnabled && heroLiveSrc && !heroLiveSrcFailed);
+  const heroLiveReady = Boolean(showHeroLive && heroLiveLoaded[heroLiveSrc]);
+  const heroLiveRatio = heroLiveSrc ? heroLiveRatios[heroLiveSrc] : undefined;
+  const heroLiveNeedsContain = typeof heroLiveRatio === 'number' && heroLiveRatio < 1.45;
+  const showHeroLiveToggle = Boolean(
+    activeHero && (Boolean(heroLiveSrc) || !transport.isDemoMode()),
+  );
+
+  const markHeroMediaFailed = (url: string) => {
+    if (!url) return;
+    setHeroMediaFailed((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  };
+
+  const handleHeroLiveLoad = (src: string, el: HTMLImageElement) => {
+    if (!src || !el.naturalWidth || !el.naturalHeight) return;
+    const ratio = el.naturalWidth / el.naturalHeight;
+    setHeroLiveRatios((prev) => (prev[src] === ratio ? prev : { ...prev, [src]: ratio }));
+    setHeroLiveLoaded((prev) => (prev[src] ? prev : { ...prev, [src]: true }));
+  };
 
   useEffect(() => {
-    if (!heroLiveEnabled || !activeHero?.id || heroLiveSrc || transport.isDemoMode()) return;
+    if (!showHeroLive || !heroLiveSrc) return;
+    const el = heroLiveImgRef.current;
+    if (el && el.complete && el.naturalWidth > 0 && el.naturalHeight > 0) {
+      handleHeroLiveLoad(heroLiveSrc, el);
+    }
+  }, [showHeroLive, heroLiveSrc]);
+
+  useEffect(() => {
+    if (
+      !heroLiveEnabled ||
+      !activeHero?.id ||
+      heroServerWide ||
+      heroFetchedWide ||
+      heroWideDone ||
+      transport.isDemoMode()
+    ) {
+      return;
+    }
+    const targetId = activeHero.id;
     let cancelled = false;
     const tid = window.setTimeout(async () => {
       try {
-        const res = await ensureItemLiveCover(activeHero.id, 'wide');
-        if (!cancelled && res.ok && res.url) {
-          setHeroLiveUrls((prev) => ({ ...prev, [activeHero.id]: transport.resolveMediaUrl(res.url!) }));
+        const res = await ensureItemLiveCover(targetId, 'wide');
+        if (!cancelled) {
+          if (res.ok && res.url) {
+            setHeroLiveUrls((prev) => ({ ...prev, [targetId]: transport.resolveMediaUrl(res.url!) }));
+          }
+          setHeroWideAttempted((prev) => (prev[targetId] ? prev : { ...prev, [targetId]: true }));
         }
       } catch {
-        // ignore cloud/unavailable hero
+        if (!cancelled) {
+          setHeroWideAttempted((prev) => (prev[targetId] ? prev : { ...prev, [targetId]: true }));
+        }
       }
     }, 600);
     return () => {
       cancelled = true;
       window.clearTimeout(tid);
     };
-  }, [activeHero?.id, heroLiveEnabled, heroLiveSrc]);
-  const handleHeroImgLoad = (e: React.SyntheticEvent<HTMLImageElement>) => {
-    const { naturalWidth, naturalHeight } = e.currentTarget;
-    if (!artwork || !naturalWidth || !naturalHeight) return;
-    const ratio = naturalWidth / naturalHeight;
-    setHeroRatios((prev) => (prev[artwork] === ratio ? prev : { ...prev, [artwork]: ratio }));
-  };
+  }, [activeHero?.id, heroLiveEnabled, heroServerWide, heroFetchedWide, heroWideDone]);
   const heroRuntimeMin = activeHero?.runtime ? Math.round(activeHero.runtime / 60) : activeHero?.duration ? Math.round(activeHero.duration / 60) : 0;
   const heroYear = (activeHero?.release_date || activeHero?.release)?.slice(0, 4) || '';
   const heroScore = Number(activeHero?.score || 0);
@@ -272,13 +344,6 @@ export const HomePage: React.FC = () => {
     }
   };
   const heroPoolActive = Boolean(heroPool.pstate || heroPool.pyear_from || heroPool.ptag || heroPool.pmin_score);
-  const integrateContinueInHero = Boolean(
-    activeHero &&
-    home?.continue &&
-    home.continue.length > 0 &&
-    orderedModules.includes('hero') &&
-    orderedModules.includes('continue'),
-  );
   const emptySetup = home && (home.is_empty_setup || (
     !home.libraries?.length && !home.content_categories?.length && !rawHeroes.length && !home.latest?.length
     && !home.continue?.length && !home.recommend?.length && !home.rows?.some(row => row.items.length)
@@ -287,16 +352,29 @@ export const HomePage: React.FC = () => {
 
   useEffect(() => {
     if (poolOpen || heroes.length <= 1) return;
-    const id = window.setInterval(() => {
+    // Let the loaded wide preview finish one cycle. A late network response must not
+    // shorten it; reaching the next poster must not wait on the next animation.
+    const id = window.setTimeout(() => {
       setHeroIdx((i) => (i + 1) % heroes.length);
     }, 8500);
-    return () => window.clearInterval(id);
-  }, [heroes.length, poolOpen]);
+    return () => window.clearTimeout(id);
+  }, [heroes.length, poolOpen, heroIdx, activeHero?.id, heroLiveReady]);
+
+  const nextPoster = heroes.length > 1 ? heroes[(heroIdx + 1) % heroes.length]?.poster : '';
+  useEffect(() => {
+    if (!hasRenderedHero || !nextPoster || poolOpen || document.hidden) return;
+    const image = new Image();
+    image.fetchPriority = 'low';
+    image.src = transport.resolveMediaUrl(nextPoster);
+    return () => { image.removeAttribute('src'); };
+  }, [hasRenderedHero, nextPoster, poolOpen]);
 
   const handleRefreshHero = async () => {
     try {
       const fresh = await fetchHome(true, heroPool);
       qc.setQueryData(['home', heroPool], fresh);
+      setHeroLiveFailed({});
+      setHeroWideAttempted({});
       setHeroIdx(0);
     } catch {
       pushToast('暂时无法更换推荐，请稍后再试', 'danger');
@@ -327,99 +405,48 @@ export const HomePage: React.FC = () => {
 
   const sections: Record<string, React.ReactNode> = {
     hero: rawHeroes.length > 0 ? (
-      <section
-        className={[
-          'group/hero -mx-4 md:-mx-7 -mt-2 relative overflow-hidden bg-[#0B0B0F] flex flex-col justify-between',
-          heroAllSkipped
-            ? 'min-h-[300px] md:min-h-[340px]'
-            : integrateContinueInHero
-              ? 'min-h-[580px] md:min-h-[640px] lg:min-h-[72vh] max-h-[860px]'
-              : 'min-h-[460px] md:min-h-[540px] lg:min-h-[64vh] max-h-[760px]',
-        ].join(' ')}
-      >
-        {/* 全幅沉浸电影级视觉舞台（横图满屏呼吸 + 上部 18% 焦点绝不砍头；竖图柔光全屏底幕 + 右侧画廊大海报） */}
-        {activeHero ? (
-          <>
-            {heroIsPortrait ? (
-              <>
-                <img
-                  src={artwork}
-                  alt=""
-                  aria-hidden="true"
-                  className="absolute inset-0 w-full h-full object-cover object-[50%_20%] opacity-42 blur-2xl scale-110 pointer-events-none"
-                />
-                <div className="hidden md:flex absolute inset-y-0 right-0 w-[44%] items-center justify-end pt-14 pb-24 pr-10 lg:pr-16 pointer-events-none z-10">
-                  <img
-                    key={`${activeHero.id}-port`}
-                    src={artwork}
-                    alt={activeHero.title || activeHero.number || ''}
-                    onLoad={handleHeroImgLoad}
-                    onClick={() => navigate(`/item/${activeHero.id}`)}
-                    className="pointer-events-auto cursor-pointer h-[84%] max-h-[440px] w-auto max-w-full object-contain rounded-2xl shadow-[0_32px_90px_rgba(0,0,0,0.88)] ring-1 ring-white/25 group-hover/hero:scale-[1.02] transition-transform duration-700"
-                  />
-                </div>
-              </>
-            ) : (
-              <div className="hidden md:block absolute inset-0 overflow-hidden pointer-events-none">
-                <img
-                  key={`${activeHero.id}-${showHeroLive ? 'live' : 'land'}`}
-                  src={showHeroLive ? heroLiveSrc : artwork}
-                  alt={activeHero.title || activeHero.number || ''}
-                  onLoad={showHeroLive ? undefined : handleHeroImgLoad}
-                  onClick={() => navigate(`/item/${activeHero.id}`)}
-                  className="pointer-events-auto cursor-pointer w-full h-full object-cover object-[50%_18%] group-hover/hero:scale-[1.03] transition-transform duration-1000"
-                />
-              </div>
-            )}
-
-            {/* 动态主色环境光与多段影院暗角遮罩（左侧与底部丝滑融入暗夜画布） */}
-            <div
-              className="absolute inset-0 opacity-45 pointer-events-none"
-              style={{
-                background: `radial-gradient(ellipse at 18% 60%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 60%)`,
-              }}
-            />
-            <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#0B0B0F] via-[#0B0B0F]/78 via-36% to-[#0B0B0F]/10" />
-            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/45 via-32% to-black/25" />
-
-            {/* 移动端全幅顶图 */}
-            <div className="md:hidden relative z-10 w-full px-4 pt-14">
-              <img
-                key={`${activeHero.id}-mob`}
-                src={artwork}
-                alt={activeHero.title || activeHero.number || ''}
-                onLoad={handleHeroImgLoad}
-                onClick={() => navigate(`/item/${activeHero.id}`)}
-                className={
-                  heroIsPortrait
-                    ? 'cursor-pointer h-[270px] mx-auto w-auto max-w-full object-contain rounded-2xl shadow-2xl ring-1 ring-white/20'
-                    : 'cursor-pointer w-full aspect-[16/10] object-cover object-[50%_18%] rounded-2xl shadow-2xl ring-1 ring-white/15'
-                }
-              />
-            </div>
-          </>
-        ) : (
+      <section className="relative rounded-2xl md:rounded-3xl glass-card edge-light-subtle border border-[var(--stroke)] !overflow-visible">
+        {/* 暗夜影院低饱和氛围层（仅作用于舞台底布，绝不覆盖右侧 16:9 清晰画幅） */}
+        <div className="pointer-events-none absolute inset-0 rounded-[inherit] overflow-hidden">
           <div
-            className="absolute inset-0 opacity-35 pointer-events-none"
+            className="absolute inset-0 opacity-20 transition-opacity duration-500 motion-reduce:transition-none"
             style={{
-              background: 'radial-gradient(ellipse at 25% 50%, var(--accent), transparent 65%)',
+              background: `radial-gradient(ellipse at 16% 32%, ${activeHero?.palette?.dominant || 'var(--accent)'}, transparent 58%)`,
             }}
           />
-        )}
+          <div
+            className="absolute inset-0 opacity-10 transition-opacity duration-500 motion-reduce:transition-none"
+            style={{
+              background: `radial-gradient(ellipse at 86% 85%, ${activeHero?.palette?.secondary || 'var(--accent-2)'}, transparent 52%)`,
+            }}
+          />
+          <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-white/15 to-transparent" />
+        </div>
 
         {/* 左上角个人动态轻入口（不挤既有按钮，不展示标题与私密图片） */}
         <ArrivalsEntry variant="hero" />
 
-        {/* 右上角极轻浮层控制条（动态/静态 · 挑片范围 · 换一批） */}
-        <div className="absolute top-4 right-4 md:right-7 z-20 flex items-center gap-2">
-          {activeHero && heroLiveSrc ? (
+        {/* 顶部轻量化控制栏（独立留白带，不遮挡海报与 16:9 动态预览） */}
+        <div className="relative z-20 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 px-3 sm:px-5 lg:px-6 pt-3 pb-2.5 pl-24 sm:pl-36 min-h-[52px]">
+          {showHeroLiveToggle ? (
             <GlassCapsule
               size="sm"
               active={heroLiveEnabled}
               onClick={() => setHeroLiveEnabled(!heroLiveEnabled)}
-              title={heroLiveEnabled ? '切换为静态横幅' : '开启横幅动态画幅'}
-              className="!bg-black/45 backdrop-blur-md"
+              title={heroLiveEnabled ? '切换为静态画幅' : '开启动态画幅'}
+              className="!bg-black/35 backdrop-blur-md"
             >
+              <span
+                aria-hidden="true"
+                className={[
+                  'w-1.5 h-1.5 rounded-full transition-colors',
+                  heroLiveReady
+                    ? 'bg-[var(--accent-2)]'
+                    : showHeroLive
+                      ? 'bg-[var(--ink)] animate-pulse motion-reduce:animate-none'
+                      : 'bg-[var(--text-faint)]',
+                ].join(' ')}
+              />
               {heroLiveEnabled ? '动态' : '静态'}
             </GlassCapsule>
           ) : null}
@@ -429,14 +456,14 @@ export const HomePage: React.FC = () => {
               active={poolOpen || heroPoolActive || tonight.hasHeroSkips}
               onClick={() => setPoolOpen((v) => !v)}
               title="自定义顶部随手翻到挑片范围"
-              className="!bg-black/45 backdrop-blur-md"
+              className="!bg-black/35 backdrop-blur-md"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" /> 挑片范围
             </GlassCapsule>
             {poolOpen ? (
-              <div className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-2rem)] rounded-2xl bg-[#141219]/95 backdrop-blur-xl border border-[var(--stroke-hi)] p-3.5 shadow-2xl space-y-3 text-xs z-30">
+              <div className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-2rem)] rounded-2xl glass-bar edge-light bg-black/85 backdrop-blur-2xl border border-[var(--stroke-hi)] p-3.5 shadow-2xl space-y-3 text-xs z-30">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold text-white">横幅自由挑片范围</span>
+                  <span className="font-semibold text-[var(--text-primary)]">横幅自由挑片范围</span>
                   {heroPoolActive ? (
                     <button
                       type="button"
@@ -472,13 +499,13 @@ export const HomePage: React.FC = () => {
                     placeholder="起始年份"
                     value={heroPool.pyear_from || ''}
                     onChange={(e) => setHeroPool({ ...heroPool, pyear_from: Number(e.target.value) || undefined })}
-                    className="w-28 px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                    className="w-28 px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-[var(--text-primary)] placeholder:text-[var(--text-faint)]"
                   />
                   <input
                     placeholder="指定标签…"
                     value={heroPool.ptag || ''}
                     onChange={(e) => setHeroPool({ ...heroPool, ptag: e.target.value })}
-                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-[var(--text-primary)] placeholder:text-[var(--text-faint)]"
                   />
                 </div>
                 <div className="flex justify-end">
@@ -495,7 +522,7 @@ export const HomePage: React.FC = () => {
                         'w-full px-2.5 py-1.5 rounded-xl border flex items-center justify-between gap-2 transition-colors cursor-pointer',
                         activeHeroInTonight
                           ? 'bg-[rgba(var(--accent-rgb),0.20)] border-[rgba(var(--ink-rgb),0.5)] text-[var(--ink)]'
-                          : 'bg-white/[0.06] hover:bg-white/[0.12] border-[var(--stroke)] text-white',
+                          : 'bg-white/[0.06] hover:bg-white/[0.12] border-[var(--stroke)] text-[var(--text-primary)]',
                       ].join(' ')}
                     >
                       <span className="inline-flex items-center gap-1.5 font-medium truncate">
@@ -523,7 +550,7 @@ export const HomePage: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => tonight.clearHeroSkips()}
-                            className="text-[var(--text-dim)] hover:text-white cursor-pointer"
+                            className="text-[var(--text-dim)] hover:text-[var(--text-primary)] cursor-pointer"
                           >
                             全部恢复
                           </button>
@@ -571,183 +598,332 @@ export const HomePage: React.FC = () => {
             edgeLight
             onClick={() => void handleRefreshHero()}
             title="刷新随机推荐池"
-            className="!bg-black/45 backdrop-blur-md"
+            className="!bg-black/35 backdrop-blur-md"
           >
-            <Wand2 className={`w-3.5 h-3.5 text-[var(--ink)] ${isFetching ? 'animate-spin' : ''}`} />
+            <Wand2 className={`w-3.5 h-3.5 text-[var(--ink)] ${isFetching ? 'animate-spin motion-reduce:animate-none' : ''}`} />
             换一批
           </GlassCapsule>
         </div>
 
-        {/* 主视觉信息区（左锚排版，突出 AVera 番号/主演/评分/剧情特色；全部临时跳过时保留横幅与恢复入口） */}
+        {/* 电影级分屏舞台：宽屏左列竖海报+独立信息 / 右列 16:9 清晰无遮挡动图；窄屏预览在上，下方左海报右信息 */}
         {activeHero ? (
-          <div
-            className={[
-              'relative z-10 max-w-2xl px-5 md:px-10 lg:px-12 space-y-4',
-              integrateContinueInHero ? 'pt-8 md:pt-20 pb-6' : 'pt-8 md:pt-24 pb-10',
-            ].join(' ')}
-          >
-            {/* 眉标行：番号 + 统一服务端标志 + 个性化眼缘胶囊 */}
-            <div className="flex flex-wrap items-center gap-2">
-              {activeHero.number ? (
-                <span className="px-3 py-0.5 rounded-full text-xs font-extrabold tracking-widest bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] tabular-nums backdrop-blur-md">
-                  {activeHero.number}
-                </span>
-              ) : null}
-              <MarkBadges
-                marks={activeHero.marks}
-                hasChapters={Boolean(activeHero.has_chapters)}
-                isOffline={activeHero.is_online === false}
-                size="sm"
-              />
-              {heroReason ? (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] bg-amber-500/18 text-[var(--gold)] border border-amber-400/30 backdrop-blur-md">
-                  <Sparkles className="w-3 h-3" /> {heroReason}
-                </span>
-              ) : null}
-            </div>
-
-            {/* 电影级大标题 */}
-            <h1 className="text-2xl sm:text-3xl lg:text-4xl xl:text-[42px] font-extrabold tracking-tight text-white leading-[1.15] line-clamp-2 pill-shadow-text">
-              {formatDisplayTitle(activeHero, ['title'], true)}
-            </h1>
-
-            {/* 元数据信息带：评分 + 年份 + 片长 + 片商 + 可直达主演头像芯片 */}
-            <div className="flex flex-wrap items-center gap-2.5 text-xs text-white/85">
-              {heroScore > 0 ? (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-400/20 text-[var(--gold)] font-bold tabular-nums border border-amber-300/30">
-                  <Star className="w-3 h-3 fill-current" /> {heroScore.toFixed(1)}
-                </span>
-              ) : null}
-              {heroYear ? <span className="tabular-nums font-medium">{heroYear}</span> : null}
-              {heroRuntimeMin > 0 ? (
-                <>
-                  <span className="text-white/35">·</span>
-                  <span className="tabular-nums">{heroRuntimeMin} 分钟</span>
-                </>
-              ) : null}
-              {activeHero.studio ? (
-                <>
-                  <span className="text-white/35">·</span>
-                  <span className="px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/10 text-white/90">
-                    {activeHero.studio}
-                  </span>
-                </>
-              ) : null}
-              {heroCastChips.length > 0 ? (
-                <div className="flex flex-wrap items-center gap-1.5 pl-0.5">
-                  {heroCastChips.map((ac) => (
-                    <button
-                      key={`${ac.id || 0}-${ac.name}`}
-                      type="button"
-                      onClick={() =>
-                        ac.id
-                          ? navigate(`/actors/${ac.id}`)
-                          : navigate(`/actors?q=${encodeURIComponent(ac.name)}`)
-                      }
-                      className="inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full bg-white/[0.10] hover:bg-white/[0.20] border border-white/15 text-white transition-colors cursor-pointer backdrop-blur-md"
-                    >
-                      {ac.avatar ? (
-                        <img
-                          src={transport.resolveMediaUrl(ac.avatar)}
-                          alt={ac.name}
-                          className="w-5 h-5 rounded-full object-cover object-top"
-                        />
-                      ) : (
-                        <span className="w-5 h-5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-bold flex items-center justify-center">
-                          {ac.name.slice(0, 1)}
-                        </span>
-                      )}
-                      <span className="text-xs font-medium">{ac.name}</span>
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-
-            {/* 2 行剧情引子 */}
-            {activeHero.plot ? (
-              <p className="text-xs md:text-sm text-white/75 line-clamp-2 leading-relaxed max-w-xl">
-                {activeHero.plot}
-              </p>
-            ) : null}
-
-            {/* 行动按钮行 + 轮播切换点 */}
-            <div className="flex flex-wrap items-center gap-2.5 pt-1">
-              <PrimaryCta
-                size="lg"
-                onClick={() => openResumeItem(activeHero, true)}
-              >
-                <Play className="w-4 h-4 fill-current" /> {(activeHero.position || 0) > 10 ? '继续播放' : '立即播放'}
-              </PrimaryCta>
-              <GlassCapsule
-                size="lg"
-                edgeLight
+          <div className="relative z-10 px-3 sm:px-5 lg:px-6 pb-4 lg:pb-5 grid grid-cols-1 lg:grid-cols-[minmax(320px,39%)_minmax(0,1fr)] xl:grid-cols-[minmax(380px,40%)_minmax(0,1fr)] gap-4 lg:gap-5 items-stretch">
+            {/* 右侧（窄屏顶部）16:9 纯净动态画幅：静态 fanart 常驻，动图就绪平滑淡入，零暗角与文字遮挡 */}
+            <div className="order-1 lg:order-2 min-w-0 flex flex-col justify-center">
+              <button
+                type="button"
                 onClick={() => navigate(`/item/${activeHero.id}`)}
-                className="!bg-black/40 backdrop-blur-md"
+                aria-label={`查看 ${activeHero.title || activeHero.number || '推荐影片'} 详情`}
+                className="group/stage relative block w-full aspect-video rounded-xl md:rounded-2xl overflow-hidden bg-[var(--card)] border border-[var(--stroke-hi)] shadow-[0_20px_52px_rgba(0,0,0,0.45)] cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
               >
-                <Info className="w-4 h-4" /> 查看详情
-              </GlassCapsule>
-              <GlassCapsule
-                size="lg"
-                active={heroWatchLater}
-                onClick={() => void handleToggleHeroWatchLater()}
-                className="!bg-black/40 backdrop-blur-md"
-              >
-                <Bookmark className={`w-4 h-4 ${heroWatchLater ? 'fill-current text-[var(--ink)]' : ''}`} />
-                {heroWatchLater ? '已在稍后再看' : '稍后再看'}
-              </GlassCapsule>
-              {activeHero.has_story || (expCap.story && activeHero.has_chapters) ? (
-                <GlassCapsule
-                  size="lg"
-                  onClick={() => navigate(`/story/${activeHero.id}`)}
-                  className="!bg-black/40 backdrop-blur-md"
-                >
-                  <BookOpen className="w-4 h-4 text-[var(--ink)]" /> 视觉小说
-                </GlassCapsule>
-              ) : null}
-            </div>
+                {/* 常驻静态画幅 / 明确无图兜底 */}
+                {heroBackdropSrc ? (
+                  heroBackdropIsFanart ? (
+                    <img
+                      key={`${activeHero.id}-backdrop`}
+                      src={heroBackdropSrc}
+                      alt={activeHero.title || activeHero.number || ''}
+                      onError={() => markHeroMediaFailed(heroBackdropSrc)}
+                      className="w-full h-full object-cover object-[50%_20%] group-hover/stage:scale-[1.015] motion-reduce:transform-none transition-transform duration-700"
+                    />
+                  ) : (
+                    <>
+                      <img
+                        src={heroBackdropSrc}
+                        alt=""
+                        aria-hidden="true"
+                        onError={() => markHeroMediaFailed(heroBackdropSrc)}
+                        className="absolute inset-0 w-full h-full object-cover object-[50%_20%] opacity-35 blur-2xl scale-110 pointer-events-none"
+                      />
+                      <img
+                        key={`${activeHero.id}-backdrop-port`}
+                        src={heroBackdropSrc}
+                        alt={activeHero.title || activeHero.number || ''}
+                        onError={() => markHeroMediaFailed(heroBackdropSrc)}
+                        className="relative z-[1] w-full h-full object-contain group-hover/stage:scale-[1.015] motion-reduce:transform-none transition-transform duration-700"
+                      />
+                    </>
+                  )
+                ) : (
+                  <div
+                    className="w-full h-full flex flex-col items-center justify-center gap-2 px-4 text-center"
+                    style={{
+                      background: `radial-gradient(ellipse at 50% 45%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 75%)`,
+                    }}
+                  >
+                    <ImageIcon className="w-8 h-8 text-[var(--text-faint)]" />
+                    <span className="text-xs font-semibold tracking-wider text-[var(--text-dim)] tabular-nums truncate max-w-full">
+                      {activeHero.number || formatDisplayTitle(activeHero, ['title'], true)}
+                    </span>
+                  </div>
+                )}
 
-            {heroes.length > 1 || tonight.hasHeroSkips ? (
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                {heroes.length > 1 ? (
-                  <div className="flex items-center gap-1.5">
-                    {heroes.slice(0, 6).map((h, i) => (
-                      <button
-                        key={h.id}
-                        type="button"
-                        aria-label={`切换到 ${h.number}`}
-                        onClick={() => setHeroIdx(i)}
+                {/* 真动图淡入层（加载前透明不闪烁，失败立即卸载回退静态，兼顾旧非宽屏缓存等比展示） */}
+                {showHeroLive ? (
+                  <>
+                    {heroLiveNeedsContain && heroBackdropSrc ? (
+                      <div
+                        aria-hidden="true"
                         className={[
-                          'h-1.5 rounded-full transition-all cursor-pointer',
-                          i === heroIdx % heroes.length
-                            ? 'w-8 bg-[var(--accent-2)]'
-                            : 'w-2 bg-white/35 hover:bg-white/65',
+                          'pointer-events-none absolute inset-0 z-[2] bg-black/45 backdrop-blur-md transition-opacity duration-500 motion-reduce:transition-none',
+                          heroLiveReady ? 'opacity-100' : 'opacity-0',
                         ].join(' ')}
                       />
-                    ))}
+                    ) : null}
+                    <img
+                      ref={heroLiveImgRef}
+                      key={`${activeHero.id}-live-${heroLiveSrc}`}
+                      src={heroLiveSrc}
+                      alt={activeHero.title || activeHero.number || ''}
+                      onLoad={(e) => handleHeroLiveLoad(heroLiveSrc, e.currentTarget)}
+                      onError={() =>
+                        setHeroLiveFailed((prev) =>
+                          prev[heroLiveSrc] ? prev : { ...prev, [heroLiveSrc]: true },
+                        )
+                      }
+                      className={[
+                        'absolute inset-0 z-[3] w-full h-full transition-opacity duration-500 ease-out motion-reduce:transition-none',
+                        heroLiveNeedsContain ? 'object-contain' : 'object-cover object-center',
+                        heroLiveReady ? 'opacity-100' : 'opacity-0 pointer-events-none',
+                      ].join(' ')}
+                    />
+                  </>
+                ) : null}
+
+                {/* 仅保留极细内边框高光，零暗色遮罩与大段文字干扰 */}
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 z-[4] rounded-[inherit] ring-1 ring-inset ring-white/10"
+                />
+              </button>
+            </div>
+
+            {/* 左侧（窄屏下方）真正竖海报（常驻不消失）+ 独立信息与操作栈 */}
+            <div className="order-2 lg:order-1 min-w-0 flex flex-col justify-between gap-3.5">
+              <div className="space-y-3 min-w-0">
+                {/* 竖海报 + 核心身份信息并排，宽窄屏均紧凑不留空 */}
+                <div className="flex items-start gap-3 sm:gap-4 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/item/${activeHero.id}`)}
+                    aria-label={`打开 ${activeHero.title || activeHero.number || '影片'} 详情`}
+                    className="group/poster relative shrink-0 w-[84px] min-[375px]:w-[96px] sm:w-[116px] md:w-[132px] lg:w-[126px] xl:w-[152px] 2xl:w-[172px] aspect-[116/164] rounded-xl overflow-hidden bg-[var(--card)] border border-[var(--stroke-hi)] shadow-[0_14px_34px_rgba(0,0,0,0.5)] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  >
+                    {heroPosterSrc ? (
+                      <img
+                        key={`${activeHero.id}-poster-${heroPosterSrc}`}
+                        src={heroPosterSrc}
+                        alt={activeHero.title || activeHero.number || ''}
+                        onError={() => markHeroMediaFailed(heroPosterSrc)}
+                        className="w-full h-full object-cover object-[50%_18%] group-hover/poster:scale-[1.03] motion-reduce:transform-none transition-transform duration-500"
+                      />
+                    ) : (
+                      <div
+                        className="w-full h-full flex flex-col items-center justify-center gap-1.5 px-2 text-center"
+                        style={{
+                          background: `radial-gradient(circle at 50% 35%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 80%)`,
+                        }}
+                      >
+                        <ImageIcon className="w-5 h-5 text-[var(--text-faint)]" />
+                        {activeHero.number ? (
+                          <span className="text-[10px] font-bold tracking-wider text-[var(--text-dim)] tabular-nums truncate max-w-full">
+                            {activeHero.number}
+                          </span>
+                        ) : null}
+                      </div>
+                    )}
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 rounded-[inherit] ring-1 ring-inset ring-white/10"
+                    />
+                  </button>
+
+                  <div className="min-w-0 flex-1 space-y-2">
+                    {/* 眉标行：番号 + 服务端标志 + 个性化眼缘 */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {activeHero.number ? (
+                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] tabular-nums">
+                          {activeHero.number}
+                        </span>
+                      ) : null}
+                      <MarkBadges
+                        marks={activeHero.marks}
+                        hasChapters={Boolean(activeHero.has_chapters)}
+                        isOffline={activeHero.is_online === false}
+                        size="sm"
+                      />
+                      {heroReason ? (
+                        <span
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-[var(--gold)] border border-[var(--stroke-hi)] bg-white/[0.06] max-w-full"
+                          style={{
+                            backgroundColor: 'color-mix(in srgb, var(--gold) 14%, transparent)',
+                            borderColor: 'color-mix(in srgb, var(--gold) 30%, transparent)',
+                          }}
+                        >
+                          <Sparkles className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{heroReason}</span>
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {/* 电影标题 */}
+                    <h1 className="text-[15px] min-[375px]:text-base sm:text-lg md:text-xl lg:text-[19px] xl:text-[23px] font-extrabold tracking-tight text-[var(--text-primary)] leading-[1.26] line-clamp-2 sm:line-clamp-3 break-words">
+                      {formatDisplayTitle(activeHero, ['title'], true)}
+                    </h1>
+
+                    {/* 元数据信息带：评分 + 年份 + 片长 + 片商 */}
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--text-dim)]">
+                      {heroScore > 0 ? (
+                        <span
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[var(--gold)] font-bold tabular-nums border border-[var(--stroke-hi)] bg-white/[0.06]"
+                          style={{
+                            backgroundColor: 'color-mix(in srgb, var(--gold) 16%, transparent)',
+                            borderColor: 'color-mix(in srgb, var(--gold) 32%, transparent)',
+                          }}
+                        >
+                          <Star className="w-3 h-3 fill-current" /> {heroScore.toFixed(1)}
+                        </span>
+                      ) : null}
+                      {heroYear ? (
+                        <span className="tabular-nums font-medium text-[var(--text-primary)]">{heroYear}</span>
+                      ) : null}
+                      {heroRuntimeMin > 0 ? (
+                        <>
+                          {heroYear || heroScore > 0 ? <span className="text-[var(--text-faint)]">·</span> : null}
+                          <span className="tabular-nums">{heroRuntimeMin} 分钟</span>
+                        </>
+                      ) : null}
+                      {activeHero.studio ? (
+                        <>
+                          {heroYear || heroRuntimeMin > 0 || heroScore > 0 ? (
+                            <span className="text-[var(--text-faint)]">·</span>
+                          ) : null}
+                          <span className="px-2 py-0.5 rounded-md bg-white/[0.06] border border-[var(--stroke)] text-[var(--text-primary)] max-w-full truncate">
+                            {activeHero.studio}
+                          </span>
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 主演头像芯片 */}
+                {heroCastChips.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {heroCastChips.map((ac) => {
+                      const avatarUrl = ac.avatar ? transport.resolveMediaUrl(ac.avatar) : '';
+                      const showAvatar = Boolean(avatarUrl && !heroMediaFailed[avatarUrl]);
+                      return (
+                        <button
+                          key={`${ac.id || 0}-${ac.name}`}
+                          type="button"
+                          onClick={() =>
+                            ac.id
+                              ? navigate(`/actors/${ac.id}`)
+                              : navigate(`/actors?q=${encodeURIComponent(ac.name)}`)
+                          }
+                          className="inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full bg-white/[0.07] hover:bg-white/[0.15] border border-[var(--stroke)] text-[var(--text-primary)] transition-colors cursor-pointer max-w-full"
+                        >
+                          {showAvatar ? (
+                            <img
+                              src={avatarUrl}
+                              alt={ac.name}
+                              onError={() => markHeroMediaFailed(avatarUrl)}
+                              className="w-5 h-5 rounded-full object-cover object-top shrink-0"
+                            />
+                          ) : (
+                            <span className="w-5 h-5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-bold flex items-center justify-center shrink-0">
+                              {ac.name.slice(0, 1)}
+                            </span>
+                          )}
+                          <span className="text-xs font-medium truncate">{ac.name}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 ) : null}
-                {tonight.hasHeroSkips ? (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/45 border border-[var(--stroke)] text-[11px] text-[var(--text-dim)] backdrop-blur-md">
-                    <span>
-                      已暂跳过
-                      {tonight.skipHeroIds.length > 0 ? ` ${tonight.skipHeroIds.length} 部` : ''}
-                      {tonight.skipHeroTag ? ` · ${tonight.skipHeroTag}` : ''}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => tonight.undoHeroSkip()}
-                      className="text-[var(--ink)] hover:underline cursor-pointer"
-                    >
-                      撤销
-                    </button>
-                  </span>
+
+                {/* 剧情引子 */}
+                {activeHero.plot ? (
+                  <p className="text-xs sm:text-[13px] text-[var(--text-dim)] line-clamp-2 lg:line-clamp-3 leading-relaxed break-words">
+                    {activeHero.plot}
+                  </p>
                 ) : null}
               </div>
-            ) : null}
+
+              {/* 行动按钮行 + 轮播切换控制（完整展示不截断） */}
+              <div className="space-y-2.5 pt-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <PrimaryCta
+                    onClick={() => openResumeItem(activeHero, true)}
+                  >
+                    <Play className="w-4 h-4 fill-current" /> {(activeHero.position || 0) > 10 ? '继续播放' : '立即播放'}
+                  </PrimaryCta>
+                  <GlassCapsule
+                    edgeLight
+                    onClick={() => navigate(`/item/${activeHero.id}`)}
+                  >
+                    <Info className="w-4 h-4" /> 查看详情
+                  </GlassCapsule>
+                  <GlassCapsule
+                    active={heroWatchLater}
+                    onClick={() => void handleToggleHeroWatchLater()}
+                  >
+                    <Bookmark className={`w-4 h-4 ${heroWatchLater ? 'fill-current text-[var(--ink)]' : ''}`} />
+                    {heroWatchLater ? '已在稍后再看' : '稍后再看'}
+                  </GlassCapsule>
+                  {activeHero.has_story || (expCap.story && activeHero.has_chapters) ? (
+                    <GlassCapsule
+                      onClick={() => navigate(`/story/${activeHero.id}`)}
+                    >
+                      <BookOpen className="w-4 h-4 text-[var(--ink)]" /> 视觉小说
+                    </GlassCapsule>
+                  ) : null}
+                </div>
+
+                {heroes.length > 1 || tonight.hasHeroSkips ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--stroke)]">
+                    {heroes.length > 1 ? (
+                      <div className="flex items-center gap-1.5">
+                        {heroes.slice(0, 6).map((h, i) => (
+                          <button
+                            key={h.id}
+                            type="button"
+                            aria-label={`切换到 ${h.number || h.title}`}
+                            onClick={() => setHeroIdx(i)}
+                            className={[
+                              'h-1.5 rounded-full transition-all cursor-pointer',
+                              i === heroIdx % heroes.length
+                                ? 'w-7 bg-[var(--accent-2)]'
+                                : 'w-2 bg-white/30 hover:bg-white/60',
+                            ].join(' ')}
+                          />
+                        ))}
+                      </div>
+                    ) : <span />}
+                    {tonight.hasHeroSkips ? (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-[11px] text-[var(--text-dim)]">
+                        <span>
+                          已暂跳过
+                          {tonight.skipHeroIds.length > 0 ? ` ${tonight.skipHeroIds.length} 部` : ''}
+                          {tonight.skipHeroTag ? ` · ${tonight.skipHeroTag}` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => tonight.undoHeroSkip()}
+                          className="text-[var(--ink)] hover:underline cursor-pointer"
+                        >
+                          撤销
+                        </button>
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            </div>
           </div>
         ) : (
-          <div className="relative z-10 px-5 md:px-10 lg:px-12 pt-20 pb-12 flex flex-col items-start justify-center gap-3 max-w-xl">
+          <div className="relative z-10 px-4 sm:px-6 lg:px-8 pt-4 pb-8 flex flex-col items-start justify-center gap-3 max-w-xl">
             <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-xs font-semibold">
               <EyeOff className="w-3.5 h-3.5" /> 今晚先跳过
             </div>
@@ -770,106 +946,10 @@ export const HomePage: React.FC = () => {
             </div>
           </div>
         )}
-
-        {/* 影院式底幕无缝叠层：「继续观看」紧贴 Hero 下缘大气层，零断层直达续播 */}
-        {integrateContinueInHero && home?.continue ? (
-          <div className="relative z-10 px-4 md:px-10 lg:px-12 pb-6 pt-3 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/82 to-transparent space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="w-1 h-4 rounded-full bg-[var(--accent)]" />
-                <h2 className="text-sm md:text-base font-bold text-white tracking-tight">继续观看</h2>
-              </div>
-              <button
-                type="button"
-                onClick={() => navigate('/mine?tab=history')}
-                className="inline-flex items-center gap-1 text-xs text-white/75 hover:text-white cursor-pointer transition-colors"
-              >
-                全部记录 <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-              {home.continue.slice(0, 5).map((item) => {
-                const resumeMeta = item as typeof item & {
-                  resume_file_key?: string;
-                  resume_status?: 'matched' | 'unassigned' | 'unmatched';
-                  resume_label?: string;
-                };
-                const resumeUnconfirmed =
-                  !resumeMeta.resume_file_key?.trim() &&
-                  (resumeMeta.resume_status === 'unassigned' || resumeMeta.resume_status === 'unmatched');
-                const resumeHint = resumeMeta.resume_label || (resumeUnconfirmed ? '待选版本' : '');
-                const pct =
-                  item.duration && item.position
-                    ? Math.min(100, Math.round((item.position / item.duration) * 100))
-                    : 0;
-                return (
-                  <div
-                    key={item.id}
-                    className="group rounded-2xl overflow-hidden bg-black/45 backdrop-blur-md border border-white/12 hover:border-[rgba(var(--ink-rgb),0.6)] transition-all shadow-xl"
-                  >
-                    <button
-                      type="button"
-                      aria-label={`续播 ${item.title || item.number}`}
-                      onClick={() => openResumeItem(resumeMeta)}
-                      className="block w-full relative aspect-video bg-black/60 overflow-hidden cursor-pointer"
-                    >
-                      <img
-                        src={transport.resolveMediaUrl(item.fanart || item.poster)}
-                        alt={item.title}
-                        loading="lazy"
-                        className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
-                      />
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-transparent" />
-                      <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                        <span className="w-10 h-10 rounded-full cta-gem flex items-center justify-center shadow-lg">
-                          <Play className="w-4 h-4 fill-current" />
-                        </span>
-                      </div>
-                      <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-md bg-[var(--accent)]/90 text-[var(--on-accent)] text-[10px] font-bold tabular-nums shadow">
-                        {formatTime(item.position || 0)}
-                      </span>
-                      <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/15">
-                        <div
-                          className="h-full"
-                          style={{
-                            width: `${pct}%`,
-                            background: 'linear-gradient(90deg, var(--accent), var(--accent-2))',
-                          }}
-                        />
-                      </div>
-                    </button>
-                    <div className="px-2.5 py-2 flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => navigate(`/item/${item.id}`)}
-                        title={item.title || item.number}
-                        className="min-w-0 flex-1 text-left cursor-pointer"
-                      >
-                        <div className="text-xs font-medium text-white group-hover:text-[var(--ink)] truncate transition-colors">
-                          {formatDisplayTitle(item, ['title'], true)}
-                        </div>
-                        <div className="text-[10px] text-white/55 truncate tabular-nums">
-                          {item.number}{resumeHint ? ` · ${resumeHint}` : ''}
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => navigate(`/item/${item.id}`)}
-                        className="px-2 py-0.5 rounded-full bg-white/[0.08] hover:bg-white/[0.18] text-[10px] text-white/85 shrink-0 cursor-pointer transition-colors"
-                      >
-                        详情
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        ) : null}
       </section>
     ) : null,
 
-    continue: !integrateContinueInHero && home?.continue && home.continue.length > 0 ? (
+    continue: home?.continue && home.continue.length > 0 ? (
       <section>
         <SectionHeader
           title="继续观看"
@@ -1156,12 +1236,12 @@ export const HomePage: React.FC = () => {
     ) : null,
 
     recommend: (
-      <section>
+      <section className="max-sm:[&>div:first-child]:flex-wrap max-sm:[&>div:first-child>div]:max-w-full">
         <SectionHeader
           title="每日推荐"
           badge={home?.home_date || '今日'}
           action={
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 max-sm:max-w-full">
               {(home?.recommend ?? []).length > 0 ? (
                 <GlassCapsule size="sm" onClick={() => setReasonsOpen(true)}>
                   <Sparkles className="w-3.5 h-3.5 text-[var(--gold)]" /> 今日推荐理由
@@ -1200,29 +1280,53 @@ export const HomePage: React.FC = () => {
               />
             ))}
           </div>
+        ) : plotTags.length === 0 ? (
+          <EmptyGlassState
+            icon={<Sparkles className="w-6 h-6" />}
+            title={expCapLoaded && !expCap.plot_split ? '尚未配置 AI 剧情拆解' : '还没有生成剧情桥段'}
+            desc={
+              expCapLoaded && !expCap.plot_split
+                ? canConfigureAi
+                  ? '在管理后台配置 AI 模型后，可拆解影片剧情桥段与台词金句'
+                  : '请联系管理员配置 AI 模型后开启剧情桥段功能'
+                : '在影片详情页点击「立即 AI 拆解章节」，系统会自动沉淀剧情桥段与台词金句'
+            }
+            action={
+              expCapLoaded && !expCap.plot_split ? (
+                canConfigureAi ? (
+                  <PrimaryCta size="sm" onClick={() => navigate('/admin?tab=ai')}>
+                    配置 AI 模型
+                  </PrimaryCta>
+                ) : undefined
+              ) : (
+                <GlassCapsule size="sm" onClick={() => navigate('/discover?tab=analyzed')}>
+                  查看已拆解影片
+                </GlassCapsule>
+              )
+            }
+          />
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {plotTags.slice(0, 8).map((tag) => (
               <div
                 key={tag.id}
                 onClick={() => navigate(`/discover?tab=plot&tag=${tag.id}`)}
-                className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.5)] cursor-pointer"
+                className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.5)] cursor-pointer bg-[var(--card)]"
               >
-                {tag.cover || tag.covers?.[0] ? (
-                  <img
-                    src={transport.resolveMediaUrl(tag.cover || tag.covers?.[0])}
-                    alt={tag.name}
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                  />
-                ) : (
-                  <div className="w-full h-full bg-[var(--card)]" />
-                )}
-                <div className="absolute inset-0 bg-gradient-to-t from-black/88 via-black/35 to-transparent" />
+                <SceneArt
+                  sources={collectPlotTagArt(tag)}
+                  alt={tag.name}
+                  label={tag.name}
+                  hint={tag.category}
+                  variant="plot"
+                  imgClassName="object-[50%_20%] group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
+                />
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/88 via-black/35 to-transparent" />
                 <div className="absolute bottom-3 inset-x-3.5 space-y-1">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-white"># {tag.name}</span>
+                    <span className="text-sm font-bold text-white truncate"># {tag.name}</span>
                     {tag.count ? (
-                      <span className="text-[11px] text-[var(--ink)] tabular-nums">{tag.count} 片段</span>
+                      <span className="text-[11px] text-[var(--ink)] tabular-nums shrink-0">{tag.count} 片段</span>
                     ) : null}
                   </div>
                   {tag.hook_quote ? (

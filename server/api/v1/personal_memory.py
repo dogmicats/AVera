@@ -11,7 +11,7 @@ from server.api.v1.personal_updates import Id, _private_view
 from server.api.v1.router import get_ctx
 from server.auth import AuthPrincipal
 from server.context import AppContext
-from server.domains import personal_memory
+from server.domains import personal_memory, personal_tags
 from server.rbac import resolve_allowed_library_keys, assert_source_allowed
 
 ItemId = Annotated[int, Path(gt=0, le=2**53 - 1)]
@@ -28,6 +28,11 @@ class EditNote(NoteBaseline):
 class EditStars(BaseModel):
     score: int = 0
     previous_score: int | None = Field(default=None, ge=0, le=5)
+
+
+class TagChange(BaseModel):
+    name: str = Field(max_length=4096)
+    present: bool = Field(strict=True)
 
 
 class SearchMemories(BaseModel):
@@ -102,6 +107,26 @@ def build_personal_memory_router():
     @router.get("/{item_id}")
     def work(item_id: ItemId, user: AuthPrincipal = Depends(_private_view), ctx: AppContext = Depends(get_ctx)):
         return {"item": personal_memory.one(ctx, user.user_id, resolve_allowed_library_keys(ctx, user), item_id)}
+
+    @router.get("/{item_id}/tags")
+    def item_labels(item_id: ItemId, user: AuthPrincipal = Depends(_private_view), ctx: AppContext = Depends(get_ctx)):
+        result = personal_tags.labels(ctx, user.user_id, resolve_allowed_library_keys(ctx, user), item_id)
+        if result is None:
+            raise HTTPException(404, "这部作品暂不可见，请刷新片库。")
+        return result
+
+    @router.post("/{item_id}/tags")
+    def change_label(item_id: ItemId, body: TagChange, user: AuthPrincipal = Depends(_private_view),
+                     ctx: AppContext = Depends(get_ctx)):
+        try:
+            result = personal_tags.labels(
+                ctx, user.user_id, resolve_allowed_library_keys(ctx, user), item_id, change=(body.name, body.present),
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if result is None:
+            raise HTTPException(404, "这部作品暂不可见，请刷新片库。")
+        return result
 
     @router.get("/{item_id}/chapter-target")
     def chapter_target(item_id: ItemId, user: AuthPrincipal = Depends(_private_view), ctx: AppContext = Depends(get_ctx)):

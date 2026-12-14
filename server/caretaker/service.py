@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import threading
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -409,7 +410,11 @@ class CaretakerService:
             queued = visuals.schedule_warmup(keys, limit=visual_limit)
         return {**result, "visuals_queued": queued}
 
-    def run_job(self, job_id: str) -> dict[str, Any]:
+    def run_job(self, job_id: str, *, stop_event: threading.Event | None = None) -> dict[str, Any]:
+        # Do not advance the job cursor or its SLA until a batch actually finishes.
+        interrupted = {"ok": False, "interrupted": True, "summary": "退出前暂停，下次巡检时继续。"}
+        if stop_event is not None and stop_event.is_set():
+            return interrupted
         started = utc_now_iso()
         affected = 0
         details: list[dict[str, Any]] = []
@@ -438,6 +443,8 @@ class CaretakerService:
             online_matched_n = 0
             online_attempts = 0
             for r in rows:
+                if stop_event is not None and stop_event.is_set():
+                    return interrupted
                 ck = r["canonical_key"]
                 # Strictly skips cloud_mount libraries (`include_cloud=False`) to prevent CD2/115 QPS spikes
                 subs = self.subtitles.discover_subtitles(ck, include_cloud=False)
@@ -455,16 +462,21 @@ class CaretakerService:
                 except Exception:
                     pass
                 # Step 2: Online dual-source subtitle auto-match (bounded per run)
+                if stop_event is not None and stop_event.is_set():
+                    return interrupted
                 if online_attempts < max_online_attempts:
                     online_attempts += 1
                     try:
-                        mres = self.subtitles.auto_match_one(ck)
+                        mres = (self.subtitles.auto_match_one(ck, stop_event=stop_event)
+                                if stop_event is not None else self.subtitles.auto_match_one(ck))
                         if mres and mres.get("ok") and mres.get("saved"):
                             online_matched_n += 1
                             found_n += 1
                             details.append({"canonical_key": ck, "action": "online_matched", "provider": mres.get("provider", "")})
                     except Exception:
                         pass
+            if stop_event is not None and stop_event.is_set():
+                return interrupted
             affected = extracted_n + online_matched_n
             cloud_note = f"（已自动跳过 {len(cloud_keys)} 个网盘挂载库防触发风控）" if cloud_keys else ""
             summary = (
@@ -496,6 +508,8 @@ class CaretakerService:
                 )
             if scraper is not None and pending_rows:
                 for pr in pending_rows:
+                    if stop_event is not None and stop_event.is_set():
+                        return interrupted
                     try:
                         sres = scraper.scrape_number(str(pr["number"] or pr["canonical_key"]), persist=True)
                         if sres and sres.get("ok"):
@@ -600,6 +614,8 @@ class CaretakerService:
             scraper_attempts = 0
             max_scraper_attempts = 6
             for r in rows:
+                if stop_event is not None and stop_event.is_set():
+                    return interrupted
                 ck = str(r["canonical_key"])
                 p = str(r["poster_path"] or "").strip()
                 fanart = str(r["fanart_path"] or "").strip()
@@ -796,6 +812,8 @@ class CaretakerService:
                         for x in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status = 'ok'").fetchall()
                     }
             for r in rows:
+                if stop_event is not None and stop_event.is_set():
+                    return interrupted
                 ck = str(r["canonical_key"])
                 res = self.vision.index_item_stills(ck)
                 stills_n += int(res.get("indexed") or 0)
@@ -837,6 +855,8 @@ class CaretakerService:
                     ready_total = 0
                     conflicts_total = 0
                     for pol in enabled_libs:
+                        if stop_event is not None and stop_event.is_set():
+                            return interrupted
                         prev = self.organizer.preview_batch(pol["library_key"], limit=100)
                         ready_total += int(prev["summary"]["ready"])
                         conflicts_total += int(prev["summary"]["conflict"])
@@ -1136,7 +1156,9 @@ class CaretakerService:
                 self.event_emitter("on_caretaker_alert", payload)
         return escalated
 
-    def run_due_scheduled_jobs(self, *, now: dt.datetime | None = None) -> list[dict[str, Any]]:
+    def run_due_scheduled_jobs(
+        self, *, now: dt.datetime | None = None, stop_event: threading.Event | None = None,
+    ) -> list[dict[str, Any]]:
         """Auto-dispatch enabled built-in Caretaker jobs respecting schedule_mode (immediate / night_only) & SLA cadence."""
         ref_utc = now or dt.datetime.now(dt.timezone.utc)
         ref_local = ref_utc.astimezone()
@@ -1165,12 +1187,18 @@ class CaretakerService:
 
         executed: list[dict[str, Any]] = []
         for jid in due_ids:
+            if stop_event is not None and stop_event.is_set():
+                return executed
             try:
-                res = self.run_job(jid)
+                res = self.run_job(jid, stop_event=stop_event) if stop_event is not None else self.run_job(jid)
+                if res.get("interrupted"):
+                    return executed
                 executed.append({"job_id": jid, "ok": res.get("ok", True), "summary": res.get("summary", "")})
             except Exception as exc:
                 executed.append({"job_id": jid, "ok": False, "error": str(exc)})
         # Scheduled Actor Radar polling during night window (M3.5c #4)
+        if stop_event is not None and stop_event.is_set():
+            return executed
         if in_night_window and self.search_curate is not None:
             try:
                 # The watchdog ticks frequently. Schedule each active account once

@@ -67,6 +67,7 @@ import { AppearancePrefsPanel } from '@/components/settings/AppearancePrefsPanel
 import { AccountSelfServicePanel } from '@/components/settings/AccountSelfServicePanel';
 import { StatsAndReportView } from '@/components/mine/StatsAndReportView';
 import { TierListView } from '@/components/mine/TierListView';
+import { getServerPathCopy, useServerEnvironment } from '@/components/admin/ServerPathGuide';
 import { useScopedShortLikes } from '@/state/shortLikes';
 
 const pillars = [
@@ -1364,6 +1365,8 @@ function CastLinks() {
 }
 
 function AboutVersion() {
+  const serverEnv = useServerEnvironment();
+  const pathCopy = getServerPathCopy(serverEnv);
   const update = useQuery({
     queryKey: ['v1-update-manifest'],
     queryFn: fetchUpdateManifest,
@@ -1371,6 +1374,7 @@ function AboutVersion() {
   });
   const server = update.data?.server as Record<string, unknown> | undefined;
   const client = update.data?.client as Record<string, unknown> | undefined;
+  const clientNote = typeof client?.notes === 'string' ? client.notes.trim() : '';
 
   return (
     <section className="glass-card p-5">
@@ -1384,17 +1388,25 @@ function AboutVersion() {
       />
       {update.isError && <p role="alert" className="mb-3 text-xs text-[var(--danger)]">检查失败，请稍后重试。</p>}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-        <div className="p-3.5 rounded-xl border border-[var(--stroke)]">
+        <div className="p-3.5 rounded-xl border border-[var(--stroke)] min-w-0">
           <div className="text-[var(--text-dim)]">服务端版本</div>
           <div className="text-sm font-bold mt-1 font-mono">{server?.version ? `v${String(server.version)}` : '—'}</div>
+          {pathCopy.envLabel ? (
+            <div className="text-[11px] text-[var(--text-dim)] mt-1 break-words">{pathCopy.envLabel}</div>
+          ) : null}
         </div>
-        <div className="p-3.5 rounded-xl border border-[var(--stroke)]">
+        <div className="p-3.5 rounded-xl border border-[var(--stroke)] min-w-0">
           <div className="text-[var(--text-dim)]">桌面与 Web 版本</div>
           <div className="text-sm font-bold text-[var(--ink)] mt-1 font-mono">{client?.version ? `v${String(client.version)}` : '—'}</div>
         </div>
-        <div className="p-3.5 rounded-xl border border-[var(--stroke)]">
+        <div className="p-3.5 rounded-xl border border-[var(--stroke)] min-w-0">
           <div className="text-[var(--text-dim)]">更新说明</div>
-          <div className="mt-1">{String(client?.notes || '通过 Docker 镜像或 GitHub Releases 升级')}</div>
+          <div className="mt-1 leading-relaxed break-words">{clientNote || pathCopy.upgradeNote}</div>
+          {clientNote && (serverEnv === 'windows' || serverEnv === 'docker') ? (
+            <div className="mt-1.5 text-[11px] text-[var(--text-dim)] leading-relaxed break-words">
+              {pathCopy.upgradeNote}
+            </div>
+          ) : null}
         </div>
       </div>
     </section>

@@ -29,6 +29,7 @@ from server.media.image_proxy import _url_matches_origin_base
 from server.media.streaming import direct_play_response, web_remux_response
 from server.media.thumbs import THUMB_ASSET_VERSION
 from server.providers.base import canonical_source_path, compute_marks, source_filename
+from server.providers.install_paths import folder_path, unavailable_message, windows_volume_choices
 from server.rbac import (
     assert_can_use_ai,
     assert_can_cast,
@@ -105,7 +106,13 @@ def get_ctx(request: Request) -> AppContext:
 
 
 def require_user(request: Request, ctx: AppContext = Depends(get_ctx)) -> AuthPrincipal:
-    return ctx.auth.authenticate_request(request)
+    principal = ctx.auth.authenticate_request(request)
+    if principal.auth_mode in ("scoped_token", "cast"):
+        facet = request.path_params.get("kind", "")
+        query = request.query_params.get("facet_kind", "").strip().lower()
+        if facet == "user_tag" or query in ("user_tag", "user_tag_id"):
+            raise HTTPException(403, "请登录自己的账号查看我的标签。")
+    return principal
 
 
 def require_admin(principal: AuthPrincipal = Depends(require_user)) -> AuthPrincipal:
@@ -451,6 +458,7 @@ def build_v1_router() -> APIRouter:
                 "ai_experience": True,
                 "multi_user_rbac": True,
                 "sandbox_mode": ctx.settings.sandbox_mode,
+                "server_environment": ctx.settings.server_environment,
             },
             "plugins": ctx.plugins.capabilities_summary(),
             "storage": {
@@ -973,9 +981,16 @@ def build_v1_router() -> APIRouter:
             out.append(d)
         return {"items": out}
 
+    def local_path(raw: str, ctx: AppContext, old: str = "") -> str:
+        try:
+            return folder_path(raw, ctx.settings.server_environment, old=old)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @router.post("/libraries/inspect-subfolders")
     def inspect_library_subfolders(
         payload: InspectSubfoldersPayload,
+        ctx: AppContext = Depends(get_ctx),
         _admin: AuthPrincipal = Depends(require_admin),
     ) -> dict[str, Any]:
         """List 1st-level subfolders under a mounted path for Emby-style folder binding or 1-click split."""
@@ -985,9 +1000,9 @@ def build_v1_router() -> APIRouter:
         raw = (payload.root_path or "").strip()
         if not raw:
             raise HTTPException(status_code=400, detail="请先填写文件夹路径。")
-        root = Path(canonical_source_path(raw))
+        root = Path(local_path(raw, ctx))
         if not root.is_dir():
-            raise HTTPException(status_code=404, detail=f"目录不存在或当前容器未挂载：{raw}")
+            raise HTTPException(status_code=404, detail=unavailable_message(ctx.settings.server_environment))
         subfolders: list[dict[str, str]] = []
         try:
             with _os.scandir(root) as it:
@@ -1004,7 +1019,7 @@ def build_v1_router() -> APIRouter:
                     if len(subfolders) >= 60:
                         break
         except OSError as exc:
-            raise HTTPException(status_code=400, detail=f"无法读取目录：{exc}") from exc
+            raise HTTPException(status_code=400, detail=unavailable_message(ctx.settings.server_environment)) from exc
         return {"ok": True, "root_path": canonical_source_path(str(root)), "subfolders": subfolders}
 
     @router.get("/libraries/browse-mounts")
@@ -1050,7 +1065,7 @@ def build_v1_router() -> APIRouter:
 
         req_path = (path or "").strip()
         if req_path:
-            target = Path(canonical_source_path(req_path))
+            target = Path(local_path(req_path, ctx))
             if not target.is_dir():
                 return {"ok": True, "current_path": canonical_source_path(req_path), "parent_path": "", "roots": [], "entries": []}
             norm_cur = canonical_source_path(str(target))
@@ -1062,6 +1077,9 @@ def build_v1_router() -> APIRouter:
                 "roots": [],
                 "entries": _list_children(target),
             }
+
+        if ctx.settings.server_environment == "windows":
+            return windows_volume_choices()
 
         # Auto-discover mounted roots: standard Docker media mount points + existing local library roots/parents
         cand_roots: list[str] = []
@@ -1148,11 +1166,12 @@ def build_v1_router() -> APIRouter:
         if payload.provider not in ("local", "strm", "emby", "jellyfin", "legacy_amane", "virtual"):
             raise HTTPException(status_code=400, detail="Unsupported library provider")
         now = utc_now_iso()
-        root_path_val = (
-            canonical_source_path(payload.root_path)
-            if payload.provider in ("local", "strm")
-            else payload.root_path
-        )
+        root_path_val = payload.root_path
+        if payload.provider in ("local", "strm"):
+            with ctx.db.catalog_db() as conn:
+                prev = conn.execute("SELECT root_path FROM libraries WHERE library_key=? AND provider=?",
+                                    (payload.library_key, payload.provider)).fetchone()
+            root_path_val = local_path(payload.root_path, ctx, prev["root_path"] if prev else "")
         cfg_data = dict(payload.config or {})
         if payload.provider == "virtual":
             cfg_data["is_cloud_mount"] = False
@@ -1270,7 +1289,7 @@ def build_v1_router() -> APIRouter:
             new_root = row["root_path"]
             if payload.root_path is not None and payload.root_path.strip():
                 rp = payload.root_path.strip()
-                new_root = canonical_source_path(rp) if provider in ("local", "strm") else rp
+                new_root = local_path(rp, ctx, row["root_path"]) if provider in ("local", "strm") else rp
                 if provider in ("emby", "jellyfin"):
                     cfg["base_url"] = new_root
             if new_root != row["root_path"] or new_ro or cfg.get("is_cloud_mount") or provider != "local":
@@ -1411,7 +1430,7 @@ def build_v1_router() -> APIRouter:
             amane_db = Path(lib["root_path"])
             if amane_db.is_dir():
                 amane_db = amane_db / "amane.db"
-            return ctx.legacy_provider.import_catalog(amane_db, library_key=library_key, limit=eff_limit)
+            return ctx.legacy_provider.import_catalog(amane_db, library_key=library_key, user_id=_admin.user_id, limit=eff_limit)
         if provider == "virtual":
             cnt = ctx.query_builder.library_item_counts().get(library_key, 0)
             return {

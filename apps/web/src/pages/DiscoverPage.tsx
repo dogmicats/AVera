@@ -49,6 +49,7 @@ import {
   toggleWatchLater,
 } from '@/api/client';
 import { fetchVirtualFacets } from '@/api/averaV1';
+import { useExperienceCapabilities } from '@/api/firstRun';
 import { MarkBadges } from '@/components/media/MarkBadges';
 import { useApp } from '@/state/appStore';
 import {
@@ -59,7 +60,9 @@ import {
   SectionHeader,
 } from '@/components/ui/GlassKit';
 import { PosterCard } from '@/components/media/PosterCard';
+import { SceneArt, collectPlotTagArt } from '@/components/media/SceneArt';
 import { CreatorDiscoverView } from '@/components/media/CreatorDiscoverView';
+import { ShortDramaView } from '@/components/media/ShortDramaView';
 import type { MediaItem, StillItem } from '@/types/amane';
 
 type DiscoverView =
@@ -72,7 +75,8 @@ type DiscoverView =
   | 'prefix'
   | 'swipe'
   | 'self_facet'
-  | 'creators';
+  | 'creators'
+  | 'dramas';
 
 const VIEW_TITLES: Record<Exclude<DiscoverView, 'hub'>, string> = {
   plot: '剧情桥段',
@@ -84,6 +88,7 @@ const VIEW_TITLES: Record<Exclude<DiscoverView, 'hub'>, string> = {
   swipe: '划卡盲盒',
   self_facet: '自建虚拟分类',
   creators: '热门网黄榜',
+  dramas: '热门短剧',
 };
 
 const VALID_VIEWS = new Set<string>([
@@ -97,6 +102,7 @@ const VALID_VIEWS = new Set<string>([
   'swipe',
   'self_facet',
   'creators',
+  'dramas',
 ]);
 
 export const DiscoverPage: React.FC = () => {
@@ -106,6 +112,8 @@ export const DiscoverPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const { pushToast, openLightbox, cloudPrefs, authUser } = useApp();
   const isAdmin = !authUser || authUser.role === 'admin';
+  const { data: expCap, hasLoaded: expCapLoaded } = useExperienceCapabilities();
+  const canConfigureAi = expCapLoaded ? expCap.can_configure : isAdmin;
 
   const resolveView = (raw: string | null): DiscoverView =>
     raw && VALID_VIEWS.has(raw) ? (raw as DiscoverView) : 'hub';
@@ -249,6 +257,11 @@ export const DiscoverPage: React.FC = () => {
   }, [catalogPool]);
 
   const visualChannels = channelsRes?.items ?? [];
+  const plotModelMissing = expCapLoaded && !expCap.plot_split && plotTags.length === 0;
+  const plotPortalSources = useMemo(
+    () => plotTags.slice(0, 4).flatMap((t) => collectPlotTagArt(t)),
+    [plotTags],
+  );
 
   const openFindSimilar = async (still: StillItem) => {
     setSimilarModal({ source: still, items: [], loading: true });
@@ -645,43 +658,55 @@ export const DiscoverPage: React.FC = () => {
               {/* 卡片 B：剧情桥段与视觉轻小说 */}
               <div
                 data-testid="discover-portal-plot"
-                onClick={() => switchView(plotTags.length > 0 ? 'plot' : 'analyzed')}
-                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+                onClick={() => switchView(plotTags.length > 0 ? 'plot' : plotModelMissing ? 'plot' : 'analyzed')}
+                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[248px] bg-[var(--card)] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
               >
-                {plotTags[0]?.cover || plotTags[0]?.covers?.[0] || contactSheetStills[4]?.url ? (
-                  <img
-                    src={transport.resolveMediaUrl(
-                      plotTags[0]?.cover || plotTags[0]?.covers?.[0] || contactSheetStills[4]?.url,
-                    )}
-                    alt=""
-                    className="absolute inset-0 w-full h-full object-cover opacity-55 group-hover:scale-105 transition-transform duration-700"
-                  />
-                ) : (
-                  <div
-                    className="absolute inset-0"
-                    style={{
-                      background:
-                        'radial-gradient(circle at 25% 25%, rgba(212,145,59,0.28), transparent 60%), #14111B',
-                    }}
-                  />
-                )}
-                <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/65 to-[#0B0B0F]/25" />
+                <SceneArt
+                  fill
+                  sources={plotPortalSources}
+                  variant="portal"
+                  readyOpacityClass="opacity-55"
+                  imgClassName="object-[50%_20%] group-hover:scale-105 transition-transform duration-700 motion-reduce:transform-none"
+                />
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/90 via-black/60 to-black/20" />
 
                 <div className="relative z-10 flex items-center justify-between gap-2 flex-nowrap">
-                  <span className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-[var(--gold)] border border-amber-300/25 inline-flex items-center gap-1 whitespace-nowrap shrink-0">
-                    <Sparkles className="w-3 h-3 shrink-0" />
-                    {plotTags.length > 0 ? `${plotTags.length} 个剧情桥段` : '剧情章节 · 轻小说'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      switchView('analyzed');
-                    }}
-                    className="px-2.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] text-white/90 cursor-pointer whitespace-nowrap shrink-0"
+                  <span
+                    className="px-2.5 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-[var(--gold)] border inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                    style={{ borderColor: 'color-mix(in srgb, var(--gold) 28%, transparent)' }}
                   >
-                    已拆解影片 →
-                  </button>
+                    <Sparkles className="w-3 h-3 shrink-0" />
+                    {plotTags.length > 0
+                      ? `${plotTags.length} 个剧情桥段`
+                      : plotModelMissing
+                        ? 'AI 拆解 · 未配置'
+                        : '剧情章节 · 轻小说'}
+                  </span>
+                  {plotModelMissing ? (
+                    canConfigureAi ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          navigate('/admin?tab=ai');
+                        }}
+                        className="px-2.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] text-white/90 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        配置 AI 模型 →
+                      </button>
+                    ) : null
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        switchView('analyzed');
+                      }}
+                      className="px-2.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-[11px] text-white/90 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      已拆解影片 →
+                    </button>
+                  )}
                 </div>
 
                 <div className="relative z-10 space-y-2.5">
@@ -695,31 +720,24 @@ export const DiscoverPage: React.FC = () => {
                       <BookOpen className="w-4 h-4 text-[var(--ink)]" /> 顺着桥段与台词入戏
                     </h3>
                     <p className="text-xs text-white/70 mt-0.5">
-                      按剧情桥段跳秒直达关键一幕，或用视觉轻小说模式先读故事再看正片
+                      {plotModelMissing
+                        ? canConfigureAi
+                          ? '在管理后台配置 AI 模型后，可按桥段跳秒直达关键一幕并阅读视觉轻小说'
+                          : '需管理员在后台配置 AI 模型后启用剧情桥段与视觉轻小说'
+                        : '按剧情桥段跳秒直达关键一幕，或用视觉轻小说模式先读故事再看正片'}
                     </p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {(plotTags.length > 0
-                      ? plotTags.slice(0, 3).map((t) => ({ id: t.id, name: t.name }))
-                      : [
-                          { id: 0, name: '久别重逢' },
-                          { id: 0, name: '高冷反差' },
-                          { id: 0, name: '视觉轻小说' },
-                        ]
-                    ).map((t, idx) => (
-                      <span
-                        key={`${t.name}-${idx}`}
-                        onClick={(e) => {
-                          if (t.id > 0) {
-                            e.stopPropagation();
-                            switchView('plot', { tag: String(t.id) });
-                          }
-                        }}
-                        className="px-2.5 py-1 rounded-full bg-white/[0.10] hover:bg-white/[0.20] backdrop-blur-md text-[11px] text-white border border-white/15 transition-colors"
-                      >
-                        # {t.name}
-                      </span>
-                    ))}
+                  <div className="flex items-center justify-between text-[11px] text-[var(--ink)] font-medium">
+                    <span>
+                      {plotTags.length > 0
+                        ? '进入全部桥段与台词墙'
+                        : plotModelMissing
+                          ? canConfigureAi
+                            ? '前往配置 AI 模型后启用'
+                            : '当前尚未配置 AI 模型'
+                          : '在影片详情页拆解章节后自动生成'}
+                    </span>
+                    <ArrowUpRight className="w-4 h-4 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
                   </div>
                 </div>
               </div>
@@ -794,23 +812,21 @@ export const DiscoverPage: React.FC = () => {
                       onClick={() => {
                         switchView('plot', { tag: String(tag.id) });
                       }}
-                      className="group relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[#14111B]"
+                      className="group relative aspect-[16/9] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[var(--card)]"
                     >
-                      {tag.cover || tag.covers?.[0] ? (
-                        <img
-                          src={transport.resolveMediaUrl(tag.cover || tag.covers?.[0])}
-                          alt={tag.name}
-                          loading="lazy"
-                          className="w-full h-full object-cover object-[50%_20%] group-hover:scale-105 transition-transform duration-500"
-                        />
-                      ) : (
-                        <div className="w-full h-full bg-gradient-to-br from-[rgba(var(--accent-rgb),0.18)] to-[#14111B]" />
-                      )}
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/92 via-black/35 to-transparent" />
+                      <SceneArt
+                        sources={collectPlotTagArt(tag)}
+                        alt={tag.name}
+                        label={tag.name}
+                        hint={tag.category}
+                        variant="plot"
+                        imgClassName="object-[50%_20%] group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
+                      />
+                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/92 via-black/35 to-transparent" />
                       <div className="absolute bottom-2.5 inset-x-3 space-y-0.5">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-bold text-white"># {tag.name}</span>
-                          <span className="text-[var(--ink)] tabular-nums">{tag.count || 0} 部</span>
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-bold text-white truncate"># {tag.name}</span>
+                          <span className="text-[var(--ink)] tabular-nums shrink-0">{tag.count || 0} 部</span>
                         </div>
                         {tag.hook_quote ? (
                           <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
@@ -839,7 +855,7 @@ export const DiscoverPage: React.FC = () => {
               </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
               {/* 视觉卡 1：番号前缀字典（真实前缀海报底 + 杂志感大号等宽字标 + 快捷前缀直达） */}
               <div
                 onClick={() => switchView('prefix')}
@@ -1015,6 +1031,50 @@ export const DiscoverPage: React.FC = () => {
                   </div>
                 </div>
               </div>
+
+              {/* 视觉卡 4：热门短剧（多来源按剧目聚合，自主留池不自动下载） */}
+              <div
+                data-testid="discover-portal-dramas"
+                onClick={() => switchView('dramas')}
+                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[var(--card)] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+              >
+                <div
+                  className="absolute inset-0 opacity-80 pointer-events-none"
+                  style={{
+                    background:
+                      'radial-gradient(circle at 22% 18%, rgba(var(--accent-rgb), 0.24), transparent 56%), radial-gradient(circle at 82% 84%, rgba(var(--ink-rgb), 0.16), transparent 56%)',
+                  }}
+                />
+                <div className="relative z-10 flex items-start justify-between gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] border border-[var(--stroke)] text-[11px] font-semibold inline-flex items-center gap-1">
+                    <Flame className="w-3 h-3" /> 多源嗅探 · 独立专区
+                  </span>
+                  <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
+                    <ArrowUpRight className="w-4 h-4" />
+                  </span>
+                </div>
+
+                <div className="relative z-10 space-y-2.5">
+                  <div>
+                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
+                      <Clapperboard className="w-4 h-4 text-[var(--ink)]" /> 热门短剧
+                    </h3>
+                    <p className="text-xs text-[var(--text-dim)] mt-0.5">
+                      聚合多来源热门成人短剧，按剧目查看来源与分集，只保留你点选的订阅池资源
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {['多源汇总', '按剧分组', '追更优先', '自选留池'].map((lbl) => (
+                      <span
+                        key={lbl}
+                        className="px-2.5 py-0.5 rounded-full bg-white/[0.08] text-[11px] text-white/90 border border-[var(--stroke)]"
+                      >
+                        {lbl}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
             </div>
           </section>
         </div>
@@ -1096,13 +1156,16 @@ export const DiscoverPage: React.FC = () => {
                           onClick={() => void jumpChapter(sc.metadata_id, sc.start_ms)}
                           className="glass-card overflow-hidden cursor-pointer group"
                         >
-                          <div className="relative aspect-video bg-black/50">
-                            <img
-                              src={transport.resolveMediaUrl(sc.thumb || sc.fanart || sc.poster)}
+                          <div className="relative aspect-video bg-[var(--card)]">
+                            <SceneArt
+                              sources={[sc.thumb, sc.fanart]}
                               alt={sc.chapter_title}
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                              label={sc.chapter_title}
+                              hint={sc.number}
+                              variant="scene"
+                              imgClassName="group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
                             />
-                            <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent" />
+                            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent" />
                             <span className="absolute bottom-2.5 left-3 px-2 py-0.5 rounded bg-[var(--accent)] text-[var(--on-accent)] text-[11px] font-bold tabular-nums">
                               {formatMs(sc.start_ms)}
                             </span>
@@ -1133,8 +1196,27 @@ export const DiscoverPage: React.FC = () => {
             ) : plotTags.length === 0 ? (
               <EmptyGlassState
                 icon={<Sparkles className="w-6 h-6" />}
-                title="还没有生成剧情桥段"
-                desc="在影片详情页点击「立即 AI 拆解章节」，系统会自动沉淀剧情桥段与台词金句"
+                title={plotModelMissing ? '尚未配置 AI 剧情拆解模型' : '还没有生成剧情桥段'}
+                desc={
+                  plotModelMissing
+                    ? canConfigureAi
+                      ? '配置 DeepSeek、Gemini 等模型后，可在影片详情页一键拆解剧情桥段与视觉轻小说'
+                      : '请联系管理员在后台配置 AI 模型后启用剧情桥段功能'
+                    : '在影片详情页点击「立即 AI 拆解章节」，系统会自动沉淀剧情桥段与台词金句'
+                }
+                action={
+                  plotModelMissing ? (
+                    canConfigureAi ? (
+                      <PrimaryCta size="sm" onClick={() => navigate('/admin?tab=ai')}>
+                        前往配置 AI 模型
+                      </PrimaryCta>
+                    ) : undefined
+                  ) : (
+                    <GlassCapsule size="sm" onClick={() => switchView('analyzed')}>
+                      查看已拆解影片
+                    </GlassCapsule>
+                  )
+                }
               />
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1142,18 +1224,17 @@ export const DiscoverPage: React.FC = () => {
                   <div
                     key={tag.id}
                     onClick={() => setActivePlotTagId(tag.id)}
-                    className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all"
+                    className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[var(--card)]"
                   >
-                    {tag.cover || tag.covers?.[0] ? (
-                      <img
-                        src={transport.resolveMediaUrl(tag.cover || tag.covers?.[0])}
-                        alt={tag.name}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                      />
-                    ) : (
-                      <div className="w-full h-full bg-[var(--card)]" />
-                    )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/35 to-transparent" />
+                    <SceneArt
+                      sources={collectPlotTagArt(tag)}
+                      alt={tag.name}
+                      label={tag.name}
+                      hint={tag.category ? undefined : '剧情桥段'}
+                      variant="plot"
+                      imgClassName="object-[50%_20%] group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
+                    />
+                    <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/90 via-black/35 to-transparent" />
                     <div className="absolute top-3 left-3">
                       {tag.category ? (
                         <span className="px-2 py-0.5 rounded-full text-[10px] bg-black/55 backdrop-blur-md text-white/85 border border-white/15">
@@ -1162,9 +1243,9 @@ export const DiscoverPage: React.FC = () => {
                       ) : null}
                     </div>
                     <div className="absolute bottom-3 inset-x-3.5 space-y-1">
-                      <div className="flex items-center justify-between">
-                        <span className="text-base font-bold text-white"># {tag.name}</span>
-                        <span className="text-xs text-[var(--ink)] tabular-nums">{tag.count || 0}</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-base font-bold text-white truncate"># {tag.name}</span>
+                        <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">{tag.count || 0}</span>
                       </div>
                       {tag.hook_quote ? <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p> : null}
                     </div>
@@ -1421,6 +1502,7 @@ export const DiscoverPage: React.FC = () => {
           {view === 'swipe' ? <SwipeDiscoveryPanel /> : null}
           {view === 'self_facet' ? <VirtualFacetsPanel /> : null}
           {view === 'creators' ? <CreatorDiscoverView isAdmin={isAdmin} /> : null}
+          {view === 'dramas' ? <ShortDramaView isAdmin={isAdmin} /> : null}
         </div>
       )}
 

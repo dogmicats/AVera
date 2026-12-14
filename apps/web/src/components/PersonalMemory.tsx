@@ -20,7 +20,7 @@ const LINK = `text-xs text-[var(--text-dim)] hover:text-[var(--text-primary)] px
 const BTN_PAGE = `inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--stroke)] disabled:opacity-40 ${FOCUS}`;
 const STATUS_TEXT: Record<MemoryMomentStatus, string> = { matched: '回到这一幕', offline: '原文件离线', unknown: '版本不明', changed: '原版已变' };
 
-function useMemoryAccess() {
+export function useMemoryAccess() {
   const { authUser, connected, bossMode, transportCfg } = useApp();
   const ready = connected && !bossMode && authUser !== null && !transport.isDemoMode();
   const scope = ready && authUser ? getAccountSessionKey(authUser, transportCfg) : '';

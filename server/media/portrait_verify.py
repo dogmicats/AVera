@@ -74,7 +74,7 @@ def _detect(bgr) -> list[Any]:
     return list(faces)
 
 
-def inspect_portrait_bytes(blob: bytes) -> dict[str, Any]:
+def inspect_portrait_bytes(blob: bytes, *, video_frame: bool = False) -> dict[str, Any]:
     info = dict(ok=False, face_count=0, max_face_score=0., max_face_ratio=0.,
                 best_face=None, all_faces=[], best_bgr=None, n_frames=0,
                 is_animated=False, reject_reason="invalid_image")
@@ -110,7 +110,10 @@ def inspect_portrait_bytes(blob: bytes) -> dict[str, Any]:
         return info
 
     count = info["face_count"]
-    if is_ui_screenshot(info["best_bgr"]):
+    # The gallery screenshot heuristic sees a perfectly flat top/bottom bar as app chrome.
+    # A decoded video frame often has exactly those bars (letterbox). Never use this
+    # exception for a gallery photo, remote search result or uploaded reference.
+    if not video_frame and is_ui_screenshot(info["best_bgr"]):
         reason = "ui_screenshot"
     elif is_flat_graphic(info["best_bgr"], count):
         reason = "flat_graphic"

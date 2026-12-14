@@ -1,0 +1,64 @@
+"""Explicitly sourced short dramas. Only the current account can see or retain its selections."""
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field, StrictBool
+
+from server.api.v1.personal_updates import Id, _private_view
+from server.api.v1.router import get_ctx
+from server.auth import AuthPrincipal
+from server.context import AppContext
+from server.ingest import short_dramas as dramas
+
+
+class SourceInput(BaseModel):
+    name: str = Field(default="", max_length=100)
+    content: str = Field(min_length=1, max_length=dramas.BODY_LIMIT)
+
+
+class FollowInput(BaseModel):
+    key: str = Field(pattern=r"^[a-f0-9]{24}$")
+    enabled: StrictBool
+
+
+class Selection(BaseModel):
+    id: Id
+
+
+def build_short_drama_router():
+    router = APIRouter(prefix="/api/v1/short-dramas", tags=["short-dramas"])
+
+    def update(ctx, user, fn, *args):
+        try:
+            message = fn(ctx, user, *args)
+        except PermissionError as exc:
+            raise HTTPException(403, "只有管理员可拉取外部榜单。你可以直接粘贴剧名和链接。") from exc
+        except dramas.DramaError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return dramas.read(ctx, user, message)
+
+    @router.get("")
+    def browse(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return dramas.read(ctx, user)
+
+    @router.post("/import")
+    def add(body: SourceInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return update(ctx, user, dramas.add, body.name, body.content)
+
+    @router.post("/sniff")
+    def sniff(ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return update(ctx, user, dramas.sniff)
+
+    @router.post("/remove")
+    def remove(body: Selection, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return update(ctx, user, dramas.remove, body.id)
+
+    @router.post("/follow")
+    def follow(body: FollowInput, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return update(ctx, user, dramas.follow, body.key, body.enabled)
+
+    @router.post("/keep")
+    def keep(body: Selection, ctx: AppContext = Depends(get_ctx), user: AuthPrincipal = Depends(_private_view)):
+        return update(ctx, user, dramas.keep, body.id)
+
+    return router

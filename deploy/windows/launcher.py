@@ -92,7 +92,7 @@ def main() -> int:
     # port override; both the preflight socket and the ASGI server agree.
     host = "127.0.0.4" if "--isolated" in sys.argv else "127.0.0.1"
     os.environ.update(
-        AVERA_HOST=host, AVERA_PORT="8780", AVERA_DISCOVERY_ENABLED="0",
+        AVERA_DEPLOYMENT="windows", AVERA_HOST=host, AVERA_PORT="8780", AVERA_DISCOVERY_ENABLED="0",
         AVERA_DISCOVERY_MDNS="0", AVERA_DATA_DIR=str(root / "data"),
         AVERA_PLUGINS_DIR=str(root / "data" / "plugins"),
         OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", OPENCV_FOR_THREADS_NUM="1",

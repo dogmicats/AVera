@@ -1,0 +1,1289 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Bookmark,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clapperboard,
+  ExternalLink,
+  Flame,
+  Layers,
+  Lock,
+  Plus,
+  RefreshCw,
+  Rss,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { transport } from '@/adapters/transport';
+import { useMemoryAccess } from '@/components/PersonalMemory';
+
+export interface ShortDramaFeed {
+  id: number;
+  name: string;
+  mode: 'feed' | 'paste' | 'index';
+  count: number;
+  updated_at: string;
+  warning: string;
+}
+
+export interface ShortDramaEpisode {
+  id: number;
+  label: string;
+  title: string;
+  sources: string[];
+  kind: 'magnet' | 'ed2k' | 'page';
+  size_text: string;
+  saved: boolean;
+  page_url: string;
+}
+
+export interface ShortDramaItem {
+  key: string;
+  title: string;
+  following: boolean;
+  rank: number;
+  ranked: boolean;
+  rank_source: string;
+  episode_count: number;
+  sources: string[];
+  episodes: ShortDramaEpisode[];
+}
+
+export interface ShortDramaState {
+  can_fetch: boolean;
+  feeds: ShortDramaFeed[];
+  items: ShortDramaItem[];
+  message: string;
+}
+
+interface ShortDramaViewProps {
+  isAdmin?: boolean;
+}
+
+type BusyAction =
+  | null
+  | { type: 'sniff' }
+  | { type: 'import' }
+  | { type: 'follow'; key: string }
+  | { type: 'keep'; id: number }
+  | { type: 'remove'; id: number };
+
+const MODE_LABELS: Record<ShortDramaFeed['mode'], string> = {
+  feed: '公开源',
+  paste: '粘贴列表',
+  index: '索引源',
+};
+
+const KIND_LABELS: Record<ShortDramaEpisode['kind'], string> = {
+  magnet: '磁力',
+  ed2k: '电驴',
+  page: '网页',
+};
+
+function sanitizeTextNotice(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw
+    .replace(/https?:\/\/\S+/gi, '外部来源')
+    .replace(/[a-z0-9._%+-]+:[^@\s]+@/gi, '')
+    .trim();
+  return cleaned;
+}
+
+function getSafeHttpUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function formatUpdatedAt(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) {
+    return sanitizeTextNotice(trimmed).slice(0, 24);
+  }
+  const mm = String(parsed.getMonth() + 1).padStart(2, '0');
+  const dd = String(parsed.getDate()).padStart(2, '0');
+  const hh = String(parsed.getHours()).padStart(2, '0');
+  const min = String(parsed.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${min}`;
+}
+
+function normalizeFeedMode(raw: unknown): ShortDramaFeed['mode'] {
+  if (raw === 'feed' || raw === 'paste' || raw === 'index') return raw;
+  return 'paste';
+}
+
+function normalizeEpisodeKind(raw: unknown): ShortDramaEpisode['kind'] {
+  if (raw === 'magnet' || raw === 'ed2k' || raw === 'page') return raw;
+  return 'page';
+}
+
+function normalizeStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((entry) => (typeof entry === 'string' ? sanitizeTextNotice(entry) : ''))
+    .filter(Boolean);
+}
+
+function normalizeState(raw: unknown): ShortDramaState {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Partial<ShortDramaState>;
+  const feeds: ShortDramaFeed[] = Array.isArray(obj.feeds)
+    ? obj.feeds
+        .filter((f): f is ShortDramaFeed => Boolean(f && typeof f === 'object'))
+        .map((f) => ({
+          id: Number(f.id) || 0,
+          name: sanitizeTextNotice(f.name) || '未命名来源',
+          mode: normalizeFeedMode(f.mode),
+          count: Math.max(0, Number(f.count) || 0),
+          updated_at: typeof f.updated_at === 'string' ? f.updated_at : '',
+          warning: sanitizeTextNotice(f.warning),
+        }))
+    : [];
+
+  const items: ShortDramaItem[] = Array.isArray(obj.items)
+    ? obj.items
+        .filter((it): it is ShortDramaItem => Boolean(it && typeof it === 'object'))
+        .map((it, idx) => ({
+          key: typeof it.key === 'string' && it.key.trim() ? it.key : `drama-${idx}`,
+          title: sanitizeTextNotice(it.title) || '未命名剧目',
+          following: Boolean(it.following),
+          rank: Math.max(0, Number(it.rank) || 0),
+          ranked: Boolean(it.ranked),
+          rank_source: sanitizeTextNotice(it.rank_source),
+          episode_count: Math.max(0, Number(it.episode_count) || 0),
+          sources: normalizeStringList(it.sources),
+          episodes: Array.isArray(it.episodes)
+            ? it.episodes
+                .filter((ep): ep is ShortDramaEpisode => Boolean(ep && typeof ep === 'object'))
+                .map((ep) => ({
+                  id: Number(ep.id) || 0,
+                  label: sanitizeTextNotice(ep.label) || '分集',
+                  title: sanitizeTextNotice(ep.title),
+                  sources: normalizeStringList(ep.sources),
+                  kind: normalizeEpisodeKind(ep.kind),
+                  size_text: sanitizeTextNotice(ep.size_text),
+                  saved: Boolean(ep.saved),
+                  page_url: typeof ep.page_url === 'string' ? ep.page_url : '',
+                }))
+            : [],
+        }))
+    : [];
+
+  return {
+    can_fetch: Boolean(obj.can_fetch),
+    feeds,
+    items,
+    message: sanitizeTextNotice(obj.message),
+  };
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError');
+}
+
+function toSafeChineseError(err: unknown, fallback: string): string {
+  const status =
+    err && typeof err === 'object' && typeof (err as { status?: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : undefined;
+
+  if (status === 401) return '登录状态已失效，请重新登录后再试';
+  if (status === 403) return '当前账号暂不支持执行该操作';
+  if (status === 409 && err instanceof Error && /^[\u4e00-\u9fff][^<>\n]{1,130}$/.test(err.message)) {
+    return sanitizeTextNotice(err.message) || fallback;
+  }
+  if (status === 404) return '热门短剧服务暂未开启，请稍后再试';
+  if (status === 408 || status === 504) return '连接超时，已保留现有列表，请稍后重试';
+  if (status === 413) return '粘贴内容过长，请精简后再试';
+  if (status === 400 || status === 422) return '提交内容格式不正确，请检查后再试';
+  if (status === 429) return '操作过于频繁，请稍等片刻再试';
+  if (status !== undefined && status >= 500) return '服务暂时繁忙，请稍后重试';
+  return fallback;
+}
+
+export const ShortDramaView: React.FC<ShortDramaViewProps> = ({ isAdmin = false }) => {
+  const { enabled, scope } = useMemoryAccess();
+
+  const [state, setState] = useState<ShortDramaState | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busyAction, setBusyAction] = useState<BusyAction>(null);
+  const [errorText, setErrorText] = useState('');
+  const [errorCanRetrySniff, setErrorCanRetrySniff] = useState(false);
+  const [feedbackText, setFeedbackText] = useState('');
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [onlyFollowing, setOnlyFollowing] = useState(false);
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+
+  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [sourceName, setSourceName] = useState('');
+  const [sourceContent, setSourceContent] = useState('');
+  const [confirmRemoveId, setConfirmRemoveId] = useState<number | null>(null);
+
+  const epochRef = useRef(0);
+  const latestSeqRef = useRef(0);
+  const appliedSeqRef = useRef(0);
+  const activeControllersRef = useRef<Set<AbortController>>(new Set());
+  const getControllerRef = useRef<AbortController | null>(null);
+
+  const abortAllRequests = useCallback(() => {
+    getControllerRef.current = null;
+    for (const ctrl of activeControllersRef.current) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore abort errors
+      }
+    }
+    activeControllersRef.current.clear();
+  }, []);
+
+  const resetLocalState = useCallback(() => {
+    setState(null);
+    setLoading(false);
+    setBusyAction(null);
+    setErrorText('');
+    setErrorCanRetrySniff(false);
+    setFeedbackText('');
+    setSearchQuery('');
+    setOnlyFollowing(false);
+    setExpandedKeys({});
+    setSourcesOpen(false);
+    setSourceName('');
+    setSourceContent('');
+    setConfirmRemoveId(null);
+  }, []);
+
+  const fetchState = useCallback(async () => {
+    if (!enabled) return;
+
+    if (getControllerRef.current) {
+      try {
+        getControllerRef.current.abort();
+      } catch {
+        // ignore
+      }
+      activeControllersRef.current.delete(getControllerRef.current);
+    }
+
+    const controller = new AbortController();
+    getControllerRef.current = controller;
+    activeControllersRef.current.add(controller);
+
+    const epoch = epochRef.current;
+    const seq = ++latestSeqRef.current;
+
+    setLoading(true);
+    setErrorText('');
+    setErrorCanRetrySniff(false);
+
+    try {
+      const raw = await transport.request<ShortDramaState>('/api/v1/short-dramas', {
+        method: 'GET',
+        signal: controller.signal,
+      });
+
+      if (epoch !== epochRef.current || seq !== latestSeqRef.current) {
+        return;
+      }
+
+      appliedSeqRef.current = seq;
+      const next = normalizeState(raw);
+      setState(next);
+      setFeedbackText(next.message);
+      setErrorText('');
+    } catch (err) {
+      if (isAbortError(err) || epoch !== epochRef.current || seq !== latestSeqRef.current) {
+        return;
+      }
+      setErrorText(toSafeChineseError(err, '加载热门短剧失败，请稍后重试'));
+    } finally {
+      activeControllersRef.current.delete(controller);
+      if (getControllerRef.current === controller) {
+        getControllerRef.current = null;
+      }
+      if (epoch === epochRef.current && seq === latestSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [enabled]);
+
+  useEffect(() => {
+    epochRef.current += 1;
+    latestSeqRef.current = 0;
+    appliedSeqRef.current = 0;
+    abortAllRequests();
+    resetLocalState();
+
+    if (enabled) {
+      void fetchState();
+    }
+
+    return () => {
+      epochRef.current += 1;
+      abortAllRequests();
+    };
+  }, [enabled, scope, abortAllRequests, resetLocalState, fetchState]);
+
+  const runPost = useCallback(
+    async (
+      path: string,
+      payload: Record<string, unknown>,
+      action: Exclude<BusyAction, null>,
+      fallbackError: string,
+      onSuccess?: (next: ShortDramaState) => void,
+    ) => {
+      if (!enabled) return;
+
+      if (getControllerRef.current) {
+        try {
+          getControllerRef.current.abort();
+        } catch {
+          // ignore
+        }
+        activeControllersRef.current.delete(getControllerRef.current);
+        getControllerRef.current = null;
+        setLoading(false);
+      }
+
+      const controller = new AbortController();
+      activeControllersRef.current.add(controller);
+
+      const epoch = epochRef.current;
+      const seq = ++latestSeqRef.current;
+
+      setBusyAction(action);
+      setErrorText('');
+      setErrorCanRetrySniff(false);
+
+      try {
+        const raw = await transport.request<ShortDramaState>(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+
+        if (epoch !== epochRef.current || seq < appliedSeqRef.current) {
+          return;
+        }
+
+        appliedSeqRef.current = seq;
+        const next = normalizeState(raw);
+        setState(next);
+        setFeedbackText(next.message);
+        setErrorText('');
+        setErrorCanRetrySniff(false);
+        onSuccess?.(next);
+      } catch (err) {
+        if (isAbortError(err) || epoch !== epochRef.current || seq < appliedSeqRef.current) {
+          return;
+        }
+        setErrorText(toSafeChineseError(err, fallbackError));
+        setErrorCanRetrySniff(action.type === 'sniff');
+      } finally {
+        activeControllersRef.current.delete(controller);
+        if (epoch === epochRef.current && seq === latestSeqRef.current) {
+          setBusyAction(null);
+        }
+      }
+    },
+    [enabled],
+  );
+
+  const handleSniff = () => {
+    if (!state?.can_fetch || busyAction !== null) return;
+    void runPost(
+      '/api/v1/short-dramas/sniff',
+      {},
+      { type: 'sniff' },
+      '嗅探更新失败，已保留现有结果，请稍后重试',
+    );
+  };
+
+  const handleImport = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedContent = sourceContent.trim();
+    if (!trimmedContent || busyAction !== null) return;
+    const trimmedName = sourceName.trim();
+
+    void runPost(
+      '/api/v1/short-dramas/import',
+      { name: trimmedName, content: trimmedContent },
+      { type: 'import' },
+      '添加来源失败，请检查内容后重试',
+      (next) => {
+        setSourceName('');
+        setSourceContent('');
+        setConfirmRemoveId(null);
+        if (next.items.length > 0) {
+          setSourcesOpen(false);
+        }
+      },
+    );
+  };
+
+  const handleToggleFollow = (item: ShortDramaItem) => {
+    if (busyAction !== null) return;
+    void runPost(
+      '/api/v1/short-dramas/follow',
+      { key: item.key, enabled: !item.following },
+      { type: 'follow', key: item.key },
+      '更新关注状态失败，请稍后重试',
+    );
+  };
+
+  const handleKeepEpisode = (ep: ShortDramaEpisode) => {
+    if (ep.kind === 'page' || ep.saved || busyAction !== null) return;
+    void runPost(
+      '/api/v1/short-dramas/keep',
+      { id: ep.id },
+      { type: 'keep', id: ep.id },
+      '留存到订阅池失败，请稍后重试',
+    );
+  };
+
+  const handleRemoveFeed = (feedId: number) => {
+    if (busyAction !== null) return;
+    void runPost(
+      '/api/v1/short-dramas/remove',
+      { id: feedId },
+      { type: 'remove', id: feedId },
+      '移除来源失败，请稍后重试',
+      () => {
+        setConfirmRemoveId(null);
+      },
+    );
+  };
+
+  const toggleExpand = (key: string) => {
+    setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const feeds = state?.feeds ?? [];
+  const items = state?.items ?? [];
+  const canFetch = Boolean(state?.can_fetch);
+  const hasItems = items.length > 0;
+  const hasFeeds = feeds.length > 0;
+
+  const warningFeeds = useMemo(() => feeds.filter((f) => Boolean(f.warning)), [feeds]);
+  const followingCount = useMemo(() => items.filter((it) => it.following).length, [items]);
+
+  const filteredItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return items.filter((item) => {
+      if (onlyFollowing && !item.following) return false;
+      if (!q) return true;
+      if (item.title.toLowerCase().includes(q)) return true;
+      if (item.sources.some((s) => s.toLowerCase().includes(q))) return true;
+      return item.episodes.some(
+        (ep) =>
+          ep.label.toLowerCase().includes(q) ||
+          ep.title.toLowerCase().includes(q) ||
+          ep.sources.some((s) => s.toLowerCase().includes(q)),
+      );
+    });
+  }, [items, onlyFollowing, searchQuery]);
+
+  if (!enabled) {
+    return (
+      <section
+        data-testid="short-drama-locked"
+        className="rounded-3xl glass-card edge-light p-6 sm:p-8 text-center space-y-2.5"
+      >
+        <div className="w-11 h-11 mx-auto rounded-2xl bg-[var(--soft)] border border-[var(--stroke)] flex items-center justify-center text-[var(--ink)]">
+          <Lock className="w-5 h-5" />
+        </div>
+        <h2 className="text-base font-bold text-white">热门短剧专区已暂停显示</h2>
+        <p className="text-xs text-[var(--text-dim)] max-w-md mx-auto leading-relaxed">
+          当前处于锁屏或未登录状态，所有旧请求与本地浏览状态已清除。解锁或登录后将重新加载。
+        </p>
+      </section>
+    );
+  }
+
+  const isSniffing = busyAction?.type === 'sniff';
+  const isImporting = busyAction?.type === 'import';
+  const showSourcePanelDirectly = Boolean(state && !hasFeeds && !hasItems);
+  const showSourcePanel = showSourcePanelDirectly || sourcesOpen;
+
+  const renderSourceManager = (standaloneEmpty: boolean) => (
+    <section
+      data-testid="short-drama-source-panel"
+      className="rounded-3xl glass-card edge-light p-4 sm:p-5 space-y-4"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="space-y-1 min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="w-7 h-7 rounded-xl bg-[var(--soft)] border border-[var(--stroke)] flex items-center justify-center text-[var(--ink)] shrink-0">
+              <Rss className="w-3.5 h-3.5" />
+            </span>
+            <h2 className="text-sm sm:text-base font-bold text-white">
+              {standaloneEmpty
+                ? '添加来源，开始发现热门短剧'
+                : isAdmin
+                  ? '来源管理与公开源导入'
+                  : '来源管理与列表粘贴'}
+            </h2>
+          </div>
+          <p className="text-xs text-[var(--text-dim)] leading-relaxed">
+            {isAdmin
+              ? '公开榜单地址每行一个，或直接粘贴剧名和链接。请勿填写登录信息。'
+              : '每行粘贴一组剧名和链接，也可粘贴 RSS 或 JSON 内容。'}
+          </p>
+        </div>
+
+        {!standaloneEmpty ? (
+          <button
+            type="button"
+            onClick={() => setSourcesOpen(false)}
+            aria-label="收起来源管理"
+            className="p-1.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-[var(--text-dim)] hover:text-white cursor-pointer transition-colors shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        ) : null}
+      </div>
+
+      <form onSubmit={handleImport} className="space-y-3">
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+          <div className="sm:col-span-4 space-y-1">
+            <label htmlFor="short-drama-source-name" className="block text-[11px] text-[var(--text-dim)]">
+              来源名称（可选）
+            </label>
+            <input
+              id="short-drama-source-name"
+              type="text"
+              value={sourceName}
+              onChange={(e) => setSourceName(e.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="如：周末追更单"
+              disabled={isImporting}
+              className="w-full h-9 px-3 rounded-xl bg-white/[0.05] border border-[var(--stroke)] focus:border-[var(--stroke-hi)] focus:outline-none text-xs text-white placeholder:text-[var(--text-faint)] disabled:opacity-50"
+            />
+          </div>
+          <div className="sm:col-span-8 flex items-end justify-end">
+            <span className="text-[11px] text-[var(--text-faint)]">
+              提交成功后会自动清空输入框，已添加来源仅展示名称
+            </span>
+          </div>
+        </div>
+
+        <div className="space-y-1">
+          <label htmlFor="short-drama-source-content" className="block text-[11px] text-[var(--text-dim)]">
+            {isAdmin ? '公开源地址或剧目列表内容' : '剧目列表文本或 RSS / JSON 内容'}
+          </label>
+          <textarea
+            id="short-drama-source-content"
+            rows={4}
+            value={sourceContent}
+            onChange={(e) => setSourceContent(e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            disabled={isImporting}
+            placeholder={
+              isAdmin
+                ? '每行粘贴一个公开 RSS / JSON 地址，或直接粘贴剧名 + 链接、RSS / JSON 文本…'
+                : '粘贴剧目列表文本（如：剧名 + 链接），或公开 RSS / JSON 文本…'
+            }
+            className="w-full px-3 py-2.5 rounded-xl bg-white/[0.05] border border-[var(--stroke)] focus:border-[var(--stroke-hi)] focus:outline-none text-xs text-white placeholder:text-[var(--text-faint)] leading-relaxed resize-y disabled:opacity-50"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <span className="text-[11px] text-[var(--text-dim)]">
+            {isAdmin ? '最多 6 份来源。同名摘录会替换原列表。' : '移除来源不会影响已留在订阅池中的分集'}
+          </span>
+          <button
+            type="submit"
+            disabled={busyAction !== null || !sourceContent.trim()}
+            className="h-9 px-4 rounded-full cta-gem text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-opacity"
+          >
+            {isImporting ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Plus className="w-3.5 h-3.5" />
+            )}
+            {isImporting ? '正在添加…' : '添加来源'}
+          </button>
+        </div>
+      </form>
+
+      {hasFeeds ? (
+        <div className="pt-3 border-t border-[var(--stroke)] space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-semibold text-white">已添加来源（{feeds.length}）</div>
+            <div className="text-[11px] text-[var(--text-faint)]">移除来源不影响已留存订阅</div>
+          </div>
+
+          <div className="space-y-2">
+            {feeds.map((feed) => {
+              const isConfirming = confirmRemoveId === feed.id;
+              const isRemoving = busyAction?.type === 'remove' && busyAction.id === feed.id;
+              const updatedText = formatUpdatedAt(feed.updated_at);
+
+              return (
+                <div
+                  key={feed.id}
+                  className="rounded-2xl bg-white/[0.03] border border-[var(--stroke)] px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-semibold text-white truncate max-w-full">
+                        {feed.name}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-medium shrink-0">
+                        {MODE_LABELS[feed.mode]}
+                      </span>
+                      <span className="text-[11px] text-[var(--text-dim)] tabular-nums shrink-0">
+                        {feed.count} 条
+                      </span>
+                      {updatedText ? (
+                        <span className="text-[11px] text-[var(--text-faint)] tabular-nums shrink-0">
+                          更新 {updatedText}
+                        </span>
+                      ) : null}
+                    </div>
+                    {feed.warning ? (
+                      <p className="text-[11px] text-[var(--gold)] flex items-start gap-1 leading-snug">
+                        <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                        <span className="break-words">{feed.warning}</span>
+                      </p>
+                    ) : null}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {isConfirming ? (
+                      <>
+                        <span className="text-[11px] text-[var(--text-dim)] mr-1">
+                          确认移除？不影响已留存订阅
+                        </span>
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => handleRemoveFeed(feed.id)}
+                          className="h-7 px-2.5 rounded-full text-[11px] font-semibold text-white cursor-pointer disabled:opacity-50 inline-flex items-center gap-1"
+                          style={{
+                            backgroundColor: 'color-mix(in srgb, var(--danger) 28%, transparent)',
+                            border: '1px solid color-mix(in srgb, var(--danger) 55%, transparent)',
+                          }}
+                        >
+                          {isRemoving ? <RefreshCw className="w-3 h-3 animate-spin" /> : null}
+                          确认移除
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => setConfirmRemoveId(null)}
+                          className="h-7 px-2.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-[11px] text-white/85 cursor-pointer"
+                        >
+                          取消
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => setConfirmRemoveId(feed.id)}
+                        className="h-7 px-2.5 rounded-full bg-white/[0.05] hover:bg-white/[0.10] border border-[var(--stroke)] text-[11px] text-[var(--text-dim)] hover:text-[var(--danger)] inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 transition-colors"
+                      >
+                        <Trash2 className="w-3 h-3" /> 移除
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+
+  return (
+    <div className="space-y-4" data-testid="short-drama-view">
+      {/* 顶部轻控制台：概览 + 嗅探更新 + 折叠式来源管理 */}
+      <section className="rounded-3xl glass-card edge-light p-4 sm:p-5 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="px-2.5 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] font-semibold inline-flex items-center gap-1">
+                <Clapperboard className="w-3 h-3" /> 多源短剧嗅探
+              </span>
+              {state ? (
+                <span className="text-xs text-[var(--text-dim)] tabular-nums">
+                  {hasFeeds ? `${feeds.length} 个来源` : '未配置来源'}
+                  {hasItems ? ` · ${items.length} 部剧目` : ''}
+                  {followingCount > 0 ? ` · ${followingCount} 部关注` : ''}
+                </span>
+              ) : loading ? (
+                <span className="text-xs text-[var(--text-dim)]">正在读取短剧列表…</span>
+              ) : null}
+            </div>
+            <p className="text-xs text-[var(--text-dim)] leading-relaxed">
+              同剧分集查看。关注后排在前面，选中的剧集才会留进订阅池。
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="short-drama-sniff-btn"
+              disabled={!canFetch || busyAction !== null || loading}
+              onClick={handleSniff}
+              title={canFetch ? '同时拉取已配置的公开来源' : '拉取公开榜单需要管理员权限'}
+              className="h-9 px-4 rounded-full cta-gem text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-opacity"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSniffing ? 'animate-spin' : ''}`} />
+              {isSniffing ? '嗅探更新中…' : '嗅探更新'}
+            </button>
+
+            {!showSourcePanelDirectly ? (
+              <button
+                type="button"
+                data-testid="short-drama-sources-toggle"
+                onClick={() => setSourcesOpen((open) => !open)}
+                className="h-9 px-3.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--ink)]" />
+                <span>来源管理</span>
+                {hasFeeds ? (
+                  <span className="px-1.5 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] tabular-nums">
+                    {feeds.length}
+                  </span>
+                ) : null}
+                {sourcesOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        {state && !canFetch && hasFeeds ? (
+          <div className="text-[11px] text-[var(--text-faint)]">
+            你可以粘贴剧目列表。直接拉取站外榜单需要管理员权限。
+          </div>
+        ) : null}
+      </section>
+
+      {/* 操作反馈消息 */}
+      {feedbackText ? (
+        <div
+          role="status"
+          className="rounded-2xl px-3.5 py-2.5 border border-[var(--stroke-hi)] bg-[var(--soft)] flex items-start justify-between gap-2.5 text-xs text-white"
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <CheckCircle2 className="w-4 h-4 text-[var(--ink)] shrink-0 mt-0.5" />
+            <span className="leading-relaxed break-words">{feedbackText}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFeedbackText('')}
+            aria-label="关闭提示"
+            className="p-0.5 text-[var(--text-dim)] hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      ) : null}
+
+      {/* 部分源异常提示（保留旧结果） */}
+      {warningFeeds.length > 0 ? (
+        <div
+          role="alert"
+          className="rounded-2xl px-3.5 py-2.5 flex items-start justify-between gap-3 text-xs"
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--gold) 12%, transparent)',
+            border: '1px solid color-mix(in srgb, var(--gold) 34%, transparent)',
+          }}
+        >
+          <div className="flex items-start gap-2 min-w-0 text-[var(--gold)]">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-semibold">
+                部分来源更新异常，已保留现有结果（{warningFeeds.length} 个来源）
+              </div>
+              <div className="text-[11px] text-white/80 space-y-0.5">
+                {warningFeeds.slice(0, 3).map((wf) => (
+                  <div key={wf.id} className="break-words">
+                    {wf.name}：{wf.warning}
+                  </div>
+                ))}
+                {warningFeeds.length > 3 ? (
+                  <div>另有 {warningFeeds.length - 3} 个来源异常，可在来源管理中查看。</div>
+                ) : null}
+              </div>
+            </div>
+          </div>
+          {canFetch ? (
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={handleSniff}
+              className="h-7 px-3 rounded-full bg-white/[0.08] hover:bg-white/[0.15] border border-[var(--stroke)] text-[11px] text-white shrink-0 cursor-pointer disabled:opacity-45"
+            >
+              重试嗅探
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* 请求错误条（保留旧结果并支持重试） */}
+      {errorText && state ? (
+        <div
+          role="alert"
+          className="rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+          style={{
+            backgroundColor: 'color-mix(in srgb, var(--danger) 14%, transparent)',
+            border: '1px solid color-mix(in srgb, var(--danger) 38%, transparent)',
+          }}
+        >
+          <div className="flex items-center gap-2 text-white min-w-0">
+            <AlertTriangle className="w-4 h-4 text-[var(--danger)] shrink-0" />
+            <span className="break-words">{errorText}</span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => {
+                if (errorCanRetrySniff && canFetch) {
+                  handleSniff();
+                } else {
+                  void fetchState();
+                }
+              }}
+              className="h-7 px-3 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-[var(--stroke)] text-[11px] text-white cursor-pointer disabled:opacity-45"
+            >
+              {errorCanRetrySniff && canFetch ? '重试嗅探' : '重新加载'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setErrorText('');
+                setErrorCanRetrySniff(false);
+              }}
+              aria-label="关闭错误提示"
+              className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* 来源管理面板：空时直接引导，有内容时按需展开 */}
+      {showSourcePanel ? renderSourceManager(showSourcePanelDirectly) : null}
+
+      {/* 首次加载中 */}
+      {loading && !state ? (
+        <section className="rounded-3xl glass-card edge-light p-8 text-center space-y-2.5">
+          <RefreshCw className="w-5 h-5 mx-auto text-[var(--ink)] animate-spin" />
+          <div className="text-sm font-semibold text-white">正在加载热门短剧…</div>
+          <div className="text-xs text-[var(--text-dim)]">不会自动联网嗅探，只读取已保存的短剧列表</div>
+        </section>
+      ) : null}
+
+      {/* 首次加载失败（无旧结果） */}
+      {!loading && !state && errorText ? (
+        <section className="rounded-3xl glass-card edge-light p-8 text-center space-y-3">
+          <div className="w-11 h-11 mx-auto rounded-2xl bg-white/[0.06] border border-[var(--stroke)] flex items-center justify-center text-[var(--danger)]">
+            <AlertTriangle className="w-5 h-5" />
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-sm sm:text-base font-bold text-white">暂时没能打开热门短剧</h2>
+            <p className="text-xs text-[var(--text-dim)] max-w-md mx-auto">{errorText}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void fetchState()}
+            className="h-9 px-4 rounded-full cta-gem text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> 重新加载
+          </button>
+        </section>
+      ) : null}
+
+      {/* 已配置来源但暂无剧目 */}
+      {state && hasFeeds && !hasItems ? (
+        <section className="rounded-3xl glass-card edge-light p-7 sm:p-8 text-center space-y-3">
+          <div className="w-11 h-11 mx-auto rounded-2xl bg-[var(--soft)] border border-[var(--stroke)] flex items-center justify-center text-[var(--ink)]">
+            <Clapperboard className="w-5 h-5" />
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-sm sm:text-base font-bold text-white">还没有拿到剧目内容</h2>
+            <p className="text-xs text-[var(--text-dim)] max-w-md mx-auto leading-relaxed">
+              {canFetch
+                ? '来源已经就绪，点击「嗅探更新」即可同时拉取最新短剧列表，或继续添加更多来源。'
+                : '当前来源里还没有解析出剧目，可以打开来源管理粘贴新的剧目列表。'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            {canFetch ? (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={handleSniff}
+                className="h-9 px-4 rounded-full cta-gem text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSniffing ? 'animate-spin' : ''}`} />
+                {isSniffing ? '嗅探更新中…' : '立即嗅探更新'}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => setSourcesOpen(true)}
+              className="h-9 px-4 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-xs text-white/90 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--ink)]" /> 管理或补充来源
+            </button>
+          </div>
+        </section>
+      ) : null}
+
+      {/* 有剧目内容：轻搜索 + 只看关注 + 剧目分组卡片 */}
+      {hasItems ? (
+        <div className="space-y-3.5">
+          {/* 轻搜索与关注筛选条 */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="搜剧名、分集或来源…"
+                className="w-full h-9 pl-8 pr-8 rounded-full bg-white/[0.05] border border-[var(--stroke)] focus:border-[var(--stroke-hi)] focus:outline-none text-xs text-white placeholder:text-[var(--text-faint)]"
+              />
+              {searchQuery ? (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="清空搜索"
+                  className="p-1 text-[var(--text-dim)] hover:text-white absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setOnlyFollowing((v) => !v)}
+                className={`h-9 px-3.5 rounded-full border text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  onlyFollowing
+                    ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold'
+                    : 'bg-white/[0.05] hover:bg-white/[0.10] border-[var(--stroke)] text-white/85'
+                }`}
+              >
+                <Bookmark className={`w-3.5 h-3.5 ${onlyFollowing ? 'fill-current' : ''}`} />
+                <span>只看关注</span>
+                <span className="text-[11px] opacity-80 tabular-nums">{followingCount}</span>
+              </button>
+
+              <span className="text-[11px] text-[var(--text-faint)] tabular-nums">
+                {filteredItems.length} / {items.length} 部
+              </span>
+            </div>
+          </div>
+
+          {filteredItems.length === 0 ? (
+            <section className="rounded-3xl glass-card border border-[var(--stroke)] p-6 text-center space-y-2.5">
+              <div className="text-sm font-semibold text-white">
+                {onlyFollowing && followingCount === 0
+                  ? '还没有关注的短剧'
+                  : '没有找到符合条件的短剧'}
+              </div>
+              <p className="text-xs text-[var(--text-dim)]">
+                {onlyFollowing && followingCount === 0
+                  ? '在剧目卡片右上角点击「关注」，下次嗅探会优先展示你追的剧。'
+                  : '试试换个关键词，或关闭「只看关注」查看全部剧目。'}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {searchQuery ? (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="h-8 px-3.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-[var(--stroke)] text-xs text-white cursor-pointer"
+                  >
+                    清空搜索
+                  </button>
+                ) : null}
+                {onlyFollowing ? (
+                  <button
+                    type="button"
+                    onClick={() => setOnlyFollowing(false)}
+                    className="h-8 px-3.5 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] text-xs text-[var(--ink)] font-semibold cursor-pointer"
+                  >
+                    查看全部剧目
+                  </button>
+                ) : null}
+              </div>
+            </section>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5 items-start">
+              {filteredItems.map((item) => {
+                const isExpanded = Boolean(expandedKeys[item.key]);
+                const isFollowingBusy = busyAction?.type === 'follow' && busyAction.key === item.key;
+                const savedCount = item.episodes.filter((ep) => ep.kind !== 'page' && ep.saved).length;
+                const hasNonPageEpisodes = item.episodes.some((ep) => ep.kind !== 'page');
+
+                return (
+                  <article
+                    key={item.key}
+                    data-testid="short-drama-card"
+                    className={`rounded-3xl glass-card overflow-hidden transition-colors ${
+                      isExpanded ? 'border-[var(--stroke-hi)]' : 'border-[var(--stroke)]'
+                    }`}
+                  >
+                    {/* 剧目摘要区（偏剧目而非资源列表） */}
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      aria-expanded={isExpanded}
+                      onClick={() => toggleExpand(item.key)}
+                      onKeyDown={(e) => {
+                        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                          e.preventDefault();
+                          toggleExpand(item.key);
+                        }
+                      }}
+                      className="p-4 space-y-3 cursor-pointer hover:bg-white/[0.02] transition-colors"
+                    >
+                      {/* 顶部行：真实热度依据（来源榜位或来源数）+ 关注按钮 */}
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          {item.ranked && item.rank > 0 ? (
+                            <span
+                              className="px-2 py-0.5 rounded-full text-[11px] font-semibold tabular-nums inline-flex items-center gap-1 border"
+                              style={
+                                item.rank <= 3
+                                  ? {
+                                      backgroundColor: 'color-mix(in srgb, var(--gold) 16%, transparent)',
+                                      borderColor: 'color-mix(in srgb, var(--gold) 38%, transparent)',
+                                      color: 'var(--gold)',
+                                    }
+                                  : {
+                                      backgroundColor: 'var(--soft)',
+                                      borderColor: 'var(--stroke)',
+                                      color: 'var(--ink)',
+                                    }
+                              }
+                            >
+                              <Flame className="w-3 h-3 shrink-0" />
+                              <span className="max-w-[8rem] truncate">{item.rank_source || '来源榜'}</span> #{item.rank}
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-[11px] text-[var(--text-dim)] tabular-nums inline-flex items-center gap-1">
+                              <Layers className="w-3 h-3 text-[var(--ink)] shrink-0" />
+                              {item.sources.length > 1
+                                ? `${item.sources.length} 个来源汇总`
+                                : '当前列表'}
+                            </span>
+                          )}
+
+                          {item.ranked && item.sources.length > 1 ? (
+                            <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-[var(--stroke)] text-[11px] text-[var(--text-dim)] tabular-nums">
+                              {item.sources.length} 个来源
+                            </span>
+                          ) : null}
+
+                          <span className="px-2 py-0.5 rounded-full bg-white/[0.05] border border-[var(--stroke)] text-[11px] text-white/80 tabular-nums">
+                            {item.episode_count ? String(item.episode_count) + ' 集' : ''}
+                            {item.episode_count !== item.episodes.length
+                              ? (item.episode_count ? ' · ' : '') + item.episodes.length + ' 条线索'
+                              : ''}
+                          </span>
+
+                          {savedCount > 0 ? (
+                            <span className="px-2 py-0.5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] font-medium tabular-nums">
+                              {savedCount} 集在订阅池
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          title="关注后下次嗅探优先看"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleFollow(item);
+                          }}
+                          className={`h-7 px-2.5 rounded-full border text-[11px] inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 transition-colors ${
+                            item.following
+                              ? 'bg-[var(--soft)] border-[var(--stroke-hi)] text-[var(--ink)] font-semibold'
+                              : 'bg-white/[0.05] hover:bg-white/[0.12] border-[var(--stroke)] text-white/80'
+                          }`}
+                        >
+                          {isFollowingBusy ? (
+                            <RefreshCw className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Bookmark className={`w-3 h-3 ${item.following ? 'fill-current' : ''}`} />
+                          )}
+                          {item.following ? '已关注' : '关注'}
+                        </button>
+                      </div>
+
+                      {/* 剧目主标题 */}
+                      <h3 className="text-[15px] sm:text-base font-bold text-white leading-snug break-words">
+                        {item.title}
+                      </h3>
+
+                      {/* 来源标签 + 展开分集入口 */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          {item.sources.slice(0, 3).map((src) => (
+                            <span
+                              key={src}
+                              className="px-2 py-0.5 rounded-full bg-white/[0.04] border border-[var(--stroke)] text-[11px] text-[var(--text-dim)] max-w-[140px] truncate"
+                            >
+                              {src}
+                            </span>
+                          ))}
+                          {item.sources.length > 3 ? (
+                            <span className="text-[11px] text-[var(--text-faint)] tabular-nums">
+                              +{item.sources.length - 3}
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <span className="text-[11px] font-medium text-[var(--ink)] inline-flex items-center gap-1 shrink-0">
+                          {isExpanded ? '收起分集' : '查看分集与来源'}
+                          {isExpanded ? (
+                            <ChevronUp className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          )}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* 展开的分集与来源列表 */}
+                    {isExpanded ? (
+                      <div className="border-t border-[var(--stroke)] bg-black/25 px-3.5 py-3 space-y-2.5">
+                        {item.episodes.length === 0 ? (
+                          <div className="py-3 text-center text-xs text-[var(--text-dim)]">
+                            当前来源暂未列出具体分集
+                          </div>
+                        ) : (
+                          <>
+                            <div className="space-y-2">
+                              {item.episodes.map((ep, epIdx) => {
+                                const isKeeping = busyAction?.type === 'keep' && busyAction.id === ep.id;
+                                const safePageUrl = ep.kind === 'page' ? getSafeHttpUrl(ep.page_url) : null;
+                                const showEpTitle = Boolean(ep.title && ep.title !== ep.label);
+
+                                return (
+                                  <div
+                                    key={`${ep.id}-${epIdx}`}
+                                    className="rounded-2xl bg-white/[0.03] border border-[var(--stroke)] p-2.5 sm:p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                                  >
+                                    <div className="min-w-0 space-y-1">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="px-2 py-0.5 rounded-lg bg-[var(--soft)] text-[var(--ink)] text-[11px] font-mono font-semibold shrink-0">
+                                          {ep.label}
+                                        </span>
+                                        <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-[var(--text-dim)] shrink-0">
+                                          {KIND_LABELS[ep.kind]}
+                                        </span>
+                                        {ep.size_text ? (
+                                          <span className="text-[11px] text-[var(--text-faint)] tabular-nums shrink-0">
+                                            {ep.size_text}
+                                          </span>
+                                        ) : null}
+                                      </div>
+
+                                      {showEpTitle ? (
+                                        <div className="text-xs text-white/90 leading-snug break-words">
+                                          {ep.title}
+                                        </div>
+                                      ) : null}
+
+                                      {ep.sources.length > 0 ? (
+                                        <div className="flex flex-wrap items-center gap-1 text-[11px] text-[var(--text-faint)]">
+                                          <span>来源：</span>
+                                          <span>{ep.sources.join(' · ')}</span>
+                                        </div>
+                                      ) : null}
+                                    </div>
+
+                                    <div className="flex items-center justify-end shrink-0">
+                                      {ep.kind === 'page' ? (
+                                        safePageUrl ? (
+                                          <a
+                                            href={safePageUrl}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            title="在新标签页打开来源页"
+                                            className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.14] border border-[var(--stroke)] text-[11px] font-medium text-white inline-flex items-center gap-1 transition-colors"
+                                          >
+                                            来源页 <ExternalLink className="w-3 h-3 text-[var(--ink)]" />
+                                          </a>
+                                        ) : (
+                                          <span className="text-[11px] text-[var(--text-faint)]">
+                                            暂无可用来源页
+                                          </span>
+                                        )
+                                      ) : ep.saved ? (
+                                        <span className="h-8 px-3 rounded-full bg-[var(--soft)] border border-[var(--stroke-hi)] text-[11px] font-semibold text-[var(--ink)] inline-flex items-center gap-1">
+                                          <Check className="w-3.5 h-3.5" /> 已在订阅池
+                                        </span>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={busyAction !== null}
+                                          onClick={() => handleKeepEpisode(ep)}
+                                          className="h-8 px-3 rounded-full cta-gem text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 transition-opacity"
+                                        >
+                                          {isKeeping ? (
+                                            <RefreshCw className="w-3 h-3 animate-spin" />
+                                          ) : (
+                                            <Plus className="w-3.5 h-3.5" />
+                                          )}
+                                          {isKeeping ? '留存中…' : '留在订阅池'}
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            {hasNonPageEpisodes ? (
+                              <p className="text-[11px] text-[var(--text-faint)] pt-0.5">
+                                仅点选「留在订阅池」的分集才会保留在订阅池里，不会自动下载。
+                              </p>
+                            ) : null}
+                          </>
+                        )}
+                      </div>
+                    ) : null}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+};

@@ -201,7 +201,10 @@ def build_m35_router() -> APIRouter:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.discovery.get_facet_co_tags(kind, facet_id, name=name, limit=limit, user_id=principal.user_id)
+        return ctx.discovery.get_facet_co_tags(
+            kind, facet_id, name=name, limit=limit, user_id=principal.user_id,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.post("/facets/{kind}/{facet_id}/favorite")
     async def v1_facet_favorite(
@@ -334,7 +337,9 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/actors/{actor_id}/stills")
     def v1_actor_stills(actor_id: int, limit: int = 12, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.discovery.get_actor_stills(actor_id, limit=limit)
+        return ctx.discovery.get_actor_stills(
+            actor_id, limit=limit, allowed_library_keys=resolve_allowed_library_keys(ctx, _user), ctx=ctx,
+        )
 
     @router.get("/actors/{actor_id}/series")
     def v1_actor_series(actor_id: int, limit: int = 24, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
@@ -388,8 +393,10 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/catalog/items/{canonical_key}/facets")
     def v1_item_facets(canonical_key: str, _user: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, _user, canonical_key=canonical_key)
         try:
-            return ctx.discovery.get_item_facets(canonical_key, sign_fn=_sign_fn(ctx))
+            owner = _user.user_id if _user.auth_mode not in ("scoped_token", "cast") else 0
+            return ctx.discovery.get_item_facets(canonical_key, user_id=owner, sign_fn=_sign_fn(ctx))
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

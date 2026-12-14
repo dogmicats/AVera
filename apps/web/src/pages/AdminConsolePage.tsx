@@ -82,6 +82,7 @@ import { ScraperCenterPanel } from '@/components/admin/ScraperCenterPanel';
 import { TaskLogsPanel } from '@/components/admin/TaskLogsPanel';
 import { SubtitleWorkbenchPanel } from '@/components/admin/SubtitleWorkbenchPanel';
 import { UsersAndSessionsPanel } from '@/components/admin/UsersAndSessionsPanel';
+import { ServerPathGuide, useServerEnvironment } from '@/components/admin/ServerPathGuide';
 
 type AdminTab = 'overview' | 'sources' | 'cleanup' | 'scraper' | 'logs' | 'ai' | 'subtitles' | 'plugins' | 'system';
 
@@ -264,6 +265,7 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoCleanup: () => void; 
 }) => {
   const qc = useQueryClient();
   const { pushToast } = useApp();
+  const serverEnv = useServerEnvironment();
   const [runningJob, setRunningJob] = useState('');
   const [diagModal, setDiagModal] = useState<{ title: string; json: string } | null>(null);
   const [harnessCfg, setHarnessCfg] = useState<ExternalHarnessConfig>(() => loadExternalHarnessConfig());
@@ -315,21 +317,24 @@ const OverviewTab: React.FC<{ onGoLibrary: () => void; onGoCleanup: () => void; 
         </GlassCapsule>
       </div>
 
-      {/* 首次空片库引导：直接推荐旧版 Amane 搬家 */}
+      {/* 首次空片库引导：按服务端环境给出准确引导 */}
       {libs.length === 0 ? (
-        <div className="glass-card p-5 border-[rgba(var(--ink-rgb),0.4)] bg-[rgba(var(--accent-rgb),0.08)] flex flex-wrap items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="text-sm font-bold text-white">刚开始使用 AVera？</div>
-            <div className="text-xs text-[var(--text-dim)]">
-              可一键从旧版 Amane 无痛迁入全部片库、收藏、观看进度与字幕，或直接接入新的本地/网盘目录。
+        <div className="glass-card p-5 border-[var(--stroke-hi)] bg-[var(--soft)] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="text-sm font-bold text-white">刚开始使用 AVera？</div>
+              <div className="text-xs text-[var(--text-dim)] leading-relaxed break-words">
+                可以先接入一个影片文件夹，或从旧片库带回收藏和观看进度。
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2 shrink-0">
+              <PrimaryCta size="sm" onClick={onOpenMigration}>
+                <ArrowRightLeft className="w-3.5 h-3.5" /> 三步搬家向导
+              </PrimaryCta>
+              <GlassCapsule size="sm" onClick={onGoLibrary}>接入新片库</GlassCapsule>
             </div>
           </div>
-          <div className="flex gap-2">
-            <PrimaryCta size="sm" onClick={onOpenMigration}>
-              <ArrowRightLeft className="w-3.5 h-3.5" /> 三步搬家向导
-            </PrimaryCta>
-            <GlassCapsule size="sm" onClick={onGoLibrary}>接入新片库</GlassCapsule>
-          </div>
+          <ServerPathGuide variant="empty_admin" env={serverEnv} compact />
         </div>
       ) : null}
 

@@ -235,7 +235,7 @@ _PUBLIC_INDEXERS = {
 }
 
 
-def _feed_resources(text: str) -> list[dict[str, Any]]:
+def _feed_resources(text: str, *, series_metadata: bool = False) -> list[dict[str, Any]]:
     """RSS/Torznab, including feeds with a torrent enclosure or just an info hash."""
     if "<!ENTITY" in text.upper():
         return []
@@ -258,6 +258,8 @@ def _feed_resources(text: str) -> list[dict[str, Any]]:
             if tag == "attr":
                 fields[child.get("name", "").lower()] = child.get("value", "")
             elif tag == "enclosure":
+                if series_metadata and child.get("type", "").lower().startswith("image/"):
+                    continue
                 fields["url"] = child.get("url", "")
                 fields["length"] = child.get("length", "")
             else:
@@ -271,7 +273,10 @@ def _feed_resources(text: str) -> list[dict[str, Any]]:
             body = html.unescape(fields.get("description", ""))
             match = _MAGNET_RE.search(body) or _ED2K_RE.search(body)
             uri = match[0] if match else fields.get("url") or fields.get("link")
-        out.append({"title": title, "uri": uri, "size": size})
+        item = {"title": title, "uri": uri, "size": size}
+        if series_metadata:
+            item.update({k: fields[k] for k in ("series", "rank", "season", "episode") if k in fields})
+        out.append(item)
     return out
 
 

@@ -74,6 +74,7 @@ import { useApp } from '@/state/appStore';
 import { AmbientBackdrop, GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { LightboxModal } from './LightboxModal';
 import { MiniPlayerBar } from './MiniPlayerBar';
+import { ServerPathGuide, useServerEnvironment } from '@/components/admin/ServerPathGuide';
 import type { PublicLoginUser, SmartSearchResponse } from '@/types/amane';
 
 export const GlobalOverlays: React.FC = () => {
@@ -1412,6 +1413,7 @@ const ConnectServerModal: React.FC = () => {
   } = useApp();
 
   const isDesktop = isTauriRuntime();
+  const serverEnv = useServerEnvironment();
   const [step, setStep] = useState<'login' | 'server' | 'qr'>('login');
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
@@ -1934,6 +1936,10 @@ const ConnectServerModal: React.FC = () => {
                   切换服务器
                 </button>
               </div>
+            ) : null}
+
+            {setupRequired ? (
+              <ServerPathGuide variant="setup_admin" env={serverEnv} compact />
             ) : null}
 
             {/* Emby 成员头像墙 OR 手动输入用户名 */}

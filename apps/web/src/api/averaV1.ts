@@ -16,6 +16,7 @@ export interface CreatorV1 {
   id: number;
   name: string;
   avatar_url?: string;
+  preview_images?: string[];
   preview_posters?: string[];
   platform?: string;
   item_count: number;

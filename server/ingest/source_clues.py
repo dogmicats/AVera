@@ -36,7 +36,14 @@ def dedup_links(links: list[str]) -> list[str]:
     return list(seen.values())
 
 
-def keep_creator_clue(pool, user_id: int, title: str, uri: str) -> dict:
+_ORIGIN_NAMES = {"creator": "创作者", "companion": "浏览器伴侣", "drama": "热门短剧"}
+
+
+def clue_label(origin: str) -> str:
+    return _ORIGIN_NAMES[origin]
+
+
+def keep_creator_clue(pool, user_id: int, title: str, uri: str, *, origin: str = "creator") -> dict:
     from server.ingest.pool import extract_all_numbers
 
     link = uri.strip()
@@ -45,13 +52,14 @@ def keep_creator_clue(pool, user_id: int, title: str, uri: str) -> dict:
     if not identity or len(parsed) != 1 or resource_identity(parsed[0]["uri"]) != identity:
         raise ValueError("这条线索缺少可核对的文件标识，请使用原有的复制入口。")
     title = _safe_label(title) or _safe_label(parsed[0]["title"]) or "创作者作品"
-    numbers = extract_all_numbers(title + " " + parsed[0]["title"])
+    # Episode numbers such as EP-01 never identify a library film.
+    numbers = [] if origin == "drama" else extract_all_numbers(title + " " + parsed[0]["title"])
     # A compilation or untitled post is a personal lead only. Do not invent a
     # catalog match from a creator's name, an approximate title or a date.
     key = numbers[0] if len(numbers) == 1 else "CR-" + hashlib.sha256(identity.encode()).hexdigest()[:24].upper()
     result = pool.ingest_items(
         [{"canonical_key": key, "title": title, "state": "wanted", "links": [link]}],
-        user_id=user_id, source_channel="manual_mcp", clue_origin="creator",
+        user_id=user_id, source_channel="manual_mcp", clue_origin=origin,
     )
     if not result["results"]:
         raise ValueError("此条目未加入。请检查订阅池的手动录入开关和过滤条件。")
@@ -70,7 +78,7 @@ def keep_creator_clue(pool, user_id: int, title: str, uri: str) -> dict:
 def add_clue(conn, user_id: int, key: str, origin: str, links: list[str], note: str, now: str,
              *, can_add: bool) -> dict | None:
     """Converge only explicit companion / creator hints; preserve distinct channel subscriptions."""
-    if origin not in ("creator", "companion"):
+    if origin not in _ORIGIN_NAMES:
         return None
     row = conn.execute(
         "SELECT id,meta_json,decision,ingest_note FROM subscription_pool_items "
@@ -78,6 +86,23 @@ def add_clue(conn, user_id: int, key: str, origin: str, links: list[str], note: 
         "(channel='manual_mcp' AND json_extract(meta_json,'$.creator_clue')=1)) "
         "ORDER BY decision='wanted' DESC,id LIMIT 1", (user_id, key),
     ).fetchone()
+    if not row and links:
+        # A kept episode may already have a named subscription from a creator
+        # or the companion. Merge only when the actual file identity agrees.
+        ids = {resource_identity(link) for link in links}
+        ids.discard("")
+        if len(ids) == 1 and (origin == "drama" or len(links) == 1):
+            for candidate in conn.execute(
+                "SELECT id,meta_json,decision,ingest_note,canonical_key FROM subscription_pool_items "
+                "WHERE user_id=? AND (channel='userscript_import' OR "
+                "(channel='manual_mcp' AND json_extract(meta_json,'$.creator_clue')=1)) "
+                "AND (? OR json_extract(meta_json,'$.drama_clue')=1) "
+                "ORDER BY decision='wanted' DESC,id", (user_id, origin == "drama"),
+            ):
+                old = json.loads(candidate["meta_json"]).get("links", [])
+                if any(isinstance(link, str) and resource_identity(link) in ids for link in old):
+                    row, key = candidate, candidate["canonical_key"]
+                    break
     if not row:
         return None
     state = row["decision"]
@@ -88,8 +113,9 @@ def add_clue(conn, user_id: int, key: str, origin: str, links: list[str], note: 
     notes = list(dict.fromkeys([row["ingest_note"], *meta.get("clue_notes", []), note]))
     notes = [s for s in notes if s][:12]
     updated["clue_notes"] = notes
-    updated["origins"] = list(dict.fromkeys([*meta.get("origins", ["浏览器伴侣"]),
-                                             "创作者" if origin == "creator" else "浏览器伴侣"]))
+    updated["origins"] = list(dict.fromkeys([*meta.get("origins", ["浏览器伴侣"]), clue_label(origin)]))
+    if origin == "drama":
+        updated["drama_clue"] = True
     updated["links"] = dedup_links([*meta.get("links", []), *links])[:48]
     if can_add and state in ("new", "pending"):
         state = "wanted"

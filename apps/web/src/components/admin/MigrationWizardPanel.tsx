@@ -35,6 +35,14 @@ import {
 import { useApp } from '@/state/appStore';
 import { GlassCapsule, PrimaryCta } from '@/components/ui/GlassKit';
 import { MediaSlimmerCard } from '@/components/admin/MigrationAndCaretakerPanels';
+import {
+  getServerEnvironment,
+  isWindowsDriveRoot,
+  normalizeLocalDirPath,
+  ServerDirBrowser,
+  ServerPathGuide,
+  validateLocalDirPath,
+} from '@/components/admin/ServerPathGuide';
 
 const TABLE_LABELS: Record<string, string> = {
   catalog_items: '影片档案',
@@ -161,6 +169,7 @@ type MigrationPersona =
 export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ onGoLibrary }) => {
   const qc = useQueryClient();
   const { capabilities, pushToast } = useApp();
+  const serverEnv = getServerEnvironment(capabilities);
   const [persona, setPersona] = useState<MigrationPersona>('amane_harmony');
 
   // --- Amane (Harmony / 原版共用后台断点进度引擎) ---
@@ -200,6 +209,8 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
   const [nfoStrmOnLocalSsd, setNfoStrmOnLocalSsd] = useState(false);
   const [nfoName, setNfoName] = useState('');
   const [nfoPath, setNfoPath] = useState('');
+  const [nfoBrowseOpen, setNfoBrowseOpen] = useState(false);
+  const [nfoPathError, setNfoPathError] = useState('');
   const [nfoBusy, setNfoBusy] = useState(false);
 
   // --- Jvedio .sqlite 上传预检导入 ---
@@ -250,10 +261,10 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
     setErrMsg('');
     try {
       const payload = {
-        legacy_dir: legacyDir.trim(),
-        legacy_user_dir: persona === 'amane_upstream' ? '' : legacyUserDir.trim(),
-        legacy_resources_dir: legacyResDir.trim(),
-        translations_db_path: translationsDb.trim(),
+        legacy_dir: normalizeLocalDirPath(legacyDir),
+        legacy_user_dir: persona === 'amane_upstream' ? '' : normalizeLocalDirPath(legacyUserDir),
+        legacy_resources_dir: normalizeLocalDirPath(legacyResDir),
+        translations_db_path: normalizeLocalDirPath(translationsDb),
         link_mode: linkMode,
         include_resources: true,
         resources_mode: smartWebp ? 'smart_webp' : 'referenced_only',
@@ -348,13 +359,19 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
   };
 
   const handleNfoConnect = async () => {
-    if (!nfoPath.trim()) {
-      pushToast('请填写文件夹路径（如 /media/JAV）', 'danger');
+    const check = validateLocalDirPath(nfoPath, serverEnv);
+    if (!check.ok) {
+      const msg = check.error || '请填写正确的文件夹路径';
+      setNfoPathError(msg);
+      pushToast(msg, 'danger');
       return;
     }
+    setNfoPathError('');
+    const cleanPath = check.path;
+    const attachWord = serverEnv === 'docker' ? '只读挂载' : '只读接入';
     setNfoBusy(true);
     try {
-      const cleanName = nfoName.trim() || nfoPath.trim().replace(/\\/g, '/').split('/').filter(Boolean).pop() || '本地片库';
+      const cleanName = nfoName.trim() || cleanPath.replace(/\\/g, '/').split('/').filter(Boolean).pop() || '本地片库';
       const libKey = `nfo_${Date.now().toString(36)}`;
       const isStrmLocalSsd = nfoProvider === 'strm' && nfoStrmOnLocalSsd;
       const isCloudMount = nfoProvider === 'strm' && !isStrmLocalSsd;
@@ -363,7 +380,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
         library_key: libKey,
         name: cleanName,
         provider: nfoProvider,
-        root_path: nfoPath.trim(),
+        root_path: cleanPath,
         read_only: true,
         is_cloud_mount: isCloudMount,
         ...(isStrmLocalSsd ? { config: { local_placeholders: true } } : {}),
@@ -373,6 +390,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
       );
       setNfoName('');
       setNfoPath('');
+      setNfoBrowseOpen(false);
       setNfoStrmOnLocalSsd(false);
       void qc.invalidateQueries({ queryKey: ['v1-libs'] });
 
@@ -380,12 +398,12 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
         if (created?.initial_scan_started === true) {
           pushToast(
             isStrmLocalSsd
-              ? `已只读挂载本地 .strm 目录「${cleanName}」，后台已开始渐进扫描，翻看片库不会连接远端正片`
-              : `已只读挂载「${cleanName}」，后台已开始读取 .nfo 与封面，现在即可去片库查看`,
+              ? `已${attachWord}本地 .strm 目录「${cleanName}」，后台已开始渐进扫描，翻看片库不会连接远端正片`
+              : `已${attachWord}「${cleanName}」，后台已开始读取 .nfo 与封面，现在即可去片库查看`,
             'accent',
           );
         } else {
-          pushToast(`已只读挂载「${cleanName}」，本次未自动启动扫描，可前往「管理片源」手动扫描`, 'info');
+          pushToast(`已${attachWord}「${cleanName}」，本次未自动启动扫描，可前往「管理片源」手动扫描`, 'info');
         }
         return;
       }
@@ -393,12 +411,12 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
       try {
         const scanRes = await scanV1Library(libKey);
         const feedback = evaluateManualScanResult(scanRes, {
-          createdPrefix: `已只读挂载「${cleanName}」`,
+          createdPrefix: `已${attachWord}「${cleanName}」`,
           actionWord: '扫描',
         });
         pushToast(feedback.message, feedback.tone);
       } catch {
-        pushToast(`已只读挂载「${cleanName}」，但本次扫描未能完成，请前往「管理片源」手动重新扫描`, 'danger');
+        pushToast(`已${attachWord}「${cleanName}」，但本次扫描未能完成，请前往「管理片源」手动重新扫描`, 'danger');
       }
     } catch (e) {
       pushToast(sanitizeUserError(e, '接入目录失败'), 'danger');
@@ -533,10 +551,18 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
                   {persona === 'amane_upstream'
                     ? autoInfo?.ready
                       ? '已识别原版 Amane 主库目录（仅迁移主片库、演员与封面）'
-                      : '请填写原版 Amane 数据目录（含 amane.db）'
+                      : serverEnv === 'windows'
+                        ? '请填写运行服务的 Windows 上原版 Amane 数据目录（含 amane.db）'
+                        : serverEnv === 'docker'
+                          ? '请填写容器内原版 Amane 数据目录（含 amane.db）'
+                          : '请填写原版 Amane 数据目录（含 amane.db）'
                     : autoInfo?.ready
                       ? `已自动识别旧版目录（${autoInfo.has_user_db ? '主库 + 个人观影记忆 + 字幕与 AI 完整就绪' : '主库就绪'}）`
-                      : '未检测到默认挂载目录，请填写下方路径'}
+                      : serverEnv === 'windows'
+                        ? '未检测到默认旧版数据目录，请填写下方 Windows 文件夹路径'
+                        : serverEnv === 'docker'
+                          ? '未检测到默认挂载目录，请填写下方容器内路径'
+                          : '未检测到默认旧版数据目录，请填写下方路径'}
                 </span>
               </div>
               <button
@@ -549,41 +575,56 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
             </div>
 
             {showAdvPath || !autoInfo?.ready ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs pt-1">
-                <input
-                  value={legacyDir}
-                  onChange={(e) => setLegacyDir(e.target.value)}
-                  placeholder="① 旧版 Amane 主库目录（含 amane.db，挂载容器可留空）"
-                  className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-                />
-                {persona === 'amane_harmony' ? (
+              <div className="space-y-2.5 pt-1">
+                <ServerPathGuide variant="migration_amane" env={serverEnv} compact />
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
                   <input
-                    value={legacyUserDir}
-                    onChange={(e) => setLegacyUserDir(e.target.value)}
-                    placeholder="② 旧版 amane-user 观影数据目录（留空自动识别）"
-                    className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+                    value={legacyDir}
+                    onChange={(e) => setLegacyDir(e.target.value)}
+                    placeholder={
+                      serverEnv === 'windows'
+                        ? '① 旧版 Amane 主库目录（含 amane.db，如 D:\\Amane\\data）'
+                        : serverEnv === 'docker'
+                          ? '① 旧版 Amane 主库目录（容器内路径，如 /legacy/amane-data，已映射默认位置可留空）'
+                          : '① 旧版 Amane 主库目录（含 amane.db，留空尝试自动识别）'
+                    }
+                    className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white min-w-0"
                   />
-                ) : null}
-                <input
-                  value={legacyResDir}
-                  onChange={(e) => setLegacyResDir(e.target.value)}
-                  placeholder="③ 独立缩略图/资源目录 amane-resources（可选）"
-                  className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-                />
-                <input
-                  value={translationsDb}
-                  onChange={(e) => setTranslationsDb(e.target.value)}
-                  placeholder="④ 翻译缓存 translations.db（可选，留空自动查找）"
-                  className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
-                />
-                <div className="md:col-span-2 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-dim)]">
-                  <span>图片与字幕搬运方式：</span>
-                  <GlassCapsule size="sm" active={linkMode === 'copy'} onClick={() => setLinkMode('copy')}>
-                    复制一份（稳妥通用）
-                  </GlassCapsule>
-                  <GlassCapsule size="sm" active={linkMode === 'hardlink'} onClick={() => setLinkMode('hardlink')}>
-                    同盘硬链接（零额外占空间）
-                  </GlassCapsule>
+                  {persona === 'amane_harmony' ? (
+                    <input
+                      value={legacyUserDir}
+                      onChange={(e) => setLegacyUserDir(e.target.value)}
+                      placeholder={
+                        serverEnv === 'windows'
+                          ? '② 旧版 amane-user 观影数据目录（如 D:\\Amane\\user，留空自动识别）'
+                          : serverEnv === 'docker'
+                            ? '② 旧版 amane-user 观影数据目录（容器内路径，留空自动识别）'
+                            : '② 旧版 amane-user 观影数据目录（留空自动识别）'
+                      }
+                      className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white min-w-0"
+                    />
+                  ) : null}
+                  <input
+                    value={legacyResDir}
+                    onChange={(e) => setLegacyResDir(e.target.value)}
+                    placeholder="③ 独立缩略图/资源目录 amane-resources（可选）"
+                    className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white min-w-0"
+                  />
+                  <input
+                    value={translationsDb}
+                    onChange={(e) => setTranslationsDb(e.target.value)}
+                    placeholder="④ 翻译缓存 translations.db（可选，留空自动查找）"
+                    className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white min-w-0"
+                  />
+                  <div className="md:col-span-2 flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-dim)]">
+                    <span>图片与字幕搬运方式：</span>
+                    <GlassCapsule size="sm" active={linkMode === 'copy'} onClick={() => setLinkMode('copy')}>
+                      复制一份（稳妥通用）
+                    </GlassCapsule>
+                    <GlassCapsule size="sm" active={linkMode === 'hardlink'} onClick={() => setLinkMode('hardlink')}>
+                      同盘硬链接（零额外占空间）
+                    </GlassCapsule>
+                  </div>
                 </div>
               </div>
             ) : null}
@@ -877,9 +918,10 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
       {/* ==================== 4. 本地目录 / NFO (MDCx / JavSP / Kodi) ==================== */}
       {persona === 'local_nfo' ? (
         <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3 text-xs">
-          <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">
-            AVera 原生秒读影片旁的 <code className="text-white">.nfo</code>、<code className="text-white">-poster.jpg</code>、<code className="text-white">-fanart.jpg</code> 与 <code className="text-white">extrafanart/</code>，零重复刮削、零改动原盘文件，并自动跳过花絮短片。如果平时同时用 Emby 播这些片，挂完目录后切去上方「Emby / Jellyfin」选「仅同步多年观影记忆」即可无缝合并历史记录。
+          <div className="text-[11px] text-[var(--text-dim)] leading-relaxed break-words">
+            AVera 原生秒读影片旁的 <code className="text-white">.nfo</code>、<code className="text-white">-poster.jpg</code>、<code className="text-white">-fanart.jpg</code> 与 <code className="text-white">extrafanart/</code>，零重复刮削、零改动原盘文件，并自动跳过花絮短片。如果平时同时用 Emby 播这些片，接入目录后切去上方「Emby / Jellyfin」选「仅同步多年观影记忆」即可无缝合并历史记录。
           </div>
+          <ServerPathGuide variant="migration_local" env={serverEnv} compact />
           <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
             <select
               value={nfoProvider}
@@ -888,24 +930,65 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
                 setNfoProvider(next);
                 if (next !== 'strm') setNfoStrmOnLocalSsd(false);
               }}
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white min-w-0"
             >
-              <option value="local" className="bg-[#16131c]">本地硬盘 / NAS 目录</option>
-              <option value="strm" className="bg-[#16131c]">网盘虚拟库（.strm）</option>
+              <option value="local" className="bg-[var(--card)] text-white">
+                {serverEnv === 'windows'
+                  ? '本地文件夹 / UNC 共享'
+                  : serverEnv === 'docker'
+                    ? '本地硬盘 / 容器已挂载目录'
+                    : '本地硬盘 / NAS 目录'}
+              </option>
+              <option value="strm" className="bg-[var(--card)] text-white">网盘虚拟库（.strm）</option>
             </select>
             <input
               value={nfoName}
               onChange={(e) => setNfoName(e.target.value)}
-              placeholder="显示名称（如：NAS 主片库）"
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              placeholder={
+                serverEnv === 'windows'
+                  ? '显示名称（如：本机主片库）'
+                  : serverEnv === 'docker'
+                    ? '显示名称（如：NAS 主片库）'
+                    : '显示名称（如：主片库）'
+              }
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white min-w-0"
             />
             <input
               value={nfoPath}
-              onChange={(e) => setNfoPath(e.target.value)}
-              placeholder="文件夹路径（如 /media/JAV）"
-              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
+              onChange={(e) => {
+                setNfoPath(e.target.value);
+                if (nfoPathError) setNfoPathError('');
+              }}
+              placeholder={
+                serverEnv === 'windows'
+                  ? '文件夹路径（如 D:\\影片 或 \\\\NAS\\影片）'
+                  : serverEnv === 'docker'
+                    ? '容器内路径（如 /media/影片）'
+                    : '文件夹路径（如 /media/影片 或 D:\\影片）'
+              }
+              className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white font-mono min-w-0"
             />
           </div>
+          {nfoPathError ? (
+            <p role="alert" className="text-[11px] text-[var(--danger)] leading-relaxed break-words">
+              {nfoPathError}
+            </p>
+          ) : serverEnv === 'windows' && nfoPath.trim() && isWindowsDriveRoot(nfoPath) ? (
+            <p className="text-[11px] text-[var(--gold)] leading-relaxed break-words">
+              建议选择盘内的具体影片文件夹（如 D:\影片），避免直接扫描整个磁盘。
+            </p>
+          ) : null}
+          {nfoBrowseOpen ? (
+            <ServerDirBrowser
+              env={serverEnv}
+              selectLabel="选用"
+              onSelect={(picked) => {
+                setNfoPath(picked);
+                setNfoPathError('');
+                setNfoBrowseOpen(false);
+              }}
+            />
+          ) : null}
           {nfoProvider === 'strm' ? (
             <div className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] space-y-1.5 text-[11px] text-[var(--text-dim)] leading-relaxed">
               <label className="inline-flex items-center gap-2 text-white cursor-pointer select-none">
@@ -928,9 +1011,21 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
             <PrimaryCta size="sm" disabled={nfoBusy || !nfoPath.trim()} onClick={() => void handleNfoConnect()}>
               <FolderOpen className="w-3.5 h-3.5" /> 只读接入并秒读 NFO
             </PrimaryCta>
+            <GlassCapsule
+              size="sm"
+              active={nfoBrowseOpen}
+              onClick={() => setNfoBrowseOpen((v) => !v)}
+            >
+              <FolderOpen className="w-3.5 h-3.5" /> {nfoBrowseOpen ? '收起目录浏览' : '浏览目录'}
+            </GlassCapsule>
             {onGoLibrary ? (
               <GlassCapsule size="sm" onClick={onGoLibrary}>
-                去片源页按大类勾选已挂载目录 <ArrowRight className="w-3.5 h-3.5" />
+                {serverEnv === 'windows'
+                  ? '去片源页按大类添加文件夹'
+                  : serverEnv === 'docker'
+                    ? '去片源页按大类勾选已挂载目录'
+                    : '去片源页按大类添加目录'}{' '}
+                <ArrowRight className="w-3.5 h-3.5" />
               </GlassCapsule>
             ) : null}
             <GlassCapsule size="sm" onClick={() => setPersona('emby')}>
@@ -943,9 +1038,10 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
       {/* ==================== 5. Jvedio ==================== */}
       {persona === 'jvedio' ? (
         <div className="p-4 rounded-2xl bg-white/[0.03] border border-[var(--stroke)] space-y-3 text-xs">
-          <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+          <div className="text-[11px] text-[var(--text-dim)] leading-relaxed break-words">
             支持 Jvedio v4（<code className="text-white">info.sqlite</code>）与 v5（<code className="text-white">app_databases.sqlite</code>）。直接上传本地数据库即可先干跑预览再无损导入收藏、评分、自定义标签与笔记；尚未扫入的影片会按番号留档，之后扫入自动挂钩。
           </div>
+          <ServerPathGuide variant="migration_jvedio" env={serverEnv} compact />
           <input
             ref={jvInputRef}
             type="file"
@@ -989,10 +1085,10 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
           <div className="font-semibold text-white">JavBoss / Stash / NasTools / MoviePilot / 其它整理工具零风险迁入指引</div>
           <ul className="space-y-2 text-[11px] text-[var(--text-dim)] leading-relaxed list-disc pl-4">
             <li>
-              <strong className="text-white">第 1 步 · 只读接管已有文件夹</strong>：无论之前用 MDCx、JavSP、JavBoss 还是 MoviePilot 整理过硬盘或网盘，直接只读挂载目录，已有 <code className="text-white">.nfo</code> 与海报封面会秒级吸收，没有 NFO 的裸视频自动进入多源刮削流水线。
+              <strong className="text-white">第 1 步 · 只读接管已有文件夹</strong>：无论之前用 MDCx、JavSP、JavBoss 还是 MoviePilot 整理过硬盘或网盘，{serverEnv === 'windows' ? '直接只读接入文件夹' : serverEnv === 'docker' ? '先只读映射到容器并接入目录' : '直接只读接入目录'}，已有 <code className="text-white">.nfo</code> 与海报封面会秒级吸收，没有 NFO 的裸视频自动进入多源刮削流水线。
             </li>
             <li>
-              <strong className="text-white">第 2 步 · 合并 Emby / Jellyfin 多年观影记忆</strong>：如果你同时用 Emby/Jellyfin 播片攒了好几年收藏与已看进度，挂好目录后再切去「Emby / Jellyfin」选「仅同步多年观影记忆」，自动按番号合并、零重复库。
+              <strong className="text-white">第 2 步 · 合并 Emby / Jellyfin 多年观影记忆</strong>：如果你同时用 Emby/Jellyfin 播片攒了好几年收藏与已看进度，接入目录后再切去「Emby / Jellyfin」选「仅同步多年观影记忆」，自动按番号合并、零重复库。
             </li>
             <li>
               <strong className="text-white">第 3 步 · 导入想看清单</strong>：在 JavDB / JavBus 存了大量想看列表的用户，可在「系统 → 插件生态」启用油猴伴侣脚本，一键温和批量导入 AVera 订阅池。
@@ -1001,7 +1097,12 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
           <div className="flex flex-wrap items-center gap-2 pt-1">
             {onGoLibrary ? (
               <PrimaryCta size="sm" onClick={onGoLibrary}>
-                去片源页按大类挂载我的目录 <ArrowRight className="w-3.5 h-3.5" />
+                {serverEnv === 'windows'
+                  ? '去片源页按大类添加我的文件夹'
+                  : serverEnv === 'docker'
+                    ? '去片源页按大类挂载我的目录'
+                    : '去片源页按大类接入我的目录'}{' '}
+                <ArrowRight className="w-3.5 h-3.5" />
               </PrimaryCta>
             ) : (
               <PrimaryCta size="sm" onClick={() => setPersona('local_nfo')}>

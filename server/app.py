@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from server.api.v1.m2_router import build_m2_router
 from server.api.v1.m3_router import build_m3_router
 from server.api.v1.m35_router import build_m35_router
 from server.api.v1.router import build_v1_router
+from server.api.v1.short_dramas import build_short_drama_router
 from server.compat.router import build_compat_router
 from server.config import REPO_ROOT, VERSION, AveraSettings
 from server.context import AppContext
@@ -35,6 +37,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         stop_evt = asyncio.Event()
+        finish_jobs = threading.Event()
         interval = max(0.1, float(cfg.watchdog_interval_sec or 60.0))
 
         async def _watchdog_loop() -> None:
@@ -43,11 +46,11 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
                 try:
                     await asyncio.to_thread(ctx.caretaker.evaluate_sla_watchdog)
                     # Run scheduled Caretaker jobs + local incremental discovery + daily auto hot backup on real daemon intervals
-                    if interval >= 1.0:
+                    if interval >= 1.0 and not stop_evt.is_set():
                         if tick > 0:
                             await asyncio.to_thread(ctx.ingest_pipeline.run_incremental_local_scans)
-                        await asyncio.to_thread(ctx.caretaker.run_due_scheduled_jobs)
-                        if tick % 10 == 0:
+                        await asyncio.to_thread(ctx.caretaker.run_due_scheduled_jobs, stop_event=finish_jobs)
+                        if tick % 10 == 0 and not stop_evt.is_set():
                             await asyncio.to_thread(ctx.run_periodic_maintenance)
                 except Exception:
                     logging.getLogger("avera.watchdog").exception("Watchdog/scheduler tick failed")
@@ -69,6 +72,8 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
             yield
         finally:
             stop_evt.set()
+            # Cancelling to_thread alone still leaves the executor running a full batch.
+            finish_jobs.set()
             await asyncio.to_thread(ctx.local_copies.close)
             ctx.discovery.stop_gallery_prewarm()
             await asyncio.to_thread(ctx.creator_visuals.close)
@@ -109,6 +114,7 @@ def create_app(settings: AveraSettings | None = None) -> FastAPI:
     app.include_router(build_local_copies_router())
     app.include_router(build_personal_updates_router())
     app.include_router(build_personal_memory_router())
+    app.include_router(build_short_drama_router())
     app.include_router(build_groups_router())
     app.include_router(build_creators_router())
     app.include_router(build_m2_router())

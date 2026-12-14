@@ -266,6 +266,7 @@ class AppContext:
         # Wire unified zero-header bucket-signed public_image_url across all services (P0-3)
         for svc in (
             self.vision,
+            self.subtitles,
             self.search_curate,
             self.shorts,
             self.query_builder,

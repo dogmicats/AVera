@@ -353,6 +353,7 @@ class LegacyAmaneProvider:
         amane_db_path: Path,
         *,
         library_key: str = "legacy-amane",
+        user_id: int = 1,
         limit: int = 0,
         promote_to_native: bool = True,
         progress_cb: Any = None,
@@ -570,10 +571,19 @@ class LegacyAmaneProvider:
                 if not dir_val and mid in directors_by_mid:
                     dir_val = " / ".join(dict.fromkeys(directors_by_mid[mid]))
 
-                merged_tags = list(_json_list(r["tags"]) if "tags" in meta_cols else [])
-                for utn in user_tags_by_mid.get(mid, []):
-                    if utn not in merged_tags:
-                        merged_tags.append(utn)
+                catalog_tags = list(_json_list(r["tags"]) if "tags" in meta_cols else [])
+                # Old imports appended personal labels to catalog tags. An empty incoming
+                # list normally preserves the previous metadata, so repair only a proven
+                # old projection of THIS item. Never infer labels from edits or locked fields.
+                private = list(dict.fromkeys(user_tags_by_mid.get(mid, [])))
+                if private and not catalog_tags:
+                    prev = cconn.execute(
+                        "SELECT tags_json,locked_fields_json FROM catalog_items "
+                        "WHERE canonical_key=? AND legacy_metadata_id=?", (ck, mid),
+                    ).fetchone()
+                    if (prev and _json_list(prev["tags_json"]) == private
+                            and not {"tags", "tags_json"}.intersection(_json_list(prev["locked_fields_json"]))):
+                        cconn.execute("UPDATE catalog_items SET tags_json='[]' WHERE canonical_key=?", (ck,))
 
                 item_id = upsert_catalog_item(
                     cconn,
@@ -582,7 +592,7 @@ class LegacyAmaneProvider:
                     title=str(r["title"] or "") if "title" in meta_cols else "",
                     plot=str(r["plot"] or "") if "plot" in meta_cols else "",
                     actors=_json_list(r["actors"]) if "actors" in meta_cols else [],
-                    tags=merged_tags,
+                    tags=catalog_tags,
                     studio=str(r["studio"] or "") if "studio" in meta_cols else "",
                     series=str(r["series"] or "") if "series" in meta_cols else "",
                     publisher=str(r["publisher"] or "") if "publisher" in meta_cols else "",
@@ -700,8 +710,11 @@ class LegacyAmaneProvider:
                     lconn_a, cconn, tables, stem_to_rel, url_to_rel, referenced_resource_rels, now
                 )
 
+        from server.domains.personal_tags import import_labels
+        labels_imported = import_labels(self.db, user_id, id_to_ck, user_tags_by_mid, now)
         return {
             "ok": True,
+            "personal_tags_imported": labels_imported,
             "items_imported": items_imported,
             "sources_imported": sources_imported,
             "comments_imported": comments_imported,

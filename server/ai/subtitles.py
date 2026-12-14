@@ -749,7 +749,7 @@ class SubtitlePlotService:
         self.proxy_router = proxy_router
         self.providers = SubtitleProviderRegistry(proxy_router=proxy_router, transport=transport)
         self._estimate_cache = TTLCache(60, 32)
-        self._plot_tags_summary_cache: tuple[float, list[dict[str, Any]], tuple[int, ...]] | None = None
+        self._plot_tags_summary_cache: tuple[float, list[dict[str, Any]], tuple] | None = None
         self._plot_tags_lock = threading.Lock()
         self._seed_plot_tags()
 
@@ -1278,9 +1278,15 @@ class SubtitlePlotService:
                 return {"ok": True, **stored}
         return {"ok": False, "reason": "no_embedded_sub"}
 
-    def auto_match_one(self, canonical_key: str, *, min_score: int = 60, lang: str = "chs") -> dict[str, Any]:
+    def auto_match_one(
+        self, canonical_key: str, *, min_score: int = 60, lang: str = "chs",
+        stop_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         """Search enabled online providers and save best candidate >= min_score (Caretaker P0-8)."""
-        sr = self.search_online(canonical_key=canonical_key)
+        sr = (self.search_online(canonical_key=canonical_key, stop_event=stop_event)
+              if stop_event is not None else self.search_online(canonical_key=canonical_key))
+        if stop_event is not None and stop_event.is_set():
+            return {"ok": False, "saved": False, "reason": "巡检暂停，稍后重试。"}
         best = next((c for c in sr["items"] if int(c["score"]) >= min_score), None)
         if not best:
             return {"ok": False, "saved": False, "reason": f"未找到评分 >= {min_score} 的候选字幕"}
@@ -2637,6 +2643,7 @@ class SubtitlePlotService:
         canonical_key: str = "",
         provider_ids: list[str] | None = None,
         sources: list[str] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         meta = self._item_meta(canonical_key) if canonical_key else {"number": query, "title": ""}
         q = (query or "").strip() or str(meta.get("number") or "")
@@ -2663,6 +2670,8 @@ class SubtitlePlotService:
         items: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
         for prov in provs:
+            if stop_event is not None and stop_event.is_set():
+                break
             try:
                 cands = prov.search(q)
                 for c in cands:
@@ -3581,6 +3590,57 @@ class SubtitlePlotService:
     # P0-9: Cross-Film Plot-Tag Scenes, Analyzed Chapters Wall & Batch Backfill
     # ==================================================================
 
+    def _plot_frame(self, iid: int, chapter: dict[str, Any], index: int) -> str:
+        sign = getattr(self, "image_url_fn", None)
+        if not callable(sign):
+            return ""
+        try:
+            at = int(chapter.get("thumb_ms") or chapter.get("quote_ms") or chapter.get("start_ms") or 0)
+            idx = max(1, int(chapter.get("idx") or index + 1))
+        except (TypeError, ValueError, OverflowError):
+            return ""
+        if at <= 0:
+            return ""
+        from server.media.scene_art import SCENE_VERSION
+        return sign(f"/api/user/chapters/{iid}/thumb/{idx}?t={at}&scene=1&v={SCENE_VERSION}")
+
+    def _plot_art_for_page(self, page: list[dict[str, Any]]) -> dict[str, list[str]]:
+        # Read chapters once for this page only. Keep signed URLs out of the shared summary cache.
+        candidates = {ck for tag in page for _, _, _, ck in tag["_art_ids"]}
+        keys = sorted(candidates)
+        chapters: dict[str, list] = {}
+        if keys:
+            with self.db.user_db() as conn:
+                for start in range(0, len(keys), 400):
+                    batch = keys[start:start + 400]
+                    ph = ",".join("?" for _ in batch)
+                    for ck, raw in conn.execute(
+                        f"SELECT canonical_key,chapters_json FROM media_chapters "
+                        f"WHERE status='ok' AND canonical_key IN ({ph})", batch
+                    ):
+                        try:
+                            rows = json.loads(raw)
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(rows, list):
+                            chapters[ck] = rows
+        output: dict[str, list[str]] = {}
+        for item in page:
+            tag = item["tag"]
+            covers: list[str] = []
+            for iid, _, _, ck in item["_art_ids"]:
+                options = [(self._score_chapter_for_tag(ch, tag), i, ch)
+                           for i, ch in enumerate(chapters.get(ck, [])) if isinstance(ch, dict)]
+                if not options:
+                    continue
+                score, idx, ch = max(options, key=lambda x: x[0])
+                if score > 0:
+                    frame = self._plot_frame(iid, ch, idx)
+                    if frame:
+                        covers.append(frame)
+            output[tag] = covers
+        return output
+
     def list_plot_tags_summary(
         self,
         *,
@@ -3589,20 +3649,29 @@ class SubtitlePlotService:
         q: str = "",
         include_candidates: bool = False,
         sign_fn: Any = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         with self._plot_tags_lock:
             cached = self._plot_tags_summary_cache
-            version = self.db.version("catalog_items", "media_plot_tags", "plot_tags", "media_chapters")
+            visibility = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
+            version = self.db.version("catalog_items", "media_plot_tags", "plot_tags", "media_chapters", "catalog_sources")
+            version = (version, visibility)
             if not cached or time.monotonic() >= cached[0] or cached[2] != version:
                 # Don't read the catalog on a fresh install with no bindings.
                 with self.db.user_db() as uconn:
                     art_by_ck = {}
                     if uconn.execute("SELECT 1 FROM media_plot_tags LIMIT 1").fetchone():
                         with self.db.catalog_db() as cconn:
+                            where = ""
+                            if visibility is not None:
+                                marks = ",".join("?" for _ in visibility) or "NULL"
+                                where = (" WHERE id IN (SELECT item_id FROM catalog_sources "
+                                         f"WHERE library_key IN ({marks}))")
                             art_by_ck = {
-                                ck: (iid, bool(fan), bool(poster))
-                                for ck, iid, fan, poster in cconn.execute(
-                                    "SELECT canonical_key,id,fanart_path!='',poster_path!='' FROM catalog_items"
+                                ck: (iid, bool(fan), bool(stills), ck)
+                                for ck, iid, fan, stills in cconn.execute(
+                                    "SELECT canonical_key,id,fanart_path!='',extrafanart_json!='[]' "
+                                    "FROM catalog_items" + where, visibility or ()
                                 )
                             }
                     tag_status = {
@@ -3621,10 +3690,10 @@ class SubtitlePlotService:
                         if not tn or not art:
                             continue
                         counts[tn] = counts.get(tn, 0) + 1
-                        if art[1] or art[2]:
-                            samples = tag_art_cks.setdefault(tn, [])
-                            if len(samples) < 12:
-                                samples.append(ck)
+                        # Works without a poster can still have a real timed scene.
+                        samples = tag_art_cks.setdefault(tn, [])
+                        if len(samples) < 12:
+                            samples.append(ck)
 
                     summary: list[dict[str, Any]] = []
                     for tn, count in counts.items():
@@ -3711,19 +3780,28 @@ class SubtitlePlotService:
             total = len(filtered)
             off = max(0, int(offset or 0))
             lim = max(1, min(500, int(limit or 80)))
-            items = []
-            for raw_item in filtered[off : off + lim]:
-                d = {k: v for k, v in raw_item.items() if k != "_art_ids"}
-                covers: list[str] = []
-                if callable(sign_fn):
-                    for iid, has_fan, has_pos in (raw_item.get("_art_ids") or []):
-                        urls = sign_fn(iid)
-                        u = urls.get("thumb_orig", "") if has_fan else (urls.get("thumb_md", "") if has_pos else "")
-                        if u:
-                            covers.append(u)
-                d["covers"] = covers
-                d["cover"] = covers[0] if covers else ""
-                items.append(d)
+            page = filtered[off : off + lim]
+        art = self._plot_art_for_page(page) if callable(sign_fn) else {}
+        items = []
+        for raw_item in page:
+            d = {k: v for k, v in raw_item.items() if k != "_art_ids"}
+            covers = art.get(d["tag"], [])
+            if callable(sign_fn):
+                # Keep existing landscape artwork as a last resort. Never use a vertical poster.
+                for iid, has_fan, has_stills, _ in raw_item["_art_ids"]:
+                    if len(covers) >= 3:
+                        break
+                    sign = getattr(self, "image_url_fn", None)
+                    if has_stills and callable(sign):
+                        from server.media.scene_art import SCENE_VERSION
+                        covers.append(sign(f"/api/user/chapters/{iid}/thumb/1?t=0&scene=1&v={SCENE_VERSION}"))
+                    elif has_fan:
+                        fan = sign_fn(iid).get("thumb_orig", "")
+                        if fan:
+                            covers.append(fan)
+            d["covers"] = covers
+            d["cover"] = covers[0] if covers else ""
+            items.append(d)
         return {
             "ok": True,
             "items": items,
@@ -3740,6 +3818,7 @@ class SubtitlePlotService:
         limit: int = 40,
         offset: int = 0,
         sign_fn: Any = None,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
         """Return PlotTagMediaResp (`tag` object, best jumpable `scenes`, and deduplicated real film `items`)."""
         from server.domains.discovery import stable_facet_id
@@ -3805,6 +3884,14 @@ class SubtitlePlotService:
         meta_map: dict[str, dict[str, Any]] = {}
         marks_by_id: dict[int, list[str]] = {}
         with self.db.catalog_db() as cconn:
+            if allowed_library_keys is not None:
+                marks = ",".join("?" for _ in allowed_library_keys) or "NULL"
+                visible = {row[0] for row in cconn.execute(
+                    "SELECT canonical_key FROM catalog_items WHERE id IN "
+                    f"(SELECT item_id FROM catalog_sources WHERE library_key IN ({marks}))",
+                    sorted(allowed_library_keys)
+                )}
+                tagged_cks = [ck for ck in tagged_cks if ck in visible]
             for start in range(0, len(tagged_cks), 500):
                 chunk = tagged_cks[start : start + 500]
                 ph = ",".join("?" * len(chunk))
@@ -3910,7 +3997,7 @@ class SubtitlePlotService:
                         "title": card["title"],
                         "poster": poster_u,
                         "fanart": fanart_u,
-                        "thumb": fanart_u or poster_u,
+                        "thumb": self._plot_frame(iid, best_ch, best_idx) or (fanart_u if m.get("fanart_path") else ""),
                         "chapter_idx": int(best_ch.get("idx") or (best_idx + 1)),
                         "chapter_title": str(best_ch.get("title") or ""),
                         "kind": str(best_ch.get("kind") or "plot"),

@@ -4,8 +4,12 @@ import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { Heart, Search, Tag } from 'lucide-react';
 import { transport } from '@/adapters/transport';
 import { fetchFacetsPage, fetchPlotTagsPage, toggleFacetFavorite } from '@/api/client';
+import { useExperienceCapabilities } from '@/api/firstRun';
 import { useApp } from '@/state/appStore';
-import { AmbientBackdrop, EmptyGlassState, GlassCapsule, SkeletonBlock } from '@/components/ui/GlassKit';
+import { AmbientBackdrop, EmptyGlassState, GlassCapsule, PrimaryCta, SkeletonBlock } from '@/components/ui/GlassKit';
+import { SceneArt, collectPlotTagArt } from '@/components/media/SceneArt';
+import { useMemoryAccess } from '@/components/PersonalMemory';
+import { clearPersonalTagNames, rememberPersonalTagName } from '@/components/PersonalTags';
 import type { FacetItem } from '@/types/amane';
 
 type FacetKind = 'tag' | 'plot' | 'series' | 'director' | 'studio' | 'user_tag';
@@ -51,7 +55,11 @@ export const FacetsPage: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { pushToast } = useApp();
+  const { pushToast, authUser } = useApp();
+  const memoryAccess = useMemoryAccess();
+  const isAdmin = !authUser || authUser.role === 'admin';
+  const { data: expCap, hasLoaded: expCapLoaded } = useExperienceCapabilities();
+  const canConfigureAi = expCapLoaded ? expCap.can_configure : isAdmin;
 
   const initialKind = (searchParams.get('kind') as FacetKind) || 'tag';
   const [kind, setKind] = useState<FacetKind>(
@@ -69,8 +77,19 @@ export const FacetsPage: React.FC = () => {
   const [logoFailed, setLogoFailed] = useState<Record<number, boolean>>({});
 
   const isLane = kind === 'director' || kind === 'studio';
+  const isUserTag = kind === 'user_tag';
+  const effectiveOnlyFav = isUserTag ? false : onlyFav;
   const hasTimeSort = kind === 'tag' || kind === 'series';
   const sortOpts = hasTimeSort ? SORT_OPTIONS.time : SORT_OPTIONS.basic;
+
+  const prevUserTagScopeRef = useRef(memoryAccess.scope);
+  useEffect(() => {
+    if (!memoryAccess.enabled || (prevUserTagScopeRef.current && prevUserTagScopeRef.current !== memoryAccess.scope)) {
+      clearPersonalTagNames();
+      qc.removeQueries({ queryKey: ['facets-page', 'user_tag'] });
+    }
+    prevUserTagScopeRef.current = memoryAccess.scope;
+  }, [memoryAccess.enabled, memoryAccess.scope, qc]);
 
   const PAGE_SIZE = 120;
 
@@ -81,12 +100,14 @@ export const FacetsPage: React.FC = () => {
     hasNextPage: hasMoreFacets,
     isFetchingNextPage: loadingMoreFacets,
   } = useInfiniteQuery({
-    queryKey: ['facets-page', kind, q, sortBy, order, onlyFav],
+    queryKey: isUserTag
+      ? ['facets-page', kind, memoryAccess.scope, q, sortBy, order, false]
+      : ['facets-page', kind, q, sortBy, order, onlyFav],
     initialPageParam: 0,
     queryFn: ({ pageParam }) =>
-      fetchFacetsPage(kind, q, { sort: sortBy, order, favorite: onlyFav, limit: PAGE_SIZE, offset: pageParam }),
+      fetchFacetsPage(kind, q, { sort: sortBy, order, favorite: effectiveOnlyFav, limit: PAGE_SIZE, offset: pageParam }),
     getNextPageParam: (lastPage) => (lastPage.has_more ? lastPage.offset + lastPage.limit : undefined),
-    enabled: kind !== 'plot',
+    enabled: kind !== 'plot' && (!isUserTag || memoryAccess.enabled),
   });
 
   const {
@@ -118,6 +139,11 @@ export const FacetsPage: React.FC = () => {
     return out;
   }, [facetsPages]);
   const facetsTotal = facetsPages?.pages?.[0]?.total ?? facets.length;
+
+  useEffect(() => {
+    if (!isUserTag || !memoryAccess.enabled) return;
+    for (const f of facets) rememberPersonalTagName(memoryAccess.scope, f.id, f.name);
+  }, [isUserTag, memoryAccess.enabled, memoryAccess.scope, facets]);
 
   const plotTags = useMemo(() => {
     const seen = new Set<number>();
@@ -173,7 +199,7 @@ export const FacetsPage: React.FC = () => {
     }
   };
 
-  const isLoading = kind === 'plot' ? loadingPlot : loadingFacets;
+  const isLoading = kind === 'plot' ? loadingPlot : (isUserTag && !memoryAccess.enabled ? false : loadingFacets);
 
   return (
     <div className="space-y-5">
@@ -247,47 +273,94 @@ export const FacetsPage: React.FC = () => {
         </div>
       ) : kind === 'plot' ? (
         plotTags.length === 0 ? (
-          <EmptyGlassState icon={<Tag className="w-6 h-6" />} title="暂无剧情分类" />
+          <EmptyGlassState
+            icon={<Tag className="w-6 h-6" />}
+            title={
+              q.trim()
+                ? `没有找到「${q.trim()}」`
+                : expCapLoaded && !expCap.plot_split
+                  ? '尚未配置 AI 剧情拆解模型'
+                  : '暂无剧情分类'
+            }
+            desc={
+              q.trim()
+                ? undefined
+                : expCapLoaded && !expCap.plot_split
+                  ? canConfigureAi
+                    ? '配置 AI 模型后，可在影片详情页拆解章节并沉淀剧情桥段'
+                    : '请联系管理员配置 AI 模型后开启剧情桥段功能'
+                  : '在影片详情页点击「立即 AI 拆解章节」，系统会自动沉淀剧情桥段与台词金句'
+            }
+            action={
+              !q.trim() && expCapLoaded && !expCap.plot_split && canConfigureAi ? (
+                <PrimaryCta size="sm" onClick={() => navigate('/admin?tab=ai')}>
+                  前往配置 AI 模型
+                </PrimaryCta>
+              ) : undefined
+            }
+          />
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-            {plotTags.map((tag) => {
-              const cover = tag.cover || tag.covers?.[0];
-              return (
-                <div
-                  key={tag.id}
-                  onClick={() => navigate(`/discover?tab=plot&tag=${tag.id}`)}
-                  className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all"
-                >
-                  {cover ? (
-                    <img
-                      src={transport.resolveMediaUrl(cover)}
-                      alt={tag.name}
-                      loading="lazy"
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                    />
-                  ) : (
-                    <div className="w-full h-full bg-[var(--card-hi)]" />
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0F]/95 via-[#0B0B0F]/35 to-transparent" />
-                  <div className="absolute bottom-3 inset-x-3.5 space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-bold text-white truncate">{tag.name}</span>
-                      <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">{tag.count || 0} 部</span>
-                    </div>
-                    {tag.hook_quote ? (
-                      <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
-                    ) : null}
+            {plotTags.map((tag) => (
+              <div
+                key={tag.id}
+                onClick={() => navigate(`/discover?tab=plot&tag=${tag.id}`)}
+                className="group relative aspect-[16/10] rounded-2xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] cursor-pointer transition-all bg-[var(--card)]"
+              >
+                <SceneArt
+                  sources={collectPlotTagArt(tag)}
+                  alt={tag.name}
+                  label={tag.name}
+                  hint={tag.category}
+                  variant="plot"
+                  imgClassName="object-[50%_20%] group-hover:scale-105 transition-transform duration-500 motion-reduce:transform-none"
+                />
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/90 via-black/35 to-transparent" />
+                <div className="absolute bottom-3 inset-x-3.5 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-white truncate">{tag.name}</span>
+                    <span className="text-xs text-[var(--ink)] tabular-nums shrink-0">{tag.count || 0} 部</span>
                   </div>
+                  {tag.hook_quote ? (
+                    <p className="text-[11px] text-[var(--gold)] line-clamp-1">{tag.hook_quote}</p>
+                  ) : null}
                 </div>
-              );
-            })}
+              </div>
+            ))}
           </div>
         )
       ) : facets.length === 0 ? (
-        <EmptyGlassState
-          icon={<Tag className="w-6 h-6" />}
-          title={q ? `没有找到「${q}」` : onlyFav ? '还没有收藏的分类' : '暂无分类数据'}
-        />
+        isUserTag ? (
+          <EmptyGlassState
+            icon={<Tag className="w-6 h-6" />}
+            title={
+              q.trim()
+                ? `没有找到「${q.trim()}」`
+                : !memoryAccess.enabled
+                  ? '暂无我的标签'
+                  : '还没有我的标签'
+            }
+            desc={
+              q.trim()
+                ? undefined
+                : !memoryAccess.enabled
+                  ? '登录账号后，可在作品详情页添加仅自己可见的个人标签'
+                  : '在任意作品详情页点击「+ 我的标签」添加，与公共标签分开，仅自己可见'
+            }
+            action={
+              !q.trim() && memoryAccess.enabled ? (
+                <GlassCapsule size="sm" onClick={() => navigate('/library')}>
+                  去媒体库看看
+                </GlassCapsule>
+              ) : undefined
+            }
+          />
+        ) : (
+          <EmptyGlassState
+            icon={<Tag className="w-6 h-6" />}
+            title={q ? `没有找到「${q}」` : onlyFav ? '还没有收藏的分类' : '暂无分类数据'}
+          />
+        )
       ) : isLane ? (
         /* 导演 / 制片商：长条海报拼贴卡（1:1 对齐 FacetsTab.ets LaneCell） */
         <div className="space-y-3">
@@ -391,11 +464,20 @@ export const FacetsPage: React.FC = () => {
             return (
               <div
                 key={f.id}
-                onClick={() =>
+                onClick={() => {
+                  if (isUserTag) {
+                    const tagId = Number(f.id);
+                    if (!Number.isSafeInteger(tagId) || tagId <= 0) return;
+                    if (memoryAccess.enabled) rememberPersonalTagName(memoryAccess.scope, tagId, f.name);
+                    navigate(`/library?facetKind=user_tag_id&facetName=${tagId}`, {
+                      state: { returnTo: '/facets?kind=user_tag', returnLabel: '返回我的标签' },
+                    });
+                    return;
+                  }
                   navigate(`/library?facetKind=${kind}&facetName=${encodeURIComponent(f.name)}`, {
                     state: { returnTo: '/facets', returnLabel: '返回分类' },
-                  })
-                }
+                  });
+                }}
                 className="group relative h-[118px] rounded-xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.55)] bg-[var(--card-hi)] cursor-pointer transition-all"
               >
                 {/* 最多 3 张海报无缝并排铺满卡片 */}

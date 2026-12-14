@@ -847,8 +847,12 @@ def test_director_facet_actor_age_chapters_compat_and_full_legacy_migration(clie
         m_row = cconn.execute("SELECT id, tags_json FROM catalog_items WHERE canonical_key = 'MIDA-649'").fetchone()
         assert m_row is not None
         m_id = int(m_row["id"])
-        assert "网友推荐" in json.loads(m_row["tags_json"] or "[]")
+        assert "网友推荐" not in json.loads(m_row["tags_json"] or "[]")
     with ctx.db.user_db() as uconn:
+        assert uconn.execute(
+            "SELECT COUNT(*) FROM personal_tags WHERE user_id=1 AND canonical_key='MIDA-649' "
+            "AND name='网友推荐' AND removed=0 AND origin='legacy_amane'"
+        ).fetchone()[0] == 1
         assert uconn.execute("SELECT COUNT(*) FROM img_dims").fetchone()[0] == 1
         assert uconn.execute("SELECT COUNT(*) FROM name_pinyin").fetchone()[0] == 1
         assert uconn.execute("SELECT COUNT(*) FROM actor_favorites WHERE actor_key='石川澪'").fetchone()[0] == 1

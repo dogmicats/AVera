@@ -287,6 +287,7 @@ class AveraSettings:
     legacy_amane_dir: str = ""
     legacy_user_dir: str = ""
     legacy_resources_dir: str = ""
+    server_environment: str = "native"
 
     def ensure_dirs(self) -> None:
         self.db_dir.mkdir(parents=True, exist_ok=True)
@@ -324,6 +325,8 @@ class AveraSettings:
 
     @classmethod
     def from_env(cls) -> "AveraSettings":
+        from server.providers.install_paths import installation_mode
+
         data_root = Path(os.environ.get("AVERA_DATA_DIR", "./.avera-data"))
         db_dir = Path(os.environ.get("AVERA_DB_DIR", str(data_root / "db")))
         assets_dir = Path(os.environ.get("AVERA_ASSETS_DIR", str(data_root / "assets")))
@@ -393,4 +396,5 @@ class AveraSettings:
             or os.environ.get("AVERA_LEGACY_AMANE_DIR", ""),
             legacy_user_dir=os.environ.get("AVERA_LEGACY_USER_DATA_DIR", ""),
             legacy_resources_dir=os.environ.get("AVERA_LEGACY_RESOURCES_DIR", ""),
+            server_environment=installation_mode(),
         )
