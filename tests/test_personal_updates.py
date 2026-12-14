@@ -42,6 +42,7 @@ def test_feed_is_about_new_works_not_scrape_runs_or_exposures(api):
     assert current["unread"] == 1 and current["today"] == 1
     assert all(x in row["reason"] for x in ("晴空", "窗外"))
     assert row["can_want"] and not row["source_id"] and not row["item_id"]
+    assert row["canonical_key"] == ""
     ctx.search_curate.delete_radar_subscription(a["id"])
     partial, = feed(c)["items"]
     assert "窗外" in partial["reason"] and "晴空" not in partial["reason"]
@@ -65,6 +66,7 @@ def test_ack_is_bound_to_the_observed_change_not_a_future_edition(api):
     latest, = now["items"]
     assert latest["id"] != first["id"] and latest["kind"] == "ready"
     assert (latest["item_id"], latest["source_id"]) == (iid, sid)
+    assert latest["canonical_key"] == key
     assert c.post(BASE + "/seen", json={"ids": [first["id"]]}).json() == {"confirmed": 0}
     assert c.post(f"{BASE}/{first['id']}/want").status_code == 409
     assert feed(c)["unread"] == 1

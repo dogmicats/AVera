@@ -191,7 +191,24 @@ def updates(ctx, uid, *, period, offset_min, before):
         eligible = is_today if period == "today" else not card["read"]
         if eligible:
             page.append(card)
-    return {"unread": unread, "today": today, "incomplete": incomplete, "items": page[:PAGE_SIZE],
+    # A radar alias is not necessarily the work key. Resolve only the precise
+    # visible edition already matched by this user's inventory, one page at a time.
+    visible = page[:PAGE_SIZE]
+    ids = [card["source_id"] for card in visible if card["source_id"]]
+    keys_by_source = {}
+    if ids:
+        with ctx.db.catalog_db() as conn:
+            keys_by_source = {
+                (row["item_id"], row["source_id"]): row["canonical_key"]
+                for row in conn.execute(
+                    "SELECT i.id AS item_id,s.id AS source_id,i.canonical_key "
+                    "FROM catalog_sources s JOIN catalog_items i ON i.id=s.item_id "
+                    "WHERE s.id IN (SELECT value FROM json_each(?))", (json.dumps(ids),),
+                )
+            }
+    for card in visible:
+        card["canonical_key"] = keys_by_source.get((card["item_id"], card["source_id"]), "")
+    return {"unread": unread, "today": today, "incomplete": incomplete, "items": visible,
             "next_before": page[PAGE_SIZE - 1]["id"] if len(page) > PAGE_SIZE else None}
 
 

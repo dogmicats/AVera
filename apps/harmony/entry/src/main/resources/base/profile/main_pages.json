@@ -63,6 +63,7 @@
     "pages/SubscriptionPoolPage",
     "pages/ShortDramaPage",
     "pages/CreatorsPage",
+    "pages/ArrivalsPage",
     "pages/TriageInboxPage",
     "pages/AccountProfilePage",
     "pages/UserAdminPage",

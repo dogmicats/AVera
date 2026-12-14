@@ -1616,13 +1616,35 @@ export struct HomeTab {
       }
       .height(32)
       .padding({ left: 12, right: 12 })
-      .margin({ bottom: 4 })
+      .margin({ right: 8, bottom: 4 })
       .backgroundColor(Theme.CARD)
       .border({ width: 0.75, color: Theme.STROKE })
       .borderRadius(Theme.R_PILL)
       .alignItems(VerticalAlign.Center)
       .onClick(() => {
         router.pushUrl({ url: 'pages/CreatorsPage' });
+      })
+
+      Row({ space: 6 }) {
+        Column()
+          .width(6)
+          .height(6)
+          .borderRadius(3)
+          .backgroundColor(Theme.ACCENT_INK)
+        Text('离开期间 ›')
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Theme.TEXT)
+      }
+      .height(32)
+      .padding({ left: 12, right: 12 })
+      .margin({ bottom: 4 })
+      .backgroundColor(Theme.CARD)
+      .border({ width: 0.75, color: Theme.STROKE })
+      .borderRadius(Theme.R_PILL)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        router.pushUrl({ url: 'pages/ArrivalsPage' });
       })
     }
     .width('100%')

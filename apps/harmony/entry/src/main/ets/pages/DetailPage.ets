@@ -96,6 +96,8 @@ export struct DetailPage {
   /** 带 autoplay 参数进来：详情就绪后自动开播。 */
   private pendingAuto: boolean = false;
   private chapterJump: string = '';
+  private arrivalPending: number = 0;
+  @State arrivalKey: string = '';
   private jumpRequest: number = 0;
   @State chapterChoice: number = -1;
   /** autoplay 入参是否显式带了 position（区分「未传位置」与「显式指定某秒」）。 */
@@ -309,6 +311,9 @@ export struct DetailPage {
       this.pKey = params.fileKey === undefined || params.fileKey === null ? '' : params.fileKey.trim();
       this.pName = params.fileName === undefined || params.fileName === null ? '' : params.fileName;
     }
+    if (!this.pendingAuto && params && params.focusSourceId !== undefined && params.focusSourceId > 0) {
+      this.arrivalPending = params.focusSourceId;
+    }
     if (params !== undefined && params !== null && params.pendingFlow === true && AppConfig.CHANNEL !== 'public') {
       this.pendingFlow = true;
       this.pendingRemain = PendingQueue.remainingAfterCurrent();
@@ -366,6 +371,7 @@ export struct DetailPage {
 
   private clearDetailFocus(): void {
     this.jumpRequest++;
+    this.arrivalPending = 0;
     if (this.chapterJump.length > 0) { this.pendingAuto = false; this.chapterJump = ''; }
     if (this.focusKey.length > 0) {
       ExperienceFocus.clearDetailActive(this.focusKey);
@@ -774,6 +780,10 @@ export struct DetailPage {
       if (!inPartGroup(this.streams[i].name, keys)) {
         out.push(this.streams[i]);
       }
+    }
+    if (this.arrivalKey.length > 0) {
+      const selected: number = out.findIndex((s: StreamItem) => s.key === this.arrivalKey);
+      if (selected > 0) { out.unshift(out.splice(selected, 1)[0]); }
     }
     return out;
   }
@@ -1373,6 +1383,11 @@ export struct DetailPage {
     if (this.pendingAuto && this.detail.id > 0) {
       this.pendingAuto = false;
       this.runAutoplay();
+    } else if (this.arrivalPending > 0 && this.detail.id === reqMid) {
+      const key: string = fileKeyOfId(this.arrivalPending);
+      this.arrivalPending = 0;
+      const found: boolean = findMediaFile(this.detail.files, key) !== undefined;
+      this.openVersions(found ? '这次更新的版本已标出。' : '这次更新的版本暂不可用，可查看其他版本。', -1, key);
     }
     // 分类归属与待下载状态共享同一次 /facets 请求，消除重复拉取
     if (AppConfig.ENABLE_FACETS) {
@@ -2180,7 +2195,8 @@ export struct DetailPage {
   }
 
   /** 拉取该条目的全部可播版本（含分辨率/体积/时长/所在库）。 */
-  private async openVersions(hint: string = '', chapter: number = -1): Promise<void> {
+  private async openVersions(hint: string = '', chapter: number = -1, arrival: string = ''): Promise<void> {
+    this.arrivalKey = arrival;
     this.jumpRequest++;
     this.chapterChoice = chapter;
     this.versionHint = hint;
@@ -2242,6 +2258,12 @@ export struct DetailPage {
           .width('100%')
         Row({ space: 6 }) {
           // 上次选的那一版标出来，下次点播放就是它（2.6.1.14）
+          if (s.key === this.arrivalKey && this.arrivalKey.length > 0) {
+            Text('本次更新')
+              .fontSize(10)
+              .fontColor(Theme.ACCENT_INK)
+              .fontWeight(FontWeight.Bold)
+          }
           if (s.key === this.defaultKey) {
             Text('默认')
               .fontSize(9)
@@ -2330,7 +2352,7 @@ export struct DetailPage {
       }
       if (this.chapterChoice >= 0) {
         this.startAt = this.chapterChoice;
-      } else {
+      } else if (!this.arrivalKey) {
         this.rememberStream(s.key);
       }
       this.playFile(s.key, s.name);
@@ -2405,11 +2427,11 @@ export struct DetailPage {
             Text('没有拿到可播版本')
               .fontSize(12)
               .fontColor(Theme.TEXT_DIM)
-            Text(this.chapterChoice >= 0 ? '重新获取可播版本' : '直接用默认文件播放')
+            Text(this.chapterChoice >= 0 || this.arrivalKey.length > 0 ? '重新获取可播版本' : '直接用默认文件播放')
               .fontSize(11)
               .fontColor(Theme.ACCENT_INK)
               .onClick(() => {
-                if (this.chapterChoice >= 0) {
+                if (this.chapterChoice >= 0 || this.arrivalKey.length > 0) {
                   this.loadStreams();
                   return;
                 }

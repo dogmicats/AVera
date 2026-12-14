@@ -13,6 +13,7 @@ import '../widgets/glass_kit.dart';
 import '../widgets/mark_badges.dart';
 import '../widgets/poster_card.dart';
 import 'advanced_filter_page.dart';
+import 'arrivals_page.dart';
 import 'creators_page.dart';
 import 'detail_page.dart';
 import 'short_drama_page.dart';
@@ -1772,6 +1773,55 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     const SizedBox(width: 6),
                     const Text(
                       '创作者 ›',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        color: AveraTokens.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                if (mounted && !_routeCovered) {
+                  setState(() => _routeCovered = true);
+                  _cancelHeroTimer();
+                }
+                Navigator.of(context)
+                    .push(
+                      MaterialPageRoute(builder: (_) => const ArrivalsPage()),
+                    )
+                    .then((_) {
+                  if (mounted && _routeCovered) {
+                    setState(() => _routeCovered = false);
+                  }
+                });
+              },
+              child: Container(
+                height: 32,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                  color: pal.card,
+                  borderRadius: BorderRadius.circular(AveraTokens.rPill),
+                  border: Border.all(color: AveraTokens.stroke, width: 0.75),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: pal.ink,
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    const Text(
+                      '离开期间 ›',
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w500,

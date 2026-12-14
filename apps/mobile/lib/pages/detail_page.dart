@@ -38,6 +38,7 @@ class DetailPage extends StatefulWidget {
     this.initialStartSec = -1,
     this.initialFileKey = '',
     this.chooseSceneVersion = false,
+    this.focusSourceId = 0,
     this.autoPlayOnEnter = false,
   });
 
@@ -46,6 +47,7 @@ class DetailPage extends StatefulWidget {
   final double initialStartSec;
   final String initialFileKey;
   final bool chooseSceneVersion;
+  final int focusSourceId;
   final bool autoPlayOnEnter;
 
   @override
@@ -115,7 +117,10 @@ class _DetailPageState extends State<DetailPage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _routeCurrent = ModalRoute.of(context)?.isCurrent ?? true;
-    if (!_routeCurrent) _jumpRequest++;
+    if (!_routeCurrent) {
+      _jumpRequest++;
+      if (widget.focusSourceId > 0) _autoPlayConsumed = true;
+    }
     final app = AveraAppScope.of(context);
     final nextScope = _scopeKey(app);
     if (_loadedScopeKey.isEmpty) {
@@ -274,7 +279,14 @@ class _DetailPageState extends State<DetailPage> {
         _loading = false;
       });
       _syncDetailFocus(currentApp);
-      if (widget.autoPlayOnEnter && !_autoPlayConsumed && _routeCurrent) {
+      if (!_autoPlayConsumed && _routeCurrent && widget.focusSourceId > 0) {
+        _autoPlayConsumed = true;
+        final found = d.sources.any((src) => src.id == widget.focusSourceId);
+        _showVersionSheet(
+          notice: found ? '这次更新的版本已标出。' : '这次更新的版本暂不可用，可查看其他版本。',
+          focusSourceId: widget.focusSourceId,
+        );
+      } else if (widget.autoPlayOnEnter && !_autoPlayConsumed && _routeCurrent) {
         _autoPlayConsumed = true;
         if (widget.initialFileKey.isNotEmpty) {
           _playExplicitTarget(
@@ -490,13 +502,17 @@ class _DetailPageState extends State<DetailPage> {
     }
   }
 
-  void _showVersionSheet({String? notice, double? chapterStart}) {
+  void _showVersionSheet({String? notice, double? chapterStart, int focusSourceId = 0}) {
     _jumpRequest++;
     final d = _detail;
     if (d == null) return;
     final app = AveraAppScope.of(context);
     final plan = _resolvePrimaryPlayPlan(app, d);
     final openedScope = _scopeKey(app);
+    final sources = focusSourceId > 0 ? [
+      ...d.sources.where((src) => src.id == focusSourceId),
+      ...d.sources.where((src) => src.id != focusSourceId),
+    ] : d.sources;
     final sheetNotice =
         (notice != null && notice.isNotEmpty) ? notice : plan.notice;
     showModalBottomSheet<void>(
@@ -542,7 +558,7 @@ class _DetailPageState extends State<DetailPage> {
                     ),
                   ],
                   const SizedBox(height: 10),
-                  for (final src in d.sources)
+                  for (final src in sources)
                     Builder(
                       builder: (_) {
                         final offline = app.findOfflineTask(d.item.canonicalKey, src.fileKey);
@@ -588,7 +604,7 @@ class _DetailPageState extends State<DetailPage> {
                             child: ListTile(
                               dense: true,
                               title: Text(
-                                src.fileName,
+                                focusSourceId > 0 && focusSourceId == src.id ? '本次更新 · ${src.fileName}' : src.fileName,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(fontSize: 13, color: AveraTokens.textPrimary),
@@ -645,14 +661,14 @@ class _DetailPageState extends State<DetailPage> {
                                     !identical(d, _detail)) {
                                   return;
                                 }
-                                if (chapterStart == null) {
+                                if (chapterStart == null && focusSourceId == 0) {
                                   setState(() {
                                     _defaultFileKey = src.fileKey;
                                     _userPickedVersion = true;
                                   });
                                   unawaited(app.api.saveStreamChoice(d.item.canonicalKey, src.fileKey).catchError((_) {}));
                                 } else {
-                                  _startAt = chapterStart;
+                                  _startAt = chapterStart ?? -1;
                                 }
                                 _playSource(src);
                               },
@@ -1071,7 +1087,11 @@ class _DetailPageState extends State<DetailPage> {
                                       child: Column(
                                         crossAxisAlignment: CrossAxisAlignment.start,
                                         children: [
-                                          Row(
+                                          Wrap(
+                                            alignment: WrapAlignment.spaceBetween,
+                                            crossAxisAlignment: WrapCrossAlignment.center,
+                                            spacing: 4,
+                                            runSpacing: 4,
                                             children: [
                                               Container(
                                                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
@@ -1092,7 +1112,6 @@ class _DetailPageState extends State<DetailPage> {
                                                   ),
                                                 ),
                                               ),
-                                              const Spacer(),
                                               GlassCapsule(
                                                 label: _rescraping ? '重刮中…' : '3秒重刮',
                                                 fontSize: 10.5,
