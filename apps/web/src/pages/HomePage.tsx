@@ -425,18 +425,17 @@ export const HomePage: React.FC = () => {
           <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-white/15 to-transparent" />
         </div>
 
-        {/* 左上角个人动态轻入口（不挤既有按钮，不展示标题与私密图片） */}
-        <ArrivalsEntry variant="hero" />
-
         {/* 顶部轻量化控制栏（独立留白带，不遮挡海报与 16:9 动态预览） */}
-        <div className="relative z-20 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 px-3 sm:px-5 lg:px-6 pt-3 pb-2.5 pl-24 sm:pl-36 min-h-[52px]">
+        <div className="relative z-20 flex flex-wrap items-center justify-end gap-1.5 sm:gap-2 px-3 sm:px-5 lg:px-6 pt-3 pb-2.5 min-h-[52px]">
+          {/* 左上角个人动态轻入口（不挤既有按钮，不展示标题与私密图片） */}
+          <ArrivalsEntry variant="hero" />
           {showHeroLiveToggle ? (
             <GlassCapsule
               size="sm"
               active={heroLiveEnabled}
               onClick={() => setHeroLiveEnabled(!heroLiveEnabled)}
               title={heroLiveEnabled ? '切换为静态画幅' : '开启动态画幅'}
-              className="!bg-black/35 backdrop-blur-md"
+              className="!bg-black/35 backdrop-blur-md max-sm:!px-2 max-sm:!gap-1"
             >
               <span
                 aria-hidden="true"
@@ -452,18 +451,18 @@ export const HomePage: React.FC = () => {
               {heroLiveEnabled ? '动态' : '静态'}
             </GlassCapsule>
           ) : null}
-          <div className="relative">
+          <div className="sm:relative">
             <GlassCapsule
               size="sm"
               active={poolOpen || heroPoolActive || tonight.hasHeroSkips}
               onClick={() => setPoolOpen((v) => !v)}
               title="自定义顶部随手翻到挑片范围"
-              className="!bg-black/35 backdrop-blur-md"
+              className="!bg-black/35 backdrop-blur-md max-sm:!px-2 max-sm:!gap-1"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" /> 挑片范围
             </GlassCapsule>
             {poolOpen ? (
-              <div className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-2rem)] rounded-2xl glass-bar edge-light bg-black/85 backdrop-blur-2xl border border-[var(--stroke-hi)] p-3.5 shadow-2xl space-y-3 text-xs z-30">
+              <div className="absolute top-full right-3 sm:top-auto sm:right-0 sm:mt-2 w-72 max-w-[calc(100%-1.5rem)] sm:max-w-[calc(100vw-2rem)] rounded-2xl glass-bar edge-light bg-black/85 backdrop-blur-2xl border border-[var(--stroke-hi)] p-3.5 shadow-2xl space-y-3 text-xs z-30">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-[var(--text-primary)]">横幅自由挑片范围</span>
                   {heroPoolActive ? (
@@ -600,7 +599,7 @@ export const HomePage: React.FC = () => {
             edgeLight
             onClick={() => void handleRefreshHero()}
             title="刷新随机推荐池"
-            className="!bg-black/35 backdrop-blur-md"
+            className="!bg-black/35 backdrop-blur-md max-sm:!px-2 max-sm:!gap-1"
           >
             <Wand2 className={`w-3.5 h-3.5 text-[var(--ink)] ${isFetching ? 'animate-spin motion-reduce:animate-none' : ''}`} />
             换一批

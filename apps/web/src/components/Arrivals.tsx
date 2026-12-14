@@ -644,7 +644,7 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
         onClick={openDrawer}
         className={
           variant === 'hero'
-            ? 'max-w-full bg-[var(--bg-root)]/60 backdrop-blur-md'
+            ? 'max-w-full bg-[var(--bg-root)]/60 backdrop-blur-md max-sm:!px-2 max-sm:!gap-1'
             : 'max-w-full'
         }
       >
@@ -665,7 +665,7 @@ export const ArrivalsEntry: React.FC<{ variant: ArrivalsEntryVariant }> = ({ var
 
     triggerNode =
       variant === 'hero' ? (
-        <div className="absolute top-4 left-4 md:left-10 lg:left-12 z-20 max-w-[calc(100%-13.5rem)] sm:max-w-md">
+        <div className="mr-auto min-w-0 max-w-full sm:max-w-md">
           {capsule}
         </div>
       ) : (

@@ -517,7 +517,11 @@ export const ActorDetailPage: React.FC = () => {
       return true;
     }
   });
-  const [liveBroken, setLiveBroken] = useState(false);
+  const [brokenAvatarKey, setBrokenAvatarKey] = useState<string | null>(null);
+  const [brokenLiveKey, setBrokenLiveKey] = useState<string | null>(null);
+  const [loadedLiveToken, setLoadedLiveToken] = useState<string | null>(null);
+  const [liveRetryNonce, setLiveRetryNonce] = useState(0);
+  const [manualLiveActorKey, setManualLiveActorKey] = useState<string | null>(null);
   const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() => {
     try {
       return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
@@ -528,7 +532,10 @@ export const ActorDetailPage: React.FC = () => {
   React.useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const onChange = (e: MediaQueryListEvent) => setPrefersReducedMotion(e.matches);
+    const onChange = (e: MediaQueryListEvent) => {
+      setPrefersReducedMotion(e.matches);
+      if (e.matches) setManualLiveActorKey(null);
+    };
     mq.addEventListener?.('change', onChange);
     return () => mq.removeEventListener?.('change', onChange);
   }, []);
@@ -540,7 +547,10 @@ export const ActorDetailPage: React.FC = () => {
     setWorkQ('');
     setWorkMark('');
     setWorkCoActor(null);
-    setLiveBroken(false);
+    setBrokenAvatarKey(null);
+    setBrokenLiveKey(null);
+    setLoadedLiveToken(null);
+    setManualLiveActorKey(null);
   }, [actorId]);
   const [stillsSeed, setStillsSeed] = useState(0);
   React.useEffect(() => {
@@ -589,20 +599,36 @@ export const ActorDetailPage: React.FC = () => {
     return out;
   }, [pluginsRes]);
 
+  const saveLiveMotion = (enabled: boolean) => {
+    setLiveMotion(enabled);
+    try { window.localStorage.setItem('avera.livePortrait.enabled', enabled ? '1' : '0'); } catch {}
+  };
   const livePortraitMut = useMutation({
+    mutationKey: ['live-portrait', actorId],
     mutationFn: (regenerate: boolean) => generateActorLivePortrait(actorId, regenerate),
-    onSuccess: async (_res, regenerate) => {
-      setLiveBroken(false);
-      setLiveMotion(true);
-      try { window.localStorage.setItem('avera.livePortrait.enabled', '1'); } catch {}
+    // Always refresh the original actor. Only the submitting page may change
+    // its controls, show a toast or enable motion when the result arrives.
+    onSuccess: async () => {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['actor', actorId] }),
         qc.invalidateQueries({ queryKey: ['actors'] }),
       ]);
-      pushToast(regenerate ? '已换取新的动态肖像片段' : '动态肖像已生成', 'accent');
     },
-    onError: (err) => pushToast(err instanceof Error ? err.message : '动态肖像生成失败', 'danger'),
   });
+  const changePortrait = (regenerate: boolean) => {
+    livePortraitMut.mutate(regenerate, {
+      onSuccess: () => {
+        setBrokenLiveKey(null);
+        if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+          setManualLiveActorKey(String(actorId));
+        } else {
+          saveLiveMotion(true);
+        }
+        pushToast(regenerate ? '已换取新的动态肖像片段' : '动态肖像已生成', 'accent');
+      },
+      onError: (err) => pushToast(err instanceof Error ? err.message : '动态肖像生成失败', 'danger'),
+    });
+  };
 
   const { data: actor, isLoading } = useQuery({
     queryKey: ['actor', actorId],
@@ -772,13 +798,30 @@ export const ActorDetailPage: React.FC = () => {
   }
 
   if (!actor) return <GlassCapsule onClick={() => void qc.invalidateQueries({ queryKey: ['actor', actorId] })}>演员档案暂不可用，点击重试</GlassCapsule>;
-  const avatar = transport.resolveMediaUrl(actor.avatar || actor.avatars?.[0] || actor.image);
   const livePortrait = actor.live_portrait ? transport.resolveMediaUrl(actor.live_portrait) : '';
-  const showLiveHero = Boolean(livePortrait && liveMotion && !liveBroken);
-  const toggleLiveMotion = () => {
-    const next = !liveMotion;
-    setLiveMotion(next);
-    try { window.localStorage.setItem('avera.livePortrait.enabled', next ? '1' : '0'); } catch {}
+  // Older libraries can return the animated portrait as the only avatar.
+  // Never load that URL as the static layer when motion is turned off.
+  const staticPhoto = [actor.avatar, ...(actor.avatars || []), actor.image]
+    .find((url) => url && transport.resolveMediaUrl(url) !== livePortrait);
+  const avatar = staticPhoto ? transport.resolveMediaUrl(staticPhoto) : '';
+  const avatarKey = avatar ? `${actorId}:${avatar}` : '';
+  const liveKey = livePortrait ? `${actorId}:${livePortrait}` : '';
+  const hasStaticAvatar = Boolean(avatar && brokenAvatarKey !== avatarKey);
+  const liveBroken = Boolean(liveKey && brokenLiveKey === liveKey);
+  const manualLive = manualLiveActorKey === String(actorId);
+  const liveLoadToken = liveKey ? `${liveKey}:${liveRetryNonce}` : '';
+  const liveReady = Boolean(liveLoadToken && loadedLiveToken === liveLoadToken);
+  const avatarInitial = Array.from(actor.name?.trim() || '')[0]?.toUpperCase() || '?';
+  const showLiveHero = Boolean(livePortrait && (prefersReducedMotion ? manualLive : liveMotion) && !liveBroken);
+  const togglePortraitMotion = () => {
+    const next = !showLiveHero;
+    if (next) {
+      setBrokenLiveKey(null);
+      setLoadedLiveToken(null);
+      setLiveRetryNonce((n) => n + 1);
+    }
+    if (prefersReducedMotion) setManualLiveActorKey(next ? String(actorId) : null);
+    else saveLiveMotion(next);
   };
   const measurements = actor.measurements || [actor.bust && `B${actor.bust}`, actor.waist && `W${actor.waist}`, actor.hip && `H${actor.hip}`].filter(Boolean).join('-');
   const selected = wardrobe.find(w => w.name === outfit);
@@ -800,38 +843,57 @@ export const ActorDetailPage: React.FC = () => {
         </GlassIconButton>
 
         <div className="group/hero relative w-28 aspect-[3/4] md:w-44 rounded-3xl overflow-hidden border border-[var(--stroke-hi)] shrink-0 mt-8 md:mt-0 md:ml-10 shadow-2xl bg-black/40">
-          {showLiveHero ? (
+          {hasStaticAvatar ? (
             <img
-              key={livePortrait}
-              src={livePortrait}
+              key={avatarKey}
+              src={avatar}
               alt={actor.name}
-              onError={() => setLiveBroken(true)}
+              onError={() => setBrokenAvatarKey(avatarKey)}
               className="w-full h-full object-cover object-top"
             />
-          ) : avatar ? (
-            <img key={avatar} src={avatar} alt={actor.name} onError={e => { e.currentTarget.hidden = true; }} className="w-full h-full object-cover object-top" />
+          ) : (
+            <div
+              aria-hidden="true"
+              className="w-full h-full flex items-center justify-center bg-white/[0.04] text-3xl md:text-5xl font-semibold text-[var(--text-faint)] select-none"
+            >
+              {avatarInitial}
+            </div>
+          )}
+          {showLiveHero ? (
+            <img
+              key={liveLoadToken}
+              src={livePortrait}
+              alt={actor.name}
+              onLoad={() => setLoadedLiveToken(liveLoadToken)}
+              onError={() => {
+                setLoadedLiveToken((prev) => (prev === liveLoadToken ? null : prev));
+                setBrokenLiveKey(liveKey);
+              }}
+              className={`absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-200 motion-reduce:transition-none ${liveReady ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
+            />
           ) : null}
           {livePortrait ? (
-            <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-1">
+            <div className="absolute inset-x-1.5 md:inset-x-2 bottom-2 z-10 flex items-center justify-between gap-1">
               <button
                 type="button"
-                onClick={toggleLiveMotion}
+                onClick={togglePortraitMotion}
                 title={showLiveHero ? '切换为静态头像' : '切换为动态肖像'}
-                className="px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/95 inline-flex items-center gap-1 cursor-pointer hover:bg-black/80"
+                className="px-1.5 md:px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/95 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer hover:bg-black/80"
               >
-                {showLiveHero ? <Pause className="w-2.5 h-2.5 text-[var(--accent)]" /> : <Play className="w-2.5 h-2.5 text-[var(--accent)]" />}
+                {showLiveHero ? <Pause className="w-2.5 h-2.5 shrink-0 text-[var(--accent)]" /> : <Play className="w-2.5 h-2.5 shrink-0 text-[var(--accent)]" />}
                 {showLiveHero ? '动态' : '静态'}
               </button>
               {actor.can_generate_live_portrait && !transport.isDemoMode() ? (
                 <button
                   type="button"
                   disabled={livePortraitMut.isPending}
-                  onClick={() => livePortraitMut.mutate(true)}
+                  onClick={() => changePortrait(true)}
                   title="从本地作品重选清晰正脸片段"
-                  className="px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/90 inline-flex items-center gap-1 cursor-pointer hover:bg-black/80 md:opacity-0 group-hover/hero:opacity-100 focus:opacity-100 transition-opacity disabled:opacity-60"
+                  aria-label="换一帧"
+                  className="relative px-1.5 py-1 md:px-2 md:py-0.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/90 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer hover:bg-black/80 md:opacity-0 group-hover/hero:opacity-100 focus:opacity-100 transition-opacity disabled:opacity-60"
                 >
-                  <RefreshCw className={`w-2.5 h-2.5 ${livePortraitMut.isPending ? 'animate-spin' : ''}`} />
-                  换一帧
+                  <RefreshCw className={`w-2.5 h-2.5 shrink-0 ${livePortraitMut.isPending ? 'animate-spin' : ''}`} />
+                  <span className="sr-only md:not-sr-only md:whitespace-nowrap">换一帧</span>
                 </button>
               ) : null}
             </div>
@@ -839,11 +901,11 @@ export const ActorDetailPage: React.FC = () => {
             <button
               type="button"
               disabled={livePortraitMut.isPending}
-              onClick={() => livePortraitMut.mutate(false)}
+              onClick={() => changePortrait(false)}
               title="从本地作品生成 2.4 秒高清无声动态肖像"
-              className="absolute inset-x-2 bottom-2 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/95 inline-flex items-center justify-center gap-1 cursor-pointer hover:bg-black/85 md:opacity-0 group-hover/hero:opacity-100 focus:opacity-100 transition-opacity disabled:opacity-80"
+              className={`absolute inset-x-2 bottom-2 z-10 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-medium text-white/95 inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer hover:bg-black/85 transition-opacity disabled:opacity-80 ${hasStaticAvatar ? 'md:opacity-0 group-hover/hero:opacity-100 focus:opacity-100' : ''}`}
             >
-              {livePortraitMut.isPending ? <RefreshCw className="w-3 h-3 animate-spin text-[var(--accent)]" /> : <Sparkles className="w-3 h-3 text-[var(--accent)]" />}
+              {livePortraitMut.isPending ? <RefreshCw className="w-3 h-3 shrink-0 animate-spin text-[var(--accent)]" /> : <Sparkles className="w-3 h-3 shrink-0 text-[var(--accent)]" />}
               {livePortraitMut.isPending ? '生成中…' : '动态肖像'}
             </button>
           ) : null}
@@ -1053,7 +1115,7 @@ export const ActorDetailPage: React.FC = () => {
                   <GlassCapsule
                     size="sm"
                     active={liveMotion}
-                    onClick={toggleLiveMotion}
+                    onClick={() => saveLiveMotion(!liveMotion)}
                     title={liveMotion ? '暂停剧照中的作品动态预览' : '开启少量作品动态预览'}
                   >
                     {liveMotion ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
@@ -1139,42 +1201,42 @@ export const ActorDetailPage: React.FC = () => {
 
       {/* 3. 参演作品（支持分页加载、搜片、排序、角标与共演过滤） */}
       <section className="space-y-3">
-        <SectionHeader
-          title="参演作品"
-          badge={`${worksTotal} 部`}
-          action={
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  value={workQ}
-                  onChange={(e) => setWorkQ(e.target.value)}
-                  placeholder="在作品中搜索…"
-                  className="pl-7 pr-2.5 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-36"
-                />
-              </div>
-              {(['中字', '破解', '4K'] as const).map((mk) => (
-                <GlassCapsule key={mk} size="sm" active={workMark === mk} onClick={() => setWorkMark((v) => (v === mk ? '' : mk))}>
-                  {mk}
-                </GlassCapsule>
-              ))}
-              <select
-                aria-label="作品排序"
-                value={workSort}
-                onChange={(e) => setWorkSort(e.target.value)}
-                className="px-2.5 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
-              >
-                <option value="release" className="bg-[#141219]">按发售日</option>
-                <option value="score" className="bg-[#141219]">按评分</option>
-                <option value="myrating" className="bg-[#141219]">按我的评分</option>
-                <option value="number" className="bg-[#141219]">按番号</option>
-              </select>
-              <GlassCapsule size="sm" onClick={() => navigate(`/advanced-filter?actor_id=${actorId}`)}>
-                高级筛选 →
-              </GlassCapsule>
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <SectionHeader
+            title="参演作品"
+            badge={`${worksTotal} 部`}
+          />
+          <div className="flex flex-wrap items-center gap-1.5 text-xs min-w-0 max-w-full">
+            <div className="relative min-w-0 max-w-full">
+              <Search className="w-3.5 h-3.5 text-[var(--text-faint)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                value={workQ}
+                onChange={(e) => setWorkQ(e.target.value)}
+                placeholder="在作品中搜索…"
+                className="pl-7 pr-2.5 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white w-36 max-w-full"
+              />
             </div>
-          }
-        />
+            {(['中字', '破解', '4K'] as const).map((mk) => (
+              <GlassCapsule key={mk} size="sm" active={workMark === mk} onClick={() => setWorkMark((v) => (v === mk ? '' : mk))}>
+                {mk}
+              </GlassCapsule>
+            ))}
+            <select
+              aria-label="作品排序"
+              value={workSort}
+              onChange={(e) => setWorkSort(e.target.value)}
+              className="px-2.5 py-1 rounded-full bg-white/[0.06] border border-[var(--stroke)] text-xs text-white cursor-pointer"
+            >
+              <option value="release" className="bg-[#141219]">按发售日</option>
+              <option value="score" className="bg-[#141219]">按评分</option>
+              <option value="myrating" className="bg-[#141219]">按我的评分</option>
+              <option value="number" className="bg-[#141219]">按番号</option>
+            </select>
+            <GlassCapsule size="sm" onClick={() => navigate(`/advanced-filter?actor_id=${actorId}`)}>
+              高级筛选 →
+            </GlassCapsule>
+          </div>
+        </div>
         {workCoActor ? (
           <div className="flex items-center gap-2 text-xs">
             <span className="px-2.5 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)]">
