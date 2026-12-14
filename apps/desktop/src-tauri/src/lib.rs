@@ -20,18 +20,43 @@ struct AppState {
     mpv: MpvController,
 }
 
+/// Explicit companion for the Windows server launched with Shift. Do not reuse
+/// the regular WebView profile, look up its sign-in, or auto-connect to a NAS.
+fn parallel_preview() -> bool {
+    cfg!(target_os = "windows") && std::env::args_os().skip(1).any(|arg| arg == "--isolated")
+}
+
+const PREVIEW_INIT: &str = r#"
+if (window.location.hostname === 'tauri.localhost') {
+    const base = 'http://127.0.0.4:8780';
+    localStorage.setItem('avera.web.transport.v2', JSON.stringify({
+        mode: 'direct', serverBase: base, userBase: base,
+        wanBase: '', serverId: '', rememberSession: false
+    }));
+    document.addEventListener('DOMContentLoaded', () => {
+        document.title = 'AVera · 并排体验';
+    }, { once: true });
+}
+"#;
+
 /* =========================================================================
  * 1. OS Keyring (`avera_keyring_{get,set,delete}`)
  * ========================================================================= */
 
 #[tauri::command]
 fn avera_keyring_get(service: String, account: String) -> Option<String> {
+    if parallel_preview() {
+        return None;
+    }
     let entry = keyring::Entry::new(&service, &account).ok()?;
     entry.get_password().ok()
 }
 
 #[tauri::command]
 fn avera_keyring_set(service: String, account: String, token: String) -> bool {
+    if parallel_preview() {
+        return false;
+    }
     match keyring::Entry::new(&service, &account) {
         Ok(entry) => entry.set_password(&token).is_ok(),
         Err(_) => false,
@@ -40,6 +65,9 @@ fn avera_keyring_set(service: String, account: String, token: String) -> bool {
 
 #[tauri::command]
 fn avera_keyring_delete(service: String, account: String) -> bool {
+    if parallel_preview() {
+        return false;
+    }
     match keyring::Entry::new(&service, &account) {
         Ok(entry) => entry.delete_credential().is_ok(),
         Err(_) => false,
@@ -181,6 +209,9 @@ async fn avera_lan_discover(
     force_subnet: Option<bool>,
     timeout_ms: Option<u64>,
 ) -> Vec<DiscoveredServer> {
+    if parallel_preview() {
+        return Vec::new();
+    }
     let subnet = force_subnet.unwrap_or(false);
     let budget = timeout_ms.unwrap_or(900);
     tauri::async_runtime::spawn_blocking(move || discover_lan_servers(subnet, budget))
@@ -190,6 +221,15 @@ async fn avera_lan_discover(
 
 #[tauri::command]
 async fn avera_http_request(payload: NativeHttpRequest) -> NativeHttpResponse {
+    if parallel_preview() && !payload.url.starts_with("http://127.0.0.4:8780/") {
+        return NativeHttpResponse {
+            ok: false,
+            status: 0,
+            headers: HashMap::new(),
+            body: String::new(),
+            error: Some("并排体验只连接同一台电脑上的并排服务，请按住 Shift 启动服务器。".into()),
+        };
+    }
     tauri::async_runtime::spawn_blocking(move || execute_http_text(payload))
         .await
         .unwrap_or_else(|e| NativeHttpResponse {
@@ -242,7 +282,18 @@ pub fn run() {
         }
     }
 
-    tauri::Builder::default()
+    let mut ctx = tauri::generate_context!();
+    let mut desktop = tauri::Builder::default();
+    if parallel_preview() {
+        ctx.config_mut().identifier.push_str(".preview");
+        desktop = desktop.plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("parallel-preview")
+                .js_init_script(PREVIEW_INIT)
+                .build(),
+        );
+    }
+
+    desktop
         .register_asynchronous_uri_scheme_protocol("avera-media", |_ctx, request, responder| {
             let uri_str = request.uri().to_string();
             let auth_hdr = request
@@ -256,7 +307,9 @@ pub fn run() {
                     .map(|(_, rest)| rest.split('&').next().unwrap_or(rest))
                     .map(percent_decode)
                     .unwrap_or_default();
-                if !target_url.starts_with("http://") {
+                if !target_url.starts_with("http://")
+                    || (parallel_preview() && !target_url.starts_with("http://127.0.0.4:8780/"))
+                {
                     let resp = tauri::http::Response::builder()
                         .status(400)
                         .header("Content-Type", "text/plain")
@@ -324,6 +377,6 @@ pub fn run() {
             avera_lan_discover,
             avera_http_request,
         ])
-        .run(tauri::generate_context!())
+        .run(ctx)
         .expect("error while running AVera Desktop application");
 }

@@ -520,6 +520,15 @@ export const PlayerPage: React.FC = () => {
       fileKey: session.fileKey || undefined,
       keepalive,
       clientTsMs: Date.now(),
+    }).then((saved) => {
+      if (!saved) return;
+      // A periodic write must not replace the signed stream under an active
+      // player. After return, the newly mounted detail can race the final POST.
+      const onPlayer = /^#\/play\//.test(window.location.hash);
+      const refetchType = onPlayer ? 'none' : 'active';
+      void qc.invalidateQueries({ queryKey: ['item', session.metaId], refetchType });
+      void qc.invalidateQueries({ queryKey: ['home'], refetchType });
+      void qc.invalidateQueries({ queryKey: ['history'], refetchType });
     });
   };
 
@@ -887,13 +896,40 @@ export const PlayerPage: React.FC = () => {
     try {
       if (!primarySourceId) return pushToast('等待片源准备好后再试', 'info');
       if (primaryCopySource?.kind === 'link') return pushToast('当前链接不支持截帧，可从本地文件截取', 'info');
-      await snapHighlightFrame(metaId, currentTime * 1000, primarySourceId);
+      const sourceAtClick = activeSourceTokenRef.current;
+      if (!sourceAtClick || sourceAtClick !== activeSourceToken) {
+        return pushToast('正在切换片源，请等画面出现后再截取', 'info');
+      }
+      let at = currentTime;
+      if (useNativeMpv) {
+        const actual = await desktopBridge.mpvGetState();
+        if (sourceAtClick !== activeSourceTokenRef.current) return;
+        if (!actual?.active || !actual.width || !Number.isFinite(actual.position)) {
+          return pushToast('正在准备画面，请稍后再截取', 'info');
+        }
+        at = actual.position;
+      } else if (videoRef.current && videoRef.current.readyState >= 2 && !videoRef.current.seeking) {
+        at = videoRef.current.currentTime;
+      }
+      await snapHighlightFrame(metaId, at * 1000, primarySourceId);
       void qc.invalidateQueries({ queryKey: ['highlights', metaId] });
       void qc.invalidateQueries({ queryKey: ['highlight-picks'] });
       void qc.invalidateQueries({ queryKey: ['personal-memory'] });
-      pushToast(`已截帧 ${formatTime(currentTime)} 并收藏到亮点墙`, 'accent');
-    } catch {
-      pushToast('截帧失败，请稍后重试', 'danger');
+      pushToast(`已截帧 ${formatTime(at)} 并收藏到亮点墙`, 'accent');
+    } catch (err) {
+      // Only pass through the public, actionable responses from the snap route.
+      const hint = err instanceof Error ? err.message : '';
+      const safe = [
+        '此链接不支持直接截帧。可以从本地文件截取画面。',
+        '片源已变化，请重新扫描，再从新版本截取画面。',
+        '文件暂时离线，请重新连接后再试。',
+        '当前版本暂时无法截帧，请检查片源后重试。',
+        '这一秒已有旧版画面。已为你保留，请换个位置截取。',
+        '截帧期间源文件变了。请重新打开影片，再试一次。',
+        '文件已离线，请重新连接后再截帧。',
+        '版本已变化，请重新选择。',
+      ];
+      pushToast(safe.includes(hint) ? hint : '暂时无法截帧，请检查片源和连接后重试', 'danger');
     }
   };
 
@@ -940,7 +976,7 @@ export const PlayerPage: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [currentTime, navigate, seekStep]);
+  }, [currentTime, navigate, seekStep, primarySourceId, activeSourceToken, primaryCopySource?.kind, useNativeMpv]);
 
   const activeChapter = useMemo(() => {
     const ms = currentTime * 1000;

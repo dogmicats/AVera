@@ -384,8 +384,8 @@ export async function reportHistory(
   duration: number,
   finished = false,
   options?: ReportHistoryOptions,
-): Promise<void> {
-  if (demo()) return;
+): Promise<boolean> {
+  if (demo()) return false;
   const nowMs =
     typeof options?.clientTsMs === 'number' && Number.isFinite(options.clientTsMs)
       ? Math.floor(options.clientTsMs)
@@ -414,8 +414,10 @@ export async function reportHistory(
       body: JSON.stringify(payload),
       ...(options?.keepalive ? { keepalive: true } : {}),
     });
+    return true;
   } catch {
-    // non-fatal: 避免播放进度上报失败裸抛
+    // Progress reporting must never interrupt playback.
+    return false;
   }
 }
 
