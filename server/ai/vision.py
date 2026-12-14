@@ -23,6 +23,7 @@ import threading
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, wait
 from PIL import Image, ImageOps
+from server.cache import TTLCache
 from server.media.image_proxy import ALLOWED_IMAGE_EXTS, is_safe_public_url, referer_for_url
 
 from pathlib import Path
@@ -667,7 +668,8 @@ class VisionIntelligenceService:
         self._portrait_lock = threading.Lock()
         self._wardrobe_lock = threading.Lock()
         self._wardrobe_inflight = set()
-        self._wardrobe_workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="wardrobe")
+        self._wardrobe_cache = TTLCache(180, 128)
+        self._wardrobe_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wardrobe")
         self.actor_photos = None
         self._vc_summary_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._auto_backfill_kicked = False
@@ -1506,9 +1508,17 @@ class VisionIntelligenceService:
                 f"SELECT canonical_key, still_ref, attrs_json FROM still_attrs WHERE canonical_key IN ({','.join('?' * len(films))})",
                 tuple(cues_by_key),
             ):
-                att = json.loads(raw)
+                try:
+                    att = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(att, dict):
+                    continue
                 if att.get("crop_ver") == 2 and att.get("crop_box") and att.get("cues", cues_by_key[ck]) == cues_by_key[ck]:
                     attrs[ck, ref] = att
+
+        if max_new <= 0:
+            return attrs
 
         def analyze(f, raw):
             remaining = deadline - time.monotonic()
@@ -1577,20 +1587,32 @@ class VisionIntelligenceService:
             finally:
                 with self._wardrobe_lock:
                     self._wardrobe_inflight.discard(aid)
+                self.invalidate_wardrobe_cache(aid)
 
         threading.Thread(target=warm, daemon=True, name=f"wd-{aid}").start()
 
+    def invalidate_wardrobe_cache(self, actor_id: int | None = None) -> None:
+        self._wardrobe_cache.clear(None if actor_id is None else lambda key: key[0] == actor_id)
+
     def build_actor_wardrobe(self, actor_id: int, *, user_id: int = 1):
+        return self._wardrobe_cache.get_or_create(
+            (actor_id, user_id), lambda: self._build_wardrobe(actor_id, user_id=user_id),
+            version=self.db.version("actors", "catalog_items", "item_actors", "actor_gallery", "actor_photos"),
+        )
+
+    def _build_wardrobe(self, actor_id: int, *, user_id: int):
         with self.db.catalog_db() as conn:
             ar = conn.execute("SELECT canonical_name FROM actors WHERE id=?", (actor_id,)).fetchone()
             name = ar[0] if ar else ""
             films = [dict(row) for row in conn.execute(
-                "SELECT i.*, "
+                "SELECT i.id,i.canonical_key,i.number,i.title,i.original_title,i.series,i.plot,i.tags_json,"
+                "i.poster_path,i.fanart_path,i.extrafanart_json, "
                 "(SELECT count(*) FROM item_actors ia JOIN actors a ON a.id=ia.actor_id "
                 " WHERE ia.item_id=i.id AND lower(COALESCE(a.gender,'female'))!='male') AS female_cast_count "
                 "FROM catalog_items i WHERE i.id IN (SELECT item_id FROM item_actors WHERE actor_id=?) "
-                "OR EXISTS(SELECT 1 FROM json_each(i.actors_json) WHERE value=?) ORDER BY i.release_date DESC, i.id DESC LIMIT 360",
-                (actor_id, name))] if name else []
+                "OR ((instr(i.actors_json, json_quote(?))>0 OR instr(i.actors_json,char(92))>0) AND EXISTS("
+                "SELECT 1 FROM json_each(i.actors_json) WHERE value=?)) ORDER BY i.release_date DESC, i.id DESC LIMIT 360",
+                (actor_id, name, name))] if name else []
         eligible = []
         _, cloud_roots = get_cloud_mount_scope(self.db)
         for f in films:
@@ -1622,7 +1644,7 @@ class VisionIntelligenceService:
             f["stills_list"] = stills_list
             f["cues"] = cues
             eligible.append(f)
-        attrs = self._analyze_actor_stills_batch(eligible, max_new=8, time_budget=0.65)
+        attrs = self._analyze_actor_stills_batch(eligible, max_new=0, time_budget=0.0)
         if any((f["canonical_key"], url) not in attrs for f in eligible for url, _ in f["candidates"]):
             self._kick_actor_wardrobe_bg(actor_id, eligible)
         # Keep ONLY the single best matching STILL per (outfit, film) so film_count === len(stills) ALWAYS!
@@ -1640,7 +1662,6 @@ class VisionIntelligenceService:
             fallback_still: tuple[str, bool, dict[str, Any] | None] | None = None
 
             for idx_cand, (raw_u, is_cov) in enumerate(f["candidates"]):
-                pub = self._pub_url(raw_u)
                 att = attrs.get((f["canonical_key"], raw_u))
                 # Best fallback prefers first non-cover still over poster cover
                 if fallback_still is None or (fallback_still[1] and not is_cov):
@@ -1701,11 +1722,8 @@ class VisionIntelligenceService:
                         3,
                     )
                     ent = {
-                        "still_key": (att or {}).get("still_key") or _still_key(mid, raw_u),
-                        "url": pub,
-                        "still_url": pub,
+                        "url": self._pub_url(raw_u),
                         "id": mid,
-                        "canonical_key": f["canonical_key"],
                         "portrait_url": p_url,
                         "metadata_id": mid,
                         "number": str(f.get("number") or ""),
@@ -1729,11 +1747,8 @@ class VisionIntelligenceService:
                 if mid not in by_film:
                     skin_pen = 0.0 if fb_skin <= (0.58 if primary_outfit in _RELAXED_SKIN_OUTFITS else 0.42) else -0.45
                     by_film[mid] = {
-                        "still_key": (fb_att or {}).get("still_key") or _still_key(mid, fb_u),
                         "url": pub,
-                        "still_url": pub,
                         "id": mid,
-                        "canonical_key": f["canonical_key"],
                         "portrait_url": self.portrait_url(fb_u, box_s),
                         "metadata_id": mid,
                         "number": str(f.get("number") or ""),
@@ -1763,7 +1778,7 @@ class VisionIntelligenceService:
             for raw, source, category, path in photos:
                 if source == "photo" and path and category == kind:
                     url = self.portrait_url(raw, mode="raw")
-                    stills.append({"still_key": _still_key(0, raw), "url": url, "still_url": url,
+                    stills.append({"id": 0, "url": url, "is_poster": False,
                                    "portrait_url": self.portrait_url(raw), "metadata_id": 0,
                                    "number": label, "title": f"{name} · {label}", "score": 0.7})
             if len(stills) >= 2:
@@ -1771,10 +1786,11 @@ class VisionIntelligenceService:
                                 "cover": stills[0]["portrait_url"], "stills": stills[:24]})
         outfits = (outfits + shelves)[:24]
         for item in outfits:
-            item.update(label=item["name"], items=item["stills"],
+            item.update(label=item["name"],
                         preview_urls=[s["portrait_url"] for s in item["stills"][:4]])
         return {"ok": True, "actor_id": actor_id, "actor_name": name,
-                "outfits": outfits, "items": outfits, "wardrobe": outfits}
+                "outfits": outfits,
+                "items": [{k: o[k] for k in ("name", "label", "cover", "count", "film_count")} for o in outfits]}
 
     def actor_universe(self, actor_name: str) -> dict[str, Any]:
         """Living Actor Universe: career span, co-stars graph, and Wardrobe Showcase (hides <2-item groups)."""

@@ -31,6 +31,13 @@ from server.providers.base import compute_marks, source_filename
 from server.rbac import assert_item_allowed, resolve_allowed_library_keys
 
 
+# Shelf posters never render synopsis, trailers or still lists.
+_SHELF_COLUMNS = (
+    "id,canonical_key,number,title,'' AS plot,actors_json,tags_json,studio,series,director,publisher,"
+    "release_date,runtime_sec,content_type,scores_json,poster_path,fanart_path,updated_at"
+)
+
+
 def _item_card(row: sqlite3.Row, ctx: AppContext, marks: list[str] | None = None) -> dict[str, Any]:
     iid = int(row["id"])
     scores = json.loads(row["scores_json"] or "{}")
@@ -266,9 +273,19 @@ def build_compat_router() -> APIRouter:
         refresh = any(v.strip().lower() in {"1", "true", "yes"} for v in (qp.pop("fresh", ""), qp.pop("refresh", "")))
         # Keep a single snapshot per permission scope. Hero filters must also match.
         cache = ctx._home_snapshot_cache
-        entry = cache.get(cache_key)
-        if not refresh and entry and entry[0] > time.monotonic() and entry[1] == qp:
-            return entry[2]
+        version = ctx.db.version(
+            "catalog_items", "catalog_sources", "libraries", "actors", "item_actors",
+            "favorites", "history", "user_ratings", "watch_later", "cover_override",
+            "smart_groups", "group_members", "app_settings", "media_chapters", "story_scripts",
+            "media_plot_tags", "tombstone_ledger", "meta_override", "collection_items", "temp_cover",
+        )
+        with ctx._home_snapshot_lock:
+            entry = cache.get(cache_key)
+            if (not refresh and entry and entry[0] > time.monotonic() and entry[1] == qp
+                    and entry[3] == version and entry[2]["home_date"] == dt.date.today().isoformat()):
+                return entry[2]
+        if refresh:
+            ctx.search_curate.invalidate_daily_recommendations_cache(principal.user_id)
         with ctx.db.user_db() as uconn:
             overrides = dict(uconn.execute(
                 "SELECT key, url FROM cover_override WHERE user_id = ? AND kind = 'library' AND url != ''",
@@ -286,44 +303,49 @@ def build_compat_router() -> APIRouter:
                 lkeys = sorted(allowed_libs)
                 ph = ",".join("?" * len(lkeys))
                 latest = cconn.execute(
-                    f"SELECT DISTINCT ci.* FROM catalog_items ci "
-                    f"JOIN catalog_sources cs ON cs.item_id = ci.id "
-                    f"WHERE cs.library_key IN ({ph}) ORDER BY ci.updated_at DESC, ci.id DESC LIMIT 12",
+                    "SELECT ci.* FROM catalog_items ci WHERE EXISTS ("
+                    "SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id "
+                    f"AND cs.library_key IN ({ph})) ORDER BY ci.updated_at DESC, ci.id DESC LIMIT 12",
                     tuple(lkeys),
                 ).fetchall()
                 total_items = cconn.execute(
                     f"SELECT COUNT(DISTINCT item_id) FROM catalog_sources WHERE library_key IN ({ph})", tuple(lkeys),
                 ).fetchone()[0]
-            # Rank narrow rows once, then hydrate only the visible shelves and fallback covers.
+            # Walk the recent index and probe (library_key, item_id). Multiple sources
+            # for the same title must not consume more than one shelf slot.
             shelves: dict[str, list] = {}
             extras: dict[str, list] = {}
-            keys = tuple(lib["key"] for lib in libs)
-            if keys:
-                marks = ",".join("?" * len(keys))
-                for row in cconn.execute(
-                    f"WITH links AS (SELECT DISTINCT library_key, item_id FROM catalog_sources WHERE library_key IN ({marks})), "
-                    "ranked AS (SELECT l.library_key AS shelf_key, ci.id AS iid, "
-                    "ROW_NUMBER() OVER (PARTITION BY l.library_key ORDER BY ci.updated_at DESC, ci.id DESC) AS pos, "
-                    "ROW_NUMBER() OVER (PARTITION BY l.library_key ORDER BY "
-                    "(ci.poster_path != '') DESC, (ci.poster_path != '' OR ci.fanart_path != '') DESC, "
-                    "ci.updated_at DESC, ci.id DESC) AS cover_pos "
-                    "FROM links l JOIN catalog_items ci ON ci.id=l.item_id) "
-                    "SELECT ranked.*, ci.* FROM ranked JOIN catalog_items ci ON ci.id=ranked.iid "
-                    "WHERE pos <= 12 OR cover_pos <= 12 ORDER BY shelf_key, pos", keys,
-                ):
-                    if row["pos"] <= 12:
-                        shelves.setdefault(row["shelf_key"], []).append(row)
-                    elif row["fanart_path"] or row["poster_path"]:
-                        extras.setdefault(row["shelf_key"], []).append(row)
+            for lib in libs:
+                key = lib["key"]
+                if not lib["count"]:
+                    continue
+                recent = cconn.execute(
+                    f"SELECT {_SHELF_COLUMNS} FROM catalog_items ci WHERE EXISTS ("
+                    "SELECT 1 FROM catalog_sources cs WHERE cs.library_key=? AND cs.item_id=ci.id) "
+                    "ORDER BY ci.updated_at DESC, ci.id DESC LIMIT 12", (key,),
+                ).fetchall()
+                shelves[key] = recent
+                if lib["count"] > len(recent) and sum(bool(r["poster_path"]) for r in recent) < 3:
+                    # Reach older portrait art before considering landscape fallbacks.
+                    for condition in ("ci.poster_path!=''", "ci.poster_path='' AND ci.fanart_path!=''"):
+                        extra = cconn.execute(
+                            "SELECT ci.id, ci.poster_path, ci.fanart_path, ci.updated_at, ci.actors_json, ci.scores_json "
+                            f"FROM catalog_items ci WHERE {condition} AND EXISTS ("
+                            "SELECT 1 FROM catalog_sources cs WHERE cs.library_key=? AND cs.item_id=ci.id) "
+                            "ORDER BY ci.updated_at DESC, ci.id DESC LIMIT 12", (key,),
+                        ).fetchall()
+                        extras.setdefault(key, []).extend(extra)
+                        if len(extra) >= 3:
+                            break
             card_ids = {int(r["id"]) for r in latest}
-            card_ids.update(int(r["id"]) for rows in shelves.values() for r in rows)
+            card_ids.update(int(r["id"]) for rows in shelves.values() for r in rows[:8])
             latest_marks = _marks_map_for_ids(cconn, list(card_ids))
             # P1-11: Per-library latest shelf rows + distinct real covers per library (NEVER identical fallback!)
             lib_rows: list[dict[str, Any]] = []
             used_lib_cover_ids: set[int] = set()
             for lib in libs:
                 l_items = shelves.get(lib["key"], [])
-                l_cards = [_item_card(r, ctx, marks=latest_marks.get(int(r["id"]), [])) for r in l_items]
+                l_cards = [_item_card(r, ctx, marks=latest_marks.get(int(r["id"]), [])) for r in l_items[:8]]
                 lib_rows.append({
                     "id": str(lib["id"]),
                     "kind": "library",
@@ -373,13 +395,13 @@ def build_compat_router() -> APIRouter:
                 batch = samples[start:start + 800]
                 ph = ",".join("?" * len(batch))
                 for row in cconn.execute(
-                    f"SELECT * FROM catalog_items WHERE canonical_key IN ({ph})", batch,
+                    f"SELECT {_SHELF_COLUMNS} FROM catalog_items WHERE canonical_key IN ({ph})", batch,
                 ):
                     covers[row["canonical_key"]] = row
             cat_card_ids = {
                 int(covers[ck]["id"])
                 for values in cat_cks_map.values()
-                for ck in values[-24:]
+                for ck in values[-60:]
                 if ck in covers
             }
             extra_cat_ids = list(cat_card_ids - set(latest_marks.keys()))
@@ -406,7 +428,7 @@ def build_compat_router() -> APIRouter:
                     "cover": ctx.public_image_url(custom_cat) if custom_cat else (c_posters[0] if c_posters else ""),
                     "posters": c_posters,
                 })
-                shelf_items = all_cat_rows[:12]
+                shelf_items = all_cat_rows[:8]
                 if shelf_items:
                     category_rows.append({
                         "id": f"cat:{ct_key}",
@@ -435,7 +457,7 @@ def build_compat_router() -> APIRouter:
                     card_style="compat",
                     allowed_library_keys=allowed_libs,
                 )
-                g_items = list(gres.get("items") or [])
+                g_items = [{**item, "plot": ""} for item in (gres.get("items") or [])[:8]]
                 if g_items:
                     category_rows.append({
                         "id": f"group:{gkey}",
@@ -533,6 +555,28 @@ def build_compat_router() -> APIRouter:
                         "banner_ok": bool(rec.get("banner_ok", False)),
                     })
 
+        reasons = {rec["canonical_key"]: rec["reason_text"] for rec in daily_recs}
+        names = {name for card in hero_pool for name in card.get("actors", [])[:3] if name}
+        chips = {}
+        linked: dict[int, list[str]] = {}
+        if hero_pool:
+            with ctx.db.catalog_db() as cconn:
+                for iid, aid, name, avatar in cconn.execute(
+                    "SELECT ia.item_id,a.id,a.canonical_name,a.avatar_path FROM item_actors ia "
+                    "JOIN actors a ON a.id=ia.actor_id WHERE ia.item_id IN (SELECT value FROM json_each(?)) "
+                    "UNION ALL SELECT NULL,id,canonical_name,avatar_path FROM actors "
+                    "WHERE canonical_name IN (SELECT value FROM json_each(?))",
+                    (json.dumps([card["id"] for card in hero_pool]), json.dumps(sorted(names))),
+                ):
+                    if iid is not None:
+                        linked.setdefault(iid, []).append(name)
+                    if name not in chips:
+                        chips[name] = {"id": aid, "name": name, "avatar": ctx.public_image_url(avatar)}
+        for card in hero_pool:
+            cast = dict.fromkeys([*card.get("actors", []), *linked.get(card["id"], [])])
+            card["actor_details"] = [chips[n] for n in cast if n in chips][:3]
+            card["reason_text"] = card.get("reason_text") or reasons.get(card["canonical_key"], "")
+
         snapshot = {
             "total_items": total_items,
             "is_empty_setup": len(libs) == 0 and total_items == 0,
@@ -549,10 +593,10 @@ def build_compat_router() -> APIRouter:
             "home_date": banners_res["day"],
             "generated_at": utc_now_iso(),
         }
-        now = time.monotonic()
-        if len(cache) >= 128:
-            cache.pop(next(iter(cache), None), None)
-        cache[cache_key] = (now + 30, qp, snapshot)
+        with ctx._home_snapshot_lock:
+            if len(cache) >= 128 and cache_key not in cache:
+                cache.pop(next(iter(cache), None), None)
+            cache[cache_key] = (time.monotonic() + 180, qp, snapshot, version)
         return snapshot
 
     @router.get("/browse")

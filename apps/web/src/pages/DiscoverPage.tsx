@@ -832,7 +832,7 @@ export const DiscoverPage: React.FC = () => {
               </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               {/* 视觉卡 1：番号前缀字典（真实前缀海报底 + 杂志感大号等宽字标 + 快捷前缀直达） */}
               <div
                 onClick={() => switchView('prefix')}
@@ -962,6 +962,49 @@ export const DiscoverPage: React.FC = () => {
                           {name}
                         </span>
                       ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* 视觉卡 3：热门网黄图鉴（解决找国产/网黄不知从何找起的痛点） */}
+              <div
+                onClick={() => navigate('/library?ct=cn_selfie&sub=discover')}
+                className="group relative rounded-3xl overflow-hidden border border-[var(--stroke)] hover:border-[rgba(var(--ink-rgb),0.6)] min-h-[212px] bg-[#14111B] flex flex-col justify-between p-5 cursor-pointer transition-all shadow-xl"
+              >
+                <div
+                  className="absolute inset-0 opacity-80 pointer-events-none"
+                  style={{
+                    background:
+                      'radial-gradient(circle at 20% 20%, rgba(236,72,153,0.28), transparent 55%), radial-gradient(circle at 85% 80%, rgba(245,158,11,0.22), transparent 55%)',
+                  }}
+                />
+                <div className="relative z-10 flex items-start justify-between gap-2">
+                  <span className="px-2.5 py-0.5 rounded-full bg-amber-500/20 text-[var(--gold)] border border-amber-400/30 text-[11px] font-semibold inline-flex items-center gap-1">
+                    <Flame className="w-3 h-3" /> 口味推荐 · AI 可拓展
+                  </span>
+                  <span className="w-8 h-8 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white/80 group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)] transition-colors shrink-0">
+                    <ArrowUpRight className="w-4 h-4" />
+                  </span>
+                </div>
+
+                <div className="relative z-10 space-y-2.5">
+                  <div>
+                    <h3 className="text-base font-bold text-white flex items-center gap-1.5">
+                      <Compass className="w-4 h-4 text-[var(--ink)]" /> 热门网黄图鉴
+                    </h3>
+                    <p className="text-xs text-white/65 mt-0.5">
+                      先看风格简介与代表作，再一键复制搜词、嗅探资源或加入追更
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {['OnlyFans', '推特女菩萨', '国产自拍', '热门厂牌'].map((lbl) => (
+                      <span
+                        key={lbl}
+                        className="px-2.5 py-0.5 rounded-full bg-white/[0.10] text-[11px] text-white/90 border border-white/15"
+                      >
+                        {lbl}
+                      </span>
+                    ))}
                   </div>
                 </div>
               </div>

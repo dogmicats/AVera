@@ -24,6 +24,7 @@ from itertools import islice
 
 import httpx
 from PIL import Image
+from server.cache import TTLCache
 from server.ai.vision import _is_placeholder_bytes, public_fetch, wiki_image
 from server.media.image_proxy import ALLOWED_IMAGE_EXTS
 from server.media.live_portrait import (
@@ -385,6 +386,9 @@ class DiscoveryDomainService:
     ) -> None:
         self.db = db
         self.assets_dir = Path(assets_dir)
+        self._actors_base = TTLCache(60, 1)
+        self._actors_gallery = TTLCache(60, 16)
+        self._actors_pages = TTLCache(60, 128)
         self.photos_dir = self.assets_dir / "photos"
         self.photos_dir.mkdir(parents=True, exist_ok=True)
         self.qb = query_builder
@@ -1239,6 +1243,45 @@ class DiscoveryDomainService:
                 pass
         return "", ""
 
+    def invalidate_actors_cache(self) -> None:
+        self._actors_base.clear()
+        self._actors_gallery.clear()
+        self._actors_pages.clear()
+
+    def _actor_catalog_base(self):
+        with self.db.catalog_db() as conn:
+            actors = [dict(r) for r in conn.execute(
+                "SELECT id,canonical_name,bio_json,aliases_json,gender,birthday,avatar_path,external_ids_json,updated_at FROM actors"
+            )]
+            for actor in actors:
+                actor["bio"] = json.loads(actor.pop("bio_json") or "{}")
+                actor["aliases"] = json.loads(actor.pop("aliases_json") or "[]")
+            counts: Counter[int] = Counter()
+            by_type: dict[str, Counter[int]] = {}
+            for aid, ct, n in conn.execute(
+                "SELECT ia.actor_id, ci.content_type, count(*) FROM item_actors ia "
+                "JOIN catalog_items ci ON ci.id=ia.item_id GROUP BY ia.actor_id, ci.content_type"
+            ):
+                counts[aid] += n
+                by_type.setdefault(catalog_content_type(ct), Counter())[aid] += n
+        return {a["id"]: a for a in actors}, counts, by_type
+
+    def _actor_gallery_base(self, user_id: int):
+        with self.db.user_db() as uconn:
+            gallery_first: dict[str, str] = {}
+            gallery_gif_first: dict[str, str] = {}
+            for r in uconn.execute(
+                "SELECT actor_key, url FROM actor_gallery WHERE user_id = ? ORDER BY id DESC",
+                (user_id,),
+            ):
+                key, raw = str(r["actor_key"]), str(r["url"])
+                if not _is_gif(raw):
+                    gallery_first.setdefault(key, raw)
+                elif raw.startswith("/api/user/photo/"):
+                    gallery_gif_first.setdefault(key, raw)
+
+        return gallery_first, gallery_gif_first
+
     def list_actors(
         self,
         *,
@@ -1269,26 +1312,64 @@ class DiscoveryDomainService:
         user_id: int = 1,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        filters = (offset, limit, sort_by, order, search, gender, has_image, has_person, birthday_min,
+                   birthday_max, height_min, height_max, bust_min, bust_max, waist_min, waist_max,
+                   hip_min, hip_max, cup_min, cup_max, birthplace, favorite, rating, content_type, user_id)
+        version = self.db.version("actors", "item_actors", "catalog_items", "actor_gallery",
+                                  "actor_favorites", "facet_rating")
+        page = self._actors_pages.get_or_create(
+            filters, lambda: self._filter_actors(*filters), version=(version, self._gf.get("at")),
+        )
+        for card in page["items"]:
+            gif = card.pop("_gif")
+            card["live_portrait"], _ = self._live_portrait(card["id"], gif)
+            samples = card.pop("_samples")
+            if favorite and sign_fn:
+                card["posters"] = [{"id": iid, "url": sign_fn(iid).get("thumb_md", "")} for iid, _ in samples]
+        return page
+
+    def _filter_actors(
+        self,
+        offset: int = 0,
+        limit: int = 30,
+        sort_by: str = "count",
+        order: str = "desc",
+        search: str = "",
+        gender: str = "",
+        has_image: bool | None = None,
+        has_person: bool | None = None,
+        birthday_min: str = "",
+        birthday_max: str = "",
+        height_min: int | None = None,
+        height_max: int | None = None,
+        bust_min: int | None = None,
+        bust_max: int | None = None,
+        waist_min: int | None = None,
+        waist_max: int | None = None,
+        hip_min: int | None = None,
+        hip_max: int | None = None,
+        cup_min: str = "",
+        cup_max: str = "",
+        birthplace: str = "",
+        favorite: bool = False,
+        rating: str = "",
+        content_type: str = "",
+        user_id: int = 1,
+    ) -> dict[str, Any]:
         lim = max(1, min(int(limit or 30), 200))
         off = max(0, int(offset or 0))
         ct_allowed = content_type_filter(content_type)
-        with self.db.catalog_db() as cconn:
-            actors = [dict(r) for r in cconn.execute("SELECT * FROM actors").fetchall()]
-            if ct_allowed:
-                counts: dict[int, int] = {}
-                for r in cconn.execute(
-                    "SELECT ia.actor_id, ci.content_type FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id"
-                ):
-                    if catalog_content_type(r["content_type"]) in ct_allowed:
-                        aid_i = int(r["actor_id"])
-                        counts[aid_i] = counts.get(aid_i, 0) + 1
-            else:
-                counts = {
-                    int(r["actor_id"]): int(r["n"])
-                    for r in cconn.execute("SELECT actor_id, COUNT(*) AS n FROM item_actors GROUP BY actor_id")
-                }
-            sample_items: dict[int, list[tuple[int, str]]] = {}
-            if favorite:
+        actors, counts, by_type = self._actors_base.get_or_create(
+            (), self._actor_catalog_base, version=self.db.version("actors", "item_actors", "catalog_items"),
+            shared=True,
+        )
+        if ct_allowed:
+            counts = Counter()
+            for ct in ct_allowed:
+                counts.update(by_type.get(ct, {}))
+        sample_items: dict[int, list[tuple[int, str]]] = {}
+        if favorite:
+            with self.db.catalog_db() as cconn:
                 for r in cconn.execute(
                     "SELECT ia.actor_id, ci.id, ci.poster_path, ci.content_type FROM item_actors ia "
                     "JOIN catalog_items ci ON ci.id = ia.item_id WHERE (ci.poster_path != '' OR ci.fanart_path != '') ORDER BY ci.release_date DESC"
@@ -1311,30 +1392,21 @@ class DiscoveryDomainService:
                     (user_id,),
                 )
             }
-            gallery_first: dict[str, str] = {}
-            gallery_gif_first: dict[str, str] = {}
-            for r in uconn.execute(
-                "SELECT actor_key, url FROM actor_gallery WHERE user_id = ? ORDER BY id DESC",
-                (user_id,),
-            ):
-                key, raw = str(r["actor_key"]), str(r["url"])
-                if not _is_gif(raw):
-                    gallery_first.setdefault(key, raw)
-                elif raw.startswith("/api/user/photo/"):
-                    gallery_gif_first.setdefault(key, raw)
+        gallery_first, gallery_gif_first = self._actors_gallery.get_or_create(
+            (user_id,), lambda: self._actor_gallery_base(user_id),
+            version=self.db.version("actor_gallery"), shared=True,
+        )
 
         g_filters = {g.strip().lower() for g in gender.split(",") if g.strip()} if gender else set()
         q_low = norm_query(search).lower() if search else ""
         out: list[dict[str, Any]] = []
 
         relevance: dict[int, int] = {}
-        for a in actors:
-            aid = int(a["id"])
+        for aid, a in actors.items():
             if ct_allowed and counts.get(aid, 0) <= 0:
                 continue
             nm = str(a["canonical_name"])
-            bio = json.loads(a["bio_json"] or "{}")
-            aliases = json.loads(a["aliases_json"] or "[]")
+            bio, aliases = a["bio"], a["aliases"]
             ag = str(a["gender"] or "female").lower()
             if g_filters and ag not in g_filters:
                 continue
@@ -1354,7 +1426,7 @@ class DiscoveryDomainService:
                 relevance[aid] = 0 if q_low in names else 1 if any(x.startswith(q_low) for x in names) else 2
 
             fallback = gallery_first.get(nm) or gallery_first.get(str(aid), "")
-            avatar = self._static_avatar(a, aliases, fallback)
+            avatar = self._static_avatar(a, aliases, fallback) if has_image is not None else ""
             if has_image is not None and bool(avatar) != has_image:
                 continue
             if has_person is not None and bool(a["birthday"] or bio or json.loads(a["external_ids_json"] or "{}")) != has_person:
@@ -1394,11 +1466,6 @@ class DiscoveryDomainService:
                 "myRating": my_r,
                 "updated_at": str(a["updated_at"] or ""),
             }
-            if favorite and sign_fn:
-                card["posters"] = [
-                    {"id": iid, "url": sign_fn(iid).get("thumb_md", "")}
-                    for iid, _ in sample_items.get(aid, [])
-                ]
             out.append(card)
 
         rev = order.lower() != "asc"
@@ -1417,8 +1484,12 @@ class DiscoveryDomainService:
             out.sort(key=lambda x: relevance[x["id"]])
         page = out[off : off + lim]
         for card in page:
-            gif = gallery_gif_first.get(card["name"]) or gallery_gif_first.get(str(card["id"]), "")
-            card["live_portrait"], _ = self._live_portrait(card["id"], gif)
+            aid, nm = card["id"], card["name"]
+            if has_image is None:
+                fallback = gallery_first.get(nm) or gallery_first.get(str(aid), "")
+                card["avatar"] = self._static_avatar(actors[aid], card["aliases"], fallback)
+            card["_gif"] = gallery_gif_first.get(nm) or gallery_gif_first.get(str(aid), "")
+            card["_samples"] = sample_items.get(aid, [])
         return {"items": page, "total": len(out), "offset": off, "limit": lim}
 
     def lookup_actor(self, name: str) -> dict[str, Any]:
@@ -3469,7 +3540,10 @@ class DiscoveryDomainService:
         with self.db.user_db() as uconn:
             banner_cache = {
                 str(r["canonical_key"]): (str(r["url"]), float(r["ratio"]))
-                for r in uconn.execute("SELECT canonical_key, url, ratio FROM banner_ok WHERE url != ''")
+                for r in uconn.execute(
+                    f"SELECT canonical_key, url, ratio FROM banner_ok WHERE url != '' AND canonical_key IN ({','.join('?' * len(cks))})",
+                    cks,
+                )
             }
         with self.db.catalog_db() as cconn:
             ph = ",".join("?" * len(cks))
@@ -3576,7 +3650,7 @@ class DiscoveryDomainService:
             if plib_keys or allowed_library_keys is not None:
                 for s in cconn.execute("SELECT item_id, library_key FROM catalog_sources"):
                     item_libs.setdefault(int(s["item_id"]), set()).add(str(s["library_key"]))
-            rows = [dict(r) for r in cconn.execute("SELECT * FROM catalog_items ORDER BY RANDOM() LIMIT 240").fetchall()]
+            rows = [dict(r) for r in cconn.execute("SELECT * FROM catalog_items WHERE id IN (SELECT id FROM catalog_items ORDER BY RANDOM() LIMIT 240) ORDER BY RANDOM()").fetchall()]
             if allowed_library_keys is not None:
                 rows = [r for r in rows if item_libs.get(int(r["id"]), set()) & allowed_library_keys]
 

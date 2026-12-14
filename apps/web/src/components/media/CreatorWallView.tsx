@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Bell, Building2, Camera, Check, Clock, Copy, Film, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
+import { ArrowLeft, Bell, Building2, Camera, Check, Clock, Compass, Copy, Film, Layers, Magnet, PackageOpen, Sparkles, UserRound, X } from 'lucide-react';
 import { formatBytes, formatTime } from '@/adapters/player';
 import { transport } from '@/adapters/transport';
 import { copyToClipboard } from '@/utils/clipboard';
+import { CreatorDiscoverView } from '@/components/media/CreatorDiscoverView';
 import {
   claimCreatorSuggestionV1,
   claimItemToCreatorV1,
@@ -71,12 +72,27 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
   const selectedId = rawCreatorParam > 0 ? rawCreatorParam : null;
   const viewingUnassigned = searchParams.get('unassigned') === '1';
   const showDedup = searchParams.get('dedup') === '1';
+  const viewingDiscover = creatorKind === 'cn_selfie' && searchParams.get('sub') === 'discover';
+
+  const setViewingDiscover = (open: boolean) => {
+    const next = new URLSearchParams(searchParams);
+    if (open) {
+      next.set('sub', 'discover');
+      next.delete('creator');
+      next.delete('unassigned');
+      next.delete('dedup');
+    } else {
+      next.delete('sub');
+    }
+    setSearchParams(next);
+  };
 
   const setSelectedId = (id: number | null) => {
     const next = new URLSearchParams(searchParams);
     if (id !== null && id > 0) {
       next.set('creator', String(id));
       next.delete('unassigned');
+      next.delete('sub');
     } else {
       next.delete('creator');
     }
@@ -195,6 +211,29 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     void qc.invalidateQueries({ queryKey: ['v1-dedup-candidates'] });
     void qc.invalidateQueries({ queryKey: ['v1-unassigned-items'] });
   };
+
+  // Sub-view D: Popular Creator Discovery & Taste-Match Encyclopedia
+  if (viewingDiscover) {
+    return (
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle">
+            <GlassCapsule size="sm" active={false} onClick={() => setViewingDiscover(false)}>
+              <UserRound className="w-3.5 h-3.5" /> 我的网黄库 ({totalCreators})
+            </GlassCapsule>
+            <GlassCapsule size="sm" active onClick={() => setViewingDiscover(true)}>
+              <Compass className="w-3.5 h-3.5 text-[var(--ink)]" /> 发现热门网黄
+            </GlassCapsule>
+          </div>
+        </div>
+        <CreatorDiscoverView
+          isAdmin={isAdmin}
+          externalSearch={searchQuery}
+          onOpenOwnedCreator={(cid) => setSelectedId(cid)}
+        />
+      </div>
+    );
+  }
 
   // Sub-view C: Standalone / unassigned clips drawer
   if (viewingUnassigned && creatorKind === 'cn_selfie') {
@@ -535,9 +574,20 @@ export const CreatorWallView: React.FC<CreatorWallViewProps> = ({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[var(--text-dim)] tabular-nums">
-            共 {totalCreators} 位{creatorKind === 'western_performer' ? '欧美演员' : '网黄 / 创作者'}
-          </span>
+          {creatorKind === 'cn_selfie' ? (
+            <div className="inline-flex items-center gap-1 p-1 rounded-full glass-bar edge-light-subtle">
+              <GlassCapsule size="sm" active onClick={() => setViewingDiscover(false)}>
+                <UserRound className="w-3.5 h-3.5" /> 我的网黄库 ({totalCreators})
+              </GlassCapsule>
+              <GlassCapsule size="sm" active={false} onClick={() => setViewingDiscover(true)}>
+                <Compass className="w-3.5 h-3.5 text-[var(--ink)]" /> 发现热门网黄
+              </GlassCapsule>
+            </div>
+          ) : (
+            <span className="text-[var(--text-dim)] tabular-nums">
+              共 {totalCreators} 位{creatorKind === 'western_performer' ? '欧美演员' : '网黄 / 创作者'}
+            </span>
+          )}
           <div className="flex items-center gap-1">
             {(
               [

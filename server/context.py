@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -274,6 +275,7 @@ class AppContext:
         setattr(self.search_curate, "scraper", self.scraper)
         setattr(self.search_curate, "proxy_router", self.proxy_router)
         setattr(self.search_curate, "mirrors", self.mirrors)
+        self._home_snapshot_lock = threading.Lock()
         self._home_snapshot_cache: dict[tuple, tuple] = {}
         setattr(self.search_curate, "creator_enrichment", self.creator_enrichment)
         setattr(self.ingest_pipeline, "creator_enrichment", self.creator_enrichment)

@@ -15,6 +15,7 @@ import sqlite3
 from collections import Counter
 from typing import Any, Callable
 
+from server.cache import TTLCache
 from server.db.connection import DatabaseManager
 from server.db.text_norm import norm_query
 from server.media.classifier import catalog_content_type, content_type_filter
@@ -195,7 +196,8 @@ def _matches_virtual_library(row: dict[str, Any], sinfo: dict[str, Any], cfg: di
 
     if r_tags:
         try:
-            itags = {str(t).strip().lower() for t in json.loads(row.get("tags_json") or "[]")}
+            tags = row["_tags"] if "_tags" in row else json.loads(row.get("tags_json") or "[]")
+            itags = {str(t).strip().lower() for t in tags}
         except Exception:
             itags = set()
         if not any(rt in itags for rt in r_tags):
@@ -215,8 +217,8 @@ class UnifiedQueryBuilder:
         self.db = db
         self.smart_groups = smart_groups
         self.image_url_fn: Callable[[str], str] | None = None
-        self._snap_sig: tuple[Any, ...] | None = None
-        self._snap_cache: dict[str, Any] | None = None
+        self._snapshots = TTLCache(300, 1)
+        self._results = TTLCache(20, 128)
 
     def _pub_url(self, raw: str, *, cache_v: str = "") -> str:
         s = (raw or "").strip()
@@ -227,21 +229,30 @@ class UnifiedQueryBuilder:
             s = f"{s}{sep}cv={cache_v}"
         return str(self.image_url_fn(s)) if callable(self.image_url_fn) else s
 
-    def invalidate_catalog(self) -> None:
-        # Multiple edits can share a second-resolution updated_at value.
-        self._snap_sig = None
+    def invalidate_snapshot(self) -> None:
+        self._snapshots.clear()
+        self._results.clear()
+
+    invalidate_catalog = invalidate_snapshot
+
+    def _catalog_ver_token(self) -> tuple[int, ...]:
+        return self.db.version(
+            "catalog_items", "catalog_sources", "libraries", "item_actors", "actors",
+            "smart_groups", "group_members", "favorites", "collection_items", "history",
+            "user_ratings", "watch_later", "meta_override", "cover_override", "temp_cover",
+            "search_alias", "name_pinyin",
+        )
 
     def _catalog_snapshot(self, excluded_directors: tuple[str, ...] = ()) -> dict[str, Any]:
-        """P2-1: Version-stamped in-process snapshot avoiding redundant 10k-row SQL+JSON scans on repeated queries."""
-        with self.db.catalog_db() as cconn:
-            s1 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),''), COALESCE(MAX(id),0) FROM catalog_items").fetchone()
-            s2 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(id),0) FROM catalog_sources").fetchone()
-            s3 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM actors").fetchone()
-            s4 = cconn.execute("SELECT COUNT(*), COALESCE(MAX(id),0), COALESCE(MAX(updated_at),'') FROM libraries").fetchone()
-            sig = (int(s1[0]), str(s1[1]), int(s1[2]), int(s2[0]), int(s2[1]), int(s3[0]), str(s3[1]), int(s4[0]), int(s4[1]), str(s4[2]))
-            if not excluded_directors and self._snap_sig == sig and self._snap_cache is not None:
-                return self._snap_cache
+        version = self.db.version("catalog_items", "catalog_sources", "libraries", "item_actors", "actors")
+        snap = self._snapshots.get_or_create((), self._load_snapshot, version=version, shared=True)
+        if not excluded_directors:
+            return snap
+        excluded = set(excluded_directors)
+        return {**snap, "rows": [r for r in snap["rows"] if excluded.isdisjoint(r["_directors"])]}
 
+    def _load_snapshot(self) -> dict[str, Any]:
+        with self.db.catalog_db() as cconn:
             lib_rows = [dict(r) for r in cconn.execute("SELECT id, library_key, provider, root_path, config_json FROM libraries")]
             lib_id_to_key = {int(r["id"]): str(r["library_key"]) for r in lib_rows}
             lib_roots = {str(r["library_key"]): str(r.get("root_path") or "") for r in lib_rows}
@@ -256,7 +267,7 @@ class UnifiedQueryBuilder:
 
             actor_rows = cconn.execute("SELECT id, canonical_name, gender, birthday, aliases_json FROM actors").fetchall()
             actor_by_id = {int(r["id"]): dict(r) for r in actor_rows}
-            actor_by_name = {str(r["canonical_name"]): dict(r) for r in actor_rows}
+            actor_by_name = {str(r["canonical_name"]): r for r in actor_by_id.values()}
             actor_alias_pairs: list[tuple[str, str]] = []
             for r in actor_rows:
                 cname = str(r["canonical_name"] or "").strip()
@@ -317,16 +328,35 @@ class UnifiedQueryBuilder:
             for ia in cconn.execute("SELECT item_id, actor_id FROM item_actors"):
                 item_actor_ids.setdefault(int(ia["item_id"]), []).append(int(ia["actor_id"]))
 
-            sql = "SELECT * FROM catalog_items"
-            if excluded_directors:
-                # Split multi-director credits without treating SQL wildcards as patterns.
-                placeholders = ",".join("?" for _ in excluded_directors)
-                sql += (
-                    " WHERE NOT EXISTS (SELECT 1 FROM json_each('[' || "
-                    """replace(json_quote(replace(replace(director, '/', ','), '、', ',')), ',', '","')"""
-                    f" || ']') WHERE trim(value) IN ({placeholders}))"
-                )
-            rows = [dict(r) for r in cconn.execute(sql, excluded_directors)]
+            rows = [dict(r) for r in cconn.execute(
+                "SELECT id,canonical_key,number,title,original_title,plot,actors_json,tags_json,studio,series,"
+                "publisher,director,release_date,runtime_sec,content_type,poster_path,fanart_path,scores_json,"
+                "is_non_standard,created_at,updated_at,media_orientation,episode_group_key,episode_no,"
+                "episode_sort_num,series_title,has_metadata FROM catalog_items"
+            )]
+
+        for r in rows:
+            for field in ("actors", "tags"):
+                try:
+                    values = json.loads(r.pop(field + "_json") or "[]")
+                except (ValueError, TypeError):
+                    values = []
+                r["_" + field] = tuple(v for v in values if isinstance(v, str)) if isinstance(values, list) else ()
+            actors = r["_actors"]
+            r["_score"] = _best_score_of(r["scores_json"] or "{}")
+            r["_directors"] = tuple(part.strip() for part in re.split(r"[/,、]", r["director"] or ""))
+            male = 0
+            ages = {"female": [], "male": []}
+            for name in actors:
+                meta = actor_by_name.get(str(name))
+                if meta:
+                    gender = (meta["gender"] or "female").lower()
+                    male += gender == "male"
+                    age = _age_at_release(r["release_date"] or "", meta["birthday"] or "")
+                    if age and gender in ages:
+                        ages[gender].append(age)
+            r["_male"] = male
+            r["_ages"] = {gender: tuple(values) for gender, values in ages.items()}
 
         # Attach matching custom/virtual Media Library keys onto each item's `libs` set
         if virtual_libs:
@@ -359,9 +389,6 @@ class UnifiedQueryBuilder:
             "item_actor_ids": item_actor_ids,
             "rows": rows,
         }
-        if not excluded_directors:
-            self._snap_sig = sig
-            self._snap_cache = snap
         return snap
 
     def library_item_counts(self) -> dict[str, int]:
@@ -661,6 +688,30 @@ class UnifiedQueryBuilder:
         card_style: str = "compat",  # "compat" | "v1"
         allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
+        def load():
+            return self._query_items_uncached(
+                params, user_id=user_id, exclude_director=exclude_director, sign_fn=sign_fn,
+                card_style=card_style, allowed_library_keys=allowed_library_keys,
+            )
+
+        sort = str(params.get("sort") or params.get("sort_by") or "").strip().lower()
+        if sort == "random" and not params.get("random_seed"):
+            return load()
+        libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
+        options = tuple(sorted((k, repr(v)) for k, v in params.items()))
+        key = (user_id, card_style, libs, exclude_director, options, self._catalog_ver_token())
+        return self._results.get_or_create(key, load, version=sign_fn is not None)
+
+    def _query_items_uncached(
+        self,
+        params: dict[str, Any],
+        *,
+        user_id: int = 1,
+        exclude_director: str = "",
+        sign_fn: Callable[[int], dict[str, Any]] | None = None,
+        card_style: str = "compat",  # "compat" | "v1"
+        allowed_library_keys: set[str] | None = None,
+    ) -> dict[str, Any]:
         """Execute unified multi-dimensional catalog query across catalog.db + user.db."""
         q_raw = str(params.get("q") or params.get("search") or "").strip()
         q_norm = norm_query(q_raw) if q_raw else ""
@@ -782,8 +833,6 @@ class UnifiedQueryBuilder:
         directors = tuple(dict.fromkeys(name.strip() for name in excluded.split(",") if name.strip()))
         snap = self._catalog_snapshot(directors)
         lib_id_to_key = snap["lib_id_to_key"]
-        actor_by_id = snap["actor_by_id"]
-        actor_by_name = snap["actor_by_name"]
         src_info = snap["src_info"]
         item_actor_ids = snap["item_actor_ids"]
         rows = snap["rows"]
@@ -1010,9 +1059,7 @@ class UnifiedQueryBuilder:
                 if prefix_raw and not str(r["number"] or "").upper().startswith(prefix_raw):
                     continue
 
-                actors = json.loads(r["actors_json"] or "[]")
-                tags = json.loads(r["tags_json"] or "[]")
-                score_val = _best_score_of(str(r["scores_json"] or "{}"))
+                actors, tags, score_val = r["_actors"], r["_tags"], r["_score"]
 
                 if facet_kind and facet_name:
                     in_override = ck in facet_override_cks
@@ -1086,22 +1133,10 @@ class UnifiedQueryBuilder:
                 if min_score > 0 and score_val < min_score:
                     continue
 
-                # Cast counts & ages
-                f_cnt = 0
-                m_cnt = 0
-                ages_gender: list[int] = []
-                for a_name in actors:
-                    meta_a = actor_by_name.get(str(a_name))
-                    g = str(meta_a.get("gender") or "female").lower() if meta_a else "female"
-                    if g == "male":
-                        m_cnt += 1
-                    else:
-                        f_cnt += 1
-                    if meta_a and g == cast_age_gender:
-                        age = _age_at_release(rel, str(meta_a.get("birthday") or ""))
-                        if age:
-                            ages_gender.append(age)
                 total_cast = len(actors)
+                m_cnt = r["_male"]
+                f_cnt = total_cast - m_cnt
+                ages_gender = r["_ages"][cast_age_gender]
 
                 if female_n and f_cnt not in female_n:
                     continue
@@ -1356,8 +1391,8 @@ class UnifiedQueryBuilder:
                     "number": r["number"] or ck,
                     "title": r["title"] or "",
                     "original_title": r["original_title"] or "",
-                    "actors": e["actors"],
-                    "tags": e["tags"],
+                    "actors": list(e["actors"]),
+                    "tags": list(e["tags"]),
                     "studio": r["studio"] or "",
                     "series": r["series"] or "",
                     "release_date": r["release_date"] or "",
@@ -1392,8 +1427,8 @@ class UnifiedQueryBuilder:
                     "number": r["number"] or ck,
                     "title": r["title"] or "",
                     "plot": r["plot"] or "",
-                    "actors": e["actors"][:8],
-                    "tags": e["tags"][:12],
+                    "actors": list(e["actors"][:8]),
+                    "tags": list(e["tags"][:12]),
                     "studio": r["studio"] or "",
                     "series": r["series"] or "",
                     "release": r["release_date"] or "",

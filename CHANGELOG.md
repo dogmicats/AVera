@@ -3,7 +3,22 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-14 11:44
+## [0.3.5-m3.5.1] - 2026-12-14 13:55
+
+> 影响前序版本：① **全站核心接口深度提速与表级写入自动失效缓存**：首页缓存从 `30s` 延长至 `180s` 且收藏/观看历史写入立即失效，首页货架每排收敛至 8 张瘦身卡片并去除重复拷贝；演员人设衣橱彻底移除前台同步 `650ms` OpenCV YuNet 阻塞（改由 `max_workers=2` 后台异步补齐 + `180s` 缓存），大幅压缩响应体积；片库浏览、演员列表、每日推荐、创作者墙、剧情桥段、批量补译与章节估算全线接入基于表级写入追踪的 TTL 缓存；前端首页延后加载非默认标签下的剧情桥段并延长 React Query 缓存窗口；② **首页推荐横幅重构为全幅电影级视觉舞台**：全屏无边框宽幅横幅（横图满屏且顶部 18% 锚定防砍头、竖图柔光底幕+画廊立卡），补齐编号/标志/眼缘理由/评分/年份/片长/片商/可点击主演头像芯片与「稍后再看」快捷按钮，并将「继续观看」无缝叠层整合于横幅下缘大气渐隐区；③ **剧情桥段精准同义词归并 + 形似意不同保护**：新增 `CANONICAL_PLOT_SYNONYMS`（22 组确凿同义词自动合流）、`PLOT_TAG_FALSE_FRIENDS`（17 组形似意不同防误合并保护，移除盲目子串合并）及非剧情纯动作噪词清理；④ **「发现热门网黄」推荐图鉴与口味匹配引擎**：扩充内置热门创作者至 58 位（含中文展示名、平台、热度分级、3–5 个风格标签、简介、代表作与搜词），新增 `GET /api/v1/creators/discover`、`/ai-expand`、`/sniff`、`/subscribe` 及「网黄与自拍」/「发现」页双入口。
+
+### Upgraded & Optimized (全站性能提速、电影级首页推荐横幅、剧情桥段同义词精准治理与热门网黄推荐图鉴)
+- **后端全站性能与缓存治理 (`server/cache.py`, `server/db/connection.py`, `server/compat/router.py`, `server/ai/search_and_curate.py`, `server/domains/query_builder.py`, `server/ai/vision.py`, `server/domains/discovery.py`, `server/ai/subtitles.py`, `server/scraper/translator.py`, `server/domains/creators.py`, `server/context.py`)**:
+  - 统一 `TableVersionTracker` 与线程安全 TTL 缓存，数据写入自动推进表版本失效缓存；
+  - `compat_home` 移除全表窗口排序改用分库索引查询、瘦身货架响应、为 Hero 注入主演头像芯片 `actor_details`；`build_actor_wardrobe` 前台零阻塞、后台 `2` 线程温和补齐。
+- **剧情桥段精准同义词归并与防误合并 (`server/ai/subtitles.py`, `server/db/migrate_v3.py`)**:
+  - 新增 `CANONICAL_PLOT_SYNONYMS`、`PLOT_TAG_FALSE_FRIENDS`、`are_plot_tags_false_friends()`、`consolidate_plot_tag_synonyms()`，在启动与搬家时幂等合流同义标签、降级非剧情纯动作词并严格隔离形似意不同标签。
+- **热门网黄发现与口味推荐引擎 (`server/domains/cn_creators_seed.json`, `server/domains/creators.py`, `server/api/v1/m3_router.py`, `tests/test_perf_plot_creators_upgrade.py`)**:
+  - 58 位精选创作者完整人设档案 + 基于用户收藏/评分/历史/剧情偏好的口味打分与推荐理由 + 支持未收录创作者直接嗅探、追更与 AI 按风格拓展。
+- **前端电影级横幅与热门网黄图鉴 (`apps/web/src/pages/HomePage.tsx`, `apps/web/src/components/media/CreatorDiscoverView.tsx`, `apps/web/src/components/media/CreatorWallView.tsx`, `apps/web/src/pages/DiscoverPage.tsx`, `apps/web/src/api/averaV1.ts`, `apps/web/src/App.tsx`, `apps/web/src/types/amane.ts`)**:
+  - 全幅沉浸影院 Hero + 下缘叠层「继续观看」；「发现热门网黄」图鉴卡片墙（按平台/风格/仅看未收录筛选、口味排序、AI 拓展、一键复制搜词/嗅探/追更）。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-14 11:44)
 
 > 影响前序版本：「批量中文补译」面板与后台补译策略全面对齐「批量剧情拆解」：`GET /api/v1/translate/plan` 不再被 `limit` 截断为假总数，直接返回全库真实 `eligible_total / done_total / pending_total / pending_title / pending_plot / cache_entries / est_cny / policy`；新增 `GET/PUT /api/v1/translate/policy`（`手动补译 / 新片自动 / 后台补齐` + `仅夜间低价时段`），并与 `AutoIngestPipeline._run_stage4` 及自治管家 `metadata_enrich` 真实联动；同时放宽批量补译上限至 200 部修复前端选 100 部时 422 校验拦截。
 

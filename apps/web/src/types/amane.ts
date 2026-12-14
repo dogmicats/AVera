@@ -14,6 +14,7 @@ export interface MediaItem {
   original_title?: string;
   plot?: string;
   actors?: string[];
+  actor_details?: Array<{ id: number; name: string; avatar?: string; gender?: string; age?: number | null }>;
   tags?: string[];
   studio?: string;
   publisher?: string;

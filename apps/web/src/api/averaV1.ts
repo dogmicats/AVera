@@ -1048,6 +1048,93 @@ export async function fetchCreatorSubscriptionsV1(): Promise<{ ok: boolean; crea
   return transport.request('/api/v1/creators/subscriptions');
 }
 
+export interface CreatorDiscoverProfile {
+  canonical_name: string;
+  display_name: string;
+  kind: string;
+  platform: string;
+  tier: string;
+  aliases: string[];
+  handles: string[];
+  style_tags: string[];
+  bio: string;
+  signature_works: string[];
+  search_keywords: string[];
+  owned_count: number;
+  creator_id: number | null;
+  avatar_url?: string;
+  subscribed?: boolean;
+  match_score: number;
+  match_reason: string;
+  source?: 'curated' | 'ai' | string;
+}
+
+export interface CreatorDiscoverResponse {
+  ok: boolean;
+  items: CreatorDiscoverProfile[];
+  total: number;
+  owned_total: number;
+  unowned_total: number;
+  styles: string[];
+  categories: Array<{ key: string; label: string }>;
+  user_taste_tags: string[];
+}
+
+export async function fetchCreatorDiscoverV1(params?: {
+  category?: string;
+  style?: string;
+  q?: string;
+  only_unowned?: boolean;
+}): Promise<CreatorDiscoverResponse> {
+  const sp = new URLSearchParams();
+  if (params?.category && params.category !== 'all') sp.set('category', params.category);
+  if (params?.style) sp.set('style', params.style);
+  if (params?.q?.trim()) sp.set('q', params.q.trim());
+  if (params?.only_unowned) sp.set('only_unowned', 'true');
+  const qs = sp.toString();
+  return transport.request(`/api/v1/creators/discover${qs ? `?${qs}` : ''}`);
+}
+
+export async function aiExpandCreatorDiscoverV1(payload: {
+  style?: string;
+  reference_name?: string;
+  limit?: number;
+}): Promise<{ ok: boolean; added: number; items: CreatorDiscoverProfile[]; total_extra?: number; detail?: string }> {
+  return transport.request('/api/v1/creators/discover/ai-expand', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 90_000,
+  });
+}
+
+export async function sniffDiscoveredCreatorV1(payload: {
+  name: string;
+  aliases?: string[];
+  handles?: string[];
+  limit?: number;
+}): Promise<CreatorSniffResponse> {
+  return transport.request('/api/v1/creators/discover/sniff', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function subscribeDiscoveredCreatorV1(payload: {
+  canonical_name: string;
+  display_name?: string;
+  kind?: string;
+  platform?: string;
+  aliases?: string[];
+  handles?: string[];
+  bio?: string;
+  subscribed?: boolean;
+}): Promise<{ ok: boolean; creator_id: number; subscribed: boolean; pool_channel?: string }> {
+  return transport.request('/api/v1/creators/discover/subscribe', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 // --- 6. Smart Quality Wash-Up & Recycle Bin ---
 export interface QualitySourceEntry {
   source_id: number;

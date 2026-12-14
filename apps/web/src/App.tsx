@@ -22,7 +22,8 @@ import { AdvancedFilterPage } from '@/pages/AdvancedFilterPage';
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      staleTime: 60_000,
+      staleTime: 120_000,
+      gcTime: 15 * 60_000,
       retry: 1,
       refetchOnWindowFocus: false,
     },

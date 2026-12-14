@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BookOpen,
+  Bookmark,
   ChevronRight,
   FolderOpen,
   Image as ImageIcon,
@@ -12,6 +13,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Upload,
   Wand2,
   X,
@@ -23,6 +25,7 @@ import {
   ensureItemLiveCover,
   fetchHome,
   fetchPlotTags,
+  toggleWatchLater,
   uploadCoverAny,
   type HeroPoolFilter,
 } from '@/api/client';
@@ -127,7 +130,9 @@ export const HomePage: React.FC = () => {
   const { data: plotTags = [] } = useQuery({
     queryKey: ['home-plot-tags'],
     queryFn: () => fetchPlotTags(''),
+    enabled: deckTab === 'plot',
   });
+  const [heroWlMap, setHeroWlMap] = useState<Record<number, boolean>>({});
 
   const heroes = home?.hero?.length ? home.hero : home?.banners ?? [];
   const activeHero = heroes[heroIdx % Math.max(1, heroes.length)];
@@ -166,12 +171,37 @@ export const HomePage: React.FC = () => {
     setHeroRatios((prev) => (prev[artwork] === ratio ? prev : { ...prev, [artwork]: ratio }));
   };
   const heroRuntimeMin = activeHero?.runtime ? Math.round(activeHero.runtime / 60) : activeHero?.duration ? Math.round(activeHero.duration / 60) : 0;
-  const heroMeta = [
-    activeHero?.studio,
-    (activeHero?.release_date || activeHero?.release)?.slice(0, 4),
-    heroRuntimeMin > 0 ? `${heroRuntimeMin} 分钟` : '',
-  ].filter(Boolean);
+  const heroYear = (activeHero?.release_date || activeHero?.release)?.slice(0, 4) || '';
+  const heroScore = Number(activeHero?.score || 0);
+  const heroCastChips = React.useMemo(() => {
+    if (!activeHero) return [] as Array<{ id?: number; name: string; avatar?: string }>;
+    if (activeHero.actor_details && activeHero.actor_details.length > 0) {
+      return activeHero.actor_details.slice(0, 3);
+    }
+    return (activeHero.actors ?? []).slice(0, 3).map((name): { id?: number; name: string; avatar?: string } => ({ name }));
+  }, [activeHero]);
+  const heroReason = activeHero?.reason_text || activeHero?.reason || '';
+  const heroWatchLater = activeHero ? (heroWlMap[activeHero.id] ?? Boolean(activeHero.watch_later)) : false;
+  const handleToggleHeroWatchLater = async () => {
+    if (!activeHero) return;
+    const next = !heroWatchLater;
+    setHeroWlMap((prev) => ({ ...prev, [activeHero.id]: next }));
+    try {
+      await toggleWatchLater(activeHero.id, next);
+      pushToast(next ? '已加入「稍后再看」' : '已移出「稍后再看」', next ? 'accent' : 'info');
+    } catch {
+      setHeroWlMap((prev) => ({ ...prev, [activeHero.id]: !next }));
+      pushToast('更新稍后再看失败', 'danger');
+    }
+  };
   const heroPoolActive = Boolean(heroPool.pstate || heroPool.pyear_from || heroPool.ptag || heroPool.pmin_score);
+  const integrateContinueInHero = Boolean(
+    activeHero &&
+    home?.continue &&
+    home.continue.length > 0 &&
+    orderedModules.includes('hero') &&
+    orderedModules.includes('continue'),
+  );
   const emptySetup = home && (home.is_empty_setup || (
     !home.libraries?.length && !home.content_categories?.length && !heroes.length && !home.latest?.length
     && !home.continue?.length && !home.recommend?.length && !home.rows?.some(row => row.items.length)
@@ -219,63 +249,59 @@ export const HomePage: React.FC = () => {
 
   const sections: Record<string, React.ReactNode> = {
     hero: activeHero ? (
-      <section className="group/hero min-h-[380px] md:h-[440px] lg:h-[480px] rounded-3xl overflow-hidden border border-[var(--stroke)] relative bg-[#0B0B0F] flex flex-col md:flex-row md:items-end shadow-[0_24px_80px_rgba(0,0,0,0.65)]">
-        {/* 全幅底色氛围光晕 */}
-        <img
-          src={artwork}
-          alt=""
-          aria-hidden="true"
-          className="absolute inset-0 w-full h-full object-cover opacity-40 blur-2xl scale-110 pointer-events-none"
-        />
-        <div className="absolute inset-0 opacity-45 pointer-events-none" style={{
-          background: `radial-gradient(ellipse at 20% 85%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 62%)`,
-        }} />
-        {/* 桌面端全幅宽银幕视觉舞台：横图铺满右侧 82% 宽银幕（焦点锁定上部 20% 绝不砍头、零黑边），竖图铺满柔光舞台 + 高定 2:3 主视觉大海报 */}
+      <section
+        className={[
+          'group/hero -mx-4 md:-mx-7 -mt-2 relative overflow-hidden bg-[#0B0B0F] flex flex-col justify-between',
+          integrateContinueInHero
+            ? 'min-h-[580px] md:min-h-[640px] lg:min-h-[72vh] max-h-[860px]'
+            : 'min-h-[460px] md:min-h-[540px] lg:min-h-[64vh] max-h-[760px]',
+        ].join(' ')}
+      >
+        {/* 全幅沉浸电影级视觉舞台（横图满屏呼吸 + 上部 18% 焦点绝不砍头；竖图柔光全屏底幕 + 右侧画廊大海报） */}
         {heroIsPortrait ? (
           <>
-            <div className="hidden md:block absolute inset-y-0 right-0 w-[82%] overflow-hidden pointer-events-none">
-              <img
-                src={artwork}
-                alt=""
-                aria-hidden="true"
-                className="w-full h-full object-cover object-[50%_20%] opacity-50 blur-md scale-105"
-                style={{
-                  maskImage: 'linear-gradient(to right, transparent 0%, black 32%, black 100%)',
-                  WebkitMaskImage: 'linear-gradient(to right, transparent 0%, black 32%, black 100%)',
-                }}
-              />
-            </div>
-            <div className="hidden md:flex absolute inset-y-0 right-0 w-[46%] items-center justify-end pt-14 pb-6 pr-8 lg:pr-12 pointer-events-none z-10">
+            <img
+              src={artwork}
+              alt=""
+              aria-hidden="true"
+              className="absolute inset-0 w-full h-full object-cover object-[50%_20%] opacity-42 blur-2xl scale-110 pointer-events-none"
+            />
+            <div className="hidden md:flex absolute inset-y-0 right-0 w-[44%] items-center justify-end pt-14 pb-24 pr-10 lg:pr-16 pointer-events-none z-10">
               <img
                 key={`${activeHero.id}-port`}
                 src={artwork}
                 alt={activeHero.title || activeHero.number || ''}
                 onLoad={handleHeroImgLoad}
                 onClick={() => navigate(`/item/${activeHero.id}`)}
-                className="pointer-events-auto cursor-pointer h-[88%] max-h-[400px] w-auto max-w-full object-contain rounded-2xl shadow-[0_28px_70px_rgba(0,0,0,0.85)] ring-1 ring-white/25 group-hover/hero:scale-[1.02] transition-transform duration-700"
+                className="pointer-events-auto cursor-pointer h-[84%] max-h-[440px] w-auto max-w-full object-contain rounded-2xl shadow-[0_32px_90px_rgba(0,0,0,0.88)] ring-1 ring-white/25 group-hover/hero:scale-[1.02] transition-transform duration-700"
               />
             </div>
           </>
         ) : (
-          <div className="hidden md:block absolute inset-y-0 right-0 w-[82%] overflow-hidden pointer-events-none">
+          <div className="hidden md:block absolute inset-0 overflow-hidden pointer-events-none">
             <img
               key={`${activeHero.id}-${showHeroLive ? 'live' : 'land'}`}
               src={showHeroLive ? heroLiveSrc : artwork}
               alt={activeHero.title || activeHero.number || ''}
               onLoad={showHeroLive ? undefined : handleHeroImgLoad}
               onClick={() => navigate(`/item/${activeHero.id}`)}
-              className="pointer-events-auto cursor-pointer w-full h-full object-cover object-[50%_20%] group-hover/hero:scale-[1.03] transition-transform duration-700"
-              style={{
-                maskImage: 'linear-gradient(to right, transparent 0%, rgba(0,0,0,0.75) 18%, black 38%, black 100%)',
-                WebkitMaskImage: 'linear-gradient(to right, transparent 0%, rgba(0,0,0,0.75) 18%, black 38%, black 100%)',
-              }}
+              className="pointer-events-auto cursor-pointer w-full h-full object-cover object-[50%_18%] group-hover/hero:scale-[1.03] transition-transform duration-1000"
             />
           </div>
         )}
-        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/35 to-transparent md:bg-gradient-to-r md:from-[#0B0B0F] md:via-[#0B0B0F]/68 md:via-30% md:to-transparent" />
-        <div className="pointer-events-none hidden md:block absolute inset-x-0 bottom-0 h-32 bg-gradient-to-t from-[#0B0B0F]/85 to-transparent" />
-        {/* 移动端宽幅海报展示 */}
-        <div className="md:hidden relative z-10 w-full flex justify-center pt-14 px-5">
+
+        {/* 动态主色环境光与多段影院暗角遮罩（左侧与底部丝滑融入暗夜画布） */}
+        <div
+          className="absolute inset-0 opacity-45 pointer-events-none"
+          style={{
+            background: `radial-gradient(ellipse at 18% 60%, ${activeHero.palette?.dominant || 'var(--accent)'}, transparent 60%)`,
+          }}
+        />
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#0B0B0F] via-[#0B0B0F]/78 via-36% to-[#0B0B0F]/10" />
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/45 via-32% to-black/25" />
+
+        {/* 移动端全幅顶图 */}
+        <div className="md:hidden relative z-10 w-full px-4 pt-14">
           <img
             key={`${activeHero.id}-mob`}
             src={artwork}
@@ -284,12 +310,14 @@ export const HomePage: React.FC = () => {
             onClick={() => navigate(`/item/${activeHero.id}`)}
             className={
               heroIsPortrait
-                ? 'cursor-pointer h-[250px] w-auto max-w-full object-contain rounded-2xl shadow-2xl ring-1 ring-white/20'
-                : 'cursor-pointer w-full aspect-[16/10] object-cover object-[50%_20%] rounded-2xl shadow-xl ring-1 ring-white/15'
+                ? 'cursor-pointer h-[270px] mx-auto w-auto max-w-full object-contain rounded-2xl shadow-2xl ring-1 ring-white/20'
+                : 'cursor-pointer w-full aspect-[16/10] object-cover object-[50%_18%] rounded-2xl shadow-2xl ring-1 ring-white/15'
             }
           />
         </div>
-        <div className="absolute top-4 right-4 z-20 flex items-center gap-2">
+
+        {/* 右上角极轻浮层控制条（动态/静态 · 挑片范围 · 换一批） */}
+        <div className="absolute top-4 right-4 md:right-7 z-20 flex items-center gap-2">
           {heroLiveSrc ? (
             <GlassCapsule
               size="sm"
@@ -373,32 +401,103 @@ export const HomePage: React.FC = () => {
             className="!bg-black/45 backdrop-blur-md"
           >
             <Wand2 className={`w-3.5 h-3.5 text-[var(--ink)] ${isFetching ? 'animate-spin' : ''}`} />
-            随手翻到 · 换一批
+            换一批
           </GlassCapsule>
         </div>
-        <div className="relative z-10 max-w-xl md:w-[54%] p-5 md:p-7 lg:p-9 space-y-3.5">
+
+        {/* 主视觉信息区（左锚排版，突出 AVera 番号/主演/评分/剧情特色） */}
+        <div
+          className={[
+            'relative z-10 max-w-2xl px-5 md:px-10 lg:px-12 space-y-4',
+            integrateContinueInHero ? 'pt-8 md:pt-20 pb-6' : 'pt-8 md:pt-24 pb-10',
+          ].join(' ')}
+        >
+          {/* 眉标行：番号 + 统一服务端标志 + 个性化眼缘胶囊 */}
           <div className="flex flex-wrap items-center gap-2">
-            {activeHero.number && <span className="px-2.5 py-0.5 rounded-full text-xs font-bold tracking-wider bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.4)] tabular-nums">
-              {activeHero.number}
-            </span>}
+            {activeHero.number ? (
+              <span className="px-3 py-0.5 rounded-full text-xs font-extrabold tracking-widest bg-[var(--soft)] text-[var(--ink)] border border-[rgba(var(--ink-rgb),0.45)] tabular-nums backdrop-blur-md">
+                {activeHero.number}
+              </span>
+            ) : null}
             <MarkBadges
               marks={activeHero.marks}
               hasChapters={Boolean(activeHero.has_chapters)}
               isOffline={activeHero.is_online === false}
               size="sm"
             />
-            {heroMeta.length ? (
-              <span className="text-xs text-white/75">{heroMeta.join(' · ')}</span>
+            {heroReason ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] bg-amber-500/18 text-[var(--gold)] border border-amber-400/30 backdrop-blur-md">
+                <Sparkles className="w-3 h-3" /> {heroReason}
+              </span>
             ) : null}
           </div>
-          <h1 className="text-2xl lg:text-3xl xl:text-4xl font-bold tracking-tight text-white leading-tight line-clamp-2 pill-shadow-text">
+
+          {/* 电影级大标题 */}
+          <h1 className="text-2xl sm:text-3xl lg:text-4xl xl:text-[42px] font-extrabold tracking-tight text-white leading-[1.15] line-clamp-2 pill-shadow-text">
             {formatDisplayTitle(activeHero, ['title'], true)}
           </h1>
+
+          {/* 元数据信息带：评分 + 年份 + 片长 + 片商 + 可直达主演头像芯片 */}
+          <div className="flex flex-wrap items-center gap-2.5 text-xs text-white/85">
+            {heroScore > 0 ? (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-400/20 text-[var(--gold)] font-bold tabular-nums border border-amber-300/30">
+                <Star className="w-3 h-3 fill-current" /> {heroScore.toFixed(1)}
+              </span>
+            ) : null}
+            {heroYear ? <span className="tabular-nums font-medium">{heroYear}</span> : null}
+            {heroRuntimeMin > 0 ? (
+              <>
+                <span className="text-white/35">·</span>
+                <span className="tabular-nums">{heroRuntimeMin} 分钟</span>
+              </>
+            ) : null}
+            {activeHero.studio ? (
+              <>
+                <span className="text-white/35">·</span>
+                <span className="px-2 py-0.5 rounded-md bg-white/[0.08] border border-white/10 text-white/90">
+                  {activeHero.studio}
+                </span>
+              </>
+            ) : null}
+            {heroCastChips.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5 pl-0.5">
+                {heroCastChips.map((ac) => (
+                  <button
+                    key={`${ac.id || 0}-${ac.name}`}
+                    type="button"
+                    onClick={() =>
+                      ac.id
+                        ? navigate(`/actors/${ac.id}`)
+                        : navigate(`/actors?q=${encodeURIComponent(ac.name)}`)
+                    }
+                    className="inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full bg-white/[0.10] hover:bg-white/[0.20] border border-white/15 text-white transition-colors cursor-pointer backdrop-blur-md"
+                  >
+                    {ac.avatar ? (
+                      <img
+                        src={transport.resolveMediaUrl(ac.avatar)}
+                        alt={ac.name}
+                        className="w-5 h-5 rounded-full object-cover object-top"
+                      />
+                    ) : (
+                      <span className="w-5 h-5 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[10px] font-bold flex items-center justify-center">
+                        {ac.name.slice(0, 1)}
+                      </span>
+                    )}
+                    <span className="text-xs font-medium">{ac.name}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          {/* 2 行剧情引子 */}
           {activeHero.plot ? (
             <p className="text-xs md:text-sm text-white/75 line-clamp-2 leading-relaxed max-w-xl">
               {activeHero.plot}
             </p>
           ) : null}
+
+          {/* 行动按钮行 + 轮播切换点 */}
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
             <PrimaryCta
               size="lg"
@@ -412,17 +511,36 @@ export const HomePage: React.FC = () => {
             >
               <Play className="w-4 h-4 fill-current" /> {(activeHero.position || 0) > 10 ? '继续播放' : '立即播放'}
             </PrimaryCta>
-            <GlassCapsule size="lg" edgeLight onClick={() => navigate(`/item/${activeHero.id}`)}>
+            <GlassCapsule
+              size="lg"
+              edgeLight
+              onClick={() => navigate(`/item/${activeHero.id}`)}
+              className="!bg-black/40 backdrop-blur-md"
+            >
               <Info className="w-4 h-4" /> 查看详情
             </GlassCapsule>
+            <GlassCapsule
+              size="lg"
+              active={heroWatchLater}
+              onClick={() => void handleToggleHeroWatchLater()}
+              className="!bg-black/40 backdrop-blur-md"
+            >
+              <Bookmark className={`w-4 h-4 ${heroWatchLater ? 'fill-current text-[var(--ink)]' : ''}`} />
+              {heroWatchLater ? '已在稍后再看' : '稍后再看'}
+            </GlassCapsule>
             {activeHero.has_chapters || activeHero.has_story ? (
-              <GlassCapsule size="lg" onClick={() => navigate(`/story/${activeHero.id}`)}>
+              <GlassCapsule
+                size="lg"
+                onClick={() => navigate(`/story/${activeHero.id}`)}
+                className="!bg-black/40 backdrop-blur-md"
+              >
                 <BookOpen className="w-4 h-4 text-[var(--ink)]" /> 视觉小说
               </GlassCapsule>
             ) : null}
           </div>
+
           {heroes.length > 1 ? (
-            <div className="flex items-center gap-1.5 pt-2">
+            <div className="flex items-center gap-1.5 pt-1">
               {heroes.slice(0, 6).map((h, i) => (
                 <button
                   key={h.id}
@@ -432,18 +550,103 @@ export const HomePage: React.FC = () => {
                   className={[
                     'h-1.5 rounded-full transition-all cursor-pointer',
                     i === heroIdx % heroes.length
-                      ? 'w-7 bg-[var(--accent-2)]'
-                      : 'w-2 bg-white/30 hover:bg-white/60',
+                      ? 'w-8 bg-[var(--accent-2)]'
+                      : 'w-2 bg-white/35 hover:bg-white/65',
                   ].join(' ')}
                 />
               ))}
             </div>
           ) : null}
         </div>
+
+        {/* 影院式底幕无缝叠层：「继续观看」紧贴 Hero 下缘大气层，零断层直达续播 */}
+        {integrateContinueInHero && home?.continue ? (
+          <div className="relative z-10 px-4 md:px-10 lg:px-12 pb-6 pt-3 bg-gradient-to-t from-[#0B0B0F] via-[#0B0B0F]/82 to-transparent space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="w-1 h-4 rounded-full bg-[var(--accent)]" />
+                <h2 className="text-sm md:text-base font-bold text-white tracking-tight">继续观看</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => navigate('/mine?tab=history')}
+                className="inline-flex items-center gap-1 text-xs text-white/75 hover:text-white cursor-pointer transition-colors"
+              >
+                全部记录 <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+              {home.continue.slice(0, 5).map((item) => {
+                const pct =
+                  item.duration && item.position
+                    ? Math.min(100, Math.round((item.position / item.duration) * 100))
+                    : 0;
+                return (
+                  <div
+                    key={item.id}
+                    className="group rounded-2xl overflow-hidden bg-black/45 backdrop-blur-md border border-white/12 hover:border-[rgba(var(--ink-rgb),0.6)] transition-all shadow-xl"
+                  >
+                    <button
+                      type="button"
+                      aria-label={`续播 ${item.title || item.number}`}
+                      onClick={() => navigate(`/play/${item.id}?t=${Math.floor(item.position || 0)}`)}
+                      className="block w-full relative aspect-video bg-black/60 overflow-hidden cursor-pointer"
+                    >
+                      <img
+                        src={transport.resolveMediaUrl(item.fanart || item.poster)}
+                        alt={item.title}
+                        loading="lazy"
+                        className="w-full h-full object-cover object-[50%_18%] group-hover:scale-105 transition-transform duration-500"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-transparent" />
+                      <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                        <span className="w-10 h-10 rounded-full cta-gem flex items-center justify-center shadow-lg">
+                          <Play className="w-4 h-4 fill-current" />
+                        </span>
+                      </div>
+                      <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-md bg-[var(--accent)]/90 text-[var(--on-accent)] text-[10px] font-bold tabular-nums shadow">
+                        {formatTime(item.position || 0)}
+                      </span>
+                      <div className="absolute inset-x-0 bottom-0 h-[3px] bg-white/15">
+                        <div
+                          className="h-full"
+                          style={{
+                            width: `${pct}%`,
+                            background: 'linear-gradient(90deg, var(--accent), var(--accent-2))',
+                          }}
+                        />
+                      </div>
+                    </button>
+                    <div className="px-2.5 py-2 flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/item/${item.id}`)}
+                        title={item.title || item.number}
+                        className="min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <div className="text-xs font-medium text-white group-hover:text-[var(--ink)] truncate transition-colors">
+                          {formatDisplayTitle(item, ['title'], true)}
+                        </div>
+                        <div className="text-[10px] text-white/55 truncate tabular-nums">{item.number}</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/item/${item.id}`)}
+                        className="px-2 py-0.5 rounded-full bg-white/[0.08] hover:bg-white/[0.18] text-[10px] text-white/85 shrink-0 cursor-pointer transition-colors"
+                      >
+                        详情
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
       </section>
     ) : null,
 
-    continue: home?.continue && home.continue.length > 0 ? (
+    continue: !integrateContinueInHero && home?.continue && home.continue.length > 0 ? (
       <section>
         <SectionHeader
           title="继续观看"

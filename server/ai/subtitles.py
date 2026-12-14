@@ -27,6 +27,7 @@ from typing import Any
 
 import httpx
 
+from server.cache import TTLCache
 from server.ai.llm_core import LLMCore, LLMFuseTrippedError
 from server.ai.subtitle_providers import (
     META_ONLY_REASON,
@@ -297,28 +298,69 @@ def is_auto_plot_split_eligible(content_type: str, *, config_override: list[str]
     return catalog_content_type(content_type) in allowed
 
 
+CANONICAL_PLOT_SYNONYMS: dict[str, str] = {
+    "秘密要挟": "把柄胁迫", "秘密把柄": "把柄胁迫", "把柄要挟": "把柄胁迫",
+    "初次体验": "初体验", "青涩初体验": "初体验", "独处加班": "加班独处",
+    "上下级": "职场上下级", "借宿留宿": "借宿一晚", "雨夜避雨": "雨夜共处",
+    "视角沉浸": "第一视角", "温泉夜谈": "温泉旅馆", "重逢旧爱": "前任重逢",
+    "师生关系": "师生禁忌", "邻里越界": "邻里关系", "按摩推油": "按摩理疗",
+    "按摩挑逗": "按摩理疗", "诱惑挑逗": "主动诱惑", "温柔安抚": "温柔治愈",
+    "反转结局": "悬疑反转", "误会反转": "悬疑反转", "护士诊疗": "医患关系",
+    "醉酒失控": "酒后失控",
+}
+
+PLOT_TAG_FALSE_FRIENDS: tuple[frozenset[str], ...] = (
+    frozenset({"人妻出轨", "新婚人妻", "未亡人"}),
+    frozenset({"家庭教师", "家庭聚会", "家庭内部"}),
+    frozenset({"假装熟睡", "假戏真做"}),
+    frozenset({"青梅竹马", "初体验", "青涩初体验"}),
+    frozenset({"把柄胁迫", "秘密曝光", "秘密关系"}),
+    frozenset({"职场上下级", "职场前辈", "职场潜规则", "职场反差", "女上司", "女秘书"}),
+    frozenset({"久别重逢", "前任重逢"}),
+    frozenset({"同居日常", "合租室友", "居家日常"}),
+    frozenset({"主动反攻", "主动侍奉", "主动诱惑"}),
+    frozenset({"教室补习", "家庭教师", "师生禁忌"}),
+    frozenset({"强剧情推进", "强势主导"}),
+    frozenset({"身体互换", "身体沦陷", "身体开发", "身体背叛"}),
+    frozenset({"时间静止", "意识模糊"}),
+    frozenset({"暗恋成真", "暗中观察"}),
+    frozenset({"赌约惩罚", "羞耻任务"}),
+    frozenset({"当面NTR", "隐瞒伴侣", "婚外禁忌"}),
+    frozenset({"医患关系", "诊疗室"}),
+)
+
+
+def are_plot_tags_false_friends(a: str, b: str) -> bool:
+    # Compare concepts so both spellings of 初体验 are protected from 青梅竹马.
+    a, b = a.strip().upper(), b.strip().upper()
+    a = CANONICAL_PLOT_SYNONYMS.get(a, a)
+    b = CANONICAL_PLOT_SYNONYMS.get(b, b)
+    return a != b and any(a in group and b in group for group in PLOT_TAG_FALSE_FRIENDS)
+
+
 # Curated 60+ high-signal seed plot tropes (DESIGN_AI_EXPERIENCE.md §2.3)
 SEED_PLOT_TAGS: list[tuple[str, str]] = [
     ("职场上下级", "关系"), ("出差同房", "场景"), ("人妻出轨", "关系"), ("青梅竹马", "关系"),
-    ("重逢旧爱", "剧情"), ("师生禁忌", "关系"), ("邻里越界", "场景"), ("家庭内部", "关系"),
-    ("隐瞒伴侣", "张力"), ("借宿留宿", "场景"), ("酒后失控", "触发"), ("雨夜避雨", "场景"),
-    ("温泉旅馆", "场景"), ("加班独处", "场景"), ("误会反转", "剧情"), ("秘密把柄", "张力"),
+    ("前任重逢", "剧情"), ("师生禁忌", "关系"), ("邻里关系", "场景"), ("家庭内部", "关系"),
+    ("隐瞒伴侣", "张力"), ("借宿一晚", "场景"), ("酒后失控", "触发"), ("雨夜共处", "场景"),
+    ("温泉旅馆", "场景"), ("加班独处", "场景"), ("悬疑反转", "剧情"), ("把柄胁迫", "张力"),
     ("债务妥协", "剧情"), ("温柔治愈", "氛围"), ("纯爱甜宠", "氛围"), ("双向奔赴", "氛围"),
     ("反差痴女", "人设"), ("高冷融化", "人设"), ("傲娇服软", "人设"), ("强势主导", "人设"),
     ("羞涩被动", "人设"), ("时间静止", "幻想"), ("催眠暗示", "幻想"), ("特摄战损", "幻想"),
     ("制服诱惑", "造型"), ("眼镜反差", "造型"), ("黑丝高跟", "造型"), ("和服浴衣", "造型"),
-    ("女仆侍奉", "造型"), ("护士诊疗", "场景"), ("健身私教", "场景"), ("按摩推油", "场景"),
+    ("女仆侍奉", "造型"), ("医患关系", "场景"), ("健身私教", "场景"), ("按摩理疗", "场景"),
     ("深夜电车", "场景"), ("校园回忆", "场景"), ("家庭教师", "关系"), ("女上司", "人设"),
     ("女秘书", "人设"), ("新婚人妻", "人设"), ("未亡人", "人设"), ("合租室友", "关系"),
-    ("青涩初体验", "剧情"), ("禁忌试探", "张力"), ("情感拉扯", "张力"), ("甜蜜约会", "氛围"),
-    ("旅行记录", "场景"), ("伪纪录片", "叙事"), ("视角沉浸", "叙事"), ("多段短篇", "叙事"),
+    ("初体验", "剧情"), ("禁忌试探", "张力"), ("情感拉扯", "张力"), ("甜蜜约会", "氛围"),
+    ("旅行记录", "场景"), ("伪纪录片", "叙事"), ("第一视角", "叙事"), ("多段短篇", "叙事"),
     ("角色扮演", "玩法"), ("羞耻任务", "张力"), ("竞泳水着", "造型"), ("旗袍古风", "造型"),
-    ("运动汗湿", "造型"), ("居家日常", "氛围"), ("反转结局", "剧情"), ("高甜售后", "氛围"),
-    ("欲拒还迎", "张力"), ("秘密要挟", "剧情"),
+    ("运动汗湿", "造型"), ("居家日常", "氛围"), ("高甜售后", "氛围"),
+    ("欲拒还迎", "张力"), ("主动诱惑", "人设"),
 ]
 
 _SEED_NAMES = frozenset(n for n, _ in SEED_PLOT_TAGS)
 _NON_PLOT_NOISE_TAGS = frozenset("""
+接吻 后入 手交 体位变换 乳头玩弄 激烈性交 肉体关系 自慰挑逗 反复挑逗 连续索求 失禁 轮奸 多人轮番 变身
 单体作品 単体作品 高画质 高清 4K 无码 无修正 破解 中文字幕 中字 中文 美少女 巨乳 贫乳 美腿 白虎
 已婚妇女 熟女 人妻 口交 内射 中出 颜射 乳交 深喉 潮吹 骑乘位 指插 手指插入 多P 3P 战斗 女英雄
 最后拍摄 连续拍摄 调教 羞耻 沉溺 沉沦 背叛 无法拒绝 亲密互动 多次亲密 激烈性爱 多次性爱 激烈交合
@@ -362,6 +404,40 @@ def prune_exploded_plot_tags(uconn: sqlite3.Connection) -> dict[str, int]:
     if demote:
         uconn.executemany("UPDATE plot_tags SET status='candidate' WHERE name=? AND status='promoted'", demote)
     return {"split_count": split_count, "min_hits": min_hits, "kept": kept, "demoted": len(demote)}
+
+
+def consolidate_plot_tag_synonyms(uconn: sqlite3.Connection) -> dict[str, int]:
+    """Merge exact synonyms inside the caller's transaction, preserving custom labels."""
+    uconn.execute("CREATE INDEX IF NOT EXISTS idx_plot_tag_keys ON media_plot_tags(tag_name, canonical_key)")
+    now = utc_now_iso()
+    moved = removed = 0
+    for alias, target in CANONICAL_PLOT_SYNONYMS.items():
+        if are_plot_tags_false_friends(alias, target):
+            raise AssertionError(f"不能合并语义不同的剧情标签 {alias} / {target}")
+        uconn.execute(
+            "INSERT INTO plot_tag_aliases(alias,target,created_at) VALUES(?,?,?) "
+            "ON CONFLICT(alias) DO UPDATE SET target=excluded.target WHERE target!=excluded.target",
+            (alias, target, now),
+        )
+        uconn.execute(
+            "INSERT INTO plot_tags(name,status,hit_count,created_at) VALUES(?,?,0,?) "
+            "ON CONFLICT(name) DO UPDATE SET status='seed' "
+            "WHERE excluded.status='seed' AND status NOT IN ('seed','custom')",
+            (target, "seed" if target in _SEED_NAMES else "candidate", now),
+        )
+        moved += uconn.execute(
+            "INSERT OR IGNORE INTO media_plot_tags(canonical_key,tag_name,confidence,created_at) "
+            "SELECT canonical_key,?,confidence,created_at FROM media_plot_tags WHERE tag_name=?",
+            (target, alias),
+        ).rowcount
+        uconn.execute("DELETE FROM media_plot_tags WHERE tag_name=?", (alias,))
+        removed += uconn.execute("DELETE FROM plot_tags WHERE name=? AND status!='custom'", (alias,)).rowcount
+    for target in set(CANONICAL_PLOT_SYNONYMS.values()):
+        uconn.execute(
+            "UPDATE plot_tags SET hit_count=max(hit_count,(SELECT count(DISTINCT canonical_key) "
+            "FROM media_plot_tags WHERE tag_name=?)) WHERE name=?", (target, target),
+        )
+    return {"moved": moved, "removed": removed, **prune_exploded_plot_tags(uconn)}
 
 
 _SRT_TIME_RE = re.compile(
@@ -649,7 +725,8 @@ class SubtitlePlotService:
         self.subtitles_dir.mkdir(parents=True, exist_ok=True)
         self.proxy_router = proxy_router
         self.providers = SubtitleProviderRegistry(proxy_router=proxy_router, transport=transport)
-        self._plot_tags_summary_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._estimate_cache = TTLCache(60, 32)
+        self._plot_tags_summary_cache: tuple[float, list[dict[str, Any]], tuple[int, ...]] | None = None
         self._plot_tags_lock = threading.Lock()
         self._seed_plot_tags()
 
@@ -662,7 +739,7 @@ class SubtitlePlotService:
                     "ON CONFLICT(name) DO UPDATE SET status='seed' WHERE status NOT IN ('seed','custom')",
                     (name, now),
                 )
-            prune_exploded_plot_tags(uconn)
+            consolidate_plot_tag_synonyms(uconn)
 
     @staticmethod
     def _clean_plot_tag_name(raw: Any) -> str:
@@ -747,20 +824,10 @@ class SubtitlePlotService:
                 if not cleaned:
                     continue
                 low = cleaned.lower()
-                # 1. Alias canonicalization
-                if low in alias_map:
-                    cleaned = alias_map[low]
-                    low = cleaned.lower()
-                # 2. Exact active vocab match
-                if low in active_lower:
-                    cleaned = active_lower[low]
-                else:
-                    # 3. Controlled substring merge onto existing seed/promoted vocab (avoid near-dup tag explosion)
-                    for v in active_vocab:
-                        vl = v.lower()
-                        if len(vl) >= 2 and len(low) >= 2 and (vl == low or (len(vl) >= 3 and vl in low)):
-                            cleaned = v
-                            break
+                target = CANONICAL_PLOT_SYNONYMS.get(cleaned) or alias_map.get(low)
+                if target and not are_plot_tags_false_friends(cleaned, target):
+                    cleaned = CANONICAL_PLOT_SYNONYMS.get(target, target)
+                cleaned = active_lower.get(cleaned.lower(), cleaned)
                 if cleaned not in resolved_tags:
                     resolved_tags.append(cleaned)
 
@@ -813,11 +880,14 @@ class SubtitlePlotService:
     def add_custom_plot_tag(self, name: str, aliases: list[str] | None = None) -> dict[str, Any]:
         """Add or promote a plot tag with optional synonym aliases, then zero-AI match all existing split films."""
         tn = self._clean_plot_tag_name(name)
+        tn = CANONICAL_PLOT_SYNONYMS.get(tn, tn)
         if not tn:
             raise ValueError("剧情标签名称长度需为 2–16 个字")
         now = utc_now_iso()
         clean_aliases = [
-            a for a in (self._clean_plot_tag_name(x) for x in (aliases or [])) if a and a.lower() != tn.lower()
+            a for a in (self._clean_plot_tag_name(x) for x in (aliases or []))
+            if a and a.lower() != tn.lower() and not are_plot_tags_false_friends(a, tn)
+            and CANONICAL_PLOT_SYNONYMS.get(a, tn) == tn
         ]
         with self.db.user_db() as uconn:
             uconn.execute(
@@ -856,7 +926,7 @@ class SubtitlePlotService:
             aliases_by_tag: dict[str, list[str]] = {}
             for r in uconn.execute("SELECT alias, target FROM plot_tag_aliases").fetchall():
                 tgt = str(r["target"] or "").strip()
-                if tgt in target_set:
+                if tgt in target_set and not are_plot_tags_false_friends(r["alias"], tgt):
                     aliases_by_tag.setdefault(tgt, []).append(str(r["alias"]))
 
             ph_ex = ",".join("?" * len(target_tags))
@@ -3492,47 +3562,49 @@ class SubtitlePlotService:
     ) -> dict[str, Any]:
         with self._plot_tags_lock:
             cached = self._plot_tags_summary_cache
-            if not cached or time.monotonic() >= cached[0]:
-                # Load real catalog_items art map once so LEGACY-ID ghosts are NEVER counted or sampled!
-                with self.db.catalog_db() as cconn:
-                    art_by_ck: dict[str, tuple[int, bool, bool]] = {
-                        str(cr["canonical_key"]): (
-                            int(cr["id"]),
-                            bool(cr["fanart_path"]),
-                            bool(cr["poster_path"]),
-                        )
-                        for cr in cconn.execute(
-                            "SELECT id, canonical_key, fanart_path, poster_path FROM catalog_items"
-                        )
-                    }
+            version = self.db.version("catalog_items", "media_plot_tags", "plot_tags", "media_chapters")
+            if not cached or time.monotonic() >= cached[0] or cached[2] != version:
+                # Don't read the catalog on a fresh install with no bindings.
                 with self.db.user_db() as uconn:
+                    art_by_ck = {}
+                    if uconn.execute("SELECT 1 FROM media_plot_tags LIMIT 1").fetchone():
+                        with self.db.catalog_db() as cconn:
+                            art_by_ck = {
+                                ck: (iid, bool(fan), bool(poster))
+                                for ck, iid, fan, poster in cconn.execute(
+                                    "SELECT canonical_key,id,fanart_path!='',poster_path!='' FROM catalog_items"
+                                )
+                            }
                     tag_status = {
                         str(r["name"]): str(r["status"] or "candidate")
                         for r in uconn.execute("SELECT name, status FROM plot_tags").fetchall()
                     }
                     # Aggregate ONLY real catalog canonical_keys & collect art-bearing sample cks for EVERY tag
-                    tag_films: dict[str, set[str]] = {}
+                    # (canonical_key, tag_name) is unique. Stream the covering index
+                    # once and keep only bounded samples, even for very common tags.
+                    counts: dict[str, int] = {}
                     tag_art_cks: dict[str, list[str]] = {}
-                    for r in uconn.execute("SELECT tag_name, canonical_key FROM media_plot_tags"):
-                        tn = str(r["tag_name"] or "").strip()
-                        ck = str(r["canonical_key"] or "").strip()
-                        if not tn or ck not in art_by_ck:
+                    for tn, ck in uconn.execute(
+                        "SELECT tag_name,canonical_key FROM media_plot_tags ORDER BY tag_name,canonical_key"
+                    ):
+                        art = art_by_ck.get(ck)
+                        if not tn or not art:
                             continue
-                        tag_films.setdefault(tn, set()).add(ck)
-                        _iid, has_fan, has_pos = art_by_ck[ck]
-                        if has_fan or has_pos:
-                            lst = tag_art_cks.setdefault(tn, [])
-                            if len(lst) < 12 and ck not in lst:
-                                lst.append(ck)
+                        counts[tn] = counts.get(tn, 0) + 1
+                        if art[1] or art[2]:
+                            samples = tag_art_cks.setdefault(tn, [])
+                            if len(samples) < 12:
+                                samples.append(ck)
 
                     summary: list[dict[str, Any]] = []
-                    for tn, fset in tag_films.items():
-                        st = tag_status.get(tn, "seed" if tn in _SEED_NAMES else "candidate")
+                    for tn, count in counts.items():
+                        canonical = CANONICAL_PLOT_SYNONYMS.get(tn, tn)
+                        st = tag_status.get(tn, "seed" if canonical in _SEED_NAMES else "candidate")
                         summary.append({
                             "tag": tn,
                             "status": st,
-                            "film_count": len(fset),
-                            "scene_count": len(fset),
+                            "film_count": count,
+                            "scene_count": count,
                         })
                     summary.sort(key=lambda x: (-x["film_count"], x["tag"]))
 
@@ -3543,7 +3615,7 @@ class SubtitlePlotService:
                     quote_by_tag: dict[str, str] = {}
                     sample_cks = list({ck_s for tn in top_for_quotes for ck_s in (tag_art_cks.get(tn) or [])[:3]})
                     if sample_cks:
-                        ch_by_ck: dict[str, str] = {}
+                        ch_by_ck: dict[str, list] = {}
                         for start in range(0, len(sample_cks), 500):
                             chunk = sample_cks[start : start + 500]
                             ph2 = ",".join("?" * len(chunk))
@@ -3551,19 +3623,22 @@ class SubtitlePlotService:
                                 f"SELECT canonical_key, chapters_json FROM media_chapters WHERE canonical_key IN ({ph2}) AND status='ok'",
                                 tuple(chunk),
                             ):
-                                ch_by_ck[str(r["canonical_key"])] = str(r["chapters_json"] or "[]")
+                                try:
+                                    chapters = json.loads(r["chapters_json"] or "[]")
+                                except (TypeError, ValueError):
+                                    continue
+                                if isinstance(chapters, list):
+                                    ch_by_ck[r["canonical_key"]] = chapters
                         used_quotes: set[str] = set()
                         for tn in top_for_quotes:
                             tlow = tn.lower()
                             best_q = ""
                             best_score = -1
                             for ck_s in (tag_art_cks.get(tn) or [])[:3]:
-                                blob = ch_by_ck.get(ck_s)
-                                if not blob:
-                                    continue
                                 try:
-                                    for ch in json.loads(blob):
-                                        ctags = {str(t).lower() for t in (ch.get("tags") or [])}
+                                    for ch in ch_by_ck.get(ck_s, ()):
+                                        ctags = {CANONICAL_PLOT_SYNONYMS.get(str(t), str(t)).lower()
+                                                 for t in (ch.get("tags") or [])}
                                         qtxt = str(ch.get("quote_text") or "").strip()
                                         if len(qtxt) < 6 or qtxt[:48] in used_quotes:
                                             continue
@@ -3592,7 +3667,7 @@ class SubtitlePlotService:
                     item["_art_ids"] = picked
                     item["hook_quote"] = quote_by_tag.get(tn, "")
 
-                cached = self._plot_tags_summary_cache = (time.monotonic() + 120, summary)
+                cached = self._plot_tags_summary_cache = (time.monotonic() + 300, summary, version)
 
             ql = (q or "").strip().lower()
             filtered = [
@@ -3641,7 +3716,7 @@ class SubtitlePlotService:
         from server.providers.base import compute_marks
 
         want_raw = (tag or "").strip()
-        want = want_raw.lower()
+        want = CANONICAL_PLOT_SYNONYMS.get(want_raw, want_raw).lower()
         tag_obj = {
             "id": stable_facet_id("plot_tag", want_raw),
             "name": want_raw,
@@ -3657,7 +3732,7 @@ class SubtitlePlotService:
                 for r in uconn.execute(
                     "SELECT alias FROM plot_tag_aliases WHERE lower(target) = ?",
                     (want,),
-                ).fetchall()
+                ).fetchall() if not are_plot_tags_false_friends(r["alias"], want)
             ]
             tagged_cks = [
                 str(r["canonical_key"])
@@ -3947,6 +4022,12 @@ class SubtitlePlotService:
 
     def estimate_chapters_backfill(self, *, limit: int = 20) -> dict[str, Any]:
         lim = max(1, min(200, int(limit or 20)))
+        return self._estimate_cache.get_or_create(
+            (lim,), lambda: self._estimate_chapters(lim),
+            version=self.db.version("catalog_items", "media_chapters", "plot_tags", "app_settings"),
+        )
+
+    def _estimate_chapters(self, lim: int) -> dict[str, Any]:
         with self.db.user_db() as uconn:
             done_cks = {str(r[0]) for r in uconn.execute("SELECT canonical_key FROM media_chapters WHERE status = 'ok'")}
             active_tags = int(
@@ -3956,20 +4037,19 @@ class SubtitlePlotService:
                 uconn.execute("SELECT COUNT(*) FROM plot_tags WHERE status = 'candidate'").fetchone()[0]
             )
         with self.db.catalog_db() as cconn:
-            eligible_cks = [
-                str(ck) for ck, ct in cconn.execute("SELECT canonical_key, content_type FROM catalog_items ORDER BY id DESC")
-                if is_auto_plot_split_eligible(ct)
-            ]
-        eligible_set = set(eligible_cks)
-        done_eligible = len(eligible_set & done_cks)
-        pending_total = max(0, len(eligible_cks) - done_eligible)
+            eligible_total = done_eligible = 0
+            for ck, ct in cconn.execute("SELECT canonical_key, content_type FROM catalog_items"):
+                if is_auto_plot_split_eligible(ct):
+                    eligible_total += 1
+                    done_eligible += ck in done_cks
+        pending_total = eligible_total - done_eligible
         batch_count = min(lim, pending_total)
         # Typical chapter split consumes ~1,600 tokens (~¥0.002 on DeepSeek/Gemini Flash)
         est_tokens = batch_count * 1600
         est_cny = round(batch_count * 0.002, 3)
         return {
             "ok": True,
-            "eligible_total": len(eligible_cks),
+            "eligible_total": eligible_total,
             "done_total": done_eligible,
             "pending_total": pending_total,
             "batch_count": batch_count,

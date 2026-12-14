@@ -68,32 +68,52 @@ class DatabaseManager:
         self._key_migration_lock = threading.Lock()
         self.catalog_path = self.db_dir / "catalog.db"
         self.user_path = self.db_dir / "user.db"
+        self._version_lock = threading.Lock()
+        self._versions: dict[str, int] = {}
+
+    def version(self, *tables: str) -> tuple[int, ...]:
+        """Cheap cache dependency stamp, independent of WAL checkpoint timing."""
+        with self._version_lock:
+            return tuple(self._versions.get(table, 0) for table in tables)
+
+    @contextmanager
+    def _track_writes(self, conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+        # Observe table names at statement preparation only. Never inspect query
+        # values or invalidate on reads, unrelated telemetry or rolled back writes.
+        touched: set[str] = set()
+
+        def observe(action, table, column, database, trigger):
+            if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+                touched.add(table)
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(observe)
+        try:
+            yield conn
+            conn.commit()
+            if conn.total_changes and touched:
+                with self._version_lock:
+                    for table in touched:
+                        self._versions[table] = self._versions.get(table, 0) + 1
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     @contextmanager
     def catalog_db(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.catalog_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
         _configure_connection(conn)
-        try:
+        with self._track_writes(conn):
             yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
     @contextmanager
     def user_db(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.user_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
         _configure_connection(conn)
-        try:
+        with self._track_writes(conn):
             yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
     def _quick_check_db(self, db_path: Path, db_label: str) -> None:
         """Intercept power-loss SQLite corruption before running any migrations or writes."""
@@ -173,6 +193,9 @@ class DatabaseManager:
                 self._ensure_table_columns(uconn, USER_SCHEMA_V6_COLUMNS)
         with self.catalog_db() as conn:
             conn.execute(PENDING_KEY_MIGRATIONS)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_source_library_item ON catalog_sources(library_key,item_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_item_actor_reverse ON item_actors(actor_id,item_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_item_recent ON catalog_items(updated_at DESC,id DESC)")
         self.replay_key_migrations()
         self.ensure_fts_rowid_aligned()
         return {"catalog_version": cat_ver, "user_version": usr_ver}

@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from server.cache import TTLCache
 from server.ai.llm_core import LLMCore, LLMFuseTrippedError
 from server.config import ProxyRouter
 from server.db.connection import DatabaseManager, utc_now_iso
@@ -95,6 +96,7 @@ class MetadataTranslator:
         free_transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.db = db
+        self._estimate_cache = TTLCache(60, 32)
         self.llm = llm
         self.proxy_router = proxy_router
         self._free_transport = free_transport
@@ -298,6 +300,12 @@ class MetadataTranslator:
     def estimate_translate_backfill(self, limit: int = 30) -> dict[str, Any]:
         """Full-library untranslated count, coverage, cost estimate & sample candidates (0 LLM tokens)."""
         lim = max(1, min(200, int(limit or 30)))
+        return self._estimate_cache.get_or_create(
+            (lim,), lambda: self._estimate_translate(lim),
+            version=self.db.version("catalog_items", "translation_cache", "app_settings"),
+        )
+
+    def _estimate_translate(self, lim: int) -> dict[str, Any]:
         candidates: list[dict[str, Any]] = []
         eligible_total = 0
         pending_total = 0
@@ -306,30 +314,30 @@ class MetadataTranslator:
         with self.db.catalog_db() as conn:
             rows = conn.execute(
                 "SELECT id, canonical_key, title, plot, locked_fields_json FROM catalog_items ORDER BY id DESC"
-            ).fetchall()
-        for r in rows:
-            t_txt = str(r["title"] or "").strip()
-            p_txt = str(r["plot"] or "").strip()
-            if not t_txt and not p_txt:
-                continue
-            eligible_total += 1
-            locked = set(json.loads(r["locked_fields_json"] or "[]"))
-            need_fields = []
-            if "title" not in locked and needs_translation(t_txt, "title"):
-                need_fields.append("title")
-                pending_title += 1
-            if "plot" not in locked and needs_translation(p_txt, "plot"):
-                need_fields.append("plot")
-                pending_plot += 1
-            if need_fields:
-                pending_total += 1
-                if len(candidates) < lim:
-                    candidates.append({
-                        "id": int(r["id"]),
-                        "canonical_key": r["canonical_key"],
-                        "title": r["title"],
-                        "fields": need_fields,
-                    })
+            )
+            for r in rows:
+                t_txt = str(r["title"] or "").strip()
+                p_txt = str(r["plot"] or "").strip()
+                if not t_txt and not p_txt:
+                    continue
+                eligible_total += 1
+                locked = set(json.loads(r["locked_fields_json"] or "[]"))
+                need_fields = []
+                if "title" not in locked and needs_translation(t_txt, "title"):
+                    need_fields.append("title")
+                    pending_title += 1
+                if "plot" not in locked and needs_translation(p_txt, "plot"):
+                    need_fields.append("plot")
+                    pending_plot += 1
+                if need_fields:
+                    pending_total += 1
+                    if len(candidates) < lim:
+                        candidates.append({
+                            "id": int(r["id"]),
+                            "canonical_key": r["canonical_key"],
+                            "title": r["title"],
+                            "fields": need_fields,
+                        })
         done_total = max(0, eligible_total - pending_total)
         batch_count = min(lim, pending_total)
         with self.db.catalog_db() as cconn:

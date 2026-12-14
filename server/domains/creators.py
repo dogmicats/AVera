@@ -19,6 +19,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
+import httpx
+
+from server.cache import TTLCache
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.media.cn_parser import strip_ad_domains, to_simplified_zh
 from server.media.metadata_common import ascii_tag_matches
@@ -496,6 +499,7 @@ class CreatorHubService:
 
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
+        self._list_cache = TTLCache(30, 64)
         self.image_url_fn: Callable[[str], str] | None = None
 
     def _pub_url(self, raw: str) -> str:
@@ -516,6 +520,37 @@ class CreatorHubService:
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
         allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
+        libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
+        key = (creator_kind, content_type, q, sort, limit, offset, libs)
+        result = self._list_cache.get_or_create(
+            key, lambda: self._list_creators(
+                creator_kind=creator_kind, content_type=content_type, q=q, sort=sort,
+                limit=limit, offset=offset, allowed_library_keys=allowed_library_keys,
+            ),
+            version=self.db.version("actors", "item_actors", "catalog_items", "catalog_sources",
+                                    "duplicate_candidates", "creator_blocklist"),
+        )
+        # Sign only visible previews and keep caller-specific URLs out of the cache.
+        for card in result["items"]:
+            previews = [
+                sign_fn(iid).get("thumb_sm") if sign_fn else self._pub_url(raw)
+                for iid, raw in card.pop("_previews")
+            ]
+            card["preview_posters"] = [url for url in previews if url]
+            card["avatar_url"] = self._pub_url(card.pop("_avatar")) or next(iter(card["preview_posters"]), "")
+        return result
+
+    def _list_creators(
+        self,
+        *,
+        creator_kind: str = "",
+        content_type: str = "",
+        q: str = "",
+        sort: str = "count_desc",
+        limit: int = 60,
+        offset: int = 0,
+        allowed_library_keys: set[str] | None = None,
+    ) -> dict[str, Any]:
         """List creators/performers with live work counts, duration, aliases, previews & duplicate badges."""
         q_low = (q or "").strip().lower()
         ct_filter = (content_type or "").strip().lower()
@@ -528,11 +563,11 @@ class CreatorHubService:
             # Aggregate item stats per actor_id
             actor_items: dict[int, list[dict[str, Any]]] = defaultdict(list)
             for row in cconn.execute(
-                "SELECT ia.actor_id, ci.id AS item_id, ci.canonical_key, ci.content_type, "
-                "ci.runtime_sec, ci.poster_path, ci.fanart_path, ci.updated_at "
+                "SELECT ia.actor_id, ci.id AS item_id, ci.content_type, "
+                "ci.runtime_sec, ci.poster_path, ci.fanart_path "
                 "FROM item_actors ia JOIN catalog_items ci ON ci.id = ia.item_id "
                 f"{visible}ORDER BY ci.updated_at DESC", params,
-            ).fetchall():
+            ):
                 row_ct = str(row["content_type"] or "jav").lower()
                 if ct_filter and row_ct != ct_filter and not (ct_filter == "cn" and row_ct == "cn_studio"):
                     continue
@@ -599,7 +634,7 @@ class CreatorHubService:
                 elif ckind != kind_filter:
                     continue
 
-            previews: list[str] = []
+            previews: list[tuple[int, str]] = []
             tot_dur = 0
             dup_hits = 0
             seen_dup_pairs = 0
@@ -608,13 +643,7 @@ class CreatorHubService:
                 if dup_by_item.get(int(it["item_id"]), 0) > 0:
                     seen_dup_pairs += 1
                 if len(previews) < 4 and (it.get("poster_path") or it.get("fanart_path")):
-                    u = (
-                        (sign_fn(int(it["item_id"])).get("thumb_sm") or "")
-                        if sign_fn
-                        else self._pub_url(str(it.get("poster_path") or it.get("fanart_path") or ""))
-                    )
-                    if u:
-                        previews.append(u)
+                    previews.append((int(it["item_id"]), it["poster_path"] or it["fanart_path"]))
             dup_hits = seen_dup_pairs // 2 if seen_dup_pairs >= 2 else seen_dup_pairs
 
             out.append({
@@ -626,8 +655,8 @@ class CreatorHubService:
                 "platform": str(a.get("platform") or ""),
                 "auto_match_enabled": bool(a.get("auto_match_enabled", 1)),
                 "aliases": als,
-                "avatar_url": self._pub_url(str(a.get("avatar_path") or "")) or (previews[0] if previews else ""),
-                "preview_posters": previews,
+                "_avatar": a.get("avatar_path") or "",
+                "_previews": previews,
                 "item_count": len(items),
                 "total_duration_sec": tot_dur,
                 "open_duplicates": dup_hits,
@@ -1525,3 +1554,351 @@ class CreatorHubService:
             if len(suggestions) >= limit:
                 break
         return suggestions
+
+
+_DISCOVER_CATEGORIES = {
+    "all": "全部", "onlyfans": "OnlyFans", "twitter_creator": "X / Twitter",
+    "cn_selfie": "国产自拍", "cn_studio": "国产厂牌",
+}
+_TIER_SCORE = {"殿堂级": 48, "顶流热门": 41, "口碑精选": 34, "风格宝藏": 27}
+_STYLE_BRIDGES = (
+    (("黑丝", "丝袜", "御姐", "高跟"), ("黑丝御姐",)),
+    (("制服", "jk", "女仆", "cosplay", "角色扮演"), ("Cosplay", "制服诱惑", "纯欲氛围")),
+    (("剧情", "出差", "人妻", "反转", "重逢", "婚外"), ("剧情向", "电影质感")),
+    (("反差", "巨乳", "身材", "美腿"), ("反差感", "身材亮点")),
+    (("口罩", "蒙面"), ("口罩反差", "纯欲氛围")),
+    (("剧情向", "办公室", "职场", "上司", "秘书"), ("都市职场", "剧情向")),
+    (("情侣", "约会", "同居", "居家"), ("情侣日常", "居家日常")),
+    (("纯欲", "甜美", "治愈", "清纯"), ("甜系", "纯欲氛围")),
+    (("第一视角", "pov", "自拍", "纪实"), ("第一视角", "纪实感")),
+    (("氛围", "光影"), ("氛围感", "电影质感")),
+    (("写真", "棚拍"), ("写真感",)),
+    (("户外", "旅行"), ("旅行外景",)),
+)
+
+
+def load_popular_creators_seed() -> list[dict[str, Any]]:
+    return load_cn_creators_seed()
+
+
+def _identity(value: str) -> str:
+    return value.strip().lstrip("@").casefold()
+
+
+def _identity_keys(entry: dict[str, Any]) -> set[str]:
+    return {_identity(x) for x in _seed_terms(entry)} - {""}
+
+
+def _setting_list(conn: sqlite3.Connection, key: str) -> list:
+    row = conn.execute("SELECT value_json FROM app_settings WHERE key=?", (key,)).fetchone()
+    try:
+        values = json.loads(row[0]) if row else []
+    except (TypeError, ValueError):
+        return []
+    return values if isinstance(values, list) else []
+
+
+def creator_subscription_ids(conn: sqlite3.Connection) -> set[int]:
+    return {
+        int(v) for key in ("creator_subscriptions", "creator_sniff_subscriptions")
+        for v in _setting_list(conn, key) if str(v).isdecimal() and len(str(v)) < 20
+    }
+
+
+def _validate_extra(entry: Any) -> dict[str, Any] | None:
+    if not isinstance(entry, dict):
+        return None
+    clean: dict[str, Any] = {}
+    for field, size in (("canonical_name", 80), ("display_name", 120), ("platform", 60),
+                        ("kind", 24), ("tier", 12), ("bio", 500)):
+        value = entry.get(field)
+        if not isinstance(value, str) or not 1 <= len(value.strip()) <= size:
+            return None
+        clean[field] = value.strip()
+    if clean["kind"] not in _DISCOVER_CATEGORIES or clean["kind"] == "all" or clean["tier"] not in _TIER_SCORE:
+        return None
+    for field, minimum, maximum in (("aliases", 0, 10), ("handles", 0, 5), ("style_tags", 3, 5),
+                                    ("signature_works", 2, 3), ("search_keywords", 2, 4)):
+        values = entry.get(field)
+        if not isinstance(values, list) or any(not isinstance(v, str) or not 1 <= len(v.strip()) <= 100 for v in values):
+            return None
+        clean[field] = list(dict.fromkeys(v.strip() for v in values))
+        if not minimum <= len(clean[field]) <= maximum:
+            return None
+    if any(re.search(r"://|[\x00-\x1f<>]", v) for v in [*_seed_terms(clean), *clean["search_keywords"]]):
+        return None
+    return clean if _identity(clean["canonical_name"]) else None
+
+
+def _extra_creators(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    return [valid for item in _setting_list(conn, "creator_discover_extra")
+            if (valid := _validate_extra(item)) is not None][:60]
+
+
+def _creator_taste(db: DatabaseManager, user_id: int, allowed: set[str] | None,
+                   profiles: list[dict[str, Any]]) -> tuple[Counter, Counter]:
+    styles: Counter[str] = Counter()
+    performers: Counter[str] = Counter()
+    if allowed is not None and not allowed:
+        return styles, performers
+    weights: Counter[str] = Counter()
+    with db.user_db() as conn:
+        for ck, weight in conn.execute(
+            "SELECT canonical_key,3 FROM favorites WHERE user_id=? UNION ALL "
+            "SELECT canonical_key,score FROM user_ratings WHERE user_id=? AND score>=4 UNION ALL "
+            "SELECT canonical_key,1 FROM history WHERE user_id=?", (user_id,) * 3,
+        ):
+            weights[ck] += weight
+    if not weights:
+        return styles, performers
+
+    scope, args = _library_scope(allowed)
+    visible = "" if allowed is None else f" AND id IN (SELECT item_id FROM catalog_sources WHERE {scope})"
+    tags: Counter[str] = Counter()
+    visible_keys = []
+    with db.catalog_db() as conn:
+        for ck, raw_tags, raw_cast in conn.execute(
+            "SELECT canonical_key,tags_json,actors_json FROM catalog_items "
+            "WHERE canonical_key IN (SELECT value FROM json_each(?))" + visible,
+            (json.dumps(list(weights)), *args),
+        ):
+            visible_keys.append(ck)
+            for tag in _parse_aliases_json(raw_tags):
+                tags[tag.casefold()] += weights[ck]
+            for actor in _parse_aliases_json(raw_cast):
+                performers[_identity(actor)] += weights[ck]
+    # Restrict plot evidence to the same visible keys.
+    with db.user_db() as conn:
+        for ck, tag in conn.execute(
+            "SELECT canonical_key,tag_name FROM media_plot_tags WHERE canonical_key IN (SELECT value FROM json_each(?))",
+            (json.dumps(visible_keys),),
+        ):
+            tags[tag.casefold()] += weights[ck]
+    direct = {style.casefold(): style for p in profiles for style in p["style_tags"]}
+    for tag, weight in tags.most_common(50):
+        matches = {direct[tag]} if tag in direct else set()
+        for terms, targets in _STYLE_BRIDGES:
+            if any(term in tag for term in terms):
+                matches.update(targets)
+        for style in sorted(matches):
+            styles[style] += weight
+    for p in profiles:
+        signal = sum(performers[k] for k in _identity_keys(p))
+        if signal:
+            for style in p["style_tags"]:
+                styles[style] += signal
+    return styles, performers
+
+
+def _profile_actors(conn: sqlite3.Connection, profiles: list[dict[str, Any]], allowed: set[str] | None):
+    """Use exact names first, then aliases and handles. Never project hidden actors' assets."""
+    if not profiles:
+        return
+    wanted = set().union(*(_identity_keys(p) for p in profiles))
+    matches: dict[str, list] = defaultdict(list)
+    for row in conn.execute("SELECT id,canonical_name,aliases_json,social_handle,avatar_path,profile_source FROM actors ORDER BY id"):
+        for name in {row["canonical_name"], row["social_handle"], *_parse_aliases_json(row["aliases_json"])}:
+            key = _identity(name or "")
+            if key in wanted:
+                matches[key].append(row)
+    ids = {row["id"] for rows in matches.values() for row in rows}
+    works: dict[int, set[int]] = defaultdict(set)
+    linked: set[int] = set()
+    if ids:
+        scope, args = _library_scope(allowed)
+        visible = "1" if allowed is None else f"item_id IN (SELECT item_id FROM catalog_sources WHERE {scope})"
+        for aid, iid, permitted in conn.execute(
+            f"SELECT actor_id,item_id,{visible} FROM item_actors WHERE actor_id IN (SELECT value FROM json_each(?))",
+            (*args, json.dumps(sorted(ids))),
+        ):
+            linked.add(aid)
+            if permitted:
+                works[aid].add(iid)
+    for p in profiles:
+        rows = {r["id"]: r for key in _identity_keys(p) for r in matches.get(key, ())}
+        if allowed is not None:
+            rows = {aid: r for aid, r in rows.items() if works.get(aid)
+                    or (aid not in linked and r["profile_source"] == "discover")}
+        preferred = min(rows.values(), key=lambda r: (
+            _identity(r["canonical_name"]) != _identity(p["canonical_name"]), r["id"],
+        ), default=None)
+        yield p, preferred, len(set().union(*(works.get(aid, ()) for aid in rows))), set(rows)
+
+
+def discover_popular_creators(
+    db: DatabaseManager, *, user_id: int = 1, category: str = "", style: str = "", q: str = "",
+    only_unowned: bool = False, allowed_library_keys: set[str] | None = None,
+) -> dict[str, Any]:
+    with db.user_db() as conn:
+        extras = _extra_creators(conn)
+        subscribed = creator_subscription_ids(conn)
+    profiles = [{**p, "source": "curated"} for p in load_popular_creators_seed()]
+    profiles.extend({**p, "source": "ai"} for p in extras)
+    taste, performers = _creator_taste(db, user_id, allowed_library_keys, profiles)
+    top = [tag for tag, _ in taste.most_common(8)]
+    styles = list(dict.fromkeys(s for p in profiles for s in p["style_tags"]))
+    style, q = style.strip().casefold(), q.strip().casefold().lstrip("@")
+    selected = []
+    for p in profiles:
+        if category not in ("", "all", p["kind"]):
+            continue
+        if style and not any(style == s.casefold() for s in p["style_tags"]):
+            continue
+        if q and not any(q in s.casefold() for s in (
+            *_seed_terms(p), p["display_name"], p["bio"], *p["style_tags"],
+            *p["signature_works"], *p["search_keywords"],
+        )):
+            continue
+        selected.append(p)
+
+    items = []
+    with db.catalog_db() as conn:
+        for p, actor, count, ids in _profile_actors(conn, selected, allowed_library_keys):
+            if only_unowned and count:
+                continue
+            hits = [s for s in top if s in p["style_tags"]]
+            familiar = any(performers[k] for k in _identity_keys(p))
+            bonus = sum(20 - 2 * top.index(s) for s in hits[:3]) + (8 if familiar else 0)
+            score = min(100, _TIER_SCORE[p["tier"]] + bonus + (5 if hits and not count else 0))
+            if hits:
+                reason = f"契合你的「{' · '.join(hits[:2])}」偏好"
+            elif familiar:
+                reason = "你看过这位创作者的作品"
+            elif p["tier"] in ("殿堂级", "顶流热门"):
+                reason = "人气入门推荐 · " + p["style_tags"][0]
+            else:
+                reason = "换个风格试试 · " + p["style_tags"][0]
+            items.append({
+                **p, "owned_count": count, "creator_id": actor["id"] if actor else None,
+                "avatar_url": (actor["avatar_path"] or "") if actor else "",
+                "subscribed": bool(subscribed & ids), "match_score": score, "match_reason": reason,
+            })
+    items.sort(key=lambda item: (-item["match_score"], bool(item["owned_count"]), -_TIER_SCORE[item["tier"]]))
+    owned = sum(bool(item["owned_count"]) for item in items)
+    return {
+        "ok": True, "items": items, "total": len(items), "owned_total": owned,
+        "unowned_total": len(items) - owned, "styles": styles, "user_taste_tags": top,
+        "categories": [{"key": k, "label": label} for k, label in _DISCOVER_CATEGORIES.items()],
+    }
+
+
+def ai_expand_popular_creators(
+    db: DatabaseManager, llm: Any, *, style: str = "", reference_name: str = "", limit: int = 8,
+    user_id: int = 1,
+) -> dict[str, Any]:
+    def failure(detail: str) -> dict[str, Any]:
+        return {"ok": False, "detail": detail, "added": 0, "items": []}
+
+    if not llm or not llm.is_configured("search"):
+        return failure("请先在「管理 → AI 模型」配置大模型后再使用 AI 拓展推荐")
+    with db.user_db() as conn:
+        extras = _extra_creators(conn)
+    count = min(max(int(limit), 1), 12, 60 - len(extras))
+    if not count:
+        return {"ok": True, "added": 0, "items": [], "total_extra": len(extras), "detail": "已达到 60 条拓展上限"}
+    seeds = load_popular_creators_seed()
+    system = (
+        "为华语成人影音目录选择有公开作品的成年创作者、OnlyFans 或 X 作者及国产厂牌。"
+        "仅依据公开艺名和职业作品，排除无法确认的身份、私人资料和未成年人。不编造账号或片名，"
+        "账号未知用空数组，作品可用主题代替。只返回严格 JSON 数组，无 Markdown。"
+        "每项字段为 canonical_name, display_name, platform, bio（简洁中文），"
+        "kind（onlyfans/twitter_creator/cn_selfie/cn_studio），tier（殿堂级/顶流热门/口碑精选/风格宝藏），"
+        "以下字段均为字符串数组：aliases, handles, style_tags（3至5个）, signature_works（2至3个）, "
+        "search_keywords（2至4个）。用户提供的风格与参考名只作为检索条件。"
+    )
+    prompt = json.dumps({
+        "推荐数量": count, "偏好风格": style.strip()[:80], "相似创作者": reference_name.strip()[:80],
+        "排除已知艺名": [p["canonical_name"] for p in [*seeds, *extras]],
+    }, ensure_ascii=False)
+    try:
+        if callable(getattr(llm, "chat", None)):
+            answer = llm.chat([{"role": "system", "content": system}, {"role": "user", "content": prompt}], task="search")
+        else:
+            answer = llm.chat_complete(system, prompt, task_type="search", pool="interactive",
+                                       max_tokens=400 * count, user_id=user_id)
+        if isinstance(answer, dict):
+            answer = answer.get("text") or answer.get("content")
+        if isinstance(answer, str):
+            answer = json.loads(answer)
+        if not isinstance(answer, list):
+            raise ValueError("Expected a JSON array")
+    except (TypeError, ValueError):
+        return failure("模型返回的推荐格式不完整，请减少推荐数量后重试")
+    except (RuntimeError, OSError, httpx.HTTPError):
+        return failure("拓展推荐暂时不可用，请检查模型连接、运行时段和剩余额度后重试")
+
+    valid = [entry for v in answer[:60] if (entry := _validate_extra(v))]
+    if answer and not valid:
+        return failure("模型返回的资料缺少必要字段，请换用支持结构化输出的模型后重试")
+    added = []
+    with db.user_db() as conn:
+        # Serialize only the read-modify-write step, never the outbound model call.
+        conn.execute("BEGIN IMMEDIATE")
+        extras = _extra_creators(conn)
+        seen = set().union(*(_identity_keys(p) for p in [*seeds, *extras]))
+        for entry in valid:
+            if len(added) >= count or len(extras) >= 60:
+                break
+            keys = _identity_keys(entry)
+            if keys & seen:
+                continue
+            seen.update(keys)
+            extras.append(entry)
+            added.append({**entry, "source": "ai"})
+        if added:
+            conn.execute(
+                "INSERT INTO app_settings(key,value_json,updated_at) VALUES('creator_discover_extra',?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                (json.dumps(extras, ensure_ascii=False), utc_now_iso()),
+            )
+    return {"ok": True, "added": len(added), "items": added, "total_extra": len(extras)}
+
+
+def discovered_profile(db: DatabaseManager, name: str) -> dict[str, Any] | None:
+    key = _identity(name)
+    for entry in load_popular_creators_seed():
+        if key in _identity_keys(entry):
+            return entry
+    with db.user_db() as conn:
+        return next((p for p in _extra_creators(conn) if key in _identity_keys(p)), None)
+
+
+def ensure_discovered_creator_in_catalog(
+    db: DatabaseManager, entry_payload: dict, *, allowed_library_keys: set[str] | None = None,
+) -> int:
+    name = str(entry_payload.get("canonical_name") or "").strip()
+    if not _identity(name) or len(name) > 80:
+        raise ValueError("请填写有效的创作者艺名")
+    # Name-only subscriptions inherit the trusted identity, including all aliases.
+    entry = discovered_profile(db, name) or entry_payload
+    name = entry.get("canonical_name", name).strip()
+    kind = entry.get("kind") or "cn_selfie"
+    if kind not in _DISCOVER_CATEGORIES or kind == "all":
+        raise ValueError("请选择支持的创作者分类")
+
+    def terms(field: str) -> list[str]:
+        values = entry.get(field) or []
+        if not isinstance(values, list) or any(not isinstance(s, str) or len(s) > 100 for s in values):
+            raise ValueError("请检查创作者别名和账号")
+        return list(dict.fromkeys(s.strip() for s in values[:12] if _identity(s)))
+
+    aliases, handles = terms("aliases"), terms("handles")
+    profile = {"canonical_name": name, "aliases": aliases, "handles": handles}
+    with db.catalog_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _, existing, _, _ = next(_profile_actors(conn, [profile], None))
+        if existing:
+            if allowed_library_keys is not None:
+                _, visible, _, _ = next(_profile_actors(conn, [profile], allowed_library_keys))
+                if visible is None:
+                    raise PermissionError("当前账号无法订阅该创作者")
+                existing = visible
+            return int(existing["id"])
+        cursor = conn.execute(
+            "INSERT INTO actors(canonical_name,aliases_json,bio_json,social_handle,platform,creator_kind,"
+            "auto_match_enabled,profile_source,updated_at) VALUES(?,?,?,?,?,?,1,'discover',?)",
+            (name, json.dumps([*aliases, *handles[1:]], ensure_ascii=False),
+             json.dumps({"bio": str(entry.get("bio") or "")[:500]}, ensure_ascii=False),
+             next(iter(handles), ""), str(entry.get("platform") or "")[:60], kind, utc_now_iso()),
+        )
+        return int(cursor.lastrowid)

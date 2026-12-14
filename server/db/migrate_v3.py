@@ -2318,7 +2318,7 @@ class LegacyMigrationEngine:
         now: str,
         user_id: int,
     ) -> None:
-        from server.ai.subtitles import prune_exploded_plot_tags
+        from server.ai.subtitles import consolidate_plot_tag_synonyms
 
         with self.db.catalog_db() as catalog:
             has_catalog = catalog.execute("SELECT 1 FROM catalog_items LIMIT 1").fetchone() is not None
@@ -2443,7 +2443,7 @@ class LegacyMigrationEngine:
             if stale:
                 uconn.executemany(f"DELETE FROM {table} WHERE canonical_key=?", stale)
 
-        prune_exploded_plot_tags(uconn)
+        consolidate_plot_tag_synonyms(uconn)
 
         # Prefer v2 on style collisions. Pages remain an array for story-mode clients.
         for table in ("story_scripts_v2", "story_scripts"):

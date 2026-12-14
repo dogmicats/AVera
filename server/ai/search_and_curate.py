@@ -11,6 +11,7 @@ import time
 import urllib.parse
 
 import httpx
+from server.cache import TTLCache
 from server.ai.vision import public_fetch
 import re
 from collections import Counter
@@ -160,6 +161,7 @@ class SearchAndCurateService:
         rules: RulePackManager,
     ) -> None:
         self.db = db
+        self._daily_cache = TTLCache(300, 64)
         self.palettes = palettes
         self.vision = vision
         self.rules = rules
@@ -588,7 +590,35 @@ class SearchAndCurateService:
             out[k] = out.get(k, 0) + 1
         return {k: v for k, v in out.items() if v > 0}
 
+    def invalidate_daily_recommendations_cache(self, user_id: int | None = None) -> None:
+        self._daily_cache.clear(None if user_id is None else lambda key: key[0] == user_id)
+
     def build_daily_recommendations(
+        self,
+        *,
+        limit: int = 12,
+        preset: str = "balanced",
+        explore_ratio: float | None = None,
+        date_iso: str = "",
+        user_id: int = 1,
+        allowed_library_keys: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        day = date_iso or dt.date.today().isoformat()
+        libs = None if allowed_library_keys is None else tuple(sorted(allowed_library_keys))
+        key = (user_id, day, preset, round(explore_ratio, 3) if explore_ratio is not None else None, libs)
+        # Limit affects the quota allocation, not just the final slice.
+        version = (limit, self.db.version(
+            "favorites", "history", "user_ratings", "tombstone_ledger", "media_plot_tags",
+            "catalog_items", "catalog_sources", "smart_groups", "group_members",
+        ))
+        return self._daily_cache.get_or_create(
+            key, lambda: self._compute_daily_recommendations(
+                limit=limit, preset=preset, explore_ratio=explore_ratio, date_iso=day,
+                user_id=user_id, allowed_library_keys=allowed_library_keys,
+            ), version=version,
+        )
+
+    def _compute_daily_recommendations(
         self,
         *,
         limit: int = 12,
@@ -608,9 +638,6 @@ class SearchAndCurateService:
             ratings = {r["canonical_key"]: int(r["score"]) for r in uconn.execute("SELECT canonical_key, score FROM user_ratings WHERE user_id = ?", (user_id,)).fetchall()}
             tombstones = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,)).fetchall()}
             pal_map = {r["canonical_key"]: r["dominant"] for r in uconn.execute("SELECT canonical_key, dominant FROM media_palettes").fetchall()}
-            plot_map: dict[str, list[str]] = {}
-            for r in uconn.execute("SELECT canonical_key, tag_name FROM media_plot_tags").fetchall():
-                plot_map.setdefault(r["canonical_key"], []).append(r["tag_name"])
 
         seen = {r["canonical_key"] for r in hist_rows}
         disliked = {ck for ck, sc in ratings.items() if sc <= 2} | tombstones
@@ -649,13 +676,25 @@ class SearchAndCurateService:
                 dict(r)
                 for r in cconn.execute(
                     "SELECT id, canonical_key, number, title, content_type, actors_json, tags_json, studio, series, "
-                    "release_date, scores_json, poster_path, fanart_path, extrafanart_json, created_at, updated_at "
-                    "FROM catalog_items ORDER BY id DESC"
-                ).fetchall()
+                    "release_date, scores_json, (fanart_path != '' OR trim(extrafanart_json) NOT IN ('','[]','null')) "
+                    "AS banner_ok, created_at FROM catalog_items ORDER BY id DESC"
+                )
                 if (allowed_item_ids is None or int(r["id"]) in allowed_item_ids)
                 and int(r["id"]) not in home_hidden_ids
                 and str(r["content_type"] or "").strip().lower() != "clip"
             ]
+
+        # Only tags present in positive evidence can affect a candidate's score.
+        plot_map: dict[str, list[str]] = {}
+        positives = [r["canonical_key"] for r in all_rows if ck_weight.get(r["canonical_key"], 0) > 0]
+        if positives:
+            with self.db.user_db() as uconn:
+                for ck, tag in uconn.execute(
+                    "SELECT canonical_key, tag_name FROM media_plot_tags WHERE tag_name IN ("
+                    "SELECT tag_name FROM media_plot_tags WHERE canonical_key IN (SELECT value FROM json_each(?)))",
+                    (json.dumps(positives),),
+                ):
+                    plot_map.setdefault(ck, []).append(tag)
 
         actor_w: Counter[str] = Counter()
         tag_w: Counter[str] = Counter()
@@ -669,16 +708,16 @@ class SearchAndCurateService:
         actor_views: Counter[str] = Counter()
         actor_ratings: dict[str, tuple[int, str, str]] = {}
 
-        parsed_rows: list[dict[str, Any]] = []
+        candidates: list[dict[str, Any]] = []
         for r in all_rows:
             ck = r["canonical_key"]
-            actors = json.loads(r["actors_json"] or "[]")
-            tags = json.loads(r["tags_json"] or "[]")
-            stills = json.loads(r["extrafanart_json"] or "[]")
-            scores = json.loads(r["scores_json"] or "{}")
+            w = ck_weight.get(ck, 0.0)
+            if ck in exclude and w <= 0:
+                continue
+            actors = json.loads(r.pop("actors_json") or "[]")
+            tags = json.loads(r.pop("tags_json") or "[]")
             mood = classify_palette_mood(pal_map[ck]) if ck in pal_map else ""
             ptags = plot_map.get(ck, [])
-            w = ck_weight.get(ck, 0.0)
             era, prefix = era_and_prefix(r["release_date"], r["number"])
             if ck in seen:
                 actor_views.update(set(actors))
@@ -705,14 +744,16 @@ class SearchAndCurateService:
                 for pt in ptags:
                     plot_w[pt] += w
 
+            if ck in exclude:
+                continue
+            scores = json.loads(r.pop("scores_json") or "{}")
             rating_val = 0.0
             for v in scores.values():
                 try:
                     rating_val = max(rating_val, float(v))
                 except (TypeError, ValueError):
                     pass
-            parsed_rows.append({
-                **r,
+            r.update({
                 "actors": actors,
                 "tags": tags,
                 "era": era,
@@ -720,10 +761,10 @@ class SearchAndCurateService:
                 "ptags": ptags,
                 "mood": mood,
                 "rating_val": rating_val,
-                "banner_ok": bool(r["fanart_path"] or stills),
+                "banner_ok": bool(r["banner_ok"]),
             })
+            candidates.append(r)
 
-        candidates = [r for r in parsed_rows if r["canonical_key"] not in exclude]
         if not candidates:
             return []
 
