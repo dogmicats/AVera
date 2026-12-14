@@ -31,6 +31,7 @@ from server.context import AppContext
 from server.db.connection import utc_now_iso
 from server.domains.discovery import stable_facet_id
 from server.domains.query_builder import BadFilterError
+from server.ingest.inventory import owned_condition
 from server.media.cloud_guard import is_library_cloud_mount
 from server.media.streaming import direct_play_response
 from server.rbac import assert_can_cast, assert_can_edit_meta, assert_can_use_ai, assert_item_allowed, assert_source_allowed, resolve_allowed_library_keys
@@ -2603,9 +2604,11 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                     actors[ar["canonical_name"].lower()] = ar
             if actors:
                 ph = ",".join("?" * len(actors))
+                owned_sql, scope = owned_condition(resolve_allowed_library_keys(ctx, principal))
                 for nm, iid in cconn.execute(
                     "SELECT a.canonical_name, ia.item_id FROM actors a JOIN item_actors ia ON ia.actor_id=a.id "
-                    f"WHERE a.id IN ({ph})", tuple(a["id"] for a in actors.values()),
+                    f"JOIN catalog_items ci ON ci.id=ia.item_id WHERE a.id IN ({ph}) AND {owned_sql}",
+                    (*[a["id"] for a in actors.values()], *scope),
                 ):
                     owned_by_actor.setdefault(nm.lower(), set()).add(iid)
 

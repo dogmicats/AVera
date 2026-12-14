@@ -4,7 +4,7 @@ Invariants:
   - Strictly physically separated from `catalog_items` (NEVER pollutes library counts, stats, or Shorts).
   - Multi-number auto-splitting: 1 post mentioning 8 numbers splits into 8 clean candidates with context notes.
   - Real-time 4-state reconciliation against live inventory: new | upgrade_available | owned_sufficient | tombstoned.
-  - Auto-fulfillment: when a wanted/upgrade film enters `catalog_items`, transitions to `fulfilled` and inherits `ingest_note`.
+  - Auto-fulfillment: when a single visible source meets the requested edition, transitions to `fulfilled` and inherits `ingest_note`.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from typing import Any
 
 from server.db.canonical import normalize_number
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.ingest.inventory import Edition, inventory_scope, source_condition
 from server.scraper.quality import quality_score_of
 
 _MULTI_NUM_PATTERNS: list[re.Pattern[str]] = [
@@ -191,6 +192,7 @@ class SubscriptionPoolService:
 
     def list_channels(self, *, user_id: int = 1) -> dict[str, Any]:
         self._seed_builtin_channels()
+        self.reconcile_fulfilled(user_id=user_id)
         with self.db.user_db() as uconn:
             # Ensure any custom channels that already have items also appear
             item_channels = [
@@ -230,7 +232,7 @@ class SubscriptionPoolService:
                 "poll_interval_minutes": int(r["poll_interval_minutes"] or 0),
                 "auto_push_filters": normalize_auto_push_filters(json.loads(r["auto_push_filters_json"] or "{}")),
                 "counts": c_map,
-                "pending_count": int(c_map.get("new", 0)) + int(c_map.get("upgrade_available", 0)),
+                "pending_count": sum(int(c_map.get(state, 0)) for state in ("new", "pending", "upgrade_available")),
                 "wanted_count": int(c_map.get("wanted", 0)),
                 "updated_at": str(r["updated_at"] or ""),
             })
@@ -277,29 +279,41 @@ class SubscriptionPoolService:
             )
         return self.get_channel_config(raw, auto_create=False)
 
-    def _inventory_snapshot(self) -> dict[str, dict[str, Any]]:
-        """Map canonical_key -> best owned quality score & label from catalog.db."""
+    def _inventory_snapshot(self, user_id: int, keys: set[str]) -> dict[str, dict[str, Any]]:
+        """Read only candidate keys. Rank all owned versions, including temporarily offline ones."""
         snap: dict[str, dict[str, Any]] = {}
-        with self.db.catalog_db() as cconn:
-            items = {
-                int(r["id"]): r["canonical_key"]
-                for r in cconn.execute("SELECT id, canonical_key FROM catalog_items").fetchall()
-            }
-            for s in cconn.execute(
-                "SELECT item_id, version_tags_json, file_size, has_external_sub, is_online FROM catalog_sources"
-            ).fetchall():
-                ck = items.get(int(s["item_id"]))
-                if not ck:
-                    continue
-                vtags = json.loads(s["version_tags_json"] or "[]")
-                sc, lbl = quality_score_of(vtags, int(s["file_size"] or 0), bool(s["has_external_sub"]))
-                cur = snap.get(ck)
-                if cur is None or sc > cur["score"]:
-                    snap[ck] = {"score": sc, "label": lbl, "is_online": bool(s["is_online"])}
-            # Include catalog items that have metadata only
-            for ck in items.values():
-                snap.setdefault(ck, {"score": 0, "label": "已建档（无本地文件）", "is_online": False})
+        if not keys:
+            return snap
+        visible, scope = source_condition(inventory_scope(self.db, user_id))
+        with self.db.catalog_db() as conn:
+            for row in conn.execute(
+                "SELECT ci.canonical_key, cs.version_tags_json, cs.file_size, cs.has_external_sub, cs.is_online "
+                "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
+                f"WHERE ci.canonical_key IN (SELECT value FROM json_each(?)) AND {visible}",
+                (json.dumps(sorted(keys)), *scope),
+            ):
+                ck = row["canonical_key"]
+                tags = json.loads(row["version_tags_json"] or "[]")
+                sub = bool(row["has_external_sub"])
+                score, label = quality_score_of(tags, int(row["file_size"] or 0), sub)
+                entry = snap.setdefault(ck, {"score": -1, "editions": [], "is_online": False})
+                online = bool(row["is_online"])
+                entry["editions"].append((Edition.from_tags(tags, sub), online))
+                entry["is_online"] |= online
+                if score > entry["score"]:
+                    entry.update(score=score, label=label)
         return snap
+
+    @staticmethod
+    def _availability(owned: dict[str, Any] | None, payload: dict[str, Any]) -> dict[str, bool]:
+        target = Edition.from_tags(payload.get("version_tags") or [])
+        matches = [online for edition, online in (owned or {}).get("editions", []) if edition.meets(target)]
+        return {
+            "owned": bool(owned),
+            "is_online": bool(owned and owned["is_online"]),
+            "target_met": bool(matches),
+            "target_online": any(matches),
+        }
 
     def _classify_vs_inventory(
         self,
@@ -360,11 +374,15 @@ class SubscriptionPoolService:
         max_per_run = max(1, int(filters.get("max_per_run") or 10))
         require_links = bool(filters.get("require_links", False))
 
-        inv = self._inventory_snapshot()
-        with self.db.user_db() as uconn:
-            tombstones = {r["canonical_key"] for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger").fetchall()}
-            sniffed_cks = {str(r[0]) for r in uconn.execute("SELECT DISTINCT canonical_key FROM sniff_resources").fetchall()}
+        def entry_numbers(entry: dict[str, Any]) -> list[str]:
+            raw_num = str(entry.get("number") or entry.get("canonical_key") or "").strip()
+            if raw_num:
+                key = normalize_number(raw_num)
+                return [key] if key else []
+            return extract_all_numbers(f"{entry.get('title') or ''} {entry.get('body') or ''}")
 
+        candidates = [(entry, entry_numbers(entry)) for entry in entries]
+        inv = self._inventory_snapshot(user_id, {ck for _, numbers in candidates for ck in numbers})
         inserted = 0
         upgrades = 0
         auto_pushed = 0
@@ -376,7 +394,14 @@ class SubscriptionPoolService:
         now = utc_now_iso()
 
         with self.db.user_db() as uconn:
-            for entry in entries:
+            uconn.execute("BEGIN IMMEDIATE")
+            tombstones = {r[0] for r in uconn.execute(
+                "SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (user_id,)
+            )}
+            sniffed_cks = {r[0] for r in uconn.execute(
+                "SELECT DISTINCT canonical_key FROM sniff_resources"
+            )} if require_links else set()
+            for entry, numbers in candidates:
                 title = str(entry.get("title") or "").strip()
                 body = str(entry.get("body") or "").strip()
                 note_txt = str(entry.get("ingest_note") or "").strip() or body
@@ -385,12 +410,6 @@ class SubscriptionPoolService:
                 # Title + body joint keyword blocklist (channel + call-level)
                 if any(b in combined_low for b in blocks):
                     skipped_filtered += 1
-                    continue
-
-                raw_num = str(entry.get("number") or entry.get("canonical_key") or "").strip()
-                numbers = [normalize_number(raw_num)] if raw_num else extract_all_numbers(f"{title} {body}")
-                numbers = [n for n in numbers if n]
-                if not numbers:
                     continue
 
                 inc_tags = list(entry.get("version_tags") or [])
@@ -417,7 +436,25 @@ class SubscriptionPoolService:
                         results.append({"canonical_key": ck, "status": "owned_sufficient"})
                         continue
 
+                    previous = uconn.execute(
+                        "SELECT decision, meta_json FROM subscription_pool_items "
+                        "WHERE user_id=? AND canonical_key=? AND channel=?", (user_id, ck, channel),
+                    ).fetchone()
+                    # A periodic refresh is not another user decision. Keep the chosen
+                    # edition, even when a subsequent post omits the version tags.
+                    if previous and previous["decision"] in ("wanted", "deferred", "tombstoned"):
+                        skipped_filtered += 1
+                        results.append({"canonical_key": ck, "status": previous["decision"]})
+                        continue
+                    if previous and previous["decision"] == "fulfilled":
+                        old = json.loads(previous["meta_json"] or "{}")
+                        if inv_state != "upgrade_available" or set(old.get("version_tags") or []) == set(inc_tags):
+                            skipped_filtered += 1
+                            results.append({"canonical_key": ck, "status": "fulfilled"})
+                            continue
                     pool_state = "upgrade_available" if inv_state == "upgrade_available" else str(entry.get("state") or "new")
+                    if pool_state in ("fulfilled", "owned_sufficient"):
+                        pool_state = "new"  # A feed cannot certify local delivery.
                     if pool_state == "upgrade_available":
                         upgrades += 1
                     else:
@@ -452,7 +489,7 @@ class SubscriptionPoolService:
                         "user_id, canonical_key, channel, decision, ingest_note, meta_json, created_at, updated_at"
                         ") VALUES(?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(user_id, canonical_key, channel) DO UPDATE SET "
-                        "decision=CASE WHEN subscription_pool_items.decision IN ('wanted','fulfilled') THEN subscription_pool_items.decision ELSE excluded.decision END, "
+                        "decision=excluded.decision, "
                         "ingest_note=CASE WHEN excluded.ingest_note != '' THEN excluded.ingest_note ELSE subscription_pool_items.ingest_note END, "
                         "meta_json=excluded.meta_json, updated_at=excluded.updated_at",
                         (
@@ -509,7 +546,10 @@ class SubscriptionPoolService:
         if source_channel:
             where.append("channel = ?")
             params.append(source_channel)
-        if state:
+        if state == "new":
+            # Radar and imported legacy candidates use pending for the same review tab.
+            where.append("decision IN ('new','pending')")
+        elif state:
             where.append("decision = ?")
             params.append(state)
         else:
@@ -527,6 +567,7 @@ class SubscriptionPoolService:
                     (user_id,),
                 ).fetchall()
             }
+        inv = self._inventory_snapshot(user_id, {r["canonical_key"] for r in rows})
         items = []
         for r in rows:
             d = dict(r)
@@ -535,6 +576,13 @@ class SubscriptionPoolService:
             d["state"] = d.get("decision", "new")
             d["title"] = str(meta.get("title") or d["canonical_key"])
             d["payload"] = meta
+            current = inv.get(d["canonical_key"])
+            d.update(self._availability(current, meta))
+            if meta.get("compare"):
+                if current:
+                    meta["compare"].update(current_label=current["label"], current_score=current["score"])
+                else:
+                    meta["compare"] = {}
             items.append(d)
         return {"ok": True, "items": items, "total": len(items), "counts_by_state": counts, "counts": counts}
 
@@ -688,27 +736,39 @@ class SubscriptionPoolService:
             "receipts": receipts,
         }
 
-    def list_tombstones(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_tombstones(self, limit: int = 100, *, user_id: int = 1) -> list[dict[str, Any]]:
         with self.db.user_db() as uconn:
             rows = uconn.execute(
-                "SELECT canonical_key, reason, source AS source_channel, created_at FROM tombstone_ledger ORDER BY created_at DESC LIMIT ?",
-                (limit,),
+                "SELECT canonical_key, reason, source AS source_channel, created_at FROM tombstone_ledger WHERE user_id=? ORDER BY created_at DESC LIMIT ?",
+                (user_id, limit),
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def restore_tombstone(self, canonical_key: str) -> dict[str, Any]:
+    def restore_tombstone(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
         ck = normalize_number(canonical_key) or canonical_key
         with self.db.user_db() as uconn:
-            uconn.execute("DELETE FROM tombstone_ledger WHERE canonical_key = ?", (ck,))
+            uconn.execute("DELETE FROM tombstone_ledger WHERE canonical_key = ? AND user_id=?", (ck, user_id))
             uconn.execute(
-                "UPDATE subscription_pool_items SET decision='new', updated_at=? WHERE canonical_key=? AND decision='tombstoned'",
-                (utc_now_iso(), ck),
+                "UPDATE subscription_pool_items SET decision='new', updated_at=? WHERE canonical_key=? AND user_id=? AND decision='tombstoned'",
+                (utc_now_iso(), ck, user_id),
             )
         return {"ok": True, "canonical_key": ck, "restored": True}
 
-    def reconcile_fulfilled(self, *, user_id: int = 1) -> int:
-        """Auto-promote wanted/new items into `fulfilled` when they land in catalog_items and inherit ingest_note!"""
-        inv = self._inventory_snapshot()
+    def reconcile_fulfilled(self, *, user_id: int = 1, canonical_key: str = "") -> int:
+        """Recheck one newly scanned item or the outstanding requests for an account."""
+        if canonical_key:
+            keys = {canonical_key}
+        else:
+            with self.db.user_db() as conn:
+                keys = {r[0] for r in conn.execute(
+                    "SELECT DISTINCT canonical_key FROM subscription_pool_items WHERE user_id=? "
+                    "AND decision IN ('new','pending','wanted','upgrade_available','deferred')", (user_id,)
+                )}
+        return self._reconcile(user_id, self._inventory_snapshot(user_id, keys))
+
+    def _reconcile(self, user_id: int, inv: dict[str, dict[str, Any]]) -> int:
+        if not inv:
+            return 0
         now = utc_now_iso()
         promoted = 0
         notes_to_inherit: list[tuple[str, str]] = []
@@ -716,8 +776,9 @@ class SubscriptionPoolService:
         with self.db.user_db() as uconn:
             rows = uconn.execute(
                 "SELECT id, canonical_key, decision, ingest_note, meta_json FROM subscription_pool_items "
-                "WHERE user_id = ? AND decision IN ('new', 'pending', 'wanted', 'upgrade_available', 'deferred')",
-                (user_id,),
+                "WHERE user_id = ? AND decision IN ('new', 'pending', 'wanted', 'upgrade_available', 'deferred') "
+                "AND canonical_key IN (SELECT value FROM json_each(?))",
+                (user_id, json.dumps(list(inv))),
             ).fetchall()
             for r in rows:
                 ck = r["canonical_key"]
@@ -725,13 +786,15 @@ class SubscriptionPoolService:
                 if not owned:
                     continue
                 payload = json.loads(r["meta_json"] or "{}")
-                inc_score, _ = quality_score_of(list(payload.get("version_tags") or []), int(payload.get("file_size") or 0))
-                if r["decision"] == "upgrade_available" and owned["score"] < inc_score:
+                if not self._availability(owned, payload)["target_met"]:
                     continue
-                uconn.execute(
-                    "UPDATE subscription_pool_items SET decision='fulfilled', updated_at=? WHERE id=?",
-                    (now, r["id"]),
+                updated = uconn.execute(
+                    "UPDATE subscription_pool_items SET decision='fulfilled', updated_at=? "
+                    "WHERE id=? AND user_id=? AND decision=? AND meta_json=?",
+                    (now, r["id"], user_id, r["decision"], r["meta_json"]),
                 )
+                if not updated.rowcount:
+                    continue
                 promoted += 1
                 if str(r["ingest_note"] or "").strip():
                     notes_to_inherit.append((ck, str(r["ingest_note"]).strip()))

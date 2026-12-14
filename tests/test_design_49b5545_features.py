@@ -219,6 +219,15 @@ def test_03_5d_follow_radar_avwiki_noise_preset_and_federated_search(tmp_path: P
             "INSERT INTO catalog_items(canonical_key, number, title, studio, created_at, updated_at) "
             "VALUES('SONE-100', 'SONE-100', '河北彩伽 S1 精选', 'S1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
         )
+    metadata_only = client.get("/api/v1/discover/federated?q=SONE-100&sources=local").json()["items"]
+    assert len(metadata_only) == 1 and metadata_only[0]["status"] == "new"
+    assert metadata_only[0]["can_upgrade_ltx"] is False
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO catalog_sources(item_id, provider, library_key, file_path, created_at, updated_at) "
+            "SELECT id,'local','local','/media/SONE-100.mp4',created_at,updated_at "
+            "FROM catalog_items WHERE canonical_key='SONE-100'"
+        )
     r_fed = client.get("/api/v1/discover/federated?q=SONE-100&sources=local")
     assert r_fed.status_code == 200
     items = r_fed.json()["items"]

@@ -525,8 +525,20 @@ def test_subscription_pool_tombstone_fulfill_and_sniffer(tmp_path: Path) -> None
                 "INSERT INTO catalog_items(canonical_key, number, title, created_at, updated_at) VALUES('MIDV-202','MIDV-202','MIDV-202',?,?)",
                 (now, now),
             )
+        # A metadata record alone cannot deliver the wish or inherit the note.
+        app.state.ctx.pool.reconcile_fulfilled()
+        waiting = client.get("/api/v1/pool/items?state=wanted", headers=hdrs).json()["items"]
+        assert any(r["canonical_key"] == "MIDV-202" for r in waiting)
+        with app.state.ctx.db.catalog_db() as cconn:
+            assert not cconn.execute("SELECT 1 FROM catalog_comments WHERE canonical_key='MIDV-202'").fetchone()
+            cconn.execute(
+                "INSERT INTO catalog_sources(item_id, provider, library_key, file_path, created_at, updated_at) "
+                "SELECT id,'local','local','/media/MIDV-202.mp4',?,? FROM catalog_items WHERE canonical_key='MIDV-202'",
+                (now, now),
+            )
         promoted_n = app.state.ctx.pool.reconcile_fulfilled()
         assert promoted_n >= 1
+        assert app.state.ctx.pool.reconcile_fulfilled() == 0
         with app.state.ctx.db.catalog_db() as cconn:
             cmt = cconn.execute("SELECT body FROM catalog_comments WHERE canonical_key='MIDV-202'").fetchone()
             assert cmt and "开头10分钟封神" in cmt["body"]

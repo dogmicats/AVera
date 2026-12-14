@@ -3,7 +3,13 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-14 15:30
+## [0.3.5-m3.5.1] - 2026-12-14 15:42
+
+> 影响前序版本：订阅池、追更雷达、演员进度、批量查缺及聚合搜索按账号可见的片源判定拥有。只有资料的作品不再自动结束追更。想看升级时同一版本须符合已知条件。离线不清空归属。待审筛选和计数包含雷达 pending，重复拉取不重发同一渠道已想看的项目，不重置延后。忽略与恢复仅影响当前账号。
+
+**2026-12-14 15:42 · 追更库存核对**
+- 入库只按本次作品触发对账，订阅池区分 owned、is_online、target_met、target_online。保留既有发现与排序阈值。订阅池与聚合搜索两项旧回归样本补上“无片源可搜、不可判为拥有”的反例，仍保留有片源后的原断言。详见 docs/ai-context/acks/subscription-inventory.md。
+- 真实 HTTP 与 Chrome 隔离实验 PASS 19 / FAIL 0。同步核验自动入库、雷达、订阅池、分库权限、迁移和冻结检查。无真实外站与生产数据，无历史任务批量回放。Neon 复核待补。
 
 > 影响前序版本：弹幕迁移与恢复保留不同版本及独立记录。带版本的查询、新增和手动归属按目标影片与可见片源校验，冲突或无效版本返回 400。无版本的历史记录单列保留，全片查询仍返回合集。未改播放内核。
 

@@ -872,7 +872,7 @@ class AutoIngestPipeline:
 
         # Auto-reconcile Subscription Pool wishes & inherit ingest_note
         try:
-            fulfilled_n = int(self.pool.reconcile_fulfilled(user_id=user_id) or 0)
+            fulfilled_n = int(self.pool.reconcile_fulfilled(user_id=user_id, canonical_key=ck) or 0)
             if fulfilled_n > 0:
                 out["pool_fulfilled"] = fulfilled_n
                 self._bump_daily(pool_fulfilled=fulfilled_n)

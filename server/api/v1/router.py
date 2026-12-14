@@ -1678,30 +1678,23 @@ def build_v1_router() -> APIRouter:
 
         allowed_libs = resolve_allowed_library_keys(ctx, principal)
         ph = ",".join("?" * len(cks))
+        from server.ingest.inventory import source_condition
+
+        visible, scope = source_condition(allowed_libs)
+        owned_ids: dict[str, int] = {}
+        vtags_by_ck: dict[str, list[str]] = {}
+        ext_sub_by_ck: dict[str, bool] = {}
         with ctx.db.catalog_db() as cconn:
-            owned_rows = cconn.execute(
-                f"SELECT id, canonical_key FROM catalog_items WHERE canonical_key IN ({ph})", tuple(cks)
-            ).fetchall()
-            raw_owned_ids = {r["canonical_key"]: int(r["id"]) for r in owned_rows}
-            owned_ids: dict[str, int] = {}
-            vtags_by_ck: dict[str, list[str]] = {}
-            ext_sub_by_ck: dict[str, bool] = {}
-            if raw_owned_ids:
-                iph = ",".join("?" * len(raw_owned_ids))
-                id_to_ck = {v: k for k, v in raw_owned_ids.items()}
-                for s in cconn.execute(
-                    f"SELECT item_id, library_key, version_tags_json, has_external_sub, is_online FROM catalog_sources WHERE item_id IN ({iph})",
-                    tuple(raw_owned_ids.values()),
-                ):
-                    if allowed_libs is not None and str(s["library_key"] or "") not in allowed_libs:
-                        continue
-                    ck = id_to_ck[int(s["item_id"])]
-                    owned_ids[ck] = int(s["item_id"])
-                    vtags_by_ck.setdefault(ck, []).extend(json.loads(s["version_tags_json"] or "[]"))
-                    if s["has_external_sub"]:
-                        ext_sub_by_ck[ck] = True
-                if allowed_libs is None:
-                    owned_ids = raw_owned_ids
+            for source in cconn.execute(
+                "SELECT ci.canonical_key, cs.item_id, cs.version_tags_json, cs.has_external_sub "
+                "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
+                f"WHERE ci.canonical_key IN ({ph}) AND {visible}", (*cks, *scope),
+            ):
+                ck = source["canonical_key"]
+                owned_ids[ck] = int(source["item_id"])
+                vtags_by_ck.setdefault(ck, []).extend(json.loads(source["version_tags_json"] or "[]"))
+                if source["has_external_sub"]:
+                    ext_sub_by_ck[ck] = True
 
         with ctx.db.user_db() as uconn:
             tombs = {

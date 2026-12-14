@@ -1263,7 +1263,7 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        items = ctx.pool.list_tombstones()
+        items = ctx.pool.list_tombstones(user_id=_user.user_id)
         return {"ok": True, "items": items, "total": len(items)}
 
     @router.post("/pool/tombstones/{canonical_key}/restore")
@@ -1272,7 +1272,7 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.pool.restore_tombstone(canonical_key)
+        return ctx.pool.restore_tombstone(canonical_key, user_id=_user.user_id)
 
     @router.get("/creators/subscriptions")
     def creator_subscriptions(

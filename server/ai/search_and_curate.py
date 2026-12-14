@@ -15,12 +15,14 @@ from server.cache import TTLCache
 from server.ai.vision import public_fetch
 import re
 from collections import Counter
+from functools import partial
 from typing import Any, Callable
 
 from server.ai.palette import PaletteService, classify_palette_mood
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.text_norm import norm_query, rel_score
+from server.ingest.inventory import inventory_scope, owned_condition, source_condition
 from server.media.classifier import catalog_content_type, content_type_filter
 from server.providers.base import compute_marks
 from server.scraper.rule_packs import RulePackManager
@@ -1711,9 +1713,11 @@ class SearchAndCurateService:
         return dict(ok=True, canonical_key=ck, is_compilation=bool(reason), noise_reason=reason, state=state)
 
     def get_radar_feed(self, *, user_id: int = 1) -> dict[str, Any]:
+        owned_sql, args = owned_condition(inventory_scope(self.db, user_id))
         with self.db.catalog_db() as cconn:
-            owned = {r["canonical_key"]: (int(r["id"]), r["number"]) for r in
-                     cconn.execute("SELECT id, canonical_key, number FROM catalog_items")}
+            owned = {r["canonical_key"]: (int(r["id"]), r["number"]) for r in cconn.execute(
+                f"SELECT id, canonical_key, number FROM catalog_items ci WHERE {owned_sql}", args,
+            )}
         owned.update({_norm_number(number): (iid, number) for iid, number in owned.values() if number})
         with self.db.user_db() as uconn:
             follows = [
@@ -1921,16 +1925,18 @@ class SearchAndCurateService:
             actor = conn.execute("SELECT id FROM actors WHERE canonical_name=? COLLATE NOCASE", (name,)).fetchone()
         return actor[0] if actor else 0
 
-    def _owned_numbers(self):
+    def _owned_numbers(self, user_id: int = 1):
+        owned_sql, args = owned_condition(inventory_scope(self.db, user_id))
         with self.db.catalog_db() as conn:
-            return {_norm_number(value) for row in conn.execute("SELECT number,canonical_key FROM catalog_items")
-                    for value in row if value}
+            return {_norm_number(value) for row in conn.execute(
+                f"SELECT number,canonical_key FROM catalog_items ci WHERE {owned_sql}", args,
+            ) for value in row if value}
 
-    def _default_actor_fetcher(self, actor_name: str, *, limit: int = 12):
+    def _default_actor_fetcher(self, actor_name: str, *, limit: int = 12, user_id: int = 1):
         if not actor_name.strip():
             return []
         aid = self._actor_id(actor_name)
-        rows, _ = self._actor_releases(aid, actor_name, self._owned_numbers(), False, limit)
+        rows, _ = self._actor_releases(aid, actor_name, self._owned_numbers(user_id), False, limit)
         return rows[:limit]
 
     def _sync_one(self, name, mode, pool, uid):
@@ -1941,7 +1947,7 @@ class SearchAndCurateService:
                          (name, uid))
         saved, error = 0, ""
         try:
-            owned = self._owned_numbers()
+            owned = self._owned_numbers(uid)
             items, error = self._actor_releases(aid, name, owned, mode == "full" or count < 15)
             batch = []
             with self.db.user_db() as conn:
@@ -2048,11 +2054,15 @@ class SearchAndCurateService:
                 str(r["canonical_key"])
                 for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,))
             }
+        owned_sql, args = owned_condition(inventory_scope(self.db, user_id))
         with self.db.catalog_db() as cconn:
             owned: set[str] = set()
             owned_ext_ids: set[str] = set()
             owned_west_sigs: set[str] = set()
-            for r in cconn.execute("SELECT canonical_key, external_ids_json, studio, release_date, title FROM catalog_items").fetchall():
+            for r in cconn.execute(
+                "SELECT canonical_key, external_ids_json, studio, release_date, title "
+                f"FROM catalog_items ci WHERE {owned_sql}", args,
+            ):
                 owned.add(str(r["canonical_key"]))
                 if r["external_ids_json"] and r["external_ids_json"] != "{}":
                     try:
@@ -2087,7 +2097,7 @@ class SearchAndCurateService:
                     seen_poll.add(nk)
                     poll_targets.append((tv, sub))
 
-        eff_fetcher = fetcher if callable(fetcher) else self._default_actor_fetcher
+        eff_fetcher = fetcher if callable(fetcher) else partial(self._default_actor_fetcher, user_id=user_id)
         checked = 0
         ingested = 0
         folded = 0
@@ -2466,33 +2476,30 @@ class SearchAndCurateService:
             return {"ok": True, "query": "", "items": [], "total": 0, "sources_queried": []}
 
         # Preload ownership, pool, and tombstone state for instant zero-copy status tagging
+        catalog: dict[str, dict[str, Any]] = {}
         owned_map: dict[str, dict[str, Any]] = {}
+        allowed = inventory_scope(self.db, user_id)
+        if allowed_library_keys is not None:
+            allowed = set(allowed_library_keys) if allowed is None else allowed.intersection(allowed_library_keys)
+        visible, scope = source_condition(allowed)
         with self.db.catalog_db() as cconn:
-            lib_sql = ""
-            params: list[Any] = []
-            if allowed_library_keys is not None:
-                if not allowed_library_keys:
-                    lib_sql = " AND 1=0"
-                else:
-                    ph = ",".join("?" for _ in allowed_library_keys)
-                    lib_sql = f" AND EXISTS (SELECT 1 FROM catalog_sources cs0 WHERE cs0.item_id = ci.id AND cs0.library_key IN ({ph}))"
-                    params.extend(allowed_library_keys)
-            for r in cconn.execute(
-                f"SELECT ci.id, ci.canonical_key, ci.title, ci.release_date, ci.studio, ci.poster_path, ci.content_type "
-                f"FROM catalog_items ci WHERE 1=1{lib_sql}",
-                params,
-            ).fetchall():
-                ck = str(r["canonical_key"]).upper()
-                owned_map[ck] = dict(r)
-            # Load version marks for owned items
-            src_tags_by_item: dict[int, list[str]] = {}
-            for sr in cconn.execute("SELECT item_id, version_tags_json FROM catalog_sources WHERE is_online = 1").fetchall():
+            # Metadata stays searchable. Restricted accounts only see items with a granted source.
+            tags_by_item: dict[int, set[str]] = {}
+            for sr in cconn.execute(
+                f"SELECT item_id, version_tags_json FROM catalog_sources cs WHERE {visible}", scope,
+            ):
+                tags = tags_by_item.setdefault(int(sr["item_id"]), set())
                 try:
-                    src_tags_by_item.setdefault(int(sr["item_id"]), []).extend(json.loads(sr["version_tags_json"] or "[]"))
-                except Exception:
-                    pass
-            for ck, info in owned_map.items():
-                info["marks"] = compute_marks(src_tags_by_item.get(int(info["id"]), []))
+                    tags.update(json.loads(sr["version_tags_json"] or "[]"))
+                except (TypeError, ValueError):
+                    continue
+            for r in cconn.execute("SELECT id, canonical_key, title, release_date, studio FROM catalog_items"):
+                ck = str(r["canonical_key"]).upper()
+                if r["id"] in tags_by_item:
+                    owned_map[ck] = {"id": r["id"], "marks": compute_marks(tags_by_item[r["id"]])}
+                elif allowed is not None:
+                    continue
+                catalog[ck] = dict(r)
 
         with self.db.user_db() as uconn:
             pool_map = {
@@ -2513,7 +2520,7 @@ class SearchAndCurateService:
         def _q_local() -> list[dict[str, Any]]:
             ql = q.lower()
             out: list[dict[str, Any]] = []
-            for ck, info in owned_map.items():
+            for ck, info in catalog.items():
                 if ql in ck.lower() or ql in str(info.get("title") or "").lower() or ql in str(info.get("studio") or "").lower():
                     out.append({
                         "canonical_key": ck,
@@ -2669,8 +2676,9 @@ def compute_actor_radar_progress(
     aid = int(actor_id or 0)
     owned_by_key: dict[str, int] = {}
     owned_ids: set[int] = set()
+    owned_sql, args = owned_condition(inventory_scope(db, user_id))
     with db.catalog_db() as cconn:
-        for r in cconn.execute("SELECT id, canonical_key, number FROM catalog_items"):
+        for r in cconn.execute(f"SELECT id, canonical_key, number FROM catalog_items ci WHERE {owned_sql}", args):
             iid = int(r["id"])
             ck = str(r["canonical_key"] or "")
             num = str(r["number"] or "")
@@ -2687,7 +2695,10 @@ def compute_actor_radar_progress(
             if ar:
                 aid = int(ar["id"])
         if aid > 0:
-            for (iid,) in cconn.execute("SELECT item_id FROM item_actors WHERE actor_id = ?", (aid,)):
+            for (iid,) in cconn.execute(
+                "SELECT ci.id FROM item_actors ia JOIN catalog_items ci ON ci.id=ia.item_id "
+                f"WHERE ia.actor_id=? AND {owned_sql}", (aid, *args),
+            ):
                 owned_ids.add(int(iid))
 
     keys_lower = {k.lower() for k in (nm, str(aid) if aid > 0 else "") if k}

@@ -14,6 +14,7 @@ from server.auth import AuthPrincipal
 
 if TYPE_CHECKING:
     from server.context import AppContext
+    from server.db.connection import DatabaseManager
 
 
 def resolve_allowed_library_keys(ctx: AppContext, principal: AuthPrincipal) -> set[str] | None:
@@ -25,13 +26,16 @@ def resolve_allowed_library_keys(ctx: AppContext, principal: AuthPrincipal) -> s
     """
     if principal.is_admin or principal.allowed_library_ids is None:
         return None
-    if len(principal.allowed_library_ids) == 0:
-        return set()
-    wanted = {str(x).strip() for x in principal.allowed_library_ids if str(x).strip()}
+    return library_keys_for_ids(ctx.db, principal.allowed_library_ids)
+
+
+def library_keys_for_ids(db: DatabaseManager, library_ids: list[str]) -> set[str]:
+    """Resolve the same library scope for interactive and scheduled operations."""
+    wanted = {str(x).strip() for x in library_ids if str(x).strip()}
     if not wanted:
         return set()
     allowed_keys: set[str] = set()
-    with ctx.db.catalog_db() as cconn:
+    with db.catalog_db() as cconn:
         for row in cconn.execute("SELECT id, library_key FROM libraries").fetchall():
             lid = str(row["id"])
             lkey = str(row["library_key"] or "")
