@@ -303,11 +303,50 @@ def _index_providers(db, sources):
         plugins = {"plugin:" + pid: _label(name, 48) for pid, name in conn.execute(
             "SELECT plugin_id,name FROM plugin_registry WHERE enabled=1"
         )}
-    providers = {}
+    providers, used = {}, set()
     for pos, source in enumerate(sources, 1):
         name = plugins.get(source) or f"站外索引 {pos}"
+        if name in used:
+            name = f"{name} · {pos}"
+        used.add(name)
         providers[source] = (_hash(source)[:24], name)
     return providers
+
+
+def _save_charts(conn, uid, before, fresh, failures):
+    """Keep bounded, independently removable snapshots, including pre-split results."""
+    failed = {_hash(source)[:24] for source in failures}
+    received = {(r.get("provider"), r["id"]) for r in fresh}
+    if failed:
+        # A partial refresh has no authority to remove the unavailable chart.
+        previous = [r for source in before for r in json.loads(source["items_json"])
+                    if (r.get("provider") in failed or not r.get("provider"))
+                    and (r.get("provider"), r["id"]) not in received]
+        fresh = chart_window(fresh + previous, "provider", PER_SOURCE)
+    batches = {}
+    for item in fresh:
+        key = "index:" + item["provider"] if item.get("provider") else "index"
+        batches.setdefault(key, []).append(item)
+    previous_by_key = {s["source_key"]: s for s in before}
+    changed = 0
+    for key, batch in batches.items():
+        first = batch[0]
+        provider = first.get("provider")
+        incomplete = provider in failed or (not provider and bool(failures))
+        if incomplete and key in previous_by_key and not any((provider, it["id"]) in received for it in batch):
+            # Preserve the original successful timestamp when no new rows arrived.
+            conn.execute(
+                "UPDATE short_drama_sources SET items_json=?,warning=?,revision=revision+1 WHERE user_id=? AND id=?",
+                (json.dumps(batch, ensure_ascii=False), "这次未查完，已保留上次结果，可稍后重试。",
+                 uid, previous_by_key[key]["id"]),
+            )
+        else:
+            _snapshot(conn, uid, key=key, name=first.get("provider_name") or "站外索引",
+                      mode="index", items=batch, warning="部分条目未查完，可稍后重试。" if incomplete else "")
+            changed += 1
+    for key in previous_by_key.keys() - batches.keys():
+        conn.execute("DELETE FROM short_drama_sources WHERE user_id=? AND id=?", (uid, previous_by_key[key]["id"]))
+    return changed
 
 
 def sniff(ctx, user):
@@ -317,7 +356,7 @@ def sniff(ctx, user):
     with ctx.db.user_db() as conn:
         sources = _sources(conn, uid)
     feeds = [s for s in sources if s["mode"] == "feed"]
-    index = next((s for s in sources if s["mode"] == "index"), None)
+    indexes = [s for s in sources if s["mode"] == "index"]
 
     # Operators' existing search providers receive these fixed topic terms only.
     # Never forward a follow, title, library name or pasted lead as a search query.
@@ -350,27 +389,15 @@ def sniff(ctx, user):
             else:
                 _snapshot(conn, uid, key=s["source_key"], name=s["name"], mode="feed", url=s["url"], items=batch)
                 changed += 1
-        latest = next((s for s in current.values() if s["mode"] == "index"), None)
-        if latest != index:
+        latest = [s for s in current.values() if s["mode"] == "index"]
+        if latest != indexes:
             skipped += 1
         elif index_rows:
-            if partial and index:
-                # Retain the failed charts, without reviving episodes already
-                # removed on a chart that did return successfully.
-                failed = {_hash(source)[:24] for source in lookup["failed_sources"]}
-                ids = {(row.get("provider"), row["id"]) for row in index_rows}
-                previous = [row for row in json.loads(index["items_json"])
-                            if (row.get("provider") in failed or not row.get("provider"))
-                            and (row.get("provider"), row["id"]) not in ids]
-                index_rows = chart_window(index_rows + previous, "provider", PER_SOURCE)
-            _snapshot(conn, uid, key="index", name="站外索引", mode="index", items=index_rows,
-                      warning="部分索引未查完，可稍后重试。" if partial else "")
-            changed += 1
+            changed += _save_charts(conn, uid, indexes, index_rows, lookup.get("failed_sources", ()))
             failures += int(partial)
-        elif index:
-            _failed(conn, uid, index)
-            failures += 1
-        elif partial:
+        elif indexes or partial:
+            for index in indexes:
+                _failed(conn, uid, index)
             failures += 1
     if skipped:
         return "来源已变更，保留了更新的选择。"
@@ -455,7 +482,7 @@ def remove(ctx, user, source_id):
     with ctx.db.user_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
         uid = user.user_id
-        row = conn.execute("SELECT items_json FROM short_drama_sources WHERE user_id=? AND id=?",
+        row = conn.execute("SELECT items_json,mode FROM short_drama_sources WHERE user_id=? AND id=?",
                            (uid, source_id)).fetchone()
         if row:
             conn.execute("DELETE FROM short_drama_sources WHERE user_id=? AND id=?", (uid, source_id))
@@ -465,6 +492,8 @@ def remove(ctx, user, source_id):
             orphaned = {i["key"] for i in json.loads(row[0])} - retained
             conn.executemany("DELETE FROM short_drama_follows WHERE user_id=? AND series_key=?",
                              ((uid, key) for key in orphaned))
+    if row and row["mode"] == "index":
+        return "已移除这份结果，订阅池不受影响。再次手动嗅探会查询仍启用的索引。"
     return "已移除来源。留进订阅池的剧集不受影响。"
 
 

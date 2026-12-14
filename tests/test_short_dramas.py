@@ -215,7 +215,11 @@ def test_two_enabled_indexes_retain_episode_and_rank_without_counting_a_duplicat
     plugins = {k: SimpleNamespace(sniff_creator_resources=lambda payload, k=k: rows[k]) for k in rows}
     monkeypatch.setattr(ctx.plugins, "_loaded_modules", plugins)
     monkeypatch.setattr(ctx.plugins, "emit_event", lambda *a: [])
-    ranked, unranked = send(c, "sniff")["items"]
+    initial = send(c, "sniff")
+    ranked, unranked = initial["items"]
+    east, west = initial["feeds"]
+    assert [east["name"], west["name"]] == ["东岸周榜", "西岸新剧"]
+    assert east["count"] == west["count"] == 2
     assert ranked["title"] == "绿灯以后" and ranked["rank"] == 3 and ranked["rank_source"] == "西岸新剧"
     assert ranked["sources"] == ["东岸周榜", "西岸新剧"] and ranked["episode_count"] == 2
     current, upcoming = ranked["episodes"]
@@ -228,11 +232,17 @@ def test_two_enabled_indexes_retain_episode_and_rank_without_counting_a_duplicat
     rows["east"] = rows["east"][:1]
     rows["west"] = None
     state = send(c, "sniff")
-    assert state["feeds"][0]["warning"]
+    healthy, delayed = state["feeds"]
+    assert not healthy["warning"] and delayed["warning"]
+    assert delayed["updated_at"] == west["updated_at"] and delayed["id"] == west["id"]
     first, second = state["items"]
     assert first["following"] and first["rank_source"] == "西岸新剧"
     assert len(first["episodes"]) == 1 and first["episodes"][0]["saved"]
     assert second["title"] == "星空来客"
+    removed = send(c, "remove", id=west["id"])
+    assert "手动嗅探" in removed["message"] and len(removed["feeds"]) == 1
+    assert removed["feeds"][0]["id"] == east["id"]
+    assert removed["items"][0]["following"] and removed["items"][0]["episodes"][0]["saved"]
     rows["west"] = []
     first, = send(c, "sniff")["items"]
     assert first["rank"] == 7 and first["sources"] == ["东岸周榜"]
