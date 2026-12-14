@@ -13,6 +13,10 @@
 
 本机忽略目录 `.avera-local/baseline-83c6336/` 保存 Git 完整历史包 `baseline.bundle` 和证据。已从包独立还原裸仓，核对四个引用并运行完整性检查。仅有已提交源码，不含运行数据、依赖、媒体及个人配置。恢复时先在独立位置检查，禁止覆盖活动工作区。跨机器不假设这些文件存在。
 
+## 这份基线怎样使用
+
+下表保留起点的实际反例，不能把历史打回直接套到今天。按[接入与搬家](ROADMAP_VISION.md#接入与搬家)分别核查 A04、D01、D02，沿用[弹幕单项决定](ai-context/acks/dual-version-danmaku.md)。B02 的无片源反例另见[库存复查](ai-context/acks/subscription-inventory.md)，后续覆盖范围见[新盘和追更恢复](ai-context/acks/first-run-baseline.md)。已核实的改进同样受保护。
+
 ## 对照记录
 
 表内行号指起点源码。旧版定位相对 Amane 的 `amane-hap/entry/src/main/ets/`。发现差异不等于已经证明退化。必须保留原始反例。
