@@ -116,6 +116,8 @@ class FloatPlayerController extends ChangeNotifier {
   String title = '';
   String number = '';
   String streamUrl = '';
+  String fileKey = '';
+  int? itemId;
   bool _active = false;
   Offset offset = const Offset(16, 110);
 
@@ -130,6 +132,8 @@ class FloatPlayerController extends ChangeNotifier {
     required String number,
     required String title,
     required String streamUrl,
+    required String fileKey,
+    required int? itemId,
   }) {
     if (_player != null && _player != player) {
       try {
@@ -142,6 +146,8 @@ class FloatPlayerController extends ChangeNotifier {
     this.number = number;
     this.title = title;
     this.streamUrl = streamUrl;
+    this.fileKey = fileKey;
+    this.itemId = itemId;
     _active = true;
     notifyListeners();
   }
@@ -170,6 +176,8 @@ class FloatPlayerController extends ChangeNotifier {
     _videoController = null;
     _active = false;
     canonicalKey = '';
+    title = number = streamUrl = fileKey = '';
+    itemId = null;
     notifyListeners();
     if (p != null) {
       try {

@@ -307,6 +307,8 @@ class _AveraAppShellState extends State<AveraAppShell> {
                     final num = fp.number;
                     final title = fp.title;
                     final url = fp.streamUrl;
+                    final fileKey = fp.fileKey;
+                    final itemId = fp.itemId;
                     final handoff = fp.detachForExpand();
                     if (handoff != null) {
                       Navigator.of(context).push(
@@ -316,6 +318,8 @@ class _AveraAppShellState extends State<AveraAppShell> {
                             number: num,
                             title: title,
                             streamUrl: url,
+                            fileKey: fileKey,
+                            itemId: itemId,
                             reusedPlayer: handoff.player,
                             reusedController: handoff.controller,
                           ),

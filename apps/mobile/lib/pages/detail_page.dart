@@ -7,6 +7,7 @@ import '../core/app_state.dart';
 import '../core/experience_focus.dart';
 import '../core/formatters.dart';
 import '../core/models.dart';
+import '../core/playback_progress.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
@@ -59,6 +60,7 @@ class _DetailPageState extends State<DetailPage> {
   bool _userPickedVersion = false;
   String _error = '';
   int _loadSeq = 0;
+  int _progressRefreshSeq = 0;
   String _loadedScopeKey = '';
   final Object _focusToken = Object();
   bool _focusRegistered = false;
@@ -118,6 +120,7 @@ class _DetailPageState extends State<DetailPage> {
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
       _loadSeq++;
+      _progressRefreshSeq++;
       _detail = null;
       _chapters = const [];
       _similar = const [];
@@ -142,6 +145,7 @@ class _DetailPageState extends State<DetailPage> {
     super.didUpdateWidget(oldWidget);
     if (widget.canonicalKey != oldWidget.canonicalKey) {
       _loadSeq++;
+      _progressRefreshSeq++;
       _detail = null;
       _chapters = const [];
       _similar = const [];
@@ -342,6 +346,10 @@ class _DetailPageState extends State<DetailPage> {
       return;
     }
 
+    final pushScope = _scopeKey(app);
+    final pushKey = widget.canonicalKey;
+    final exitSync = PlaybackExitSync();
+
     Navigator.of(context)
         .push(
           MaterialPageRoute(
@@ -355,12 +363,86 @@ class _DetailPageState extends State<DetailPage> {
               startPositionSec: startPos,
               chapters: _chapters,
               itemId: d.item.id > 0 ? d.item.id : null,
+              exitSync: exitSync,
             ),
           ),
         )
         .then((_) {
-      if (mounted) _load();
+      unawaited(
+        _refreshAfterPlayerExit(
+          exitSync: exitSync,
+          expectedScope: pushScope,
+          expectedCanonicalKey: pushKey,
+        ),
+      );
     });
+  }
+
+  Future<void> _refreshAfterPlayerExit({
+    required PlaybackExitSync exitSync,
+    required String expectedScope,
+    required String expectedCanonicalKey,
+  }) async {
+    if (!mounted) return;
+    final appBefore = AveraAppScope.of(context);
+    if (!appBefore.isLoggedIn ||
+        _scopeKey(appBefore) != expectedScope ||
+        widget.canonicalKey != expectedCanonicalKey) {
+      return;
+    }
+
+    final outcome = await exitSync.waitForSettlement();
+    if (!mounted) return;
+    final appAfter = AveraAppScope.of(context);
+    if (!appAfter.isLoggedIn ||
+        _scopeKey(appAfter) != expectedScope ||
+        widget.canonicalKey != expectedCanonicalKey) {
+      return;
+    }
+
+    if (!outcome.shouldRefreshDetail) return;
+
+    if (_detail == null) {
+      await _load();
+      return;
+    }
+
+    await _refreshDetailProgressSilently(
+      app: appAfter,
+      expectedScope: expectedScope,
+      expectedCanonicalKey: expectedCanonicalKey,
+    );
+  }
+
+  Future<void> _refreshDetailProgressSilently({
+    required AveraAppState app,
+    required String expectedScope,
+    required String expectedCanonicalKey,
+  }) async {
+    final capturedLoadSeq = _loadSeq;
+    final refreshSeq = ++_progressRefreshSeq;
+    try {
+      final fresh = await app.api.getItemDetail(expectedCanonicalKey);
+      if (!mounted) return;
+      final currentApp = AveraAppScope.of(context);
+      if (capturedLoadSeq != _loadSeq ||
+          refreshSeq != _progressRefreshSeq ||
+          !currentApp.isLoggedIn ||
+          _scopeKey(currentApp) != expectedScope ||
+          widget.canonicalKey != expectedCanonicalKey) {
+        return;
+      }
+      setState(() {
+        _detail = fresh;
+        if (_defaultFileKey.isNotEmpty &&
+            fresh.sourceByKey(_defaultFileKey) == null) {
+          _defaultFileKey = '';
+        }
+      });
+      _syncDetailFocus(currentApp);
+    } catch (_) {
+      // Silent refresh: keep current detail visible without spinner or error.
+    }
   }
 
   void _showVersionSheet({String? notice}) {

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:ui';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -11,6 +12,7 @@ import '../core/experience_focus.dart';
 import '../core/formatters.dart';
 import '../core/models.dart';
 import '../core/playback_bridge.dart';
+import '../core/playback_progress.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/glass_kit.dart';
@@ -41,6 +43,7 @@ class AveraPlayerPage extends StatefulWidget {
     this.itemId,
     this.reusedPlayer,
     this.reusedController,
+    this.exitSync,
   });
 
   final String canonicalKey;
@@ -54,6 +57,7 @@ class AveraPlayerPage extends StatefulWidget {
   final int? itemId;
   final Player? reusedPlayer;
   final VideoController? reusedController;
+  final PlaybackExitSync? exitSync;
 
   @override
   State<AveraPlayerPage> createState() => _AveraPlayerPageState();
@@ -63,14 +67,25 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     with WidgetsBindingObserver {
   late final Player _player;
   late final VideoController _videoController;
+  late final PlaybackExitSync _exitSync;
   bool _handedOffToFloat = false;
   AveraAppState? _boundApp;
   AveraApiClient? _boundApi;
   String _boundSessionKey = '';
   String _boundDisplayName = '';
-  bool _hasPlaybackStarted = false;
-  Future<void>? _inFlightSave;
+  late PlaybackProgressStateMachine _progressMachine;
+  int _opGeneration = 0;
+  bool _exiting = false;
+  bool _disposed = false;
+  bool _exitFinalized = false;
+  bool _voProbeInFlight = false;
+  bool _screenLockedOff = false;
+  bool _backgroundSafePaused = false;
+  Future<bool>? _inFlightSave;
   String _inFlightSaveKey = '';
+  String _lastSavedKey = '';
+  bool _anyProgressSaved = false;
+  bool _didMutateServer = false;
   final Object _focusToken = Object();
   bool _focusRegistered = false;
 
@@ -91,6 +106,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   Timer? _hideControlsTimer;
   Timer? _saveProgressTimer;
   Timer? _screenWatchTimer;
+  Timer? _voProbeTimer;
 
   // Plot-only skip mode + 1.5s undo rewind capsule
   bool _plotOnly = false;
@@ -103,11 +119,52 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   final List<StreamSubscription<dynamic>> _subs = [];
   StreamSubscription<void>? _screenOffSub;
 
+  bool get _requireVideoOutputReady =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  int _nowMs() => DateTime.now().millisecondsSinceEpoch;
+
+  PlaybackProgressStateMachine _createProgressMachine({
+    required double startPositionSec,
+  }) =>
+      PlaybackProgressStateMachine(
+        requireVideoOutputReady: _requireVideoOutputReady,
+        startPositionSec: startPositionSec,
+      );
+
+  bool _isBoundSessionValid() {
+    final app = _boundApp;
+    final api = _boundApi;
+    if (app == null || api == null) return true;
+    if (!app.isLoggedIn) return false;
+    if (!identical(app.api, api)) return false;
+    if (api.sessionKey != _boundSessionKey) return false;
+    if (_boundDisplayName.isNotEmpty &&
+        app.displayName.isNotEmpty &&
+        app.displayName != _boundDisplayName) {
+      return false;
+    }
+    return true;
+  }
+
+  bool _isOpActive(int gen) =>
+      mounted &&
+      !_disposed &&
+      !_exiting &&
+      !_handedOffToFloat &&
+      gen == _opGeneration &&
+      _isBoundSessionValid();
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _enterLandscapeFullscreen();
+    _exitSync = widget.exitSync ?? PlaybackExitSync();
+    _progressMachine = _createProgressMachine(
+      startPositionSec:
+          widget.reusedPlayer != null ? 0.0 : widget.startPositionSec,
+    );
 
     if (widget.reusedPlayer != null && widget.reusedController != null) {
       _player = widget.reusedPlayer!;
@@ -115,8 +172,21 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
       _position = _player.state.position;
       _duration = _player.state.duration;
       _playing = _player.state.playing;
-      if (_position > Duration.zero || _duration > Duration.zero || _playing) {
-        _hasPlaybackStarted = true;
+      final nowMs = _nowMs();
+      if (_duration > Duration.zero) {
+        _progressMachine.onDuration(
+          _duration.inMilliseconds / 1000.0,
+          nowMs: nowMs,
+        );
+      }
+      if (_position > Duration.zero) {
+        _progressMachine.onPosition(
+          _position.inMilliseconds / 1000.0,
+          nowMs: nowMs,
+        );
+      }
+      if (_playing) {
+        _progressMachine.onPlaying(true, nowMs: nowMs);
       }
     } else {
       _player = Player(
@@ -128,33 +198,81 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     }
 
     _subs.add(_player.stream.position.listen((d) {
-      if (d > Duration.zero) _hasPlaybackStarted = true;
-      if (!mounted) return;
+      if (_disposed || _exiting || _handedOffToFloat) return;
+      final gen = _opGeneration;
+      final update = _progressMachine.onPosition(
+        d.inMilliseconds / 1000.0,
+        nowMs: _nowMs(),
+      );
+      _handleProgressUpdate(update, gen);
+      if (_requireVideoOutputReady &&
+          !_progressMachine.isPlaybackReady &&
+          !_progressMachine.isFailed) {
+        unawaited(_probeAndroidVideoOutput(gen));
+      }
+      if (!mounted || _progressMachine.isFailed) return;
       setState(() => _position = d);
-      _checkPlotOnlySkip(d.inMilliseconds);
+      if (_progressMachine.phase == PlaybackLifecyclePhase.ready) {
+        _checkPlotOnlySkip(d.inMilliseconds);
+      }
     }));
     _subs.add(_player.stream.duration.listen((d) {
-      if (d > Duration.zero) _hasPlaybackStarted = true;
-      if (mounted) setState(() => _duration = d);
+      if (_disposed || _exiting || _handedOffToFloat) return;
+      final gen = _opGeneration;
+      final update = _progressMachine.onDuration(
+        d.inMilliseconds / 1000.0,
+        nowMs: _nowMs(),
+      );
+      _handleProgressUpdate(update, gen);
+      if (_requireVideoOutputReady &&
+          d > Duration.zero &&
+          !_progressMachine.isPlaybackReady &&
+          !_progressMachine.isFailed) {
+        unawaited(_probeAndroidVideoOutput(gen));
+      }
+      if (mounted && !_progressMachine.isFailed) {
+        setState(() => _duration = d);
+      }
     }));
     _subs.add(_player.stream.playing.listen((p) {
-      if (p) _hasPlaybackStarted = true;
-      if (!mounted) return;
+      if (_disposed || _exiting || _handedOffToFloat) return;
+      final gen = _opGeneration;
+      if (_progressMachine.isFailed || _progressMachine.isClosed || !_isBoundSessionValid()) {
+        if (p) {
+          unawaited(_player.stop().catchError((_) {}));
+        }
+        return;
+      }
+      final update = _progressMachine.onPlaying(p, nowMs: _nowMs());
+      _handleProgressUpdate(update, gen);
+      if (_requireVideoOutputReady &&
+          p &&
+          !_progressMachine.isPlaybackReady &&
+          !_progressMachine.isFailed) {
+        unawaited(_probeAndroidVideoOutput(gen));
+      }
+      if (!mounted || _progressMachine.isFailed) return;
       setState(() => _playing = p);
       WakelockPlus.toggle(enable: p);
       _syncPlaybackFocus();
     }));
     _subs.add(_player.stream.completed.listen((done) {
-      if (done) {
-        _hasPlaybackStarted = true;
-        unawaited(_saveProgress(true, completedOverride: true));
-      }
+      if (!done || _disposed || _exiting || _handedOffToFloat) return;
+      unawaited(_handlePlaybackCompleted(_opGeneration));
     }));
     _subs.add(_player.stream.buffering.listen((b) {
-      if (mounted) setState(() => _buffering = b);
+      if (_disposed || _exiting || _handedOffToFloat) return;
+      final gen = _opGeneration;
+      final update = _progressMachine.onBuffering(b, nowMs: _nowMs());
+      _handleProgressUpdate(update, gen);
+      if (mounted && !_progressMachine.isFailed) {
+        setState(() => _buffering = b);
+      }
     }));
     _subs.add(_player.stream.error.listen((err) {
-      if (mounted && err.isNotEmpty) setState(() => _errorText = err);
+      if (err.isEmpty || _disposed || _exiting || _handedOffToFloat) return;
+      final update = _progressMachine.onStreamError(err);
+      _handleProgressUpdate(update, _opGeneration);
     }));
 
     _screenOffSub = PlaybackPlatformBridge.instance.onScreenOff.listen((_) {
@@ -179,14 +297,72 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     _boundDisplayName = app.displayName;
   }
 
+  void _onSessionInvalidated() {
+    _opGeneration++;
+    _stopAndroidVoProbeLoop();
+    _saveProgressTimer?.cancel();
+    _screenWatchTimer?.cancel();
+    _progressMachine.close();
+    if (_focusRegistered) {
+      ExperienceFocusCoordinator.instance.clearPlayerFocus(_focusToken);
+      _focusRegistered = false;
+    }
+    if (!_handedOffToFloat) {
+      unawaited(_player.stop().catchError((_) {}));
+      _errorText = '登录已变更，请返回后重新打开影片。';
+    }
+    WakelockPlus.disable();
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final app = AveraAppScope.of(context);
     if (_boundApp == null) {
       _bindSession(app);
+    } else if (!_isBoundSessionValid()) {
+      _onSessionInvalidated();
     }
     _syncPlaybackFocus();
+  }
+
+  @override
+  void didUpdateWidget(covariant AveraPlayerPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final changedMedia = widget.streamUrl != oldWidget.streamUrl ||
+        widget.fileKey != oldWidget.fileKey ||
+        widget.canonicalKey != oldWidget.canonicalKey;
+    if (changedMedia && widget.reusedPlayer == null) {
+      final previous = _progressMachine.buildSaveSnapshot(force: true);
+      if (previous != null) {
+        unawaited(_submitProgressSnapshot(previous, force: true, owner: oldWidget));
+      }
+      _opGeneration++;
+      _stopAndroidVoProbeLoop();
+      _voProbeInFlight = false;
+      _progressMachine.close();
+      _progressMachine = _createProgressMachine(
+        startPositionSec: widget.startPositionSec,
+      );
+      _lastSavedKey = '';
+      if (mounted) {
+        setState(() {
+          _position = Duration.zero;
+          _duration = Duration.zero;
+          _playing = false;
+          _buffering = false;
+          _errorText = '';
+          _scrubSec = null;
+          _undoTargetMs = null;
+          _hudText = '';
+        });
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_disposed && !_exiting) {
+          _bootPlayback();
+        }
+      });
+    }
   }
 
   void _syncPlaybackFocus() {
@@ -200,7 +376,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     final validSession = app.isLoggedIn &&
         identical(app.api, api) &&
         api.sessionKey == _boundSessionKey;
-    if (validSession && _playing) {
+    if (validSession && _playing && !_progressMachine.isFailed && !_exiting) {
       final id =
           (widget.itemId != null && widget.itemId! > 0) ? widget.itemId : null;
       ExperienceFocusCoordinator.instance.setPlayerFocus(
@@ -232,43 +408,281 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   }
 
   Future<void> _bootPlayback() async {
+    if (!mounted || _disposed || _exiting || _handedOffToFloat) return;
     final app = AveraAppScope.of(context);
     _bindSession(app);
+    final gen = ++_opGeneration;
+    if (!_isOpActive(gen)) return;
+
     // Stop any previous float player before opening new media
     if (widget.reusedPlayer == null && app.floatPlayer.isActive) {
       app.floatPlayer.closeAndDispose();
     }
     await FrozenMpvConfig.applyTo(_player);
+    if (!_isOpActive(gen)) return;
     await _applySubStyle(app.subStyle);
+    if (!_isOpActive(gen)) return;
 
     // Pre-arm system PiP ONLY if user explicitly enabled it in settings (default OFF)
     if (app.playerPipAuto) {
       await PlaybackPlatformBridge.instance.setAutoPip(true);
+      if (!_isOpActive(gen)) return;
     }
 
     if (widget.reusedPlayer == null) {
-      await app.api.preferLanForPlay();
+      try {
+        await app.api.preferLanForPlay();
+      } catch (_) {}
+      if (!_isOpActive(gen)) return;
       final url = app.api.resolveUrl(widget.streamUrl);
+      if (url.trim().isEmpty) {
+        _handleProgressUpdate(_progressMachine.onError('file not found'), gen);
+        return;
+      }
       final headers = <String, String>{
         if (app.api.token.isNotEmpty) 'Authorization': 'Bearer ${app.api.token}',
       };
-      final start = widget.startPositionSec > 3
-          ? Duration(milliseconds: (widget.startPositionSec * 1000).round())
-          : Duration.zero;
-      await _player.open(
-        Media(url, httpHeaders: headers, start: start),
-        play: true,
-      );
+      final start = _progressMachine.initialMediaStart;
+      final shouldPlay = !_screenLockedOff && !_backgroundSafePaused;
+      try {
+        await _player.open(
+          Media(url, httpHeaders: headers, start: start),
+          play: shouldPlay,
+        );
+      } catch (e) {
+        if (_isOpActive(gen)) {
+          _handleProgressUpdate(_progressMachine.onError('$e'), gen);
+        }
+        return;
+      }
+      if (!_isOpActive(gen)) return;
+      if (_screenLockedOff || _backgroundSafePaused) {
+        unawaited(_player.pause().catchError((_) {}));
+      }
     }
-    _loadServerSubtitles();
+
+    if (_requireVideoOutputReady &&
+        !_progressMachine.isPlaybackReady &&
+        !_progressMachine.isFailed) {
+      _startAndroidVoProbeLoop(gen);
+      unawaited(_probeAndroidVideoOutput(gen));
+    }
+    _loadServerSubtitles(gen);
   }
 
-  Future<void> _loadServerSubtitles() async {
-    final app = AveraAppScope.of(context);
+  void _startAndroidVoProbeLoop(int gen) {
+    _stopAndroidVoProbeLoop();
+    _voProbeTimer = Timer.periodic(
+      const Duration(milliseconds: 250),
+      (_) {
+        if (!_isOpActive(gen) ||
+            _progressMachine.isPlaybackReady ||
+            _progressMachine.isFailed) {
+          _stopAndroidVoProbeLoop();
+          return;
+        }
+        unawaited(_probeAndroidVideoOutput(gen));
+      },
+    );
+  }
+
+  void _stopAndroidVoProbeLoop() {
+    _voProbeTimer?.cancel();
+    _voProbeTimer = null;
+  }
+
+  Future<VideoOutputProbe> _readVideoOutputProbe() async {
+    final platform = _player.platform;
+    if (platform is NativePlayer) {
+      String? driver;
+      String? voRaw;
+      String? widthRaw;
+      try {
+        voRaw = await platform.getProperty('vo-configured');
+      } catch (_) {}
+      try {
+        widthRaw = await platform.getProperty('width');
+      } catch (_) {}
+      try {
+        driver = await platform.getProperty('current-vo');
+      } catch (_) {}
+      var aborted = false;
+      if (_progressMachine.pendingDecoderWarning) {
+        try {
+          aborted = isMpvPropertyYes(await platform.getProperty('idle-active')) &&
+              isMpvPropertyYes(await platform.getProperty('playback-abort'));
+        } catch (_) {}
+      }
+      return VideoOutputProbe(
+        voConfiguredRaw: voRaw, widthRaw: widthRaw,
+        driver: driver, aborted: aborted,
+      );
+    }
+    return const VideoOutputProbe(voConfiguredRaw: null, widthRaw: null, driver: null);
+  }
+
+  Future<void> _probeAndroidVideoOutput(
+    int gen, {
+    bool bypassInFlight = false,
+  }) async {
+    if (!_requireVideoOutputReady) return;
+    if (!_isOpActive(gen) ||
+        _progressMachine.isPlaybackReady ||
+        _progressMachine.isFailed) {
+      _stopAndroidVoProbeLoop();
+      return;
+    }
+    if (_voProbeInFlight && !bypassInFlight) return;
+    if (!bypassInFlight) {
+      _voProbeInFlight = true;
+    }
+    VideoOutputProbe probe;
+    try {
+      probe = await _readVideoOutputProbe();
+    } catch (_) {
+      probe = const VideoOutputProbe(voConfiguredRaw: null, widthRaw: null, driver: null);
+    } finally {
+      if (!bypassInFlight) {
+        _voProbeInFlight = false;
+      }
+    }
+    if (!_isOpActive(gen)) return;
+
+    final nowMs = _nowMs();
+    final stateDur = _player.state.duration;
+    if (_duration == Duration.zero && stateDur > Duration.zero) {
+      _duration = stateDur;
+      _handleProgressUpdate(
+        _progressMachine.onDuration(
+          stateDur.inMilliseconds / 1000.0,
+          nowMs: nowMs,
+        ),
+        gen,
+      );
+      if (!_isOpActive(gen) || _progressMachine.isFailed) return;
+    }
+    final statePos = _player.state.position;
+    if (_position == Duration.zero && statePos > Duration.zero) {
+      _position = statePos;
+      _handleProgressUpdate(
+        _progressMachine.onPosition(
+          statePos.inMilliseconds / 1000.0,
+          nowMs: nowMs,
+        ),
+        gen,
+      );
+      if (!_isOpActive(gen) || _progressMachine.isFailed) return;
+    }
+
+    final update = _progressMachine.onVideoOutputProbe(probe, nowMs: nowMs);
+    _handleProgressUpdate(update, gen);
+    if (_progressMachine.isPlaybackReady || _progressMachine.isFailed) {
+      _stopAndroidVoProbeLoop();
+      if (mounted && !_progressMachine.isFailed) {
+        setState(() {});
+      }
+    }
+  }
+
+  Future<void> _handlePlaybackCompleted(int gen) async {
+    if (!_isOpActive(gen)) return;
+    if (_requireVideoOutputReady && !_progressMachine.isPlaybackReady) {
+      await _probeAndroidVideoOutput(gen, bypassInFlight: true);
+      if (!_isOpActive(gen)) return;
+    }
+    final update = _progressMachine.onCompleted(nowMs: _nowMs());
+    _handleProgressUpdate(update, gen);
+  }
+
+  Future<void> _executeCompensatorySeek(double targetSec, int gen) async {
+    if (!_isOpActive(gen)) return;
+    if (_screenLockedOff || _backgroundSafePaused) {
+      _progressMachine.cancelCompensatorySeekByLifecycle();
+      return;
+    }
+    try {
+      await _player.seek(Duration(milliseconds: (targetSec * 1000).round()));
+    } catch (_) {}
+  }
+
+  void _handleProgressUpdate(PlaybackStateUpdate update, int gen) {
+    if (!_isOpActive(gen)) return;
+    if (update.shouldStopPlayback) {
+      _stopAndroidVoProbeLoop();
+      _hideControlsTimer?.cancel();
+      _saveProgressTimer?.cancel();
+      _undoCapsuleTimer?.cancel();
+      if (_focusRegistered) {
+        ExperienceFocusCoordinator.instance.clearPlayerFocus(_focusToken);
+        _focusRegistered = false;
+      }
+      WakelockPlus.disable();
+      unawaited(_player.stop().catchError((_) {}));
+      if (mounted) {
+        setState(() {
+          _playing = false;
+          _buffering = false;
+          _showControls = false;
+          _scrubSec = null;
+          _undoTargetMs = null;
+          _hudText = '';
+          if (update.failureMessage != null &&
+              update.failureMessage!.isNotEmpty) {
+            _errorText = update.failureMessage!;
+          }
+        });
+      }
+      return;
+    }
+    if (update.failureMessage != null &&
+        update.failureMessage!.isNotEmpty &&
+        mounted) {
+      setState(() => _errorText = update.failureMessage!);
+    }
+    if (update.seekTargetSec != null) {
+      if (mounted) {
+        setState(() {});
+      }
+      unawaited(_executeCompensatorySeek(update.seekTargetSec!, gen));
+    }
+    if (update.shouldTriggerCompletedSave) {
+      unawaited(_saveProgress(true, completedOverride: true));
+    }
+  }
+
+  void _onUserScrubStart() {
+    if (_exiting || _disposed || _handedOffToFloat || _progressMachine.isFailed) {
+      return;
+    }
+    _progressMachine.onUserSeekIntent();
+  }
+
+  void _seekByUser(Duration target) {
+    if (_exiting || _disposed || _handedOffToFloat || _progressMachine.isFailed) {
+      return;
+    }
+    final clampedMs = _duration.inMilliseconds > 0
+        ? target.inMilliseconds.clamp(0, _duration.inMilliseconds)
+        : (target.inMilliseconds < 0 ? 0 : target.inMilliseconds);
+    final clamped = Duration(milliseconds: clampedMs);
+    _progressMachine.onUserSeekIntent(targetSec: clampedMs / 1000.0);
+    if (mounted) {
+      setState(() => _position = clamped);
+    }
+    _player.seek(clamped);
+  }
+
+  Duration get _effectivePosition => Duration(
+        milliseconds: (_progressMachine.displayPositionSec * 1000).round(),
+      );
+
+  Future<void> _loadServerSubtitles(int gen) async {
+    final app = _boundApp;
+    if (app == null || !_isOpActive(gen)) return;
     try {
       final res = await app.api.getSubtitlesForItem(widget.canonicalKey);
       final list = (res['items'] as List?) ?? const [];
-      if (mounted) {
+      if (_isOpActive(gen)) {
         setState(() {
           _serverSubs = list.whereType<Map<String, dynamic>>().toList();
         });
@@ -342,6 +756,9 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   }
 
   void _stopImmediatelyForScreenLock() {
+    if (_disposed || _exiting || _handedOffToFloat) return;
+    _screenLockedOff = true;
+    _progressMachine.cancelCompensatorySeekByLifecycle();
     unawaited(_saveProgress(true));
     if (_playing) {
       _player.pause();
@@ -356,7 +773,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (!mounted) return;
+    if (!mounted || _disposed || _exiting || _handedOffToFloat) return;
     final app = _boundApp ?? AveraAppScope.of(context);
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
@@ -364,21 +781,32 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
       unawaited(_saveProgress(true));
     }
     if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      final gen = _opGeneration;
       // Check screen-lock immediately & poll every 600ms while backgrounded
       PlaybackPlatformBridge.instance.isScreenOff().then((off) {
+        if (!_isOpActive(gen)) return;
         if (off) {
           _stopImmediatelyForScreenLock();
           return;
         }
         // Mutual exclusion & default-off policy:
         // If neither PiP nor bgPlay is enabled, pause immediately on background!
-        if (!app.playerPipAuto && !app.playerBgPlay && _playing) {
-          _player.pause();
+        if (!app.playerPipAuto && !app.playerBgPlay) {
+          _backgroundSafePaused = true;
+          _progressMachine.cancelCompensatorySeekByLifecycle();
+          if (_playing) {
+            _player.pause();
+          }
         } else if (_playing) {
           _screenWatchTimer?.cancel();
           _screenWatchTimer = Timer.periodic(
             const Duration(milliseconds: 600),
             (_) async {
+              if (!_isOpActive(gen)) {
+                _screenWatchTimer?.cancel();
+                _screenWatchTimer = null;
+                return;
+              }
               if (await PlaybackPlatformBridge.instance.isScreenOff()) {
                 _stopImmediatelyForScreenLock();
               }
@@ -387,6 +815,8 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
         }
       });
     } else if (state == AppLifecycleState.resumed) {
+      _screenLockedOff = false;
+      _backgroundSafePaused = false;
       _screenWatchTimer?.cancel();
       _screenWatchTimer = null;
     }
@@ -407,46 +837,136 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     ]);
   }
 
-  Future<void> _saveProgress(bool force, {bool completedOverride = false}) async {
-    if (!force && !mounted) return;
-    if (!_canWriteHistory()) return;
-    if (!_hasPlaybackStarted) return;
-    final rawPosMs = _position.inMilliseconds;
-    final rawDurMs = _duration.inMilliseconds;
-    final durSec = rawDurMs / 1000.0;
-    final posSec =
-        completedOverride && rawDurMs > 0 ? durSec : (rawPosMs / 1000.0);
-    if (!posSec.isFinite || !durSec.isFinite || posSec <= 0 || durSec <= 0) {
-      return;
+  String _snapshotKey(AveraPlayerPage media, PlaybackProgressSnapshot snapshot) =>
+      '${media.canonicalKey}|${media.fileKey}|${snapshot.dedupeKey}';
+
+  Future<bool> _submitProgressSnapshot(
+    PlaybackProgressSnapshot snapshot, {
+    required bool force,
+    AveraPlayerPage? owner,
+  }) async {
+    if (!_canWriteHistory()) return false;
+    final media = owner ?? widget;
+    final saveKey = _snapshotKey(media, snapshot);
+    if (_inFlightSave != null && _inFlightSaveKey == saveKey) {
+      return await _inFlightSave!;
     }
-    if (!force && posSec < 3) return;
-    final finished =
-        completedOverride || (durSec > 30 && (posSec / durSec) >= 0.95);
-    final saveKey = '${posSec.round()}|${durSec.round()}|$finished';
-    if (_inFlightSave != null && _inFlightSaveKey == saveKey) return;
+    if (!force && _lastSavedKey == saveKey) {
+      return true;
+    }
     final api = _boundApi;
-    if (api == null) return;
+    if (api == null) return false;
     _inFlightSaveKey = saveKey;
     final future = () async {
       try {
         await api.upsertHistory(
-          canonicalKey: widget.canonicalKey,
-          position: posSec,
-          duration: durSec,
-          finished: finished,
-          fileKey: widget.fileKey,
+          canonicalKey: media.canonicalKey,
+          position: snapshot.positionSec,
+          duration: snapshot.durationSec,
+          finished: snapshot.finished,
+          fileKey: media.fileKey,
         );
-      } catch (_) {}
+        if (!identical(media, widget) || !_isBoundSessionValid()) return true;
+        _lastSavedKey = saveKey;
+        _anyProgressSaved = true;
+        _didMutateServer = true;
+        return true;
+      } catch (_) {
+        return false;
+      }
     }();
     _inFlightSave = future;
     try {
-      await future;
+      return await future;
     } finally {
       if (identical(_inFlightSave, future)) {
         _inFlightSave = null;
         _inFlightSaveKey = '';
       }
     }
+  }
+
+  Future<bool> _saveProgress(bool force, {bool completedOverride = false}) async {
+    if (!force && !mounted) return false;
+    if (!_canWriteHistory()) return false;
+    final snapshot = _progressMachine.buildSaveSnapshot(
+      force: force,
+      completedOverride: completedOverride,
+    );
+    if (snapshot == null) return false;
+    return _submitProgressSnapshot(snapshot, force: force);
+  }
+
+  void _finalizeOnExit() {
+    if (_exitFinalized) return;
+    _exitFinalized = true;
+    _exiting = true;
+    _opGeneration++;
+    _stopAndroidVoProbeLoop();
+    _hideControlsTimer?.cancel();
+    _saveProgressTimer?.cancel();
+    _screenWatchTimer?.cancel();
+    _undoCapsuleTimer?.cancel();
+    if (_focusRegistered) {
+      ExperienceFocusCoordinator.instance.clearPlayerFocus(_focusToken);
+      _focusRegistered = false;
+    }
+
+    if (_handedOffToFloat) {
+      _progressMachine.close();
+      _exitSync.complete(
+        PlaybackExitOutcome(
+          reason: PlaybackExitReason.handedOffToFloat,
+          anyProgressSaved: _anyProgressSaved,
+          didMutateServer: _didMutateServer,
+        ),
+      );
+      return;
+    }
+
+    final snapshot = _progressMachine.buildSaveSnapshot(force: true);
+    _progressMachine.close();
+    unawaited(_player.pause().catchError((_) {}));
+
+    if (snapshot != null && _canWriteHistory()) {
+      final key = _snapshotKey(widget, snapshot);
+      if (_inFlightSave != null && _inFlightSaveKey == key) {
+        _exitSync.attachFinalSave(
+          saveFuture: _inFlightSave!,
+          anyProgressSavedBeforeExit: _anyProgressSaved,
+          didMutateServerBeforeExit: _didMutateServer,
+          finalSnapshot: snapshot,
+        );
+        return;
+      }
+      if (_inFlightSave == null && _lastSavedKey == key) {
+        _exitSync.complete(
+          PlaybackExitOutcome(
+            reason: PlaybackExitReason.noFinalSaveNeeded,
+            anyProgressSaved: _anyProgressSaved,
+            didMutateServer: _didMutateServer,
+            finalSnapshot: snapshot,
+          ),
+        );
+        return;
+      }
+      final saveFuture = _submitProgressSnapshot(snapshot, force: true);
+      _exitSync.attachFinalSave(
+        saveFuture: saveFuture,
+        anyProgressSavedBeforeExit: _anyProgressSaved,
+        didMutateServerBeforeExit: _didMutateServer,
+        finalSnapshot: snapshot,
+      );
+      return;
+    }
+
+    _exitSync.complete(
+      PlaybackExitOutcome(
+        reason: PlaybackExitReason.noFinalSaveNeeded,
+        anyProgressSaved: _anyProgressSaved,
+        didMutateServer: _didMutateServer,
+      ),
+    );
   }
 
   void _armHideControls() {
@@ -459,17 +979,40 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   }
 
   void _toggleControls() {
+    if (_errorText.isNotEmpty) return;
     setState(() => _showControls = !_showControls);
     if (_showControls) _armHideControls();
   }
 
   void _handoffToInAppFloat() {
+    if (_exitFinalized) return;
     final app = AveraAppScope.of(context);
+    if (!_progressMachine.isPlaybackReady || !_progressMachine.isStartTargetSettled || !_isBoundSessionValid()) {
+      _flashHud('画面就绪后可切换到小窗');
+      return;
+    }
+    unawaited(_saveProgress(true));
     _handedOffToFloat = true;
+    _exiting = true;
+    _exitFinalized = true;
+    _opGeneration++;
+    _stopAndroidVoProbeLoop();
+    _hideControlsTimer?.cancel();
+    _saveProgressTimer?.cancel();
+    _screenWatchTimer?.cancel();
+    _undoCapsuleTimer?.cancel();
+    _progressMachine.close();
     if (_focusRegistered) {
       ExperienceFocusCoordinator.instance.clearPlayerFocus(_focusToken);
       _focusRegistered = false;
     }
+    _exitSync.complete(
+      PlaybackExitOutcome(
+        reason: PlaybackExitReason.handedOffToFloat,
+        anyProgressSaved: _anyProgressSaved,
+        didMutateServer: _didMutateServer,
+      ),
+    );
     app.floatPlayer.attach(
       player: _player,
       videoController: _videoController,
@@ -477,6 +1020,8 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
       number: widget.number,
       title: widget.title,
       streamUrl: widget.streamUrl,
+      fileKey: widget.fileKey,
+      itemId: widget.itemId,
     );
     _restorePortrait();
     Navigator.of(context).pop();
@@ -487,6 +1032,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     final ms = _position.inMilliseconds;
     try {
       await app.api.snapHighlight(widget.canonicalKey, ms, fileKey: widget.fileKey);
+      _didMutateServer = true;
       _flashHud('已截取 ${clock(ms / 1000)} 高光帧');
     } catch (_) {
       _flashHud('截帧失败（可能为离线资源）');
@@ -494,6 +1040,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   }
 
   void _flashHud(String text) {
+    if (!mounted) return;
     setState(() => _hudText = text);
     Timer(const Duration(milliseconds: 1600), () {
       if (mounted && _hudText == text) setState(() => _hudText = '');
@@ -502,15 +1049,14 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
 
   @override
   void dispose() {
-    if (_focusRegistered) {
-      ExperienceFocusCoordinator.instance.clearPlayerFocus(_focusToken);
-      _focusRegistered = false;
-    }
+    _disposed = true;
+    _finalizeOnExit();
     WidgetsBinding.instance.removeObserver(this);
     _hideControlsTimer?.cancel();
     _saveProgressTimer?.cancel();
     _screenWatchTimer?.cancel();
     _undoCapsuleTimer?.cancel();
+    _stopAndroidVoProbeLoop();
     _screenOffSub?.cancel();
     for (final s in _subs) {
       s.cancel();
@@ -518,7 +1064,6 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     WakelockPlus.disable();
     PlaybackPlatformBridge.instance.setAutoPip(false);
     if (!_handedOffToFloat) {
-      unawaited(_saveProgress(true));
       _player.stop();
       _player.dispose();
     }
@@ -531,175 +1076,226 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
     final totalSec = _duration.inMilliseconds / 1000.0;
-    final curSec = _scrubSec ?? (_position.inMilliseconds / 1000.0);
+    final curSec = _scrubSec ?? _progressMachine.displayPositionSec;
+    final hasError = _errorText.isNotEmpty;
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          // 1. Native libmpv GPU Texture surface
-          Center(
-            child: Video(
-              controller: _videoController,
-              controls: NoVideoControls,
-              fit: _videoFit,
-            ),
-          ),
-
-          // 2. Gesture detector (tap chrome, double-tap play/pause, horizontal seek)
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onTap: _toggleControls,
-              onDoubleTap: _locked ? null : () => _player.playOrPause(),
-              onHorizontalDragStart: _locked
-                  ? null
-                  : (_) {
-                      setState(() => _scrubSec = _position.inMilliseconds / 1000.0);
-                    },
-              onHorizontalDragUpdate: _locked
-                  ? null
-                  : (d) {
-                      if (totalSec <= 0) return;
-                      final deltaSec = d.delta.dx * 0.45;
-                      final next = ((_scrubSec ?? curSec) + deltaSec).clamp(0.0, totalSec);
-                      setState(() {
-                        _scrubSec = next;
-                        _hudText = '${clock(next)} / ${clock(totalSec)}';
-                      });
-                    },
-              onHorizontalDragEnd: _locked
-                  ? null
-                  : (_) {
-                      final target = _scrubSec;
-                      setState(() {
-                        _scrubSec = null;
-                        _hudText = '';
-                      });
-                      if (target != null) {
-                        _player.seek(Duration(milliseconds: (target * 1000).round()));
-                      }
-                    },
-            ),
-          ),
-
-          // 3. Buffering indicator
-          if (_buffering)
+    return PopScope(
+      canPop: true,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) {
+          _finalizeOnExit();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            // 1. Native libmpv GPU Texture surface
             Center(
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                decoration: BoxDecoration(
-                  color: const Color(0xB30B0B0F),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: AveraTokens.strokeHi, width: 0.75),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2, color: pal.accent),
-                    ),
-                    const SizedBox(width: 10),
-                    const Text(
-                      '缓冲中…',
-                      style: TextStyle(fontSize: 12.5, color: AveraTokens.textPrimary),
-                    ),
-                  ],
-                ),
+              child: Video(
+                controller: _videoController,
+                controls: NoVideoControls,
+                fit: _videoFit,
               ),
             ),
 
-          // 4. Error banner
-          if (_errorText.isNotEmpty)
-            Center(
-              child: Container(
-                margin: const EdgeInsets.all(24),
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: const Color(0xE6161215),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: AveraTokens.danger),
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Text(
-                      '播放遇到问题',
-                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AveraTokens.textPrimary),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      _errorText,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(fontSize: 12, color: AveraTokens.textDim),
-                    ),
-                    const SizedBox(height: 12),
-                    GlassPrimaryButton(
-                      label: '返回',
-                      height: 36,
-                      onTap: () => Navigator.of(context).pop(),
-                    ),
-                  ],
+            // 2. Gesture detector (tap chrome, double-tap play/pause, horizontal seek)
+            if (!hasError)
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onTap: _toggleControls,
+                  onDoubleTap: _locked ? null : () => _player.playOrPause(),
+                  onHorizontalDragStart: _locked
+                      ? null
+                      : (_) {
+                          _onUserScrubStart();
+                          setState(() => _scrubSec = curSec);
+                        },
+                  onHorizontalDragUpdate: _locked
+                      ? null
+                      : (d) {
+                          if (totalSec <= 0) return;
+                          final deltaSec = d.delta.dx * 0.45;
+                          final next =
+                              ((_scrubSec ?? curSec) + deltaSec).clamp(0.0, totalSec);
+                          setState(() {
+                            _scrubSec = next;
+                            _hudText = '${clock(next)} / ${clock(totalSec)}';
+                          });
+                        },
+                  onHorizontalDragCancel: _locked
+                      ? null
+                      : () {
+                          setState(() {
+                            _scrubSec = null;
+                            _hudText = '';
+                          });
+                        },
+                  onHorizontalDragEnd: _locked
+                      ? null
+                      : (_) {
+                          final target = _scrubSec;
+                          setState(() {
+                            _scrubSec = null;
+                            _hudText = '';
+                          });
+                          if (target != null) {
+                            _seekByUser(
+                              Duration(milliseconds: (target * 1000).round()),
+                            );
+                          }
+                        },
                 ),
               ),
-            ),
 
-          // 5. Center HUD toast
-          if (_hudText.isNotEmpty)
-            Center(
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                decoration: BoxDecoration(
-                  color: const Color(0xCC0B0B0F),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: AveraTokens.strokeHi),
-                ),
-                child: Text(
-                  _hudText,
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: AveraTokens.textPrimary,
+            // 3. Buffering indicator
+            if (_buffering && !hasError)
+              Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xB30B0B0F),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: AveraTokens.strokeHi, width: 0.75),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: pal.accent),
+                      ),
+                      const SizedBox(width: 10),
+                      const Text(
+                        '缓冲中…',
+                        style: TextStyle(fontSize: 12.5, color: AveraTokens.textPrimary),
+                      ),
+                    ],
                   ),
                 ),
               ),
-            ),
 
-          // 6. Plot-only 1.5s rewind undo capsule
-          if (_undoTargetMs != null)
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 92,
-              child: Center(
-                child: GlassCapsule(
-                  label: '已跳至下一剧情段 · 点击回看 1.5s',
-                  icon: Icons.replay_rounded,
-                  active: true,
-                  onTap: () {
-                    final ms = (_undoTargetMs! - 1500).clamp(0, _duration.inMilliseconds);
-                    setState(() {
-                      _plotOnly = false;
-                      _undoTargetMs = null;
-                    });
-                    _player.seek(Duration(milliseconds: ms));
-                    _flashHud('已回退并暂停只看剧情');
-                  },
+            // 4. Center HUD toast
+            if (_hudText.isNotEmpty && !hasError)
+              Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: const Color(0xCC0B0B0F),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: AveraTokens.strokeHi),
+                  ),
+                  child: Text(
+                    _hudText,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: AveraTokens.textPrimary,
+                    ),
+                  ),
                 ),
               ),
-            ),
 
-          // 7. Frosted Glass Player Chrome (1:1 PlayerChrome.ets: top pill + center 3 orbs + left lock + bottom bar)
-          if (_showControls) ...[
-            if (!_locked) _buildTopBar(app, pal),
-            if (!_locked) _buildCenterBar(pal),
-            _buildLeftLockButton(),
-            if (!_locked) _buildBottomBar(pal, curSec, totalSec),
+            // 5. Plot-only 1.5s rewind undo capsule
+            if (_undoTargetMs != null && !hasError)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 92,
+                child: Center(
+                  child: GlassCapsule(
+                    label: '已跳至下一剧情段 · 点击回看 1.5s',
+                    icon: Icons.replay_rounded,
+                    active: true,
+                    onTap: () {
+                      final ms = (_undoTargetMs! - 1500).clamp(0, _duration.inMilliseconds);
+                      setState(() {
+                        _plotOnly = false;
+                        _undoTargetMs = null;
+                      });
+                      _seekByUser(Duration(milliseconds: ms));
+                      _flashHud('已回退并暂停只看剧情');
+                    },
+                  ),
+                ),
+              ),
+
+            // 6. Frosted Glass Player Chrome (1:1 PlayerChrome.ets: top pill + center 3 orbs + left lock + bottom bar)
+            if (_showControls && !hasError) ...[
+              if (!_locked) _buildTopBar(app, pal),
+              if (!_locked) _buildCenterBar(pal),
+              _buildLeftLockButton(),
+              if (!_locked) _buildBottomBar(pal, curSec, totalSec),
+            ],
+
+            // 7. Full-cover Error overlay (highest z-order, never covered by controls)
+            if (hasError)
+              Positioned.fill(
+                child: ColoredBox(
+                  color: AveraTokens.bgRoot.withValues(alpha: 0.92),
+                  child: Center(
+                    child: SingleChildScrollView(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 380),
+                      child: Container(
+                        margin: const EdgeInsets.all(24),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 22,
+                          vertical: 20,
+                        ),
+                        decoration: BoxDecoration(
+                          color: pal.bgRaised,
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(
+                            color: AveraTokens.danger.withValues(alpha: 0.65),
+                          ),
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.error_outline_rounded,
+                              size: 32,
+                              color: AveraTokens.danger,
+                            ),
+                            const SizedBox(height: 10),
+                            const Text(
+                              '播放遇到问题',
+                              style: TextStyle(
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.bold,
+                                color: AveraTokens.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              _errorText,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                height: 1.5,
+                                color: AveraTokens.textDim,
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            GlassPrimaryButton(
+                              label: '返回',
+                              height: 38,
+                              onTap: () => Navigator.of(context).pop(),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  ),
+                ),
+              ),
           ],
-        ],
+        ),
       ),
     );
   }
@@ -711,8 +1307,8 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
         mainAxisSize: MainAxisSize.min,
         children: [
           _buildSeekOrb(Icons.replay_10_rounded, '10s', () {
-            final target = (_position - const Duration(seconds: 10));
-            _player.seek(target.isNegative ? Duration.zero : target);
+            final target = _effectivePosition - const Duration(seconds: 10);
+            _seekByUser(target.isNegative ? Duration.zero : target);
           }),
           const SizedBox(width: 34),
           GestureDetector(
@@ -742,8 +1338,8 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
           ),
           const SizedBox(width: 34),
           _buildSeekOrb(Icons.forward_10_rounded, '10s', () {
-            final target = _position + const Duration(seconds: 10);
-            _player.seek(target > _duration ? _duration : target);
+            final target = _effectivePosition + const Duration(seconds: 10);
+            _seekByUser(target > _duration ? _duration : target);
           }),
         ],
       ),
@@ -928,22 +1524,27 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                   builder: (ctx, box) {
                     return GestureDetector(
                       behavior: HitTestBehavior.opaque,
+                      onHorizontalDragStart: (_) => _onUserScrubStart(),
                       onHorizontalDragUpdate: (d) {
                         if (totalSec <= 0) return;
+                        _onUserScrubStart();
                         final f = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0);
                         setState(() => _scrubSec = f * totalSec);
+                      },
+                      onHorizontalDragCancel: () {
+                        setState(() => _scrubSec = null);
                       },
                       onHorizontalDragEnd: (_) {
                         final t = _scrubSec;
                         setState(() => _scrubSec = null);
                         if (t != null) {
-                          _player.seek(Duration(milliseconds: (t * 1000).round()));
+                          _seekByUser(Duration(milliseconds: (t * 1000).round()));
                         }
                       },
                       onTapDown: (d) {
                         if (totalSec <= 0) return;
                         final f = (d.localPosition.dx / box.maxWidth).clamp(0.0, 1.0);
-                        _player.seek(Duration(milliseconds: (f * totalSec * 1000).round()));
+                        _seekByUser(Duration(milliseconds: (f * totalSec * 1000).round()));
                       },
                       child: SizedBox(
                         height: 22,
@@ -1095,7 +1696,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
                         style: const TextStyle(fontSize: 11.5, color: AveraTokens.textFaint),
                       ),
                       onTap: () {
-                        _player.seek(Duration(milliseconds: ch.startMs));
+                        _seekByUser(Duration(milliseconds: ch.startMs));
                         Navigator.of(ctx).pop();
                       },
                     );

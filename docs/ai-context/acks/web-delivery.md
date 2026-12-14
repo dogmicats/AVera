@@ -209,3 +209,5 @@
 - 05 · 私有标签双端　延续我的标签与资料标签分开，不混合过滤或写回，保留待下载原快捷路径。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/pages/DetailPage.ets`、`apps/harmony/entry/src/main/ets/ext/facets/ItemFacetBlocks.ets`、`apps/harmony/entry/src/main/ets/ext/facets/PersonalTags.ets`、`apps/mobile/lib/pages/detail_page.dart`、`apps/mobile/lib/pages/discover_page.dart`、`apps/mobile/lib/pages/library_page.dart`、`apps/mobile/lib/widgets/personal_tags.dart`。
 
 - 05 · 演员翻面素材　旧翻面截图用四对空地址代表剧照，新版会剔除，采用真实解码的几何样本，保留原翻牌断言并增加全失效检查。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/test/live_and_visual_audit_test.dart`。
+
+- 05 · 热门短剧移动端　对照 Web 双来源服务、首页已有发现及原生路由，按剧与分集区分追更与留池，不代人外发。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/pages/ShortDramaPage.ets`、`apps/mobile/lib/pages/short_drama_page.dart`、`apps/harmony/entry/src/main/ets/pages/HomeTab.ets`、`apps/mobile/lib/pages/home_page.dart`、`apps/harmony/entry/src/main/resources/base/profile/main_pages.json`。
