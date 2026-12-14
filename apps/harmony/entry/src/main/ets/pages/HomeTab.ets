@@ -82,26 +82,114 @@ struct DeckReflectCard {
   private decodedA: boolean = false;
   private decodedB: boolean = false;
   private pendingSlot: string = '';
+  private failedRaw: Set<string> = new Set<string>();
 
   private resolveDeckCover(raw: string): string {
     if (raw.length === 0) {
       return '';
     }
-    const u: string = Store.I.img(raw);
-    if (u.indexOf('/img?') >= 0 && u.indexOf('&w=') < 0 && u.indexOf('?w=') < 0) {
-      return `${u}&w=480`;
-    }
-    return u;
+    return Store.I.img(raw);
   }
 
   private pool(): string[] {
-    if (this.covers.length > 0) {
-      return this.covers;
+    const out: string[] = [];
+    for (let i = 0; i < this.covers.length; i++) {
+      const u: string = this.covers[i];
+      if (u.length > 0 && !this.failedRaw.has(u) && out.indexOf(u) < 0) {
+        out.push(u);
+      }
     }
-    if (this.fallbackCover.length > 0) {
-      return [this.fallbackCover];
+    if (this.fallbackCover.length > 0 && !this.failedRaw.has(this.fallbackCover) &&
+      out.indexOf(this.fallbackCover) < 0) {
+      out.push(this.fallbackCover);
     }
-    return [];
+    return out;
+  }
+
+  private onLayerError(slot: string): void {
+    const badRaw: string = slot === 'A' ? this.rawA : this.rawB;
+    if (badRaw.length > 0) {
+      this.failedRaw.add(badRaw);
+    }
+    if (slot === 'A') {
+      this.rawA = '';
+      this.srcA = '';
+      this.decodedA = false;
+      this.alphaA = 0;
+    } else {
+      this.rawB = '';
+      this.srcB = '';
+      this.decodedB = false;
+      this.alphaB = 0;
+    }
+    if (this.pendingSlot === slot) {
+      this.pendingSlot = '';
+    }
+    const list: string[] = this.pool();
+    if (list.length === 0) {
+      this.rawA = '';
+      this.srcA = '';
+      this.decodedA = false;
+      this.alphaA = 0;
+      this.rawB = '';
+      this.srcB = '';
+      this.decodedB = false;
+      this.alphaB = 0;
+      this.topIsB = false;
+      this.pendingSlot = '';
+      return;
+    }
+    const wasTop: boolean = (slot === 'A' && !this.topIsB) || (slot === 'B' && this.topIsB);
+    if (wasTop) {
+      const otherSrc: string = slot === 'A' ? this.srcB : this.srcA;
+      const otherRaw: string = slot === 'A' ? this.rawB : this.rawA;
+      if (otherSrc.length > 0 && otherRaw.length > 0 && !this.failedRaw.has(otherRaw)) {
+        this.topIsB = slot === 'A';
+        if (this.topIsB) {
+          this.alphaB = 1;
+        } else {
+          this.alphaA = 1;
+        }
+        return;
+      }
+      const nextRaw: string = list[0];
+      if (slot === 'A') {
+        this.rawA = nextRaw;
+        this.srcA = this.resolveDeckCover(nextRaw);
+        this.decodedA = false;
+        this.alphaA = 1;
+        this.topIsB = false;
+      } else {
+        this.rawB = nextRaw;
+        this.srcB = this.resolveDeckCover(nextRaw);
+        this.decodedB = false;
+        this.alphaB = 1;
+        this.topIsB = true;
+      }
+      return;
+    }
+    const visibleRaw: string = this.topIsB ? this.rawB : this.rawA;
+    let altRaw: string = '';
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] !== visibleRaw) {
+        altRaw = list[i];
+        break;
+      }
+    }
+    if (altRaw.length > 0) {
+      this.pendingSlot = slot;
+      if (slot === 'A') {
+        this.rawA = altRaw;
+        this.srcA = this.resolveDeckCover(altRaw);
+        this.decodedA = false;
+        this.alphaA = 0;
+      } else {
+        this.rawB = altRaw;
+        this.srcB = this.resolveDeckCover(altRaw);
+        this.decodedB = false;
+        this.alphaB = 0;
+      }
+    }
   }
 
   aboutToAppear(): void {
@@ -224,6 +312,9 @@ struct DeckReflectCard {
                 this.onLayerComplete('A', ev.loadingStatus);
               }
             })
+            .onError(() => {
+              this.onLayerError('A');
+            })
         }
 
         if (this.srcB.length > 0) {
@@ -237,6 +328,9 @@ struct DeckReflectCard {
               if (ev !== undefined && ev !== null) {
                 this.onLayerComplete('B', ev.loadingStatus);
               }
+            })
+            .onError(() => {
+              this.onLayerError('B');
             })
         }
 

@@ -74,3 +74,15 @@ test('unassigned history can only resume on a sole edition; explicit zero beats 
   assert.equal(plan.resolveEditionPosition(reset, 'f22').source, 'version');
   assert.equal(plan.normalizeResumePos(Infinity), 0);
 });
+
+test('actor previews leave views for stills and play each visible work only once', () => {
+  const { spacedStillMotion } = adapter('StillMotion');
+  const picks = (urls, keys = urls) => [...spacedStillMotion(urls, keys)];
+  assert.deepEqual(picks([]), []);
+  assert.deepEqual(picks(['a', 'b', 'c']), ['', 'b', '']);
+  assert.deepEqual(picks(['a', '', '']), ['a', '', '']);
+  assert.deepEqual(picks(['a', 'b', 'c', 'd', 'e']), ['', 'b', '', '', 'e']);
+  assert.deepEqual(picks(['a', 'b', 'c', 'd', 'e'], ['1', '2', '3', '4', '2']), ['', 'b', '', 'd', '']);
+  assert.deepEqual(picks(['a', 'b', 'c', 'd'], ['1', '2', '3', '2']), ['', 'b', '', '']);
+  assert.deepEqual(picks(['a', '', '', 'b']), ['a', '', '', 'b']);
+});

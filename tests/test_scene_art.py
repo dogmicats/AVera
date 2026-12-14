@@ -177,3 +177,61 @@ def test_actor_flip_shares_still_filter_and_keeps_gallery_per_viewer(api, tmp_pa
         assert client.get(urls[0]).json()["pairs"][0]["front_kind"] == "sfw_photo"
     finally:
         bare.close()
+
+
+def test_tag_never_redirects_to_an_unrelated_opening_or_a_poster(api, tmp_path):
+    client, ctx = api
+    iid, _ = seed(ctx, tmp_path)
+    label = "秘密要挟"
+    tag = client.get("/api/v1/ai/plot-tags").json()["items"][0]
+    assert tag["name"] == tag["tag"] == label and tag["count"] == tag["film_count"] == 1
+    chapters = [
+        {"idx": 1, "title": "无关的片头", "start_ms": 2000},
+        {"idx": 2, "tags": [label], "start_ms": 15000, "detail": "另一幕", "quote_text": "周日"},
+        {"idx": 3, "tags": [label], "start_ms": 5000, "title": label, "quote_text": "星期四"},
+        {"idx": 4, "tags": [label], "start_ms": 5000},
+        {"idx": 5, "tags": [label], "start_ms": "unknown"},
+    ]
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE media_chapters SET chapters_json=?", (json.dumps(chapters),))
+        conn.executemany("INSERT INTO media_plot_tags(canonical_key,tag_name,created_at) VALUES(?,?,'2026-01-01')",
+                         [("SAMPLE-200", f"000-{i:04}") for i in range(508)])
+    url = f"/api/user/plot-tags/{client.get('/api/user/plot-tags').json()['items'][0]['id']}/media"
+    data = client.get(url).json()
+    assert data["tag"]["name"] == label
+    assert data["items"][0]["poster"]
+    assert [s["start_ms"] for s in data["scenes"]] == [5000, 15000]
+    for scene in data["scenes"]:
+        assert scene["metadata_id"] == iid and scene["match_score"] > 0
+        assert scene["thumb"] != data["items"][0]["poster"] and not scene["fanart"]
+        assert scene["actors"] == [] and "score" in scene and "studio" in scene
+    assert data["scenes"][1]["detail"] == "另一幕"
+    with ctx.db.user_db() as conn:
+        conn.execute("UPDATE media_chapters SET chapters_json=?", (json.dumps([chapters[0], None]),))
+    data = client.get(url).json()
+    assert len(data["items"]) == 1 and not data["scenes"]
+
+
+def test_tag_wall_favorites_survive_refresh_without_bleeding_between_accounts(api, tmp_path):
+    import secrets
+
+    from test_subscription_inventory import _login, _source
+
+    client, ctx = api
+    iid, _ = seed(ctx, tmp_path)
+    _source(ctx, iid, "visible", library="local")
+    viewer = {"username": "viewer", "password": secrets.token_urlsafe(18)}
+    assert client.post("/api/v1/users", json={**viewer, "allowed_library_ids": ["local"]}).is_success
+    second = _login(client, viewer)
+
+    def tag(**kwargs):
+        return client.get("/api/user/plot-tags", **kwargs).json()["items"][0]
+
+    card = tag()
+    mark = f"/api/user/facets/plot/{card['id']}/favorite"
+    assert not card["isFavorite"]
+    assert client.post(mark, json={"favorite": True}).is_success
+    assert not tag(headers=second)["isFavorite"]
+    assert tag()["isFavorite"] and tag()["cover"]
+    assert client.post(mark, json={"favorite": False}).is_success
+    assert not tag()["isFavorite"]

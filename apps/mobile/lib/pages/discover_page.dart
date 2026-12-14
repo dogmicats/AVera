@@ -1,13 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/app_state.dart';
-import '../core/formatters.dart';
 import '../core/models.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/ambient_backdrop.dart';
 import '../widgets/contrast_flip_card.dart';
 import '../widgets/glass_kit.dart';
+import '../widgets/plot_wall.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/stills_wall.dart';
 import 'detail_page.dart';
@@ -39,11 +39,6 @@ class _DiscoverPageState extends State<DiscoverPage> {
   final Set<String> _droppedChips = <String>{};
   List<MediaItem> _searchFilms = const [];
   List<Map<String, dynamic>> _searchStills = const [];
-
-  // AI Plot Tags
-  List<Map<String, dynamic>> _plotTags = const [];
-  String _selectedPlotTag = '';
-  List<Map<String, dynamic>> _plotScenes = const [];
 
   // Visual Channels
   List<Map<String, dynamic>> _channels = const [];
@@ -85,7 +80,6 @@ class _DiscoverPageState extends State<DiscoverPage> {
     if (!app.isLoggedIn) return;
     switch (_seg) {
       case 1:
-        await _loadPlotTags();
         break;
       case 2:
         await _loadVisualChannels();
@@ -127,37 +121,6 @@ class _DiscoverPageState extends State<DiscoverPage> {
     } catch (_) {
       if (mounted) setState(() => _searching = false);
     }
-  }
-
-  Future<void> _loadPlotTags() async {
-    final app = AveraAppScope.of(context);
-    try {
-      final res = await app.api.getJson('/api/v1/ai/plot-tags');
-      final list = ((res['items'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
-      if (!mounted) return;
-      setState(() => _plotTags = list);
-      if (list.isNotEmpty && _selectedPlotTag.isEmpty) {
-        _selectPlotTag('${list.first['name'] ?? ''}');
-      }
-    } catch (_) {}
-  }
-
-  Future<void> _selectPlotTag(String tag) async {
-    final app = AveraAppScope.of(context);
-    setState(() => _selectedPlotTag = tag);
-    try {
-      final res = await app.api.getJson(
-        '/api/v1/ai/plot-tags/${Uri.encodeComponent(tag)}/scenes',
-        query: {'limit': '20'},
-      );
-      if (mounted) {
-        setState(() {
-          _plotScenes = ((res['items'] as List?) ?? const [])
-              .whereType<Map<String, dynamic>>()
-              .toList();
-        });
-      }
-    } catch (_) {}
   }
 
   Future<void> _loadVisualChannels() async {
@@ -835,81 +798,7 @@ class _DiscoverPageState extends State<DiscoverPage> {
   }
 
   Widget _buildPlotTagsWall() {
-    final pal = AveraThemeScope.paletteOf(context);
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, AveraTokens.bottomSafe),
-      children: [
-        if (_plotTags.isEmpty)
-          const AveraEmptyState(
-            icon: Icons.theaters_outlined,
-            title: '暂无 AI 剧情桥段标签',
-            subtitle: '完成字幕剧情章节分析后，受控剧情桥段标签会自动聚合在这里。',
-          )
-        else ...[
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: _plotTags.map((t) {
-              final name = '${t['name'] ?? ''}';
-              final cnt = (t['hit_count'] as num?)?.toInt() ?? 0;
-              return GlassCapsule(
-                label: '$name ($cnt)',
-                active: name == _selectedPlotTag,
-                fontSize: 11.5,
-                onTap: () => _selectPlotTag(name),
-              );
-            }).toList(),
-          ),
-          const SizedBox(height: 14),
-          for (final sc in _plotScenes)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: Material(
-                color: pal.card,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                  side: const BorderSide(color: AveraTokens.stroke),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: ListTile(
-                title: Text(
-                  '${sc['canonical_key'] ?? ''} · ${sc['title'] ?? ''}',
-                  style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary),
-                ),
-                subtitle: Text(
-                  '${sc['quote_text'] ?? sc['detail'] ?? ''}',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 11.5, color: AveraTokens.textDim),
-                ),
-                trailing: GlassCapsule(
-                  label: clock(((sc['start_ms'] as num?)?.toInt() ?? 0) / 1000.0),
-                  active: true,
-                  fontSize: 11,
-                  padH: 9,
-                  padV: 4,
-                  onTap: () {
-                    final ck = '${sc['canonical_key'] ?? ''}';
-                    final ms = (sc['start_ms'] as num?)?.toInt() ?? 0;
-                    if (ck.isNotEmpty) {
-                      Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => DetailPage(
-                            canonicalKey: ck,
-                            initialStartSec: ms / 1000.0,
-                            autoPlayOnEnter: true,
-                          ),
-                        ),
-                      );
-                    }
-                  },
-                ),
-              ),
-            ),
-          ),
-        ],
-      ],
-    );
+    return const PlotWall();
   }
 
   Widget _buildVisualChannels() {

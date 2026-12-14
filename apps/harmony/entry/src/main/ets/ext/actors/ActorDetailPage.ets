@@ -6,7 +6,8 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { util } from '@kit.ArkTS';
 import { cachedBody, httpGet, httpPost } from '../../common/Http';
 import { cachePut } from '../../common/PageCache';
-import { Store } from '../../common/Store';
+import { AccountSession, Store } from '../../common/Store';
+import { spacedStillMotion } from '../../common/StillMotion';
 import { Theme } from '../../common/Theme';
 import { rateColor, rateLabel, StarPick } from '../../common/RateStyle';
 import { DetailParams, ItemDetail } from '../../common/Types';
@@ -29,6 +30,7 @@ const WORK_PAGE: number = 18;
 const STILL_COUNT: number = 10;
 /** 一次抓一批存本地：换一批先轮换这批，不用等网络（服务端上限 36）。 */
 const STILL_POOL: number = 30;
+const PREF_REDUCE_MOTION: string = 'reduce_motion';
 
 interface FetchResult {
   ok: boolean;
@@ -129,6 +131,7 @@ struct ActorDetailPage {
   // 比例必须走 @State：以前是普通字段，传给 StillsWall 的永远是空数组，
   // 于是首帧全按 3:2 铺、图片加载完再重排 —— 用户看到的就是「先方块后瀑布流」。
   @State stillRatios: number[] = [];
+  @State stillLiveUrls: string[] = [];
   /** 一次抓一批（STILL_POOL 张）存在本地，换一批先在这批里轮换 → 瞬时，不等网络。 */
   private pool: ActorStill[] = [];
   private poolRatios: number[] = [];
@@ -163,13 +166,22 @@ struct ActorDetailPage {
   /** Phase 5c：官方 SNS 快捷跳转 & 反差翻卡盲盒。 */
   @State snsLinks: ActorSnsLink[] = [];
   @State contrastPairs: ContrastPair[] = [];
+  @State contrastLiveMap: Record<string, string> = {};
   @State contrastFlipped: boolean = false;
   @State contrastLoading: boolean = true;
   @State contrastFallback: boolean = false;
+  @StorageProp('amaneFx') fx: number = 2;
+  @StorageProp('amaneReduceMotion') reduceMotion: boolean = false;
+  @State private prefReduceMotion: boolean = false;
+  @State private pageActive: boolean = true;
+  private contrastRequest: number = 0;
+  private stillRequest: number = 0;
   private actorId: number = 0;
   private pendingName: string = '';
 
   aboutToAppear(): void {
+    this.pageActive = true;
+    this.prefReduceMotion = Store.I.prefString(PREF_REDUCE_MOTION, '0') === '1';
     const p = router.getParams() as ActorParams;
     if (p !== undefined && p !== null) {
       this.actorId = Number(p.id);
@@ -184,6 +196,12 @@ struct ActorDetailPage {
       this.loadWardrobe();
       this.loadSnsAndContrast();
     }
+  }
+
+  aboutToDisappear(): void {
+    this.contrastRequest++;
+    this.stillRequest++;
+    this.pageActive = false;
   }
 
   private async load(): Promise<void> {
@@ -238,9 +256,14 @@ struct ActorDetailPage {
       return;
     }
     this.stillsLoading = true;
+    const session: AccountSession = Store.I.captureSession();
+    const requestId: number = ++this.stillRequest;
     try {
       const text: string = await httpGet(
         `${Store.I.user}/api/user/actors/${this.actorId}/stills?limit=${STILL_POOL}`, Store.I.token);
+      if (requestId !== this.stillRequest || !Store.I.isSessionCurrent(session)) {
+        return;
+      }
       const list: ActorStill[] = safeActorStills(JSON.parse(text) as ActorStillList);
       if (list.length > 0) {
         const ratios: number[] = [];
@@ -256,8 +279,129 @@ struct ActorDetailPage {
     } catch (err) {
       const e = err as BusinessError;
       console.error(`[amane] actor stills: ${e.code} ${e.message}`);
+    } finally {
+      if (requestId === this.stillRequest) {
+        this.stillsLoading = false;
+      }
     }
-    this.stillsLoading = false;
+  }
+
+  private isReducedMotion(): boolean {
+    return this.fx <= 0 || this.reduceMotion || this.prefReduceMotion;
+  }
+
+  private canPlayStillsLive(): boolean {
+    return this.pageActive && !this.isReducedMotion() &&
+      !this.showPhotoWall && !this.showAddPhoto &&
+      this.activeOutfit === undefined && !this.zoomOn;
+  }
+
+  private pickLiveUrl(liveWide: string | undefined, liveCover: string | undefined): string {
+    const wide: string = typeof liveWide === 'string' ? liveWide.trim() : '';
+    if (wide.length > 0) {
+      return wide;
+    }
+    const cover: string = typeof liveCover === 'string' ? liveCover.trim() : '';
+    return cover;
+  }
+
+  private contrastWorkKey(pair: ContrastPair): string {
+    if (pair.metadata_id > 0) {
+      return `m:${pair.metadata_id}`;
+    }
+    if (pair.number.length > 0) {
+      return `n:${pair.number}`;
+    }
+    return `p:${pair.id}`;
+  }
+
+  private rebuildContrastLiveMap(): void {
+    const urls: string[] = [];
+    const works: string[] = [];
+    for (let i = 0; i < this.contrastPairs.length; i++) {
+      const pair: ContrastPair = this.contrastPairs[i];
+      urls.push(this.pickLiveUrl(pair.live_cover_wide, pair.live_cover));
+      works.push(this.contrastWorkKey(pair));
+    }
+    const spaced: string[] = spacedStillMotion(urls, works);
+    const next: Record<string, string> = {};
+    for (let i = 0; i < spaced.length; i++) {
+      if (spaced[i].length > 0) {
+        next[this.contrastPairs[i].id] = spaced[i];
+      }
+    }
+    this.contrastLiveMap = next;
+  }
+
+  private contrastLiveUrl(pairId: string): string {
+    const u: string | undefined = this.contrastLiveMap[pairId];
+    return u !== undefined ? u : '';
+  }
+
+  private safeContrastPairs(raw: ContrastPair[]): ContrastPair[] {
+    const out: ContrastPair[] = [];
+    if (!Array.isArray(raw)) {
+      return out;
+    }
+    for (let i = 0; i < raw.length; i++) {
+      const p: ContrastPair = raw[i];
+      if (p === undefined || p === null) {
+        continue;
+      }
+      const id: string = typeof p.id === 'string' ? p.id.trim() : '';
+      const front: string = typeof p.front === 'string' ? p.front.trim() : '';
+      const back: string = typeof p.back === 'string' ? p.back.trim() : '';
+      if (id.length === 0 || front.length === 0 || back.length === 0) {
+        continue;
+      }
+      const item: ContrastPair = {
+        id: this.contrastRequest.toString() + '-' + id,
+        front: front,
+        back: back,
+        ratio: typeof p.ratio === 'number' && isFinite(p.ratio) ? p.ratio : 0,
+        front_source: typeof p.front_source === 'string' ? p.front_source : '',
+        metadata_id: typeof p.metadata_id === 'number' && isFinite(p.metadata_id) ? Math.trunc(p.metadata_id) : 0,
+        number: typeof p.number === 'string' ? p.number : '',
+        title: typeof p.title === 'string' ? p.title : ''
+      };
+      if (typeof p.back_ratio === 'number' && isFinite(p.back_ratio) && p.back_ratio > 0) {
+        item.back_ratio = p.back_ratio;
+      }
+      const liveWide: string = typeof p.live_cover_wide === 'string' ? p.live_cover_wide.trim() : '';
+      if (liveWide.length > 0) {
+        item.live_cover_wide = liveWide;
+      }
+      const liveCover: string = typeof p.live_cover === 'string' ? p.live_cover.trim() : '';
+      if (liveCover.length > 0) {
+        item.live_cover = liveCover;
+      }
+      out.push(item);
+    }
+    return out;
+  }
+
+  private buildStillLiveUrls(list: ActorStill[]): string[] {
+    const urls: string[] = [];
+    const works: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const item: ActorStill = list[i];
+      urls.push(this.pickLiveUrl(item.live_cover_wide, item.live_cover));
+      works.push(item.id.toString());
+    }
+    return spacedStillMotion(urls, works);
+  }
+
+  private syncStillView(slice: ActorStill[]): void {
+    const urls: string[] = [];
+    const ratios: number[] = [];
+    for (let i = 0; i < slice.length; i++) {
+      urls.push(slice[i].url);
+      ratios.push(slice[i].ratio);
+    }
+    this.stills = slice;
+    this.stillUrls = urls;
+    this.stillRatios = ratios;
+    this.stillLiveUrls = this.buildStillLiveUrls(slice);
   }
 
   /** 把池子里从 start 开始的 STILL_COUNT 张摆上来（不足就少摆几张）。 */
@@ -266,16 +410,71 @@ struct ActorDetailPage {
     if (start >= end) {
       return;
     }
-    const slice: ActorStill[] = this.pool.slice(start, end);
-    const urls: string[] = [];
-    const ratios: number[] = [];
-    for (let i = 0; i < slice.length; i++) {
-      urls.push(slice[i].url);
-      ratios.push(this.poolRatios[i + start]);
+    this.syncStillView(this.pool.slice(start, end));
+  }
+
+  private removeStill(badUrl: string): void {
+    if (badUrl.length === 0) {
+      return;
     }
-    this.stills = slice;
-    this.stillUrls = urls;
-    this.stillRatios = ratios;
+    const nextStills: ActorStill[] = [];
+    let removedVisible: boolean = false;
+    for (let i = 0; i < this.stills.length; i++) {
+      if (this.stills[i].url === badUrl) {
+        removedVisible = true;
+      } else {
+        nextStills.push(this.stills[i]);
+      }
+    }
+    const nextPool: ActorStill[] = [];
+    const nextPoolRatios: number[] = [];
+    let removedBeforeCursor: number = 0;
+    for (let i = 0; i < this.pool.length; i++) {
+      if (this.pool[i].url === badUrl) {
+        if (i < this.poolCursor) {
+          removedBeforeCursor += 1;
+        }
+      } else {
+        nextPool.push(this.pool[i]);
+        nextPoolRatios.push(this.pool[i].ratio);
+      }
+    }
+    this.pool = nextPool;
+    this.poolRatios = nextPoolRatios;
+    this.poolCursor = Math.max(0, this.poolCursor - removedBeforeCursor);
+    if (!removedVisible) {
+      return;
+    }
+    if (nextStills.length === 0 && this.poolCursor < this.pool.length) {
+      this.showSlice(this.poolCursor);
+      this.poolCursor += STILL_COUNT;
+      return;
+    }
+    this.syncStillView(nextStills);
+  }
+
+  private removeContrastPair(pairId: string): void {
+    if (pairId.length === 0) {
+      return;
+    }
+    const next: ContrastPair[] = [];
+    let removed: boolean = false;
+    for (let i = 0; i < this.contrastPairs.length; i++) {
+      if (this.contrastPairs[i].id === pairId) {
+        removed = true;
+      } else {
+        next.push(this.contrastPairs[i]);
+      }
+    }
+    if (!removed) {
+      return;
+    }
+    this.contrastPairs = next;
+    this.rebuildContrastLiveMap();
+    if (this.contrastPairs.length === 0 && !this.contrastFallback) {
+      this.contrastFallback = true;
+      this.loadStills();
+    }
   }
 
   /**
@@ -404,6 +603,8 @@ struct ActorDetailPage {
     if (this.actorId <= 0 || !Store.I.ready) {
       return;
     }
+    const session: AccountSession = Store.I.captureSession();
+    const requestId: number = ++this.contrastRequest;
     this.contrastLoading = true;
     this.contrastFallback = false;
     this.contrastFlipped = false;
@@ -411,12 +612,23 @@ struct ActorDetailPage {
       const qs: string = forceRefresh ? `count=12&refresh=1&t=${Date.now()}` : 'count=12';
       const raw: string = await httpGet(
         `${Store.I.user}/api/user/actors/${this.actorId}/contrast-box?${qs}`, Store.I.token);
+      if (requestId !== this.contrastRequest || !Store.I.isSessionCurrent(session)) {
+        return;
+      }
       const data = JSON.parse(raw) as ContrastBoxResp;
-      this.contrastPairs = Array.isArray(data.pairs) ? data.pairs : [];
+      this.contrastPairs = this.safeContrastPairs(data.pairs);
+      this.rebuildContrastLiveMap();
     } catch (e) {
+      if (requestId !== this.contrastRequest || !Store.I.isSessionCurrent(session)) {
+        return;
+      }
       this.contrastPairs = [];
+      this.contrastLiveMap = {};
+    } finally {
+      if (requestId === this.contrastRequest) {
+        this.contrastLoading = false;
+      }
     }
-    this.contrastLoading = false;
     // 仅当光影双面确实返回 0 组（如老服务端未开视觉扩展）时才回退旧版剧照墙
     if (this.contrastPairs.length === 0) {
       this.contrastFallback = true;
@@ -606,6 +818,12 @@ struct ActorDetailPage {
   onPageShow(): void {
     setPageFullScreen(getContext(this), false);
     this.resetZoom();
+    this.pageActive = true;
+    this.prefReduceMotion = Store.I.prefString(PREF_REDUCE_MOTION, '0') === '1';
+  }
+
+  onPageHide(): void {
+    this.pageActive = false;
   }
 
   /** 作品按 3 个一组成行，宽度自适应屏幕。 */
@@ -906,9 +1124,14 @@ struct ActorDetailPage {
                 pair: pair,
                 globalFlipped: true,
                 delayMs: Math.min(idx, 5) * 45,
+                liveUrl: this.contrastLiveUrl(pair.id),
+                liveActive: this.canPlayStillsLive(),
                 onOpenFilm: (mid: number) => {
                   const dp: DetailParams = { id: mid };
                   router.pushUrl({ url: 'pages/DetailPage', params: dp });
+                },
+                onInvalid: (pairId: string) => {
+                  this.removeContrastPair(pairId);
                 }
               })
             }, (pair: ContrastPair) => `cbw-${pair.id}`)
@@ -923,9 +1146,14 @@ struct ActorDetailPage {
                   pair: pair,
                   globalFlipped: false,
                   delayMs: idx * 70,
+                  liveUrl: this.contrastLiveUrl(pair.id),
+                  liveActive: this.canPlayStillsLive(),
                   onOpenFilm: (mid: number) => {
                     const dp: DetailParams = { id: mid };
                     router.pushUrl({ url: 'pages/DetailPage', params: dp });
+                  },
+                  onInvalid: (pairId: string) => {
+                    this.removeContrastPair(pairId);
                   }
                 })
               }, (pair: ContrastPair) => `cbl-${pair.id}`)
@@ -938,9 +1166,14 @@ struct ActorDetailPage {
                   pair: pair,
                   globalFlipped: false,
                   delayMs: idx * 70 + 35,
+                  liveUrl: this.contrastLiveUrl(pair.id),
+                  liveActive: this.canPlayStillsLive(),
                   onOpenFilm: (mid: number) => {
                     const dp: DetailParams = { id: mid };
                     router.pushUrl({ url: 'pages/DetailPage', params: dp });
+                  },
+                  onInvalid: (pairId: string) => {
+                    this.removeContrastPair(pairId);
                   }
                 })
               }, (pair: ContrastPair) => `cbr-${pair.id}`)
@@ -955,10 +1188,15 @@ struct ActorDetailPage {
         StillsWall({
           urls: this.stillUrls,
           ratios: this.stillRatios,
+          liveUrls: this.stillLiveUrls,
+          liveActive: this.canPlayStillsLive(),
           onPick: (i: number) => {
             if (i >= 0 && i < this.stills.length) {
               this.openStill(this.stills[i]);
             }
+          },
+          onImageError: (_i: number, url: string) => {
+            this.removeStill(url);
           }
         })
       }

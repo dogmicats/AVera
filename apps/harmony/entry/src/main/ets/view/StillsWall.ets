@@ -31,6 +31,7 @@ const MIN_RATIO: number = 0.42;
 const MAX_RATIO: number = 2.8;
 /** 尺寸合并窗口。 */
 const SETTLE_MS: number = 180;
+const PREF_REDUCE_MOTION: string = 'reduce_motion';
 /** 心形：已喜欢 / 未喜欢。已喜欢用暖粉，在任意画面上都看得清。 */
 const LIKE_ON: string = '#FF6B93';
 const LIKE_OFF: string = '#FFFFFF';
@@ -40,12 +41,48 @@ const LIKE_OFF: string = '#FFFFFF';
 struct StillWallTile {
   @Prop url: string = '';
   @Prop ratio: number = FALLBACK_RATIO;
+  @Prop liveUrl: string = '';
+  @Prop liveActive: boolean = false;
   @Prop showLike: boolean = false;
   @Prop isLiked: boolean = false;
   @Prop isMined: boolean = false;
   onImgSize: (w: number, h: number) => void = (_w: number, _h: number) => {};
+  onImgError: (url: string) => void = (_url: string) => {};
   onPick: () => void = () => {};
   onLike: () => void = () => {};
+
+  @State private inViewport: boolean = false;
+  @State private staticLoaded: boolean = false;
+  @State private failedLiveSrc: string = '';
+  private reportedError: boolean = false;
+
+  private liveSrc(): string {
+    const raw: string = this.liveUrl.trim();
+    return raw.length > 0 ? Store.I.img(raw) : '';
+  }
+
+  private canShowLive(): boolean {
+    if (!this.liveActive || !this.inViewport || !this.staticLoaded) {
+      return false;
+    }
+    const src: string = this.liveSrc();
+    return src.length > 0 && this.failedLiveSrc !== src;
+  }
+
+  private markLiveFailed(): void {
+    const src: string = this.liveSrc();
+    if (src.length > 0) {
+      this.failedLiveSrc = src;
+    }
+  }
+
+  private reportError(): void {
+    if (this.reportedError || this.url.length === 0) {
+      return;
+    }
+    this.reportedError = true;
+    this.onImgError(this.url);
+  }
 
   @Builder
   StillMenu() {
@@ -79,9 +116,27 @@ struct StillWallTile {
           .backgroundColor(Theme.CARD)
           .onComplete((e) => {
             if (e !== undefined && e !== null) {
+              if (e.width > 0 && e.height > 0) {
+                this.staticLoaded = true;
+              }
               this.onImgSize(e.width, e.height);
             }
           })
+          .onError(() => {
+            this.reportError();
+          })
+
+        if (this.canShowLive()) {
+          Image(this.liveSrc())
+            .width('100%')
+            .aspectRatio(this.ratio)
+            .objectFit(ImageFit.Cover)
+            .borderRadius(10)
+            .backgroundColor(Color.Transparent)
+            .onError(() => {
+              this.markLiveFailed();
+            })
+        }
 
         // 「我截的帧」标记（用户第 4 条）：刮削剧照和我自己截的必须一眼能分开。
         if (this.isMined) {
@@ -127,6 +182,12 @@ struct StillWallTile {
       }
     }
     .width('100%')
+    .onVisibleAreaChange([0.0, 0.15], (_isExpanding: boolean, currentRatio: number) => {
+      const vis: boolean = currentRatio >= 0.15;
+      if (this.inViewport !== vis) {
+        this.inViewport = vis;
+      }
+    })
   }
 }
 
@@ -134,8 +195,14 @@ struct StillWallTile {
 export struct StillsWall {
   @Prop @Watch('onInputChange') urls: string[] = [];
   @Prop @Watch('onInputChange') ratios: number[] = [];
+  /** 可选动图地址（与 urls 等长，空串表示仅展示静图）；不传时保持原有静态行为。 */
+  @Prop liveUrls: string[] = [];
+  /** 是否允许可视范围内播放可选动图；默认 false，不改变别处调用行为。 */
+  @Prop @Watch('onLiveActiveChange') liveActive: boolean = false;
   /** 点第几张（原始下标）。 */
   onPick: (index: number) => void = (index: number) => {};
+  /** 可选静图失败回调（由调用方决定是否从列表收走）。 */
+  onImageError: (index: number, url: string) => void = (_index: number, _url: string) => {};
   /** 是否给每张图叠心形（喜欢功能）；false = 纯看图墙，行为和以前一样。 */
   @Prop showLike: boolean = false;
   /** 与 urls 等长：这一张是否已被喜欢。 */
@@ -147,16 +214,24 @@ export struct StillsWall {
 
   /** 列数：订阅全局值，设置页或捏合改完这里立刻重排。 */
   @StorageProp('amaneStillCols') @Watch('onColsChange') stillCols: number = 2;
+  @StorageProp('amaneFx') fx: number = 2;
+  @StorageProp('amaneReduceMotion') reduceMotion: boolean = false;
 
   /** 每一列装哪些下标（按下标顺序贪心填最短的那列）。 */
   @State buckets: number[][] = [];
   /** 客户端实测比例，下标与 urls 对齐，0 = 还没量到。 */
   @State measured: number[] = [];
+  @State private prefReduceMotion: boolean = false;
   private pending: Map<number, number> = new Map<number, number>();
   private timer: number = -1;
 
   aboutToAppear(): void {
+    this.prefReduceMotion = Store.I.prefString(PREF_REDUCE_MOTION, '0') === '1';
     this.relayout();
+  }
+
+  onLiveActiveChange(): void {
+    this.prefReduceMotion = Store.I.prefString(PREF_REDUCE_MOTION, '0') === '1';
   }
 
   aboutToDisappear(): void {
@@ -168,6 +243,10 @@ export struct StillsWall {
 
   /** 详情页二次刷新（缓存先渲染、接口随后到）时重新分列。 */
   onInputChange(): void {
+    if (this.timer !== -1) {
+      clearTimeout(this.timer);
+      this.timer = -1;
+    }
     this.measured = [];
     this.pending.clear();
     this.relayout();
@@ -262,16 +341,48 @@ export struct StillsWall {
     }
   }
 
+  private urlAt(i: number): string {
+    return i >= 0 && i < this.urls.length ? this.urls[i] : '';
+  }
+
+  private liveUrlAt(i: number): string {
+    return i >= 0 && i < this.liveUrls.length ? this.liveUrls[i] : '';
+  }
+
+  private isLiveAllowed(): boolean {
+    if (!this.liveActive) {
+      return false;
+    }
+    return this.fx > 0 && !this.reduceMotion && !this.prefReduceMotion;
+  }
+
+  private tileKey(ci: number, i: number): string {
+    return `still-c${ci}-${i}-${this.urlAt(i)}`;
+  }
+
   @Builder
   tile(i: number) {
     StillWallTile({
-      url: i < this.urls.length ? this.urls[i] : '',
+      url: this.urlAt(i),
       ratio: this.ratioAt(i),
+      liveUrl: this.liveUrlAt(i),
+      liveActive: this.isLiveAllowed(),
       showLike: this.showLike,
       isLiked: i < this.liked.length ? this.liked[i] : false,
       isMined: i < this.mined.length ? this.mined[i] : false,
       onImgSize: (w: number, h: number) => {
         this.noteSize(i, w, h);
+      },
+      onImgError: (url: string) => {
+        // A failed request may finish after the collection has changed.
+        if (url === this.urlAt(i)) {
+          this.onImageError(i, url);
+        } else {
+          const moved: number = this.urls.indexOf(url);
+          if (moved >= 0) {
+            this.onImageError(moved, url);
+          }
+        }
       },
       onPick: () => {
         this.onPick(i);
@@ -288,7 +399,7 @@ export struct StillsWall {
         Column({ space: COL_GAP }) {
           ForEach(col, (i: number) => {
             this.tile(i);
-          }, (i: number) => `still-c${ci}-${i}`)
+          }, (i: number) => this.tileKey(ci, i))
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)

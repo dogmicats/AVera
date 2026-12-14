@@ -191,3 +191,19 @@
 - 05 · 安卓系统导航遮住底栏　720×1560 三键系统导航下实机模拟器截图裁掉悬浮底栏下沿，按真实系统安全区避让，不改布局、图标或滚动隐退。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/pages/app_shell.dart`、`apps/mobile/test/live_and_visual_audit_test.dart`。
 
 - 05 · 鸿蒙演员页两条入口　保留写真翻面和换一组，沿用已签名可见剧照，动图只在少量剧照可见时出现，加载失败不留破图。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/ext/actors/ActorDetailPage.ets`、`apps/harmony/entry/src/main/ets/view/ContrastFlipCard.ets`、`apps/harmony/entry/src/main/ets/ext/actors/ActorTypes.ets`、`apps/harmony/entry/src/main/ets/view/StillsWall.ets`。
+
+- 05 · 桥段卡片与版本跳转　安卓实屏五个空白计数，保留鸿蒙片段与影片去向，卡片显示真实横图，跳转以单一可识别的原片源为准。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/pages/PlotTagPage.ets`、`apps/harmony/entry/src/main/ets/common/ChaptersApi.ets`、`apps/harmony/entry/src/main/ets/ext/facets/FacetsTab.ets`、`apps/mobile/lib/pages/discover_page.dart`、`apps/mobile/lib/widgets/plot_wall.dart`、`apps/harmony/entry/src/main/ets/pages/HomeTab.ets`。
+
+- 05 · 恢复桥段代表幕与原有兼容字段　对照旧 self 的 plot_chapters 正文，次高分达到 2.2 的代表幕也应保留。现有不命中就硬取第一幕的链接改留影片，不报一个假落点。修复影片数量、章节说明与缩略图回退，兼顾旧版移动端和超过五百个桥段的详情。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/ai/subtitles.py`、`server/compat/m35_compat.py`、`tests/test_scene_art.py`。
+
+- 05 · 安卓首帧与续播回执　隔离模拟器两类真实图形环境下复现有进度无画面、续播 29 秒偶发从零、关闭页面仍旧记录。对照既有鸿蒙原码处理，不改播放内核、参数、后台授权与手势。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/pages/player_page.dart`、`apps/mobile/lib/pages/detail_page.dart`、`apps/mobile/lib/core/playback_progress.dart`。
+
+- 05 · 演员剧照动图间距和切换保护　鸿蒙模拟器上反差背面最先两张一起动。和网页相同，少于四张仅播放一张，多时优先间隔三张，不重复同作品。筛选和翻页重建只保留当前用户的图片选择。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/common/StillMotion.ets`、`apps/harmony/tests/edition_progress.test.cjs`。
+
+- 05 · 桥段收藏刷新与切号　已在沙盒复现点击爱心接口返回已收藏，刷新列表无标志且卡片掉图。使用已有按账号收藏数据恢复标志，切分类与切号不接收旧请求。。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/compat/m35_compat.py`、`tests/test_scene_art.py`、`apps/harmony/entry/src/main/ets/ext/facets/FacetsTab.ets`、`apps/harmony/entry/src/main/ets/common/ChaptersApi.ets`。
+
+- 05 · 演员页轻动态 / 续播验证　对齐已在鸿蒙验证的翻牌及画面停留规则，覆盖移动小屏、切号、补跳、输出失败和退出后进度。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/pages/actors_page.dart`、`apps/mobile/lib/widgets/contrast_flip_card.dart`、`apps/mobile/lib/widgets/stills_wall.dart`、`apps/mobile/lib/core/models.dart`、`apps/mobile/lib/widgets/still_motion.dart`、`apps/mobile/test/plot_wall_test.dart`、`apps/mobile/test/playback_progress_test.dart`、`apps/mobile/test/still_motion_test.dart`。
+
+- 05 · 移动端还原小窗上下文　核对小窗恢复到全屏时同条片源进度，保持内核参数、锁屏安全与手势不变。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/core/playback_bridge.dart`、`apps/mobile/lib/pages/app_shell.dart`。
+
+- 05 · 私有标签双端　延续我的标签与资料标签分开，不混合过滤或写回，保留待下载原快捷路径。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/pages/DetailPage.ets`、`apps/harmony/entry/src/main/ets/ext/facets/ItemFacetBlocks.ets`、`apps/harmony/entry/src/main/ets/ext/facets/PersonalTags.ets`、`apps/mobile/lib/pages/detail_page.dart`、`apps/mobile/lib/pages/discover_page.dart`、`apps/mobile/lib/pages/library_page.dart`、`apps/mobile/lib/widgets/personal_tags.dart`。

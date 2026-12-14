@@ -424,11 +424,17 @@ export interface ActorStill {
   url: string;
   /** 宽高比（w/h）：服务端量过就下发，客户端首帧就能按真实比例摆瀑布流。 */
   ratio: number;
+  live_cover_wide?: string;
+  live_cover?: string;
 }
 
 export interface ActorStillList {
   items: ActorStill[];
   actor_id: number;
+}
+
+function optTrim(v: string | undefined): string {
+  return typeof v === 'string' ? v.trim() : '';
 }
 
 export function safeActorStills(raw: ActorStillList): ActorStill[] {
@@ -444,7 +450,16 @@ export function safeActorStills(raw: ActorStillList): ActorStill[] {
     const id: number = Math.trunc(n(item.id));
     const url: string = s(item.url);
     if (id > 0 && url.length > 0) {
-      out.push({ id: id, number: s(item.number), url: url, ratio: n(item.ratio) });
+      const entry: ActorStill = { id: id, number: s(item.number), url: url, ratio: n(item.ratio) };
+      const liveWide: string = optTrim(item.live_cover_wide);
+      if (liveWide.length > 0) {
+        entry.live_cover_wide = liveWide;
+      }
+      const liveCover: string = optTrim(item.live_cover);
+      if (liveCover.length > 0) {
+        entry.live_cover = liveCover;
+      }
+      out.push(entry);
     }
   }
   return out;

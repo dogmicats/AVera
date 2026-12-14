@@ -3786,6 +3786,9 @@ class SubtitlePlotService:
         for raw_item in page:
             d = {k: v for k, v in raw_item.items() if k != "_art_ids"}
             covers = art.get(d["tag"], [])
+            # Old native clients consume name/count; the v1 API also exposes
+            # tag/film_count. Both refer to the same visible, deduplicated films.
+            d["name"], d["count"] = d["tag"], d["film_count"]
             if callable(sign_fn):
                 # Keep existing landscape artwork as a last resort. Never use a vertical poster.
                 for iid, has_fan, has_stills, _ in raw_item["_art_ids"]:
@@ -3824,6 +3827,13 @@ class SubtitlePlotService:
         from server.domains.discovery import stable_facet_id
         from server.providers.base import compute_marks
 
+        def chapter_rows(raw: str) -> list[dict[str, Any]]:
+            try:
+                decoded = json.loads(raw or "[]")
+            except (ValueError, TypeError):
+                return []
+            return [c for c in decoded if isinstance(c, dict)] if isinstance(decoded, list) else []
+
         want_raw = (tag or "").strip()
         want = CANONICAL_PLOT_SYNONYMS.get(want_raw, want_raw).lower()
         tag_obj = {
@@ -3843,13 +3853,22 @@ class SubtitlePlotService:
                     (want,),
                 ).fetchall() if not are_plot_tags_false_friends(r["alias"], want)
             ]
-            tagged_cks = [
-                str(r["canonical_key"])
-                for r in uconn.execute(
-                    "SELECT DISTINCT canonical_key FROM media_plot_tags WHERE lower(tag_name) = ? ORDER BY created_at DESC",
-                    (want,),
-                ).fetchall()
-            ]
+            # Imported libraries may still use the older spelling. An exact
+            # wall card must lead to the same titles counted on that card,
+            # even when a chapter has not yet been generated.
+            tagged_cks = []
+            for label in dict.fromkeys((want_raw.lower(), want)):
+                tagged_cks = [
+                    str(r["canonical_key"])
+                    for r in uconn.execute(
+                        "SELECT DISTINCT canonical_key FROM media_plot_tags "
+                        "WHERE lower(tag_name) = ? ORDER BY created_at DESC", (label,),
+                    )
+                ]
+                if tagged_cks:
+                    break
+            if want != want_raw.lower():
+                aliases.append(want)
             ch_by_ck: dict[str, list[dict[str, Any]]] = {}
             if tagged_cks:
                 for start in range(0, len(tagged_cks), 500):
@@ -3859,20 +3878,14 @@ class SubtitlePlotService:
                         f"SELECT canonical_key, chapters_json FROM media_chapters WHERE canonical_key IN ({ph}) AND status = 'ok'",
                         tuple(chunk),
                     ):
-                        try:
-                            ch_by_ck[str(r["canonical_key"])] = json.loads(r["chapters_json"] or "[]")
-                        except Exception:
-                            ch_by_ck[str(r["canonical_key"])] = []
+                        ch_by_ck[str(r["canonical_key"])] = chapter_rows(r["chapters_json"])
             else:
                 # Fallback scan chapters if media_plot_tags has no binding yet
                 for r in uconn.execute(
                     "SELECT canonical_key, chapters_json FROM media_chapters WHERE status = 'ok' ORDER BY updated_at DESC LIMIT 800"
                 ):
                     ck = str(r["canonical_key"])
-                    try:
-                        chs = json.loads(r["chapters_json"] or "[]")
-                    except Exception:
-                        continue
+                    chs = chapter_rows(r["chapters_json"])
                     if any(self._score_chapter_for_tag(ch, want_raw, aliases) >= 4.0 for ch in chs):
                         tagged_cks.append(ck)
                         ch_by_ck[ck] = chs
@@ -3977,35 +3990,56 @@ class SubtitlePlotService:
                 )
             items.append(card)
 
-            # Pick top 1 best-scoring jumpable scene for this film
-            chs = ch_by_ck.get(ck) or []
-            if chs and len(scenes) < 24:
-                scored_chs = [
-                    (self._score_chapter_for_tag(ch, want_raw, aliases), idx, ch)
-                    for idx, ch in enumerate(chs)
-                ]
-                scored_chs.sort(key=lambda x: x[0], reverse=True)
-                best_sc, best_idx, best_ch = scored_chs[0]
-                if best_sc > 0 or len(scenes) < 12:
-                    s_ms = int(best_ch.get("quote_ms") or best_ch.get("start_ms") or 0)
-                    e_ms = int(best_ch.get("end_ms") or (s_ms + 30000))
-                    scenes.append({
-                        "metadata_id": iid,
-                        "id": iid,
-                        "canonical_key": ck,
-                        "number": card["number"],
-                        "title": card["title"],
-                        "poster": poster_u,
-                        "fanart": fanart_u,
-                        "thumb": self._plot_frame(iid, best_ch, best_idx) or (fanart_u if m.get("fanart_path") else ""),
-                        "chapter_idx": int(best_ch.get("idx") or (best_idx + 1)),
-                        "chapter_title": str(best_ch.get("title") or ""),
-                        "kind": str(best_ch.get("kind") or "plot"),
-                        "quote_text": str(best_ch.get("quote_text") or best_ch.get("detail") or best_ch.get("summary") or ""),
-                        "start_ms": s_ms,
-                        "end_ms": e_ms,
-                        "start_sec": int(round(s_ms / 1000.0)),
-                    })
+            # Legacy picks a second representative moment at >= 2.2. An
+            # unscored, work-level tag still belongs in the film list but is
+            # not evidence that the very first chapter contains this scene.
+            scored_chs = []
+            for index, chapter in enumerate(ch_by_ck.get(ck) or []):
+                match = self._score_chapter_for_tag(chapter, want_raw, aliases)
+                if match <= 0:
+                    continue
+                try:
+                    idx = max(1, int(chapter.get("idx") or index + 1))
+                    start = int(chapter.get("quote_ms") or chapter.get("start_ms", -1))
+                    end = int(chapter.get("end_ms") or (start + 30000))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if start < 0 or end <= start:
+                    continue
+                scored_chs.append((match, idx, chapter, start, end))
+            scored_chs.sort(key=lambda x: (-x[0], x[1]))
+            used_times: set[int] = set()
+            for match, idx, ch, start, end in scored_chs:
+                if len(scenes) >= 24 or len(used_times) >= 2 or (used_times and match < 2.2):
+                    break
+                if start in used_times:
+                    continue
+                used_times.add(start)
+                landscape = fanart_u if m.get("fanart_path") else ""
+                detail = str(ch.get("detail") or ch.get("summary") or "")
+                quote = str(ch.get("quote_text") or "")
+                scenes.append({
+                    "metadata_id": iid,
+                    "id": iid,
+                    "canonical_key": ck,
+                    "number": card["number"],
+                    "title": card["title"],
+                    "actors": card["actors"][:3],
+                    "studio": card["studio"],
+                    "score": score,
+                    "poster": poster_u,
+                    "fanart": landscape,
+                    "thumb": self._plot_frame(iid, ch, idx - 1) or landscape,
+                    "chapter_idx": idx,
+                    "chapter_title": str(ch.get("title") or ""),
+                    "kind": str(ch.get("kind") or "plot"),
+                    "quote_text": quote or detail,
+                    "detail": detail if quote and detail != quote else "",
+                    "match_score": round(match, 2),
+                    "start_ms": start,
+                    "end_ms": end,
+                    "start_sec": int(round(start / 1000.0)),
+                })
 
         return {
             "ok": True,

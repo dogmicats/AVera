@@ -21,9 +21,13 @@ export interface MediaChapter {
 export interface PlotTagItem {
   id: number;
   name: string;
+  tag?: string;
+  isFavorite?: boolean;
   category?: string;
   status?: string;
   count?: number;
+  film_count?: number;
+  scene_count?: number;
   sample_mid?: number;
   hook_quote?: string;
   cover?: string;
@@ -51,6 +55,7 @@ export interface PlotTagsListResp {
 
 export interface PlotTagSceneItem {
   metadata_id: number;
+  canonical_key?: string;
   number: string;
   title: string;
   actors: string[];
@@ -67,6 +72,15 @@ export interface PlotTagSceneItem {
   detail: string;
   thumb: string;
   match_score?: number;
+}
+
+export interface ChapterTargetResp {
+  ok?: boolean;
+  file_key?: string;
+  metadata_id?: number;
+  canonical_key?: string;
+  reason?: string;
+  message?: string;
 }
 
 export interface PlotTagMediaResp {
@@ -388,6 +402,107 @@ export async function triggerChapterAnalyze(mid: number, force: boolean = false)
   return JSON.parse(raw) as ChaptersPayload;
 }
 
+function cleanStr(v: string | undefined | null): string {
+  return typeof v === 'string' ? v.trim() : '';
+}
+
+function cleanNum(v: number | undefined | null): number {
+  if (v === undefined || v === null) {
+    return 0;
+  }
+  const n: number = Number(v);
+  return Number.isNaN(n) ? 0 : n;
+}
+
+export function collectPlotCovers(covers?: string[], fallbackCover?: string): string[] {
+  const out: string[] = [];
+  if (Array.isArray(covers)) {
+    for (let i = 0; i < covers.length; i++) {
+      const u: string = cleanStr(covers[i]);
+      if (u.length > 0 && out.indexOf(u) < 0) {
+        out.push(u);
+      }
+    }
+  }
+  const fb: string = cleanStr(fallbackCover);
+  if (fb.length > 0 && out.indexOf(fb) < 0) {
+    out.push(fb);
+  }
+  return out;
+}
+
+export function plotTagDisplayCount(t: PlotTagItem): number {
+  const filmCnt: number = cleanNum(t.film_count);
+  if (filmCnt > 0) {
+    return filmCnt;
+  }
+  const cnt: number = cleanNum(t.count);
+  if (cnt > 0) {
+    return cnt;
+  }
+  const sceneCnt: number = cleanNum(t.scene_count);
+  return sceneCnt > 0 ? sceneCnt : 0;
+}
+
+function normalizePlotTag(raw: PlotTagItem): PlotTagItem {
+  const nameRaw: string = cleanStr(raw.name);
+  const tagRaw: string = cleanStr(raw.tag);
+  const covers: string[] = collectPlotCovers(raw.covers, raw.cover);
+  const filmCnt: number = raw.film_count !== undefined && raw.film_count !== null ? cleanNum(raw.film_count) : -1;
+  const sceneCnt: number = raw.scene_count !== undefined && raw.scene_count !== null ? cleanNum(raw.scene_count) : -1;
+  const rawCnt: number = raw.count !== undefined && raw.count !== null ? cleanNum(raw.count) : -1;
+  const effCnt: number = rawCnt >= 0 ? rawCnt : (filmCnt >= 0 ? filmCnt : (sceneCnt >= 0 ? sceneCnt : 0));
+  const out: PlotTagItem = {
+    id: cleanNum(raw.id),
+    name: nameRaw.length > 0 ? nameRaw : tagRaw,
+    tag: tagRaw.length > 0 ? tagRaw : nameRaw,
+    category: raw.category,
+    status: raw.status,
+    count: effCnt,
+    isFavorite: raw.isFavorite === true,
+    film_count: filmCnt >= 0 ? filmCnt : undefined,
+    scene_count: sceneCnt >= 0 ? sceneCnt : undefined,
+    sample_mid: raw.sample_mid,
+    hook_quote: cleanStr(raw.hook_quote),
+    cover: covers.length > 0 ? covers[0] : '',
+    covers: covers
+  };
+  return out;
+}
+
+function normalizePlotScene(raw: PlotTagSceneItem): PlotTagSceneItem {
+  const actors: string[] = [];
+  if (Array.isArray(raw.actors)) {
+    for (let i = 0; i < raw.actors.length; i++) {
+      const a: string = cleanStr(raw.actors[i]);
+      if (a.length > 0) {
+        actors.push(a);
+      }
+    }
+  }
+  const out: PlotTagSceneItem = {
+    metadata_id: cleanNum(raw.metadata_id),
+    canonical_key: cleanStr(raw.canonical_key),
+    number: cleanStr(raw.number),
+    title: cleanStr(raw.title),
+    actors: actors,
+    studio: cleanStr(raw.studio),
+    score: cleanNum(raw.score),
+    poster: cleanStr(raw.poster),
+    fanart: cleanStr(raw.fanart),
+    chapter_idx: cleanNum(raw.chapter_idx),
+    chapter_title: cleanStr(raw.chapter_title),
+    start_ms: cleanNum(raw.start_ms),
+    end_ms: cleanNum(raw.end_ms),
+    kind: cleanStr(raw.kind),
+    quote_text: cleanStr(raw.quote_text),
+    detail: cleanStr(raw.detail),
+    thumb: cleanStr(raw.thumb),
+    match_score: raw.match_score
+  };
+  return out;
+}
+
 export async function fetchPlotTags(featured: boolean = false, limit: number = 60, q: string = ''): Promise<PlotTagItem[]> {
   if (!Store.I.ready) {
     return [];
@@ -395,7 +510,17 @@ export async function fetchPlotTags(featured: boolean = false, limit: number = 6
   const qs: string = `?featured=${featured ? 1 : 0}&limit=${limit}` + (q.length > 0 ? `&q=${encodeURIComponent(q)}` : '');
   const raw: string = await httpGet(`${Store.I.user}/api/user/plot-tags${qs}`, Store.I.token);
   const data = JSON.parse(raw) as PlotTagsListResp;
-  return Array.isArray(data.items) ? data.items : [];
+  if (!Array.isArray(data.items)) {
+    return [];
+  }
+  const out: PlotTagItem[] = [];
+  for (let i = 0; i < data.items.length; i++) {
+    const item: PlotTagItem = normalizePlotTag(data.items[i]);
+    if (item.id > 0 && item.name.length > 0) {
+      out.push(item);
+    }
+  }
+  return out;
 }
 
 export async function fetchPlotTagMedia(tagId: number, page: number = 1, pageSize: number = 30): Promise<PlotTagMediaResp> {
@@ -403,7 +528,35 @@ export async function fetchPlotTagMedia(tagId: number, page: number = 1, pageSiz
     `${Store.I.user}/api/user/plot-tags/${tagId}/media?page=${page}&page_size=${pageSize}`, Store.I.token);
   const data = JSON.parse(raw) as PlotTagMediaResp;
   data.items = safeItems(data.items);
+  const normScenes: PlotTagSceneItem[] = [];
+  if (Array.isArray(data.scenes)) {
+    for (let i = 0; i < data.scenes.length; i++) {
+      normScenes.push(normalizePlotScene(data.scenes[i]));
+    }
+  }
+  data.scenes = normScenes;
+  if (data.tag !== undefined && data.tag !== null) {
+    data.tag = normalizePlotTag(data.tag);
+  }
   return data;
+}
+
+export async function fetchChapterTarget(mid: number): Promise<ChapterTargetResp> {
+  if (mid <= 0 || !Store.I.ready) {
+    const empty: ChapterTargetResp = { ok: false, file_key: '' };
+    return empty;
+  }
+  const raw: string = await httpGet(`${Store.I.user}/api/v1/memories/${mid}/chapter-target`, Store.I.token, 10000);
+  const data = JSON.parse(raw) as ChapterTargetResp;
+  const out: ChapterTargetResp = {
+    ok: data.ok === true,
+    file_key: cleanStr(data.file_key),
+    metadata_id: data.metadata_id,
+    canonical_key: cleanStr(data.canonical_key),
+    reason: cleanStr(data.reason),
+    message: cleanStr(data.message)
+  };
+  return out;
 }
 
 export function syncAiStatusStorage(cfg: AiConfigData): void {

@@ -3,6 +3,8 @@ import { Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { Haptics } from '../common/Haptics';
 
+const PREF_REDUCE_MOTION: string = 'reduce_motion';
+
 export interface ContrastPair {
   id: string;
   front: string;
@@ -13,6 +15,8 @@ export interface ContrastPair {
   metadata_id: number;
   number: string;
   title: string;
+  live_cover_wide?: string;
+  live_cover?: string;
 }
 
 /**
@@ -26,33 +30,73 @@ export struct ContrastFlipCard {
   @Prop pair: ContrastPair;
   @Prop @Watch('onGlobalFlip') globalFlipped: boolean = false;
   @Prop delayMs: number = 0;
+  @Prop liveUrl: string = '';
+  @Prop @Watch('onLiveActiveChange') liveActive: boolean = false;
   onOpenFilm: (mid: number) => void = (mid: number) => {};
+  onInvalid: (pairId: string) => void = (_pairId: string) => {};
+
+  @StorageProp('amaneFx') fx: number = 2;
+  @StorageProp('amaneReduceMotion') reduceMotion: boolean = false;
 
   @State private showingBack: boolean = false;
   @State private angleY: number = 0;
-  @State private frontRetry: number = 0;
-  @State private backRetry: number = 0;
   @State private frontRatio: number = 0.74;
   @State private backRatio: number = 1.5;
+  @State private inViewport: boolean = false;
+  @State private backLoaded: boolean = false;
+  @State private liveSuppressed: boolean = false;
+  @State private failedLiveSrc: string = '';
+  @State private prefReduceMotion: boolean = false;
   private flipTimer: number = -1;
+  private reportedInvalid: boolean = false;
 
   aboutToAppear(): void {
     this.frontRatio = this.pair.ratio > 0 ? this.pair.ratio : 0.74;
     this.backRatio = (this.pair.back_ratio !== undefined && this.pair.back_ratio > 0) ? this.pair.back_ratio : 1.5;
     this.showingBack = this.globalFlipped;
+    this.liveSuppressed = !this.showingBack;
+    this.prefReduceMotion = Store.I.prefString(PREF_REDUCE_MOTION, '0') === '1';
+  }
+
+  onLiveActiveChange(): void {
+    this.prefReduceMotion = Store.I.prefString(PREF_REDUCE_MOTION, '0') === '1';
   }
 
   private activeRatio(): number {
     return this.showingBack ? this.backRatio : this.frontRatio;
   }
 
-  private imgWithRetry(raw: string, retry: number): string {
-    const base: string = Store.I.img(raw);
-    if (retry <= 0 || base.length === 0) {
-      return base;
+  private isReducedMotion(): boolean {
+    return this.fx <= 0 || this.reduceMotion || this.prefReduceMotion;
+  }
+
+  private liveSrc(): string {
+    const raw: string = this.liveUrl.trim();
+    return raw.length > 0 ? Store.I.img(raw) : '';
+  }
+
+  private canShowLive(): boolean {
+    if (!this.showingBack || this.liveSuppressed || !this.liveActive ||
+      !this.inViewport || !this.backLoaded || this.isReducedMotion()) {
+      return false;
     }
-    const sep: string = base.indexOf('?') >= 0 ? '&' : '?';
-    return `${base}${sep}_r=${retry}`;
+    const src: string = this.liveSrc();
+    return src.length > 0 && this.failedLiveSrc !== src;
+  }
+
+  private markLiveFailed(): void {
+    const src: string = this.liveSrc();
+    if (src.length > 0) {
+      this.failedLiveSrc = src;
+    }
+  }
+
+  private reportInvalid(): void {
+    if (this.reportedInvalid) {
+      return;
+    }
+    this.reportedInvalid = true;
+    this.onInvalid(this.pair.id);
   }
 
   aboutToDisappear(): void {
@@ -72,6 +116,9 @@ export struct ContrastFlipCard {
     if (this.flipTimer >= 0) {
       clearTimeout(this.flipTimer);
     }
+    if (!toBack) {
+      this.liveSuppressed = true;
+    }
     this.flipTimer = setTimeout(() => {
       animateTo({ duration: 150, curve: Curve.EaseIn }, () => {
         this.angleY = 90;
@@ -80,6 +127,7 @@ export struct ContrastFlipCard {
         this.angleY = -90;
         animateTo({ duration: 220, curve: Curve.EaseOut }, () => {
           this.showingBack = toBack;
+          this.liveSuppressed = !toBack;
           this.angleY = 0;
         });
         this.flipTimer = -1;
@@ -154,7 +202,7 @@ export struct ContrastFlipCard {
   build() {
     Stack({ alignContent: Alignment.BottomStart }) {
       // 底层静默预解码背面图，提前测得真实宽高比（ImageFit.Contain + 匹配真实比例，保证零裁切完整大图）
-      Image(this.imgWithRetry(this.pair.back, this.backRetry))
+      Image(Store.I.img(this.pair.back))
         .width('100%')
         .aspectRatio(this.activeRatio())
         .objectFit(ImageFit.Contain)
@@ -163,6 +211,7 @@ export struct ContrastFlipCard {
         .opacity(this.showingBack ? 1 : 0.01)
         .onComplete((ev) => {
           if (ev !== undefined && ev.width > 0 && ev.height > 0) {
+            this.backLoaded = true;
             const r: number = ev.width / ev.height;
             const clamped: number = Math.min(2.2, Math.max(0.55, r));
             if (Math.abs(clamped - this.backRatio) > 0.02) {
@@ -171,16 +220,25 @@ export struct ContrastFlipCard {
           }
         })
         .onError(() => {
-          if (this.backRetry < 2) {
-            setTimeout(() => {
-              this.backRetry += 1;
-            }, 600);
-          }
+          this.reportInvalid();
         })
+
+      // 背面剧照动图叠层：仅在背面可见、视口内、静图已就绪且未减少动效时按需播放，失败回退底层静图
+      if (this.canShowLive()) {
+        Image(this.liveSrc())
+          .width('100%')
+          .aspectRatio(this.activeRatio())
+          .objectFit(ImageFit.Cover)
+          .borderRadius(12)
+          .backgroundColor(Color.Transparent)
+          .onError(() => {
+            this.markLiveFailed();
+          })
+      }
 
       // 正面图（日常 / 精修写真 / 着装海报）
       if (!this.showingBack) {
-        Image(this.imgWithRetry(this.pair.front, this.frontRetry))
+        Image(Store.I.img(this.pair.front))
           .width('100%')
           .aspectRatio(this.frontRatio)
           .objectFit(ImageFit.Cover)
@@ -196,11 +254,7 @@ export struct ContrastFlipCard {
             }
           })
           .onError(() => {
-            if (this.frontRetry < 2) {
-              setTimeout(() => {
-                this.frontRetry += 1;
-              }, 600);
-            }
+            this.reportInvalid();
           })
       }
     }
@@ -209,9 +263,15 @@ export struct ContrastFlipCard {
     .clip(true)
     .border({
       width: 0.75,
-      color: this.showingBack ? Theme.inkAlpha(0.35) : '#24FFFFFF'
+      color: this.showingBack ? Theme.inkAlpha(0.35) : Theme.alphaOf(Theme.TEXT, 0.14)
     })
     .rotate({ x: 0, y: 1, z: 0, angle: this.angleY, perspective: 800 })
+    .onVisibleAreaChange([0.0, 0.15], (_isExpanding: boolean, currentRatio: number) => {
+      const vis: boolean = currentRatio >= 0.15;
+      if (this.inViewport !== vis) {
+        this.inViewport = vis;
+      }
+    })
     .onClick(() => {
       Haptics.tap();
       if (this.showingBack && this.globalFlipped) {

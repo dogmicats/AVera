@@ -2459,6 +2459,18 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             }
             for x in items
         ]
+        # The summary cache is shared. Personalize the response copy only.
+        if norm:
+            with ctx.db.user_db() as conn:
+                row = conn.execute("SELECT value_json FROM app_settings WHERE key=?",
+                                   (f"facet_favorites:{_u.user_id}:plot",)).fetchone()
+            try:
+                raw = _json.loads(row[0]) if row else []
+            except (TypeError, ValueError):
+                raw = []
+            fav = {str(k) for k in raw} if isinstance(raw, list) else set()
+            for tag in norm:
+                tag["isFavorite"] = tag["name"] in fav or str(tag["id"]) in fav
         return {
             "ok": True,
             "items": norm,
@@ -2620,18 +2632,27 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         want = tag_key.strip()
-        if want.isdigit():
+        allowed = resolve_allowed_library_keys(ctx, _u)
+        if want.isdecimal() and len(want) <= 10:
             fid = int(want)
-            for t in (ctx.subtitles.list_plot_tags_summary(limit=500, include_candidates=True).get("items") or []):
-                tname = str(t.get("tag") or "")
-                if stable_facet_id("plot_tag", tname) == fid:
-                    want = tname
+            start = 0
+            while True:
+                labels = ctx.subtitles.list_plot_tags_summary(
+                    limit=500, offset=start, include_candidates=True, allowed_library_keys=allowed,
+                )
+                found = next((row["tag"] for row in labels["items"]
+                              if stable_facet_id("plot_tag", row["tag"]) == fid), None)
+                if found is not None:
+                    want = found
                     break
+                if not labels["has_more"] or not labels["items"]:
+                    break
+                start += len(labels["items"])
         eff_lim = max(1, min(100, int(limit or page_size or 40)))
         eff_off = max(0, (max(1, int(page or 1)) - 1) * eff_lim)
         return ctx.subtitles.list_plot_tag_scenes(
             want, limit=eff_lim, offset=eff_off, sign_fn=_sign_fn(ctx),
-            allowed_library_keys=resolve_allowed_library_keys(ctx, _u),
+            allowed_library_keys=allowed,
         )
 
     @router.get("/visual-channels")

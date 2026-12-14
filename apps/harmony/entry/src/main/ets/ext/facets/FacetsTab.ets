@@ -1,7 +1,7 @@
 import { router } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { httpGet, httpPost } from '../../common/Http';
-import { Store } from '../../common/Store';
+import { AccountSession, Store } from '../../common/Store';
 import { Theme } from '../../common/Theme';
 import { NavBarWatch } from '../../common/NavBarWatch';
 import { Personalize } from '../../common/Personalize';
@@ -15,7 +15,9 @@ import { ImmersiveGlass } from '../../common/ImmersiveGlass';
 import {
   FacetItem, FacetList, FacetParams, FacetPick, facetLabel, pickOf, safeFacetList
 } from './FacetTypes';
-import { PlotTagItem, PlotTagPageParams, fetchPlotTags } from '../../common/ChaptersApi';
+import {
+  PlotTagItem, PlotTagPageParams, collectPlotCovers, fetchPlotTags, plotTagDisplayCount
+} from '../../common/ChaptersApi';
 
 const PAGE_SIZE: number = 40;
 
@@ -27,6 +29,7 @@ const PAGE_SIZE: number = 40;
  * 于是每一刀都是「空页 + 转圈」。这里按 `kind` 各留一份上次结果：
  * 重建时先铺出来（零等待），再静默换新。
  */
+let FAC_SESSION: AccountSession | undefined = undefined;
 let FAC_CACHE: Map<string, FacetItem[]> = new Map<string, FacetItem[]>();
 let FAC_TOTAL: Map<string, number> = new Map<string, number>();
 
@@ -121,7 +124,21 @@ export struct FacetsTab {
     ];
   }
 
+  private loadRequest: number = 0;
+
+  private useCurrentAccount(): boolean {
+    const owner: AccountSession | undefined = FAC_SESSION;
+    if (owner !== undefined && Store.I.isSessionCurrent(owner)) {
+      return true;
+    }
+    FAC_CACHE.clear();
+    FAC_TOTAL.clear();
+    FAC_SESSION = Store.I.captureSession();
+    return false;
+  }
+
   aboutToAppear(): void {
+    this.useCurrentAccount();
     // 切回本 tab（TabContent 重建）：先铺上次的列表，**不转圈**，再静默换新
     const cached: FacetItem[] | undefined = FAC_CACHE.get(this.kind);
     if (cached !== undefined && cached.length > 0) {
@@ -136,6 +153,7 @@ export struct FacetsTab {
   }
 
   aboutToDisappear(): void {
+    this.loadRequest++;
     if (this.tipTimer >= 0) {
       clearTimeout(this.tipTimer);
       this.tipTimer = -1;
@@ -143,6 +161,10 @@ export struct FacetsTab {
   }
 
   onRefresh(): void {
+    if (!this.useCurrentAccount()) {
+      this.reload();
+      return;
+    }
     // 外部刷新：有内容就静默换，别清空重来
     if (this.items.length > 0) {
       this.load(0, false);
@@ -250,35 +272,50 @@ export struct FacetsTab {
   }
 
   private async load(offset: number, append: boolean): Promise<void> {
+    const request: number = ++this.loadRequest;
+    const session: AccountSession = Store.I.captureSession();
     if (this.kind === 'plot') {
       try {
-        const list: PlotTagItem[] = await fetchPlotTags(false, 120, this.keyword);
+        const list: PlotTagItem[] = await fetchPlotTags(true, 120, this.keyword);
+        if (this.loadRequest !== request || !Store.I.isSessionCurrent(session)) { return; }
         const mapped: FacetItem[] = [];
         for (let i = 0; i < list.length; i++) {
-          const p = list[i];
+          const p: PlotTagItem = list[i];
+          const cnt: number = plotTagDisplayCount(p);
+          if (cnt <= 0) {
+            continue;
+          }
+          const hCovers: string[] = collectPlotCovers(p.covers, p.cover);
           const f: FacetItem = {
             id: p.id,
             name: p.name,
-            count: p.count === undefined ? 0 : p.count,
-            posters: p.cover !== undefined && p.cover.length > 0 ? [p.cover] : [],
+            count: cnt,
+            posters: hCovers,
             posterItems: [],
             topTags: [],
-            isFavorite: false,
+            isFavorite: p.isFavorite === true,
             logo: '',
             lastRelease: '',
             lastIngest: '',
             isHidden: false,
             prefixes: [],
-            cover: ''
+            cover: hCovers.length > 0 ? hCovers[0] : ''
           };
-          mapped.push(f);
+          if (!this.onlyFav || f.isFavorite) {
+            mapped.push(f);
+          }
         }
         this.items = mapped;
         this.total = mapped.length;
+        this.error = '';
         FAC_CACHE.set(this.kind, this.items);
         FAC_TOTAL.set(this.kind, this.total);
       } catch (e) {
-        this.error = '剧情桥段加载失败';
+        if (this.loadRequest !== request || !Store.I.isSessionCurrent(session)) { return; }
+        if (this.items.length === 0) {
+          this.total = 0;
+          this.error = '暂时读不到剧情桥段，请检查连接后重试';
+        }
       }
       this.loading = false;
       this.loadingMore = false;
@@ -286,6 +323,7 @@ export struct FacetsTab {
     }
     try {
       const text: string = await httpGet(this.buildUrl(offset), Store.I.token);
+      if (this.loadRequest !== request || !Store.I.isSessionCurrent(session)) { return; }
       const data: FacetList = safeFacetList(JSON.parse(text) as FacetList);
       this.items = append ? this.items.concat(data.items) : data.items;
       this.total = data.total;
@@ -296,6 +334,7 @@ export struct FacetsTab {
         FAC_TOTAL.set(this.kind, this.total);
       }
     } catch (err) {
+      if (this.loadRequest !== request || !Store.I.isSessionCurrent(session)) { return; }
       const e = err as BusinessError;
       console.error(`[amane] facets: ${e.code} ${e.message}`);
       if (!append) {
@@ -518,17 +557,21 @@ export struct FacetsTab {
     if (f.id <= 0) {
       return;
     }
+    const session: AccountSession = Store.I.captureSession();
+    const kind: string = this.kind;
     const want: boolean = !f.isFavorite;
     this.applyFav(f.id, want);
     const body: string = JSON.stringify({ favorite: want });
     try {
       await httpPost(`${Store.I.user}/api/user/facets/${this.kind}/${f.id}/favorite`, Store.I.token, body);
+      if (kind !== this.kind || !Store.I.isSessionCurrent(session)) { return; }
       if (this.onlyFav && !want) {
         this.reload();
       }
     } catch (err) {
       const e = err as BusinessError;
       console.error(`[amane] facet favorite: ${e.code} ${e.message}`);
+      if (kind !== this.kind || !Store.I.isSessionCurrent(session)) { return; }
       this.applyFav(f.id, !want);
       this.showTip(e.code === 404
         ? `服务端未启用分类收藏（${Store.I.user}，需 1.3.3+）`
@@ -548,11 +591,41 @@ export struct FacetsTab {
         id: it.id, name: it.name, count: it.count, posters: it.posters,
         posterItems: it.posterItems,
         topTags: it.topTags,
-        isFavorite: fav, lastRelease: it.lastRelease, lastIngest: it.lastIngest,
+        isFavorite: fav, cover: it.cover, lastRelease: it.lastRelease, lastIngest: it.lastIngest,
         isHidden: it.isHidden, prefixes: it.prefixes, logo: it.logo
       });
     }
     this.items = next;
+    FAC_CACHE.set(this.kind, next);
+  }
+
+  private advancePlotCover(id: number, failed: string): void {
+    const next: FacetItem[] = [];
+    let changed: boolean = false;
+    for (let i = 0; i < this.items.length; i++) {
+      const it: FacetItem = this.items[i];
+      if (it.id !== id || !failed || it.cover !== failed) {
+        next.push(it);
+        continue;
+      }
+      const cur: string = it.cover !== undefined && it.cover !== null ? it.cover : '';
+      const idx: number = cur.length > 0 ? it.posters.indexOf(cur) : -1;
+      const nextCover: string = idx >= 0 && idx + 1 < it.posters.length ? it.posters[idx + 1] : '';
+      const nextPosters: string[] = nextCover.length > 0 ? it.posters : [];
+      changed = true;
+      const updated: FacetItem = {
+        id: it.id, name: it.name, count: it.count, posters: nextPosters,
+        posterItems: it.posterItems,
+        topTags: it.topTags,
+        isFavorite: it.isFavorite, lastRelease: it.lastRelease, lastIngest: it.lastIngest,
+        isHidden: it.isHidden, prefixes: it.prefixes, logo: it.logo,
+        cover: nextCover
+      };
+      next.push(updated);
+    }
+    if (changed) {
+      this.items = next;
+    }
   }
 
   /**
@@ -572,6 +645,11 @@ export struct FacetsTab {
               .objectFit(ImageFit.Cover)
               .backgroundColor(Theme.CARD_HI)
               .alt($r('app.media.placeholder'))
+              .onError(() => {
+                if (this.kind === 'plot') {
+                  this.advancePlotCover(f.id, f.cover === undefined ? '' : f.cover);
+                }
+              })
           } else if (f.posters.length === 0) {
             Column() {
               Text(this.kind === 'series' ? '系' : '#')
@@ -1098,7 +1176,7 @@ export struct FacetsTab {
               }
             }, (f: FacetItem) => `facet-${this.kind}-${f.id}-${f.name}-${f.isFavorite ? 1 : 0}` +
               `-${this.selecting ? 1 : 0}${this.isPicked(f.id) ? 1 : 0}` +
-              `${f.cover === undefined || f.cover === null || f.cover.length === 0 ? 0 : 1}`)
+              `-${this.kind === 'plot' && f.cover !== undefined && f.cover !== null ? f.cover : (f.cover === undefined || f.cover === null || f.cover.length === 0 ? '0' : '1')}`)
 
             if (this.items.length < this.total) {
               GridItem() {
