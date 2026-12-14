@@ -1118,7 +1118,12 @@ class SubtitlePlotService:
             if int(s["is_strm"] or 0) or str(s["library_key"] or "") in cloud_keys:
                 continue
             vp = Path(str(s["file_path"] or ""))
-            if not vp.is_file():
+            if is_path_on_cloud_mount(vp, _cloud_roots):
+                continue
+            try:
+                if not vp.is_file():
+                    continue
+            except OSError:
                 continue
             extracted = self.extract_embedded_subtitle(vp)
             if extracted and len(extracted.strip()) >= 20:
@@ -1305,9 +1310,9 @@ class SubtitlePlotService:
         scored_cands: list[tuple[int, int, list[SubtitleCue], str, bool, dict[str, Any]]] = []
         for order_i, s in enumerate(subs):
             p = Path(s["path"])
-            if not p.is_file():
-                continue
             try:
+                if not p.is_file():
+                    continue
                 raw = p.read_bytes()
                 txt, _ = decode_subtitle_bytes(raw)
                 cues = parse_subtitle_cues(txt)
@@ -2638,29 +2643,34 @@ class SubtitlePlotService:
             if not fp:
                 continue
             vp = Path(fp)
-            if vp.parent.is_dir() and os.access(vp.parent, os.W_OK):
-                pair = (vp.parent, vp.stem or num)
-                if pair not in targets:
-                    targets.append(pair)
+            if is_path_on_cloud_mount(vp, _cloud_roots):
+                continue
+            try:
+                if vp.parent.is_dir() and os.access(vp.parent, os.W_OK):
+                    pair = (vp.parent, vp.stem or num)
+                    if pair not in targets:
+                        targets.append(pair)
+            except OSError:
+                continue
         written: list[str] = []
         now = utc_now_iso()
         for folder, stem in targets:
             target = folder / f"{stem}.{lang_tag}{ext}"
-            if target.exists():
-                with self.db.user_db() as uconn:
-                    is_own = bool(
-                        uconn.execute(
-                            "SELECT 1 FROM subtitle_owned WHERE canonical_key = ? AND filename = ?",
-                            (canonical_key, target.name),
-                        ).fetchone()
-                    )
-                if not is_own:
-                    for i in range(2, 10):
-                        alt = folder / f"{stem}.{lang_tag}-{i}{ext}"
-                        if not alt.exists():
-                            target = alt
-                            break
             try:
+                if target.exists():
+                    with self.db.user_db() as uconn:
+                        is_own = bool(
+                            uconn.execute(
+                                "SELECT 1 FROM subtitle_owned WHERE canonical_key = ? AND filename = ?",
+                                (canonical_key, target.name),
+                            ).fetchone()
+                        )
+                    if not is_own:
+                        for i in range(2, 10):
+                            alt = folder / f"{stem}.{lang_tag}-{i}{ext}"
+                            if not alt.exists():
+                                target = alt
+                                break
                 target.write_text(text, encoding="utf-8", newline="\n")
             except OSError:
                 continue
@@ -2775,13 +2785,18 @@ class SubtitlePlotService:
                     return self._store_cached_subtitle(bytes(buf), canonical_key=canonical_key, filename=fname, source="url")
         raise ValueError("远程字幕重定向次数过多")
 
-    def list_item_subtitles(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
-        disc = self.discover_subtitles(canonical_key, include_cloud=True)
+    def list_item_subtitles(
+        self, canonical_key: str, *, user_id: int = 1, include_cloud: bool = True
+    ) -> dict[str, Any]:
+        disc = self.discover_subtitles(canonical_key, include_cloud=include_cloud)
         local_list = []
         for d in disc:
             if d["source"] == "local":
                 p = Path(d["path"])
-                sz = p.stat().st_size if p.is_file() else 0
+                try:
+                    sz = p.stat().st_size if p.is_file() else 0
+                except OSError:
+                    continue
                 local_list.append({"name": d["filename"], "size": sz, "lang": lang_tag_of("", d["filename"])})
 
         cached_list = []

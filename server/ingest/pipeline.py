@@ -291,7 +291,7 @@ class AutoIngestPipeline:
                     "library_key=excluded.library_key, file_path=excluded.file_path, "
                     "has_nfo=excluded.has_nfo, is_non_standard=excluded.is_non_standard, "
                     "stage=CASE WHEN ingest_pipeline_jobs.state IN ('done','failed') THEN 0 ELSE ingest_pipeline_jobs.stage END, "
-                    "state='pending', updated_at=excluded.updated_at",
+                    "state='pending', last_error='', updated_at=excluded.updated_at",
                     (ck, lkey, fp, has_nfo, is_ns, now, now),
                 )
                 enqueued_cks.append(ck)
@@ -580,7 +580,7 @@ class AutoIngestPipeline:
                 return {"ok": False, "reason": "job_not_found"}
             job = dict(row)
             uconn.execute(
-                "UPDATE ingest_pipeline_jobs SET state = 'running', attempts = attempts + 1, updated_at = ? "
+                "UPDATE ingest_pipeline_jobs SET state = 'running', attempts = attempts + 1, last_error = '', updated_at = ? "
                 "WHERE canonical_key = ?",
                 (utc_now_iso(), canonical_key),
             )
@@ -1018,7 +1018,7 @@ class AutoIngestPipeline:
 
         # 3. Companion local subtitles + 1s lossless embedded soft-sub extraction (STRICTLY skipped on cloud/strm!)
         try:
-            subs = self.subtitles.discover_subtitles(ck, include_cloud=not (is_cloud or is_strm))
+            subs = self.subtitles.discover_subtitles(ck, include_cloud=False)
             out["local_subtitles"] = len(subs)
             if not subs and not is_cloud and not is_strm:
                 ext_res = self.subtitles.extract_embedded_soft_sub(ck)
@@ -1049,7 +1049,7 @@ class AutoIngestPipeline:
 
         # Already has local or cached subtitle, OR already split into chapters? (NEVER scan cloud FUSE mounts!)
         disc = self.subtitles.discover_subtitles(ck, include_cloud=False)
-        cached = self.subtitles.list_item_subtitles(ck, user_id=user_id).get("cached") or []
+        cached = self.subtitles.list_item_subtitles(ck, user_id=user_id, include_cloud=False).get("cached") or []
         with self.db.user_db() as uconn:
             has_chapters = uconn.execute(
                 "SELECT 1 FROM media_chapters WHERE canonical_key = ? AND status = 'ok' LIMIT 1",

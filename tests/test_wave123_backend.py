@@ -2991,6 +2991,76 @@ def test_ingest_reuses_existing_metadata_and_batch_retries_same_error(client, mo
     assert r_all["ok"] is True and r_all["retried"] == 1 and r_all["canonical_keys"] == ["OTHER-1"]
 
 
+def test_list_item_subtitles_and_stage3_never_touch_cloud_fuse(client, tmp_path, monkeypatch):
+    import errno
+    from pathlib import Path
+
+    ctx = client.app.state.ctx
+    local_dir = tmp_path / "local_ok"
+    cloud_dir = tmp_path / "cloud_fuse_dead"
+    local_dir.mkdir()
+    cloud_dir.mkdir()
+    local_vid = local_dir / "ABF-319-cracked.mp4"
+    local_vid.write_bytes(b"v")
+    cloud_vid = cloud_dir / "ABF-319-cracked.mp4"
+    cloud_vid.write_bytes(b"v")
+    cloud_sub = cloud_dir / "ABF-319-cracked.zh.srt"
+    cloud_sub.write_text("1\n00:00:01,000 --> 00:00:02,000\nhello\n", encoding="utf-8")
+
+    with ctx.db.catalog_db() as cconn:
+        cconn.execute(
+            "INSERT INTO libraries(library_key, name, provider, root_path, config_json, created_at, updated_at) "
+            "VALUES('loc_s3', '本地', 'local', ?, '{\"is_cloud_mount\": false}', '2026-12-14', '2026-12-14'),"
+            "('cld_s3', '网盘', 'local', ?, '{\"is_cloud_mount\": true}', '2026-12-14', '2026-12-14')",
+            (str(local_dir), str(cloud_dir)),
+        )
+        cur = cconn.execute(
+            "INSERT INTO catalog_items(canonical_key, number, title, content_type, created_at, updated_at) "
+            "VALUES('ABF-319', 'ABF-319', 'Test', 'jav', '2026-12-14', '2026-12-14')"
+        )
+        iid = int(cur.lastrowid)
+        cconn.execute(
+            "INSERT INTO catalog_sources(item_id, library_key, provider, file_path, is_online, is_strm, created_at, updated_at) "
+            "VALUES(?, 'loc_s3', 'local', ?, 1, 0, '2026-12-14', '2026-12-14'),"
+            "(?, 'cld_s3', 'local', ?, 1, 0, '2026-12-14', '2026-12-14')",
+            (iid, str(local_vid), iid, str(cloud_vid)),
+        )
+
+    # list_item_subtitles(include_cloud=False) MUST skip cloud_fuse_dead completely
+    res_no_cloud = ctx.subtitles.list_item_subtitles("ABF-319", include_cloud=False)
+    assert res_no_cloud["local"] == []
+
+    # Even if include_cloud=True hits ENOTCONN on Path.is_file/stat, it MUST NOT raise
+    orig_is_file = Path.is_file
+
+    def _boom_file(self):
+        if "cloud_fuse_dead" in str(self):
+            raise OSError(errno.ENOTCONN if hasattr(errno, "ENOTCONN") else 107, "Transport endpoint is not connected", str(self))
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _boom_file)
+    res_cloud_err = ctx.subtitles.list_item_subtitles("ABF-319", include_cloud=True)
+    assert res_cloud_err["local"] == []
+
+    # Stage 3 passes include_cloud=False into list_item_subtitles and completes cleanly
+    seen_flags = []
+    orig_list = ctx.subtitles.list_item_subtitles
+
+    def _spy_list(ck, *, user_id=1, include_cloud=True):
+        seen_flags.append(include_cloud)
+        return orig_list(ck, user_id=user_id, include_cloud=include_cloud)
+
+    monkeypatch.setattr(ctx.subtitles, "list_item_subtitles", _spy_list)
+    monkeypatch.setattr(ctx.subtitles, "auto_match_one", lambda *a, **kw: {"ok": False, "saved": False, "reason": "no_candidate"})
+    st3 = ctx.ingest_pipeline._run_stage3(
+        {"canonical_key": "ABF-319", "library_key": "loc_s3", "file_path": str(local_vid), "is_non_standard": False},
+        {},
+    )
+    assert seen_flags == [False]
+    assert st3["matched"] is False
+
+
+
 
 
 

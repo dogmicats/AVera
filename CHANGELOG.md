@@ -3,7 +3,17 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-14 10:25
+## [0.3.5-m3.5.1] - 2026-12-14 10:50
+
+> 影响前序版本：彻底堵死入库阶段 2/3 与字幕清单中所有可能触碰网盘挂载目录的路径：`list_item_subtitles()` 新增 `include_cloud` 开关并在阶段 3 固定传入 `include_cloud=False`，同时将 `list_item_subtitles`、`extract_embedded_soft_sub`、`load_cues_with_source`、`_try_write_local_sidecar` 的磁盘探测全部收入 `try/except OSError` 与网盘路径隔离；入库重排与启动执行时自动清空旧错误文案。
+
+### Fixed (堵死入库阶段 2/3 与字幕清单残余网盘 FUSE 探测漏网点)
+- **字幕服务与入库管线 (`server/ai/subtitles.py`, `server/ingest/pipeline.py`, `tests/test_wave123_backend.py`)**:
+  - `list_item_subtitles()` 支持 `include_cloud` 参数并对 `p.is_file()`/`p.stat()` 捕获 `OSError`；`_run_stage2` 与 `_run_stage3` 统一固定 `include_cloud=False`；
+  - `extract_embedded_soft_sub`、`load_cues_with_source`、`_try_write_local_sidecar` 补充 `is_path_on_cloud_mount` 与 `OSError` 保护；`enqueue_from_scan` 与 `process_job` 启动时清空 `last_error`；
+  - 新增 `test_list_item_subtitles_and_stage3_never_touch_cloud_fuse` 回归单测。
+
+### Previous Batch (`0.3.5-m3.5.1`, 2026-12-14 10:25)
 
 > 影响前序版本：① **已有元数据影片新增文件不再重复触发外网刮削**：`IngestPipeline._run_stage1` 新增 `_has_existing_metadata()` 检测，对已有标题+海报+演员/简介/标签/日期的影片自动复用既有档案（`reused_existing_meta: true`），只绑定新文件与更新版本/订阅池，零外网刮削；② **入库流水失败任务支持一键批量重试与同类批量重试 + 明确行内反馈**：新增 `POST /api/v1/ingest/pipeline/retry` 与 `GET /api/v1/ingest/pipeline/status?state=failed`，前端每条记录支持独立加载态与行内结果提示，并提供「仅看失败」「一键重试全部失败」「重试同类 (N)」与 2 秒自动进度刷新。
 
