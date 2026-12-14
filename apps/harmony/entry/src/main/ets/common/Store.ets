@@ -9,6 +9,7 @@ import { imgCacheUrl } from './ImgCache';
 import { SecureVault } from './SecureVault';
 import { safeStreams } from './Safe';
 import { DiscoveredServer, healLanUrlByServerId } from './LanDiscovery';
+import { ExperienceFocus, FocusSessionInfo } from './ExperienceFocus';
 
 export interface StoreUserMe {
   user_id: number;
@@ -53,6 +54,29 @@ const SIGNED_URL_TTL_MS: number = 10 * 3600 * 1000;
 interface SignedUrlEntry {
   url: string;
   at: number;
+  scope: string;
+}
+
+/** 播放任务绑定的无密会话快照：用于识别换号/登出/切服务器，绝不包含原始凭据。 */
+export interface AccountSession {
+  accountEpoch: number;
+  serverId: string;
+  userId: number;
+  username: string;
+  tokenHash: string;
+  lanBase: string;
+  wanBase: string;
+}
+
+function tokenFingerprint(raw: string): string {
+  if (raw.length === 0) {
+    return '';
+  }
+  let h: number = 5381;
+  for (let i = 0; i < raw.length; i++) {
+    h = (((h << 5) + h) + raw.charCodeAt(i)) | 0;
+  }
+  return `${raw.length}:${(h >>> 0).toString(16)}`;
 }
 
 export function trimBase(raw: string): string {
@@ -104,6 +128,8 @@ export class Store {
   coverDirty: boolean = false;
   private detailCache: Map<number, ItemDetail> = new Map<number, ItemDetail>();
   private signedPlayUrls: Map<string, SignedUrlEntry> = new Map<string, SignedUrlEntry>();
+  private sessionEpoch: number = 1;
+  private accountEpoch: number = 1;
   private vaultPromise: Promise<void> | undefined = undefined;
   mode: string = MODE_AUTO;
   ready: boolean = false;
@@ -112,6 +138,25 @@ export class Store {
   gachaAuto: boolean = false;
 
   private store: preferences.Preferences | undefined = undefined;
+
+  constructor() {
+    ExperienceFocus.bindSessionProvider((): FocusSessionInfo => this.focusSessionInfo());
+  }
+
+  private focusSessionInfo(): FocusSessionInfo {
+    const uid: number = this.me !== undefined ? this.me.user_id : 0;
+    const uname: string = this.me !== undefined ? this.me.username : '';
+    const tokHash: string = tokenFingerprint(this.token);
+    const hasBase: boolean = this.user.startsWith('http://') || this.user.startsWith('https://');
+    const accountKey: string = `${this.accountEpoch}|${this.serverId}|${uid}|${uname}|${tokHash}`;
+    return {
+      baseUrl: hasBase ? this.user : '',
+      token: this.token,
+      ready: this.ready && hasBase,
+      loggedIn: this.ready && hasBase && this.token.trim().length > 0,
+      accountKey: accountKey
+    };
+  }
 
   configured(): boolean {
     return this.lanUser.length > 0 || this.lanAmane.length > 0 || this.wanAmane.length > 0 || this.wanUser.length > 0;
@@ -184,10 +229,12 @@ export class Store {
       this.store.putSync(KEY_GACHA_AUTO, this.gachaAuto);
       await this.store.flush();
       await SecureVault.saveToken(this.store, this.token, KEY_TOKEN_LEGACY);
+      this.sessionEpoch++;
       this.signedPlayUrls.clear();
+      ExperienceFocus.syncSession();
     } catch (error) {
       const err = error as BusinessError;
-      console.error(`[avera] saveAsync prefs: ${err.code} ${err.message}`);
+      console.error(`[avera] saveAsync prefs: ${err.code}`);
     }
   }
 
@@ -214,12 +261,14 @@ export class Store {
       });
       // Token 只存 HUKS 密文，绝不落明文
       SecureVault.saveToken(this.store, this.token, KEY_TOKEN_LEGACY).catch((error: BusinessError) => {
-        console.error(`[avera] vault save: ${error.code} ${error.message}`);
+        console.error(`[avera] vault save: ${error.code}`);
       });
+      this.sessionEpoch++;
       this.signedPlayUrls.clear();
+      ExperienceFocus.syncSession();
     } catch (error) {
       const err = error as BusinessError;
-      console.error(`[avera] save prefs: ${err.code} ${err.message}`);
+      console.error(`[avera] save prefs: ${err.code}`);
     }
   }
 
@@ -254,9 +303,15 @@ export class Store {
 
   useLan(): void {
     const u: string = this.lanUser.length > 0 ? this.lanUser : this.lanAmane;
+    const changed: boolean = this.user !== u || this.onWan;
     this.amane = this.lanAmane.length > 0 ? this.lanAmane : u;
     this.user = u;
     this.onWan = false;
+    if (changed) {
+      this.sessionEpoch++;
+      this.signedPlayUrls.clear();
+      ExperienceFocus.syncSession();
+    }
   }
 
   async preferLanForPlay(): Promise<boolean> {
@@ -275,9 +330,16 @@ export class Store {
   }
 
   useWan(): void {
+    const u: string = this.wanUser.length > 0 ? this.wanUser : this.wanAmane;
+    const changed: boolean = this.user !== u || !this.onWan;
     this.amane = this.wanAmane;
-    this.user = this.wanUser.length > 0 ? this.wanUser : this.wanAmane;
+    this.user = u;
     this.onWan = true;
+    if (changed) {
+      this.sessionEpoch++;
+      this.signedPlayUrls.clear();
+      ExperienceFocus.syncSession();
+    }
   }
 
   isAdmin(): boolean {
@@ -304,7 +366,18 @@ export class Store {
   }
 
   applyMe(me: StoreUserMe | undefined): void {
+    const prev: StoreUserMe | undefined = this.me;
+    const userChanged: boolean = prev !== undefined && (
+      me === undefined || prev.user_id !== me.user_id || prev.username !== me.username
+    );
     this.me = me;
+    if (userChanged) {
+      this.accountEpoch++;
+      this.sessionEpoch++;
+      this.detailCache.clear();
+      this.signedPlayUrls.clear();
+      ExperienceFocus.resetSession();
+    }
     const isAdm: boolean = this.isAdmin();
     AppStorage.setOrCreate('averaUserRole', me !== undefined ? me.role : 'admin');
     AppStorage.setOrCreate('averaUserName', me !== undefined ? me.username : '');
@@ -318,6 +391,8 @@ export class Store {
   }
 
   async clearAuthForSwitch(): Promise<void> {
+    this.accountEpoch++;
+    this.sessionEpoch++;
     this.token = '';
     this.ready = false;
     this.me = undefined;
@@ -325,8 +400,59 @@ export class Store {
     this.favIds.clear();
     this.detailCache.clear();
     this.signedPlayUrls.clear();
+    ExperienceFocus.resetSession();
     this.applyMe(undefined);
     await this.saveAsync();
+  }
+
+  /** 捕获当前账号与服务器会话快照（不含明文凭据），用于阻断换号后的旧任务回写。 */
+  captureSession(): AccountSession {
+    const lan: string = this.lanUser.length > 0 ? this.lanUser : this.lanAmane;
+    const wan: string = this.wanUser.length > 0 ? this.wanUser : this.wanAmane;
+    return {
+      accountEpoch: this.accountEpoch,
+      serverId: this.serverId,
+      userId: this.me !== undefined ? this.me.user_id : 0,
+      username: this.me !== undefined ? this.me.username : '',
+      tokenHash: tokenFingerprint(this.token),
+      lanBase: lan,
+      wanBase: wan
+    };
+  }
+
+  /** 判断先前捕获的会话是否仍然归属当前账号与同一服务器（允许同服 LAN/WAN 切换）。 */
+  isSessionCurrent(bound: AccountSession): boolean {
+    if (bound.accountEpoch !== this.accountEpoch) {
+      return false;
+    }
+    const curHash: string = tokenFingerprint(this.token);
+    if (bound.tokenHash.length > 0 && curHash !== bound.tokenHash) {
+      return false;
+    }
+    if (bound.tokenHash.length === 0 && curHash.length > 0) {
+      return false;
+    }
+    if (bound.serverId.length > 0 && this.serverId.length > 0 && bound.serverId !== this.serverId) {
+      return false;
+    }
+    if (bound.userId > 0 && this.me !== undefined && this.me.user_id !== bound.userId) {
+      return false;
+    }
+    if (bound.username.length > 0 && this.me !== undefined && this.me.username !== bound.username) {
+      return false;
+    }
+    if (bound.serverId.length === 0 && this.serverId.length === 0) {
+      if (this.user.length > 0 && this.user !== bound.lanBase && this.user !== bound.wanBase) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private streamCacheScope(): string {
+    const uid: number = this.me !== undefined ? this.me.user_id : 0;
+    const uname: string = this.me !== undefined ? this.me.username : '';
+    return `${this.sessionEpoch}|${this.accountEpoch}|${this.user}|${this.serverId}|${this.playbackSource}|${uid}|${uname}|${tokenFingerprint(this.token)}`;
   }
 
   async resolve(): Promise<string> {
@@ -353,7 +479,7 @@ export class Store {
           this.lanUser = trimBase(healed.url);
           this.save();
           lanOk = true;
-          console.info(`[avera] LAN IP self-healed to ${this.lanAmane} (server_id=${this.serverId})`);
+          console.info('[avera] LAN IP self-healed');
         }
       } catch (_ignored) {
         // ignore healing failure and fall back to WAN
@@ -417,6 +543,7 @@ export class Store {
       ? cfg.playback_source : 'avera.local';
     this.libraries = Array.isArray(cfg.libraries) ? cfg.libraries : [];
     this.ready = true;
+    ExperienceFocus.onSessionReady();
   }
 
   async loadFavIds(): Promise<void> {
@@ -462,17 +589,66 @@ export class Store {
     return true;
   }
 
-  /** 将服务端返回的短期 HMAC 签名流地址写入内存缓存。 */
-  cacheSignedStreams(metadataId: number, streams: StreamItem[]): void {
+  private purgeSignedUrlsFor(metadataId: number): void {
+    const prefix: string = `${metadataId}:`;
+    const staleKeys: string[] = [];
+    this.signedPlayUrls.forEach((_entry: SignedUrlEntry, k: string) => {
+      if (k.startsWith(prefix)) {
+        staleKeys.push(k);
+      }
+    });
+    for (let i = 0; i < staleKeys.length; i++) {
+      this.signedPlayUrls.delete(staleKeys[i]);
+    }
+  }
+
+  private getValidSignedUrl(cacheKey: string, expectedScope: string): string {
+    const hit: SignedUrlEntry | undefined = this.signedPlayUrls.get(cacheKey);
+    if (hit === undefined) {
+      return '';
+    }
+    if (hit.scope !== expectedScope || Date.now() - hit.at >= SIGNED_URL_TTL_MS) {
+      this.signedPlayUrls.delete(cacheKey);
+      return '';
+    }
+    return hit.url;
+  }
+
+  private fallbackPlayUrl(metadataId: number, fileKey: string): string {
+    const base: string = `${this.user}/api/user/play/${this.playbackSource}/${metadataId}`;
+    return fileKey.length > 0 ? `${base}?key=${encodeURIComponent(fileKey)}` : base;
+  }
+
+  /** 判断指定版本是否已有本地离线缓存。 */
+  hasOfflineCache(metadataId: number, fileKey: string): boolean {
+    const key: string = fileKey.trim();
+    if (metadataId <= 0 || key.length === 0) {
+      return false;
+    }
+    return Downloader.localPathOf(metadataId, key).length > 0;
+  }
+
+  /** 将服务端返回的短期 HMAC 签名流地址写入内存缓存（绑定当前服务器与账号作用域）。 */
+  cacheSignedStreams(metadataId: number, streams: StreamItem[], scope: string = '', baseUser: string = ''): void {
+    const useScope: string = scope.length > 0 ? scope : this.streamCacheScope();
+    if (useScope !== this.streamCacheScope()) {
+      return;
+    }
+    const useBase: string = baseUser.length > 0 ? baseUser : this.user;
     const now: number = Date.now();
+    // 先清掉该条目的旧缓存，避免已失效/已下线版本在刷新后残留复活
+    this.purgeSignedUrlsFor(metadataId);
     for (let i = 0; i < streams.length; i++) {
       const s: StreamItem = streams[i];
       if (s.url !== undefined && s.url.length > 0) {
         const full: string = s.url.startsWith('http://') || s.url.startsWith('https://')
-          ? s.url : `${this.user}${s.url}`;
-        this.signedPlayUrls.set(`${metadataId}:${s.key}`, { url: full, at: now });
+          ? s.url : `${useBase}${s.url}`;
+        const key: string = s.key.trim();
+        if (key.length > 0) {
+          this.signedPlayUrls.set(`${metadataId}:${key}`, { url: full, at: now, scope: useScope });
+        }
         if (i === 0) {
-          this.signedPlayUrls.set(`${metadataId}:`, { url: full, at: now });
+          this.signedPlayUrls.set(`${metadataId}:`, { url: full, at: now, scope: useScope });
         }
       }
     }
@@ -483,73 +659,94 @@ export class Store {
    * 未命中缓存时调用方应优先使用 `await ensurePlaySource(id, key)` 获取最新签名。
    */
   playUrl(metadataId: number, fileKey: string = ''): string {
-    const cacheKey: string = `${metadataId}:${fileKey}`;
-    const hit: SignedUrlEntry | undefined = this.signedPlayUrls.get(cacheKey);
-    if (hit !== undefined && Date.now() - hit.at < SIGNED_URL_TTL_MS) {
-      return hit.url;
+    const key: string = fileKey.trim();
+    const curScope: string = this.streamCacheScope();
+    const hit: string = this.getValidSignedUrl(`${metadataId}:${key}`, curScope);
+    if (hit.length > 0) {
+      return hit;
     }
-    const defHit: SignedUrlEntry | undefined = this.signedPlayUrls.get(`${metadataId}:`);
-    if (fileKey.length === 0 && defHit !== undefined && Date.now() - defHit.at < SIGNED_URL_TTL_MS) {
-      return defHit.url;
+    if (key.length === 0) {
+      const defHit: string = this.getValidSignedUrl(`${metadataId}:`, curScope);
+      if (defHit.length > 0) {
+        return defHit;
+      }
     }
-    const base: string = `${this.user}/api/user/play/${this.playbackSource}/${metadataId}`;
-    return fileKey.length > 0 ? `${base}?key=${encodeURIComponent(fileKey)}` : base;
+    return this.fallbackPlayUrl(metadataId, key);
   }
 
   /**
    * 异步获取短期 HMAC 签名播放地址（`/api/v1/media/play/{sid}?mode=direct&exp=&sig=`），零 `?token=`。
+   * - 显式指定 fileKey 时只认该 key，找不到绝不回退到首条，而是按精确 key 降级；
+   * - 过期缓存立即淘汰，绝不复活；
+   * - 异步期间切换服务器/账号/链路时，丢弃返回且绝不入缓存。
    */
   async resolveSignedPlayUrl(metadataId: number, fileKey: string = ''): Promise<string> {
-    const cacheKey: string = `${metadataId}:${fileKey}`;
-    const hit: SignedUrlEntry | undefined = this.signedPlayUrls.get(cacheKey);
-    if (hit !== undefined && Date.now() - hit.at < SIGNED_URL_TTL_MS) {
-      return hit.url;
+    const key: string = fileKey.trim();
+    const reqScope: string = this.streamCacheScope();
+    const reqUser: string = this.user;
+    const reqSource: string = this.playbackSource;
+    const reqToken: string = this.token;
+    const cacheKey: string = `${metadataId}:${key}`;
+    const hit: string = this.getValidSignedUrl(cacheKey, reqScope);
+    if (hit.length > 0) {
+      return hit;
     }
     try {
       const text: string = await httpGet(
-        `${this.user}/api/user/streams/${encodeURIComponent(this.playbackSource)}/${metadataId}`,
-        this.token
+        `${reqUser}/api/user/streams/${encodeURIComponent(reqSource)}/${metadataId}`,
+        reqToken
       );
+      if (this.streamCacheScope() !== reqScope) {
+        return '';
+      }
       const parsed = JSON.parse(text) as StreamList;
       const items: StreamItem[] = safeStreams(parsed);
-      this.cacheSignedStreams(metadataId, items);
-      const exact: SignedUrlEntry | undefined = this.signedPlayUrls.get(cacheKey);
-      if (exact !== undefined) {
-        return exact.url;
+      this.cacheSignedStreams(metadataId, items, reqScope, reqUser);
+      if (key.length > 0) {
+        const exact: string = this.getValidSignedUrl(cacheKey, reqScope);
+        if (exact.length > 0) {
+          return exact;
+        }
+        return this.fallbackPlayUrl(metadataId, key);
       }
-      const first: SignedUrlEntry | undefined = this.signedPlayUrls.get(`${metadataId}:`);
-      if (first !== undefined) {
-        return first.url;
+      const first: string = this.getValidSignedUrl(`${metadataId}:`, reqScope);
+      if (first.length > 0) {
+        return first;
       }
     } catch (error) {
       const e = error as BusinessError;
-      console.info(`[avera] resolveSignedPlayUrl(${metadataId}): ${e.code} ${e.message}`);
+      console.info(`[avera] resolveSignedPlayUrl(${metadataId}) code=${e.code}`);
     }
-    return this.playUrl(metadataId, fileKey);
+    if (this.streamCacheScope() !== reqScope) {
+      return '';
+    }
+    return this.playUrl(metadataId, key);
   }
 
   /** 同步播放源：优先本地离线缓存，其次已缓存的 HMAC 签名流。 */
   playSource(metadataId: number, fileKey: string = ''): string {
-    if (fileKey.length > 0) {
-      const local: string = Downloader.localPathOf(metadataId, fileKey);
+    const key: string = fileKey.trim();
+    if (key.length > 0) {
+      const local: string = Downloader.localPathOf(metadataId, key);
       if (local.length > 0) {
-        Downloader.markOpened(metadataId, fileKey);
+        Downloader.markOpened(metadataId, key);
         return `file://${local}`;
       }
     }
-    return this.playUrl(metadataId, fileKey);
+    return this.playUrl(metadataId, key);
   }
 
   /** 异步播放源：优先本地离线缓存，否则确保拿到有效 12h HMAC 签名直链再交由 mpv 起播。 */
   async ensurePlaySource(metadataId: number, fileKey: string = ''): Promise<string> {
-    if (fileKey.length > 0) {
-      const local: string = Downloader.localPathOf(metadataId, fileKey);
+    const key: string = fileKey.trim();
+    if (key.length > 0) {
+      const local: string = Downloader.localPathOf(metadataId, key);
       if (local.length > 0) {
-        Downloader.markOpened(metadataId, fileKey);
+        Downloader.markOpened(metadataId, key);
         return `file://${local}`;
       }
     }
-    return this.resolveSignedPlayUrl(metadataId, fileKey);
+    return this.resolveSignedPlayUrl(metadataId, key);
   }
 
   localSubtitle(id: string): string {

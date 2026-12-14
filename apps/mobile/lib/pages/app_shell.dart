@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import '../core/app_state.dart';
+import '../core/experience_focus.dart';
 import '../theme/avera_theme.dart';
 import '../theme/avera_tokens.dart';
 import '../widgets/edge_light.dart';
@@ -110,6 +111,7 @@ class _AveraAppShellState extends State<AveraAppShell> {
       _minusOpen = false;
       _scrollAcc = 0;
     });
+    ExperienceFocusCoordinator.instance.notifyViewChanged();
   }
 
   void _startPressGlow(int idx) {
@@ -145,6 +147,10 @@ class _AveraAppShellState extends State<AveraAppShell> {
   Widget build(BuildContext context) {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
+    ExperienceFocusCoordinator.instance.syncSession(
+      api: app.api,
+      loggedIn: app.isLoggedIn,
+    );
 
     if (!app.initialized) {
       return Scaffold(
@@ -181,32 +187,54 @@ class _AveraAppShellState extends State<AveraAppShell> {
           IndexedStack(
             index: _tab,
             children: [
-              HomePage(
-                onOpenLibrary: (libKey) {
-                  setState(() {
-                    _selectedLibKey = libKey;
-                    _tab = 1;
-                    _navHidden = false;
-                  });
-                },
-                onOpenSearch: () => _selectTab(3),
-                onOpenShorts: () => setState(() => _minusOpen = true),
-                onScrollDelta: _onScrollDelta,
-              ),
-              LibraryPage(
-                initialLibraryKey: _selectedLibKey,
-                onOpenAdvancedFilter: () => Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const AdvancedFilterPage()),
+              ExperienceFocusBoundary(
+                occluded: _minusOpen || _tab != 0,
+                child: HomePage(
+                  onOpenLibrary: (libKey) {
+                    setState(() {
+                      _selectedLibKey = libKey;
+                      _tab = 1;
+                      _navHidden = false;
+                    });
+                    ExperienceFocusCoordinator.instance.notifyViewChanged();
+                  },
+                  onOpenSearch: () => _selectTab(3),
+                  onOpenShorts: () {
+                    setState(() => _minusOpen = true);
+                    ExperienceFocusCoordinator.instance.notifyViewChanged();
+                  },
+                  onScrollDelta: _onScrollDelta,
                 ),
-                onOpenPlaylists: () => Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const PlaylistsPage()),
-                ),
-                onScrollDelta: _onScrollDelta,
               ),
-              const ActorsPage(),
-              const DiscoverPage(),
-              ShortsPage(active: _tab == 4 && !_minusOpen),
-              const ProfilePage(),
+              ExperienceFocusBoundary(
+                occluded: _minusOpen || _tab != 1,
+                child: LibraryPage(
+                  initialLibraryKey: _selectedLibKey,
+                  onOpenAdvancedFilter: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const AdvancedFilterPage()),
+                  ),
+                  onOpenPlaylists: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const PlaylistsPage()),
+                  ),
+                  onScrollDelta: _onScrollDelta,
+                ),
+              ),
+              ExperienceFocusBoundary(
+                occluded: _minusOpen || _tab != 2,
+                child: const ActorsPage(),
+              ),
+              ExperienceFocusBoundary(
+                occluded: _minusOpen || _tab != 3,
+                child: const DiscoverPage(),
+              ),
+              ExperienceFocusBoundary(
+                occluded: true,
+                child: ShortsPage(active: _tab == 4 && !_minusOpen),
+              ),
+              ExperienceFocusBoundary(
+                occluded: _minusOpen || _tab != 5,
+                child: const ProfilePage(),
+              ),
             ],
           ),
 
@@ -236,11 +264,18 @@ class _AveraAppShellState extends State<AveraAppShell> {
                 onHorizontalDragEnd: (d) {
                   if ((d.primaryVelocity ?? 0) < -240) {
                     setState(() => _minusOpen = false);
+                    ExperienceFocusCoordinator.instance.notifyViewChanged();
                   }
                 },
                 child: Stack(
                   children: [
-                    ShortsPage(active: true, onClose: () => setState(() => _minusOpen = false)),
+                    ShortsPage(
+                      active: true,
+                      onClose: () {
+                        setState(() => _minusOpen = false);
+                        ExperienceFocusCoordinator.instance.notifyViewChanged();
+                      },
+                    ),
                   ],
                 ),
               ),

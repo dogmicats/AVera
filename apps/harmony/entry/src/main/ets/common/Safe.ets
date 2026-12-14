@@ -1,6 +1,6 @@
 import {
   CommentItem, HistoryItem, HomeData, HomeRow, IngestTask, ItemDetail, LibraryInfo, LibraryStats,
-  MediaFile, MediaItem, MediaPalette, StatKV,
+  MediaFile, MediaItem, MediaPalette, ResumeVersion, StatKV,
   PosterRef, StreamItem, StreamList, SuggestItem, SuggestResult, SuggestTotals, emptySuggestTotals,
   SearchHistoryItem, SearchHistoryList
 } from './Types';
@@ -93,7 +93,7 @@ export function safeItem(raw: MediaItem): MediaItem {
   const item: MediaItem = {
     id: 0, number: '', title: '', plot: '', actors: [], tags: [], studio: '', series: '',
     release: '', runtime: 0, content_type: '', score: 0, poster: '', fanart: '',
-    updated_at: '', position: 0, duration: 0
+    live_cover_wide: '', updated_at: '', position: 0, duration: 0
   };
   if (raw === undefined || raw === null) {
     return item;
@@ -113,6 +113,9 @@ export function safeItem(raw: MediaItem): MediaItem {
   item.score = num(raw.score);
   item.poster = str(raw.poster);
   item.fanart = str(raw.fanart);
+  const rawLiveWide: string | undefined = raw.live_cover_wide;
+  item.live_cover_wide = rawLiveWide !== undefined && rawLiveWide !== null &&
+    typeof rawLiveWide === 'string' ? rawLiveWide.trim() : '';
   item.updated_at = str(raw.updated_at);
   item.position = num(raw.position);
   item.duration = num(raw.duration);
@@ -151,7 +154,7 @@ export function safeItems(list: MediaItem[]): MediaItem[] {
 export function safeFile(raw: MediaFile): MediaFile {
   const file: MediaFile = {
     id: 0, path: '', size: 0, duration: 0, definition: '', mosaic: '',
-    has_subtitle_in_name: false, has_external_subtitle: false, library_id: 0
+    has_subtitle_in_name: false, has_external_subtitle: false, library_id: 0, is_online: true
   };
   if (raw === undefined || raw === null) {
     return file;
@@ -165,7 +168,39 @@ export function safeFile(raw: MediaFile): MediaFile {
   file.has_subtitle_in_name = Number(raw.has_subtitle_in_name) === 1;
   file.has_external_subtitle = Number(raw.has_external_subtitle) === 1;
   file.library_id = Math.trunc(num(raw.library_id));
+  if (raw.is_online === undefined || raw.is_online === null) {
+    file.is_online = true;
+  } else {
+    file.is_online = raw.is_online === true || Number(raw.is_online) !== 0;
+  }
   return file;
+}
+
+function safeResumeVersions(raw: ResumeVersion[] | undefined): ResumeVersion[] {
+  const out: ResumeVersion[] = [];
+  if (raw === undefined || raw === null || !Array.isArray(raw)) {
+    return out;
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const v: ResumeVersion = raw[i];
+    if (v === undefined || v === null) {
+      continue;
+    }
+    const fk: string = str(v.file_key).trim();
+    if (fk.length === 0) {
+      continue;
+    }
+    const pos: number = num(v.position);
+    const dur: number = num(v.duration);
+    out.push({
+      file_key: fk,
+      position: pos > 0 ? pos : 0,
+      duration: dur > 0 ? dur : 0,
+      finished: v.finished === true,
+      label: str(v.label)
+    });
+  }
+  return out;
 }
 
 /** 入库队列条目：message 在库里允许为 NULL，status 也可能缺，全部兜底。 */
@@ -207,7 +242,9 @@ export function safeDetail(raw: ItemDetail): ItemDetail {
   const d: ItemDetail = {
     id: 0, number: '', title: '', plot: '', actors: [], tags: [], studio: '', series: '',
     release: '', runtime: 0, content_type: '', score: 0, poster: '', fanart: '',
-    favorite: false, position: 0, duration: 0, finished: false, files: [], marks: [], stills: [],
+    live_cover_wide: '', favorite: false, position: 0, duration: 0, finished: false,
+    resume_status: '', resume_label: '', resume_file_key: '', resume_versions: [],
+    files: [], marks: [], stills: [],
     still_ratios: [], comments: [], ingest: [], ok: false
   };
   if (raw === undefined || raw === null) {
@@ -227,10 +264,20 @@ export function safeDetail(raw: ItemDetail): ItemDetail {
   d.score = num(raw.score);
   d.poster = str(raw.poster);
   d.fanart = str(raw.fanart);
+  const rawLiveWide: string | undefined = raw.live_cover_wide;
+  d.live_cover_wide = rawLiveWide !== undefined && rawLiveWide !== null &&
+    typeof rawLiveWide === 'string' ? rawLiveWide.trim() : '';
   d.favorite = raw.favorite === true;
   d.position = num(raw.position);
   d.duration = num(raw.duration);
   d.finished = raw.finished === true;
+  d.resume_status = raw.resume_status === undefined || raw.resume_status === null
+    ? '' : str(raw.resume_status).trim();
+  d.resume_label = raw.resume_label === undefined || raw.resume_label === null
+    ? '' : str(raw.resume_label);
+  d.resume_file_key = raw.resume_file_key === undefined || raw.resume_file_key === null
+    ? '' : str(raw.resume_file_key).trim();
+  d.resume_versions = safeResumeVersions(raw.resume_versions);
 
   const files: MediaFile[] = [];
   if (raw.files !== undefined && raw.files !== null && Array.isArray(raw.files)) {

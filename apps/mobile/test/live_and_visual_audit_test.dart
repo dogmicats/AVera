@@ -469,6 +469,58 @@ Future<String?> _loadAuditFontsIfAvailable(WidgetTester tester, String? outDir) 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  testWidgets('hero keeps its actions in bounds on phones and tablets with larger type', (tester) async {
+    final outDir = Platform.environment['AVERA_SCREENSHOT_DIR'];
+    final auditFont = await _loadAuditFontsIfAvailable(tester, outDir);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    SharedPreferences.setMockInitialValues({});
+    final storage = AveraStorage();
+    await storage.init();
+    final api = AveraApiClient(httpClient: _buildFixtureClient())
+      ..lanUrl = 'http://fixture.invalid'
+      ..activeBase = 'http://fixture.invalid'
+      ..token = 'fixture_session_token';
+    final theme = AveraThemeController(initialKey: 'rose');
+    final app = AveraAppState(storage: storage, api: api, theme: theme)
+      ..initialized = true
+      ..connected = true
+      ..username = 'tester';
+    final base = theme.buildThemeData();
+    final effective = auditFont == null
+        ? base
+        : base.copyWith(textTheme: base.textTheme.apply(fontFamily: auditFont));
+    for (final width in [320, 360, 390, 600, 720, 840, 1024]) {
+      for (final scale in [1.0, 1.35, 1.8]) {
+        tester.view.physicalSize = Size(width.toDouble(), 990);
+        await tester.pumpWidget(AveraAppScope(
+          state: app,
+          child: AveraThemeScope(
+            controller: theme,
+            child: MaterialApp(
+              theme: effective,
+              home: MediaQuery(
+                data: MediaQueryData(
+                  size: Size(width.toDouble(), 990),
+                  textScaler: TextScaler.linear(scale),
+                ),
+                child: HomePage(onOpenLibrary: (_) {}, onOpenSearch: () {}, onOpenShorts: () {}),
+              ),
+            ),
+          ),
+        ));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 600));
+        final frame = 'width=$width scale=$scale';
+        expect(tester.takeException(), isNull, reason: frame);
+        expect(find.byType(PageView), findsWidgets, reason: frame);
+      }
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 500));
+  });
+
   testWidgets('Render & audit 10 core screens + Amber/Graphite themes + boundary states',
       (tester) async {
     final outDir = Platform.environment['AVERA_SCREENSHOT_DIR'];
@@ -541,7 +593,7 @@ void main() {
     expect(find.text('局域网自动发现'), findsOneWidget);
     expect(find.text('家庭管理员'), findsOneWidget);
 
-    // 2. Home Page (Full-bleed 430vp Hero + CastEntry + Continue + Landscape Daily BannerRow)
+    // 2. Home page with persistent poster, 16:9 preview and separate continue row
     final homeKey = await pumpScreen(
       HomePage(onOpenLibrary: (_) {}, onOpenSearch: () {}, onOpenShorts: () {}),
       '02_home_hero_daily.png',

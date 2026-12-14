@@ -8,7 +8,7 @@ import { fileIo } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { cachedBody, dropPageCache, httpDelete, httpGet, httpPost, httpPut, httpWarmStream } from '../common/Http';
 import { cachePut } from '../common/PageCache';
-import { Store } from '../common/Store';
+import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import {
   CommentItem, DetailParams, ItemDetail, LibraryInfo, MediaFile, MediaItem, MediaPalette, PlayerParams, StreamItem,
@@ -16,6 +16,11 @@ import {
 } from '../common/Types';
 import { clock, runtimeText, scoreText, sizeText, dateText } from '../common/Util';
 import { safeDetail, safeItems, safeStreams } from '../common/Safe';
+import {
+  DetailPlayPlan, EditionPosition, fileBaseName, fileKeyOfId, fileNameOfKey, findMediaFile,
+  isFileOnline, resolveAutoplayPlan, resolveDetailPrimaryPlan, resolveEditionPosition,
+  versionSheetNotice
+} from '../common/EditionProgress';
 import { AppConfig } from '../common/AppConfig';
 import { IngestCard } from '../ext/ingest/IngestCard';
 import { OkButton } from '../ext/ok/OkButton';
@@ -52,6 +57,10 @@ import {
   ChaptersPayload, MediaChapter, PlotTagItem, PlotTagPageParams, StoryModeParams,
   fetchChapters, formatMs
 } from '../common/ChaptersApi';
+import {
+  ExperienceCapabilities, ExperienceFocus, canShowStoryEntry,
+  emptyExperienceCapabilities, fetchExperienceCapabilities
+} from '../common/ExperienceFocus';
 
 /** `/api/user/stream-choice` 的回包（2.6.1.14）。 */
 import { PendingDecide, PickRow, StillParams, StreamChoiceResult, WARM_AT, emptyDetail } from './detail/DetailTypes';
@@ -85,6 +94,8 @@ export struct DetailPage {
   @State pExitSig: number = 0;
   /** 带 autoplay 参数进来：详情就绪后自动开播。 */
   private pendingAuto: boolean = false;
+  /** autoplay 入参是否显式带了 position（区分「未传位置」与「显式指定某秒」）。 */
+  private autoHasPos: boolean = false;
   /** 沉浸光效强度（0 关 / 1 轻 / 2 强），见 `view/Fx.ets`。 */
   @StorageProp('amaneFx') fx: number = 2;
   /** 3.0 一片一色动态氛围光总开关。 */
@@ -96,11 +107,13 @@ export struct DetailPage {
   @State subChosenId: string = '';
   @State streams: StreamItem[] = [];
   @State showVersions: boolean = false;
+  @State versionHint: string = '';
   /**
    * 上次选的可播版本（服务端记的 file_key，2.6.1.14）。
    * 多版本片子再点播放就用它，不再每次都弹「选择版本」让人重挑一遍。
    */
   @State defaultKey: string = '';
+  private pickedHere: boolean = false;
   @State versionsLoading: boolean = false;
   @State loading: boolean = true;
   @State fav: boolean = false;
@@ -159,7 +172,12 @@ export struct DetailPage {
   @State hasChapters: boolean = false;
   @State overviewChapters: MediaChapter[] = [];
   @State overviewPlotTags: PlotTagItem[] = [];
+  @State expCap: ExperienceCapabilities = emptyExperienceCapabilities();
   private overviewChapMid: number = 0;
+  private expCapMid: number = 0;
+  private expCapSeq: number = 0;
+  private focusKey: string = '';
+  private focusBaseSeq: number = 0;
   /** 详情页横向分栏：overview(概览) | chapters(剧情章节) | stills(剧照) | manage(评价与文件) */
   @State detailTab: string = 'overview';
   /** 记录子横向滚动条（如相似影片/亮点条）的触摸时刻，避免横滑卡片误触切页。 */
@@ -255,6 +273,8 @@ export struct DetailPage {
     });
     // 投屏默认隐藏（这套要真机 + 同网才能验）；偏好 enable_cast=1 才显示入口
     this.castOn = Store.I.prefString('enable_cast', '0') === '1';
+    this.focusKey = ExperienceFocus.nextScopeKey('detail');
+    this.focusBaseSeq = ExperienceFocus.currentCardSeq();
     if (this.embedded) {
       // 嵌在播放页里：id 由宿主给，没有路由参数，也不做盲盒转场
       this.metaId = this.hostMid;
@@ -277,10 +297,10 @@ export struct DetailPage {
     // 带 autoplay 进来：等详情就绪后原地开播（观看记录 / 弹幕 / 截帧的跳转入口）
     if (params !== undefined && params !== null && params.autoplay === true) {
       this.pendingAuto = true;
-      const pos: number = params.position === undefined || params.position === null
-        ? 0 : Number(params.position);
-      this.pPos = pos > 5 ? pos : 0;
-      this.pKey = params.fileKey === undefined || params.fileKey === null ? '' : params.fileKey;
+      this.autoHasPos = params.position !== undefined && params.position !== null;
+      const pos: number = this.autoHasPos ? Number(params.position) : 0;
+      this.pPos = isFinite(pos) && pos > 0 ? pos : 0;
+      this.pKey = params.fileKey === undefined || params.fileKey === null ? '' : params.fileKey.trim();
       this.pName = params.fileName === undefined || params.fileName === null ? '' : params.fileName;
     }
     if (params !== undefined && params !== null && params.pendingFlow === true && AppConfig.CHANNEL !== 'public') {
@@ -288,6 +308,7 @@ export struct DetailPage {
       this.pendingRemain = PendingQueue.remainingAfterCurrent();
       this.prefetchNextPending();
     }
+    this.activateDetailFocus();
     this.load();
     // 2.6.1.84：顺手把播放首块热起来 —— 用户从详情页点「播放」时就不用再等网盘回源
     this.warmStream();
@@ -327,7 +348,49 @@ export struct DetailPage {
     }, 700);
   }
 
+  private activateDetailFocus(): void {
+    if (this.embedded || this.metaId <= 0) {
+      return;
+    }
+    if (this.focusKey.length === 0) {
+      this.focusKey = ExperienceFocus.nextScopeKey('detail');
+    }
+    ExperienceFocus.setDetailActive(this.focusKey, this.metaId, this.focusBaseSeq);
+  }
+
+  private clearDetailFocus(): void {
+    if (this.focusKey.length > 0) {
+      ExperienceFocus.clearDetailActive(this.focusKey);
+    }
+  }
+
+  private showStoryEntry(): boolean {
+    return canShowStoryEntry(this.expCap);
+  }
+
+  private async loadExperienceCapabilities(force: boolean = false): Promise<void> {
+    const reqMid: number = this.metaId;
+    if (reqMid <= 0) {
+      this.expCapMid = 0;
+      this.expCap = emptyExperienceCapabilities(true, false, false);
+      return;
+    }
+    if (this.expCapMid !== reqMid) {
+      this.expCapMid = reqMid;
+      this.expCap = emptyExperienceCapabilities();
+    }
+    const reqSess: AccountSession = Store.I.captureSession();
+    const reqSeq: number = ++this.expCapSeq;
+    const cap: ExperienceCapabilities = await fetchExperienceCapabilities(reqMid, force);
+    if (this.metaId !== reqMid || reqSeq !== this.expCapSeq || !Store.I.isSessionCurrent(reqSess)) {
+      return;
+    }
+    this.expCap = cap;
+  }
+
   aboutToDisappear(): void {
+    this.clearDetailFocus();
+    this.focusKey = '';
     if (this.warmTimer >= 0) {
       clearTimeout(this.warmTimer);
       this.warmTimer = -1;
@@ -552,6 +615,10 @@ export struct DetailPage {
       poster: this.detail.poster, fanart: this.detail.fanart,
       favorite: this.detail.favorite, position: this.detail.position,
       duration: this.detail.duration, finished: this.detail.finished,
+      resume_status: this.detail.resume_status,
+      resume_label: this.detail.resume_label,
+      resume_file_key: this.detail.resume_file_key,
+      resume_versions: this.detail.resume_versions,
       files: files, marks: this.detail.marks, stills: this.allStills(),
       still_ratios: this.mergedRatios(), still_likes: likes,
       comments: this.detail.comments,
@@ -993,7 +1060,7 @@ export struct DetailPage {
    * 现在什么都不做：页面销毁时页内播放器自己停，声音跟着停，不留浮层。
    */
   onPageHide(): void {
-    // 故意留空：见上方注释。
+    this.clearDetailFocus();
   }
 
   /**
@@ -1004,6 +1071,7 @@ export struct DetailPage {
     if (!this.embedded) {
       setPageFullScreen(getContext(this), true);
     }
+    this.activateDetailFocus();
     // 重新回到前台（例如从相似影片的二级详情页返回）：恢复本页对 PlaySession 的回调归属
     if (this.myHandoff !== undefined) {
       PlaySession.handoff = this.myHandoff;
@@ -1035,6 +1103,8 @@ export struct DetailPage {
       // 不重拉的话「继续播放 12:34」还停在进场前的那个时间。
       this.playedHere = false;
       this.load(true);
+    } else if (!this.embedded && this.metaId > 0) {
+      this.loadExperienceCapabilities(false);
     }
   }
 
@@ -1234,6 +1304,7 @@ export struct DetailPage {
   private async load(skipCache: boolean = false): Promise<void> {    // 今日推荐理由：按 id 从当天快照里取，所以从收藏 / 搜索 / 演员页进来也能看到。
     // 跨天、开关关掉、没上推荐位都会得到 undefined，整张卡不渲染。
     this.todayReason = Reason.forId(this.metaId);
+    this.loadExperienceCapabilities(skipCache);
     // 预热进度条预览：服务端首次要现抽 64 格（网盘约 15s），
     // 在这里先起跑，用户从详情页点进播放时多半已经好了。不 await、失败无所谓。
     httpGet(`${Store.I.user}/api/user/preview/${this.metaId}`, Store.I.token)
@@ -1261,17 +1332,29 @@ export struct DetailPage {
         }
       }
     }
+    const reqMid: number = this.metaId;
+    const reqSess: AccountSession = Store.I.captureSession();
     try {
       const text: string = await httpGet(url, Store.I.token);
+      if (this.metaId !== reqMid || !Store.I.isSessionCurrent(reqSess)) {
+        return;
+      }
       this.applyDetail(safeDetail(JSON.parse(text) as ItemDetail));
       cachePut(url, text, 1800000);
-      this.loadStreamChoice();
+      if (this.pendingAuto && this.pKey.length === 0) {
+        await this.loadStreamChoice();
+      } else {
+        this.loadStreamChoice();
+      }
     } catch (err) {
       const e = err as BusinessError;
-      console.error(`[amane] detail: ${e.code} ${e.message}`);
+      console.error(`[amane] detail: ${e.code}`);
       if (this.detail.id <= 0) {
         this.toast = '加载失败';
       }
+    }
+    if (this.metaId !== reqMid || !Store.I.isSessionCurrent(reqSess)) {
+      return;
     }
     this.loading = false;
     this.heroLoaded = true;
@@ -1280,10 +1363,7 @@ export struct DetailPage {
     this.loadTint();
     if (this.pendingAuto && this.detail.id > 0) {
       this.pendingAuto = false;
-      if (this.pKey.length === 0 && this.detail.files.length === 1) {
-        this.pKey = `f${this.detail.files[0].id}`;
-      }
-      this.playerOn = true;
+      this.runAutoplay();
     }
     // 分类归属与待下载状态共享同一次 /facets 请求，消除重复拉取
     if (AppConfig.ENABLE_FACETS) {
@@ -1552,36 +1632,91 @@ export struct DetailPage {
     router.pushUrl({ url: 'pages/ImageViewerPage', params: params });
   }
 
-  /** 有进度可续（且没看完）时，顶部按钮才有「继续 / 从头」两个选项。 */
-  private resumable(): boolean {
-    // 2.6.1.34：播完的片也要能续播 —— 用户 19:24「应该记住每一次退出播放的位置，
-    // 不管他是否已经播放完毕」。位置一直在记，原来被 `!finished` 挡掉了。
-    return this.detail.position > 5;
+  private hasOfflineFor(key: string): boolean {
+    return Store.I.hasOfflineCache(this.metaId, key);
   }
 
-  private play(fromStart: boolean): void {
-    // 从头播 = 位置 0；否则让 playFile 按进度自己决定
-    this.startAt = fromStart ? 0 : -1;
-    // 一个条目挂多个版本时：记过默认版本就直接播它（2.6.1.14），
-    // 没记过才让用户挑；想换版本走下面「N 个版本」那个入口。
-    if (this.detail.files.length > 1) {
-      if (this.defaultKey.length > 0 && this.hasFile(this.defaultKey)) {
-        this.playFile(this.defaultKey, this.fileNameOf(this.defaultKey));
-        return;
+  private isKeyPlayable(fileKey: string): boolean {
+    const key: string = fileKey.trim();
+    if (key.length === 0) {
+      return this.detail.files.length === 0;
+    }
+    if (this.hasOfflineFor(key)) {
+      return true;
+    }
+    if (this.detail.files.length === 0) {
+      return true;
+    }
+    const f: MediaFile | undefined = findMediaFile(this.detail.files, key);
+    if (f !== undefined) {
+      return isFileOnline(f);
+    }
+    if (key.startsWith('f')) {
+      return false;
+    }
+    return true;
+  }
+
+  private primaryPlayPlan(): DetailPlayPlan {
+    return resolveDetailPrimaryPlan(
+      this.detail,
+      this.defaultKey,
+      (k: string): boolean => this.hasOfflineFor(k), this.pickedHere
+    );
+  }
+
+  private sheetNotice(): string {
+    return this.versionHint.length > 0 ? this.versionHint : versionSheetNotice(this.detail);
+  }
+
+  private runAutoplay(): void {
+    const plan: DetailPlayPlan = resolveAutoplayPlan(
+      this.detail,
+      this.pKey,
+      this.pName,
+      this.autoHasPos ? this.pPos : -1,
+      this.defaultKey,
+      (k: string): boolean => this.hasOfflineFor(k)
+    );
+    this.autoHasPos = false;
+    if (plan.needPicker || plan.fileKey.length === 0) {
+      this.pKey = '';
+      this.pName = '';
+      this.pPos = 0;
+      if (plan.hint.length > 0) {
+        this.flash(plan.hint);
       }
-      this.openVersions();
+      this.openVersions(plan.hint);
       return;
     }
-    // 只有一个文件也把 key 带上：弹幕/进度的「文件」归属要确定，别再让播放页猜。
-    // 注意 detail.files 是 MediaFile（只有 id/path），播放用的 key 形如 f<文件id>。
-    const only: MediaFile | undefined =
-      this.detail.files.length === 1 ? this.detail.files[0] : undefined;
-    if (only !== undefined) {
-      const slash: number = only.path.lastIndexOf('/');
-      this.playFile(`f${only.id}`, slash >= 0 ? only.path.substring(slash + 1) : only.path);
-    } else {
-      this.playFile('', '');
+    this.pKey = plan.fileKey;
+    this.pName = plan.fileName;
+    this.pPos = plan.position;
+    this.playerOn = true;
+  }
+
+  /** 目标版本有进度可续时，顶部按钮才有「继续 / 从头」两个选项（保留已完播的最后退出位置）。 */
+  private resumable(): boolean {
+    return this.primaryPlayPlan().canResume;
+  }
+
+  /** 主按钮显示的续播位置（仅取当前可确定的目标版本自身进度）。 */
+  private resumePosition(): number {
+    return this.primaryPlayPlan().position;
+  }
+
+  private play(fromStart: boolean, explicitStart: number = -1): void {
+    // 从头播 = 位置 0；显式秒数（章节跳转）优先；否则 -1 让 playFile 按所选版本进度自己决定
+    this.startAt = fromStart ? 0 : (explicitStart >= 0 ? explicitStart : -1);
+    const plan: DetailPlayPlan = this.primaryPlayPlan();
+    if (plan.needPicker || plan.fileKey.length === 0) {
+      if (plan.hint.length > 0) {
+        this.flash(plan.hint);
+      }
+      this.openVersions(plan.hint);
+      return;
     }
+    this.playFile(plan.fileKey, plan.fileName);
   }
 
   private async loadOverviewChapters(mid: number): Promise<void> {
@@ -1610,47 +1745,24 @@ export struct DetailPage {
     this.playFile(fileKey, fileName);
   }
 
-  /** 这个 file_key 还在这部片的文件列表里吗（记过的那一版可能已被删/换库）。 */
-  private hasFile(key: string): boolean {
-    if (key.length < 2) {
-      return false;
-    }
-    for (let i = 0; i < this.detail.files.length; i++) {
-      if (`f${this.detail.files[i].id}` === key) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /** file_key → 文件名（播放页标题要显示，取路径最后一段）。 */
-  private fileNameOf(key: string): string {
-    for (let i = 0; i < this.detail.files.length; i++) {
-      const f: MediaFile = this.detail.files[i];
-      if (`f${f.id}` === key) {
-        const slash: number = f.path.lastIndexOf('/');
-        return slash >= 0 ? f.path.substring(slash + 1) : f.path;
-      }
-    }
-    return '';
-  }
-
-  /**
-   * 读回「这部片上次播的是哪个文件」（2.6.1.14）。
-   *
-   * 只在文件列表里还有这一版时才采用 —— 用户可能换过库或删过文件，
-   * 这时要回到「让他挑」而不是播一个不存在的文件。
-   */
+  /** 保留失联的已选 key，供选择器解释；迟到的默认值不能覆盖本页手选。 */
   private async loadStreamChoice(): Promise<void> {
     if (this.metaId <= 0) {
       return;
     }
+    const reqMid: number = this.metaId;
+    const reqSess: AccountSession = Store.I.captureSession();
     try {
       const text: string = await httpGet(
-        `${Store.I.user}/api/user/stream-choice?item_id=${this.metaId}`, Store.I.token);
+        `${Store.I.user}/api/user/stream-choice?item_id=${reqMid}`, Store.I.token);
+      if (this.metaId !== reqMid || !Store.I.isSessionCurrent(reqSess)) {
+        return;
+      }
       const data = JSON.parse(text) as StreamChoiceResult;
-      const key: string = data.file_key === undefined || data.file_key === null ? '' : data.file_key;
-      this.defaultKey = this.hasFile(key) ? key : '';
+      const key: string = data.file_key === undefined || data.file_key === null ? '' : data.file_key.trim();
+      if (!this.pickedHere) {
+        this.defaultKey = key;
+      }
     } catch (err) {
       const e = err as BusinessError;
       // 老服务端没有这个端点：静默，按老逻辑弹选择
@@ -1663,6 +1775,7 @@ export struct DetailPage {
     if (key.length === 0) {
       return;
     }
+    this.pickedHere = true;
     this.defaultKey = key;
     try {
       await httpPut(`${Store.I.user}/api/user/stream-choice`, Store.I.token,
@@ -1869,21 +1982,56 @@ export struct DetailPage {
   }
 
   private playFile(fileKey: string, fileName: string): void {
-    // 2.6.1.34：播完的片不再强制从头 —— 退出在哪就从哪起（哪怕在末尾），
-    // 想重看走「从头」那个按钮。
-    const start: number = this.startAt >= 0 ? this.startAt : this.detail.position;
+    // 一次性 startAt：消费即清；显式起播点（从头 0 / 亮点 / 章节 / 浮窗接回）优先于续播记录
+    const explicitStart: number = this.startAt;
     this.startAt = -1;
+    let key: string = fileKey.trim();
+    let name: string = fileName;
+    if (key.length === 0 && this.detail.files.length > 0) {
+      if (this.detail.files.length === 1) {
+        const only: MediaFile = this.detail.files[0];
+        key = fileKeyOfId(only.id);
+        if (name.length === 0) {
+          name = fileBaseName(only.path);
+        }
+      } else if (this.defaultKey.length > 0 && this.isKeyPlayable(this.defaultKey)) {
+        key = this.defaultKey;
+        if (name.length === 0) {
+          name = fileNameOfKey(this.detail.files, key);
+        }
+      } else {
+        this.startAt = explicitStart;
+        this.openVersions('有多个版本，请选择要播放的版本');
+        return;
+      }
+    }
+    if (key.length > 0 && !this.isKeyPlayable(key)) {
+      const missing: boolean = this.detail.files.length > 0 && findMediaFile(this.detail.files, key) === undefined;
+      const hint: string = missing ? '该版本已不存在，请选择其他版本' : '该版本当前离线，暂不可播放';
+      this.flash(hint);
+      if (this.detail.files.length > 1) {
+        this.openVersions(hint);
+      }
+      return;
+    }
+    if (name.length === 0 && key.length > 0) {
+      name = fileNameOfKey(this.detail.files, key);
+    }
+    // 2.6.1.34 保留：已完播不强制从头；但仅续播所选 fileKey 自己的记录，绝不跨版套用
+    const ep: EditionPosition = resolveEditionPosition(this.detail, key);
+    const start: number = explicitStart >= 0 ? explicitStart : ep.position;
     this.showVersions = false;
+    this.versionHint = '';
     this.playedHere = true;
     // 嵌在播放页里：换版本 = 换播放器当前的文件，不再叠一层播放页
     if (this.embedded) {
-      this.onHostPlay(fileKey, fileName);
+      this.onHostPlay(key, name);
       return;
     }
     // 就地起播（默认）：播放器长在本页顶部，不跳页、不重拉详情
     if (Store.I.prefString('player_open_mode', 'bili') === 'bili') {
-      this.pKey = fileKey;
-      this.pName = fileName;
+      this.pKey = key;
+      this.pName = name;
       this.pPos = start;
       this.playerOn = true;
       return;
@@ -1893,8 +2041,8 @@ export struct DetailPage {
       number: this.detail.number,
       title: this.detail.title,
       position: start,
-      fileKey: fileKey,
-      fileName: fileName
+      fileKey: key,
+      fileName: name
     };
     // Emby 模式：push 一层播放页（用户第 1 条）。
     // 退出播放 = 回本页（详情页还在栈里，滚动位置和数据都留着），
@@ -1956,20 +2104,27 @@ export struct DetailPage {
       return;
     }
     this.versionsLoading = true;
+    const reqMid: number = this.metaId;
+    const reqSess: AccountSession = Store.I.captureSession();
     try {
       const text: string = await httpGet(
-        `${Store.I.user}/api/user/streams/${Store.I.playbackSource}/${this.metaId}`, Store.I.token);
-      this.streams = safeStreams(JSON.parse(text) as StreamList);
+        `${Store.I.user}/api/user/streams/${Store.I.playbackSource}/${reqMid}`, Store.I.token);
+      if (this.metaId === reqMid && Store.I.isSessionCurrent(reqSess)) {
+        this.streams = safeStreams(JSON.parse(text) as StreamList);
+      }
     } catch (err) {
       const e = err as BusinessError;
-      console.error(`[amane] streams: ${e.code} ${e.message}`);
-      this.flash('版本列表加载失败');
+      console.error(`[amane] streams: ${e.code}`);
+      if (this.metaId === reqMid && Store.I.isSessionCurrent(reqSess)) {
+        this.flash('版本列表加载失败');
+      }
     }
     this.versionsLoading = false;
   }
 
   /** 拉取该条目的全部可播版本（含分辨率/体积/时长/所在库）。 */
-  private async openVersions(): Promise<void> {
+  private async openVersions(hint: string = ''): Promise<void> {
+    this.versionHint = hint;
     this.showVersions = true;
     await this.loadStreams();
   }
@@ -1987,6 +2142,13 @@ export struct DetailPage {
     }
     if (s.library.length > 0) {
       parts.push(s.library);
+    }
+    const ep: EditionPosition = resolveEditionPosition(this.detail, s.key);
+    if (ep.position > 5) {
+      parts.push(`续播 ${clock(ep.position)}`);
+    }
+    if (!this.isKeyPlayable(s.key)) {
+      parts.push('暂离线');
     }
     return parts.join(' · ');
   }
@@ -2103,6 +2265,10 @@ export struct DetailPage {
     .backgroundColor(Theme.CARD)
     .borderRadius(10)
     .onClick(() => {
+      if (!this.isKeyPlayable(s.key)) {
+        this.flash('该版本当前离线，暂不可播放');
+        return;
+      }
       this.rememberStream(s.key);
       this.playFile(s.key, s.name);
     })
@@ -2121,6 +2287,12 @@ export struct DetailPage {
             Text(`${this.detail.number} · 共 ${this.streams.length} 个可播文件`)
               .fontSize(10)
               .fontColor(Theme.TEXT_FAINT)
+            if (this.sheetNotice().length > 0) {
+              Text(this.sheetNotice())
+                .fontSize(10)
+                .fontColor(Theme.TEXT_DIM)
+                .maxLines(2)
+            }
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
@@ -2136,6 +2308,7 @@ export struct DetailPage {
               .onClick(() => {
                 this.showVersions = false;
                 this.startAt = -1;
+                this.versionHint = '';
                 this.openCast();
               })
           }
@@ -2149,6 +2322,7 @@ export struct DetailPage {
               this.showVersions = false;
               // 关掉选版面板 = 这次播放没发生，起播意图跟着作废
               this.startAt = -1;
+              this.versionHint = '';
             })
         }
         .width('100%')
@@ -2172,7 +2346,14 @@ export struct DetailPage {
               .fontSize(11)
               .fontColor(Theme.ACCENT_INK)
               .onClick(() => {
-                this.playFile('', '');
+                const plan: DetailPlayPlan = this.primaryPlayPlan();
+                if (plan.fileKey.length > 0) {
+                  this.playFile(plan.fileKey, plan.fileName);
+                } else if (this.detail.files.length === 0) {
+                  this.playFile('', '');
+                } else {
+                  this.flash('请先刷新版本列表后再选择');
+                }
               })
           }
           .width('100%')
@@ -2242,6 +2423,7 @@ export struct DetailPage {
     .onClick(() => {
       this.showVersions = false;
       this.startAt = -1;
+      this.versionHint = '';
     })
   }
 
@@ -2658,7 +2840,7 @@ export struct DetailPage {
                       SymbolGlyph($r('sys.symbol.play_fill'))
                         .fontSize(14)
                         .fontColor([this.palOnDomColor()])
-                      Text(this.resumable() ? `继续播放 · ${clock(this.detail.position)}` : this.playLabel())
+                      Text(this.resumable() ? `继续播放 · ${clock(this.resumePosition())}` : this.playLabel())
                         .fontSize(14)
                         .fontWeight(FontWeight.Medium)
                         .fontColor(this.palOnDomColor())
@@ -2707,14 +2889,14 @@ export struct DetailPage {
                     })
                   }
 
-                  // Phase 2a 故事模式：仅当该片已有剧情章节时出现
-                  if (this.hasChapters) {
+                  // Phase 2a 故事模式：仅当该片已有剧情章节且具备故事能力/已缓存故事时出现
+                  if (this.hasChapters && this.showStoryEntry()) {
                     Button() {
                       Row({ space: 4 }) {
                         SymbolGlyph($r('sys.symbol.book_pages'))
                           .fontSize(13)
                           .fontColor([this.palGlowColor()])
-                        Text(this.detail.has_story === true ? '读小说' : '小说')
+                        Text(this.detail.has_story === true || this.expCap.cached_story_styles.length > 0 ? '读小说' : '小说')
                           .fontSize(12.5)
                           .fontWeight(FontWeight.Medium)
                           .fontColor(Theme.TEXT)
@@ -2991,9 +3173,9 @@ export struct DetailPage {
                     metaId: this.metaId,
                     accentColor: this.tintColor(),
                     glowColor: this.palGlowColor(),
+                    showStoryEntry: this.showStoryEntry(),
                     onJump: (sec: number) => {
-                      this.startAt = Math.max(0, sec);
-                      this.play(false);
+                      this.play(false, Math.max(0, sec));
                     },
                     onOpenStory: () => {
                       const sp: StoryModeParams = {
@@ -3032,30 +3214,32 @@ export struct DetailPage {
                         .fontWeight(FontWeight.Bold)
                         .fontColor(Theme.TEXT)
                       Blank()
-                      Row({ space: 4 }) {
-                        SymbolGlyph($r('sys.symbol.book_pages'))
-                          .fontSize(11)
-                          .fontColor([this.palGlowColor()])
-                        Text('视觉小说')
-                          .fontSize(11)
-                          .fontWeight(FontWeight.Medium)
-                          .fontColor(Theme.ACCENT_INK)
+                      if (this.showStoryEntry()) {
+                        Row({ space: 4 }) {
+                          SymbolGlyph($r('sys.symbol.book_pages'))
+                            .fontSize(11)
+                            .fontColor([this.palGlowColor()])
+                          Text('视觉小说')
+                            .fontSize(11)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor(Theme.ACCENT_INK)
+                        }
+                        .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+                        .backgroundColor(Theme.accentAlpha(0.16))
+                        .border({ width: 0.5, color: Theme.inkAlpha(0.36) })
+                        .borderRadius(11)
+                        .onClick(() => {
+                          const sp: StoryModeParams = {
+                            metaId: this.detail.id,
+                            title: this.detail.title,
+                            number: this.detail.number,
+                            fanart: this.detail.fanart,
+                            poster: this.detail.poster,
+                            palette: this.detail.palette
+                          };
+                          router.pushUrl({ url: 'pages/StoryModePage', params: sp });
+                        })
                       }
-                      .padding({ left: 9, right: 9, top: 4, bottom: 4 })
-                      .backgroundColor(Theme.accentAlpha(0.16))
-                      .border({ width: 0.5, color: Theme.inkAlpha(0.36) })
-                      .borderRadius(11)
-                      .onClick(() => {
-                        const sp: StoryModeParams = {
-                          metaId: this.detail.id,
-                          title: this.detail.title,
-                          number: this.detail.number,
-                          fanart: this.detail.fanart,
-                          poster: this.detail.poster,
-                          palette: this.detail.palette
-                        };
-                        router.pushUrl({ url: 'pages/StoryModePage', params: sp });
-                      })
                     }
                     .width('100%')
                     .alignItems(VerticalAlign.Center)
@@ -3121,8 +3305,7 @@ export struct DetailPage {
                           .borderRadius(10)
                           .clip(true)
                           .onClick(() => {
-                            this.startAt = Math.max(0, Math.floor(ch.start_ms / 1000));
-                            this.play(false);
+                            this.play(false, Math.max(0, Math.floor(ch.start_ms / 1000)));
                           })
                         }, (ch: MediaChapter) => `ovc-${this.metaId}-${ch.idx}`)
                       }
@@ -3622,7 +3805,7 @@ export struct DetailPage {
         .width(54)
         .height(54)
 
-        Text(this.resumable() ? `继续播放 ${clock(this.detail.position)}` : '播放')
+        Text(this.resumable() ? `继续播放 ${clock(this.resumePosition())}` : '播放')
           .fontSize(11)
           .fontColor('#F2FFFFFF')
       }

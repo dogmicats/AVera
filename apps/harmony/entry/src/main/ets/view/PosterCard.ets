@@ -6,6 +6,7 @@ import { scoreText } from '../common/Util';
 import { formatDisplayTitle, FormattedCardTitle, parseTitleFields } from '../common/CardTitle';
 import { rateLabel, rateColor } from '../ext/ratings/RatingStars';
 import { MarkBadges } from './MarkBadges';
+import { ExperienceFocus } from '../common/ExperienceFocus';
 
 /**
  * 首屏错落入场（2.6.1.18）：**模块级**计数器，不需要调用方传 index。
@@ -52,8 +53,10 @@ export struct PosterCard {
   private rectY: number = 0;
   private rectW: number = 0;
   private rectH: number = 0;
+  private focusKey: string = '';
 
   aboutToAppear(): void {
+    this.focusKey = ExperienceFocus.nextCardKey();
     const now: number = Date.now();
     if (this.fx <= 0 || now - batchAt > 140) {
       batchSeq = 0;
@@ -76,6 +79,10 @@ export struct PosterCard {
   }
 
   aboutToDisappear(): void {
+    if (this.focusKey.length > 0) {
+      ExperienceFocus.removeCard(this.focusKey);
+      this.focusKey = '';
+    }
     if (this.revealTimer >= 0) {
       clearTimeout(this.revealTimer);
       this.revealTimer = -1;
@@ -255,6 +262,13 @@ export struct PosterCard {
       Motion.markCover(this.item.id, this.item.poster, this.rectX, this.rectY,
         this.rectW, this.rectH, Theme.R_IMG);
       this.onTap();
+    })
+    .onVisibleAreaChange([0.0, 0.15], (isExpanding: boolean, currentRatio: number) => {
+      if (this.focusKey.length === 0) {
+        return;
+      }
+      const visible: boolean = isExpanding ? currentRatio > 0 : currentRatio >= 0.15;
+      ExperienceFocus.setCardVisible(this.focusKey, this.item.id, visible);
     })
   }
 }

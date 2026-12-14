@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
+import '../core/experience_focus.dart';
 import '../core/formatters.dart';
 import '../core/models.dart';
 import '../theme/avera_theme.dart';
@@ -33,10 +34,21 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+const double _kHeroWideBreakpoint = 720.0;
+const int _kHeroIntervalStaticMs = 7000;
+const int _kHeroIntervalLiveMs = 10500;
+const double _kHeroPhoneInfoBaseH = 196.0;
+
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+  static bool _savedPreferStatic = false;
+
   final PageController _heroCtrl = PageController();
   final ScrollController _scrollCtrl = ScrollController();
   Timer? _heroTimer;
+  Timer? _previewDelay;
+  int? _previewTarget;
+  final Map<int, String> _wideById = {};
+  final Set<int> _attempted = {};
 
   bool _loading = true;
   String _error = '';
@@ -45,6 +57,20 @@ class _HomePageState extends State<HomePage> {
   double _lastOffset = 0;
   int _loadSeq = 0;
   String _loadedScopeKey = '';
+
+  bool _preferStatic = false;
+  bool _heroInView = true;
+  bool _appResumed = true;
+  bool _routeCovered = false;
+  bool _userDraggingHero = false;
+  double _heroAlpha = 1.0;
+  int _firstHeroId = -1;
+  double _lastHeroTopPad = 62.0;
+  double _lastHeroSlideH = 380.0;
+  String _heroTimerKey = '';
+  final Map<int, bool> _failedFanart = <int, bool>{};
+  final Map<int, bool> _failedPoster = <int, bool>{};
+  final Map<int, String> _failedLiveUrl = <int, String>{};
 
   List<MediaItem> _heroItems = const [];
   List<MediaItem> _continueItems = const [];
@@ -82,17 +108,20 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _preferStatic = _savedPreferStatic;
     _scrollCtrl.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
-    _heroTimer = Timer.periodic(const Duration(seconds: 7), (_) {
-      if (!mounted || _heroItems.length <= 1 || !_heroCtrl.hasClients) return;
-      final next = (_heroIdx + 1) % _heroItems.length;
-      _heroCtrl.animateToPage(
-        next,
-        duration: const Duration(milliseconds: 520),
-        curve: Curves.easeOutCubic,
-      );
-    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final resumed = state == AppLifecycleState.resumed;
+    if (resumed == _appResumed) return;
+    setState(() => _appResumed = resumed);
+    if (!resumed) {
+      _cancelHeroTimer();
+    }
   }
 
   @override
@@ -106,6 +135,9 @@ class _HomePageState extends State<HomePage> {
     }
     if (_loadedScopeKey != nextScope) {
       _loadedScopeKey = nextScope;
+      _cancelPreview();
+      _wideById.clear();
+      _attempted.clear();
       _loadSeq++;
       _heroItems = const [];
       _continueItems = const [];
@@ -115,6 +147,13 @@ class _HomePageState extends State<HomePage> {
       _heroTint2 = null;
       _heroIdx = 0;
       _dailySeg = 0;
+      _firstHeroId = -1;
+      _heroInView = true;
+      _heroAlpha = 1.0;
+      _failedFanart.clear();
+      _failedPoster.clear();
+      _failedLiveUrl.clear();
+      _cancelHeroTimer();
       _error = '';
       _loading = app.isLoggedIn;
       if (app.isLoggedIn) {
@@ -127,10 +166,18 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
-    _heroTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    _cancelHeroTimer();
+    _previewDelay?.cancel();
     _heroCtrl.dispose();
     _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  void _cancelHeroTimer() {
+    _heroTimerKey = '';
+    _heroTimer?.cancel();
+    _heroTimer = null;
   }
 
   void _onScroll() {
@@ -143,6 +190,17 @@ class _HomePageState extends State<HomePage> {
     } else if (delta.abs() > 2) {
       widget.onScrollDelta?.call(delta);
     }
+    final slideH = _lastHeroSlideH;
+    if (slideH > 0) {
+      final ratio = ((_lastHeroTopPad + slideH - cur) / slideH).clamp(0.0, 1.0);
+      final nextInView = delta < 0 ? ratio > 0.0 : ratio >= 0.15;
+      if (nextInView != _heroInView) {
+        setState(() => _heroInView = nextInView);
+        if (!nextInView) {
+          _cancelHeroTimer();
+        }
+      }
+    }
   }
 
   Future<void> _load() async {
@@ -151,6 +209,7 @@ class _HomePageState extends State<HomePage> {
     _loadedScopeKey = reqScope;
     if (!app.isLoggedIn) {
       _loadSeq++;
+      _cancelHeroTimer();
       setState(() {
         _heroItems = const [];
         _continueItems = const [];
@@ -158,6 +217,10 @@ class _HomePageState extends State<HomePage> {
         _dailyScenes = const [];
         _heroTint = null;
         _heroTint2 = null;
+        _firstHeroId = -1;
+        _failedFanart.clear();
+        _failedPoster.clear();
+        _failedLiveUrl.clear();
         _error = '';
         _loading = false;
       });
@@ -223,26 +286,60 @@ class _HomePageState extends State<HomePage> {
         return;
       }
 
-      final nextHero = origBanners.isNotEmpty
-          ? origBanners
-          : (homeBanners.isNotEmpty
-              ? homeBanners
-              : (homeHero.isNotEmpty ? homeHero : recent.take(6).toList()));
+      // The server signs the single-play wide preview for hero. The daily
+      // recommendation strip is a different pool, even on the same screen.
+      final recommended = _parseMediaList(home['recommend']);
+      final distinctHero = homeHero.isNotEmpty &&
+          (recommended.isEmpty || homeHero.first.id != recommended.first.id ||
+           homeHero.any((item) => item.liveCoverWide.isNotEmpty));
+      final nextHero = distinctHero
+          ? homeHero
+          : (origBanners.isNotEmpty
+              ? origBanners
+              : (homeBanners.isNotEmpty
+                  ? homeBanners
+                  : (homeHero.isNotEmpty ? homeHero : recent.take(6).toList())));
       final nextDaily = dailyFilms.isNotEmpty ? dailyFilms : recent;
+      final nextFirstId = nextHero.isNotEmpty ? nextHero.first.id : -1;
+      final batchChanged = _firstHeroId != -1 && nextFirstId != _firstHeroId;
       final nextHeroIdx = nextHero.isEmpty
           ? 0
-          : _heroIdx.clamp(0, nextHero.length - 1);
+          : (batchChanged ? 0 : _heroIdx.clamp(0, nextHero.length - 1));
       final heroIdxChanged = nextHeroIdx != _heroIdx;
+      final reducedMotion = MediaQuery.disableAnimationsOf(context);
+      final liveUrlById = <int, String>{
+        for (final item in nextHero) item.id: _liveCoverSrc(item, currentApp),
+      };
 
       setState(() {
+        _failedFanart.removeWhere((id, _) => !liveUrlById.containsKey(id));
+        _failedPoster.removeWhere((id, _) => !liveUrlById.containsKey(id));
+        _wideById.removeWhere((id, _) => !liveUrlById.containsKey(id));
+        _attempted.removeWhere((id) => !liveUrlById.containsKey(id));
+        _failedLiveUrl.removeWhere(
+          (id, url) => !liveUrlById.containsKey(id) || liveUrlById[id] != url,
+        );
         _heroItems = nextHero;
         _heroIdx = nextHeroIdx;
+        _firstHeroId = nextFirstId;
         _continueItems = cont;
         _dailyFilms = nextDaily;
         _dailyScenes = dailyScenes;
         if (_dailyScenes.isEmpty) _dailySeg = 0;
+        if (batchChanged && !reducedMotion) {
+          _heroAlpha = 0.25;
+        } else {
+          _heroAlpha = 1.0;
+        }
         _loading = false;
       });
+      if (batchChanged && !reducedMotion) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _heroAlpha != 1.0) {
+            setState(() => _heroAlpha = 1.0);
+          }
+        });
+      }
       if (heroIdxChanged && _heroCtrl.hasClients && nextHero.isNotEmpty) {
         _heroCtrl.jumpToPage(nextHeroIdx);
       }
@@ -277,6 +374,10 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _openDetail(MediaItem item, {bool autoPlay = false}) {
+    if (mounted && !_routeCovered) {
+      setState(() => _routeCovered = true);
+      _cancelHeroTimer();
+    }
     Navigator.of(context)
         .push(
           MaterialPageRoute(
@@ -288,8 +389,280 @@ class _HomePageState extends State<HomePage> {
           ),
         )
         .then((_) {
-      if (mounted) _load();
+      if (!mounted) return;
+      if (_routeCovered) {
+        setState(() => _routeCovered = false);
+      }
+      _load();
     });
+  }
+
+  bool _computeHeroActive(BuildContext context) {
+    if (!mounted || !_appResumed || _routeCovered || !_heroInView) {
+      return false;
+    }
+    if (!TickerMode.valuesOf(context).enabled) {
+      return false;
+    }
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) {
+      return false;
+    }
+    return true;
+  }
+
+  String _rawLiveWide(MediaItem item) => item.liveCoverWide.trim().isNotEmpty
+      ? item.liveCoverWide.trim()
+      : _wideById[item.id] ?? '';
+
+  void _cancelPreview() {
+    _previewDelay?.cancel();
+    _previewDelay = null;
+    _previewTarget = null;
+  }
+
+  void _preparePreview(AveraAppState app, bool enabled) {
+    final item = enabled && app.isLoggedIn && _heroIdx < _heroItems.length
+        ? _heroItems[_heroIdx]
+        : null;
+    if (item == null || item.id <= 0 || _rawLiveWide(item).isNotEmpty) {
+      _cancelPreview();
+      return;
+    }
+    if (_previewTarget == item.id) return;
+    _cancelPreview();
+    if (_attempted.contains(item.id)) return;
+    _previewTarget = item.id;
+    final scope = _scopeKey(app);
+    _previewDelay = Timer(const Duration(milliseconds: 600), () async {
+      if (!mounted || _previewTarget != item.id || _scopeKey(app) != scope ||
+          !_appResumed || _routeCovered || !_heroInView || _preferStatic) {
+        return;
+      }
+      _attempted.add(item.id);
+      try {
+        final r = await app.api.postJson(
+          '/api/user/items/${item.id}/live-cover/ensure',
+          body: {'variant': 'wide', 'once': true},
+          timeout: const Duration(seconds: 35),
+        );
+        if (!mounted || _scopeKey(app) != scope ||
+            !_heroItems.any((current) => current.id == item.id)) {
+          return;
+        }
+        final url = r['url'];
+        if (r['ok'] == true && url is String && url.startsWith('/api/')) {
+          setState(() => _wideById[item.id] = url);
+        } else if (r['busy'] == true) {
+          _attempted.remove(item.id);
+        }
+      } catch (_) {
+        // Leave the two static surfaces in place. A later visit can retry.
+        if (mounted && _scopeKey(app) == scope) _attempted.remove(item.id);
+      }
+    });
+  }
+
+  String _liveCoverSrc(MediaItem item, AveraAppState app) {
+    final raw = _rawLiveWide(item);
+    if (raw.isEmpty) return '';
+    return app.api.resolveUrl(raw);
+  }
+
+  String _primaryWideRaw(MediaItem item) {
+    final f = item.fanart.trim();
+    if (f.isNotEmpty) return f;
+    final lg = item.urls.thumbLg.trim();
+    if (lg.isNotEmpty) return lg;
+    return '';
+  }
+
+  String _primaryPosterRaw(MediaItem item) {
+    final p = item.poster.trim();
+    if (p.isNotEmpty) return p;
+    final md = item.urls.thumbMd.trim();
+    if (md.isNotEmpty) return md;
+    final sm = item.urls.thumbSm.trim();
+    if (sm.isNotEmpty) return sm;
+    return '';
+  }
+
+  String _staticStageRaw(MediaItem item) {
+    final wideRaw = _primaryWideRaw(item);
+    final posterRaw = _primaryPosterRaw(item);
+    final fanartFailed = _failedFanart[item.id] == true;
+    final posterFailed = _failedPoster[item.id] == true;
+    if (wideRaw.isNotEmpty && !fanartFailed) return wideRaw;
+    if (posterRaw.isNotEmpty && !posterFailed) return posterRaw;
+    return '';
+  }
+
+  String _posterThumbRaw(MediaItem item) {
+    final posterRaw = _primaryPosterRaw(item);
+    final wideRaw = _primaryWideRaw(item);
+    final posterFailed = _failedPoster[item.id] == true;
+    final fanartFailed = _failedFanart[item.id] == true;
+    if (posterRaw.isNotEmpty && !posterFailed) return posterRaw;
+    if (wideRaw.isNotEmpty && !fanartFailed) return wideRaw;
+    return '';
+  }
+
+  void _markStaticImageFailed(MediaItem item, String failedRaw) {
+    if (!mounted || failedRaw.isEmpty) return;
+    final wideRaw = _primaryWideRaw(item);
+    final posterRaw = _primaryPosterRaw(item);
+    var changed = false;
+    if (failedRaw == wideRaw && _failedFanart[item.id] != true) {
+      _failedFanart[item.id] = true;
+      changed = true;
+    }
+    if (failedRaw == posterRaw && _failedPoster[item.id] != true) {
+      _failedPoster[item.id] = true;
+      changed = true;
+    }
+    if (changed) {
+      setState(() {});
+    }
+  }
+
+  bool _isLiveFailed(MediaItem item, AveraAppState app) {
+    final liveUrl = _liveCoverSrc(item, app);
+    return liveUrl.isNotEmpty && _failedLiveUrl[item.id] == liveUrl;
+  }
+
+  bool _hasLiveCandidate(MediaItem item, bool reducedMotion) =>
+      _rawLiveWide(item).isNotEmpty && !reducedMotion;
+
+  bool _canShowLive(
+    MediaItem item,
+    int index, {
+    required bool active,
+    required bool reducedMotion,
+    required AveraAppState app,
+  }) {
+    if (!mounted ||
+        !active ||
+        index != _heroIdx ||
+        _preferStatic ||
+        reducedMotion) {
+      return false;
+    }
+    final liveUrl = _liveCoverSrc(item, app);
+    if (liveUrl.isEmpty) return false;
+    return _failedLiveUrl[item.id] != liveUrl;
+  }
+
+  void _markLiveFailed(MediaItem item, String liveUrl) {
+    if (!mounted || liveUrl.isEmpty || _failedLiveUrl[item.id] == liveUrl) {
+      return;
+    }
+    setState(() {
+      _failedLiveUrl[item.id] = liveUrl;
+    });
+  }
+
+  void _toggleStaticMode(MediaItem item, AveraAppState app) {
+    setState(() {
+      if (_preferStatic) {
+        _preferStatic = false;
+        _savedPreferStatic = false;
+        _failedLiveUrl.remove(item.id);
+      } else if (_isLiveFailed(item, app)) {
+        _failedLiveUrl.remove(item.id);
+      } else {
+        _preferStatic = true;
+        _savedPreferStatic = true;
+      }
+    });
+  }
+
+  void _syncHeroTimerState({
+    required AveraAppState app,
+    required bool active,
+    required bool reducedMotion,
+  }) {
+    final shouldRun =
+        active && !reducedMotion && !_userDraggingHero && _heroItems.length > 1;
+    final curItem = (_heroIdx >= 0 && _heroIdx < _heroItems.length)
+        ? _heroItems[_heroIdx]
+        : null;
+    final isLive = shouldRun &&
+        curItem != null &&
+        _canShowLive(
+          curItem,
+          _heroIdx,
+          active: active,
+          reducedMotion: reducedMotion,
+          app: app,
+        );
+    final intervalMs =
+        isLive ? _kHeroIntervalLiveMs : _kHeroIntervalStaticMs;
+    final nextKey = shouldRun
+        ? 'run|$_heroIdx|${_heroItems.length}|${curItem?.id ?? 0}|$intervalMs'
+        : 'off';
+    if (nextKey == _heroTimerKey) return;
+    _heroTimerKey = nextKey;
+    _heroTimer?.cancel();
+    _heroTimer = null;
+    if (!shouldRun) return;
+    _heroTimer = Timer(Duration(milliseconds: intervalMs), () {
+      if (!mounted || _heroItems.length <= 1 || !_heroCtrl.hasClients) return;
+      if (_userDraggingHero) return;
+      final next = (_heroIdx + 1) % _heroItems.length;
+      _heroTimerKey = '';
+      _heroCtrl.animateToPage(
+        next,
+        duration: const Duration(milliseconds: 520),
+        curve: Curves.easeOutCubic,
+      );
+    });
+  }
+
+  String _heroMetaLine(MediaItem item) {
+    final rt = item.runtimeSec > 0 ? runtimeText(item.runtimeSec) : '';
+    final studio = item.studio.trim();
+    if (rt.isNotEmpty && studio.isNotEmpty) return '$rt · $studio';
+    if (rt.isNotEmpty) return rt;
+    return studio;
+  }
+
+  double _phoneInfoHeight(double cardW, double textScale) {
+    final s = textScale.clamp(1.0, 2.5);
+    final narrow = cardW < 340;
+    if (s <= 1.02 && !narrow) return _kHeroPhoneInfoBaseH;
+    final topBarH = (narrow && s >= 1.25) ? 46.0 * s : 26.0 * s;
+    final titleAndMetaH = (44.0 + 30.0 + 18.0) * s + 16.0;
+    final btnH = (34.0 * s).ceilToDouble();
+    final buttonsWrap = (narrow && s >= 1.15) || s >= 1.45;
+    final buttonsH = buttonsWrap ? (btnH * 2 + 10.0) : btnH;
+    final rightH = titleAndMetaH + 10.0 + buttonsH;
+    final posterH = narrow ? 102.0 : 120.0;
+    final bodyH = rightH > posterH ? rightH : posterH;
+    final total = 22.0 + topBarH + 10.0 + bodyH;
+    return total > _kHeroPhoneInfoBaseH
+        ? total.ceilToDouble()
+        : _kHeroPhoneInfoBaseH;
+  }
+
+  double _wideSlideHeight(
+    double infoW,
+    double mediaH,
+    double containerW,
+    double textScale,
+  ) {
+    final s = textScale.clamp(1.0, 2.5);
+    if (s <= 1.02) return mediaH;
+    final large = containerW >= 900;
+    final posterH = large ? 129.0 : 108.0;
+    final narrowInfo = infoW < 310;
+    final topBarH = (narrowInfo && s >= 1.35) ? 48.0 * s : 26.0 * s;
+    final titleAndMetaH = ((large ? 48.0 : 42.0) + 28.0 + 18.0) * s + 14.0;
+    final midH = titleAndMetaH > posterH ? titleAndMetaH : posterH;
+    final btnH = (36.0 * s).ceilToDouble();
+    final buttonsWrap = narrowInfo && s >= 1.2;
+    final buttonsH = buttonsWrap ? (btnH * 2 + 8.0) : btnH;
+    final needed = 24.0 + topBarH + 12.0 + midH + 12.0 + buttonsH;
+    return needed > mediaH ? needed.ceilToDouble() : mediaH;
   }
 
   @override
@@ -297,6 +670,16 @@ class _HomePageState extends State<HomePage> {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
     final top = MediaQuery.paddingOf(context).top;
+    final reducedMotion = MediaQuery.disableAnimationsOf(context);
+    final heroActive = !_loading &&
+        !(_error.isNotEmpty && _heroItems.isEmpty && _dailyFilms.isEmpty) &&
+        _computeHeroActive(context);
+    _preparePreview(app, heroActive && !_preferStatic && !reducedMotion);
+    _syncHeroTimerState(
+      app: app,
+      active: heroActive,
+      reducedMotion: reducedMotion,
+    );
 
     return Material(
       color: AveraTokens.bgRoot,
@@ -325,12 +708,19 @@ class _HomePageState extends State<HomePage> {
                 controller: _scrollCtrl,
                 physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
                 slivers: [
-                  // 1. FULL-BLEED 430vp Edge-to-Edge Cinema Hero Banner (1:1 HeroBanner.ets)
+                  // 1. Top Hero Carousel (1:1 HeroBanner.ets state machine & responsive layout)
                   SliverToBoxAdapter(
-                    child: _buildFullBleedHero(context, app, pal),
+                    child: _buildHeroSection(
+                      context,
+                      app,
+                      pal,
+                      topInset: top,
+                      active: heroActive,
+                      reducedMotion: reducedMotion,
+                    ),
                   ),
 
-                  const SliverToBoxAdapter(child: SizedBox(height: 14)),
+                  const SliverToBoxAdapter(child: SizedBox(height: 6)),
 
                   // 2. Customizable Home Modules (1:1 HomeTab.ets order)
                   ..._buildModules(context, app, pal),
@@ -463,268 +853,794 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 1:1 translation of amane-hap HeroBanner.ets (430vp full-bleed edge-to-edge).
-  Widget _buildFullBleedHero(BuildContext context, AveraAppState app, AveraPalette pal) {
+  /// 1:1 translation of Harmony HeroBanner.ets:
+  /// - Phone (<720): unobstructed 16:9 MediaStage above, fixed left vertical poster + right meta/actions below;
+  /// - Wide (>=720): left static poster & meta/actions, right unobstructed 16:9 MediaStage;
+  /// - Signed single-play live_cover_wide overlays the bright static stage only on the current visible slide
+  ///   when motion is not reduced and manual static mode is off; non-current/offscreen slides never decode live.
+  Widget _buildHeroSection(
+    BuildContext context,
+    AveraAppState app,
+    AveraPalette pal, {
+    required double topInset,
+    required bool active,
+    required bool reducedMotion,
+  }) {
+    final topPad = topInset + 62.0;
+    _lastHeroTopPad = topPad;
+
     if (_heroItems.isEmpty) {
-      return SizedBox(
-        height: 240,
-        child: AveraEmptyState(
-          icon: Icons.movie_filter_rounded,
-          title: '片库暂无影片',
-          subtitle: '请先在服务端扫描媒体目录后下拉刷新',
-          actionLabel: '刷新',
-          onAction: _load,
+      return Padding(
+        padding: EdgeInsets.only(top: topPad, bottom: 12),
+        child: SizedBox(
+          height: 240,
+          child: AveraEmptyState(
+            icon: Icons.movie_filter_rounded,
+            title: '片库暂无影片',
+            subtitle: '请先在服务端扫描媒体目录后下拉刷新',
+            actionLabel: '刷新',
+            onAction: _load,
+          ),
         ),
       );
     }
 
     final glow = _heroTint ?? pal.accent;
     final glow2 = _heroTint2 ?? pal.accent2;
+    final currentHeroId = (_heroIdx >= 0 && _heroIdx < _heroItems.length)
+        ? _heroItems[_heroIdx].id
+        : 0;
+
+    return ExperienceFocusItem(
+      itemId: currentHeroId,
+      priority: 0,
+      api: app.api,
+      loggedIn: app.isLoggedIn,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final containerW = constraints.maxWidth > 0
+              ? constraints.maxWidth
+              : MediaQuery.sizeOf(context).width;
+          final isWide = containerW >= _kHeroWideBreakpoint;
+          final cardW = (containerW - AveraTokens.pagePad * 2)
+              .clamp(240.0, double.infinity);
+          final textScale =
+              (MediaQuery.textScalerOf(context).scale(14.0) / 14.0)
+                  .clamp(1.0, 2.5);
+          final phoneMediaH = (cardW * 9 / 16).roundToDouble();
+          final phoneInfoH = _phoneInfoHeight(cardW, textScale);
+          final wideMediaW = (cardW * 0.58).roundToDouble().clamp(0.0, 640.0);
+          final wideMediaH = (wideMediaW * 9 / 16).roundToDouble();
+          final wideInfoW = (cardW - wideMediaW).clamp(0.0, double.infinity);
+          final wideSlideH =
+              _wideSlideHeight(wideInfoW, wideMediaH, containerW, textScale);
+          final slideH = isWide ? wideSlideH : (phoneMediaH + phoneInfoH);
+          final posterW = isWide
+              ? (containerW >= 900 ? 86.0 : 72.0)
+              : (cardW < 340 ? 68.0 : 80.0);
+          final posterH = isWide
+              ? (containerW >= 900 ? 129.0 : 108.0)
+              : (cardW < 340 ? 102.0 : 120.0);
+
+          _lastHeroSlideH = slideH;
+
+          return AnimatedOpacity(
+            opacity: _heroAlpha,
+            duration: reducedMotion
+                ? Duration.zero
+                : const Duration(milliseconds: 260),
+            curve: Curves.easeOut,
+            child: Padding(
+              padding: EdgeInsets.only(top: topPad, bottom: 12),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    width: double.infinity,
+                    height: slideH + 10,
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: (notification) {
+                        if (notification is ScrollStartNotification &&
+                            notification.dragDetails != null) {
+                          if (!_userDraggingHero) {
+                            _userDraggingHero = true;
+                            _cancelHeroTimer();
+                          }
+                        } else if (notification is ScrollEndNotification) {
+                          if (_userDraggingHero) {
+                            _userDraggingHero = false;
+                            _syncHeroTimerState(
+                              app: app,
+                              active: active,
+                              reducedMotion: reducedMotion,
+                            );
+                          }
+                        }
+                        return false;
+                      },
+                      child: PageView.builder(
+                        controller: _heroCtrl,
+                        itemCount: _heroItems.length,
+                        onPageChanged: (i) {
+                          setState(() => _heroIdx = i);
+                          _loadHeroPalette(i);
+                        },
+                        itemBuilder: (_, idx) {
+                          final item = _heroItems[idx];
+                          final showLive = _canShowLive(
+                            item,
+                            idx,
+                            active: active,
+                            reducedMotion: reducedMotion,
+                            app: app,
+                          );
+                          final hasLive =
+                              _hasLiveCandidate(item, reducedMotion);
+                          final liveFailed = _isLiveFailed(item, app);
+                          final cardDecoration = BoxDecoration(
+                            color: pal.card,
+                            borderRadius:
+                                BorderRadius.circular(AveraTokens.rCard),
+                            border: Border.all(
+                              color: AveraTokens.textPrimary
+                                  .withValues(alpha: 0.14),
+                              width: 0.75,
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: AveraTokens.bgRoot
+                                    .withValues(alpha: 0.55),
+                                blurRadius: 22,
+                                offset: const Offset(0, 8),
+                              ),
+                            ],
+                          );
+
+                          final mediaStage = _buildHeroMediaStage(
+                            item: item,
+                            app: app,
+                            pal: pal,
+                            showLive: showLive,
+                            width: isWide ? wideMediaW : double.infinity,
+                            height: isWide ? wideMediaH : phoneMediaH,
+                          );
+
+                          final infoPanel = _buildHeroInfoPanel(
+                            item: item,
+                            app: app,
+                            pal: pal,
+                            glow: glow,
+                            glow2: glow2,
+                            isWide: isWide,
+                            containerW: containerW,
+                            width: isWide ? wideInfoW : double.infinity,
+                            height: isWide ? wideSlideH : phoneInfoH,
+                            posterW: posterW,
+                            posterH: posterH,
+                            textScale: textScale,
+                            showLive: showLive,
+                            hasLiveCandidate: hasLive,
+                            liveFailed: liveFailed,
+                            reducedMotion: reducedMotion,
+                          );
+
+                          return Padding(
+                            padding: const EdgeInsets.fromLTRB(
+                              AveraTokens.pagePad,
+                              0,
+                              AveraTokens.pagePad,
+                              10,
+                            ),
+                            child: GestureDetector(
+                              onTap: () => _openDetail(item),
+                              // The border belongs to the paint layer. Container would deduct
+                              // both border widths from the fixed 16:9 preview and details.
+                              child: DecoratedBox(
+                                decoration: cardDecoration,
+                                child: ClipRRect(
+                                  borderRadius:
+                                      BorderRadius.circular(AveraTokens.rCard),
+                                  child: isWide
+                                      ? Row(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.stretch,
+                                          children: [
+                                            infoPanel,
+                                            Container(
+                                              width: wideMediaW,
+                                              height: wideSlideH,
+                                              color: pal.cardHi,
+                                              alignment: Alignment.center,
+                                              child: mediaStage,
+                                            ),
+                                          ],
+                                        )
+                                      : Column(
+                                          children: [
+                                            mediaStage,
+                                            infoPanel,
+                                          ],
+                                        ),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                  if (_heroItems.length > 1)
+                    SizedBox(
+                      height: 10,
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: List.generate(_heroItems.length, (i) {
+                          final isCurrent = i == _heroIdx;
+                          return AnimatedContainer(
+                            duration: reducedMotion
+                                ? Duration.zero
+                                : const Duration(milliseconds: 220),
+                            curve: Curves.easeOutCubic,
+                            width: isCurrent ? 18 : 5,
+                            height: 4,
+                            margin: EdgeInsets.only(left: i == 0 ? 0 : 5),
+                            decoration: BoxDecoration(
+                              color: AveraTokens.textPrimary.withValues(
+                                alpha: isCurrent ? 0.92 : 0.28,
+                              ),
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          );
+                        }),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildHeroMediaStage({
+    required MediaItem item,
+    required AveraAppState app,
+    required AveraPalette pal,
+    required bool showLive,
+    required double width,
+    required double height,
+  }) {
+    final staticRaw = _staticStageRaw(item);
+    final staticUrl =
+        staticRaw.isNotEmpty ? app.api.resolveUrl(staticRaw) : '';
+    final liveUrl = showLive ? _liveCoverSrc(item, app) : '';
+
+    return SizedBox(
+      width: width,
+      height: height,
+      child: ClipRect(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            ColoredBox(color: pal.cardHi),
+            if (staticUrl.isNotEmpty)
+              Image.network(
+                staticUrl,
+                key: ValueKey('hero-static-${item.id}-$staticUrl'),
+                fit: BoxFit.cover,
+                width: double.infinity,
+                height: double.infinity,
+                gaplessPlayback: true,
+                errorBuilder: (_, __, ___) {
+                  WidgetsBinding.instance.addPostFrameCallback(
+                    (_) => _markStaticImageFailed(item, staticRaw),
+                  );
+                  return const SizedBox.shrink();
+                },
+              )
+            else
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Text(
+                    item.number.isNotEmpty ? item.number : item.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                      color: AveraTokens.textFaint,
+                    ),
+                  ),
+                ),
+              ),
+            if (showLive && liveUrl.isNotEmpty)
+              _HeroLiveOverlay(
+                key: ValueKey('hero-live-${item.id}-$liveUrl'),
+                url: liveUrl,
+                onError: () => _markLiveFailed(item, liveUrl),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeroPosterThumb({
+    required MediaItem item,
+    required AveraAppState app,
+    required AveraPalette pal,
+    required double width,
+    required double height,
+  }) {
+    final posterRaw = _posterThumbRaw(item);
+    final posterUrl =
+        posterRaw.isNotEmpty ? app.api.resolveUrl(posterRaw) : '';
+
+    return Container(
+      width: width,
+      height: height,
+      decoration: BoxDecoration(
+        color: pal.cardHi,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: AveraTokens.textPrimary.withValues(alpha: 0.18),
+          width: 0.65,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: AveraTokens.bgRoot.withValues(alpha: 0.52),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: posterUrl.isNotEmpty
+            ? Image.network(
+                posterUrl,
+                key: ValueKey('hero-poster-${item.id}-$posterUrl'),
+                fit: BoxFit.cover,
+                width: width,
+                height: height,
+                gaplessPlayback: true,
+                errorBuilder: (_, __, ___) {
+                  WidgetsBinding.instance.addPostFrameCallback(
+                    (_) => _markStaticImageFailed(item, posterRaw),
+                  );
+                  return const SizedBox.shrink();
+                },
+              )
+            : Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Text(
+                    item.number.isNotEmpty ? item.number : item.title,
+                    maxLines: 2,
+                    textAlign: TextAlign.center,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 10,
+                      color: AveraTokens.textFaint,
+                    ),
+                  ),
+                ),
+              ),
+      ),
+    );
+  }
+
+  Widget _buildHeroTopMetaBar({
+    required MediaItem item,
+    required AveraAppState app,
+    required AveraPalette pal,
+    required Color glow,
+    required bool showLive,
+    required bool hasLiveCandidate,
+    required bool liveFailed,
+  }) {
+    final badgePill = ClipRRect(
+      borderRadius: BorderRadius.circular(11),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+          decoration: BoxDecoration(
+            color: AveraTokens.bgRoot.withValues(alpha: 0.48),
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(
+              color: AveraTokens.textPrimary.withValues(alpha: 0.18),
+              width: 0.5,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.auto_awesome_rounded,
+                size: 10,
+                color: AveraTokens.gold,
+              ),
+              const SizedBox(width: 5),
+              const Text(
+                '翻牌子',
+                style: TextStyle(
+                  fontSize: 10,
+                  fontWeight: FontWeight.w500,
+                  color: AveraTokens.gold,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Text(
+                '|',
+                style: TextStyle(
+                  fontSize: 9,
+                  color: AveraTokens.textPrimary.withValues(alpha: 0.30),
+                ),
+              ),
+              const SizedBox(width: 5),
+              const Flexible(
+                child: Text(
+                  '下拉换一批',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 9,
+                    color: AveraTokens.textDim,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    if (!hasLiveCandidate) {
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: badgePill,
+      );
+    }
+
+    final livePill = GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _toggleStaticMode(item, app),
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(8, 4, 9, 4),
+        decoration: BoxDecoration(
+          color: showLive
+              ? glow.withValues(alpha: 0.24)
+              : AveraTokens.bgRoot.withValues(alpha: 0.42),
+          borderRadius: BorderRadius.circular(11),
+          border: Border.all(
+            color: showLive
+                ? glow.withValues(alpha: 0.48)
+                : AveraTokens.textPrimary.withValues(alpha: 0.18),
+            width: 0.5,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 5,
+              height: 5,
+              decoration: BoxDecoration(
+                color: showLive ? pal.ink : AveraTokens.textFaint,
+                borderRadius: BorderRadius.circular(3),
+              ),
+            ),
+            const SizedBox(width: 5),
+            Text(
+              (_preferStatic || liveFailed) ? '静态' : '动图',
+              style: TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.w500,
+                color: showLive ? AveraTokens.textPrimary : AveraTokens.textDim,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
 
     return SizedBox(
       width: double.infinity,
-      height: AveraTokens.heroH, // 430vp exact!
-      child: Stack(
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          PageView.builder(
-            controller: _heroCtrl,
-            itemCount: _heroItems.length,
-            onPageChanged: (i) {
-              setState(() => _heroIdx = i);
-              _loadHeroPalette(i);
-            },
-            itemBuilder: (_, idx) {
-              final item = _heroItems[idx];
-              final imgUrl = app.api.resolveUrl(
-                item.bestBanner.isNotEmpty ? item.bestBanner : item.bestPoster,
-              );
-              return GestureDetector(
-                onTap: () => _openDetail(item),
-                child: Stack(
-                  fit: StackFit.expand,
+          badgePill,
+          livePill,
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHeroActionButtons({
+    required MediaItem item,
+    required bool isWide,
+    required double textScale,
+  }) {
+    final baseBtnH = isWide ? 36.0 : 34.0;
+    final btnH = (baseBtnH * textScale.clamp(1.0, 2.2)).roundToDouble();
+    final playLabel =
+        (!item.history.finished && item.history.position > 0)
+            ? '继续播放'
+            : '立即播放';
+
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: GlassPrimaryButton(
+            label: playLabel,
+            icon: Icons.play_arrow_rounded,
+            height: btnH,
+            startColor: _heroTint,
+            endColor: _heroTint2,
+            onTap: () => _openDetail(item, autoPlay: true),
+          ),
+        ),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: GlassCapsule(
+            label: '详情',
+            fontSize: 13,
+            padH: 14,
+            padV: isWide ? 8 : 7,
+            radius: AveraTokens.rPill,
+            tint: AveraTokens.textPrimary.withValues(alpha: 0.14),
+            onTap: () => _openDetail(item),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildHeroMetaTextBlock({
+    required MediaItem item,
+    required Color glow,
+    required bool isWide,
+    required double containerW,
+  }) {
+    final metaLine = _heroMetaLine(item);
+    final titleFontSize = isWide ? (containerW >= 900 ? 18.0 : 16.0) : 15.5;
+    final titleLineHeight = isWide
+        ? (containerW >= 900 ? 24.0 / 18.0 : 21.0 / 16.0)
+        : 20.0 / 15.5;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          item.title.isNotEmpty ? item.title : item.number,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: titleFontSize,
+            height: titleLineHeight,
+            fontWeight: FontWeight.w700,
+            color: AveraTokens.textPrimary,
+          ),
+        ),
+        if (item.number.isNotEmpty || item.marks.isNotEmpty) ...[
+          const SizedBox(height: 5),
+          Wrap(
+            spacing: isWide ? 6 : 5,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (item.number.isNotEmpty)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: glow.withValues(alpha: 0.30),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    item.number,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      height: 1.25,
+                      color: AveraTokens.textPrimary,
+                    ),
+                  ),
+                ),
+              if (item.marks.isNotEmpty)
+                MarkBadges(
+                  marks: item.marks,
+                  max: 3,
+                  badgeSize: 9,
+                  onDark: true,
+                ),
+            ],
+          ),
+        ],
+        if (metaLine.isNotEmpty) ...[
+          const SizedBox(height: 5),
+          Text(
+            metaLine,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 11,
+              height: 1.25,
+              color: AveraTokens.textFaint,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildHeroInfoPanel({
+    required MediaItem item,
+    required AveraAppState app,
+    required AveraPalette pal,
+    required Color glow,
+    required Color glow2,
+    required bool isWide,
+    required double containerW,
+    required double width,
+    required double height,
+    required double posterW,
+    required double posterH,
+    required double textScale,
+    required bool showLive,
+    required bool hasLiveCandidate,
+    required bool liveFailed,
+    required bool reducedMotion,
+  }) {
+    final dividerColor = AveraTokens.textPrimary.withValues(alpha: 0.10);
+    final infoBorder = isWide
+        ? Border(right: BorderSide(color: dividerColor, width: 0.5))
+        : Border(top: BorderSide(color: dividerColor, width: 0.5));
+
+    final topMetaBar = _buildHeroTopMetaBar(
+      item: item,
+      app: app,
+      pal: pal,
+      glow: glow,
+      showLive: showLive,
+      hasLiveCandidate: hasLiveCandidate,
+      liveFailed: liveFailed,
+    );
+
+    final posterThumb = _buildHeroPosterThumb(
+      item: item,
+      app: app,
+      pal: pal,
+      width: posterW,
+      height: posterH,
+    );
+
+    final metaText = _buildHeroMetaTextBlock(
+      item: item,
+      glow: glow,
+      isWide: isWide,
+      containerW: containerW,
+    );
+
+    final actionButtons = _buildHeroActionButtons(
+      item: item,
+      isWide: isWide,
+      textScale: textScale,
+    );
+
+    return Container(
+      width: width,
+      height: height,
+      decoration: BoxDecoration(
+        color: pal.card,
+        border: infoBorder,
+      ),
+      child: ClipRect(
+        child: Stack(
+          children: [
+            // Ambient glow & subtle particles stay strictly inside InfoPanel, never covering MediaStage
+            Positioned(
+              left: -72,
+              bottom: -78,
+              child: IgnorePointer(
+                child: GlowOrb(
+                  color: glow,
+                  diameter: 260,
+                  alpha: 0.34,
+                  periodMs: 3400,
+                ),
+              ),
+            ),
+            Positioned(
+              right: -56,
+              top: -64,
+              child: IgnorePointer(
+                child: GlowOrb(
+                  color: glow2,
+                  diameter: 200,
+                  alpha: 0.16,
+                  periodMs: 4600,
+                ),
+              ),
+            ),
+            if (!reducedMotion)
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: ParticleField(
+                    count: 12,
+                    color: AveraTokens.textPrimary,
+                    alpha: 0.26,
+                    drift: 1.0,
+                  ),
+                ),
+              ),
+            if (isWide)
+              Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    AveraCachedImage(url: imgUrl, fit: BoxFit.cover),
-
-                    // Top 30% dark vignette protecting status bar & glass header (HeroBanner.ets:144-152)
-                    Positioned(
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      height: AveraTokens.heroH * 0.30,
-                      child: IgnorePointer(
-                        child: Container(
-                          decoration: const BoxDecoration(
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: [Color(0x38000000), Color(0x14000000), Colors.transparent],
-                              stops: [0.0, 0.55, 1.0],
-                            ),
-                          ),
-                        ),
-                      ),
+                    topMetaBar,
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        posterThumb,
+                        const SizedBox(width: 12),
+                        Expanded(child: metaText),
+                      ],
                     ),
-
-                    // Bottom 4-stop obsidian blend (HeroBanner.ets:154-166)
-                    IgnorePointer(
-                      child: Container(
-                        decoration: const BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [
-                              Colors.transparent,
-                              Color(0x520B0B0F),
-                              Color(0xB80B0B0F),
-                              Color(0xF50B0B0F),
-                            ],
-                            stops: [0.36, 0.70, 0.90, 1.0],
-                          ),
-                        ),
-                      ),
-                    ),
-
-                    // Breathing GlowOrbs (HeroBanner.ets:170-200)
-                    Positioned(
-                      left: -96,
-                      bottom: -96,
-                      child: GlowOrb(color: glow, diameter: 340, alpha: 0.42, periodMs: 3400),
-                    ),
-                    Positioned(
-                      right: -70,
-                      top: -80,
-                      child: GlowOrb(color: glow2, diameter: 240, alpha: 0.16, periodMs: 4600),
-                    ),
-
-                    // Bottom info overlay (HeroBanner.ets:202-338)
-                    Positioned(
-                      left: AveraTokens.pagePad,
-                      right: AveraTokens.pagePad,
-                      bottom: 16,
-                      child: Column(
+                    actionButtons,
+                  ],
+                ),
+              )
+            else
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    topMetaBar,
+                    const SizedBox(height: 10),
+                    Expanded(
+                      child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          // Gold badge: 「✦ 翻牌子 | 下拉换一批」 (HeroBanner.ets:205-225)
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(11),
-                            child: BackdropFilter(
-                              filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                                decoration: BoxDecoration(
-                                  color: const Color(0x4D000000),
-                                  borderRadius: BorderRadius.circular(11),
-                                  border: Border.all(color: const Color(0x2EFFFFFF), width: 0.5),
-                                ),
-                                child: const Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(Icons.auto_awesome_rounded, size: 10, color: AveraTokens.gold),
-                                    SizedBox(width: 5),
-                                    Text(
-                                      '翻牌子',
-                                      style: TextStyle(
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w500,
-                                        color: AveraTokens.gold,
-                                      ),
-                                    ),
-                                    SizedBox(width: 5),
-                                    Text('|', style: TextStyle(fontSize: 9, color: Color(0x4DFFFFFF))),
-                                    SizedBox(width: 5),
-                                    Text(
-                                      '下拉换一批',
-                                      style: TextStyle(fontSize: 9, color: Color(0xCCFFFFFF)),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-
-                          // Number + MarkBadges + Studio (HeroBanner.ets:227-247)
-                          Row(
-                            children: [
-                              if (item.number.isNotEmpty)
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: glow.withValues(alpha: 0.30),
-                                    borderRadius: BorderRadius.circular(4),
-                                  ),
-                                  child: Text(
-                                    item.number,
-                                    style: const TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
-                                      color: AveraTokens.textPrimary,
-                                    ),
-                                  ),
-                                ),
-                              if (item.marks.isNotEmpty) ...[
-                                const SizedBox(width: 6),
-                                MarkBadges(marks: item.marks, max: 3, badgeSize: 9, onDark: true),
+                          posterThumb,
+                          SizedBox(width: posterW < 76 ? 10 : 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                metaText,
+                                actionButtons,
                               ],
-                              if (item.studio.isNotEmpty) ...[
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: Text(
-                                    item.studio,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 11, color: AveraTokens.textDim),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-
-                          // Title 22px Bold lineHeight 29 maxLines 2 (HeroBanner.ets:255-263)
-                          Text(
-                            item.title.isNotEmpty ? item.title : item.number,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 22,
-                              height: 29 / 22,
-                              fontWeight: FontWeight.w700,
-                              color: AveraTokens.textPrimary,
-                              shadows: kPillTextShadows,
                             ),
-                          ),
-                          const SizedBox(height: 6),
-
-                          // Runtime 11px textFaint (HeroBanner.ets:270-274)
-                          if (item.runtimeSec > 0) ...[
-                            Text(
-                              runtimeText(item.runtimeSec),
-                              style: const TextStyle(fontSize: 11, color: AveraTokens.textFaint),
-                            ),
-                            const SizedBox(height: 12),
-                          ] else
-                            const SizedBox(height: 8),
-
-                          // CTA Row 38px high + inline right pill dots (HeroBanner.ets:276-334)
-                          Row(
-                            children: [
-                              GlassPrimaryButton(
-                                label: (!item.history.finished && item.history.position > 0)
-                                    ? '继续播放'
-                                    : '立即播放',
-                                icon: Icons.play_arrow_rounded,
-                                height: 38,
-                                startColor: _heroTint,
-                                endColor: _heroTint2,
-                                onTap: () => _openDetail(item, autoPlay: true),
-                              ),
-                              const SizedBox(width: 10),
-                              GlassCapsule(
-                                label: '详情',
-                                fontSize: 14,
-                                padH: 18,
-                                padV: 9,
-                                radius: 19,
-                                tint: const Color(0x29FFFFFF),
-                                onTap: () => _openDetail(item),
-                              ),
-                              const Spacer(),
-                              if (_heroItems.length > 1)
-                                Row(
-                                  children: List.generate(_heroItems.length, (i) {
-                                    final active = i == _heroIdx;
-                                    return AnimatedContainer(
-                                      duration: const Duration(milliseconds: 220),
-                                      width: active ? 16 : 5,
-                                      height: 4,
-                                      margin: const EdgeInsets.only(left: 4),
-                                      decoration: BoxDecoration(
-                                        color: active
-                                            ? const Color(0xF2FFFFFF)
-                                            : const Color(0x4DFFFFFF),
-                                        borderRadius: BorderRadius.circular(2),
-                                      ),
-                                    );
-                                  }),
-                                ),
-                            ],
                           ),
                         ],
                       ),
                     ),
                   ],
                 ),
-              );
-            },
-          ),
-
-          // Floating dust motes over Hero (HeroBanner.ets:363-365)
-          const Positioned.fill(
-            child: ParticleField(count: 22, color: Colors.white, alpha: 0.34, drift: 1.0),
-          ),
-        ],
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -755,9 +1671,21 @@ class _HomePageState extends State<HomePage> {
     return Padding(
       padding: const EdgeInsets.fromLTRB(AveraTokens.pagePad, 0, AveraTokens.pagePad, 16),
       child: GestureDetector(
-        onTap: () => Navigator.of(context).push(
-          MaterialPageRoute(builder: (_) => const AdvancedFilterPage()),
-        ),
+        onTap: () {
+          if (mounted && !_routeCovered) {
+            setState(() => _routeCovered = true);
+            _cancelHeroTimer();
+          }
+          Navigator.of(context)
+              .push(
+                MaterialPageRoute(builder: (_) => const AdvancedFilterPage()),
+              )
+              .then((_) {
+            if (mounted && _routeCovered) {
+              setState(() => _routeCovered = false);
+            }
+          });
+        },
         child: Container(
           padding: const EdgeInsets.fromLTRB(12, 12, 14, 12),
           decoration: BoxDecoration(
@@ -848,6 +1776,10 @@ class _HomePageState extends State<HomePage> {
 
   /// 1:1 from amane-hap MediaRow.ets (title 17 Bold + subtitle 11 faint + `全部 ›` + 116vp PosterCard row).
   Widget _buildContinueRow(BuildContext context, AveraAppState app) {
+    // Keep the normal 116vp poster and spacing. Only its two captions grow.
+    final scaler = MediaQuery.textScalerOf(context);
+    final captionGrowth = scaler.scale(12) + scaler.scale(10.5) - 22.5;
+    final rowHeight = 214.0 + (captionGrowth > 0 ? (captionGrowth * 1.6).ceil() : 0);
     return Padding(
       padding: const EdgeInsets.only(bottom: 18),
       child: Column(
@@ -887,7 +1819,7 @@ class _HomePageState extends State<HomePage> {
             ),
           ),
           SizedBox(
-            height: 214,
+            height: rowHeight,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: AveraTokens.pagePad),
@@ -1021,7 +1953,12 @@ class _HomePageState extends State<HomePage> {
                   final imgUrl = app.api.resolveUrl(
                     item.bestBanner.isNotEmpty ? item.bestBanner : item.bestPoster,
                   );
-                  return GestureDetector(
+                  return ExperienceFocusItem(
+                    itemId: item.id,
+                    priority: 1,
+                    api: app.api,
+                    loggedIn: app.isLoggedIn,
+                    child: GestureDetector(
                     onTap: () => _openDetail(item),
                     child: SizedBox(
                       width: cardW,
@@ -1121,6 +2058,7 @@ class _HomePageState extends State<HomePage> {
                         ],
                       ),
                     ),
+                    ),
                   );
                 },
               ),
@@ -1142,19 +2080,29 @@ class _HomePageState extends State<HomePage> {
                   return GestureDetector(
                     onTap: ck.isEmpty
                         ? null
-                        : () => Navigator.of(context)
-                            .push(
-                              MaterialPageRoute(
-                                builder: (_) => DetailPage(
-                                  canonicalKey: ck,
-                                  initialStartSec: startMs / 1000.0,
-                                  autoPlayOnEnter: true,
-                                ),
-                              ),
-                            )
-                            .then((_) {
-                              if (mounted) _load();
-                            }),
+                        : () {
+                            if (mounted && !_routeCovered) {
+                              setState(() => _routeCovered = true);
+                              _cancelHeroTimer();
+                            }
+                            Navigator.of(context)
+                                .push(
+                                  MaterialPageRoute(
+                                    builder: (_) => DetailPage(
+                                      canonicalKey: ck,
+                                      initialStartSec: startMs / 1000.0,
+                                      autoPlayOnEnter: true,
+                                    ),
+                                  ),
+                                )
+                                .then((_) {
+                                  if (!mounted) return;
+                                  if (_routeCovered) {
+                                    setState(() => _routeCovered = false);
+                                  }
+                                  _load();
+                                });
+                          },
                     child: Container(
                       width: 224,
                       padding: const EdgeInsets.all(12),
@@ -1341,6 +2289,44 @@ class _HomePageState extends State<HomePage> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Overlay for signed single-play wide animated cover (`live_cover_wide`).
+/// Keeps the permanent bright static stage visible while loading or on failure without flashing.
+class _HeroLiveOverlay extends StatelessWidget {
+  const _HeroLiveOverlay({
+    super.key,
+    required this.url,
+    required this.onError,
+  });
+
+  final String url;
+  final VoidCallback onError;
+
+  @override
+  Widget build(BuildContext context) {
+    return Image.network(
+      url,
+      fit: BoxFit.cover,
+      width: double.infinity,
+      height: double.infinity,
+      gaplessPlayback: false,
+      filterQuality: FilterQuality.medium,
+      frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+        if (wasSynchronouslyLoaded) return child;
+        return AnimatedOpacity(
+          opacity: frame == null ? 0.0 : 1.0,
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOut,
+          child: child,
+        );
+      },
+      errorBuilder: (_, __, ___) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => onError());
+        return const SizedBox.shrink();
+      },
     );
   }
 }

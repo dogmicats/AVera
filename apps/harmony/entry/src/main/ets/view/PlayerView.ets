@@ -5,10 +5,15 @@ import { AudioTrack, Media, Player, PlayerConfig, SubtitleTrack , PlayerState} f
 import { httpGet, httpGetCached, httpPost, httpPut } from '../common/Http';
 import { savePickLocal } from '../common/FrameStore';
 import { Gallery } from '../common/Gallery';
-import { Store } from '../common/Store';
+import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { AppLog } from '../common/AppLog';
-import { DetailParams, PlayerParams } from '../common/Types';
+import { DetailParams, ItemDetail, MediaFile, PlayerParams } from '../common/Types';
+import { safeDetail } from '../common/Safe';
+import {
+  HistorySavePayload, findMediaFile, isFileOnline, normalizeResumePos,
+  resolveSwitchTargetPosition, sanitizePlayerError
+} from '../common/EditionProgress';
 import { clock } from '../common/Util';
 import { inPartGroup, partGroupKeys, partNoOf, partsHint } from '../common/Parts';
 import { common } from '@kit.AbilityKit';
@@ -223,7 +228,22 @@ export struct PlayerView {
   private startPos: number = 0;
   private tickId: number = -1;
   private saveId: number = -1;
-  private lastSavedPos: number = 0;
+  private lastSavedPos: number = -1;
+  /** 绑定进入播放时的账号/服务器会话，换号或登出后绝不把旧进度写给新账号。 */
+  private authSession: AccountSession = Store.I.captureSession();
+  /** 防竞态开流序号：快速连切版本或重试时，过时的异步返回一律丢弃。 */
+  private openSeq: number = 0;
+  private switching: boolean = false;
+  private mediaLoaded: boolean = false;
+  private openFailed: boolean = false;
+  private expectingFreshLoad: boolean = false;
+  private mediaOpenedAt: number = 0;
+  private prevDurationBeforeSwitch: number = -1;
+  private prevPosBeforeSwitch: number = -1;
+  private activePlayKey: string = '';
+  private errorListenerBound: boolean = false;
+  /** 本播放实例内按 fileKey 记住的同一文件本地进度（仅用于断网/刷新失败时对号，绝不跨版）。 */
+  private localEditionPos: Map<string, number> = new Map<string, number>();
   /** 是否已经真正开流（详情页顶部先只显示海报）。 */
   private started: boolean = false;
   /** 看过一小段才值得提示打分（避免一进来转个屏就弹）。 */
@@ -477,14 +497,18 @@ export struct PlayerView {
 
   aboutToAppear(): void {
     this.disposed = false;
+    this.authSession = Store.I.captureSession();
     // 全局小窗要「此刻在放什么」：由本页自己解释状态，别人别猜（2.6.2.1）
     PlaySession.exporter = () => this.buildSession();
     this.metaId = this.metaIdParam;
     this.metaNumber = this.numberParam;
     this.metaTitle = this.titleParam;
-    this.fileKey = this.keyParam;
+    this.fileKey = this.keyParam.trim();
     this.fileName = this.nameParam;
     this.startPos = this.posParam > 5 ? this.posParam : 0;
+    if (this.fileKey.length > 0 && this.startPos > 5) {
+      this.localEditionPos.set(this.fileKey, this.startPos);
+    }
     const hostMode: string = this.modeParam;
     // 快进/快退步长：设置页存的是字符串，越界一律回 10 秒
     const step: number = Number(Store.I.prefString('player_seek_step', '10'));
@@ -1103,10 +1127,42 @@ export struct PlayerView {
     this.openMedia();
   }
 
-  private async openMedia(): Promise<void> {
-    if (this.player === undefined) {
+  private rememberLocalEditionPos(key: string, pos: number): void {
+    const cleanKey: string = key.trim();
+    if (cleanKey.length === 0 || !isFinite(pos) || pos < 0) {
       return;
     }
+    if (!Store.I.isSessionCurrent(this.authSession)) {
+      return;
+    }
+    this.localEditionPos.set(cleanKey, pos);
+  }
+
+  private getLocalEditionPos(key: string): number {
+    const cleanKey: string = key.trim();
+    if (cleanKey.length === 0 || !Store.I.isSessionCurrent(this.authSession)) {
+      return 0;
+    }
+    const hit: number | undefined = this.localEditionPos.get(cleanKey);
+    return hit === undefined ? 0 : normalizeResumePos(hit);
+  }
+
+  private async openMedia(existingSeq: number = 0, fromSwitch: boolean = false): Promise<void> {
+    if (this.player === undefined || this.disposed) {
+      return;
+    }
+    if (!Store.I.isSessionCurrent(this.authSession)) {
+      return;
+    }
+    const seq: number = existingSeq > 0 ? existingSeq : ++this.openSeq;
+    this.switching = true;
+    this.mediaLoaded = false;
+    this.openFailed = false;
+    this.expectingFreshLoad = fromSwitch;
+    this.activePlayKey = '';
+    this.duration = 0;
+    this.completed = false;
+    this.lastSavedPos = -1;
     // ★ 分段计时（2.6.1.81）★
     // 之前只有一个「first frame in 1.52s」的总数，看到数字也不知道慢在哪一步 ——
     // 上一轮「起播优先」就是因此误判成「已经是 mpv 缓存策略的问题」。
@@ -1116,24 +1172,50 @@ export struct PlayerView {
     this.openAt = t0;
     // 被判成外网但此刻局域网可达时，先把地址切回内网再开流
     await Store.I.preferLanForPlay();
+    if (this.disposed || seq !== this.openSeq || !Store.I.isSessionCurrent(this.authSession)) {
+      return;
+    }
     const t1: number = Date.now();
     // 先定下「到底播哪个文件」：弹幕、进度、截帧都要跟着它走
-    await this.ensureFileKey();
+    await this.ensureFileKey(seq);
+    if (this.disposed || seq !== this.openSeq || !Store.I.isSessionCurrent(this.authSession)) {
+      return;
+    }
     const t2: number = Date.now();
     try {
       // 有离线缓存就播本地（file://），否则获取 12h HMAC 签名流（零 ?token=）
       const src: string = await Store.I.ensurePlaySource(this.metaId, this.fileKey);
+      if (this.disposed || seq !== this.openSeq || !Store.I.isSessionCurrent(this.authSession)) {
+        return;
+      }
+      if (src.length === 0) {
+        this.switching = false;
+        this.openFailed = true;
+        this.errorText = '暂时无法获取该版本播放地址';
+        return;
+      }
       const media: Media = new Media(src, {
         start: this.startPos
       });
-      this.player.stream.error.listen((message: string) => {
-        this.errorText = message.length > 0 ? message : '播放失败';
-      });
+      if (!this.errorListenerBound) {
+        this.errorListenerBound = true;
+        this.player.stream.error.listen((message: string) => {
+          this.openFailed = true;
+          if (!this.mediaLoaded) {
+            this.switching = false;
+          }
+          this.errorText = sanitizePlayerError(message);
+        });
+      }
       this.player.open(media);
       const t3: number = Date.now();
       AppLog.mark('startup',
         `prepare lan=${t1 - t0}ms fileKey=${t2 - t1}ms open=${t3 - t2}ms src=${src.startsWith('file://') ? 'local' : 'net'} key=${this.fileKey.length > 0 ? 'yes' : 'no'}`);
+      this.activePlayKey = this.fileKey;
+      this.mediaOpenedAt = t3;
+      this.switching = false;
       this.pos = this.startPos;
+      this.lastSavedPos = this.startPos;
       this.danmuClock = this.startPos;
       this.lastDanmuClock = this.startPos - 0.01;
       // 恢复上次选的字幕（2.6.1.7）；mpv 偶尔忽略过早的 sub-add，1.5 秒后补一次
@@ -1146,11 +1228,18 @@ export struct PlayerView {
       }, 1500);
     } catch (error) {
       const e = error as BusinessError;
-      console.error(`[amane] open: ${e.code} ${e.message}`);
-      this.errorText = `打不开这个文件：${e.message}`;
+      console.error(`[amane] open: ${e.code}`);
+      if (seq === this.openSeq) {
+        this.switching = false;
+        this.mediaLoaded = false;
+        this.openFailed = true;
+        this.errorText = '暂时无法打开这个文件，请稍后重试';
+      }
     }
     // 弹幕按「这个文件」拉：换版本 / 换集不串（第 9 条）
-    this.loadAnnotations();
+    if (!this.disposed && seq === this.openSeq && Store.I.isSessionCurrent(this.authSession)) {
+      this.loadAnnotations();
+    }
   }
 
   /**
@@ -1160,7 +1249,7 @@ export struct PlayerView {
    * 弹幕会跟该片所有文件混在一起、缓存与进度也没法按文件区分。这里先问一次
    * streams，取第一条可用的当默认版本，后续 openMedia 就带着它走。
    */
-  private async ensureFileKey(): Promise<void> {
+  private async ensureFileKey(seq: number): Promise<void> {
     if (this.fileKey.length > 0 || this.metaId <= 0) {
       return;
     }
@@ -1172,13 +1261,16 @@ export struct PlayerView {
       // 用户点下播放之后、mpv 开流之前白等。文件列表在几分钟内不会变，缓存 10 分钟；
       // 同一部片再打开直接命中（实测 1197ms → 0ms，首帧 2.19s → 1.20s）。
       const text: string = await httpGetCached(url, Store.I.token, 600000);
+      if (this.disposed || seq !== this.openSeq || !Store.I.isSessionCurrent(this.authSession)) {
+        return;
+      }
       const obj = JSON.parse(text) as Record<string, Object>;
       const raw = obj.items;
       if (!Array.isArray(raw) || raw.length === 0) {
         return;
       }
       const it = raw[0] as VerItem;
-      const key: string = String(it.key);
+      const key: string = String(it.key).trim();
       if (key.length > 0) {
         this.fileKey = key;
         if (this.fileName.length === 0) {
@@ -1187,7 +1279,7 @@ export struct PlayerView {
       }
     } catch (err) {
       const e = err as BusinessError;
-      console.error(`[amane] resolve file key: ${e.code} ${e.message}`);
+      console.error(`[amane] resolve file key: ${e.code}`);
     }
   }
 
@@ -1200,11 +1292,32 @@ export struct PlayerView {
       if (st === undefined || st === null) {
         return;
       }
+      if (this.switching || this.openFailed) {
+        return;
+      }
+      const nowMs: number = Date.now();
+      if (this.expectingFreshLoad) {
+        if (st.duration <= 0) {
+          this.expectingFreshLoad = false;
+          return;
+        }
+        const durChanged: boolean = this.prevDurationBeforeSwitch <= 0
+          || Math.abs(st.duration - this.prevDurationBeforeSwitch) > 1.5;
+        const posJumped: boolean = Math.abs(this.startPos - this.prevPosBeforeSwitch) > 3.0
+          && Math.abs(st.position - this.startPos) < 3.0;
+        const vpCheck = st.videoParams;
+        const settled: boolean = nowMs - this.mediaOpenedAt > 1800
+          && (st.playing || (vpCheck !== undefined && vpCheck.dw > 0));
+        if (durChanged || posJumped || settled) {
+          this.expectingFreshLoad = false;
+        } else {
+          return;
+        }
+      }
       // 2.6.1.43：seek 后 1.5 秒内**不用轮询值覆盖本地位置**。
       // mpv 的 `state.position` 在 seek 后要几帧到一秒才跟上（网络流更久），
       // 期间这一段 300ms 轮询会把刚设好的 pos 覆盖回旧值 ——
       // 表现就是用户报的「点进度条能跳转，但滑块又弹回开头」。
-      const nowMs: number = Date.now();
       if (nowMs - this.lastSeekAt > 1500) {
         this.pos = st.position;
       } else if (Math.abs(st.position - this.pos) < 1.5) {
@@ -1214,6 +1327,19 @@ export struct PlayerView {
       }
       this.duration = st.duration;
       this.playing = st.playing;
+      if (!this.mediaLoaded && this.duration > 0 && !this.openFailed && !st.eof) {
+        const vpReady = st.videoParams;
+        const hasFrame: boolean = this.firstFrame || (vpReady !== undefined && vpReady.dw > 0);
+        if (hasFrame || this.playing || this.pos > 0 || nowMs - this.mediaOpenedAt > 1000) {
+          this.mediaLoaded = true;
+        }
+      }
+      if (this.mediaLoaded && this.duration > 0) {
+        this.rememberLocalEditionPos(
+          this.activePlayKey.length > 0 ? this.activePlayKey : this.fileKey,
+          this.pos
+        );
+      }
       this.buffering = st.buffering;
       // Phase 2b：「只看剧情」模式自动平滑跳过 nsfw 段落
       if (this.plotOnly && this.chapters.length > 0 && this.playing && !this.buffering && nowMs - this.lastSeekAt > 2000) {
@@ -1278,7 +1404,7 @@ export struct PlayerView {
           console.info(`[amane] pip status: ${JSON.stringify(e)}`);
         }
       }
-      if (st.eof && !this.completed) {
+      if (this.mediaLoaded && st.eof && !this.completed) {
         this.completed = true;
         this.saveProgress(true);
       }
@@ -1337,22 +1463,33 @@ export struct PlayerView {
   }
 
   private saveProgress(force: boolean): void {
+    if (!this.mediaLoaded || this.switching || this.openFailed) {
+      return;
+    }
     if (this.duration <= 0 || this.metaId <= 0) {
       return;
     }
-    if (!force && Math.abs(this.pos - this.lastSavedPos) < 5) {
+    if (!Store.I.isSessionCurrent(this.authSession)) {
+      return;
+    }
+    const key: string = this.activePlayKey.length > 0 ? this.activePlayKey : this.fileKey;
+    if (!force && this.lastSavedPos >= 0 && Math.abs(this.pos - this.lastSavedPos) < 5) {
       return;
     }
     this.lastSavedPos = this.pos;
-    const body: string = JSON.stringify({
+    this.rememberLocalEditionPos(key, this.pos);
+    const payload: HistorySavePayload = {
       metadata_id: this.metaId,
       position: this.pos,
       duration: this.duration,
-      finished: this.completed || this.pos >= this.duration * FINISH_RATIO
-    });
-    httpPost(`${Store.I.user}/api/user/history`, Store.I.token, body).catch((error: BusinessError) => {
-      console.error(`[amane] save progress: ${error.code} ${error.message}`);
-    });
+      finished: this.completed || this.pos >= this.duration * FINISH_RATIO,
+      file_key: key,
+      client_ts_ms: Math.trunc(Date.now())
+    };
+    httpPost(`${Store.I.user}/api/user/history`, Store.I.token, JSON.stringify(payload))
+      .catch((error: BusinessError) => {
+        console.error(`[amane] save progress: ${error.code}`);
+      });
   }
 
   private togglePlay(): void {
@@ -1924,24 +2061,100 @@ export struct PlayerView {
   }
 
   /**
-   * 嵌入式详情页要求换版本：直接换当前播放的文件，不叠新页面。
+   * 共享防竞态切版：switchFile 与 pickVersion 共用。
+   * - 切换前先保存当前已真正开播的版本；
+   * - 目标版优先按 GET /api/user/item/{metaId} 新拉取且可用的该版进度对号；
+   * - 断网/失败时仅回退到本地同一文件已有进度或片头，绝不跨版复制 this.pos；
+   * - 过时应答或换号后的返回一律丢弃；离线缓存原路径保留，绝不自动更换版本。
    */
-  private switchFile(fileKey: string, fileName: string): void {
-    if (fileKey.length > 0 && fileKey === this.fileKey) {
+  private async switchEdition(targetKey: string, targetName: string, fromEmbedded: boolean): Promise<void> {
+    const cleanKey: string = targetKey.trim();
+    if (cleanKey.length > 0 && cleanKey === this.fileKey && !this.openFailed) {
+      if (!fromEmbedded) {
+        this.showPicker = false;
+      }
       return;
     }
-    // 小窗还开着就换片/换版本：先把小窗收掉，不然两个画面抢同一个 surface
-    if (this.pipActive) {
+    if (fromEmbedded && this.pipActive) {
       this.stopPip();
       this.onPipClosed();
     }
-    this.saveProgress(true);
-    this.fileKey = fileKey;
-    this.fileName = fileName;
-    this.startPos = this.pos;
+    if (!fromEmbedded) {
+      this.showPicker = false;
+    }
+    if (!Store.I.isSessionCurrent(this.authSession)) {
+      return;
+    }
+    // 切换前只保存已真正开播的当前版，避免未开播/失败状态污染旧记录
+    if (this.mediaLoaded && !this.switching && !this.openFailed && this.duration > 0) {
+      const prevKey: string = this.activePlayKey.length > 0 ? this.activePlayKey : this.fileKey;
+      this.rememberLocalEditionPos(prevKey, this.pos);
+      this.saveProgress(true);
+      this.prevDurationBeforeSwitch = this.duration;
+      this.prevPosBeforeSwitch = this.pos;
+    } else {
+      this.prevDurationBeforeSwitch = -1;
+      this.prevPosBeforeSwitch = -1;
+    }
+    const seq: number = ++this.openSeq;
+    this.switching = true;
+    this.mediaLoaded = false;
+    this.openFailed = false;
+    this.expectingFreshLoad = true;
+    this.activePlayKey = '';
+    this.duration = 0;
+    this.completed = false;
+    this.lastSavedPos = -1;
+    this.errorText = '';
+    this.startPos = 0;
+    this.fileKey = cleanKey;
+    this.fileName = targetName;
     this.versions = [];
-    this.openMedia();
-    this.toast('已切换版本');
+
+    const localPos: number = this.getLocalEditionPos(cleanKey);
+    const hasOffline: boolean = Store.I.hasOfflineCache(this.metaId, cleanKey);
+    let freshDetail: ItemDetail | undefined = undefined;
+    if (this.metaId > 0) {
+      try {
+        const text: string = await httpGet(
+          `${Store.I.user}/api/user/item/${this.metaId}`,
+          Store.I.token
+        );
+        if (this.disposed || seq !== this.openSeq || !Store.I.isSessionCurrent(this.authSession)) {
+          return;
+        }
+        freshDetail = safeDetail(JSON.parse(text) as ItemDetail);
+      } catch (err) {
+        const e = err as BusinessError;
+        console.info(`[amane] switch item detail: ${e.code}`);
+        if (this.disposed || seq !== this.openSeq || !Store.I.isSessionCurrent(this.authSession)) {
+          return;
+        }
+      }
+    }
+
+    if (freshDetail !== undefined && cleanKey.length > 0 && !hasOffline) {
+      const mf: MediaFile | undefined = findMediaFile(freshDetail.files, cleanKey);
+      if ((mf === undefined && cleanKey.startsWith('f')) || (mf !== undefined && !isFileOnline(mf))) {
+        this.switching = false;
+        this.openFailed = true;
+        this.errorText = '该版本当前离线，暂不可播放';
+        return;
+      }
+    }
+
+    this.startPos = resolveSwitchTargetPosition(freshDetail, cleanKey, localPos);
+    await this.openMedia(seq, true);
+    if (fromEmbedded && !this.disposed && seq === this.openSeq && !this.openFailed) {
+      this.toast('已切换版本');
+    }
+  }
+
+  /**
+   * 嵌入式详情页要求换版本：直接换当前播放的文件，不叠新页面。
+   */
+  private switchFile(fileKey: string, fileName: string): void {
+    this.switchEdition(fileKey, fileName, true);
   }
 
   /** 打开选集面板：两个 tab 一起拉，切 tab 不再等网络。 */
@@ -1960,6 +2173,10 @@ export struct PlayerView {
     try {
       const url: string = `${Store.I.user}/api/user/streams/${Store.I.playbackSource}/${this.metaId}`;
       const text: string = await httpGet(url, Store.I.token);
+      if (this.disposed || !Store.I.isSessionCurrent(this.authSession)) {
+        this.pickerLoading = false;
+        return;
+      }
       const obj = JSON.parse(text) as Record<string, Object>;
       const raw = obj.items;
       const out: VerItem[] = [];
@@ -1979,7 +2196,7 @@ export struct PlayerView {
       this.versions = out;
     } catch (err) {
       const e = err as BusinessError;
-      console.error(`[amane] versions: ${e.code} ${e.message}`);
+      console.error(`[amane] versions: ${e.code}`);
     }
     this.pickerLoading = false;
   }
@@ -2117,19 +2334,9 @@ export struct PlayerView {
     }
   }
 
-  /** 换版本：保持当前位置重新开流（不重建页面，进度也不丢）。 */
+  /** 换版本：走共享防竞态切换，按目标版自身记录或片头起播，不跨版复制位置。 */
   private pickVersion(v: VerItem): void {
-    if (v.key === this.fileKey) {
-      this.showPicker = false;
-      return;
-    }
-    this.saveProgress(true);
-    this.fileKey = v.key;
-    this.fileName = v.name;
-    this.startPos = this.pos;
-    this.showPicker = false;
-    this.versions = [];
-    this.openMedia();
+    this.switchEdition(v.key, v.name, false);
   }
 
   /** 换到同系列的另一部片：整页重开最稳（等于从详情页点进来）。 */

@@ -95,3 +95,35 @@ def test_real_wide_cover_plays_once_at_full_length_and_poster_stays_compact(tmp_
             assert one.tobytes() == old_img.tobytes()
     assert original == old.read_bytes()
     assert live.single_play_bytes(Path(result["wide_path"])) is None
+
+def test_retry_does_not_just_reorder_the_same_single_title_samples():
+    for duration in (32, 120, 6400):
+        first, next_set, third = (set(live._timestamps(duration, i)) for i in range(3))
+        assert not first & next_set and not next_set & third
+        assert min(next_set) >= 0 and max(next_set) <= duration - 3
+
+
+def test_portrait_gate_checks_actual_output_pixels_without_accepting_a_blurry_crop(monkeypatch):
+    import numpy as np
+    frame = np.random.default_rng(2).integers(0, 256, (1080, 1920, 3), dtype=np.uint8)
+    face = [100., 220., 120., 156., 124., 258., 185., 262., 158., 302., 152., 333., 173., 333., .92]
+    evidence = dict(
+        ok=False, reject_reason="face_too_small", face_count=1, max_face_score=.92,
+        max_face_ratio=120 * 156 / (1920 * 1080), all_faces=[face], best_face=face, best_bgr=frame,
+    )
+
+    def candidate(**overrides):
+        return live._evaluate(b"", [], Path("."), info={**evidence, **overrides})
+
+    assert candidate() is not None
+    assert candidate(face_count=2) is None
+    assert candidate(reject_reason="flat_graphic") is None
+    assert candidate(max_face_score=.77) is None
+    assert candidate(best_face=[-1., *face[1:]]) is None
+    assert candidate(best_face=[*face[:3], 138., *face[4:]]) is None
+    # A sharp scene elsewhere in the frame must not help the face pass.
+    frame[220:376, 100:220] = 124
+    assert candidate() is None
+    frame[220:376, 100:220] = frame[0:156, 0:120]
+    monkeypatch.setattr(live, "verify_actor_identity", lambda *a, **kw: (False, .04))
+    assert candidate() is None

@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+import '../core/api_client.dart';
 import '../core/app_state.dart';
+import '../core/experience_focus.dart';
 import '../core/formatters.dart';
 import '../core/models.dart';
 import '../theme/avera_theme.dart';
@@ -58,12 +60,42 @@ class _DetailPageState extends State<DetailPage> {
   String _error = '';
   int _loadSeq = 0;
   String _loadedScopeKey = '';
+  final Object _focusToken = Object();
+  bool _focusRegistered = false;
+  bool _routeCurrent = true;
+  bool _storyCapKnown = false;
+  bool _storyCapEnabled = false;
+  List<String> _cachedStoryStyles = const [];
 
   /// Single-consumption play start intent (`-1` = resume position, `>= 0` = explicit start).
   double _startAt = -1;
 
   String _scopeKey(AveraAppState app) =>
       '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
+
+  int get _currentItemId {
+    final id = _detail?.item.id ?? widget.previewItem?.id ?? 0;
+    return id > 0 ? id : 0;
+  }
+
+  void _syncDetailFocus(AveraAppState app) {
+    ExperienceFocusCoordinator.instance.syncSession(
+      api: app.api,
+      loggedIn: app.isLoggedIn,
+    );
+    final itemId = _currentItemId;
+    if (app.isLoggedIn && _routeCurrent && itemId > 0) {
+      ExperienceFocusCoordinator.instance.setDetailFocus(
+        token: _focusToken,
+        itemId: itemId,
+        sessionKey: app.api.sessionKey,
+      );
+      _focusRegistered = true;
+    } else if (_focusRegistered) {
+      ExperienceFocusCoordinator.instance.clearDetailFocus(_focusToken);
+      _focusRegistered = false;
+    }
+  }
 
   @override
   void initState() {
@@ -75,10 +107,12 @@ class _DetailPageState extends State<DetailPage> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _routeCurrent = ModalRoute.of(context)?.isCurrent ?? true;
     final app = AveraAppScope.of(context);
     final nextScope = _scopeKey(app);
     if (_loadedScopeKey.isEmpty) {
       _loadedScopeKey = nextScope;
+      _syncDetailFocus(app);
       return;
     }
     if (_loadedScopeKey != nextScope) {
@@ -89,6 +123,9 @@ class _DetailPageState extends State<DetailPage> {
       _similar = const [];
       _defaultFileKey = '';
       _userPickedVersion = false;
+      _storyCapKnown = false;
+      _storyCapEnabled = false;
+      _cachedStoryStyles = const [];
       _error = '';
       _loading = app.isLoggedIn;
       if (app.isLoggedIn) {
@@ -97,6 +134,42 @@ class _DetailPageState extends State<DetailPage> {
         });
       }
     }
+    _syncDetailFocus(app);
+  }
+
+  @override
+  void didUpdateWidget(covariant DetailPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.canonicalKey != oldWidget.canonicalKey) {
+      _loadSeq++;
+      _detail = null;
+      _chapters = const [];
+      _similar = const [];
+      _defaultFileKey = '';
+      _userPickedVersion = false;
+      _storyCapKnown = false;
+      _storyCapEnabled = false;
+      _cachedStoryStyles = const [];
+      _startAt = widget.initialStartSec;
+      _autoPlayConsumed = false;
+      _error = '';
+      _loading = true;
+      _syncDetailFocus(AveraAppScope.of(context));
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _load();
+      });
+    } else if (widget.previewItem?.id != oldWidget.previewItem?.id) {
+      _syncDetailFocus(AveraAppScope.of(context));
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_focusRegistered) {
+      ExperienceFocusCoordinator.instance.clearDetailFocus(_focusToken);
+      _focusRegistered = false;
+    }
+    super.dispose();
   }
 
   String _resolvePlayableUrl(AveraAppState app, MediaDetail d, MediaSource src) {
@@ -129,9 +202,13 @@ class _DetailPageState extends State<DetailPage> {
     if (!app.isLoggedIn) {
       _loadSeq++;
       setState(() {
+        _storyCapKnown = false;
+        _storyCapEnabled = false;
+        _cachedStoryStyles = const [];
         _loading = false;
         _error = '';
       });
+      _syncDetailFocus(app);
       return;
     }
     final seq = ++_loadSeq;
@@ -140,13 +217,27 @@ class _DetailPageState extends State<DetailPage> {
       _error = '';
     });
     try {
+      final previewId = widget.previewItem?.id ?? 0;
       final results = await Future.wait<dynamic>([
         app.api.getItemDetail(widget.canonicalKey),
         app.api.getChapters(widget.canonicalKey).catchError((_) => <PlotChapter>[]),
         app.api.getSimilarItems(widget.canonicalKey).catchError((_) => <MediaItem>[]),
         app.api.getStreamChoice(widget.canonicalKey).catchError((_) => ''),
+        if (previewId > 0)
+          app.api
+              .getExperienceCapabilities(previewId)
+              .then<Map<String, dynamic>?>((v) => v)
+              .catchError((_) => null),
       ]);
       final d = results[0] as MediaDetail;
+      Map<String, dynamic>? expCap =
+          previewId > 0 ? results[4] as Map<String, dynamic>? : null;
+      if (d.item.id > 0 && d.item.id != previewId) {
+        expCap = await app.api
+            .getExperienceCapabilities(d.item.id)
+            .then<Map<String, dynamic>?>((v) => v)
+            .catchError((_) => null);
+      }
       if (!mounted) return;
       final currentApp = AveraAppScope.of(context);
       if (seq != _loadSeq ||
@@ -155,6 +246,7 @@ class _DetailPageState extends State<DetailPage> {
         return;
       }
       final choice = normalizeMediaFileKey(results[3] as String);
+      final parsedCap = _parseStoryCapabilities(expCap);
       setState(() {
         _detail = d;
         _chapters = results[1] as List<PlotChapter>;
@@ -162,8 +254,12 @@ class _DetailPageState extends State<DetailPage> {
         _defaultFileKey = choice.isNotEmpty
             ? choice
             : (d.sourceByKey(_defaultFileKey)?.fileKey ?? '');
+        _storyCapKnown = parsedCap.known;
+        _storyCapEnabled = parsedCap.storyEnabled;
+        _cachedStoryStyles = parsedCap.cachedStyles;
         _loading = false;
       });
+      _syncDetailFocus(currentApp);
       if (widget.autoPlayOnEnter && !_autoPlayConsumed) {
         _autoPlayConsumed = true;
         if (widget.initialFileKey.isNotEmpty) {
@@ -258,6 +354,7 @@ class _DetailPageState extends State<DetailPage> {
               fileName: src.fileName,
               startPositionSec: startPos,
               chapters: _chapters,
+              itemId: d.item.id > 0 ? d.item.id : null,
             ),
           ),
         )
@@ -528,43 +625,65 @@ class _DetailPageState extends State<DetailPage> {
     }
   }
 
-  Future<void> _openStoryMode() async {
-    final d = _detail;
-    if (d == null) return;
-    final app = AveraAppScope.of(context);
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const Center(child: CircularProgressIndicator()),
-    );
-    try {
-      final res = await app.api.getStoryMode(d.item.canonicalKey);
-      if (!mounted) return;
-      Navigator.of(context).pop();
-      final scenes = ((res['scenes'] ?? res['data']?['scenes'] ?? const []) as List)
-          .whereType<Map<String, dynamic>>()
-          .toList();
-      final summary = '${res['summary'] ?? res['data']?['summary'] ?? '暂无视觉轻小说剧情脚本'}';
-      Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => _StoryModeReaderPage(
-            title: d.item.title.isNotEmpty ? d.item.title : d.item.number,
-            summary: summary,
-            scenes: scenes,
-            stills: d.stills,
-            onJumpMs: (ms) {
-              Navigator.of(context).pop();
-              _playAt(ms / 1000.0);
-            },
-          ),
-        ),
-      );
-    } catch (e) {
-      if (mounted) {
-        Navigator.of(context).pop();
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('故事模式暂不可用：$e')));
+  ({bool known, bool storyEnabled, List<String> cachedStyles}) _parseStoryCapabilities(
+    Map<String, dynamic>? raw,
+  ) {
+    if (raw == null) {
+      return (known: false, storyEnabled: false, cachedStyles: const <String>[]);
+    }
+    final styles = <String>[];
+    final rawStyles = raw['cached_story_styles'];
+    if (rawStyles is List) {
+      for (final s in rawStyles) {
+        if (s is! String) continue;
+        final cleaned = s.trim();
+        if (cleaned.isNotEmpty && !styles.contains(cleaned)) {
+          styles.add(cleaned);
+        }
       }
     }
+    return (
+      known: true,
+      storyEnabled: raw['story'] == true,
+      cachedStyles: styles,
+    );
+  }
+
+  bool _canShowStoryEntry(MediaDetail? d) {
+    final itemId = d?.item.id ?? 0;
+    if (itemId <= 0 || !_storyCapKnown) return false;
+    if (_cachedStoryStyles.isNotEmpty) return true;
+    final hasReadableChapters = _chapters.any(
+      (ch) =>
+          ch.title.trim().isNotEmpty ||
+          ch.detail.trim().isNotEmpty ||
+          ch.quoteText.trim().isNotEmpty,
+    );
+    return _storyCapEnabled && hasReadableChapters;
+  }
+
+  String _preferredStoryStyle() {
+    if (_cachedStoryStyles.contains('ultimate')) return 'ultimate';
+    if (_cachedStoryStyles.isNotEmpty) return _cachedStoryStyles.first;
+    return 'ultimate';
+  }
+
+  void _openStoryMode() {
+    final d = _detail;
+    if (d == null || d.item.id <= 0) return;
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => _StoryModeReaderPage(
+          itemId: d.item.id,
+          fallbackTitle: d.item.title.isNotEmpty ? d.item.title : d.item.number,
+          style: _preferredStoryStyle(),
+          onJumpMs: (ms) {
+            Navigator.of(context).pop();
+            _playAt(ms / 1000.0);
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> _showCommentDialog() async {
@@ -619,6 +738,9 @@ class _DetailPageState extends State<DetailPage> {
     final playPlan = d != null ? _resolvePrimaryPlayPlan(app, d) : null;
     final showResume = playPlan?.showResumeCta == true;
     final resumeSec = playPlan?.resumeSec ?? 0.0;
+    final showStoryEntry = _canShowStoryEntry(d);
+    final showTrailers = app.capabilities.trailersEnabled &&
+        (d?.trailers.isNotEmpty ?? false);
 
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
@@ -637,7 +759,8 @@ class _DetailPageState extends State<DetailPage> {
                   )
                 : Stack(
                     children: [
-                      ListView(
+                      ExperienceFocusBoundary(
+                        child: ListView(
                         padding: const EdgeInsets.only(bottom: 42),
                         children: [
                           // 16:9 Top Cinema PosterPlay Hero (1:1 DetailPage.ets:3076-3150)
@@ -988,22 +1111,19 @@ class _DetailPageState extends State<DetailPage> {
                                   ],
                                 ),
 
-                                if (app.canUseAi ||
-                                    (app.capabilities.trailersEnabled &&
-                                        (d?.trailers.isNotEmpty ?? false))) ...[
+                                if (showStoryEntry || showTrailers) ...[
                                   const SizedBox(height: 10),
                                   Row(
                                     children: [
-                                      if (app.canUseAi)
+                                      if (showStoryEntry)
                                         GlassCapsule(
                                           label: '视觉轻小说故事模式',
                                           icon: Icons.auto_stories_outlined,
                                           fontSize: 11.5,
                                           onTap: _openStoryMode,
                                         ),
-                                      if (app.capabilities.trailersEnabled &&
-                                          (d?.trailers.isNotEmpty ?? false)) ...[
-                                        if (app.canUseAi) const SizedBox(width: 8),
+                                      if (showTrailers) ...[
+                                        if (showStoryEntry) const SizedBox(width: 8),
                                         GlassCapsule(
                                           label: '预告片 (${d!.trailers.length})',
                                           icon: Icons.movie_creation_outlined,
@@ -1015,6 +1135,7 @@ class _DetailPageState extends State<DetailPage> {
                                                 number: '${d.item.number} · 预告片',
                                                 title: d.item.title,
                                                 streamUrl: d.trailers.first,
+                                                itemId: d.item.id > 0 ? d.item.id : null,
                                               ),
                                             ),
                                           ),
@@ -1390,6 +1511,7 @@ class _DetailPageState extends State<DetailPage> {
                           ),
                         ],
                       ),
+                      ),
 
                       // Floating GlassBack over hero banner
                       Positioned(
@@ -1405,121 +1527,501 @@ class _DetailPageState extends State<DetailPage> {
 }
 
 /// Visual Light-Novel Story Mode Reader (DESIGN_AI_EXPERIENCE.md §2).
-class _StoryModeReaderPage extends StatelessWidget {
+class _StoryModeReaderPage extends StatefulWidget {
   const _StoryModeReaderPage({
-    required this.title,
-    required this.summary,
-    required this.scenes,
-    required this.stills,
+    required this.itemId,
+    required this.fallbackTitle,
+    required this.style,
     required this.onJumpMs,
   });
 
-  final String title;
-  final String summary;
-  final List<Map<String, dynamic>> scenes;
-  final List<String> stills;
+  final int itemId;
+  final String fallbackTitle;
+  final String style;
   final ValueChanged<int> onJumpMs;
+
+  @override
+  State<_StoryModeReaderPage> createState() => _StoryModeReaderPageState();
+}
+
+class _StoryModeReaderPageState extends State<_StoryModeReaderPage> {
+  bool _loading = true;
+  String _errorTitle = '';
+  String _errorSubtitle = '';
+  _StoryDocument? _doc;
+  int _loadSeq = 0;
+  String _loadedScopeKey = '';
+
+  String _scopeKey(AveraAppState app) =>
+      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final app = AveraAppScope.of(context);
+    final nextScope = _scopeKey(app);
+    if (_loadedScopeKey.isEmpty) {
+      _loadedScopeKey = nextScope;
+      return;
+    }
+    if (_loadedScopeKey != nextScope) {
+      _loadedScopeKey = nextScope;
+      _loadSeq++;
+      _doc = null;
+      _errorTitle = '';
+      _errorSubtitle = '';
+      _loading = app.isLoggedIn;
+      if (app.isLoggedIn) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _load();
+        });
+      }
+    }
+  }
+
+  static String _cleanText(dynamic raw) {
+    if (raw is! String) return '';
+    return raw.trim();
+  }
+
+  static _StoryDocument? _parseStoryResponse(
+    Map<String, dynamic> res,
+    String fallbackTitle,
+  ) {
+    if (res['ok'] != true) return null;
+    final rawPages = res['pages'];
+    if (rawPages is! List) return null;
+
+    final pages = <_StoryPageItem>[];
+    for (final raw in rawPages) {
+      if (raw is! Map) continue;
+      final m = Map<String, dynamic>.from(raw);
+      final title = _cleanText(m['title']);
+      final idx = (m['idx'] as num?)?.toInt();
+      final rawStart = (m['start_ms'] as num?)?.toInt() ?? 0;
+      final startMs = rawStart < 0 ? 0 : rawStart;
+      final rawEnd = (m['end_ms'] as num?)?.toInt() ?? 0;
+      final endMs = rawEnd < 0 ? 0 : rawEnd;
+      final narration = _cleanText(m['narration']);
+      final quote = _cleanText(m['quote']);
+      final contextText = _cleanText(m['context']);
+
+      if (narration.isEmpty && quote.isEmpty && contextText.isEmpty) {
+        continue;
+      }
+
+      final images = <String>[];
+      final rawFrames = m['frames'];
+      if (rawFrames is List) {
+        for (final f in rawFrames) {
+          final cleaned = _cleanText(f);
+          if (cleaned.isNotEmpty && !images.contains(cleaned)) {
+            images.add(cleaned);
+          }
+        }
+      }
+      if (images.isEmpty) {
+        final thumb = _cleanText(m['thumb']);
+        if (thumb.isNotEmpty) images.add(thumb);
+      }
+
+      pages.add(_StoryPageItem(
+        title: title,
+        idx: idx,
+        startMs: startMs,
+        endMs: endMs,
+        narration: narration,
+        quote: quote,
+        contextText: contextText,
+        images: images,
+      ));
+    }
+
+    if (pages.isEmpty) return null;
+
+    final parsedTitle = _cleanText(res['title']);
+    return _StoryDocument(
+      title: parsedTitle.isNotEmpty ? parsedTitle : fallbackTitle,
+      epigraph: _cleanText(res['epigraph']),
+      pages: pages,
+    );
+  }
+
+  Future<void> _load() async {
+    final app = AveraAppScope.of(context);
+    final reqScope = _scopeKey(app);
+    _loadedScopeKey = reqScope;
+    if (!app.isLoggedIn) {
+      _loadSeq++;
+      setState(() {
+        _loading = false;
+        _doc = null;
+        _errorTitle = '请先登录后再查看';
+        _errorSubtitle = '登录账号后可重新尝试打开故事模式';
+      });
+      return;
+    }
+
+    final seq = ++_loadSeq;
+    setState(() {
+      _loading = true;
+      _errorTitle = '';
+      _errorSubtitle = '';
+    });
+
+    try {
+      final res = await app.api.getUserStory(
+        widget.itemId,
+        style: widget.style,
+        auto: true,
+      );
+      if (!mounted) return;
+      final currentApp = AveraAppScope.of(context);
+      if (seq != _loadSeq ||
+          _scopeKey(currentApp) != reqScope ||
+          !currentApp.isLoggedIn) {
+        return;
+      }
+      final doc = _parseStoryResponse(res, widget.fallbackTitle);
+      if (doc == null) {
+        setState(() {
+          _doc = null;
+          _loading = false;
+          _errorTitle = '暂无可阅读的故事内容';
+          _errorSubtitle = '本片故事尚未准备好，请稍后重试';
+        });
+        return;
+      }
+      setState(() {
+        _doc = doc;
+        _loading = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      final currentApp = AveraAppScope.of(context);
+      if (seq != _loadSeq || _scopeKey(currentApp) != reqScope) return;
+      final isDenied = e.statusCode == 401 || e.statusCode == 403;
+      final isUnavailable =
+          e.statusCode == 400 || e.statusCode == 404 || e.statusCode == 503;
+      setState(() {
+        _doc = null;
+        _loading = false;
+        _errorTitle = isDenied
+            ? '暂未开放故事阅读'
+            : (isUnavailable ? '故事暂不可用' : '故事加载失败');
+        _errorSubtitle = isDenied
+            ? '当前账号暂无法查看该故事内容'
+            : (isUnavailable
+                ? '本片暂未生成可阅读的故事内容，请稍后重试'
+                : '暂时无法获取故事内容，请稍后重试');
+      });
+    } catch (_) {
+      if (!mounted) return;
+      final currentApp = AveraAppScope.of(context);
+      if (seq != _loadSeq || _scopeKey(currentApp) != reqScope) return;
+      setState(() {
+        _doc = null;
+        _loading = false;
+        _errorTitle = '故事加载失败';
+        _errorSubtitle = '网络连接不太稳定，请稍后重试';
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final app = AveraAppScope.of(context);
     final pal = AveraThemeScope.paletteOf(context);
+    final doc = _doc;
+    final headerSubtitle = doc?.title ?? widget.fallbackTitle;
+
     return Scaffold(
       backgroundColor: AveraTokens.bgRoot,
       body: DynamicAmbientBackdrop(
         child: Column(
           children: [
-            NavHeader(title: '视觉轻小说故事模式', subtitle: title),
+            NavHeader(title: '视觉轻小说故事模式', subtitle: headerSubtitle),
             Expanded(
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 36),
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: pal.card,
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: AveraTokens.stroke),
-                    ),
-                    child: Text(
-                      summary,
-                      style: const TextStyle(fontSize: 13.5, height: 1.6, color: AveraTokens.textPrimary),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  if (scenes.isEmpty)
-                    const AveraEmptyState(
-                      icon: Icons.menu_book_outlined,
-                      title: '暂无分幕剧本',
-                      subtitle: '请先为本片生成字幕剧情章节。',
+              child: _loading
+                  ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          CircularProgressIndicator(color: pal.accent),
+                          const SizedBox(height: 12),
+                          const Text(
+                            '正在准备故事章节…',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: AveraTokens.textDim,
+                            ),
+                          ),
+                        ],
+                      ),
                     )
-                  else
-                    for (int i = 0; i < scenes.length; i++)
-                      Container(
-                        margin: const EdgeInsets.only(bottom: 14),
-                        decoration: BoxDecoration(
-                          color: pal.card,
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(color: AveraTokens.stroke),
-                        ),
-                        clipBehavior: Clip.antiAlias,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                  : doc == null
+                      ? AveraEmptyState(
+                          icon: Icons.menu_book_outlined,
+                          title: _errorTitle.isNotEmpty
+                              ? _errorTitle
+                              : '暂无可阅读的故事内容',
+                          subtitle: _errorSubtitle.isNotEmpty
+                              ? _errorSubtitle
+                              : '请稍后重试',
+                          actionLabel: '重试',
+                          onAction: _load,
+                        )
+                      : ListView(
+                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 36),
                           children: [
-                            if (stills.isNotEmpty)
-                              AspectRatio(
-                                aspectRatio: 16 / 9,
-                                child: AveraCachedImage(
-                                  url: app.api.resolveUrl(stills[i % stills.length]),
+                            if (doc.epigraph.isNotEmpty) ...[
+                              Container(
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(
+                                  color: pal.card,
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(color: AveraTokens.stroke),
+                                ),
+                                child: Text(
+                                  doc.epigraph,
+                                  style: const TextStyle(
+                                    fontSize: 13.5,
+                                    height: 1.6,
+                                    color: AveraTokens.textPrimary,
+                                  ),
                                 ),
                               ),
-                            Padding(
-                              padding: const EdgeInsets.all(14),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Expanded(
-                                        child: Text(
-                                          '${scenes[i]['title'] ?? "第 ${i + 1} 幕"}',
-                                          style: TextStyle(
-                                            fontSize: 14.5,
-                                            fontWeight: FontWeight.bold,
-                                            color: pal.ink,
-                                          ),
-                                        ),
-                                      ),
-                                      GlassCapsule(
-                                        label: '空降 ${clock(((scenes[i]['start_ms'] as num?)?.toInt() ?? 0) / 1000)}',
-                                        fontSize: 11,
-                                        padH: 9,
-                                        padV: 4,
-                                        onTap: () => onJumpMs((scenes[i]['start_ms'] as num?)?.toInt() ?? 0),
-                                      ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    '${scenes[i]['narrative'] ?? scenes[i]['detail'] ?? ''}',
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      height: 1.55,
-                                      color: AveraTokens.textPrimary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
+                              const SizedBox(height: 14),
+                            ],
+                            for (int i = 0; i < doc.pages.length; i++)
+                              _buildPageCard(app, pal, doc.pages[i], i),
                           ],
                         ),
-                      ),
-                ],
-              ),
             ),
           ],
         ),
       ),
     );
   }
+
+  Widget _buildPageCard(
+    AveraAppState app,
+    AveraPalette pal,
+    _StoryPageItem page,
+    int index,
+  ) {
+    final resolvedImages = page.images
+        .map(app.api.resolveUrl)
+        .where((u) => u.isNotEmpty)
+        .toList();
+    final pageTitle = page.title.isNotEmpty
+        ? page.title
+        : '第 ${page.idx ?? (index + 1)} 幕';
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      decoration: BoxDecoration(
+        color: pal.card,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AveraTokens.stroke),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (resolvedImages.isNotEmpty)
+            _StoryPageFrames(urls: resolvedImages, pal: pal),
+          Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        pageTitle,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.bold,
+                          color: pal.ink,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    GlassCapsule(
+                      label: '空降 ${clock(page.startMs / 1000)}',
+                      fontSize: 11,
+                      padH: 9,
+                      padV: 4,
+                      onTap: () => widget.onJumpMs(page.startMs),
+                    ),
+                  ],
+                ),
+                if (page.narration.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    page.narration,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      height: 1.55,
+                      color: AveraTokens.textPrimary,
+                    ),
+                  ),
+                ],
+                if (page.quote.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: pal.cardHi,
+                        border: Border(
+                          left: BorderSide(
+                            color: pal.accent.withValues(alpha: 0.6),
+                            width: 2.5,
+                          ),
+                        ),
+                      ),
+                      child: Text(
+                        '“${page.quote}”',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          height: 1.5,
+                          fontStyle: FontStyle.italic,
+                          color: pal.ink,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+                if (page.contextText.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    page.contextText,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      height: 1.45,
+                      color: AveraTokens.textDim,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StoryPageFrames extends StatefulWidget {
+  const _StoryPageFrames({
+    required this.urls,
+    required this.pal,
+  });
+
+  final List<String> urls;
+  final AveraPalette pal;
+
+  @override
+  State<_StoryPageFrames> createState() => _StoryPageFramesState();
+}
+
+class _StoryPageFramesState extends State<_StoryPageFrames> {
+  int _idx = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.urls.length == 1) {
+      return AspectRatio(
+        aspectRatio: 16 / 9,
+        child: AveraCachedImage(url: widget.urls.first, fit: BoxFit.cover),
+      );
+    }
+    final activeIdx = _idx.clamp(0, widget.urls.length - 1);
+    return AspectRatio(
+      aspectRatio: 16 / 9,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          PageView.builder(
+            itemCount: widget.urls.length,
+            onPageChanged: (i) => setState(() => _idx = i),
+            itemBuilder: (_, i) => AveraCachedImage(
+              url: widget.urls[i],
+              fit: BoxFit.cover,
+            ),
+          ),
+          Positioned(
+            right: 8,
+            bottom: 8,
+            child: IgnorePointer(
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: widget.pal.bgRaised.withValues(alpha: 0.78),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: AveraTokens.stroke, width: 0.5),
+                ),
+                child: Text(
+                  '${activeIdx + 1} / ${widget.urls.length}',
+                  style: const TextStyle(
+                    fontSize: 10,
+                    color: AveraTokens.textPrimary,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StoryDocument {
+  const _StoryDocument({
+    required this.title,
+    required this.epigraph,
+    required this.pages,
+  });
+
+  final String title;
+  final String epigraph;
+  final List<_StoryPageItem> pages;
+}
+
+class _StoryPageItem {
+  const _StoryPageItem({
+    required this.title,
+    required this.idx,
+    required this.startMs,
+    required this.endMs,
+    required this.narration,
+    required this.quote,
+    required this.contextText,
+    required this.images,
+  });
+
+  final String title;
+  final int? idx;
+  final int startMs;
+  final int endMs;
+  final String narration;
+  final String quote;
+  final String contextText;
+  final List<String> images;
 }

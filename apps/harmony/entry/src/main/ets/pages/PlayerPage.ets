@@ -2,11 +2,12 @@ import { router, window } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { AudioTrack, Media, Player, PlayerConfig, PlayerSurface, SubtitleTrack } from '@mpv-ohos/mpv-arkts';
 import { httpPost } from '../common/Http';
-import { Store } from '../common/Store';
+import { AccountSession, Store } from '../common/Store';
 import { Theme } from '../common/Theme';
 import { TimerBag } from '../common/TimerBag';
 import { AppLog } from '../common/AppLog';
 import { PlayerParams } from '../common/Types';
+import { HistorySavePayload, sanitizePlayerError } from '../common/EditionProgress';
 import { clock } from '../common/Util';
 import { common } from '@kit.AbilityKit';
 import { SubtitleClient, SubtitleItem, LocalCandidate, OnlineSubtitle, OwnedSubtitle,
@@ -16,6 +17,7 @@ import { BackgroundPlay } from '../common/BackgroundPlay';
 import { PipHub } from '../common/PipHub';
 import { BackAudio } from '../common/BackAudio';
 import { PlayerChrome } from '../view/PlayerChrome';
+import { ExperienceFocus } from '../common/ExperienceFocus';
 
 const SPEEDS: number[] = [0.75, 1.0, 1.25, 1.5, 2.0];
 
@@ -42,8 +44,16 @@ struct PlayerPage {
   private saveId: number = -1;
   /** 屏灭巡检（2.6.1.37）：后台期间每 600ms 看一眼屏幕，锁屏就停播。 */
   private bgWatch: number = -1;
-  private lastSavedPos: number = 0;
+  private lastSavedPos: number = -1;
   private completed: boolean = false;
+  /** 绑定进入播放页时的账号/服务器会话，换号或登出后绝不回写旧进度。 */
+  private authSession: AccountSession = Store.I.captureSession();
+  private openSeq: number = 0;
+  private opening: boolean = false;
+  private mediaLoaded: boolean = false;
+  private openFailed: boolean = false;
+  private mediaOpenedAt: number = 0;
+  private errorListenerBound: boolean = false;
   private subTracks: SubtitleTrack[] = [];
   private audioTracks: AudioTrack[] = [];
   private panKind: string = '';
@@ -57,6 +67,7 @@ struct PlayerPage {
   private win: window.Window | undefined = undefined;
   /** 当前是否已向系统要了「屏幕常亮」：避免同一状态重复调用。 */
   private keepOn: boolean = false;
+  private focusKey: string = '';
 
   @Local surfaceReady: boolean = false;
   @Local pos: number = 0;
@@ -139,6 +150,7 @@ struct PlayerPage {
   }
 
   aboutToAppear(): void {
+    this.authSession = Store.I.captureSession();
     const params = router.getParams() as PlayerParams;
     if (params !== undefined && params !== null) {
       this.metaId = params.id === undefined || params.id === null ? 0 : Number(params.id);
@@ -147,9 +159,11 @@ struct PlayerPage {
       const start: number = params.position === undefined || params.position === null
         ? 0 : Number(params.position);
       this.startPos = start > 5 ? start : 0;
-      this.fileKey = params.fileKey === undefined || params.fileKey === null ? '' : params.fileKey;
+      this.fileKey = params.fileKey === undefined || params.fileKey === null ? '' : params.fileKey.trim();
       this.fileName = params.fileName === undefined || params.fileName === null ? '' : params.fileName;
     }
+    this.focusKey = ExperienceFocus.nextScopeKey('player');
+    ExperienceFocus.enterPlayer(this.focusKey, this.metaId);
     // 后台出声默认关（2026-11-13 21:14 用户定），要用户主动去播放设置里开
     this.bgPlay = Store.I.prefString('player_bg_play', '0') !== '0';
     try {
@@ -191,7 +205,24 @@ struct PlayerPage {
     }, 10000);
   }
 
+  onPageShow(): void {
+    if (this.focusKey.length === 0) {
+      this.focusKey = ExperienceFocus.nextScopeKey('player');
+    }
+    ExperienceFocus.enterPlayer(this.focusKey, this.metaId);
+  }
+
+  onPageHide(): void {
+    if (this.focusKey.length > 0) {
+      ExperienceFocus.leavePlayer(this.focusKey);
+    }
+  }
+
   aboutToDisappear(): void {
+    if (this.focusKey.length > 0) {
+      ExperienceFocus.leavePlayer(this.focusKey);
+      this.focusKey = '';
+    }
     this.timers.clearAll();
     this.clearScreenWatch();
     if (this.tickId >= 0) {
@@ -297,18 +328,50 @@ struct PlayerPage {
     if (this.player === undefined) {
       return;
     }
+    if (!Store.I.isSessionCurrent(this.authSession)) {
+      return;
+    }
+    const seq: number = ++this.openSeq;
+    this.opening = true;
+    this.mediaLoaded = false;
+    this.openFailed = false;
+    this.duration = 0;
+    this.completed = false;
+    this.lastSavedPos = -1;
     // 被判成外网但此刻局域网可达时，先把地址切回内网再开流
     await Store.I.preferLanForPlay();
+    if (this.player === undefined || seq !== this.openSeq || !Store.I.isSessionCurrent(this.authSession)) {
+      return;
+    }
     try {
       const src: string = await Store.I.ensurePlaySource(this.metaId, this.fileKey);
+      if (this.player === undefined || seq !== this.openSeq || !Store.I.isSessionCurrent(this.authSession)) {
+        return;
+      }
+      if (src.length === 0) {
+        this.opening = false;
+        this.openFailed = true;
+        this.errorText = '暂时无法获取播放地址';
+        return;
+      }
       const media: Media = new Media(src, {
         start: this.startPos
       });
-      this.player.stream.error.listen((message: string) => {
-        this.errorText = message.length > 0 ? message : '播放失败';
-      });
+      if (!this.errorListenerBound) {
+        this.errorListenerBound = true;
+        this.player.stream.error.listen((message: string) => {
+          this.openFailed = true;
+          if (!this.mediaLoaded) {
+            this.opening = false;
+          }
+          this.errorText = sanitizePlayerError(message);
+        });
+      }
       this.player.open(media);
+      this.mediaOpenedAt = Date.now();
+      this.opening = false;
       this.pos = this.startPos;
+      this.lastSavedPos = this.startPos;
       // 打开媒体后恢复上次选的字幕：先试一次，mpv 偶尔会忽略过早的 sub-add，
       // 1.5 秒后再补一次（restoreSubChoice 内部有 subRestored/subChosen 双重去重）
       this.restoreSubChoice();
@@ -320,8 +383,13 @@ struct PlayerPage {
       }, 1500);
     } catch (error) {
       const e = error as BusinessError;
-      console.error(`[amane] open: ${e.code} ${e.message}`);
-      this.errorText = `打不开这个文件：${e.message}`;
+      console.error(`[amane] open: ${e.code}`);
+      if (seq === this.openSeq) {
+        this.opening = false;
+        this.mediaLoaded = false;
+        this.openFailed = true;
+        this.errorText = '暂时无法打开这个文件，请稍后重试';
+      }
     }
   }
 
@@ -332,6 +400,9 @@ struct PlayerPage {
     try {
       const st = this.player.state;
       if (st === undefined || st === null) {
+        return;
+      }
+      if (this.opening || this.openFailed) {
         return;
       }
       // 2.6.1.43：同 PlayerView —— seek 后 1.5 秒内不让轮询覆盖本地位置，
@@ -345,6 +416,11 @@ struct PlayerPage {
       }
       this.duration = st.duration;
       this.playing = st.playing;
+      if (!this.mediaLoaded && this.duration > 0 && !this.openFailed && !st.eof) {
+        if (this.playing || this.pos > 0 || nowMs - this.mediaOpenedAt > 800) {
+          this.mediaLoaded = true;
+        }
+      }
       this.buffering = st.buffering;
       this.refreshBufferOverlay();
       this.bitrate = st.videoBitrate > 0 ? st.videoBitrate : 0;
@@ -358,7 +434,7 @@ struct PlayerPage {
         this.cacheSec = 0;
       }
       this.speed = st.speed;
-      if (st.eof && !this.completed) {
+      if (this.mediaLoaded && st.eof && !this.completed) {
         this.completed = true;
         this.saveProgress(true);
       }
@@ -410,22 +486,31 @@ struct PlayerPage {
   }
 
   private saveProgress(force: boolean): void {
+    if (!this.mediaLoaded || this.opening || this.openFailed) {
+      return;
+    }
     if (this.duration <= 0 || this.metaId <= 0) {
       return;
     }
-    if (!force && Math.abs(this.pos - this.lastSavedPos) < 5) {
+    if (!Store.I.isSessionCurrent(this.authSession)) {
+      return;
+    }
+    if (!force && this.lastSavedPos >= 0 && Math.abs(this.pos - this.lastSavedPos) < 5) {
       return;
     }
     this.lastSavedPos = this.pos;
-    const body: string = JSON.stringify({
+    const payload: HistorySavePayload = {
       metadata_id: this.metaId,
       position: this.pos,
       duration: this.duration,
-      finished: this.completed || this.pos >= this.duration * 0.95
-    });
-    httpPost(`${Store.I.user}/api/user/history`, Store.I.token, body).catch((error: BusinessError) => {
-      console.error(`[amane] save progress: ${error.code} ${error.message}`);
-    });
+      finished: this.completed || this.pos >= this.duration * 0.95,
+      file_key: this.fileKey,
+      client_ts_ms: Math.trunc(Date.now())
+    };
+    httpPost(`${Store.I.user}/api/user/history`, Store.I.token, JSON.stringify(payload))
+      .catch((error: BusinessError) => {
+        console.error(`[amane] save progress: ${error.code}`);
+      });
   }
 
   /**

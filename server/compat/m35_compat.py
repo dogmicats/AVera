@@ -1082,6 +1082,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             p = get_live_cover_path(ctx.discovery.assets_dir, cid, wide=is_wide)
             if p:
                 qs = f"variant=wide&v={int(p.stat().st_mtime)}" if is_wide else f"v={int(p.stat().st_mtime)}"
+                if body.get("once") is True:
+                    qs += "&once=1"
                 res["url"] = ctx.signer.signed_image_url(f"/api/user/items/{cid}/live-cover?{qs}")
         return res
 

@@ -463,6 +463,26 @@ class AveraApiClient {
   Future<Map<String, dynamic>> getStoryMode(String canonicalKey, {String style = 'cinematic'}) =>
       postJson('/api/v1/ai/story/${Uri.encodeComponent(canonicalKey)}', body: {'style': style});
 
+  Future<Map<String, dynamic>> getExperienceCapabilities(int itemId) =>
+      getJson(
+        '/api/v1/experience/capabilities',
+        query: {'item_id': '$itemId'},
+      );
+
+  Future<Map<String, dynamic>> getUserStory(
+    int itemId, {
+    String style = 'ultimate',
+    bool auto = true,
+  }) =>
+      getJson(
+        '/api/user/story/$itemId',
+        query: {
+          if (auto) 'auto': '1',
+          if (style.isNotEmpty) 'style': style,
+        },
+        timeout: const Duration(seconds: 45),
+      );
+
   Future<List<ShortClip>> getShortsFeed({
     int limit = 12,
     int dur = 15,

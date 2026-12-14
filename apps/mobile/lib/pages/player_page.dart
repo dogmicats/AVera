@@ -7,6 +7,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../core/api_client.dart';
 import '../core/app_state.dart';
+import '../core/experience_focus.dart';
 import '../core/formatters.dart';
 import '../core/models.dart';
 import '../core/playback_bridge.dart';
@@ -37,6 +38,7 @@ class AveraPlayerPage extends StatefulWidget {
     this.fileName = '',
     this.startPositionSec = 0,
     this.chapters = const [],
+    this.itemId,
     this.reusedPlayer,
     this.reusedController,
   });
@@ -49,6 +51,7 @@ class AveraPlayerPage extends StatefulWidget {
   final String fileName;
   final double startPositionSec;
   final List<PlotChapter> chapters;
+  final int? itemId;
   final Player? reusedPlayer;
   final VideoController? reusedController;
 
@@ -68,6 +71,8 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   bool _hasPlaybackStarted = false;
   Future<void>? _inFlightSave;
   String _inFlightSaveKey = '';
+  final Object _focusToken = Object();
+  bool _focusRegistered = false;
 
   // Live playback state
   Duration _position = Duration.zero;
@@ -137,6 +142,7 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
       if (!mounted) return;
       setState(() => _playing = p);
       WakelockPlus.toggle(enable: p);
+      _syncPlaybackFocus();
     }));
     _subs.add(_player.stream.completed.listen((done) {
       if (done) {
@@ -176,8 +182,36 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final app = AveraAppScope.of(context);
     if (_boundApp == null) {
-      _bindSession(AveraAppScope.of(context));
+      _bindSession(app);
+    }
+    _syncPlaybackFocus();
+  }
+
+  void _syncPlaybackFocus() {
+    final app = _boundApp;
+    final api = _boundApi;
+    if (app == null || api == null) return;
+    ExperienceFocusCoordinator.instance.syncSession(
+      api: app.api,
+      loggedIn: app.isLoggedIn,
+    );
+    final validSession = app.isLoggedIn &&
+        identical(app.api, api) &&
+        api.sessionKey == _boundSessionKey;
+    if (validSession && _playing) {
+      final id =
+          (widget.itemId != null && widget.itemId! > 0) ? widget.itemId : null;
+      ExperienceFocusCoordinator.instance.setPlayerFocus(
+        token: _focusToken,
+        activeId: id,
+        sessionKey: api.sessionKey,
+      );
+      _focusRegistered = true;
+    } else if (_focusRegistered) {
+      ExperienceFocusCoordinator.instance.clearPlayerFocus(_focusToken);
+      _focusRegistered = false;
     }
   }
 
@@ -312,6 +346,10 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
     if (_playing) {
       _player.pause();
     }
+    if (_focusRegistered) {
+      ExperienceFocusCoordinator.instance.clearPlayerFocus(_focusToken);
+      _focusRegistered = false;
+    }
     _screenWatchTimer?.cancel();
     _screenWatchTimer = null;
   }
@@ -428,6 +466,10 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
   void _handoffToInAppFloat() {
     final app = AveraAppScope.of(context);
     _handedOffToFloat = true;
+    if (_focusRegistered) {
+      ExperienceFocusCoordinator.instance.clearPlayerFocus(_focusToken);
+      _focusRegistered = false;
+    }
     app.floatPlayer.attach(
       player: _player,
       videoController: _videoController,
@@ -460,6 +502,10 @@ class _AveraPlayerPageState extends State<AveraPlayerPage>
 
   @override
   void dispose() {
+    if (_focusRegistered) {
+      ExperienceFocusCoordinator.instance.clearPlayerFocus(_focusToken);
+      _focusRegistered = false;
+    }
     WidgetsBinding.instance.removeObserver(this);
     _hideControlsTimer?.cancel();
     _saveProgressTimer?.cancel();

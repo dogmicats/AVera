@@ -5,7 +5,7 @@ import { systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { setPageFullScreen } from '../common/PageFullscreen';
 import { Theme } from '../common/Theme';
-import { Store } from '../common/Store';
+import { AccountSession, Store } from '../common/Store';
 import { ArtColor } from '../common/ArtColor';
 import { DetailParams, MediaPalette } from '../common/Types';
 import { GlassBack } from '../view/GlassKit';
@@ -13,6 +13,10 @@ import { GlowOrb } from '../view/Fx';
 import {
   StoryModeParams, StoryPage, StoryScriptResp, exportStoryFile, fetchStoryScript, formatMs
 } from '../common/ChaptersApi';
+import {
+  ExperienceCapabilities, canShowStoryEntry, emptyExperienceCapabilities,
+  fetchExperienceCapabilities, invalidateExperienceCapabilities
+} from '../common/ExperienceFocus';
 
 interface StoryStyleOption {
   id: string;
@@ -68,6 +72,8 @@ struct StoryModePage {
   @State curIdx: number = 0;
   @State loading: boolean = true;
   @State confirmRegen: boolean = false;
+  @State expCap: ExperienceCapabilities = emptyExperienceCapabilities();
+  @State blockedHint: string = '';
 
   // 帧长按反馈态
   @State pressingKey: string = '';
@@ -87,6 +93,7 @@ struct StoryModePage {
   private lightboxSwiperCtrl: SwiperController = new SwiperController();
   private regenTimer: number = -1;
   private jumpTimer: number = -1;
+  private loadSeq: number = 0;
 
   aboutToDisappear(): void {
     if (this.regenTimer >= 0) {
@@ -135,7 +142,7 @@ struct StoryModePage {
   }
 
   private onTapRegen(): void {
-    if (this.loading) {
+    if (this.loading || !this.canGenerateStory()) {
       return;
     }
     this.showStyleMenu = false;
@@ -178,8 +185,102 @@ struct StoryModePage {
     }
     const savedStyle: string = Store.I.prefString(PREF_STORY_STYLE, 'ultimate');
     this.style = savedStyle.length > 0 ? savedStyle : 'ultimate';
+    // 先校验当前影片与会话的故事能力：无权限/无服务/无 Key 且无缓存时不发生成请求
+    this.initAndLoad();
+  }
+
+  private canGenerateStory(): boolean {
+    return this.expCap.loaded && this.expCap.reachable && !this.expCap.forbidden && this.expCap.story === true;
+  }
+
+  private cachedReadableStyles(): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < this.expCap.cached_story_styles.length; i++) {
+      const s: string = this.expCap.cached_story_styles[i];
+      if (s.length > 0 && out.indexOf(s) < 0) {
+        out.push(s);
+      }
+    }
+    for (let i = 0; i < this.availableStyles.length; i++) {
+      const s: string = this.availableStyles[i];
+      if (s.length > 0 && out.indexOf(s) < 0) {
+        out.push(s);
+      }
+    }
+    return out;
+  }
+
+  private isStyleReadable(id: string): boolean {
+    return this.cachedReadableStyles().indexOf(id) >= 0;
+  }
+
+  private styleOptions(): StoryStyleOption[] {
+    if (this.canGenerateStory()) {
+      return STORY_STYLE_OPTIONS;
+    }
+    const readable: string[] = this.cachedReadableStyles();
+    const out: StoryStyleOption[] = [];
+    for (let i = 0; i < STORY_STYLE_OPTIONS.length; i++) {
+      if (readable.indexOf(STORY_STYLE_OPTIONS[i].id) >= 0) {
+        out.push(STORY_STYLE_OPTIONS[i]);
+      }
+    }
+    for (let i = 0; i < readable.length; i++) {
+      const id: string = readable[i];
+      let exists: boolean = false;
+      for (let j = 0; j < out.length; j++) {
+        if (out[j].id === id) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        const extra: StoryStyleOption = { id: id, label: this.shortStyleLabelOf(id), desc: '已缓存文风' };
+        out.push(extra);
+      }
+    }
+    return out;
+  }
+
+  private async initAndLoad(): Promise<void> {
+    const reqMid: number = this.metaId;
+    if (reqMid <= 0) {
+      this.blockedHint = '当前影片信息无效，请返回重试';
+      this.loading = false;
+      return;
+    }
+    const reqSess: AccountSession = Store.I.captureSession();
+    const reqSeq: number = ++this.loadSeq;
+    this.loading = true;
+    this.blockedHint = '';
+    const cap: ExperienceCapabilities = await fetchExperienceCapabilities(reqMid, false);
+    if (this.metaId !== reqMid || reqSeq !== this.loadSeq || !Store.I.isSessionCurrent(reqSess)) {
+      return;
+    }
+    this.expCap = cap;
+    if (cap.forbidden) {
+      this.blockedHint = '当前账号暂无查看视觉小说的权限，请返回上一页';
+      this.loading = false;
+      return;
+    }
+    if (!cap.reachable) {
+      this.blockedHint = '故事服务暂不可用，请检查连接后返回重试';
+      this.loading = false;
+      return;
+    }
+    if (!canShowStoryEntry(cap)) {
+      this.blockedHint = '当前未配置故事生成服务，且该影片暂无已缓存故事';
+      this.loading = false;
+      return;
+    }
+    if (cap.cached_story_styles.length > 0) {
+      this.availableStyles = cap.cached_story_styles.slice();
+    }
+    if (!cap.story && cap.cached_story_styles.indexOf(this.style) < 0) {
+      this.style = cap.cached_story_styles[0];
+    }
     // 首次进入优先命中已编排好的缓存版本，避免切页反复重新生成
-    this.load(false, true);
+    await this.load(false, true);
   }
 
   private stripLeadingCode(rawTitle: string): string {
@@ -273,7 +374,7 @@ struct StoryModePage {
   }
 
   private hasCachedStyle(id: string): boolean {
-    return this.availableStyles.indexOf(id) >= 0;
+    return this.isStyleReadable(id);
   }
 
   private isBookMode(): boolean {
@@ -420,13 +521,38 @@ struct StoryModePage {
   }
 
   private async load(regen: boolean, autoPreferCached: boolean = false): Promise<void> {
-    if (this.metaId <= 0) {
+    const reqMid: number = this.metaId;
+    if (reqMid <= 0) {
       this.loading = false;
       return;
     }
+    if (!this.expCap.loaded || this.expCap.forbidden || !this.expCap.reachable) {
+      this.loading = false;
+      return;
+    }
+    if (!this.canGenerateStory()) {
+      if (regen) {
+        this.loading = false;
+        return;
+      }
+      if (!this.isStyleReadable(this.style)) {
+        const cached: string[] = this.cachedReadableStyles();
+        if (cached.length === 0) {
+          this.blockedHint = '当前未配置故事生成服务，且该影片暂无已缓存故事';
+          this.loading = false;
+          return;
+        }
+        this.style = cached[0];
+      }
+    }
+    const reqSess: AccountSession = Store.I.captureSession();
+    const reqSeq: number = ++this.loadSeq;
     this.loading = true;
     try {
-      const res: StoryScriptResp = await fetchStoryScript(this.metaId, this.style, regen, autoPreferCached);
+      const res: StoryScriptResp = await fetchStoryScript(reqMid, this.style, regen, autoPreferCached);
+      if (this.metaId !== reqMid || reqSeq !== this.loadSeq || !Store.I.isSessionCurrent(reqSess)) {
+        return;
+      }
       if (res.style && res.style.length > 0) {
         this.style = res.style;
       }
@@ -442,7 +568,13 @@ struct StoryModePage {
       this.applyFilter();
       this.novelized = res.novelized === true;
       this.curIdx = 0;
+      if (this.canGenerateStory() && res.pages.length > 0) {
+        invalidateExperienceCapabilities(reqMid);
+      }
     } catch (e) {
+      if (this.metaId !== reqMid || reqSeq !== this.loadSeq || !Store.I.isSessionCurrent(reqSess)) {
+        return;
+      }
       this.allPages = [];
       this.pages = [];
       this.epigraph = '';
@@ -474,6 +606,9 @@ struct StoryModePage {
     this.showStyleMenu = false;
     this.showTocMenu = false;
     if (nextStyle === this.style) {
+      return;
+    }
+    if (!this.canGenerateStory() && !this.isStyleReadable(nextStyle)) {
       return;
     }
     this.style = nextStyle;
@@ -564,13 +699,21 @@ struct StoryModePage {
       if (this.loading) {
         Column({ space: 10 }) {
           LoadingProgress().width(32).height(32).color(this.dom)
-          Text(this.isBookMode() ? '正在策划并撰写完整插画小说…' : `正在准备${this.styleLabelOf(this.style)}版视觉小说…`)
+          Text(!this.expCap.loaded
+            ? '正在加载视觉小说…'
+            : (!this.canGenerateStory()
+              ? `正在打开已缓存的${this.styleLabelOf(this.style)}…`
+              : (this.isBookMode() ? '正在策划并撰写完整插画小说…' : `正在准备${this.styleLabelOf(this.style)}版视觉小说…`)))
             .fontSize(12.5)
             .fontWeight(FontWeight.Medium)
             .fontColor('#D9FFFFFF')
-          Text(this.isBookMode()
-            ? '先构建人物与伏笔蓝图，再多段并行成章，完成后永久缓存秒开'
-            : '首次编排采用多段并行提速，完成后永久缓存秒开')
+          Text(!this.expCap.loaded
+            ? '正在检查当前影片的故事可用状态'
+            : (!this.canGenerateStory()
+              ? '当前仅开放已缓存故事阅读'
+              : (this.isBookMode()
+                ? '先构建人物与伏笔蓝图，再多段并行成章，完成后永久缓存秒开'
+                : '首次编排采用多段并行提速，完成后永久缓存秒开')))
             .fontSize(10.5)
             .fontColor('#7AFFFFFF')
         }
@@ -579,9 +722,11 @@ struct StoryModePage {
         .justifyContent(FlexAlign.Center)
       } else if (this.pages.length === 0) {
         Column({ space: 12 }) {
-          Text('暂无可用的视觉小说章节')
+          Text(this.blockedHint.length > 0 ? this.blockedHint : '暂无可用的视觉小说章节')
             .fontSize(14)
             .fontColor(Theme.TEXT_DIM)
+            .textAlign(TextAlign.Center)
+            .padding({ left: 28, right: 28 })
           Text('返回')
             .fontSize(13)
             .fontColor(this.glow)
@@ -1210,35 +1355,37 @@ struct StoryModePage {
           })
 
           // 统一高度 34vp / 圆角 17 / 同字号同字重同液态玻璃材质的右上双胶囊（文风 + 更多 ⋯）
-          Row({ space: 5 }) {
-            SymbolGlyph($r('sys.symbol.wand_and_stars'))
-              .fontSize(12)
-              .fontColor([this.glow])
-            Text(this.shortStyleLabelOf(this.style))
-              .fontSize(12)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#F5FFFFFF')
-              .maxLines(1)
-            SymbolGlyph($r('sys.symbol.chevron_down'))
-              .fontSize(10)
-              .fontColor(['#B3FFFFFF'])
+          if (this.blockedHint.length === 0 && this.styleOptions().length > 0) {
+            Row({ space: 5 }) {
+              SymbolGlyph($r('sys.symbol.wand_and_stars'))
+                .fontSize(12)
+                .fontColor([this.glow])
+              Text(this.shortStyleLabelOf(this.style))
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#F5FFFFFF')
+                .maxLines(1)
+              SymbolGlyph($r('sys.symbol.chevron_down'))
+                .fontSize(10)
+                .fontColor(['#B3FFFFFF'])
+            }
+            .height(34)
+            .padding({ left: 11, right: 10 })
+            .justifyContent(FlexAlign.Center)
+            .alignItems(VerticalAlign.Center)
+            .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+            .backgroundColor('#59101018')
+            .border({ width: 0.65, color: Theme.alphaOf(this.glow, 0.42) })
+            .borderRadius(17)
+            .shadow({ radius: 10, color: '#59000000', offsetY: 2 })
+            .onClick(() => {
+              this.showExportMenu = false;
+              this.showMoreMenu = false;
+              animateTo({ curve: curves.springMotion(0.32, 0.86) }, () => {
+                this.showStyleMenu = !this.showStyleMenu;
+              });
+            })
           }
-          .height(34)
-          .padding({ left: 11, right: 10 })
-          .justifyContent(FlexAlign.Center)
-          .alignItems(VerticalAlign.Center)
-          .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
-          .backgroundColor('#59101018')
-          .border({ width: 0.65, color: Theme.alphaOf(this.glow, 0.42) })
-          .borderRadius(17)
-          .shadow({ radius: 10, color: '#59000000', offsetY: 2 })
-          .onClick(() => {
-            this.showExportMenu = false;
-            this.showMoreMenu = false;
-            animateTo({ curve: curves.springMotion(0.32, 0.86) }, () => {
-              this.showStyleMenu = !this.showStyleMenu;
-            });
-          })
 
           if (this.allPages.length > 0) {
             Row() {
@@ -1444,32 +1591,34 @@ struct StoryModePage {
             }
           })
 
-          Row({ space: 10 }) {
-            SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-              .fontSize(14)
-              .fontColor([this.confirmRegen ? Theme.GOLD : '#D9FFFFFF'])
-            Column({ space: 2 }) {
-              Text(this.confirmRegen ? '再次点击确认重新生成' : '重新生成轻小说')
-                .fontSize(13)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(this.confirmRegen ? Theme.GOLD : '#F5FFFFFF')
-              Text('按当前文风重新改写全部章节')
-                .fontSize(10.5)
-                .fontColor('#99FFFFFF')
+          if (this.canGenerateStory()) {
+            Row({ space: 10 }) {
+              SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+                .fontSize(14)
+                .fontColor([this.confirmRegen ? Theme.GOLD : '#D9FFFFFF'])
+              Column({ space: 2 }) {
+                Text(this.confirmRegen ? '再次点击确认重新生成' : '重新生成轻小说')
+                  .fontSize(13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.confirmRegen ? Theme.GOLD : '#F5FFFFFF')
+                Text('按当前文风重新改写全部章节')
+                  .fontSize(10.5)
+                  .fontColor('#99FFFFFF')
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
             }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+            .backgroundColor(this.confirmRegen ? '#26FFD06B' : '#12FFFFFF')
+            .borderRadius(12)
+            .onClick(() => {
+              if (this.confirmRegen) {
+                this.showMoreMenu = false;
+              }
+              this.onTapRegen();
+            })
           }
-          .width('100%')
-          .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-          .backgroundColor(this.confirmRegen ? '#26FFD06B' : '#12FFFFFF')
-          .borderRadius(12)
-          .onClick(() => {
-            if (this.confirmRegen) {
-              this.showMoreMenu = false;
-            }
-            this.onTapRegen();
-          })
         }
         .width(248)
         .padding(10)
@@ -1493,7 +1642,7 @@ struct StoryModePage {
           })
 
         Column({ space: 6 }) {
-          ForEach(STORY_STYLE_OPTIONS, (opt: StoryStyleOption) => {
+          ForEach(this.styleOptions(), (opt: StoryStyleOption) => {
             Row({ space: 10 }) {
               Column({ space: 2 }) {
                 Row({ space: 5 }) {

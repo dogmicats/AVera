@@ -151,6 +151,7 @@ class MediaItem {
     this.marks = const [],
     this.poster = '',
     this.fanart = '',
+    this.liveCoverWide = '',
     this.isOnline = true,
     this.favorite = false,
     this.sourceCount = 1,
@@ -179,6 +180,7 @@ class MediaItem {
   final List<String> marks;
   final String poster;
   final String fanart;
+  final String liveCoverWide;
   final bool isOnline;
   final bool favorite;
   final int sourceCount;
@@ -261,6 +263,7 @@ class MediaItem {
       marks: _strList(json['marks']),
       poster: '${json['poster'] ?? json['poster_path'] ?? ''}',
       fanart: '${json['fanart'] ?? json['fanart_path'] ?? ''}',
+      liveCoverWide: '${json['live_cover_wide'] ?? ''}'.trim(),
       isOnline: json['is_online'] != false && json['is_online'] != 0,
       favorite: json['favorite'] == true || json['favorite'] == 1,
       sourceCount: (json['source_count'] as num?)?.toInt() ?? 1,

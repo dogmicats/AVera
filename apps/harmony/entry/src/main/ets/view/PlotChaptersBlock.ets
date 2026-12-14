@@ -18,6 +18,7 @@ export struct PlotChaptersBlock {
   @Prop @Watch('onMidChanged') metaId: number = 0;
   @Prop accentColor: string = Theme.ACCENT;
   @Prop glowColor: string = Theme.ACCENT_INK;
+  @Prop showStoryEntry: boolean = false;
   onJump: (sec: number) => void = (sec: number) => {};
   onOpenStory: () => void = () => {};
   onReady: (hasChapters: boolean) => void = (hasChapters: boolean) => {};
@@ -136,16 +137,18 @@ export struct PlotChaptersBlock {
         Row({ space: 8 }) {
           SectionHead({ title: '剧情章节', count: `${this.data.chapters.length} 幕` })
           Blank()
-          Text('视觉小说 ›')
-            .fontSize(10.5)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Theme.ON_ACCENT)
-            .padding({ left: 9, right: 9, top: 3.5, bottom: 3.5 })
-            .backgroundColor(this.accentColor)
-            .borderRadius(10)
-            .onClick(() => {
-              this.onOpenStory();
-            })
+          if (this.showStoryEntry) {
+            Text('视觉小说 ›')
+              .fontSize(10.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.ON_ACCENT)
+              .padding({ left: 9, right: 9, top: 3.5, bottom: 3.5 })
+              .backgroundColor(this.accentColor)
+              .borderRadius(10)
+              .onClick(() => {
+                this.onOpenStory();
+              })
+          }
           if (this.data.llm_configured && !this.data.paused) {
             Text(this.busy ? '重拆中…' : (this.confirmRegen ? '确认重拆' : '重拆'))
               .fontSize(10)

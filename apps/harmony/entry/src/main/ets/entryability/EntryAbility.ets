@@ -4,6 +4,7 @@ import { window } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { cacheInit } from '../common/PageCache';
 import { imgCacheInit } from '../common/ImgCache';
+import { ExperienceFocus } from '../common/ExperienceFocus';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'Amane';
@@ -136,10 +137,12 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onForeground');
     // 页面靠它区分「被别的页盖住」和「整个应用切后台」——后者走小窗/后台播放，不该弹浮窗
     AppStorage.setOrCreate<boolean>('appBg', false);
+    ExperienceFocus.onForeground();
   }
 
   onBackground(): void {
     hilog.info(DOMAIN, TAG, '%{public}s', 'Ability onBackground');
     AppStorage.setOrCreate<boolean>('appBg', true);
+    ExperienceFocus.onBackground();
   }
 }

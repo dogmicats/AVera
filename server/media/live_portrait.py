@@ -141,6 +141,12 @@ def _timestamps(duration: int, seed: int) -> list[float]:
     else:
         times = [max(0., min(duration - 3., round(duration * f, 2)))
                  for f in (.13, .56, .32, .77, .07, .44, .66, .89, .20, .37, .50, .82)]
+    if seed > 0 and duration > 3:
+        # With only one or two works a mere rotation revisits the whole first
+        # set every time. Between retries sample a different part of each gap.
+        phase = (seed % 997) * .61803398875 % 1.
+        width = duration - 3.
+        times = [round(((ts / width + phase) % 1.) * width, 2) for ts in times]
     times = list(dict.fromkeys(times))
     offset = (seed * 3) % len(times)
     return times[offset:] + times[:offset]
@@ -167,13 +173,27 @@ def _crop(face, w: int, h: int) -> str:
 def _evaluate(jpg: bytes, ref_features, assets_dir, *, info=None):
     limit_cv2_threads()
     info = info if info is not None else inspect_portrait_bytes(jpg, video_frame=True)
-    if (not info["ok"] or info["face_count"] != 1 or
-            info["max_face_score"] < .70 or info["max_face_ratio"] < .022):
+    if not info["ok"] and info.get("reject_reason") != "face_too_small":
+        return None
+    if info["face_count"] != 1 or info["max_face_score"] < .70:
         return None
     import cv2
 
     bgr = info["best_bgr"]
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    sharpness_region = bgr
+    if info["max_face_ratio"] < .022:
+        # Relative area alone penalizes widescreen/4K. _crop uses 2.9 face
+        # heights for a 300x400 result. At 144px the portrait needs no upscale.
+        # Only admit a complete, high-confidence detection; backgrounds and
+        # captions must not make a blurry small face appear sharp.
+        if info["max_face_score"] < .80:
+            return None
+        x, y, width, height = (round(float(n)) for n in info["best_face"][:4])
+        if (width < 105 or height < 144 or x < 0 or y < 0
+                or x + width > bgr.shape[1] or y + height > bgr.shape[0]):
+            return None
+        sharpness_region = bgr[y:y + height, x:x + width]
+    gray = cv2.cvtColor(sharpness_region, cv2.COLOR_BGR2GRAY)
     if cv2.Laplacian(gray, cv2.CV_64F).var() < 30:
         return None
     match, sim = verify_actor_identity(ref_features or [], bgr, info["all_faces"], assets_dir, min_cos=.28)

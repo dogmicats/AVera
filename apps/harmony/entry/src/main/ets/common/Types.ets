@@ -20,6 +20,8 @@ export interface MediaItem {
   score: number;
   poster: string;
   fanart: string;
+  /** 16:9 横版 8 秒单播动图封面（服务端签名地址，缺省/空串时退回静态图）。 */
+  live_cover_wide?: string;
   updated_at: string;
   position: number;
   duration: number;
@@ -49,6 +51,17 @@ export interface MediaFile {
   has_subtitle_in_name: boolean;
   has_external_subtitle: boolean;
   library_id: number;
+  /** 文件当前是否在线可播（STRM / 多盘位挂载场景；老服务端缺省视为在线）。 */
+  is_online?: boolean;
+}
+
+/** 单个版本的独立续播记录（GET /api/user/item/{id} 的 resume_versions[]）。 */
+export interface ResumeVersion {
+  file_key: string;
+  position: number;
+  duration: number;
+  finished: boolean;
+  label: string;
 }
 
 /** 一个条目下的可播版本（amane-user /api/user/streams）。 */
@@ -127,10 +140,20 @@ export interface ItemDetail {
   score: number;
   poster: string;
   fanart: string;
+  /** 16:9 横版 8 秒单播动图封面（服务端签名地址，缺省/空串时退回静态图）。 */
+  live_cover_wide?: string;
   favorite: boolean;
   position: number;
   duration: number;
   finished: boolean;
+  /** 续播归属状态：matched / unmatched / unassigned；老服务端缺省为空串。 */
+  resume_status?: string;
+  /** 续播记录对应的版本展示名；老服务端缺省为空串。 */
+  resume_label?: string;
+  /** 续播记录对应的版本键（形如 f123）；老服务端缺省为空串。 */
+  resume_file_key?: string;
+  /** 各版本独立的续播记录列表；老服务端缺省为空数组。 */
+  resume_versions?: ResumeVersion[];
   files: MediaFile[];
   /** 无码 / 破解 / 流出 / 中字，服务端按文件汇总，详情页头部直接画。 */
   marks: string[];

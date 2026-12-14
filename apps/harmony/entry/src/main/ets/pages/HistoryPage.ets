@@ -150,7 +150,7 @@ struct HistoryPage {
     const params: DetailParams = {
       id: item.id,
       autoplay: true,
-      position: item.finished ? 0 : item.position
+      position: item.finished ? 0 : undefined
     };
     router.pushUrl({ url: 'pages/DetailPage', params: params });
   }

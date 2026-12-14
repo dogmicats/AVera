@@ -28,6 +28,7 @@ import { HeroGlassSkeleton, HomeGlassSkeleton } from '../view/Skeleton';
 import { PlotTagItem, PlotTagPageParams, fetchPlotTags } from '../common/ChaptersApi';
 import { HomeSection, HOME_WARM_AT, LibCard, emptyHome, emptyReasons } from './home/HomeTypes';
 import { LibraryRow } from './home/HomeLibraryRow';
+import { ExperienceFocus } from '../common/ExperienceFocus';
 
 export { emptyHome };
 
@@ -376,13 +377,61 @@ export struct HomeTab {
   private lastLoadAt: number = 0;
   private lastSilentAt: number = 0;
   private loadingInFlight: boolean = false;
+  private heroFocusKey: string = '';
+  @State heroInView: boolean = false;
+  private heroIndex: number = 0;
+
+  private sameHeroBatch(a: MediaItem[], b: MediaItem[]): boolean {
+    if (a.length !== b.length || a.length === 0) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (a[i].id !== b[i].id || a[i].poster !== b[i].poster || a[i].fanart !== b[i].fanart ||
+        a[i].title !== b[i].title || a[i].number !== b[i].number || a[i].runtime !== b[i].runtime ||
+        a[i].studio !== b[i].studio || JSON.stringify(a[i].marks) !== JSON.stringify(b[i].marks)) {
+        return false;
+      }
+      const rawA: string | undefined = a[i].live_cover_wide;
+      const rawB: string | undefined = b[i].live_cover_wide;
+      const la: string = rawA !== undefined && rawA !== null ? rawA : '';
+      const lb: string = rawB !== undefined && rawB !== null ? rawB : '';
+      if (la !== lb) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private syncHomeHeroFocus(): void {
+    if (this.heroFocusKey.length === 0) {
+      return;
+    }
+    if (!this.alive || this.loading || this.error.length > 0 || this.heroSkeleton || !this.heroInView) {
+      ExperienceFocus.removeHomeHero(this.heroFocusKey);
+      return;
+    }
+    const list: MediaItem[] = this.heroItems.length > 0 ? this.heroItems : this.heroList();
+    const idx: number = this.heroIndex >= 0 && this.heroIndex < list.length ? this.heroIndex : 0;
+    const itemId: number = list.length > 0 ? list[idx].id : 0;
+    if (itemId > 0) {
+      ExperienceFocus.setHomeHero(this.heroFocusKey, itemId, true);
+    } else {
+      ExperienceFocus.removeHomeHero(this.heroFocusKey);
+    }
+  }
 
   private syncHeroItems(): void {
     const next: MediaItem[] = this.heroList();
-    if (next.length === this.heroItems.length && next.length > 0 && next[0].id === this.heroItems[0].id) {
+    if (this.sameHeroBatch(next, this.heroItems)) {
+      this.syncHomeHeroFocus();
       return;
     }
+    const batchChanged: boolean = this.heroItems.length > 0 && next.length > 0 && next[0].id !== this.heroItems[0].id;
     this.heroItems = next;
+    if (batchChanged || this.heroIndex >= next.length) {
+      this.heroIndex = 0;
+    }
+    this.syncHomeHeroFocus();
   }
   /** 首页「媒体库」一栏的卡（含自定义封面 / 拼贴海报）。 */
   @State libCards: LibCard[] = [];
@@ -579,6 +628,7 @@ export struct HomeTab {
 
   aboutToAppear(): void {
     this.alive = true;
+    this.heroFocusKey = ExperienceFocus.nextScopeKey('home-hero');
     // 2.8.2 P1 零割裂冷启：在建连完成之前先同步读一次本地首屏缓存，
     // 命中时首帧直接铺出真实分区 + 顶部玻璃骨架，未命中时维持 HomeGlassSkeleton 占位。
     this.hydrateBootCache();
@@ -594,6 +644,11 @@ export struct HomeTab {
 
   aboutToDisappear(): void {
     this.alive = false;
+    this.heroInView = false;
+    if (this.heroFocusKey.length > 0) {
+      ExperienceFocus.removeHomeHero(this.heroFocusKey);
+      this.heroFocusKey = '';
+    }
     if (this.warmHeroTimer >= 0) {
       clearTimeout(this.warmHeroTimer);
       this.warmHeroTimer = -1;
@@ -619,9 +674,9 @@ export struct HomeTab {
     }
     try {
       this.home = safeHome(JSON.parse(stale) as HomeData);
-      this.syncHeroItems();
       this.heroSkeleton = false;
       this.loading = false;
+      this.syncHeroItems();
       this.refreshReasons();
       this.buildLibCards();
       this.buildSections();
@@ -779,12 +834,12 @@ export struct HomeTab {
       const text: string = await httpGet(
         `${this.homeUrl(false)}`, Store.I.token);
       this.home = safeHome(JSON.parse(text) as HomeData);
-      this.syncHeroItems();
       this.heroSkeleton = false;
       cachePut(HOME_BOOT_CACHE_KEY, text, 86400000);
       this.syncCard();
       this.error = '';
       this.loading = false;
+      this.syncHeroItems();
       this.refreshReasons();
       this.buildLibCards();
       this.buildSections();
@@ -833,13 +888,13 @@ export struct HomeTab {
       const text: string = await httpGet(
         `${this.homeUrl(true)}`, Store.I.token);
       this.home = safeHome(JSON.parse(text) as HomeData);
-      this.syncHeroItems();
       this.heroSkeleton = false;
       this.lastLoadAt = Date.now();
       cachePut(HOME_BOOT_CACHE_KEY, text, 86400000);
       this.syncCard();
       this.error = '';
       this.loading = false;
+      this.syncHeroItems();
       this.refreshReasons();
       this.buildLibCards();
       this.buildSections();
@@ -881,10 +936,10 @@ export struct HomeTab {
       if (stale !== undefined) {
         try {
           this.home = safeHome(JSON.parse(stale) as HomeData);
-          this.syncHeroItems();
           this.heroSkeleton = false;
           this.syncCard();
           this.loading = false;
+          this.syncHeroItems();
           this.refreshReasons();
           this.buildLibCards();
           this.buildSections();
@@ -897,13 +952,13 @@ export struct HomeTab {
       const text: string = await httpGet(
         `${this.homeUrl(true)}`, Store.I.token);
       this.home = safeHome(JSON.parse(text) as HomeData);
-      this.syncHeroItems();
       // 留一份给下次冷启动"先画出来"用（含跨内/外网固定键，切网不断档）
       cachePut(url, text, 1800000);
       cachePut(HOME_BOOT_CACHE_KEY, text, 86400000);
       this.heroSkeleton = false;
       this.syncCard();
       this.loading = false;
+      this.syncHeroItems();
     } catch (err) {
       const e = err as BusinessError;
       console.error(`[amane] home: ${e.code} ${e.message}`);
@@ -1113,7 +1168,7 @@ export struct HomeTab {
   }
 
   private openPlayer(item: MediaItem): void {
-    const params: DetailParams = { id: item.id, autoplay: true, position: item.position };
+    const params: DetailParams = { id: item.id, autoplay: true };
     router.pushUrl({ url: 'pages/DetailPage', params: params });
   }
 
@@ -1536,11 +1591,16 @@ export struct HomeTab {
             } else {
               HeroBanner({
                 items: this.heroItems.length > 0 ? this.heroItems : this.heroList(),
+                active: this.heroInView,
                 onPlay: (item: MediaItem) => {
                   this.openPlayer(item);
                 },
                 onDetail: (item: MediaItem) => {
                   this.openDetail(item);
+                },
+                onIndexChange: (index: number) => {
+                  this.heroIndex = index;
+                  this.syncHomeHeroFocus();
                 }
               })
             }
@@ -1552,6 +1612,10 @@ export struct HomeTab {
             if (ev.type === TouchType.Down || ev.type === TouchType.Move) {
               AppStorage.setOrCreate<number>('rowTouchAt', Date.now());
             }
+          })
+          .onVisibleAreaChange([0.0, 0.15], (isExpanding: boolean, currentRatio: number) => {
+            this.heroInView = isExpanding ? currentRatio > 0 : currentRatio >= 0.15;
+            this.syncHomeHeroFocus();
           })
 
           // 2.6.1.61：原来那行「刷一刷」入口删了 —— 挪到负一屏（首页左滑进入），

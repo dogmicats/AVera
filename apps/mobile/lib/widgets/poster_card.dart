@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../core/app_state.dart';
+import '../core/experience_focus.dart';
 import '../core/formatters.dart';
 import '../core/models.dart';
 import '../theme/avera_theme.dart';
@@ -250,9 +251,14 @@ class _PosterCardState extends State<PosterCard> {
       child: content,
     );
 
-    if (widget.fixedWidth != null) {
-      return SizedBox(width: widget.fixedWidth, child: interactive);
-    }
-    return interactive;
+    final card = widget.fixedWidth != null
+        ? SizedBox(width: widget.fixedWidth, child: interactive)
+        : interactive;
+    return ExperienceFocusItem(
+      itemId: item.id,
+      api: app.api,
+      loggedIn: app.isLoggedIn,
+      child: card,
+    );
   }
 }
