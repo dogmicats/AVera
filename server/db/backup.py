@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections import Counter
 import json
 import zipfile
 from pathlib import Path
@@ -150,7 +151,8 @@ class BackupManager:
             ]
             annotations = [
                 dict(r) for r in uconn.execute(
-                    "SELECT canonical_key, file_key, t_ms, body, created_at FROM annotations WHERE user_id = ?",
+                    "SELECT canonical_key, file_key, t_ms, body, created_at, source_uid, legacy_file_key, "
+                    "needs_version_match FROM annotations WHERE user_id = ? ORDER BY id",
                     (user_id,),
                 )
             ]
@@ -497,6 +499,20 @@ class BackupManager:
                     applied["tier_snapshots"] += 1
 
             if on("annotations"):
+                # Pre-provenance backups may contain several identical rows. Consume each
+                # matching existing copy at most once, including across repeated merges.
+                known_uids = set()
+                existing = Counter()
+                if mode == "merge":
+                    for row in uconn.execute(
+                        "SELECT source_uid, canonical_key, file_key, t_ms, body, created_at FROM annotations WHERE user_id=?",
+                        (user_id,),
+                    ):
+                        if row[0]:
+                            known_uids.add(row[0])
+                        else:
+                            existing[tuple(row[1:])] += 1
+
                 for an in payload.get("annotations") or []:
                     ck = str(an.get("canonical_key") or "").strip()
                     if not ck:
@@ -504,16 +520,22 @@ class BackupManager:
                     t_ms = int(an.get("t_ms") if an.get("t_ms") is not None else (an.get("time_ms") or 0))
                     body = str(an.get("body") or an.get("note") or an.get("label") or "")
                     fkey = str(an.get("file_key") or "")
+                    uid = str(an.get("source_uid") or "")
+                    key = (ck, fkey, t_ms, body, str(an.get("created_at") or ""))
+                    if uid:
+                        if uid in known_uids:
+                            continue
+                        known_uids.add(uid)
+                    elif existing[key]:
+                        existing[key] -= 1
+                        continue
                     if not dry_run:
-                        dup = uconn.execute(
-                            "SELECT 1 FROM annotations WHERE user_id=? AND canonical_key=? AND t_ms=? AND body=? LIMIT 1",
-                            (user_id, ck, t_ms, body),
-                        ).fetchone()
-                        if not dup:
-                            uconn.execute(
-                                "INSERT INTO annotations(user_id, canonical_key, file_key, t_ms, body, created_at) VALUES(?,?,?,?,?,?)",
-                                (user_id, ck, fkey, t_ms, body, str(an.get("created_at") or now)),
-                            )
+                        uconn.execute(
+                            "INSERT INTO annotations(user_id, canonical_key, file_key, t_ms, body, created_at, "
+                            "source_uid, legacy_file_key, needs_version_match) VALUES(?,?,?,?,?,?,?,?,?)",
+                            (user_id, ck, fkey, t_ms, body, key[-1] or now, uid,
+                             str(an.get("legacy_file_key") or ""), int(bool(an.get("needs_version_match")))),
+                        )
                     applied["annotations"] += 1
 
             if on("user_comments"):

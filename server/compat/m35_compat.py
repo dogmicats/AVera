@@ -97,6 +97,43 @@ def require_user_or_cast(request: Request, ctx: AppContext = Depends(get_ctx)) -
     return ctx.auth.authenticate_request(request, enforce_csrf=False)
 
 
+def annotation_list(ctx: AppContext, principal: AuthPrincipal, ck: str, file: str) -> dict[str, Any]:
+    assert_item_allowed(ctx, principal, canonical_key=ck)
+    try:
+        return ctx.media_exp.list_annotations(
+            ck, file_key=file, user_id=principal.user_id,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+async def write_annotation(
+    ctx: AppContext, principal: AuthPrincipal, ck: str, request: Request, aid: int | None = None,
+) -> dict[str, Any]:
+    assert_item_allowed(ctx, principal, canonical_key=ck)
+    try:
+        body = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="弹幕参数格式无效") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="弹幕参数格式无效")
+    allowed = resolve_allowed_library_keys(ctx, principal)
+    fk = body.get("file_key", "")
+    try:
+        if aid is not None:
+            return ctx.media_exp.assign_annotation_version(
+                ck, aid, file_key=fk, user_id=principal.user_id, allowed_library_keys=allowed,
+            )
+        return ctx.media_exp.add_annotation(
+            ck, body=body.get("body"), text=body.get("text"),
+            t_ms=body.get("t_ms"), t=body.get("t"), time_sec=body.get("time_sec"),
+            file_key=fk, user_id=principal.user_id, allowed_library_keys=allowed,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def mount_m35_compat_routes(router: APIRouter) -> None:
     """Attach all M3.5a / M3.5b / M3.5c `/api/user/*` compat routes onto the `/api/user` APIRouter."""
     mount_ai_routes(router, compat=True)
@@ -1422,25 +1459,30 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/annotations")
     def compat_ann_all(limit: int = 300, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.media_exp.list_all_annotations(limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+        return ctx.media_exp.list_all_annotations(
+            limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/annotations/{item_id}")
     def compat_ann_item(item_id: int, file: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        return ctx.media_exp.list_annotations(ck, file_key=file, user_id=principal.user_id)
+        return annotation_list(ctx, principal, ck, file)
 
     @router.post("/annotations/{item_id}")
     async def compat_ann_add(item_id: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
-        body = await request.json()
-        try:
-            return ctx.media_exp.add_annotation(ck, body=str(body.get("body") or ""), t_sec=float(body.get("t") or 0), file_key=str(body.get("file_key") or ""), user_id=principal.user_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return await write_annotation(ctx, principal, ck, request)
+
+    @router.patch("/annotations/{item_id}/{aid}")
+    async def compat_ann_assign(item_id: int, aid: int, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        _, ck = resolve_ck_by_id(ctx, item_id)
+        return await write_annotation(ctx, principal, ck, request, aid)
 
     @router.delete("/annotations/{item_id}/{aid}")
     def compat_ann_del(item_id: int, aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         _, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, canonical_key=ck)
         return ctx.media_exp.delete_annotation(ck, aid, user_id=principal.user_id)
 
     # --- Stills & Covers ---

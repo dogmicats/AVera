@@ -14839,6 +14839,57 @@
       }
     },
     "/api/v1/annotations/{canonical_key}/{aid}": {
+      "patch": {
+        "tags": [
+          "m35-domains"
+        ],
+        "summary": "V1 Assign Annotation",
+        "operationId": "v1_assign_annotation_api_v1_annotations__canonical_key___aid__patch",
+        "parameters": [
+          {
+            "name": "canonical_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Canonical Key"
+            }
+          },
+          {
+            "name": "aid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Aid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response V1 Assign Annotation Api V1 Annotations  Canonical Key   Aid  Patch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "delete": {
         "tags": [
           "m35-domains"
@@ -24286,6 +24337,57 @@
       }
     },
     "/api/user/annotations/{item_id}/{aid}": {
+      "patch": {
+        "tags": [
+          "compat-legacy"
+        ],
+        "summary": "Compat Ann Assign",
+        "operationId": "compat_ann_assign_api_user_annotations__item_id___aid__patch",
+        "parameters": [
+          {
+            "name": "item_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Item Id"
+            }
+          },
+          {
+            "name": "aid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Aid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Compat Ann Assign Api User Annotations  Item Id   Aid  Patch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "delete": {
         "tags": [
           "compat-legacy"

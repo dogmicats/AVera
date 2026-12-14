@@ -21,6 +21,8 @@ from server.db.schema import (
     USER_MIGRATIONS,
     USER_SCHEMA_V6_COLUMNS,
     USER_SCHEMA_V9,
+    USER_SCHEMA_V10,
+    USER_SCHEMA_V10_COLUMNS,
 )
 from server.db.text_norm import rel_score
 
@@ -175,6 +177,9 @@ class DatabaseManager:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
                 by_table[table].add(col_name)
 
+    def _ensure_annotations_columns(self, conn: sqlite3.Connection) -> None:
+        self._ensure_table_columns(conn, USER_SCHEMA_V10_COLUMNS)
+
     def init_and_migrate(
         self,
         catalog_migrations: list[tuple[int, str, str]] | None = None,
@@ -213,6 +218,9 @@ class DatabaseManager:
                 self._ensure_table_columns(uconn, USER_SCHEMA_V6_COLUMNS)
                 if usr_ver >= 9:
                     ensure_creator_discover_schema(uconn)
+                if usr_ver >= 10:
+                    self._ensure_annotations_columns(uconn)
+                    uconn.executescript(USER_SCHEMA_V10)
         with self.catalog_db() as conn:
             conn.execute(PENDING_KEY_MIGRATIONS)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_source_library_item ON catalog_sources(library_key,item_id)")
@@ -274,6 +282,8 @@ class DatabaseManager:
             for ver, note, sql in pending:
                 if db_label == "user" and ver == 6:
                     self._ensure_table_columns(conn, USER_SCHEMA_V6_COLUMNS)
+                elif db_label == "user" and ver == 10:
+                    self._ensure_annotations_columns(conn)
                 elif db_label == "catalog" and ver == 3:
                     self._ensure_table_columns(conn, CATALOG_SCHEMA_V3_COLUMNS)
                 elif db_label == "catalog" and ver == 4:

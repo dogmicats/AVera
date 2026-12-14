@@ -18,6 +18,7 @@ import hashlib
 from itertools import groupby
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -1237,6 +1238,38 @@ class LegacyMigrationEngine:
             "read_only_guaranteed": True,
         }
 
+    def _legacy_file_sources(
+        self, amane_db: Path | None, catalog: sqlite3.Connection, keys: dict[int, str],
+    ) -> dict[tuple[str, int], int]:
+        """Rebuild the catalog import's path matches, including on a resumed run."""
+        if not amane_db:
+            return {}
+        by_path: dict[tuple[str, str], int | None] = {}
+        for ck, path, sid in catalog.execute(
+            "SELECT ci.canonical_key, cs.file_path, cs.id FROM catalog_sources cs "
+            "JOIN catalog_items ci ON ci.id = cs.item_id WHERE cs.file_path != ''"
+        ):
+            key = (ck, path)
+            by_path[key] = None if key in by_path else sid
+
+        matches: dict[tuple[str, int], int | None] = {}
+        with open_legacy_ro(amane_db) as legacy:
+            for table in ("files", "media_files"):
+                cols = {r[1] for r in legacy.execute(f"PRAGMA table_info({table})")}
+                path_col = "path" if "path" in cols else "file_path"
+                if not {"id", "metadata_id", path_col} <= cols:
+                    continue
+                for fid, mid, raw_path in legacy.execute(f"SELECT id, metadata_id, {path_col} FROM {table}"):
+                    ck, ghost = _resolve_legacy_ck(keys, mid)
+                    if ghost or not str(fid).isdecimal():
+                        continue
+                    path = canonical_source_path(self.path_mapper.to_local(str(raw_path or "")))
+                    sid = by_path.get((ck, path))
+                    file_id = (ck, int(fid))
+                    # Conflicting legacy rows must never be resolved by iteration order.
+                    matches[file_id] = sid if matches.get(file_id, sid) == sid else None
+        return {key: sid for key, sid in matches.items() if sid is not None}
+
     def migrate(
         self,
         legacy_dir: Path,
@@ -1485,6 +1518,18 @@ class LegacyMigrationEngine:
                 tbls = {r[0] for r in lconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
                 # 1. Core Watch Memory
+                legacy_file_id_to_source_id: dict[tuple[str, int], int] = {}
+                if {"annotations", "stream_choice"} & tbls:
+                    legacy_file_id_to_source_id = self._legacy_file_sources(paths["amane_db"], cconn, id_to_ck)
+
+                def map_file_key(ck: str, raw_fk: str) -> str | None:
+                    match = re.fullmatch(r"f(\d+)", raw_fk)
+                    if match:
+                        sid = legacy_file_id_to_source_id.get((ck, int(match[1])))
+                        if sid is not None:
+                            return f"f{sid}"
+                    return None
+
                 if "favorites" in tbls:
                     rows = lconn.execute("SELECT metadata_id, created_at FROM favorites").fetchall()
                     ghosts = 0
@@ -1601,25 +1646,56 @@ class LegacyMigrationEngine:
                     rec("user_comments", len(rows), mig, ghosts, len(rows) - mig)
 
                 if "annotations" in tbls:
-                    rows = lconn.execute("SELECT metadata_id, file_key, t_ms, body, created_at FROM annotations").fetchall()
-                    existing = {
-                        (r["canonical_key"], int(r["t_ms"]), r["body"])
-                        for r in uconn.execute("SELECT canonical_key, t_ms, body FROM annotations WHERE user_id = ?", (user_id,))
-                    }
+                    user_db_path = paths["user_db"]
+                    source_db_fp = hashlib.sha1(str(user_db_path.resolve()).encode("utf-8")).hexdigest()[:12]
+                    cols = {r[1] for r in lconn.execute("PRAGMA table_info(annotations)")}
+                    id_col = "id," if "id" in cols else ""
+                    fk_col = "file_key" if "file_key" in cols else "'' AS file_key"
+                    rows = lconn.execute(
+                        f"SELECT rowid AS rowid, {id_col} metadata_id, {fk_col}, t_ms, body, created_at FROM annotations"
+                    ).fetchall()
                     ghosts = 0
                     mig = 0
                     for r in rows:
                         ck, is_g = resolve_ck(r["metadata_id"])
                         ghosts += int(is_g)
-                        k = (ck, int(r["t_ms"] or 0), str(r["body"] or ""))
-                        if k in existing:
-                            continue
-                        existing.add(k)
-                        uconn.execute(
-                            "INSERT INTO annotations(user_id, canonical_key, file_key, t_ms, body, created_at) VALUES(?,?,?,?,?,?)",
-                            (user_id, ck, str(r["file_key"] or ""), k[1], k[2], str(r["created_at"] or now)),
+                        row_id = r["id"] if "id" in cols and r["id"] is not None else r["rowid"]
+                        source_uid = f"legacy:{source_db_fp}:ann:{row_id}"
+                        raw_fk = str(r["file_key"] or "").strip()[:64]
+                        resolved = map_file_key(ck, raw_fk)
+                        # Old and current file IDs live in different namespaces. Even
+                        # identical numbers are not evidence of a path match.
+                        mapped_fk = resolved or raw_fk
+                        pending = int(bool(raw_fk) and resolved is None)
+                        t_ms, body, created = int(r["t_ms"] or 0), str(r["body"] or ""), str(r["created_at"] or now)
+                        # Pre-v10 kept the original key. Claim at most one copy, never
+                        # a second one on retry or a row already assigned by the user.
+                        cur = uconn.execute(
+                            "UPDATE annotations SET source_uid=?, legacy_file_key=?, file_key=?, needs_version_match=? "
+                            "WHERE id=(SELECT id FROM annotations WHERE user_id=? AND source_uid='' "
+                            "AND canonical_key=? AND file_key=? AND t_ms=? AND body=? AND created_at=? "
+                            "ORDER BY id LIMIT 1) AND NOT EXISTS "
+                            "(SELECT 1 FROM annotations WHERE user_id=? AND source_uid=?)",
+                            (source_uid, raw_fk, mapped_fk, pending, user_id, ck, raw_fk, t_ms, body, created, user_id, source_uid),
                         )
-                        mig += 1
+                        if cur.rowcount:
+                            continue
+                        cur = uconn.execute(
+                            "INSERT OR IGNORE INTO annotations(user_id, canonical_key, file_key, t_ms, body, created_at, "
+                            "source_uid, legacy_file_key, needs_version_match) VALUES(?,?,?,?,?,?,?,?,?)",
+                            (user_id, ck, mapped_fk, t_ms, body, created, source_uid, raw_fk, pending),
+                        )
+                        if cur.rowcount > 0:
+                            mig += 1
+                        elif resolved:
+                            # A later catalog pass can establish the mapping. Never
+                            # overwrite a manual assignment on a subsequent import.
+                            uconn.execute(
+                                "UPDATE annotations SET file_key=?, needs_version_match=0 "
+                                "WHERE user_id=? AND source_uid=? AND canonical_key=? "
+                                "AND legacy_file_key=? AND needs_version_match=1",
+                                (resolved, user_id, source_uid, ck, raw_fk),
+                            )
                     rec("annotations", len(rows), mig, ghosts, len(rows) - mig)
 
                 if "collections" in tbls:
@@ -1664,9 +1740,13 @@ class LegacyMigrationEngine:
                     for r in rows:
                         ck, is_g = resolve_ck(r["metadata_id"])
                         ghosts += int(is_g)
+                        raw_fk = str(r["file_key"] or "").strip()[:64]
                         uconn.execute(
-                            "INSERT OR REPLACE INTO stream_choice(user_id, canonical_key, file_key, updated_at) VALUES(?,?,?,?)",
-                            (user_id, ck, str(r["file_key"] or ""), str(r["updated_at"] or now)),
+                            "INSERT INTO stream_choice(user_id, canonical_key, file_key, updated_at) VALUES(?,?,?,?) "
+                            "ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
+                            "file_key=excluded.file_key, updated_at=excluded.updated_at "
+                            "WHERE excluded.updated_at >= stream_choice.updated_at",
+                            (user_id, ck, map_file_key(ck, raw_fk) or raw_fk, str(r["updated_at"] or now)),
                         )
                     rec("stream_choice", len(rows), len(rows), ghosts)
 

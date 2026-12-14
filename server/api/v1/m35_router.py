@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 
 from server.api.v1.router import client_ip_of, get_ctx, require_admin, require_user
 from server.auth import AuthPrincipal
-from server.compat.m35_compat import require_user_or_cast
+from server.compat.m35_compat import annotation_list, require_user_or_cast, write_annotation
 from server.context import AppContext
 from server.domains.query_builder import BadFilterError
 from server.rbac import assert_can_cast, assert_can_edit_meta, assert_can_use_ai, assert_item_allowed, resolve_allowed_library_keys
@@ -568,28 +568,29 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/annotations")
     def v1_all_annotations(limit: int = 300, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.media_exp.list_all_annotations(limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx))
+        return ctx.media_exp.list_all_annotations(
+            limit=limit, user_id=principal.user_id, sign_fn=_sign_fn(ctx),
+            allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
+        )
 
     @router.get("/annotations/{canonical_key}")
     def v1_item_annotations(canonical_key: str, file: str = "", principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.media_exp.list_annotations(canonical_key, file_key=file, user_id=principal.user_id)
+        return annotation_list(ctx, principal, canonical_key, file)
 
     @router.post("/annotations/{canonical_key}")
     async def v1_add_annotation(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
-        try:
-            return ctx.media_exp.add_annotation(
-                canonical_key,
-                body=str(body.get("body") or ""),
-                t_sec=float(body.get("t") or 0),
-                file_key=str(body.get("file_key") or ""),
-                user_id=principal.user_id,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return await write_annotation(ctx, principal, canonical_key, request)
+
+    @router.patch("/annotations/{canonical_key}/{aid}")
+    async def v1_assign_annotation(
+        canonical_key: str, aid: int, request: Request,
+        principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        return await write_annotation(ctx, principal, canonical_key, request, aid)
 
     @router.delete("/annotations/{canonical_key}/{aid}")
     def v1_del_annotation(canonical_key: str, aid: int, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+        assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         return ctx.media_exp.delete_annotation(canonical_key, aid, user_id=principal.user_id)
 
     @router.get("/stills")

@@ -1362,6 +1362,19 @@ CREATE INDEX IF NOT EXISTS idx_creator_discover_active
     ON creator_discover_entries(dismissed, source_kind, trend_score DESC);
 """
 
+USER_SCHEMA_V10_COLUMNS = [
+    ("annotations", "needs_version_match", "INTEGER NOT NULL DEFAULT 0"),
+    ("annotations", "source_uid", "TEXT NOT NULL DEFAULT ''"),
+    ("annotations", "legacy_file_key", "TEXT NOT NULL DEFAULT ''"),
+]
+
+USER_SCHEMA_V10 = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_annotations_source_uid
+    ON annotations(user_id, source_uid) WHERE source_uid != '';
+CREATE INDEX IF NOT EXISTS idx_annotations_user_ck_file
+    ON annotations(user_id, canonical_key, file_key, t_ms);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1372,4 +1385,5 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (7, "5D Follow Radar subscriptions & 7-day AI Stage SSE remote canvas snapshots", USER_SCHEMA_V7),
     (8, "Actor links, radar providers and paced cloud directory index", USER_SCHEMA_V8),
     (9, "Persistent curated and external creator discovery catalog", USER_SCHEMA_V9),
+    (10, "Annotation provenance and per-source timeline lookup", USER_SCHEMA_V10),
 ]

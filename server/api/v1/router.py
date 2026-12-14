@@ -1596,13 +1596,6 @@ def build_v1_router() -> APIRouter:
                     (principal.user_id, canonical_key),
                 ).fetchall()
             ]
-            annos = [
-                dict(a)
-                for a in uconn.execute(
-                    "SELECT id, file_key, t_ms, body, created_at FROM annotations WHERE user_id = ? AND canonical_key = ? ORDER BY t_ms ASC",
-                    (principal.user_id, canonical_key),
-                ).fetchall()
-            ]
             palette = uconn.execute(
                 "SELECT dominant, secondary, muted_bg, glow, on_dominant FROM media_palettes WHERE canonical_key = ?",
                 (canonical_key,),
@@ -1664,7 +1657,9 @@ def build_v1_router() -> APIRouter:
             "rating": int(rating["score"]) if rating else 0,
             "history": dict(hist) if hist else None,
             "comments": my_comments + ext_comments,
-            "annotations": annos,
+            "annotations": ctx.media_exp.list_annotations(
+                canonical_key, user_id=principal.user_id, allowed_library_keys=allowed_libs,
+            )["items"],
             "palette": dict(palette) if palette else None,
             "urls": ctx.sign_media_urls(int(r["id"]), int(srcs[0]["id"]) if srcs else None),
         }

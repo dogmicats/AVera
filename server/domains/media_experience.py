@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
+from uuid import uuid4
 from typing import Any, Callable
 
 from PIL import Image, ImageFilter, ImageStat
@@ -852,49 +853,102 @@ class MediaExperienceDomainService:
             })
         return {"items": items}
 
-    def list_annotations(self, canonical_key: str, *, file_key: str = "", user_id: int = 1) -> dict[str, Any]:
-        fk = (file_key or "").strip()[:64]
+    def _annotation_sources(
+        self, cks: list[str], allowed_library_keys: set[str] | None,
+    ) -> dict[str, dict[str, dict[str, Any]]]:
+        sources: dict[str, dict[str, dict[str, Any]]] = {ck: {} for ck in cks}
+        if not cks:
+            return sources
+        placeholders = ",".join("?" for _ in cks)
+        with self.db.catalog_db() as catalog:
+            visible_counts: dict[str, int] = {}
+            for row in catalog.execute(
+                "SELECT ci.canonical_key, cs.id, cs.file_path, cs.library_key, cs.version_tags_json FROM catalog_sources cs "
+                "JOIN catalog_items ci ON ci.id = cs.item_id "
+                f"WHERE ci.canonical_key IN ({placeholders}) ORDER BY cs.is_online DESC, cs.id ASC", cks,
+            ):
+                versions = sources[row["canonical_key"]]
+                sid = int(row["id"])
+                if allowed_library_keys is not None and row["library_key"] not in allowed_library_keys:
+                    # Distinguish an inaccessible version from a missing legacy one.
+                    versions[f"f{sid}"] = {"hidden": True}
+                    continue
+                ck = row["canonical_key"]
+                visible_counts[ck] = visible_counts.get(ck, 0) + 1
+                try:
+                    tags = json.loads(row["version_tags_json"] or "[]")
+                except ValueError:
+                    tags = []
+                tags = [str(tag) for tag in tags if tag] if isinstance(tags, list) else []
+                label = f"版本 {visible_counts[ck]}" + (f" · {'/'.join(tags[:2])}" if tags else "")
+                versions[f"f{sid}"] = {
+                    "source_id": sid, "label": label, "file_name": source_filename(row["file_path"]),
+                }
+        return sources
+
+    def _item_sources_map(self, canonical_key: str, allowed_library_keys: set[str] | None) -> dict[str, dict[str, Any]]:
+        return self._annotation_sources([canonical_key], allowed_library_keys)[canonical_key]
+
+    @staticmethod
+    def _classify_annotation_version(fk: str, pending: bool, sources_map: dict) -> tuple[str, str]:
+        if not pending and fk in sources_map:
+            return "matched", sources_map[fk]["label"]
+        if not fk:
+            return "unassigned", "历史未分版本"
+        return "unmatched", f"历史版本 ({fk}) · 未匹配当前片源"
+
+    def _annotation_item(self, row: Any, sources_map: dict) -> dict[str, Any]:
+        item = dict(row)
+        status, label = self._classify_annotation_version(item["file_key"], bool(item.pop("needs_version_match", 0)), sources_map)
+        item.update(file_label=label, version_status=status, time_sec=round(item["t_ms"] / 1000.0, 3), text=item["body"])
+        return item
+
+    def list_annotations(
+        self, canonical_key: str, *, file_key: str = "", user_id: int = 1,
+        allowed_library_keys: set[str] | None = None,
+    ) -> dict[str, Any]:
+        sources = self._item_sources_map(canonical_key, allowed_library_keys)
+        fk = self._annotation_file_key(file_key, sources)
         with self.db.user_db() as uconn:
-            if fk:
-                rows = uconn.execute(
-                    "SELECT id, file_key, t_ms, body, created_at FROM annotations "
-                    "WHERE user_id = ? AND canonical_key = ? AND file_key = ? ORDER BY t_ms ASC, id ASC",
-                    (user_id, canonical_key, fk),
-                ).fetchall()
-            else:
-                rows = uconn.execute(
-                    "SELECT id, file_key, t_ms, body, created_at FROM annotations "
-                    "WHERE user_id = ? AND canonical_key = ? ORDER BY t_ms ASC, id ASC",
-                    (user_id, canonical_key),
-                ).fetchall()
-            fcounts = uconn.execute(
-                "SELECT file_key, COUNT(*) AS n FROM annotations WHERE user_id = ? AND canonical_key = ? GROUP BY file_key",
+            rows = uconn.execute(
+                "SELECT id, canonical_key, file_key, legacy_file_key, needs_version_match, t_ms, body, created_at FROM annotations "
+                "WHERE user_id = ? AND canonical_key = ? ORDER BY t_ms ASC, id ASC",
                 (user_id, canonical_key),
             ).fetchall()
-        items = []
-        for r in rows:
-            d = {"id": int(r["id"]), "t_ms": int(r["t_ms"]), "body": str(r["body"]), "created_at": str(r["created_at"])}
-            if not fk:
-                d["file_key"] = str(r["file_key"])
-            items.append(d)
-        files = [{"file_key": str(fc["file_key"]), "name": str(fc["file_key"] or "默认片源"), "count": int(fc["n"])} for fc in fcounts]
-        return {"items": items, "files": files}
+        items, unassigned = [], []
+        files = {}
+        for row in rows:
+            if sources.get(row["file_key"], {}).get("hidden"):
+                continue
+            item = self._annotation_item(row, sources)
+            key, status = item["file_key"], item["version_status"]
+            if status != "matched":
+                unassigned.append(item)
+            if not fk or (status == "matched" and key == fk):
+                items.append(item)
+            group = files.setdefault((key, status), {
+                "file_key": key, "name": item["file_label"], "version_status": status, "count": 0,
+            })
+            group["count"] += 1
+        return {"items": items, "unassigned_items": unassigned, "files": list(files.values()), "requested_file_key": fk}
 
     def list_all_annotations(
         self,
         *,
         limit: int = 300,
         user_id: int = 1,
+        allowed_library_keys: set[str] | None = None,
         sign_fn: Callable[[int], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         lim = max(1, min(1000, int(limit or 300)))
         with self.db.user_db() as uconn:
             rows = uconn.execute(
-                "SELECT id, canonical_key, file_key, t_ms, body, created_at FROM annotations "
+                "SELECT id, canonical_key, file_key, legacy_file_key, needs_version_match, t_ms, body, created_at FROM annotations "
                 "WHERE user_id = ? ORDER BY id DESC LIMIT ?",
                 (user_id, lim),
             ).fetchall()
         cks = list({str(r["canonical_key"]) for r in rows})
+        sources = self._annotation_sources(cks, allowed_library_keys)
         meta: dict[str, dict[str, Any]] = {}
         if cks:
             with self.db.catalog_db() as cconn:
@@ -909,44 +963,99 @@ class MediaExperienceDomainService:
         items = []
         for r in rows:
             ck = str(r["canonical_key"])
+            if allowed_library_keys is not None and (
+                not any(not src.get("hidden") for src in sources[ck].values())
+                or sources[ck].get(r["file_key"], {}).get("hidden")
+            ):
+                continue
             m = meta.get(ck) or {}
             iid = int(m.get("id") or 0)
+            item = self._annotation_item(r, sources[ck])
+            source = sources[ck].get(r["file_key"]) if item["version_status"] == "matched" else None
             items.append({
-                "id": int(r["id"]),
+                **item,
                 "metadata_id": iid,
-                "canonical_key": ck,
-                "file_key": str(r["file_key"]),
-                "file_name": str(r["file_key"] or ""),
-                "t_ms": int(r["t_ms"]),
-                "body": str(r["body"]),
-                "created_at": str(r["created_at"]),
+                "file_name": source["file_name"] if source else r["file_key"],
                 "number": str(m.get("number") or ck),
                 "title": str(m.get("title") or ""),
                 "poster": sign_fn(iid).get("thumb_md", "") if (sign_fn and iid and m.get("poster_path")) else "",
             })
         return {"items": items}
 
+    @staticmethod
+    def _annotation_file_key(file_key: str, sources: dict, *, assigning: bool = False) -> str:
+        if isinstance(file_key, bool) or not isinstance(file_key, (str, int)):
+            raise ValueError("片源版本格式无效")
+        fk = str(file_key).strip()
+        if fk.startswith("legacy:"):
+            raise ValueError("历史隔离版本标识不允许新增弹幕")
+        if fk.isdigit() and f"f{fk}" in sources:
+            fk = f"f{fk}"
+        if (assigning or fk) and (fk not in sources or sources[fk].get("hidden")):
+            raise ValueError("片源版本不属于当前影片或已失效，请重新选择版本")
+        return fk
+
     def add_annotation(
         self,
         canonical_key: str,
         *,
-        body: str,
-        t_sec: float = 0.0,
+        body: str | None = None,
+        text: str | None = None,
+        t_ms: int | None = None,
+        t: float | None = None,
+        time_sec: float | None = None,
+        t_sec: float | None = None,
         file_key: str = "",
         user_id: int = 1,
+        allowed_library_keys: set[str] | None = None,
     ) -> dict[str, Any]:
-        text = (body or "").strip()
-        if not text or len(text) > 200:
+        if any(value is not None and not isinstance(value, str) for value in (body, text)):
             raise ValueError("时间轴批注需为 1–200 字")
-        fk = (file_key or "").strip()[:64]
-        t_ms = max(0, min(86400000, int(round(float(t_sec or 0.0) * 1000))))
+        if body is not None and text is not None and body.strip() != text.strip():
+            raise ValueError("弹幕正文参数冲突")
+        clean_text = (body or text or "").strip()
+        if not clean_text or len(clean_text) > 200:
+            raise ValueError("时间轴批注需为 1–200 字")
+        if any(isinstance(value, bool) for value in (t_ms, t, time_sec, t_sec)):
+            raise ValueError("弹幕时间格式无效")
+        try:
+            times = [round(float(value) * scale) for value, scale in (
+                (t_ms, 1), (t, 1000), (time_sec, 1000), (t_sec, 1000),
+            ) if value is not None]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("弹幕时间格式无效") from exc
+        if times and max(times) - min(times) > 1:
+            raise ValueError("弹幕时间参数冲突")
+        final_t_ms = max(0, min(86400000, times[0] if times else 0))
+        sources = self._item_sources_map(canonical_key, allowed_library_keys)
+        fk = self._annotation_file_key(file_key, sources)
+        now = utc_now_iso()
         with self.db.user_db() as uconn:
             cur = uconn.execute(
-                "INSERT INTO annotations(user_id, canonical_key, file_key, t_ms, body, created_at) VALUES(?,?,?,?,?,?)",
-                (user_id, canonical_key, fk, t_ms, text, utc_now_iso()),
+                "INSERT INTO annotations(user_id, canonical_key, file_key, t_ms, body, created_at, source_uid) VALUES(?,?,?,?,?,?,?)",
+                (user_id, canonical_key, fk, final_t_ms, clean_text, now, f"local:{uuid4().hex}"),
             )
             aid = int(cur.lastrowid)
-        return {"ok": True, "id": aid, "file_key": fk, "t_ms": t_ms, "body": text}
+        return self._annotation_item({
+            "ok": True, "id": aid, "canonical_key": canonical_key, "file_key": fk, "legacy_file_key": "",
+            "t_ms": final_t_ms, "body": clean_text, "created_at": now,
+        }, sources)
+
+    def assign_annotation_version(
+        self, canonical_key: str, annotation_id: int, *, file_key: str, user_id: int = 1,
+        allowed_library_keys: set[str] | None = None,
+    ) -> dict[str, Any]:
+        sources = self._item_sources_map(canonical_key, allowed_library_keys)
+        fk = self._annotation_file_key(file_key, sources, assigning=True)
+        with self.db.user_db() as uconn:
+            row = uconn.execute(
+                "UPDATE annotations SET file_key=?, needs_version_match=0 WHERE id=? AND user_id=? AND canonical_key=? "
+                "RETURNING id, canonical_key, file_key, legacy_file_key, needs_version_match, t_ms, body, created_at",
+                (fk, annotation_id, user_id, canonical_key),
+            ).fetchone()
+            if row is None:
+                raise ValueError("弹幕不存在或不属于当前影片")
+        return {"ok": True, **self._annotation_item(row, sources)}
 
     def delete_annotation(self, canonical_key: str, annotation_id: int, *, user_id: int = 1) -> dict[str, Any]:
         with self.db.user_db() as uconn:

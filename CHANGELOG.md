@@ -3,7 +3,15 @@
 All notable engineering changes to AVera are recorded here with exact completion timestamps.
 User-facing release notes are maintained separately in `CHANGELOG.user.md`.
 
-## [0.3.5-m3.5.1] - 2026-12-14 14:35
+## [0.3.5-m3.5.1] - 2026-12-14 15:30
+
+> 影响前序版本：弹幕迁移与恢复保留不同版本及独立记录。带版本的查询、新增和手动归属按目标影片与可见片源校验，冲突或无效版本返回 400。无版本的历史记录单列保留，全片查询仍返回合集。未改播放内核。
+
+**2026-12-14 15:30 · 双版本弹幕后端（用户确认基础能力放行，豁免剩余验收）**
+- user.db v10 保存来源身份、旧版本标识和待确认状态。用同片与路径唯一匹配，兼容旧字段及 Web 毫秒时间，统一详情、汇总、版本读写与归属。备份恢复按记录身份合并。旧库路径及行标识需保持稳定。
+- 已跑的专项隔离样本中断重试后 5 → 5，反复增量及备份恢复无膨胀。真实播放、多端、真库和独立复核未验。相关回归的字幕来源数、视觉索引回填两处失败均在原始 94d047d 复现，未改原断言。
+
+**2026-12-14 14:35 · 原批次记录**
 
 > 影响前序版本：① **彻底取消热门网黄 60 条硬上限与大模型凭空编造拓展**：基于真机实测确认纯大模型冷推荐易编造虚假人物，现废除 `creator_discover_extra` 60 条上限与冷编造流程，升级为独立无上限 `user.db:creator_discover_entries` 表（支持完整分页、趋势热度、来源溯源与永久隐藏墓碑），旧 `/api/v1/creators/discover/ai-expand` 优雅降级返回提示不再编造名单（大模型仅在接入真实外部榜单/帖子时可选做结构化简介与风格提炼）；② **防本地片库与站外热榜混淆的物理与视觉双重隔离**：从「片库 → 国产自拍/网黄」撤除嵌入式站外发现页签（恢复 100% 纯本地拥有片库，仅保留右上角外跳入口「去发现页逛站外热榜 ↗」），将「热门网黄榜」独立落位至「发现」页且默认只显示「站外热榜 · 未收录」，并以紫/琥珀色「站外热榜」与绿色「库内已收 N 部」严格区分；③ **新增自动真人预览图与外部实时热榜插件生态**：新增 `CreatorVisualsService`（后台 2 线程自动拉取并经 YuNet 人脸核验、dHash 去重与本地 WebP 缓存 + 容量清理，通过 `/api/v1/creators/discover/asset/{filename}` 零裂图直出）；`PluginManager` 新增 `register_creator_trend_provider` / `ingest_creator_trends` 宿主能力，Caretaker 新增 `creator_trends_refresh` 每 12 小时自动同步，并附开源示例插件 `plugins-examples/creator_trends_feed/`。
 
