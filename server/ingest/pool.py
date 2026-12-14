@@ -15,8 +15,41 @@ from typing import Any
 
 from server.db.canonical import normalize_number
 from server.db.connection import DatabaseManager, utc_now_iso
-from server.ingest.inventory import Edition, inventory_scope, source_condition
+from server.ingest.inventory import Edition, inventory_scope, library_aliases, remote_key, source_condition
 from server.scraper.quality import quality_score_of
+
+_RADAR_CHANNELS = ("actor_radar", "western_radar")
+
+
+def apply_radar_choice(conn, user_id: int, ck: str, state: str, now: str) -> None:
+    """Run inside the radar transaction. A choice never dispatches to a downloader."""
+    if state == "ignored":
+        conn.execute(
+            "INSERT OR IGNORE INTO tombstone_ledger(user_id, canonical_key, reason, source, created_at) "
+            "VALUES(?,?,'user_ignored','radar',?)", (user_id, ck, now),
+        )
+        # Ignore is a work-level tombstone, shared with the existing '已忽略' list.
+        conn.execute(
+            "UPDATE subscription_pool_items SET decision='tombstoned', updated_at=? WHERE user_id=? "
+            "AND canonical_key=? AND decision IN ('new','pending','wanted','upgrade_available','deferred')",
+            (now, user_id, ck),
+        )
+    elif state in ("new", "wanted"):
+        # A manual wish (including a specifically requested edition) has its own intent.
+        conn.execute(
+            "UPDATE subscription_pool_items SET decision=?, updated_at=? WHERE user_id=? AND canonical_key=? "
+            "AND channel IN (?,?) AND (decision='wanted' OR "
+            "(?='wanted' AND decision IN ('new','pending','upgrade_available')))",
+            (state, now, user_id, ck, *_RADAR_CHANNELS, state),
+        )
+
+
+def radar_paused(conn, user_id: int) -> set[str]:
+    return {r[0] for r in conn.execute(
+        "SELECT canonical_key FROM subscription_pool_items WHERE user_id=? AND channel IN (?,?) AND decision='deferred'",
+        (user_id, *_RADAR_CHANNELS),
+    )}
+
 
 _MULTI_NUM_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"(?<![A-Za-z0-9])FC2[-_\s]*(?:PPV[-_\s]*)?\d{5,8}(?!\d)", re.I),
@@ -285,23 +318,35 @@ class SubscriptionPoolService:
         if not keys:
             return snap
         visible, scope = source_condition(inventory_scope(self.db, user_id))
+        # Resolve aliases once per catalog item, never by title alone. Normal
+        # number-only lists retain the indexed lookup without scanning the library.
+        aliases: dict[str, set[str]] = {}
         with self.db.catalog_db() as conn:
+            if any(remote_key(key) for key in keys):
+                for row in conn.execute(
+                    "SELECT canonical_key,external_ids_json,episode_no,studio,release_date,title,content_type "
+                    "FROM catalog_items WHERE external_ids_json!='{}' OR content_type IN ('western','western_av','western_scene')"
+                ):
+                    matches = keys & library_aliases(row)
+                    if matches:
+                        aliases[row["canonical_key"]] = matches
             for row in conn.execute(
                 "SELECT ci.canonical_key, cs.version_tags_json, cs.file_size, cs.has_external_sub, cs.is_online "
                 "FROM catalog_items ci JOIN catalog_sources cs ON cs.item_id=ci.id "
                 f"WHERE ci.canonical_key IN (SELECT value FROM json_each(?)) AND {visible}",
-                (json.dumps(sorted(keys)), *scope),
+                (json.dumps(sorted(keys.union(aliases))), *scope),
             ):
-                ck = row["canonical_key"]
+                key = row["canonical_key"]
                 tags = json.loads(row["version_tags_json"] or "[]")
                 sub = bool(row["has_external_sub"])
                 score, label = quality_score_of(tags, int(row["file_size"] or 0), sub)
-                entry = snap.setdefault(ck, {"score": -1, "editions": [], "is_online": False})
-                online = bool(row["is_online"])
-                entry["editions"].append((Edition.from_tags(tags, sub), online))
-                entry["is_online"] |= online
-                if score > entry["score"]:
-                    entry.update(score=score, label=label)
+                for ck in ({key} | aliases.get(key, set())) & keys:
+                    entry = snap.setdefault(ck, {"score": -1, "editions": [], "is_online": False})
+                    online = bool(row["is_online"])
+                    entry["editions"].append((Edition.from_tags(tags, sub), online))
+                    entry["is_online"] |= online
+                    if score > entry["score"]:
+                        entry.update(score=score, label=label)
         return snap
 
     @staticmethod
@@ -377,7 +422,7 @@ class SubscriptionPoolService:
         def entry_numbers(entry: dict[str, Any]) -> list[str]:
             raw_num = str(entry.get("number") or entry.get("canonical_key") or "").strip()
             if raw_num:
-                key = normalize_number(raw_num)
+                key = remote_key(raw_num) or normalize_number(raw_num)
                 return [key] if key else []
             return extract_all_numbers(f"{entry.get('title') or ''} {entry.get('body') or ''}")
 
@@ -398,6 +443,7 @@ class SubscriptionPoolService:
             tombstones = {r[0] for r in uconn.execute(
                 "SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (user_id,)
             )}
+            paused = radar_paused(uconn, user_id) if channel in _RADAR_CHANNELS else set()
             sniffed_cks = {r[0] for r in uconn.execute(
                 "SELECT DISTINCT canonical_key FROM sniff_resources"
             )} if require_links else set()
@@ -436,8 +482,12 @@ class SubscriptionPoolService:
                         results.append({"canonical_key": ck, "status": "owned_sufficient"})
                         continue
 
+                    if ck in paused:
+                        skipped_filtered += 1
+                        results.append({"canonical_key": ck, "status": "deferred"})
+                        continue
                     previous = uconn.execute(
-                        "SELECT decision, meta_json FROM subscription_pool_items "
+                        "SELECT decision, meta_json, ingest_note FROM subscription_pool_items "
                         "WHERE user_id=? AND canonical_key=? AND channel=?", (user_id, ck, channel),
                     ).fetchone()
                     # A periodic refresh is not another user decision. Keep the chosen
@@ -484,6 +534,25 @@ class SubscriptionPoolService:
                             })
 
                     payload = {**meta_extra, "title": title or ck, "compare": cmp_info}
+                    if previous:
+                        old = json.loads(previous["meta_json"] or "{}")
+                        # Do not manufacture one edition from two releases, nor
+                        # erase a hand-kept cue on repeated discovery.
+                        if not inc_tags and not inc_size:
+                            payload.update(version_tags=old.get("version_tags", []), file_size=old.get("file_size", 0))
+                        if not title:
+                            payload["title"] = old.get("title") or ck
+                        payload["poster_url"] = payload["poster_url"] or old.get("poster_url", "")
+                        if not entry_links:
+                            payload["links"] = old.get("links", [])
+                        if channel in ("western_radar", "actor_radar"):
+                            note_txt = previous["ingest_note"] or note_txt
+                        payload = {**old, **payload}
+                        if previous["decision"] == pool_state and old == payload and (
+                            not note_txt or note_txt == previous["ingest_note"]
+                        ):
+                            results.append({"canonical_key": ck, "status": pool_state})
+                            continue
                     uconn.execute(
                         "INSERT INTO subscription_pool_items("
                         "user_id, canonical_key, channel, decision, ingest_note, meta_json, created_at, updated_at"
@@ -613,6 +682,11 @@ class SubscriptionPoolService:
                 raise FileNotFoundError(f"订阅池条目 #{item_id} 不存在")
             ck = row["canonical_key"]
             if decision == "want":
+                if row["channel"] in _RADAR_CHANNELS:
+                    uconn.execute(
+                        "UPDATE radar_items SET state='wanted',updated_at=? WHERE user_id=? AND canonical_key=? "
+                        "AND state NOT IN ('ignored','folded_compilation')", (now, user_id, ck),
+                    )
                 uconn.execute(
                     "UPDATE subscription_pool_items SET decision='wanted', updated_at=? WHERE id=?",
                     (now, item_id),
@@ -623,10 +697,7 @@ class SubscriptionPoolService:
                     (now, item_id),
                 )
             else:
-                uconn.execute(
-                    "UPDATE subscription_pool_items SET decision='tombstoned', updated_at=? WHERE id=?",
-                    (now, item_id),
-                )
+                apply_radar_choice(uconn, user_id, ck, "ignored", now)
                 uconn.execute(
                     "INSERT INTO tombstone_ledger(user_id, canonical_key, reason, source, created_at) VALUES(?,?,?,?,?) "
                     "ON CONFLICT(user_id, canonical_key) DO UPDATE SET reason=excluded.reason, created_at=excluded.created_at",
@@ -745,9 +816,13 @@ class SubscriptionPoolService:
         return [dict(r) for r in rows]
 
     def restore_tombstone(self, canonical_key: str, *, user_id: int = 1) -> dict[str, Any]:
-        ck = normalize_number(canonical_key) or canonical_key
+        ck = remote_key(canonical_key) or normalize_number(canonical_key) or canonical_key
         with self.db.user_db() as uconn:
-            uconn.execute("DELETE FROM tombstone_ledger WHERE canonical_key = ? AND user_id=?", (ck, user_id))
+            if uconn.execute("DELETE FROM tombstone_ledger WHERE canonical_key = ? AND user_id=?", (ck, user_id)).rowcount:
+                uconn.execute(
+                    "UPDATE radar_items SET state='new',updated_at=? WHERE user_id=? AND canonical_key=? "
+                    "AND state IN ('ignored','wanted')", (utc_now_iso(), user_id, ck),
+                )
             uconn.execute(
                 "UPDATE subscription_pool_items SET decision='new', updated_at=? WHERE canonical_key=? AND user_id=? AND decision='tombstoned'",
                 (utc_now_iso(), ck, user_id),

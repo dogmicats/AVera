@@ -95,6 +95,61 @@ const JVEDIO_LABELS: Record<string, string> = {
   skipped: '已存在跳过',
 };
 
+const hasPathLikeText = (text: string): boolean =>
+  /(?:[a-zA-Z]:[\\/]|\\\\|(?:^|[\s:'"(])\/[a-zA-Z0-9._-]+(?:\/[^\s'")]*)?)/.test(text);
+
+const sanitizeUserError = (err: unknown, fallback: string): string => {
+  if (!(err instanceof Error)) return fallback;
+  const msg = err.message.trim();
+  if (!/[\u4e00-\u9fff]/.test(msg) || msg.length > 120 || hasPathLikeText(msg) || /https?:|api[_-]?key|token/i.test(msg)) return fallback;
+  return msg;
+};
+
+type ManualScanFeedback = {
+  tone: 'accent' | 'info' | 'danger';
+  message: string;
+};
+
+const evaluateManualScanResult = (
+  res: Record<string, unknown> | null | undefined,
+  opts: { createdPrefix: string; actionWord: '扫描' | '同步' },
+): ManualScanFeedback => {
+  const data = res && typeof res === 'object' ? res : {};
+  const ok = data.ok;
+  const isOffline = data.root_online === false || data.mount_status === 'unavailable';
+
+  if (isOffline) {
+    return {
+      tone: 'danger',
+      message: `${opts.createdPrefix}，但当前片源未在线，本次${opts.actionWord}未查完，请确认恢复在线后前往「管理片源」手动重扫`,
+    };
+  }
+
+  const isHardError = ok === false || Boolean(data.error);
+  if (isHardError) {
+    return {
+      tone: 'danger',
+      message: `${opts.createdPrefix}，但本次${opts.actionWord}未完成，请前往「管理片源」查看状态并手动重试`,
+    };
+  }
+
+  const isIncomplete =
+    ok !== true || data.partial === true || data.mount_status === 'partial' ||
+    data.truncated === true || data.incomplete === true ||
+    (Array.isArray(data.errors) && data.errors.length > 0);
+  if (isIncomplete) {
+    return {
+      tone: 'info',
+      message: `${opts.createdPrefix}，但本次${opts.actionWord}尚未查完，请稍后前往「管理片源」查看状态并手动续扫`,
+    };
+  }
+
+  return {
+    tone: 'accent',
+    message: `${opts.createdPrefix}并完成首次${opts.actionWord}，可在片库查看`,
+  };
+};
+
 type MigrationPersona =
   | 'amane_harmony'
   | 'amane_upstream'
@@ -142,6 +197,7 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
 
   // --- 本地目录 / NFO (MDCx / JavSP / Kodi) ---
   const [nfoProvider, setNfoProvider] = useState<'local' | 'strm'>('local');
+  const [nfoStrmOnLocalSsd, setNfoStrmOnLocalSsd] = useState(false);
   const [nfoName, setNfoName] = useState('');
   const [nfoPath, setNfoPath] = useState('');
   const [nfoBusy, setNfoBusy] = useState(false);
@@ -273,11 +329,19 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
           jav_only: embyJavOnly,
         },
       });
-      await scanV1Library(libKey);
-      pushToast('已创建只读接入并开始同步，稍后可在片库查看', 'accent');
       void qc.invalidateQueries({ queryKey: ['v1-libs'] });
+      try {
+        const scanRes = await scanV1Library(libKey);
+        const feedback = evaluateManualScanResult(scanRes, {
+          createdPrefix: '已创建只读接入',
+          actionWord: '同步',
+        });
+        pushToast(feedback.message, feedback.tone);
+      } catch {
+        pushToast('已创建只读接入，但本次同步未能完成，请前往「管理片源」手动重试', 'danger');
+      }
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : 'Emby 导入失败', 'danger');
+      pushToast(sanitizeUserError(e, 'Emby 导入失败'), 'danger');
     } finally {
       setEmbyBusy(false);
     }
@@ -292,21 +356,52 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
     try {
       const cleanName = nfoName.trim() || nfoPath.trim().replace(/\\/g, '/').split('/').filter(Boolean).pop() || '本地片库';
       const libKey = `nfo_${Date.now().toString(36)}`;
-      await createV1Library({
+      const isStrmLocalSsd = nfoProvider === 'strm' && nfoStrmOnLocalSsd;
+      const isCloudMount = nfoProvider === 'strm' && !isStrmLocalSsd;
+      const isLocalAutoScan = nfoProvider === 'local' || isStrmLocalSsd;
+      const basePayload = {
         library_key: libKey,
         name: cleanName,
         provider: nfoProvider,
         root_path: nfoPath.trim(),
         read_only: true,
-        is_cloud_mount: nfoProvider === 'strm',
-      });
-      await scanV1Library(libKey);
-      pushToast(`已只读挂载「${cleanName}」并开始秒读 .nfo 与封面`, 'accent');
+        is_cloud_mount: isCloudMount,
+        ...(isStrmLocalSsd ? { config: { local_placeholders: true } } : {}),
+      };
+      const created = await createV1Library(
+        isLocalAutoScan ? { ...basePayload, initial_scan: true } : basePayload,
+      );
       setNfoName('');
       setNfoPath('');
+      setNfoStrmOnLocalSsd(false);
       void qc.invalidateQueries({ queryKey: ['v1-libs'] });
+
+      if (isLocalAutoScan) {
+        if (created?.initial_scan_started === true) {
+          pushToast(
+            isStrmLocalSsd
+              ? `已只读挂载本地 .strm 目录「${cleanName}」，后台已开始渐进扫描，翻看片库不会连接远端正片`
+              : `已只读挂载「${cleanName}」，后台已开始读取 .nfo 与封面，现在即可去片库查看`,
+            'accent',
+          );
+        } else {
+          pushToast(`已只读挂载「${cleanName}」，本次未自动启动扫描，可前往「管理片源」手动扫描`, 'info');
+        }
+        return;
+      }
+
+      try {
+        const scanRes = await scanV1Library(libKey);
+        const feedback = evaluateManualScanResult(scanRes, {
+          createdPrefix: `已只读挂载「${cleanName}」`,
+          actionWord: '扫描',
+        });
+        pushToast(feedback.message, feedback.tone);
+      } catch {
+        pushToast(`已只读挂载「${cleanName}」，但本次扫描未能完成，请前往「管理片源」手动重新扫描`, 'danger');
+      }
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : '接入目录失败', 'danger');
+      pushToast(sanitizeUserError(e, '接入目录失败'), 'danger');
     } finally {
       setNfoBusy(false);
     }
@@ -788,11 +883,15 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
           <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
             <select
               value={nfoProvider}
-              onChange={(e) => setNfoProvider(e.target.value as 'local' | 'strm')}
+              onChange={(e) => {
+                const next = e.target.value as 'local' | 'strm';
+                setNfoProvider(next);
+                if (next !== 'strm') setNfoStrmOnLocalSsd(false);
+              }}
               className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
             >
               <option value="local" className="bg-[#16131c]">本地硬盘 / NAS 目录</option>
-              <option value="strm" className="bg-[#16131c]">网盘虚拟库（.strm 零风控）</option>
+              <option value="strm" className="bg-[#16131c]">网盘虚拟库（.strm）</option>
             </select>
             <input
               value={nfoName}
@@ -807,6 +906,24 @@ export const MigrationWizardPanel: React.FC<{ onGoLibrary?: () => void }> = ({ o
               className="px-3 py-2 rounded-xl bg-white/[0.06] border border-[var(--stroke)] text-white"
             />
           </div>
+          {nfoProvider === 'strm' ? (
+            <div className="p-3 rounded-xl bg-white/[0.04] border border-[var(--stroke)] space-y-1.5 text-[11px] text-[var(--text-dim)] leading-relaxed">
+              <label className="inline-flex items-center gap-2 text-white cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={nfoStrmOnLocalSsd}
+                  onChange={(e) => setNfoStrmOnLocalSsd(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+                <span>这些 .strm 文件放在本地硬盘上</span>
+              </label>
+              <div>
+                {nfoStrmOnLocalSsd
+                  ? '及时发现本地目录里的变化。翻看片库时不会连接远端正片。'
+                  : '目录也在网盘上时请保持未勾选，AVera 会减少对它的读取。'}
+              </div>
+            </div>
+          ) : null}
           <div className="flex flex-wrap items-center gap-2">
             <PrimaryCta size="sm" disabled={nfoBusy || !nfoPath.trim()} onClick={() => void handleNfoConnect()}>
               <FolderOpen className="w-3.5 h-3.5" /> 只读接入并秒读 NFO

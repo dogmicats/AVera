@@ -43,12 +43,7 @@ class BangumiClient:
         self.last_network_error = False
         self.timeout = max(3.0, min(25.0, float(timeout)))
 
-    def search_anime(self, keyword: str, *, limit: int = 5) -> list[dict[str, Any]]:
-        self.last_network_error = False
-        q = (keyword or "").strip()
-        if not q:
-            return []
-        url = f"{self.base_url}/search/subjects"
+    def _options(self, url: str) -> dict[str, Any]:
         headers = {
             "User-Agent": "AVera/1.0 (https://github.com/dogmicats/AVera)",
             "Accept": "application/json",
@@ -64,6 +59,46 @@ class BangumiClient:
             _ch, px = self.proxy_router.resolve(url, channel="scraper_proxy")
             if px:
                 kw["proxy"] = px
+        return kw
+
+    def episodes(self, subject_id: str) -> tuple[list[dict[str, Any]], str]:
+        """Only normal episodes. Retain earlier pages on interrupted responses."""
+        self.last_network_error = False
+        url = f"{self.base_url}/episodes"
+        rows: dict[int, dict[str, Any]] = {}
+        if not subject_id.isdecimal():
+            return [], "未能确认动画条目，请核对名称。"
+        try:
+            with httpx.Client(**self._options(url)) as client:
+                for _ in range(30):
+                    res = client.get(url, params={"subject_id": int(subject_id), "type": 0,
+                                                  "offset": len(rows), "limit": 100})
+                    res.raise_for_status()
+                    payload = res.json()
+                    page, total = payload["data"], int(payload["total"])
+                    if not isinstance(page, list) or total < 0:
+                        break
+                    before = len(rows)
+                    for item in page:
+                        if (not isinstance(item, dict) or not item.get("id") or
+                            str(item.get("subject_id", subject_id)) != subject_id or int(item.get("type", 0)) != 0):
+                            return list(rows.values()), "分集信息不完整，请稍后再核对。"
+                        rows[int(item["id"])] = item
+                    if len(rows) == total:
+                        return list(rows.values()), ""
+                    if len(rows) == before:
+                        break
+        except (httpx.HTTPError, OSError, KeyError, TypeError, ValueError):
+            self.last_network_error = True
+        return list(rows.values()), "分集目录尚未查完，已保留查到的集数，请稍后再试。"
+
+    def search_anime(self, keyword: str, *, limit: int = 5) -> list[dict[str, Any]]:
+        self.last_network_error = False
+        q = (keyword or "").strip()
+        if not q:
+            return []
+        url = f"{self.base_url}/search/subjects"
+        kw = self._options(url)
         payload = {
             "keyword": q,
             "sort": "match",
@@ -73,6 +108,7 @@ class BangumiClient:
             with httpx.Client(**kw) as hc:
                 resp = hc.post(url, params={"limit": max(1, min(15, int(limit)))}, json=payload)
             if resp.status_code != 200:
+                self.last_network_error = True
                 return []
             body = resp.json()
             rows = body.get("data") if isinstance(body, dict) and isinstance(body.get("data"), list) else []

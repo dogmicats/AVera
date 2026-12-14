@@ -343,9 +343,13 @@ class ResourceSnifferService:
         if not queries:
             raise ValueError("请输入创作者名称或账号")
         tried: list[str] = []
+        failed: set[str] = set()
         found: dict[str, dict[str, Any]] = {}
 
         def collect(source: str, result: Any) -> None:
+            if result is None or (isinstance(result, dict) and result.get("ok") is False):
+                failed.add(source)
+                return
             if isinstance(result, dict):
                 result = result.get("items", result.get("links", [result]))
             for entry in result if isinstance(result, list) else [result]:
@@ -372,6 +376,7 @@ class ResourceSnifferService:
                     result = plugin_manager.invoke_action(pid, hook, payload).get("result") if action else fn(payload)
                     collect(f"plugin:{pid}", result)
                 except Exception:
+                    failed.add(f"plugin:{pid}")
                     continue
             if callable(getattr(plugin_manager, "emit_event", None)):
                 try:
@@ -380,7 +385,7 @@ class ResourceSnifferService:
                         tried.append(source)
                         collect(source, event.get("result"))
                 except Exception:
-                    pass
+                    failed.add("plugin")
 
         # Operators opt into third-party searches with a list of public names or
         # {url, type, enabled} entries. Never send library names to unconfigured hosts.
@@ -409,7 +414,7 @@ class ResourceSnifferService:
             for q in queries if "{query}" in template else queries[:1]:
                 tasks.append((source, template.replace("{query}", quote_plus(q))))
 
-        def fetch(task: tuple[str, str]) -> tuple[str, list[dict[str, Any]]]:
+        def fetch(task: tuple[str, str]) -> tuple[str, list[dict[str, Any]] | None]:
             source, url = task
             try:
                 with httpx.Client(**self._make_client_kw(url, 6.0)) as client, client.stream("GET", url) as resp:
@@ -417,11 +422,21 @@ class ResourceSnifferService:
                     data = bytearray()
                     for chunk in resp.iter_bytes():
                         if len(data) + len(chunk) > 2_000_000:
-                            return source, []
+                            return source, None
                         data.extend(chunk)
-                    return source, _feed_resources(data.decode("utf-8", "replace"))
+                    text = data.decode("utf-8", "replace")
+                    resources = _feed_resources(text)
+                    if not resources:
+                        # A login page, truncated response or a provider error
+                        # must not count as a successfully empty result.
+                        if "<!ENTITY" in text.upper():
+                            return source, None
+                        root = ET.fromstring(text)
+                        if root.tag.split("}")[-1].lower() not in ("rss", "feed", "rdf"):
+                            return source, None
+                    return source, resources
             except Exception:
-                return source, []
+                return source, None
 
         if tasks:
             with ThreadPoolExecutor(max_workers=6) as executor:
@@ -430,7 +445,8 @@ class ResourceSnifferService:
         items = sorted(found.values(), key=lambda item: (-item["score"], -item["file_size"]))[:limit]
         note = "" if items else ("没有匹配资源，请检查索引源连接或补充别名。" if tried else "请启用创作者嗅探插件或配置索引源。")
         return {"ok": True, "creator_name": creator_name, "queries": queries, "items": items,
-                "sources_tried": list(dict.fromkeys(tried)), "note": note}
+                "sources_tried": list(dict.fromkeys(tried)), "failed_sources": sorted(failed),
+                "note": "部分来源未查完，请检查来源连接后重试。" if failed else note}
 
     def _lookup_release_date(self, ck: str) -> str:
         with self.db.catalog_db() as cconn:

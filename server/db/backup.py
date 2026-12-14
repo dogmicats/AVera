@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import re
 from collections import Counter
 import json
 import zipfile
@@ -10,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from server.config import VERSION
+from server.domains.playback_history import merge_imported_progress
 from server.db.connection import DatabaseManager, sqlite_hot_copy, utc_now_iso
 
 PORTABLE_BACKUP_FORMAT = "avera.portable.v1"
@@ -107,6 +110,28 @@ class BackupManager:
             })
         return out
 
+    def _source_refs(self, keys: set[str]) -> dict[tuple[str, str], tuple[str, str]]:
+        """Opaque same-install references. Never serialize source paths or stream URLs."""
+        if not keys:
+            return {}
+        try:
+            install = (self.db.db_dir / ".server_id").read_text(encoding="utf-8").strip()
+        except OSError:
+            install = ""
+        refs = {}
+        with self.db.catalog_db() as conn:
+            for row in conn.execute(
+                "SELECT i.canonical_key,s.id,s.provider,s.library_key,s.file_path,s.external_id,s.created_at,"
+                "s.oshash,s.file_size FROM catalog_items i JOIN catalog_sources s ON i.id=s.item_id "
+                "WHERE i.canonical_key IN (SELECT value FROM json_each(?))", (json.dumps(list(keys)),),
+            ):
+                h, size = str(row["oshash"] or "").lower(), int(row["file_size"] or 0)
+                stamp = f"{h}:{size}" if size and re.fullmatch("[a-f0-9]{16}", h) else ""
+                local = json.dumps([install, *tuple(row)[:7]])
+                proof = hashlib.sha256(local.encode()).hexdigest() if install else ""
+                refs[row["canonical_key"], f'f{row["id"]}'] = (proof, stamp)
+        return refs
+
     def export_portable(self, user_id: int = 1) -> dict[str, Any]:
         """Portable canonical_key-anchored JSON export (survives NAS/source switches)."""
         with self.db.user_db() as uconn:
@@ -117,11 +142,17 @@ class BackupManager:
             hist = {
                 r["canonical_key"]: dict(r)
                 for r in uconn.execute(
-                    "SELECT canonical_key, position, duration, played_at, client_ts, finished, plays "
+                    "SELECT canonical_key, position, duration, played_at, client_ts, finished, plays, file_key, source_stamp "
                     "FROM history WHERE user_id = ?",
                     (user_id,),
                 )
             }
+            for row in uconn.execute(
+                "SELECT canonical_key,position,duration,played_at,client_ts,finished,file_key,source_stamp "
+                "FROM history_versions WHERE user_id=? ORDER BY canonical_key,file_key", (user_id,),
+            ):
+                if row["canonical_key"] in hist:
+                    hist[row["canonical_key"]].setdefault("versions", []).append(dict(row))
             later = {
                 r["canonical_key"]: r["created_at"]
                 for r in uconn.execute("SELECT canonical_key, created_at FROM watch_later WHERE user_id = ?", (user_id,))
@@ -189,7 +220,7 @@ class BackupManager:
                 pl_d["items"] = [
                     dict(x)
                     for x in uconn.execute(
-                        "SELECT canonical_key, label, start_ms, end_ms, quote_text, sort_order, created_at "
+                        "SELECT canonical_key, label, start_ms, end_ms, quote_text, sort_order, created_at, file_key, source_stamp "
                         "FROM moment_playlist_items WHERE playlist_id = ? ORDER BY sort_order ASC, id ASC",
                         (pl["id"],),
                     ).fetchall()
@@ -208,6 +239,15 @@ class BackupManager:
                     (user_id,),
                 )
             ]
+
+        events = list(hist.values())
+        events.extend(v for h in hist.values() for v in h.get("versions", []))
+        events.extend(m for p in moment_playlists for m in p["items"])
+        refs = self._source_refs({e["canonical_key"] for e in events})
+        for event in events:
+            proof, stamp = refs.get((event["canonical_key"], event["file_key"]), ("", ""))
+            event["source_ref"] = proof
+            event["source_stamp"] = event["source_stamp"] or stamp
 
         keys = sorted(set(favs) | set(hist) | set(later) | set(rates) | set(colls))
         snap: dict[str, dict[str, Any]] = {}
@@ -243,8 +283,12 @@ class BackupManager:
                 "history": None
                 if h is None
                 else {
-                    "position": round(float(h["position"] or 0), 1),
-                    "duration": round(float(h["duration"] or 0), 1),
+                    "position": float(h["position"] or 0),
+                    "duration": float(h["duration"] or 0),
+                    "file_key": h["file_key"],
+                    "source_ref": h["source_ref"],
+                    "source_stamp": h["source_stamp"],
+                    "versions": h.get("versions", []),
                     "played_at": h["played_at"],
                     "client_ts": float(h.get("client_ts") or 0),
                     "finished": int(h["finished"] or 0),
@@ -289,17 +333,23 @@ class BackupManager:
         }
 
     def _save_pre_import_snapshot(self, user_id: int = 1) -> str:
-        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         snap = self.export_portable(user_id=user_id)
         snap["taken_at"] = utc_now_iso()
-        fname = f"pre_import_{stamp}.json"
+        fname = f"pre_import_u{int(user_id)}_{stamp}.json"
         (self.backups_dir / fname).write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
         self.prune_hot_backups()
         return fname
 
-    def latest_rollback_info(self) -> dict[str, Any]:
+    def latest_rollback_info(self, user_id: int = 1) -> dict[str, Any]:
+        candidates = list(self.backups_dir.glob(f"pre_import_u{int(user_id)}_*.json"))
+        if user_id == 1:
+            # Unattributed old archives are only safe on the original single-user instance.
+            with self.db.user_db() as conn:
+                if not conn.execute("SELECT 1 FROM users WHERE id<>1 LIMIT 1").fetchone():
+                    candidates.extend(self.backups_dir.glob("pre_import_[0-9]*.json"))
         files = sorted(
-            self.backups_dir.glob("pre_import_*.json"),
+            candidates,
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
@@ -353,6 +403,37 @@ class BackupManager:
             known_cks = {
                 r["canonical_key"] for r in cconn.execute("SELECT canonical_key FROM catalog_items")
             }
+
+        progress_keys = {str(i.get("canonical_key") or "") for i in items if isinstance(i, dict) and i.get("history")}
+        progress_keys.update(str(m.get("canonical_key") or "") for p in payload.get("moment_playlists") or []
+                             for m in p.get("items") or [])
+        refs = self._source_refs(progress_keys)
+        by_stamp: dict[tuple[str, str], list[str]] = {}
+        for (key, fk), (_, stamp) in refs.items():
+            if stamp:
+                by_stamp.setdefault((key, stamp), []).append(fk)
+
+        def remap(ck: str, record: dict) -> dict:
+            # "f1" on another NAS says nothing about which file the user watched.
+            raw = str(record.get("file_key") or "")
+            proof = str(record.get("source_ref") or "")
+            stamp = str(record.get("source_stamp") or "")
+            if not re.fullmatch(r"[0-9a-f]{16}:[1-9][0-9]*", stamp):
+                stamp = ""
+            here, current = refs.get((ck, raw), ("", ""))
+            matches = by_stamp.get((ck, stamp), [])
+            if proof and proof == here and (not stamp or current == stamp):
+                fk = raw
+            elif len(matches) == 1:
+                fk = matches[0]
+            elif raw or stamp:
+                # Preserve distinct unresolved versions for later matching without binding local IDs.
+                fk = raw if re.fullmatch(r"pending:[0-9a-f]{32}", raw) else (
+                    "pending:" + hashlib.sha256(json.dumps([ck, raw, stamp, proof]).encode()).hexdigest()[:32]
+                )
+            else:
+                fk = ""
+            return {**record, "file_key": fk, "source_stamp": stamp}
 
         with self.db.user_db() as uconn:
             if mode == "replace" and not dry_run:
@@ -427,26 +508,12 @@ class BackupManager:
                     fin = 1 if h.get("finished") else 0
                     if pos > 0 or fin > 0:
                         if not dry_run:
-                            uconn.execute(
-                                "INSERT INTO history(user_id, canonical_key, position, duration, played_at, client_ts, finished, plays) "
-                                "VALUES(?,?,?,?,?,?,?,?) "
-                                "ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
-                                "position=CASE WHEN excluded.played_at >= history.played_at THEN excluded.position ELSE history.position END, "
-                                "duration=MAX(history.duration, excluded.duration), "
-                                "played_at=MAX(history.played_at, excluded.played_at), "
-                                "finished=MAX(history.finished, excluded.finished), "
-                                "plays=MAX(history.plays, excluded.plays)",
-                                (
-                                    user_id,
-                                    ck,
-                                    pos,
-                                    float(h.get("duration") or 0),
-                                    str(h.get("played_at") or now),
-                                    float(h.get("client_ts") or 0),
-                                    fin,
-                                    int(h.get("plays") or 1),
-                                ),
-                            )
+                            merge_imported_progress(uconn, user_id, ck, remap(ck, h), now=now)
+                            for event in h.get("versions") or []:
+                                if isinstance(event, dict):
+                                    merge_imported_progress(
+                                        uconn, user_id, ck, remap(ck, event), aggregate=False, now=now,
+                                    )
                         applied["history"] += 1
 
                 if on("collections"):
@@ -605,26 +672,46 @@ class BackupManager:
                     applied["smart_collections"] += 1
 
             if on("moment_playlists"):
+                lists: dict[tuple[str, str], list[int]] = {}
+                if mode == "merge":
+                    for row in uconn.execute(
+                        "SELECT id,name,created_at FROM moment_playlists WHERE user_id=? ORDER BY id", (user_id,),
+                    ):
+                        lists.setdefault((row["name"], row["created_at"]), []).append(row["id"])
                 for mp in payload.get("moment_playlists") or []:
                     nm = str(mp.get("name") or "").strip()
                     if not nm:
                         continue
-                    if not dry_run:
+                    created = str(mp.get("created_at") or payload.get("exported_at") or now)
+                    candidates = lists.get((nm, created), [])
+                    pid = candidates.pop(0) if candidates else None
+                    existing = Counter()
+                    if pid is not None:
+                        existing.update(tuple(row) for row in uconn.execute(
+                            "SELECT canonical_key,label,start_ms,end_ms,quote_text,sort_order,created_at,file_key,source_stamp "
+                            "FROM moment_playlist_items WHERE playlist_id=?", (pid,),
+                        ))
+                    elif not dry_run:
                         cur = uconn.execute(
-                            "INSERT INTO moment_playlists(user_id, name, description, created_at, updated_at) VALUES(?,?,?,?,?)",
-                            (user_id, nm, str(mp.get("description") or ""), str(mp.get("created_at") or now), str(mp.get("updated_at") or now)),
+                            "INSERT INTO moment_playlists(user_id,name,description,created_at,updated_at) VALUES(?,?,?,?,?)",
+                            (user_id, nm, str(mp.get("description") or ""), created, str(mp.get("updated_at") or now)),
                         )
                         pid = int(cur.lastrowid)
-                        for mi in mp.get("items") or []:
+                    for mi in mp.get("items") or []:
+                        ck = str(mi.get("canonical_key") or "")
+                        mapped = remap(ck, mi)
+                        values = (
+                            ck, str(mi.get("label") or ""), int(mi.get("start_ms") or 0), int(mi.get("end_ms") or 0),
+                            str(mi.get("quote_text") or ""), int(mi.get("sort_order") or 0),
+                            str(mi.get("created_at") or created), mapped["file_key"], mapped["source_stamp"],
+                        )
+                        if existing[values]:
+                            existing[values] -= 1
+                        elif not dry_run:
                             uconn.execute(
-                                "INSERT INTO moment_playlist_items(playlist_id, canonical_key, label, start_ms, end_ms, quote_text, sort_order, created_at) "
-                                "VALUES(?,?,?,?,?,?,?,?)",
-                                (
-                                    pid, str(mi.get("canonical_key") or ""), str(mi.get("label") or ""),
-                                    int(mi.get("start_ms") or 0), int(mi.get("end_ms") or 0),
-                                    str(mi.get("quote_text") or ""), int(mi.get("sort_order") or 0),
-                                    str(mi.get("created_at") or now),
-                                ),
+                                "INSERT INTO moment_playlist_items(playlist_id,canonical_key,label,start_ms,end_ms,"
+                                "quote_text,sort_order,created_at,file_key,source_stamp) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                (pid, *values),
                             )
                     applied["moment_playlists"] += 1
 
@@ -665,7 +752,7 @@ class BackupManager:
         }
 
     def rollback_last_import(self, user_id: int = 1) -> dict[str, Any]:
-        info = self.latest_rollback_info()
+        info = self.latest_rollback_info(user_id=user_id)
         if not info["available"]:
             raise FileNotFoundError("No pre-import rollback snapshot available")
         snap_path = self.backups_dir / info["file"]

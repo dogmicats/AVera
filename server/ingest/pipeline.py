@@ -1511,7 +1511,7 @@ class AutoIngestPipeline:
             with self._initial_scan_slot:
                 with self.db.catalog_db() as conn:
                     row = conn.execute(
-                        "SELECT root_path, config_json FROM libraries WHERE library_key=? AND provider='local'",
+                        "SELECT root_path, config_json FROM libraries WHERE library_key=? AND provider IN ('local','strm')",
                         (key,),
                     ).fetchone()
                 cfg = self.get_config()
@@ -1599,7 +1599,7 @@ class AutoIngestPipeline:
             libs = [
                 dict(r)
                 for r in cconn.execute(
-                    "SELECT library_key, provider, root_path, config_json FROM libraries WHERE provider = 'local'"
+                    "SELECT library_key, provider, root_path, config_json FROM libraries WHERE provider IN ('local','strm')"
                 ).fetchall()
             ]
 
@@ -1668,7 +1668,7 @@ class AutoIngestPipeline:
             cfg = json.loads(lib["config_json"] or "{}") if "config_json" in lib.keys() else {}
         except Exception:
             cfg = {}
-        is_cloud = provider == "strm" or bool(cfg.get("is_cloud_mount", False))
+        is_cloud = is_library_cloud_mount(self.db, library_key)
         sres = self.local_provider.scan_library(
             library_key,
             lib["root_path"],

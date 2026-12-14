@@ -186,6 +186,32 @@ export const HomePage: React.FC = () => {
     return (activeHero.actors ?? []).slice(0, 3).map((name): { id?: number; name: string; avatar?: string } => ({ name }));
   }, [activeHero]);
   const heroReason = activeHero?.reason_text || activeHero?.reason || '';
+  const openResumeItem = (
+    item: {
+      id: number;
+      position?: number;
+      resume_file_key?: string | null;
+      resume_status?: 'matched' | 'unassigned' | 'unmatched' | string | null;
+    },
+    requireThreshold = false,
+  ) => {
+    const pos = Math.max(0, Math.floor(item.position || 0));
+    if (requireThreshold && (item.position || 0) <= 10) {
+      navigate(`/play/${item.id}`);
+      return;
+    }
+    const key = typeof item.resume_file_key === 'string' ? item.resume_file_key.trim() : '';
+    if (key) {
+      navigate(`/play/${item.id}?t=${pos}&key=${encodeURIComponent(key)}`);
+      return;
+    }
+    if (item.resume_status === 'unassigned' || item.resume_status === 'unmatched') {
+      pushToast('原观看版本未确认，请先在详情页选择片源', 'info');
+      navigate(`/item/${item.id}`);
+      return;
+    }
+    navigate(`/play/${item.id}?t=${pos}`);
+  };
   const heroWatchLater = activeHero ? (heroWlMap[activeHero.id] ?? Boolean(activeHero.watch_later)) : false;
   const handleToggleHeroWatchLater = async () => {
     if (!activeHero) return;
@@ -506,13 +532,7 @@ export const HomePage: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
             <PrimaryCta
               size="lg"
-              onClick={() =>
-                navigate(
-                  (activeHero.position || 0) > 10
-                    ? `/play/${activeHero.id}?t=${Math.floor(activeHero.position || 0)}`
-                    : `/play/${activeHero.id}`,
-                )
-              }
+              onClick={() => openResumeItem(activeHero, true)}
             >
               <Play className="w-4 h-4 fill-current" /> {(activeHero.position || 0) > 10 ? '继续播放' : '立即播放'}
             </PrimaryCta>
@@ -582,6 +602,15 @@ export const HomePage: React.FC = () => {
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
               {home.continue.slice(0, 5).map((item) => {
+                const resumeMeta = item as typeof item & {
+                  resume_file_key?: string;
+                  resume_status?: 'matched' | 'unassigned' | 'unmatched';
+                  resume_label?: string;
+                };
+                const resumeUnconfirmed =
+                  !resumeMeta.resume_file_key?.trim() &&
+                  (resumeMeta.resume_status === 'unassigned' || resumeMeta.resume_status === 'unmatched');
+                const resumeHint = resumeMeta.resume_label || (resumeUnconfirmed ? '待选版本' : '');
                 const pct =
                   item.duration && item.position
                     ? Math.min(100, Math.round((item.position / item.duration) * 100))
@@ -594,7 +623,7 @@ export const HomePage: React.FC = () => {
                     <button
                       type="button"
                       aria-label={`续播 ${item.title || item.number}`}
-                      onClick={() => navigate(`/play/${item.id}?t=${Math.floor(item.position || 0)}`)}
+                      onClick={() => openResumeItem(resumeMeta)}
                       className="block w-full relative aspect-video bg-black/60 overflow-hidden cursor-pointer"
                     >
                       <img
@@ -632,7 +661,9 @@ export const HomePage: React.FC = () => {
                         <div className="text-xs font-medium text-white group-hover:text-[var(--ink)] truncate transition-colors">
                           {formatDisplayTitle(item, ['title'], true)}
                         </div>
-                        <div className="text-[10px] text-white/55 truncate tabular-nums">{item.number}</div>
+                        <div className="text-[10px] text-white/55 truncate tabular-nums">
+                          {item.number}{resumeHint ? ` · ${resumeHint}` : ''}
+                        </div>
                       </button>
                       <button
                         type="button"
@@ -663,6 +694,15 @@ export const HomePage: React.FC = () => {
         />
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {home.continue.slice(0, 4).map((item) => {
+            const resumeMeta = item as typeof item & {
+              resume_file_key?: string;
+              resume_status?: 'matched' | 'unassigned' | 'unmatched';
+              resume_label?: string;
+            };
+            const resumeUnconfirmed =
+              !resumeMeta.resume_file_key?.trim() &&
+              (resumeMeta.resume_status === 'unassigned' || resumeMeta.resume_status === 'unmatched');
+            const resumeHint = resumeMeta.resume_label || (resumeUnconfirmed ? '待选版本' : '');
             const pct =
               item.duration && item.position
                 ? Math.min(100, Math.round((item.position / item.duration) * 100))
@@ -673,7 +713,7 @@ export const HomePage: React.FC = () => {
                 className="group glass-card overflow-hidden"
               >
                 <button type="button" aria-label={`续播 ${item.title || item.number}`}
-                  onClick={() => navigate(`/play/${item.id}?t=${Math.floor(item.position || 0)}`)}
+                  onClick={() => openResumeItem(resumeMeta)}
                   className="block w-full relative aspect-video bg-black/50 overflow-hidden cursor-pointer"
                 >
                   <img
@@ -712,7 +752,9 @@ export const HomePage: React.FC = () => {
                     {formatDisplayTitle(item, ['title'], true)}
                   </button>
                   <div className="flex items-center justify-between gap-3">
-                    <span className="truncate text-xs text-[var(--text-dim)] tabular-nums">{item.number}</span>
+                    <span className="truncate text-xs text-[var(--text-dim)] tabular-nums">
+                      {item.number}{resumeHint ? ` · ${resumeHint}` : ''}
+                    </span>
                     <GlassCapsule size="sm" onClick={() => navigate(`/item/${item.id}`)}>详情</GlassCapsule>
                   </div>
                 </div>

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from dataclasses import dataclass
 
 from server.auth import parse_allowed_library_ids
@@ -25,7 +27,11 @@ def inventory_scope(db: DatabaseManager, user_id: int) -> set[str] | None:
 
 def source_condition(allowed: set[str] | None) -> tuple[str, tuple[str, ...]]:
     """SQL for alias cs. An offline file or remote provider ID still proves ownership."""
-    sql = "(cs.file_path != '' OR cs.stream_ref != '' OR cs.external_id != '')"
+    sql = (
+        "((cs.is_strm=0 AND (cs.file_path != '' OR cs.stream_ref != '' OR cs.external_id != '')) "
+        "OR (cs.is_strm=1 AND "
+        "(cs.stream_ref LIKE 'https://_%' OR cs.stream_ref LIKE 'http://_%')))"
+    )
     if allowed is None:
         return sql, ()
     return sql + " AND cs.library_key IN (SELECT value FROM json_each(?))", (json.dumps(sorted(allowed)),)
@@ -35,6 +41,53 @@ def owned_condition(allowed: set[str] | None) -> tuple[str, tuple[str, ...]]:
     """Correlated predicate for a catalog_items row aliased as ci."""
     sql, args = source_condition(allowed)
     return f"EXISTS (SELECT 1 FROM catalog_sources cs WHERE cs.item_id=ci.id AND {sql})", args
+
+
+_REMOTE_KEY = re.compile(r"(?:WSC-[A-F0-9]{10}|CR-[A-F0-9]{24}|BGM-\d+-E\d+(?:P\d+)?)", re.I)
+
+
+def remote_key(value: str) -> str:
+    return value.upper() if _REMOTE_KEY.fullmatch(value) else ""
+
+
+def episode_key(subject, episode) -> str:
+    """A title, a series or a filename without an episode is not an owned episode."""
+    match = re.fullmatch(r"(?:EP?|第)?0*(\d{1,6})(?:\.(\d{1,4}))?(?:集|话|話)?",
+                         str(episode or "").strip(), re.I)
+    if not str(subject).isdecimal() or not match or not int(subject):
+        return ""
+    fraction = (match[2] or "").rstrip("0")
+    return f"BGM-{int(subject)}-E{int(match[1])}" + ("P" + fraction if fraction else "")
+
+
+def scene_signature(studio: str, release_date: str, title: str) -> str:
+    """Keep existing scene IDs, without merging unknown dates/studios by title."""
+    st = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (studio or "").lower())
+    rd = (release_date or "").strip()[:10]
+    ti = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (title or "").lower())[:36]
+    return f"{st}|{rd}|{ti}" if st and rd and ti else ""
+
+
+def scene_key(signature: str) -> str:
+    return "WSC-" + hashlib.sha1(signature.encode("utf-8")).hexdigest()[:10].upper() if signature else ""
+
+
+def library_aliases(row) -> set[str]:
+    """Only use a provider ID or all three scene fields. Caller checks source scope."""
+    try:
+        ids = json.loads(row["external_ids_json"] or "{}")
+    except ValueError:
+        ids = {}
+    if not isinstance(ids, dict):
+        ids = {}
+    aliases = {episode_key(ids.get("bangumi"), row["episode_no"])}
+    if row["content_type"] in ("western", "western_av", "western_scene") or any(
+        ids.get(k) for k in ("stashdb", "fansdb", "tpdb", "stashbox_custom")
+    ):
+        aliases.add(scene_key(scene_signature(row["studio"], row["release_date"], row["title"])))
+        aliases.update(scene_key(f"{key}:{ids[key]}") for key in ("stashdb", "fansdb", "tpdb", "stashbox_custom")
+                       if ids.get(key))
+    return aliases - {""}
 
 
 @dataclass(frozen=True)

@@ -240,8 +240,13 @@ def test_04_mcp_25_tools_sse_present_to_client_and_onboarding(tmp_path: Path):
     app, client, headers = _make_app(tmp_path)
     ctx = app.state.ctx
 
-    # Exact 25 MCP tools for admin scope
-    assert len(ctx.mcp.allowed_tools("admin")) == 25
+    # Original 25 tools plus the three plugin operations from e720e16.
+    admin_tools = ctx.mcp.allowed_tools("admin")
+    plugins = {"list_plugins", "configure_plugin", "invoke_plugin_action"}
+    names = {item["name"] for item in admin_tools}
+    assert len(names) == len(admin_tools) == 28
+    assert plugins <= names and len(names - plugins) == 25
+    assert plugins.intersection(t["name"] for t in ctx.mcp.allowed_tools("curate")) == {"list_plugins"}
 
     # Sync live client context
     r_ctx = client.put(
@@ -259,7 +264,8 @@ def test_04_mcp_25_tools_sse_present_to_client_and_onboarding(tmp_path: Path):
 
     r_list = client.post("/mcp", headers=mcp_hdrs, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert r_list.status_code == 200
-    assert len(r_list.json()["result"]["tools"]) == 25
+    assert r_list.json()["result"]["tools"] == admin_tools
+    assert ctx.mcp.call_tool("list_plugins", {}, scope="read")["ok"]
 
     r_gc = client.post(
         "/mcp",
@@ -299,7 +305,7 @@ def test_04_mcp_25_tools_sse_present_to_client_and_onboarding(tmp_path: Path):
     # 30-second onboarding endpoint returns configs + prompt cards
     r_ob = client.get("/api/v1/mcp/onboarding")
     assert r_ob.status_code == 200
-    assert r_ob.json()["tools_count"] == 25
+    assert r_ob.json()["tools_count"] == len(admin_tools)
     assert len(r_ob.json()["prompt_cards"]) >= 6
 
 

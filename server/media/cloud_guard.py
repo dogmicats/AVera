@@ -44,6 +44,16 @@ def is_path_on_cloud_mount(path: str | Path, cloud_roots: list[str]) -> bool:
     return False
 
 
+def configured_cloud_mount(provider: str, name: str, root_path: str, cfg: dict) -> bool:
+    """A generic old 'not FUSE' flag never opted a STRM library into local watching."""
+    if provider == "virtual":
+        return False
+    if provider == "strm":
+        return cfg.get("local_placeholders") is not True or cfg.get("is_cloud_mount") is not False
+    explicit = cfg.get("is_cloud_mount")
+    return bool(explicit) if explicit is not None else looks_like_cloud_mount(name, root_path)
+
+
 def get_cloud_mount_scope(db: DatabaseManager) -> tuple[set[str], list[str]]:
     """Return `(cloud_library_keys, cloud_root_paths)` across all registered libraries."""
     keys: set[str] = set()
@@ -52,12 +62,7 @@ def get_cloud_mount_scope(db: DatabaseManager) -> tuple[set[str], list[str]]:
         rows = cconn.execute("SELECT library_key, name, provider, root_path, config_json FROM libraries").fetchall()
     for r in rows:
         cfg = json.loads(r["config_json"] or "{}")
-        explicit = cfg.get("is_cloud_mount")
-        is_cloud = (
-            bool(explicit)
-            if explicit is not None
-            else (r["provider"] == "strm" or looks_like_cloud_mount(r["name"], r["root_path"]))
-        )
+        is_cloud = configured_cloud_mount(r["provider"], r["name"], r["root_path"], cfg)
         if is_cloud:
             keys.add(str(r["library_key"]))
             if r["root_path"]:

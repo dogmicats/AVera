@@ -1173,12 +1173,15 @@ class CaretakerService:
         # Scheduled Actor Radar polling during night window (M3.5c #4)
         if in_night_window and self.search_curate is not None:
             try:
-                rres = self.search_curate.poll_followed_actors(pool_service=self.pool)
-                if rres.get("actors_checked", 0) > 0:
+                # The watchdog ticks frequently. Schedule each active account once
+                # per window; never hold the discovery loop during external requests.
+                for uid in self.search_curate.due_radar_users(ref_utc):
+                    result = self.search_curate.start_radar_sync_bg(user_id=uid, pool_service=self.pool, due_at=ref_utc)
                     executed.append({
                         "job_id": "actor_radar_poll",
-                        "ok": bool(rres.get("ok")),
-                        "summary": rres.get("error") or f"巡检 {rres['actors_checked']} 位关注演员，推送 {rres['enqueued_to_pool']} 条新片至订阅池",
+                        "ok": bool(result.get("ok")),
+                        "summary": "已安排追更检查，可在追更页查看结果。" if result.get("ok")
+                                   else "未能开始追更检查，请在追更页重试。",
                     })
             except Exception:
                 executed.append({"job_id": "actor_radar_poll", "ok": False,

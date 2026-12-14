@@ -61,6 +61,7 @@ class MomentPlaylistPayload(BaseModel):
 
 class MomentItemPayload(BaseModel):
     canonical_key: str
+    file_key: str = Field("", max_length=64)
     start_ms: int = Field(ge=0)
     end_ms: int = Field(ge=0)
     label: str = ""
@@ -301,12 +302,10 @@ def _set_creator_subscription(ctx: AppContext, creator_id: int, name: str,
             "INSERT OR IGNORE INTO pool_channels(channel,name,updated_at) VALUES('creator_selfie','创作者订阅',?)",
             (now,),
         )
-        ids = creator_subscription_ids(conn)
         if subscribed is None:
-            subscribed = creator_id not in ids
+            subscribed = creator_id not in creator_subscription_ids(conn, user_id)
         key = f"creator:{creator_id}"
         if subscribed:
-            ids.add(creator_id)
             # A follow is not a pending download. Never dispatch the creator as a film.
             conn.execute(
                 "INSERT INTO subscription_pool_items(user_id,canonical_key,channel,decision,meta_json,created_at,updated_at) "
@@ -316,16 +315,12 @@ def _set_creator_subscription(ctx: AppContext, creator_id: int, name: str,
                 (user_id, key, json.dumps({"creator_id": creator_id, "title": name}, ensure_ascii=False), now, now),
             )
         else:
-            ids.discard(creator_id)
             conn.execute(
                 "DELETE FROM subscription_pool_items WHERE user_id=? AND canonical_key=? AND channel='creator_selfie'",
                 (user_id, key),
             )
-        conn.executemany(
-            "INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
-            [(setting, json.dumps(sorted(ids)), now) for setting in ("creator_subscriptions", "creator_sniff_subscriptions")],
-        )
+            conn.execute("DELETE FROM radar_checks WHERE user_id=? AND kind='creator' AND target_value=?",
+                         (user_id, key))
     return {"ok": True, "creator_id": creator_id, "subscribed": subscribed, "pool_channel": "creator_selfie"}
 
 
@@ -470,6 +465,35 @@ def build_m3_router() -> APIRouter:
             pstate=pstate,
             allowed_library_keys=resolve_allowed_library_keys(ctx, principal),
         )
+
+    @router.get("/shorts/liked")
+    def previous_likes(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        """Proof for the old browser-only list. Do not receive or adopt unowned local data."""
+        with ctx.db.user_db() as conn:
+            likes = conn.execute(
+                "SELECT canonical_key,created_at FROM shorts_feedback WHERE user_id=? AND action='like' "
+                "ORDER BY id DESC LIMIT 500", (principal.user_id,),
+            ).fetchall()
+        if not likes:
+            return {"items": []}
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        with ctx.db.catalog_db() as conn:
+            visible = {
+                row["canonical_key"]: (row["id"], row["number"])
+                for row in conn.execute(
+                    "SELECT id,canonical_key,number FROM catalog_items WHERE number<>'' AND canonical_key IN "
+                    "(SELECT value FROM json_each(?)) AND EXISTS (SELECT 1 FROM catalog_sources s "
+                    "WHERE s.item_id=catalog_items.id AND (? OR s.library_key IN (SELECT value FROM json_each(?))))",
+                    (json.dumps([r["canonical_key"] for r in likes]), allowed is None, json.dumps(list(allowed or []))),
+                )
+            }
+        return {"items": [
+            {"meta_id": visible[r["canonical_key"]][0], "number": visible[r["canonical_key"]][1],
+             "liked_at": r["created_at"]} for r in likes if r["canonical_key"] in visible
+        ]}
 
     @router.post("/shorts/feedback")
     def shorts_feedback(
@@ -881,8 +905,11 @@ def build_m3_router() -> APIRouter:
                 payload.end_ms,
                 label=payload.label,
                 quote_text=payload.quote_text,
+                file_key=payload.file_key,
                 user_id=_user.user_id,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
@@ -956,6 +983,7 @@ def build_m3_router() -> APIRouter:
             payload.actor_key,
             payload.canonical_key,
             payload.title,
+            user_id=_admin.user_id,
             release_date=payload.release_date,
             runtime_sec=payload.runtime_sec,
             actors=payload.actors,
@@ -1280,7 +1308,7 @@ def build_m3_router() -> APIRouter:
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
         with ctx.db.user_db() as conn:
-            ids = creator_subscription_ids(conn)
+            ids = creator_subscription_ids(conn, principal.user_id)
         allowed = resolve_allowed_library_keys(ctx, principal)
         if ids:
             with ctx.db.catalog_db() as conn:

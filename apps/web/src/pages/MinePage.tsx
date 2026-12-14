@@ -65,7 +65,7 @@ import { AppearancePrefsPanel } from '@/components/settings/AppearancePrefsPanel
 import { AccountSelfServicePanel } from '@/components/settings/AccountSelfServicePanel';
 import { StatsAndReportView } from '@/components/mine/StatsAndReportView';
 import { TierListView } from '@/components/mine/TierListView';
-import { LIKED_SHORTS_META_KEY, type LikedShortRecord } from '@/pages/ShortsPage';
+import { useScopedShortLikes } from '@/state/shortLikes';
 
 const pillars = [
   ['favorites', '收藏', Heart],
@@ -386,15 +386,37 @@ function WatchHistoryView() {
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {filtered.map((m) => {
+            const resumeMeta = m as MediaItem & {
+              resume_file_key?: string | null;
+              resume_status?: 'matched' | 'unassigned' | 'unmatched' | string | null;
+              resume_label?: string | null;
+            };
+            const resumeKey = typeof resumeMeta.resume_file_key === 'string' ? resumeMeta.resume_file_key.trim() : '';
+            const resumeUnconfirmed =
+              !resumeKey &&
+              (resumeMeta.resume_status === 'unassigned' || resumeMeta.resume_status === 'unmatched');
             const dur = m.duration || 0;
             const pos = m.position || 0;
+            const posSec = Math.max(0, Math.floor(pos));
             const pct = dur > 0 ? Math.min(100, Math.round((pos / dur) * 100)) : 0;
             const done = pct >= 95;
+            const handleResume = () => {
+              if (resumeKey) {
+                navigate(`/play/${m.id}?t=${posSec}&key=${encodeURIComponent(resumeKey)}`);
+                return;
+              }
+              if (resumeUnconfirmed) {
+                pushToast('原观看版本未确认，请先在详情页选择片源', 'info');
+                navigate(`/item/${m.id}`);
+                return;
+              }
+              navigate(`/play/${m.id}?t=${posSec}`);
+            };
             return (
               <div key={m.id} className="glass-card p-3 flex items-center gap-3 text-xs group">
                 <button
                   type="button"
-                  onClick={() => navigate(`/play/${m.id}?t=${Math.floor(pos)}`)}
+                  onClick={handleResume}
                   className="relative w-28 aspect-video rounded-xl overflow-hidden bg-black/50 shrink-0 cursor-pointer"
                 >
                   {(m.fanart || m.poster) ? (
@@ -423,6 +445,11 @@ function WatchHistoryView() {
                     ) : (
                       <span>看到 {formatTime(pos)}{dur > 0 ? ` · ${pct}%` : ''}</span>
                     )}
+                    {resumeMeta.resume_label ? (
+                      <span className="truncate max-w-[12rem]">· {resumeMeta.resume_label}</span>
+                    ) : resumeUnconfirmed ? (
+                      <span className="text-[var(--gold)]">· 原版本未确认</span>
+                    ) : null}
                     {(() => {
                       const playsCount = Number((m as MediaItem & { plays?: number }).plays || 0);
                       return playsCount > 1 ? <span>· 播过 {playsCount} 次</span> : null;
@@ -431,7 +458,7 @@ function WatchHistoryView() {
                   </div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  <GlassCapsule size="sm" onClick={() => navigate(`/play/${m.id}?t=${Math.floor(pos)}`)}>
+                  <GlassCapsule size="sm" onClick={handleResume}>
                     <Play className="w-3 h-3 fill-current" /> 续播
                   </GlassCapsule>
                   <button
@@ -941,13 +968,31 @@ function Collections() {
                   {segs.map((seg, idx) => {
                     const mid = Number(seg.item_id || 0);
                     const startMs = Number(seg.start_ms || 0);
+                    const startSec = Math.max(0, Math.floor(startMs / 1000));
                     const entryId = Number(seg.id || 0);
+                    const segFileKey = typeof seg.file_key === 'string' ? seg.file_key.trim() : '';
+                    const segVersionStatus = typeof seg.version_status === 'string' ? seg.version_status : '';
+                    const segUnconfirmed =
+                      !segFileKey && (segVersionStatus === 'unassigned' || segVersionStatus === 'unmatched');
+                    const handlePlaySeg = () => {
+                      if (!mid) return;
+                      if (segFileKey) {
+                        navigate(`/play/${mid}?t=${startSec}&key=${encodeURIComponent(segFileKey)}`);
+                        return;
+                      }
+                      if (segUnconfirmed) {
+                        pushToast('该片段原版本未确认，请在详情页已有版本中选择', 'info');
+                        navigate(`/item/${mid}?tab=files&moment_ms=${startMs}`);
+                        return;
+                      }
+                      navigate(`/play/${mid}?t=${startSec}`);
+                    };
                     return (
                       <div key={entryId || idx} className="p-2.5 rounded-xl bg-white/[0.04] border border-[var(--stroke)] flex items-center justify-between gap-2">
                         <button
                           type="button"
                           disabled={!mid}
-                          onClick={() => mid && navigate(`/play/${mid}?t=${Math.floor(startMs / 1000)}`)}
+                          onClick={handlePlaySeg}
                           className="min-w-0 flex-1 text-left enabled:cursor-pointer flex items-center gap-2.5"
                         >
                           <span className="px-2 py-0.5 rounded bg-[var(--soft)] text-[var(--ink)] font-mono tabular-nums shrink-0">
@@ -956,6 +1001,11 @@ function Collections() {
                           <span className="font-semibold text-white truncate">
                             {String(seg.number || seg.canonical_key || '')} · {String(seg.label || seg.title || '')}
                           </span>
+                          {segUnconfirmed ? (
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--soft)] text-[var(--gold)] text-[10px] shrink-0">
+                              版本未确认 · 选片源
+                            </span>
+                          ) : null}
                         </button>
                         {entryId > 0 ? (
                           <button
@@ -987,13 +1037,8 @@ function Collections() {
 function Assets({ active }: { active: AssetTab }) {
   const navigate = useNavigate();
   const { pushToast } = useApp();
-  const [likedShorts, setLikedShorts] = useState<LikedShortRecord[]>(() => {
-    try {
-      const raw = JSON.parse(localStorage.getItem(LIKED_SHORTS_META_KEY) || '[]');
-      return Array.isArray(raw) ? (raw as LikedShortRecord[]) : [];
-    } catch {
-      return [];
-    }
+  const { records: likedShorts, removeLikedShort } = useScopedShortLikes({
+    enableMigration: active === 'shorts',
   });
 
   const picks = useQuery({ queryKey: ['highlight-picks'], queryFn: fetchHighlightPicks, enabled: active === 'picks' });
@@ -1009,12 +1054,7 @@ function Assets({ active }: { active: AssetTab }) {
   });
 
   const unlike = (id: number) => {
-    const next = likedShorts.filter((x) => x.meta_id !== id);
-    try {
-      localStorage.setItem(LIKED_SHORTS_META_KEY, JSON.stringify(next));
-      localStorage.setItem('amane.web.shorts.liked', JSON.stringify(next.map((x) => x.meta_id)));
-      setLikedShorts(next);
-    } catch {
+    if (!removeLikedShort(id)) {
       pushToast('移出失败，请检查浏览器存储权限', 'danger');
     }
   };

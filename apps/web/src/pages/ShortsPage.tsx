@@ -17,19 +17,10 @@ import { transport } from '@/adapters/transport';
 import { formatTime } from '@/adapters/player';
 import { fetchShorts, sendShortsFeedback } from '@/api/client';
 import { AmbientBackdrop, EmptyGlassState, GlassCapsule, GlassIconButton } from '@/components/ui/GlassKit';
+import { LIKED_SHORTS_META_KEY, useScopedShortLikes, type LikedShortRecord } from '@/state/shortLikes';
+import type { ShortsItem } from '@/types/amane';
 
-const LIKED_KEY = 'amane.web.shorts.liked';
-export const LIKED_SHORTS_META_KEY = 'avera.web.shorts.liked.v2';
-
-export interface LikedShortRecord {
-  meta_id: number;
-  number: string;
-  title: string;
-  poster?: string;
-  start: number;
-  dur: number;
-  liked_at: string;
-}
+export { LIKED_SHORTS_META_KEY, type LikedShortRecord };
 
 export const ShortsPage: React.FC = () => {
   const navigate = useNavigate();
@@ -40,13 +31,7 @@ export const ShortsPage: React.FC = () => {
   const [clipElapsedSec, setClipElapsedSec] = useState(0);
   const [heartBurst, setHeartBurst] = useState(false);
   const [actorImgFailed, setActorImgFailed] = useState<Record<number, boolean>>({});
-  const [likedIds, setLikedIds] = useState<number[]>(() => {
-    try {
-      return JSON.parse(localStorage.getItem(LIKED_KEY) || '[]') as number[];
-    } catch {
-      return [];
-    }
-  });
+  const { isLiked, toggleLikeShort } = useScopedShortLikes();
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const enteredAtRef = useRef<number>(Date.now());
@@ -159,44 +144,21 @@ export const ShortsPage: React.FC = () => {
   }, [current, goNext]);
 
   const toggleLike = useCallback(
-    (mid: number, forceLike = false) => {
-      setLikedIds((prev) => {
-        const already = prev.includes(mid);
-        if (forceLike && already) return prev;
-        const removing = already && !forceLike;
-        const next = removing ? prev.filter((x) => x !== mid) : already ? prev : [...prev, mid];
-        try {
-          localStorage.setItem(LIKED_KEY, JSON.stringify(next));
-          const rawMeta = JSON.parse(localStorage.getItem(LIKED_SHORTS_META_KEY) || '[]') as LikedShortRecord[];
-          const filtered = Array.isArray(rawMeta) ? rawMeta.filter((r) => r.meta_id !== mid) : [];
-          if (!removing && current && current.meta_id === mid) {
-            filtered.unshift({
-              meta_id: mid,
-              number: current.number,
-              title: current.title,
-              poster: current.cover || current.thumb || current.poster,
-              start: current.start,
-              dur: current.dur,
-              liked_at: new Date().toISOString(),
-            });
-            const ck = current.canonical_key || current.number;
-            if (ck) {
-              void sendShortsFeedback({
-                canonical_key: ck,
-                event: 'like',
-                watch_ms: Math.max(0, Date.now() - enteredAtRef.current),
-                heat_level: current.wave_slot || 'mid',
-              });
-            }
-          }
-          localStorage.setItem(LIKED_SHORTS_META_KEY, JSON.stringify(filtered.slice(0, 120)));
-        } catch {
-          // ignore
+    (item: ShortsItem, forceLike = false) => {
+      const { liked: nowLiked, changed } = toggleLikeShort(item, forceLike);
+      if (changed && nowLiked) {
+        const ck = item.canonical_key || item.number;
+        if (ck) {
+          void sendShortsFeedback({
+            canonical_key: ck,
+            event: 'like',
+            watch_ms: Math.max(0, Date.now() - enteredAtRef.current),
+            heat_level: item.wave_slot || 'mid',
+          });
         }
-        return next;
-      });
+      }
     },
-    [current],
+    [toggleLikeShort],
   );
 
   const activeCueText = useMemo(() => {
@@ -216,7 +178,7 @@ export const ShortsPage: React.FC = () => {
     );
   }
 
-  const liked = current ? likedIds.includes(current.meta_id) : false;
+  const liked = current ? isLiked(current.meta_id) : false;
   const posterUrl = transport.resolveMediaUrl(current?.cover || current?.thumb || current?.poster);
   const rawSignedStream = current
     ? current.play_direct || current.play_remux || transport.resolvePlayUrl(current.meta_id, current.file_key)
@@ -231,7 +193,7 @@ export const ShortsPage: React.FC = () => {
       window.clearTimeout(clickTimerRef.current);
       clickTimerRef.current = null;
       // Double-click: like + heart burst
-      toggleLike(current.meta_id, true);
+      toggleLike(current, true);
       setHeartBurst(true);
       if (burstTimerRef.current) window.clearTimeout(burstTimerRef.current);
       burstTimerRef.current = window.setTimeout(() => setHeartBurst(false), 680);
@@ -427,7 +389,7 @@ export const ShortsPage: React.FC = () => {
               round
               active={liked}
               title="点赞升温"
-              onClick={() => toggleLike(current.meta_id)}
+              onClick={() => toggleLike(current)}
               className="!w-11 !h-11"
             >
               <Heart className={`w-5 h-5 ${liked ? 'fill-[var(--accent)] text-[var(--accent)]' : ''}`} />

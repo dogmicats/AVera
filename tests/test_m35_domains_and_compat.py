@@ -353,7 +353,12 @@ def test_m35b_media_experience_covers_streams_and_subtitle_workbench(tmp_path: P
     ctx.subtitles.providers.register(AvsubtitlesSubtitleProvider(transport=mock_t))
 
     sr = client.get(f"/api/user/subtitles/search?item_id={mid}", headers=hdr).json()
-    assert sr["total"] == 2 and {x["provider"] for x in sr["items"]} == {"xunlei", "javzimu"}
+    # The mock returns independent filenames/URLs for the compact and hyphenated
+    # searches. Retain both, but still require exactly one Javzimu result.
+    assert sr["total"] == 3 and {x["provider"] for x in sr["items"]} == {"xunlei", "javzimu"}
+    hits = [x for x in sr["items"] if x["provider"] == "xunlei"]
+    assert len(hits) == 2 and len({x["ref"] for x in hits}) == 2
+    assert {x["name"].split()[0] for x in hits} == {"SSIS-406", "SSIS406"}
     sc = client.post("/api/user/subtitles/score", json={"item_id": mid, "items": sr["items"]}, headers=hdr).json()
     assert sc["ok"] is True and all(v["score_kind"] == "full" and v["score"] > 50 for v in sc["scores"].values())
 

@@ -1,0 +1,143 @@
+"""Serve the bundled Web client on this computer. Never attach to an existing process."""
+from __future__ import annotations
+
+import os
+import shutil
+import socket
+import sqlite3
+import stat
+import tempfile
+import sys
+import threading
+from pathlib import Path
+
+
+def restore_copy(source: Path, destination: Path) -> None:
+    """Offline copy only. Never open the original databases or replace existing data."""
+    if source.is_symlink() or source.is_junction():
+        raise ValueError("linked backup")
+    source = source.resolve(strict=True)
+    if destination.exists() or source == destination or source in destination.parents:
+        raise FileExistsError("non-empty or recursive destination")
+    if any(not (source / "db" / name).is_file() for name in ("catalog.db", "user.db")):
+        raise ValueError("missing databases")
+
+    def manifest():
+        entries = {}
+        def fail(error):
+            raise error
+        for folder, dirs, files in os.walk(source, onerror=fail):
+            for name in dirs + files:
+                path = Path(folder) / name
+                info = path.lstat()
+                if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))):
+                    raise ValueError("not a regular backup")
+                if name.endswith((".db-wal", ".db-journal")) and info.st_size:
+                    raise ValueError("not a clean snapshot")
+                entries[path.relative_to(source)] = (stat.S_ISDIR(info.st_mode), info.st_size, info.st_mtime_ns)
+        return entries
+
+    expected = manifest()
+    with tempfile.TemporaryDirectory(prefix=".restore-", dir=destination.parent) as tmp:
+        staging = Path(tmp) / "copy"
+        staging.mkdir()
+        for rel, (directory, size, _) in expected.items():
+            dest = staging / rel
+            if directory:
+                dest.mkdir()
+            elif not rel.name.endswith((".db-shm", ".db-wal", ".db-journal")):
+                # Do not copy read-only attributes that can make a valid recovery unusable.
+                shutil.copyfile(source / rel, dest)
+                if dest.stat().st_size != size:
+                    raise ValueError("incomplete copy")
+        if manifest() != expected:
+            raise ValueError("backup changed during copy")
+        for name, table in (("catalog.db", "catalog_items"), ("user.db", "users")):
+            db = sqlite3.connect((staging / "db" / name).as_uri() + "?mode=ro&immutable=1", uri=True)
+            try:
+                if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                    raise ValueError("damaged backup")
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    raise ValueError("unexpected database")
+            finally:
+                db.close()
+        # On Windows rename fails if a destination appeared while copying.
+        if destination.exists():
+            raise FileExistsError("destination exists")
+        staging.rename(destination)
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parents[3]
+    restore = os.environ.pop("AVERA_RESTORE_FROM", "") if "--restore" in sys.argv else ""
+    # Do not inherit deployment paths, credentials or a LAN binding from another installation.
+    for name in list(os.environ):
+        if name.upper().startswith("AVERA_"):
+            os.environ.pop(name)
+    os.environ.update(
+        AVERA_HOST="127.0.0.1", AVERA_PORT="8780", AVERA_DISCOVERY_ENABLED="0",
+        AVERA_DISCOVERY_MDNS="0", AVERA_DATA_DIR=str(root / "data"),
+        AVERA_PLUGINS_DIR=str(root / "data" / "plugins"),
+        OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", OPENCV_FOR_THREADS_NUM="1",
+    )
+    os.chdir(root / "app")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            listener.bind(("127.0.0.1", 8780))
+        except OSError:
+            return 12
+        if restore:
+            if (root / "data").exists():
+                return 15
+            try:
+                restore_copy(Path(restore), root / "data")
+            except Exception:
+                return 16
+        import uvicorn
+        from server.app import create_app
+        from server.config import AveraSettings
+
+        settings = AveraSettings.from_env()
+        server = uvicorn.Server(uvicorn.Config(
+            create_app(settings), host=settings.host, port=settings.port,
+            access_log=False, log_level="warning", log_config=None, server_header=False,
+        ))
+        finished = threading.Event()
+
+        def supervise():
+            while not server.started:
+                if finished.wait(0.05):
+                    return
+            tools = all(shutil.which(exe) for exe in ("ffmpeg", "ffprobe"))
+            print("AVERA_READY" if tools else "AVERA_READY_NO_TOOLS", flush=True)
+            # A blocking Windows CRT stdin read holds a handle lock needed
+            # by native dependencies (including NumPy) during DLL startup.
+            # This private pipe only ever carries a quit command or EOF.
+            try:
+                fd = sys.stdin.fileno()
+                os.set_blocking(fd, False)
+                while not finished.is_set():
+                    try:
+                        os.read(fd, 32)
+                    except BlockingIOError:
+                        finished.wait(0.2)
+                        continue
+                    except BrokenPipeError:
+                        pass
+                    break
+            finally:
+                server.should_exit = True
+
+        threading.Thread(target=supervise, name="local-launcher", daemon=True).start()
+        try:
+            server.run(sockets=[listener])
+        finally:
+            finished.set()
+        return 0 if server.started else 13
+
+
+if __name__ == "__main__":
+    sys.exit(main())

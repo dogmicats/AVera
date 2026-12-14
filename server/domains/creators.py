@@ -1600,11 +1600,14 @@ def _setting_list(conn: sqlite3.Connection, key: str) -> list:
     return values if isinstance(values, list) else []
 
 
-def creator_subscription_ids(conn: sqlite3.Connection) -> set[int]:
-    return {
-        int(v) for key in ("creator_subscriptions", "creator_sniff_subscriptions")
-        for v in _setting_list(conn, key) if str(v).isdecimal() and len(str(v)) < 20
-    }
+def creator_subscription_ids(conn: sqlite3.Connection, user_id: int) -> set[int]:
+    """Each subscription belongs to the account that clicked follow."""
+    ids = (row[0].partition(":")[2] for row in conn.execute(
+        "SELECT canonical_key FROM subscription_pool_items WHERE user_id=? "
+        "AND channel='creator_selfie' AND decision='following' AND canonical_key LIKE 'creator:%'",
+        (user_id,),
+    ))
+    return {int(v) for v in ids if v.isdecimal() and len(v) < 20}
 
 
 _LIST_FIELDS = ("aliases", "handles", "style_tags", "signature_works", "recent_highlights", "search_keywords")
@@ -1947,7 +1950,7 @@ def discover_popular_creators(
     with db.user_db() as conn:
         profiles = [_discovery_row(r) for r in conn.execute(
             "SELECT * FROM creator_discover_entries WHERE dismissed=0 ORDER BY rowid")]
-        subscribed = creator_subscription_ids(conn)
+        subscribed = creator_subscription_ids(conn, user_id)
     taste, performers = _creator_taste(db, user_id, allowed_library_keys, profiles)
     top = [tag for tag, _ in taste.most_common(8)]
     styles = list(dict.fromkeys(s for p in profiles for s in p["style_tags"]))

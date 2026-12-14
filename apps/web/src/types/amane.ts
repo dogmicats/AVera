@@ -36,6 +36,10 @@ export interface MediaItem {
   live_cover_wide?: string;
   updated_at?: string;
   position?: number;
+  resume_file_key?: string;
+  resume_status?: 'matched' | 'unassigned' | 'unmatched';
+  resume_label?: string;
+  resume_versions?: { file_key: string; position: number; duration: number; finished: boolean }[];
   duration?: number;
   marks?: string[];
   my_rating?: number;
@@ -96,6 +100,7 @@ export interface AuthUser {
   max_concurrent_sessions?: number;
   auth_mode?: string;
   csrf_token?: string;
+  local_scope?: string;
 }
 
 export interface PublicLoginUser {
@@ -614,11 +619,20 @@ export interface RadarFollow {
   actor_name: string;
   avatar?: string;
   last_sync?: string;
+  last_attempt?: string;
   last_status?: string;
   last_error?: string;
+  last_fetched?: number;
+  last_added?: number;
+  last_sources?: string[] | string | null;
   owned_count: number;
   total_count: number;
   missing_count: number;
+}
+
+export interface RadarItemMatch {
+  kind: string;
+  target_value: string;
 }
 
 export interface RadarItem {
@@ -630,6 +644,8 @@ export interface RadarItem {
   title: string;
   actor_id: number;
   actor_name?: string;
+  kind?: string;
+  matches?: RadarItemMatch[];
   release_date?: string;
   cover?: string;
   owned?: boolean;

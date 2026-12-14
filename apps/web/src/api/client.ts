@@ -371,27 +371,51 @@ export async function setMyRating(id: number, score: number): Promise<void> {
   }
 }
 
+export interface ReportHistoryOptions {
+  fileKey?: string;
+  keepalive?: boolean;
+  clientTsMs?: number;
+}
+
 export async function reportHistory(
   metadataId: number,
   position: number,
   duration: number,
   finished = false,
+  options?: ReportHistoryOptions,
 ): Promise<void> {
   if (demo()) return;
-  const now = new Date();
+  const nowMs =
+    typeof options?.clientTsMs === 'number' && Number.isFinite(options.clientTsMs)
+      ? Math.floor(options.clientTsMs)
+      : Date.now();
+  const now = new Date(nowMs);
   const localDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  await transport.request('/api/user/history', {
-    method: 'POST',
-    body: JSON.stringify({
-      metadata_id: metadataId,
-      position: Math.floor(position),
-      duration: Math.floor(duration),
-      finished,
-      client_ts: Math.floor(now.getTime() / 1000),
-      local_date: localDate,
-      local_hour: now.getHours(),
-    }),
-  });
+  const safePosition = Number.isFinite(position) ? Math.max(0, Math.floor(position)) : 0;
+  const safeDuration = Number.isFinite(duration) ? Math.max(0, Math.floor(duration)) : 0;
+  const fileKey = options?.fileKey?.trim();
+  const payload: Record<string, unknown> = {
+    metadata_id: metadataId,
+    position: safePosition,
+    duration: safeDuration,
+    finished,
+    client_ts: Math.floor(nowMs / 1000),
+    client_ts_ms: nowMs,
+    local_date: localDate,
+    local_hour: now.getHours(),
+  };
+  if (fileKey) {
+    payload.file_key = fileKey;
+  }
+  try {
+    await transport.request('/api/user/history', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      ...(options?.keepalive ? { keepalive: true } : {}),
+    });
+  } catch {
+    // non-fatal: 避免播放进度上报失败裸抛
+  }
 }
 
 export async function postItemComment(id: number, body: string): Promise<void> {

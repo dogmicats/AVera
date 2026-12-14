@@ -2809,6 +2809,19 @@ def test_ten_point_batch_facets_plot_tags_wardrobe_radar_magnets_and_rotation(cl
     ad = client.get(f"/api/user/actors/{aid}", headers=admin).json()
     rd = client.get("/api/user/radar", params={"actor_id": aid}, headers=admin).json()
     f_row = next(f for f in rd["follows"] if f["actor_id"] == aid)
+    # Metadata alone isn't ownership. Only after both actual sources appear
+    # should the original two-owned / one-missing assertions hold.
+    assert ad["radar_progress"]["missing_count"] == f_row["missing_count"] == 2
+    assert ad["radar_progress"]["owned_count"] == f_row["owned_count"] == 0
+    with ctx.db.catalog_db() as cconn:
+        cconn.executemany(
+            "INSERT INTO catalog_sources(item_id,provider,library_key,file_path,created_at,updated_at) "
+            "VALUES(?,'local','local',?,'2026-12-13','2026-12-13')",
+            [(i1, "/media/IPX-901.mp4"), (i2, "/media/IPX-902.mp4")],
+        )
+    ad = client.get(f"/api/user/actors/{aid}", headers=admin).json()
+    rd = client.get("/api/user/radar", params={"actor_id": aid}, headers=admin).json()
+    f_row = next(f for f in rd["follows"] if f["actor_id"] == aid)
     assert ad["radar_progress"]["missing_count"] == f_row["missing_count"] == 1
     assert ad["radar_progress"]["owned_count"] == f_row["owned_count"] == 2
     assert ad["radar_progress"]["total_count"] == f_row["total_count"] == 3

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -60,6 +60,56 @@ import type { MediaChapter } from '@/types/amane';
 
 const RATES = [0.75, 1, 1.25, 1.5, 2];
 
+interface PlaybackSessionState {
+  sourceToken: string;
+  metaId: number;
+  fileKey: string;
+  streamUrl: string;
+  metadataReady: boolean;
+  hasPlayed: boolean;
+  playingStartedAtPos: number | null;
+  playingStartedAtMs: number | null;
+  position: number;
+  duration: number;
+  ended: boolean;
+  paused: boolean;
+  flushed: boolean;
+}
+
+function matchesSourceKey(source: { id?: number } | undefined, key: string): boolean {
+  if (!source || !key) return false;
+  const id = source.id;
+  return typeof id === 'number' && Number.isFinite(id) && id > 0 && (`f${id}` === key || String(id) === key);
+}
+
+function getSourceFileKey(source: { id?: number } | undefined): string {
+  const id = source?.id;
+  return typeof id === 'number' && Number.isFinite(id) && id > 0 ? `f${id}` : '';
+}
+
+function createEmptyPlaybackSession(
+  sourceToken: string,
+  metaId: number,
+  fileKey: string,
+  streamUrl: string,
+): PlaybackSessionState {
+  return {
+    sourceToken,
+    metaId,
+    fileKey,
+    streamUrl,
+    metadataReady: false,
+    hasPlayed: false,
+    playingStartedAtPos: null,
+    playingStartedAtMs: null,
+    position: 0,
+    duration: 0,
+    ended: false,
+    paused: true,
+    flushed: false,
+  };
+}
+
 export const PlayerPage: React.FC = () => {
   const { id } = useParams();
   const metaId = Number(id || 0);
@@ -69,7 +119,8 @@ export const PlayerPage: React.FC = () => {
   const { data: expCap } = useExperienceCapabilities(metaId);
 
   const startSec = Number(searchParams.get('t') || 0);
-  const fileKey = searchParams.get('key') || '';
+  const validStartSec = Number.isFinite(startSec) && startSec > 0 ? startSec : 0;
+  const fileKey = (searchParams.get('key') || '').trim();
   const initialPlotOnly = searchParams.get('plotOnly') === '1';
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -77,7 +128,7 @@ export const PlayerPage: React.FC = () => {
 
   const [playing, setPlaying] = useState(false);
   useExperienceFocus(metaId > 0 ? metaId : null, playing);
-  const [currentTime, setCurrentTime] = useState(startSec);
+  const [currentTime, setCurrentTime] = useState(() => (fileKey ? 0 : validStartSec));
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(0.9);
   const [muted, setMuted] = useState(false);
@@ -98,7 +149,7 @@ export const PlayerPage: React.FC = () => {
   const [subOffset, setSubOffset] = useState(0);
   const [subBlobUrl, setSubBlobUrl] = useState('');
   const [aspectMode, setAspectMode] = useState<'contain' | 'cover' | '16:9'>('contain');
-  const [activeKeyOverride, setActiveKeyOverride] = useState(fileKey);
+  const [activeKeyOverride, setActiveKeyOverride] = useState('');
   const [clipPanelOpen, setClipPanelOpen] = useState(false);
   const [clipStartSec, setClipStartSec] = useState(0);
   const [clipDurSec, setClipDurSec] = useState<3 | 5>(3);
@@ -172,42 +223,234 @@ export const PlayerPage: React.FC = () => {
     play_direct?: string;
     play_remux?: string;
     version_tags?: string[];
+    is_online?: number | boolean;
+    duration_sec?: number;
+    is_strm?: boolean | number;
   }> | undefined) ?? detail?.sources ?? [];
   const effectiveKey = activeKeyOverride || fileKey || savedStreamKey;
-  const primarySource =
-    (effectiveKey
-      ? v1Sources.find((s) => `f${s.id}` === effectiveKey || String(s.id) === effectiveKey)
-      : undefined) ?? v1Sources[0];
+  const matchedSource = effectiveKey ? v1Sources.find((s) => matchesSourceKey(s, effectiveKey)) : undefined;
+  const primarySource = matchedSource ?? v1Sources[0];
+  const primarySourceFileKey = getSourceFileKey(primarySource);
+  const alternativeVersions = v1Sources
+    .map((s, idx) => ({
+      key: getSourceFileKey(s),
+      label: `版本 ${idx + 1}${s.version_tags?.length ? ` · ${s.version_tags.join('/')}` : ''}`,
+      isOnline: s.is_online == null || Boolean(s.is_online),
+    }))
+    .filter((opt) => Boolean(opt.key) && opt.key !== primarySourceFileKey && opt.isOnline);
+  const requestedSourceMissing =
+    Boolean(fileKey) && !activeKeyOverride && !detailLoading && (!canonicalKey || !v1Loading) && !matchedSource;
+  const canApplyStartSec = validStartSec > 0 && !activeKeyOverride && (!fileKey || Boolean(matchedSource));
+  const effectiveStartSec = canApplyStartSec ? validStartSec : 0;
   const needsRemuxInWeb = !useNativeMpv && mayNeedExternalPlayer(primarySource?.file_path || detail?.files?.[0]?.path);
   const effectiveRemux = remuxMode === 'remux' || (remuxMode === 'auto' && needsRemuxInWeb);
 
   const signedStreamPath = effectiveRemux
     ? primarySource?.play_remux || primarySource?.play_direct
     : primarySource?.play_direct || primarySource?.play_remux;
+  const canSwitchToRemux =
+    !effectiveRemux && !(primarySource as { is_strm?: boolean } | undefined)?.is_strm &&
+    Boolean(primarySource?.play_remux && primarySource.play_remux !== primarySource.play_direct);
 
   // Wait until item/source metadata resolves so <video> NEVER fires a throwaway cloud stream that collides on FUSE!
-  const streamReady = !detailLoading && (!canonicalKey || !v1Loading || Boolean(signedStreamPath));
+  const waitingForKeyedSource = Boolean(effectiveKey) && !matchedSource && Boolean(canonicalKey) && v1Loading;
+  const streamReady = !requestedSourceMissing && !detailLoading && !waitingForKeyedSource && (!canonicalKey || !v1Loading || Boolean(signedStreamPath));
   const streamUrl = !transport.isDemoMode() && streamReady
     ? signedStreamPath
       ? transport.resolveMediaUrl(signedStreamPath)
-      : transport.resolvePlayUrl(metaId, fileKey)
+      : transport.resolvePlayUrl(metaId, primarySourceFileKey || fileKey)
     : '';
   const absPlayUrl = signedStreamPath
     ? transport.resolveAbsoluteUrl(signedStreamPath)
-    : transport.resolveAbsolutePlayUrl(metaId, fileKey);
-  const totalSec = duration || detail?.duration || 7200;
+    : transport.resolveAbsolutePlayUrl(metaId, primarySourceFileKey || fileKey);
+  // Never invent a two-hour cut while metadata is pending or a link has expired.
+  const sourceSeconds = Number(primarySource?.duration_sec || 0);
+  const catalogSeconds = v1Sources.length <= 1 && !requestedSourceMissing ? Number(detail?.duration || 0) : 0;
+  const totalSec = [duration, sourceSeconds, catalogSeconds].find(n => Number.isFinite(n) && n > 0) ?? 0;
+
+  const activeSourceToken = useNativeMpv
+    ? streamReady && absPlayUrl
+      ? `mpv:${metaId}:${primarySourceFileKey}:${absPlayUrl}`
+      : ''
+    : streamUrl
+      ? `web:${metaId}:${primarySourceFileKey}:${streamUrl}`
+      : '';
+
+  const playbackSessionRef = useRef<PlaybackSessionState>(createEmptyPlaybackSession('', metaId, '', ''));
+  const activeSourceTokenRef = useRef(activeSourceToken);
+  activeSourceTokenRef.current = activeSourceToken;
+  const totalSecRef = useRef({ token: activeSourceToken, seconds: totalSec });
+  totalSecRef.current = { token: activeSourceToken, seconds: totalSec };
+  const useNativeMpvRef = useRef(useNativeMpv);
+  useNativeMpvRef.current = useNativeMpv;
+  const initialSeekConsumedRef = useRef(false);
+  const missingKeyNotifiedRef = useRef('');
+  const lastKeepaliveSigRef = useRef('');
+  const retryPosition = useRef<{ token: string; time: number } | null>(null);
+  const unmountedRef = useRef(false);
+
+  const isCurrentVideoEvent = (v: HTMLVideoElement): boolean =>
+    Boolean(
+      !unmountedRef.current &&
+      streamUrl &&
+      activeSourceToken &&
+      activeSourceToken === activeSourceTokenRef.current &&
+      v === videoRef.current &&
+      v.getAttribute('src') === streamUrl,
+    );
+
+  const handleRetryPlay = () => {
+    const v = videoRef.current;
+    if (!v || !streamUrl || v.getAttribute('src') !== streamUrl) return;
+    const last = playbackSessionRef.current;
+    if (activeSourceToken && last.sourceToken === activeSourceToken && last.position > 0) {
+      retryPosition.current = { token: activeSourceToken, time: last.position };
+    }
+    setPlayError('');
+    setBuffering(true);
+    v.load();
+    void v.play().catch(() => {});
+  };
+
+  const flushPlaybackSession = (session: PlaybackSessionState, keepalive: boolean) => {
+    if (!session.metaId || !session.sourceToken || session.flushed || transport.isDemoMode()) return;
+    if (!session.hasPlayed) return;
+
+    let pos = session.position;
+    let dur = session.duration;
+    let ended = session.ended;
+
+    if (!useNativeMpvRef.current) {
+      const v = videoRef.current;
+      // 仅当 DOM video 仍绑定到同一 streamUrl 且已就绪时读取实时位置；卸载或切源时回退到 session 快照。
+      if (
+        v &&
+        !v.error &&
+        session.metadataReady &&
+        session.streamUrl &&
+        v.getAttribute('src') === session.streamUrl &&
+        v.readyState >= 1 &&
+        Number.isFinite(v.currentTime)
+      ) {
+        pos = v.currentTime;
+        if (Number.isFinite(v.duration) && v.duration > 0) dur = v.duration;
+        ended = ended || v.ended;
+      }
+    } else {
+      const st = nativeStateRef.current;
+      if (st && Number.isFinite(st.position) && st.position > 0) {
+        pos = st.position;
+        if (Number.isFinite(st.duration) && st.duration > 0) dur = st.duration;
+      }
+    }
+
+    const effectiveDur = Number.isFinite(dur) && dur > 0 ? dur
+      : totalSecRef.current.token === session.sourceToken ? totalSecRef.current.seconds : 0;
+    const finished = useNativeMpvRef.current ? effectiveDur > 0 && pos / effectiveDur >= 0.95 : ended;
+    if (!(pos > 5 || finished)) return;
+
+    const sig = `${session.metaId}|${session.fileKey}|${Math.floor(pos)}|${finished ? 1 : 0}`;
+    if (keepalive && lastKeepaliveSigRef.current === sig) return;
+    if (keepalive) {
+      lastKeepaliveSigRef.current = sig;
+    }
+
+    void reportHistory(session.metaId, pos, effectiveDur, finished, {
+      fileKey: session.fileKey || undefined,
+      keepalive,
+      clientTsMs: Date.now(),
+    });
+  };
+
+  const handleSwitchSource = (nextKey: string) => {
+    if (!nextKey || nextKey === primarySourceFileKey) return;
+    const prevSession = playbackSessionRef.current;
+    flushPlaybackSession(prevSession, true);
+    prevSession.flushed = true;
+    playbackSessionRef.current = createEmptyPlaybackSession('', metaId, '', '');
+    initialSeekConsumedRef.current = true;
+    retryPosition.current = null;
+    videoRef.current?.pause();
+    setCurrentTime(0);
+    setDuration(0);
+    setPlaying(false);
+    setPlayError('');
+    setBuffering(true);
+    if (useNativeMpv) nativeStateRef.current = null;
+    setActiveKeyOverride(nextKey);
+    const updated = new URLSearchParams(searchParams);
+    updated.set('key', nextKey);
+    updated.delete('t');
+    navigate({ search: updated.toString() }, { replace: true });
+    void saveStreamChoice(metaId, nextKey);
+    flashHud('已切换片源版本');
+  };
+
+  const routeKey = `${metaId}|${fileKey}|${validStartSec}`;
+  const prevRouteKeyRef = useRef(routeKey);
+  useEffect(() => {
+    if (prevRouteKeyRef.current === routeKey) return;
+    prevRouteKeyRef.current = routeKey;
+    setActiveKeyOverride('');
+    initialSeekConsumedRef.current = false;
+    missingKeyNotifiedRef.current = '';
+    setCurrentTime(fileKey ? 0 : validStartSec);
+    setDuration(0);
+  }, [routeKey, fileKey, validStartSec]);
+
+  useEffect(() => {
+    if (!requestedSourceMissing) return;
+    const notifyKey = `${metaId}|${fileKey}|${validStartSec}`;
+    if (missingKeyNotifiedRef.current === notifyKey) return;
+    missingKeyNotifiedRef.current = notifyKey;
+    pushToast('原版本暂时不可用，已保留进度。请在详情中选择可播版本。', 'info');
+    navigate('/item/' + metaId, { replace: true });
+  }, [requestedSourceMissing, validStartSec, metaId, fileKey, pushToast, navigate]);
+
+  useLayoutEffect(() => {
+    const prev = playbackSessionRef.current;
+    if (prev.sourceToken === activeSourceToken) return;
+    if (prev.sourceToken) {
+      flushPlaybackSession(prev, true);
+      prev.flushed = true;
+    }
+    lastKeepaliveSigRef.current = '';
+    setPlayError('');
+    playbackSessionRef.current = createEmptyPlaybackSession(
+      activeSourceToken,
+      metaId,
+      primarySourceFileKey,
+      useNativeMpv ? absPlayUrl : streamUrl,
+    );
+    if (useNativeMpv) {
+      nativeStateRef.current = null;
+    }
+  }, [activeSourceToken, metaId, primarySourceFileKey, streamUrl, absPlayUrl, useNativeMpv]);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    retryPosition.current = null;
+  }, [activeSourceToken]);
 
   // Tauri 2 原生 libmpv 硬解播放加载与 250ms 状态同步 + 退出零残留停止
   useEffect(() => {
-    if (!useNativeMpv || !absPlayUrl || transport.isDemoMode()) return;
+    if (!useNativeMpv || !streamReady || !absPlayUrl || transport.isDemoMode()) return;
     let alive = true;
+    const expectedToken = activeSourceToken;
+    setUsedSmb(false);
     const sub = subtitles.find((s) => s.id === selectedSubId);
     const subAbs = sub?.url ? transport.resolveAbsoluteUrl(sub.url) : '';
     void desktopBridge
       .mpvLoad({
         url: absPlayUrl,
         title: `${detail?.number || ''} ${detail?.title || ''}`.trim() || `AVera #${metaId}`,
-        startSec,
+        startSec: effectiveStartSec,
         subtitleUrl: subAbs,
         smbPath: primarySource?.desktop_smb_path || '',
         authToken: transport.getConfig().token,
@@ -215,7 +458,7 @@ export const PlayerPage: React.FC = () => {
         vo: 'gpu-next',
       })
       .then((res) => {
-        if (!alive || !res) return;
+        if (!alive || !res || activeSourceTokenRef.current !== expectedToken) return;
         setUsedSmb(Boolean(res.used_smb));
         if (!res.ok && res.error) {
           pushToast(`libmpv 起播失败：${res.error}`, 'danger');
@@ -224,8 +467,31 @@ export const PlayerPage: React.FC = () => {
 
     const poll = window.setInterval(async () => {
       const st = await desktopBridge.mpvGetState();
-      if (!alive || !st) return;
+      if (!alive || !st || activeSourceTokenRef.current !== expectedToken) return;
       nativeStateRef.current = st;
+      const session = playbackSessionRef.current;
+      if (session.sourceToken === activeSourceTokenRef.current) {
+        if (st.duration > 0) session.duration = st.duration;
+        session.paused = !st.playing || st.paused;
+        if (st.playing && !st.paused && Number.isFinite(st.position)) {
+          if (session.playingStartedAtPos === null) {
+            session.playingStartedAtPos = st.position;
+            session.playingStartedAtMs = Date.now();
+          } else if (
+            Math.abs(st.position - session.playingStartedAtPos) >= 0.5 ||
+            (session.playingStartedAtMs !== null && Date.now() - session.playingStartedAtMs >= 1000 && st.position > 0)
+          ) {
+            session.hasPlayed = true;
+            initialSeekConsumedRef.current = true;
+          }
+          if (session.hasPlayed) {
+            session.position = st.position;
+            if (st.duration > 0 && st.position / st.duration >= 0.95) {
+              session.ended = true;
+            }
+          }
+        }
+      }
       setNativeState(st);
       setPlaying(st.playing && !st.paused);
       if (st.duration > 0) setDuration(st.duration);
@@ -236,9 +502,10 @@ export const PlayerPage: React.FC = () => {
     return () => {
       alive = false;
       window.clearInterval(poll);
+      nativeStateRef.current = null;
       void desktopBridge.mpvStop();
     };
-  }, [useNativeMpv, absPlayUrl, metaId, startSec, primarySource?.desktop_smb_path]);
+  }, [useNativeMpv, streamReady, absPlayUrl, metaId, effectiveStartSec, primarySource?.desktop_smb_path]);
 
   // 自动隐藏播控栏（3.5s 无鼠标移动且正在播放）
   const bumpChrome = () => {
@@ -312,38 +579,53 @@ export const PlayerPage: React.FC = () => {
     return () => URL.revokeObjectURL(url);
   }, [rawVtt, subOffset, useNativeMpv]);
 
-  // 定期上报播放进度（支持 Web HTML5 与桌面原生 libmpv 双模式）
+  // 定期上报播放进度（支持 Web HTML5 与桌面原生 libmpv 双模式，补齐 pagehide/切后台/卸载兜底）
   useEffect(() => {
     if (!metaId || transport.isDemoMode()) return;
+    if (playbackSessionRef.current.metaId === metaId) {
+      playbackSessionRef.current.flushed = false;
+    }
+
     const idTimer = window.setInterval(() => {
-      if (useNativeMpv) {
-        const st = nativeStateRef.current;
-        if (st && st.playing && !st.paused && st.position > 5) {
-          void reportHistory(metaId, st.position, st.duration || totalSec, false);
-        }
-        return;
-      }
-      const v = videoRef.current;
-      if (v && !v.paused && v.currentTime > 5) {
-        void reportHistory(metaId, v.currentTime, v.duration || totalSec, false);
-      }
+      const session = playbackSessionRef.current;
+      if (session.metaId !== metaId || !session.hasPlayed || session.paused) return;
+      if (!useNativeMpv && videoRef.current?.paused) return;
+      flushPlaybackSession(session, false);
     }, 15000);
-    return () => {
-      window.clearInterval(idTimer);
-      if (useNativeMpv) {
-        const st = nativeStateRef.current;
-        if (st && st.position > 5) {
-          const done = st.duration > 0 && st.position / st.duration >= 0.95;
-          void reportHistory(metaId, st.position, st.duration || totalSec, done);
-        }
-        return;
-      }
-      const v = videoRef.current;
-      if (v && v.currentTime > 5) {
-        void reportHistory(metaId, v.currentTime, v.duration || totalSec, v.ended);
+
+    const onPageHide = () => {
+      flushPlaybackSession(playbackSessionRef.current, true);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPlaybackSession(playbackSessionRef.current, true);
       }
     };
-  }, [metaId, totalSec, useNativeMpv]);
+
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      window.clearInterval(idTimer);
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      const session = playbackSessionRef.current;
+      if (session.metaId === metaId && session.hasPlayed) {
+        flushPlaybackSession(session, true);
+        session.flushed = true;
+      }
+    };
+  }, [metaId, useNativeMpv]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    return () => {
+      if (!v || v.isConnected) return;
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
+    };
+  }, [streamUrl]);
 
   // 「只看剧情」自动跳过非剧情幕（带 1.5s 回看胶囊）
   useEffect(() => {
@@ -368,7 +650,7 @@ export const PlayerPage: React.FC = () => {
   }, [plotOnly, currentTime, chapters, pushToast, useNativeMpv]);
 
   const seekTo = (sec: number) => {
-    const clamped = Math.max(0, Math.min(totalSec, sec));
+    const clamped = Math.max(0, totalSec > 0 ? Math.min(totalSec, sec) : sec);
     setCurrentTime(clamped);
     if (useNativeMpv) {
       void desktopBridge.mpvCommand('seek', clamped);
@@ -637,38 +919,185 @@ export const PlayerPage: React.FC = () => {
                 muted={muted}
                 playsInline
                 autoPlay
-                onLoadStart={() => {
+                onLoadStart={(e) => {
+                  if (!isCurrentVideoEvent(e.currentTarget)) return;
                   setBuffering(true);
                   setPlayError('');
+                  if (activeSourceToken) {
+                    const session = playbackSessionRef.current;
+                    if (session.sourceToken !== activeSourceToken) {
+                      playbackSessionRef.current = createEmptyPlaybackSession(
+                        activeSourceToken,
+                        metaId,
+                        primarySourceFileKey,
+                        streamUrl,
+                      );
+                    } else {
+                      session.metadataReady = false;
+                      session.hasPlayed = false;
+                      session.playingStartedAtPos = null;
+                      session.playingStartedAtMs = null;
+                      session.position = 0;
+                      session.duration = 0;
+                      session.ended = false;
+                      session.paused = true;
+                    }
+                  }
                 }}
-                onWaiting={() => setBuffering(true)}
-                onCanPlay={() => {
+                onWaiting={(e) => {
+                  if (!isCurrentVideoEvent(e.currentTarget)) return;
+                  setBuffering(true);
+                }}
+                onCanPlay={(e) => {
+                  if (!isCurrentVideoEvent(e.currentTarget)) return;
                   setBuffering(false);
                   setPlayError('');
                 }}
-                onPlaying={() => {
+                onPlaying={(e) => {
+                  const v = e.currentTarget;
+                  if (!isCurrentVideoEvent(v)) return;
                   setBuffering(false);
                   setPlayError('');
                   setPlaying(true);
+                  const session = playbackSessionRef.current;
+                  if (session.sourceToken === activeSourceToken && session.metadataReady) {
+                    session.paused = false;
+                    if (!session.hasPlayed && !v.seeking && Number.isFinite(v.currentTime)) {
+                      session.playingStartedAtPos = v.currentTime;
+                      session.playingStartedAtMs = Date.now();
+                    }
+                  }
                 }}
-                onError={() => {
+                onError={(e) => {
+                  const v = e.currentTarget;
+                  if (!isCurrentVideoEvent(v)) return;
+                  v.pause();
+                  if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+                  setChromeVisible(true);
                   setBuffering(false);
+                  setPlaying(false);
                   setPlayError(
-                    effectiveRemux
-                      ? '流媒体加载失败，网盘挂载可能波动或编码不受浏览器支持，可点右上角唤起外部播放器。'
-                      : '浏览器直出失败（常见于 HEVC/H.265 编码或网盘短暂波动），可切换 Remux 或唤起外部播放器。',
+                    alternativeVersions.length > 0
+                      ? canSwitchToRemux
+                        ? '这次播放中断了。可以重试、切换封装方式，或手动切换其他版本。'
+                        : '这次播放中断了。可以重试，或手动切换其他版本。'
+                      : canSwitchToRemux
+                        ? '这次播放中断了。可以重试、切换封装方式，或返回详情选择其他版本。'
+                        : '这次播放中断了。可以重试，或返回详情检查片源。',
                   );
                 }}
                 onLoadedMetadata={(e) => {
                   const v = e.currentTarget;
-                  setDuration(v.duration || 0);
+                  if (!isCurrentVideoEvent(v)) return;
+                  setDuration(Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0);
                   v.volume = volume;
-                v.playbackRate = rate;
-                if (startSec > 0) v.currentTime = startSec;
-              }}
-              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-              onPlay={() => setPlaying(true)}
-              onPause={() => setPlaying(false)}
+                  v.playbackRate = rate;
+                  if (activeSourceToken) {
+                    if (playbackSessionRef.current.sourceToken !== activeSourceToken) {
+                      playbackSessionRef.current = createEmptyPlaybackSession(
+                        activeSourceToken,
+                        metaId,
+                        primarySourceFileKey,
+                        streamUrl,
+                      );
+                    }
+                    const session = playbackSessionRef.current;
+                    session.metadataReady = true;
+                    session.duration = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+                    session.hasPlayed = false;
+                    session.playingStartedAtPos = null;
+                    session.playingStartedAtMs = null;
+                    session.position = 0;
+                    session.ended = false;
+                    session.paused = v.paused;
+                  }
+                  if (retryPosition.current && retryPosition.current.token === activeSourceToken) {
+                    v.currentTime = retryPosition.current.time;
+                    setCurrentTime(v.currentTime);
+                    retryPosition.current = null;
+                  } else if (effectiveStartSec > 0 && !initialSeekConsumedRef.current) {
+                    v.currentTime = effectiveStartSec;
+                    setCurrentTime(effectiveStartSec);
+                  }
+                }}
+                onSeeked={(e) => {
+                  const v = e.currentTarget;
+                  if (!isCurrentVideoEvent(v)) return;
+                  const session = playbackSessionRef.current;
+                  if (session.sourceToken !== activeSourceToken || !session.metadataReady || v.error) return;
+                  if (!Number.isFinite(v.currentTime)) return;
+                  if (!session.hasPlayed) {
+                    session.playingStartedAtPos = v.currentTime;
+                    session.playingStartedAtMs = v.paused ? null : Date.now();
+                  } else {
+                    session.position = v.currentTime;
+                    session.ended = v.ended;
+                  }
+                }}
+                onTimeUpdate={(e) => {
+                  const v = e.currentTarget;
+                  if (!isCurrentVideoEvent(v)) return;
+                  setCurrentTime(v.currentTime);
+                  const session = playbackSessionRef.current;
+                  if (session.sourceToken !== activeSourceToken || !session.metadataReady || v.error) return;
+                  const t = v.currentTime;
+                  if (!Number.isFinite(t)) return;
+                  if (Number.isFinite(v.duration) && v.duration > 0) session.duration = v.duration;
+                  session.paused = v.paused;
+                  if (!session.hasPlayed) {
+                    if (!v.paused && !v.seeking && v.readyState >= 2) {
+                      if (session.playingStartedAtPos === null) {
+                        session.playingStartedAtPos = t;
+                        session.playingStartedAtMs = Date.now();
+                      } else if (
+                        Math.abs(t - session.playingStartedAtPos) >= 0.5 ||
+                        (session.playingStartedAtMs !== null && Date.now() - session.playingStartedAtMs >= 1000 && t > 0)
+                      ) {
+                        session.hasPlayed = true;
+                        initialSeekConsumedRef.current = true;
+                        session.position = t;
+                        session.ended = v.ended;
+                      }
+                    }
+                  } else if (!v.seeking) {
+                    session.position = t;
+                    session.ended = v.ended;
+                  }
+                }}
+                onPlay={(e) => {
+                  if (!isCurrentVideoEvent(e.currentTarget)) return;
+                  setPlaying(true);
+                }}
+                onPause={(e) => {
+                  const v = e.currentTarget;
+                  if (!isCurrentVideoEvent(v)) return;
+                  setPlaying(false);
+                  const session = playbackSessionRef.current;
+                  if (session.sourceToken === activeSourceToken && session.metadataReady) {
+                    session.paused = true;
+                    if (session.hasPlayed && !v.error && Number.isFinite(v.currentTime)) {
+                      session.position = v.currentTime;
+                      session.ended = v.ended;
+                    }
+                  }
+                }}
+                onEnded={(e) => {
+                  const v = e.currentTarget;
+                  if (!isCurrentVideoEvent(v)) return;
+                  setPlaying(false);
+                  const session = playbackSessionRef.current;
+                  if (session.sourceToken === activeSourceToken && session.metadataReady && session.hasPlayed) {
+                    session.paused = true;
+                    session.ended = true;
+                    if (Number.isFinite(v.duration) && v.duration > 0) {
+                      session.duration = v.duration;
+                      session.position = v.duration;
+                    } else if (Number.isFinite(v.currentTime)) {
+                      session.position = v.currentTime;
+                    }
+                    flushPlaybackSession(session, true);
+                  }
+                }}
               className={
                 aspectMode === 'cover'
                   ? 'w-full h-full object-cover'
@@ -696,8 +1125,27 @@ export const PlayerPage: React.FC = () => {
                 >
                   <div className="glass-bar edge-light rounded-3xl p-5 max-w-md text-center space-y-3">
                     <div className="text-sm font-semibold text-white">{playError}</div>
+                    {alternativeVersions.length > 0 ? (
+                      <div className="space-y-1.5 pt-1">
+                        <div className="text-[11px] text-[var(--text-dim)]">手动切换其他版本（从头播放）</div>
+                        <div className="flex flex-wrap items-center justify-center gap-1.5 max-h-28 overflow-y-auto">
+                          {alternativeVersions.map((opt) => (
+                            <GlassCapsule
+                              key={opt.key}
+                              size="sm"
+                              onClick={() => handleSwitchSource(opt.key)}
+                            >
+                              {opt.label}
+                            </GlassCapsule>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
                     <div className="flex flex-wrap items-center justify-center gap-2">
-                      {!effectiveRemux ? (
+                      <GlassCapsule size="sm" onClick={handleRetryPlay}>
+                        <RotateCcw className="w-3 h-3" /> 重试
+                      </GlassCapsule>
+                      {canSwitchToRemux ? (
                         <GlassCapsule size="sm" onClick={() => { setPlayError(''); setRemuxMode('remux'); }}>
                           切换 Remux 重试
                         </GlassCapsule>
@@ -707,6 +1155,18 @@ export const PlayerPage: React.FC = () => {
                         onClick={() => void launchExternalPlayer(prefs.defaultExternalPlayer, primarySource?.desktop_smb_path || absPlayUrl)}
                       >
                         {prefs.defaultExternalPlayer} 直播 <ExternalLink className="w-3 h-3" />
+                      </GlassCapsule>
+                      <GlassCapsule
+                        size="sm"
+                        onClick={() => {
+                          if (metaId > 0) {
+                            navigate(v1Sources.length > 1 ? `/item/${metaId}?tab=files` : `/item/${metaId}`);
+                          } else {
+                            navigate(-1);
+                          }
+                        }}
+                      >
+                        <ArrowLeft className="w-3 h-3" /> {v1Sources.length > 1 ? '返回选版本' : '返回详情'}
                       </GlassCapsule>
                     </div>
                   </div>
@@ -755,6 +1215,7 @@ export const PlayerPage: React.FC = () => {
           <div
             className="relative h-5 flex items-center cursor-pointer group"
             onMouseMove={(e) => {
+              if (!totalSec) return;
               const rect = e.currentTarget.getBoundingClientRect();
               const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
               const sec = pct * totalSec;
@@ -763,12 +1224,13 @@ export const PlayerPage: React.FC = () => {
             }}
             onMouseLeave={() => setHoverBar(null)}
             onClick={(e) => {
+              if (!totalSec) return;
               const rect = e.currentTarget.getBoundingClientRect();
               const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
               seekTo(pct * totalSec);
             }}
           >
-            {hoverBar ? (
+            {totalSec > 0 && hoverBar ? (
               <div
                 className="absolute bottom-7 -translate-x-1/2 rounded-2xl glass-bar edge-light overflow-hidden pointer-events-none shadow-2xl"
                 style={{ left: `${Math.min(90, Math.max(10, hoverBar.pct * 100))}%` }}
@@ -786,7 +1248,7 @@ export const PlayerPage: React.FC = () => {
             ) : null}
 
             <div className="w-full h-1.5 group-hover:h-2.5 transition-all rounded-full bg-white/15 overflow-hidden relative">
-              {chapters.map((ch) => {
+              {totalSec > 0 && chapters.map((ch) => {
                 const left = (ch.start_ms / 1000 / totalSec) * 100;
                 const width = Math.max(1, ((ch.end_ms - ch.start_ms) / 1000 / totalSec) * 100);
                 return (
@@ -807,7 +1269,7 @@ export const PlayerPage: React.FC = () => {
               })}
 
               {/* 弹幕笔记标记点 */}
-              {annotations.map((a) => (
+              {totalSec > 0 && annotations.map((a) => (
                 <div
                   key={a.id}
                   className="absolute top-0 bottom-0 w-1 bg-[var(--gold)] z-10"
@@ -818,7 +1280,7 @@ export const PlayerPage: React.FC = () => {
               <div
                 className="absolute inset-y-0 left-0 rounded-full"
                 style={{
-                  width: `${Math.min(100, (currentTime / Math.max(1, totalSec)) * 100)}%`,
+                  width: `${Math.min(100, totalSec ? (currentTime / totalSec) * 100 : 0)}%`,
                   background: 'linear-gradient(90deg, var(--accent), var(--accent-2))',
                 }}
               />
@@ -844,7 +1306,7 @@ export const PlayerPage: React.FC = () => {
               </GlassIconButton>
 
               <span className="text-xs text-white/90 tabular-nums">
-                {formatTime(currentTime)} <span className="text-white/45">/ {formatTime(totalSec)}</span>
+                {formatTime(currentTime)} <span className="text-white/45">/ {totalSec > 0 ? formatTime(totalSec) : '—'}</span>
               </span>
             </div>
 
@@ -853,12 +1315,7 @@ export const PlayerPage: React.FC = () => {
                 <select
                   aria-label="切换片源版本"
                   value={primarySource?.id ? `f${primarySource.id}` : ''}
-                  onChange={(e) => {
-                    const nextKey = e.target.value;
-                    setActiveKeyOverride(nextKey);
-                    void saveStreamChoice(metaId, nextKey);
-                    flashHud('已切换片源版本');
-                  }}
+                  onChange={(e) => handleSwitchSource(e.target.value)}
                   className="px-2.5 py-1 rounded-full bg-white/10 border border-white/15 text-xs text-white cursor-pointer"
                 >
                   {v1Sources.map((s, idx) => (

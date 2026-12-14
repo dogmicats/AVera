@@ -200,7 +200,7 @@ class JvedioImporter:
                     sc_int = max(1, min(5, int(round(float(rec["rating"])))))
                     uconn.execute(
                         "INSERT INTO user_ratings(user_id, canonical_key, score, updated_at) VALUES(?,?,?,?) "
-                        "ON CONFLICT(user_id, canonical_key) DO UPDATE SET score=MAX(user_ratings.score, excluded.score), updated_at=excluded.updated_at",
+                        "ON CONFLICT(user_id, canonical_key) DO NOTHING",
                         (int(user_id), ck, sc_int, now),
                     )
                     touched = True
@@ -208,7 +208,7 @@ class JvedioImporter:
                     uconn.execute(
                         "INSERT INTO history(user_id, canonical_key, position, duration, played_at, client_ts, finished, plays) "
                         "VALUES(?,?,0,0,?,0,1,1) "
-                        "ON CONFLICT(user_id, canonical_key) DO UPDATE SET finished=1, plays=MAX(history.plays, 1)",
+                        "ON CONFLICT(user_id, canonical_key) DO NOTHING",
                         (int(user_id), ck, now),
                     )
                     touched = True

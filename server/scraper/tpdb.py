@@ -107,6 +107,7 @@ class ThePornDBClient:
         self.proxy_router = proxy_router
         self._transport = transport
         self.last_network_error = False
+        self.last_response_invalid = False
         self.timeout = max(3.0, min(30.0, float(timeout)))
 
     @property
@@ -115,6 +116,7 @@ class ThePornDBClient:
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         self.last_network_error = False
+        self.last_response_invalid = False
         if not self.configured:
             return {}
         url = f"{self.base_url}{path}"
@@ -138,13 +140,16 @@ class ThePornDBClient:
             with httpx.Client(**kw) as hc:
                 resp = hc.get(url, params=params or {})
             if resp.status_code != 200:
+                self.last_network_error = True
                 return {}
             body = resp.json()
+            self.last_response_invalid = not isinstance(body, dict) or not isinstance(body.get("data"), list)
             return body if isinstance(body, dict) else {}
         except (httpx.HTTPError, OSError):
             self.last_network_error = True
             return {}
         except Exception:
+            self.last_response_invalid = True
             return {}
 
     def search_scenes(self, query: str = "", *, oshash: str = "", limit: int = 8) -> list[dict[str, Any]]:
@@ -177,10 +182,10 @@ class ThePornDBClient:
         rows = body.get("data") if isinstance(body.get("data"), list) else []
         return [n for n in (_normalize_tpdb_performer(r) for r in rows) if n and n.get("external_id")]
 
-    def get_performer_scenes(self, performer_id: str, *, limit: int = 25) -> list[dict[str, Any]]:
+    def get_performer_scenes(self, performer_id: str, *, limit: int = 25, page: int = 1) -> list[dict[str, Any]]:
         pid = (performer_id or "").strip()
         if not pid or not self.configured:
             return []
-        body = self._get("/scenes", {"performers": pid, "orderBy": "date", "per_page": max(1, min(50, int(limit)))})
+        body = self._get("/scenes", {"performers": pid, "orderBy": "date", "page": max(1, page), "per_page": max(1, min(50, int(limit)))})
         rows = body.get("data") if isinstance(body.get("data"), list) else []
         return [n for n in (_normalize_tpdb_scene(r) for r in rows) if n and n.get("scene_id")]

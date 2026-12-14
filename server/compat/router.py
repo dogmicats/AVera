@@ -15,6 +15,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from server.domains import playback_history
 from server.ai.search_and_curate import era_and_prefix, watch_weight
 from server.api.v1.router import get_ctx, require_user
 from server.auth import AuthPrincipal
@@ -472,7 +473,7 @@ def build_compat_router() -> APIRouter:
             pass
         with ctx.db.user_db() as uconn:
             cw_rows = uconn.execute(
-                "SELECT canonical_key, position, duration, played_at, client_ts FROM history "
+                "SELECT canonical_key, position, duration, played_at, client_ts, file_key, source_stamp FROM history "
                 "WHERE user_id = ? AND finished = 0 ORDER BY played_at DESC LIMIT 12",
                 (principal.user_id,),
             ).fetchall()
@@ -493,11 +494,13 @@ def build_compat_router() -> APIRouter:
                         if str(s["library_key"] or "") in allowed_libs
                     }
                     by_ck = {k: v for k, v in by_ck.items() if int(v["id"]) in ok_ids}
+            versions = playback_history.sources_for(ctx.db, cks, allowed_libs)
             for hr in cw_rows:
                 base = by_ck.get(hr["canonical_key"])
                 if base:
                     cw_items.append({
                         **base,
+                        **playback_history.resume_fields(hr, versions[hr["canonical_key"]]),
                         "position": round(float(hr["position"]), 1),
                         "duration": round(float(hr["duration"]), 1),
                         "client_ts": int(hr["client_ts"] or 0),
@@ -722,13 +725,14 @@ def build_compat_router() -> APIRouter:
                 "SELECT 1 FROM favorites WHERE user_id = ? AND canonical_key = ?", (principal.user_id, ck)
             ).fetchone()
             hist = uconn.execute(
-                "SELECT position, duration, finished FROM history WHERE user_id = ? AND canonical_key = ?",
+                "SELECT position, duration, finished, file_key, source_stamp FROM history WHERE user_id = ? AND canonical_key = ?",
                 (principal.user_id, ck),
             ).fetchone()
         data["favorite"] = bool(fav)
         data["position"] = round(float(hist["position"]), 1) if hist else 0
         data["duration"] = round(float(hist["duration"]), 1) if hist else 0
         data["finished"] = bool(hist["finished"]) if hist else False
+        data.update(playback_history.detail_fields(ctx.db, principal.user_id, ck, hist, allowed_libs))
         # M3.5 full item enrichment: stills, trailers, comments, ratings, collections, watch_later, meta_override
         raw_stills = [str(u) for u in json.loads(row["extrafanart_json"] or "[]") if u][:12]
         stills = [ctx.public_image_url(u) for u in raw_stills]
@@ -885,7 +889,7 @@ def build_compat_router() -> APIRouter:
         with ctx.db.user_db() as uconn:
             total = int(uconn.execute(f"SELECT COUNT(*) FROM history {clause}", (principal.user_id,)).fetchone()[0])
             rows = uconn.execute(
-                f"SELECT canonical_key, position, duration, played_at, client_ts, finished, plays FROM history {clause} "
+                f"SELECT canonical_key, position, duration, played_at, client_ts, finished, plays,file_key,source_stamp FROM history {clause} "
                 f"ORDER BY {order_sql} LIMIT ? OFFSET ?",
                 (principal.user_id, limit, offset),
             ).fetchall()
@@ -908,13 +912,16 @@ def build_compat_router() -> APIRouter:
         if cks:
             with ctx.db.catalog_db() as cconn:
                 by_ck = _fetch_cards_by_cks(cconn, cks, ctx)
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        versions = playback_history.sources_for(ctx.db, cks, allowed)
         items = []
         for r in rows:
             base = by_ck.get(r["canonical_key"])
-            if not base:
+            if not base or (allowed is not None and not versions[r["canonical_key"]]):
                 continue
             items.append({
                 **base,
+                **playback_history.resume_fields(r, versions[r["canonical_key"]]),
                 "position": round(float(r["position"]), 1),
                 "duration": round(float(r["duration"]), 1),
                 "played_at": r["played_at"],
@@ -927,12 +934,11 @@ def build_compat_router() -> APIRouter:
         return {"items": items, "total": total}
 
     @router.post("/history")
-    async def compat_history_upsert(
-        request: Request,
+    def compat_history_upsert(
+        body: dict[str, Any],
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        body = await request.json()
         try:
             mid = int(body.get("metadata_id"))
         except (TypeError, ValueError):
@@ -940,33 +946,20 @@ def build_compat_router() -> APIRouter:
         with ctx.db.catalog_db() as cconn:
             row = _resolve_item_row(cconn, mid)
         ck = row["canonical_key"] if row else f"LEGACY-ID-{mid}"
-        pos = max(0.0, float(body.get("position") or 0))
-        dur = max(0.0, float(body.get("duration") or 0))
+        assert_item_allowed(ctx, principal, canonical_key=ck)
         try:
-            client_ts = max(0, int(body.get("client_ts") or 0))
-        except (TypeError, ValueError):
-            client_ts = 0
-        finished = 1 if (body.get("finished") or (dur and pos >= dur * FINISH_RATIO)) else 0
-        if not finished and pos < 5:
-            return {"ok": True, "skipped": True}
-        now = utc_now_iso()
-        with ctx.db.user_db() as uconn:
-            uconn.execute(
-                "INSERT INTO history(user_id, canonical_key, position, duration, played_at, client_ts, finished, plays) "
-                "VALUES(?,?,?,?,?,?,?,1) "
-                "ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
-                "position=CASE WHEN excluded.client_ts = 0 OR excluded.client_ts >= history.client_ts THEN excluded.position ELSE history.position END, "
-                "duration=MAX(history.duration, excluded.duration), "
-                "played_at=CASE WHEN excluded.client_ts = 0 OR excluded.client_ts >= history.client_ts THEN excluded.played_at ELSE history.played_at END, "
-                "client_ts=MAX(history.client_ts, excluded.client_ts), "
-                "finished=MAX(history.finished, excluded.finished), "
-                "plays=history.plays + (CASE WHEN julianday(excluded.played_at) - julianday(history.played_at) >= 0.020833 THEN 1 ELSE 0 END)",
-                (principal.user_id, ck, pos, dur, now, client_ts, finished),
+            pos = max(0.0, float(body.get("position") or 0))
+            dur = max(0.0, float(body.get("duration") or 0))
+            finished = bool(body.get("finished") or (dur and pos >= dur * FINISH_RATIO))
+            local_hour = int(body["local_hour"]) if body.get("local_hour") is not None else -1
+            h = playback_history.save_progress(
+                ctx.db, principal.user_id, ck, pos, dur, finished, body.get("client_ts"), body.get("client_ts_ms"),
+                body.get("file_key"), resolve_allowed_library_keys(ctx, principal),
             )
-            h = uconn.execute(
-                "SELECT position, duration, finished, client_ts FROM history WHERE user_id = ? AND canonical_key = ?",
-                (principal.user_id, ck),
-            ).fetchone()
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail="此版本或进度无效，请重新打开影片。") from exc
+        if h.get("skipped") or h.get("stale_ignored"):
+            return h
         # Append play_progress sample for watch-stats engine compatibility
         if dur > 0:
             ctx.search_stats_tier.add_play_sample(
@@ -975,7 +968,7 @@ def build_compat_router() -> APIRouter:
                 duration=dur,
                 src="legacy",
                 local_date=str(body.get("local_date") or ""),
-                local_hour=int(body.get("local_hour") if body.get("local_hour") is not None else -1),
+                local_hour=local_hour,
                 user_id=principal.user_id,
             )
         return {
@@ -1020,7 +1013,7 @@ def build_compat_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.backup.latest_rollback_info()
+        return ctx.backup.latest_rollback_info(user_id=_user.user_id)
 
     @router.post("/backup/rollback")
     def compat_rollback(

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from '@tanstack/react-query';
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import {
   fetchV1Libraries as fetchV1LibrariesForDiscovery,
@@ -69,6 +69,9 @@ const SORT_OPTIONS = [
 const MARK_OPTIONS = ['中字', '4K', '无码', '破解', '流出'];
 
 const LANDSCAPE_CHANNELS = new Set(['western', 'cn_studio', 'cn', 'cn_selfie', 'fc2']);
+const ACTIVE_SCAN_STATUSES = new Set(['queued', 'scanning']);
+const PROBLEM_SCAN_STATUSES = new Set(['offline', 'partial', 'error']);
+type BrowsePage = Awaited<ReturnType<typeof fetchBrowse>>;
 const libraryLabel = (lib: LibraryInfo) => lib.disambiguator ? `${lib.name} · ${lib.disambiguator}` : lib.name;
 
 const AGE_BANDS: Array<{ key: string; label: string; min?: number; max?: number }> = [
@@ -504,152 +507,438 @@ export const LibraryPage: React.FC = () => {
   const from = [activeGroup?.filter.year_from, yearFrom.trim()].filter(Boolean).sort().at(-1);
   const to = [activeGroup?.filter.year_to, yearTo.trim()].filter(Boolean).sort()[0];
 
+  const browseFilterKey = useMemo(
+    () => ({
+      effectiveQuery,
+      contentType,
+      seriesCollapse,
+      activeGroupKey,
+      qmode,
+      sort,
+      order,
+      libraryIds,
+      marks,
+      minRating,
+      minScore,
+      watchState,
+      watchLaterOnly,
+      multiOnly,
+      onlineOnly,
+      from,
+      to,
+      prefix,
+      studio,
+      series,
+      director,
+      tagNames,
+      ageBand,
+      femaleN,
+      femaleMin,
+      maleN,
+      maleMin,
+      collectionId,
+      facetKind,
+      facetName,
+    }),
+    [
+      effectiveQuery,
+      contentType,
+      seriesCollapse,
+      activeGroupKey,
+      qmode,
+      sort,
+      order,
+      libraryIds,
+      marks,
+      minRating,
+      minScore,
+      watchState,
+      watchLaterOnly,
+      multiOnly,
+      onlineOnly,
+      from,
+      to,
+      prefix,
+      studio,
+      series,
+      director,
+      tagNames,
+      ageBand,
+      femaleN,
+      femaleMin,
+      maleN,
+      maleMin,
+      collectionId,
+      facetKind,
+      facetName,
+    ],
+  );
+  const browseQueryKey = useMemo(() => ['browse', browseFilterKey] as const, [browseFilterKey]);
+  const browseSignature = useMemo(() => JSON.stringify(browseFilterKey), [browseFilterKey]);
+  const latestBrowseSignatureRef = useRef(browseSignature);
+  latestBrowseSignatureRef.current = browseSignature;
+
+  const fetchBrowsePage = (offset: number) =>
+    fetchBrowse({
+      limit: 48,
+      offset,
+      q: effectiveQuery,
+      contentType,
+      seriesCollapse: seriesChannel && seriesCollapse,
+      groupKey: activeGroupKey,
+      qmode,
+      sort,
+      order,
+      libraryIds,
+      marks,
+      minRating,
+      minScore: minScore > 0 ? minScore : undefined,
+      state: watchState || undefined,
+      watchLater: watchLaterOnly || undefined,
+      multiVersion: multiOnly || undefined,
+      onlineOnly: onlineOnly || undefined,
+      yearFrom: from,
+      yearTo: to,
+      prefix: prefix.trim() || undefined,
+      studio: studio.trim() || undefined,
+      series: series.trim() || undefined,
+      director: director.trim() || undefined,
+      tagNames: tagNames.length > 0 ? tagNames : undefined,
+      collectionId: collectionId > 0 ? collectionId : undefined,
+      facetKind: facetKind || undefined,
+      facetName: facetName || undefined,
+      castAgeMin: activeAge?.min,
+      castAgeMax: activeAge?.max,
+      castAgeGender: activeAge?.min ? 'female' : undefined,
+      femaleN: femaleN.length > 0 ? femaleN : undefined,
+      femaleMin: femaleMin > 0 ? femaleMin : undefined,
+      maleN: maleN.length > 0 ? maleN : undefined,
+      maleMin: maleMin > 0 ? maleMin : undefined,
+    });
+
   const {
     data,
     isLoading,
     isError,
+    isFetching,
     refetch,
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
   } = useInfiniteQuery({
     enabled: !customWallActive && (!activeGroupKey || !!activeGroup),
-    queryKey: [
-      'browse',
-      {
-        effectiveQuery,
-        contentType,
-        seriesCollapse,
-        activeGroupKey,
-        qmode,
-        sort,
-        order,
-        libraryIds,
-        marks,
-        minRating,
-        minScore,
-        watchState,
-        watchLaterOnly,
-        multiOnly,
-        onlineOnly,
-        from,
-        to,
-        prefix,
-        studio,
-        series,
-        director,
-        tagNames,
-        ageBand,
-        femaleN,
-        femaleMin,
-        maleN,
-        maleMin,
-        collectionId,
-        facetKind,
-        facetName,
-      },
-    ],
+    queryKey: browseQueryKey,
     initialPageParam: 0,
-    queryFn: ({ pageParam }) =>
-      fetchBrowse({
-        limit: 48,
-        offset: pageParam,
-        q: effectiveQuery,
-        contentType,
-        seriesCollapse: seriesChannel && seriesCollapse,
-        groupKey: activeGroupKey,
-        qmode,
-        sort,
-        order,
-        libraryIds,
-        marks,
-        minRating,
-        minScore: minScore > 0 ? minScore : undefined,
-        state: watchState || undefined,
-        watchLater: watchLaterOnly || undefined,
-        multiVersion: multiOnly || undefined,
-        onlineOnly: onlineOnly || undefined,
-        yearFrom: from,
-        yearTo: to,
-        prefix: prefix.trim() || undefined,
-        studio: studio.trim() || undefined,
-        series: series.trim() || undefined,
-        director: director.trim() || undefined,
-        tagNames: tagNames.length > 0 ? tagNames : undefined,
-        collectionId: collectionId > 0 ? collectionId : undefined,
-        facetKind: facetKind || undefined,
-        facetName: facetName || undefined,
-        castAgeMin: activeAge?.min,
-        castAgeMax: activeAge?.max,
-        castAgeGender: activeAge?.min ? 'female' : undefined,
-        femaleN: femaleN.length > 0 ? femaleN : undefined,
-        femaleMin: femaleMin > 0 ? femaleMin : undefined,
-        maleN: maleN.length > 0 ? maleN : undefined,
-        maleMin: maleMin > 0 ? maleMin : undefined,
-      }),
+    queryFn: ({ pageParam }) => fetchBrowsePage(pageParam),
     getNextPageParam: (lastPage) => {
-      const next = (lastPage.offset || 0) + (lastPage.items?.length || 0);
+      if (!lastPage.items?.length) return undefined;
+      const next = (lastPage.offset || 0) + lastPage.items.length;
       return next < (lastPage.total || 0) ? next : undefined;
     },
   });
 
   const rawItems = useMemo(() => data?.pages.flatMap((p) => p.items || []) ?? [], [data]);
-  const total = data?.pages?.[0]?.total ?? rawItems.length;
+  const dedupedRawItems = useMemo(() => {
+    const seen = new Set<number>();
+    const out: MediaItem[] = [];
+    for (const item of rawItems) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+    }
+    return out;
+  }, [rawItems]);
+  const pageCount = data?.pages?.length ?? 0;
+  const lastBrowsePage = pageCount > 0 ? data?.pages[pageCount - 1] : undefined;
+  const browseTotal = lastBrowsePage?.total ?? data?.pages?.[0]?.total ?? dedupedRawItems.length;
 
   // Keep the first cards under the user's finger as the rest of a new disk arrives.
-  // Never activate on an existing full page, saved view or filtered result.
-  const initialBrowse = isAdmin && !customWallActive && !activeGroupKey && !savedView &&
-    !effectiveQuery && !searchParams.toString() && !isLoading && !isError;
+  // Check progress once even if the first 48 are already present. A settled library never polls.
+  const hasActiveFilter = Boolean(
+    contentType ||
+    activeGroupKey ||
+    activePreset ||
+    savedView ||
+    effectiveQuery ||
+    searchParams.toString() ||
+    customWallActive ||
+    libraryIds.length > 0 ||
+    marks.length > 0 ||
+    minRating > 0 ||
+    colorMood ||
+    watchState ||
+    watchLaterOnly ||
+    multiOnly ||
+    onlineOnly ||
+    qmode !== 'and' ||
+    yearFrom.trim() ||
+    yearTo.trim() ||
+    prefix.trim() ||
+    minScore > 0 ||
+    studio.trim() ||
+    series.trim() ||
+    director.trim() ||
+    tagNames.length > 0 ||
+    ageBand ||
+    femaleN.length > 0 ||
+    femaleMin > 0 ||
+    maleN.length > 0 ||
+    maleMin > 0 ||
+    collectionId > 0 ||
+    facetKind ||
+    facetName,
+  );
+  const isDefaultSort = sort === 'recent' && order === 'desc';
+  const initialBrowse = isAdmin && !hasActiveFilter && !isLoading && !isError;
   const [followingScan, setFollowingScan] = useState(false);
-  const watchDiscovery = initialBrowse && (rawItems.length < 48 || followingScan);
-  const initialOrder = useRef<number[]>([]);
-  const items: MediaItem[] = useMemo(() => {
-    if (!initialBrowse || !initialOrder.current.length) return rawItems;
-    const byId = new Map(rawItems.map((item) => [item.id, item]));
-    const stable = initialOrder.current.map((id) => byId.get(id)).filter((item): item is MediaItem => Boolean(item));
-    for (const item of stable) byId.delete(item.id);
-    return [...stable, ...byId.values()];
-  }, [rawItems, initialBrowse]);
-  const [discoverySince, setDiscoverySince] = useState(Date.now);
+  const [scanSessionActive, setScanSessionActive] = useState(false);
+  const [scanKnownTotal, setScanKnownTotal] = useState(0);
+  const [syncedDiscovered, setSyncedDiscovered] = useState(0);
+  const [driftExhaustedTotal, setDriftExhaustedTotal] = useState(0);
+  const [refreshingNextBatch, setRefreshingNextBatch] = useState(false);
+  const watchDiscovery = initialBrowse;
+
   const discovery = useQuery<AveraLibraryDiscovery[]>({
     queryKey: ['v1-libraries-discovery', authUser?.user_id ?? authUser?.id ?? authUser?.username],
     queryFn: fetchV1LibrariesForDiscovery,
     enabled: watchDiscovery,
     retry: false,
     staleTime: 0,
-    refetchInterval: (q) => {
-      if (q.state.status === 'error' || Date.now() - discoverySince >= 60_000) return false;
-      return q.state.data?.some((l) => ['queued', 'scanning'].includes(l.monitor_status ?? '')) ? 1800 : false;
+    refetchInterval: (query) => {
+      if (query.state.status === 'error') return false;
+      return query.state.data?.some((l) => ACTIVE_SCAN_STATUSES.has(l.monitor_status ?? '')) ? 1800 : false;
     },
   });
-  const monitored = watchDiscovery ? discovery.data ?? [] : [];
-  const scanning = monitored.some((lib) => ['queued', 'scanning'].includes(lib.monitor_status ?? ''));
-  const problem = monitored.find((lib) => ['offline', 'partial', 'error'].includes(lib.monitor_status ?? ''));
+  const discoveryDegraded = watchDiscovery && discovery.isError;
+  const monitored = watchDiscovery && !discovery.isError ? discovery.data ?? [] : [];
+  const scanning = monitored.some((lib) => ACTIVE_SCAN_STATUSES.has(lib.monitor_status ?? ''));
+  const problem = scanSessionActive || dedupedRawItems.length < 48
+    ? monitored.find((lib) => PROBLEM_SCAN_STATUSES.has(lib.monitor_status ?? ''))
+    : undefined;
   const discovered = monitored.reduce((sum, lib) => sum + (lib.monitor_status ? Number(lib.item_count || 0) : 0), 0);
-  const hasResults = rawItems.length < 48 && discovered > rawItems.length;
+  const effectiveDiscovered = initialBrowse ? Math.max(discovered, scanKnownTotal) : 0;
+
+  const pinActive = initialBrowse && isDefaultSort && (scanning || scanSessionActive);
+  const pinnedOrderRef = useRef<Map<number, MediaItem>>(new Map());
+  const pinnedSignatureRef = useRef(browseSignature);
+  const items: MediaItem[] = useMemo(() => {
+    if (!pinActive || pinnedSignatureRef.current !== browseSignature || pinnedOrderRef.current.size === 0) {
+      return dedupedRawItems;
+    }
+    const freshById = new Map(dedupedRawItems.map((item) => [item.id, item]));
+    const merged: MediaItem[] = [];
+    for (const [id, pinnedItem] of pinnedOrderRef.current.entries()) {
+      const fresh = freshById.get(id);
+      merged.push(fresh ?? pinnedItem);
+      if (fresh) freshById.delete(id);
+    }
+    for (const item of freshById.values()) {
+      merged.push(item);
+    }
+    return merged;
+  }, [dedupedRawItems, pinActive, browseSignature]);
+
+  const hasUnfetchedDiscovery =
+    initialBrowse && (scanSessionActive || dedupedRawItems.length < 48) &&
+    !discovery.isError &&
+    effectiveDiscovered > Math.max(browseTotal, syncedDiscovered);
+  const total = hasUnfetchedDiscovery
+    ? Math.max(browseTotal, effectiveDiscovered, items.length)
+    : Math.max(browseTotal, pinActive ? items.length : 0);
+  const canLoadMorePage =
+    Boolean(hasNextPage) && (!scanSessionActive || items.length < total || hasUnfetchedDiscovery);
+  const canRefreshNextBatch =
+    initialBrowse &&
+    !discovery.isError &&
+    !canLoadMorePage &&
+    items.length > 0 &&
+    (hasUnfetchedDiscovery ||
+      (scanSessionActive && browseTotal > items.length && browseTotal > driftExhaustedTotal));
+
   const reportedProblem = useRef('');
+  const syncTargetRef = useRef(0);
+  const wasScanningRef = useRef(false);
+  const countBeforeAutoFetchRef = useRef<number | null>(null);
+  const emptyAutoPageRef = useRef(0);
+
   useEffect(() => {
-    setFollowingScan(scanning);
+    pinnedOrderRef.current.clear();
+    pinnedSignatureRef.current = browseSignature;
+    syncTargetRef.current = 0;
+    wasScanningRef.current = false;
+    countBeforeAutoFetchRef.current = null;
+    emptyAutoPageRef.current = 0;
+    setFollowingScan(false);
+    setScanSessionActive(false);
+    setScanKnownTotal(0);
+    setSyncedDiscovered(0);
+    setDriftExhaustedTotal(0);
+  }, [browseSignature, isAdmin, hasActiveFilter]);
+
+  useEffect(() => {
+    if (!initialBrowse || !isDefaultSort) {
+      pinnedOrderRef.current.clear();
+      return;
+    }
+    if (scanning || scanSessionActive || (watchDiscovery && items.length > 0 && items.length < 48)) {
+      pinnedSignatureRef.current = browseSignature;
+      for (const item of items) pinnedOrderRef.current.set(item.id, item);
+    }
+  }, [initialBrowse, isDefaultSort, scanning, scanSessionActive, watchDiscovery, browseSignature, items]);
+
+  useEffect(() => {
+    const justFinished = wasScanningRef.current && !scanning && !discovery.isError && discovery.isFetched;
+    wasScanningRef.current = scanning;
+
+    if (scanning && initialBrowse) {
+      setFollowingScan(true);
+      if (isDefaultSort) setScanSessionActive(true);
+    } else if (!initialBrowse || (!discovery.isError && discovery.isFetched && !scanning)) {
+      setFollowingScan(false);
+    }
+
+    if (initialBrowse && !discovery.isError && discovered > 0 && (scanning || followingScan || justFinished)) {
+      setScanKnownTotal((prev) => Math.max(prev, discovered));
+    }
+
+    if (justFinished && initialBrowse) {
+      void qc.invalidateQueries({ queryKey: ['client-config'] });
+      void qc.invalidateQueries({ queryKey: ['smart-groups'] });
+    }
+
     if (!problem) {
       reportedProblem.current = '';
       return;
     }
     const key = [problem.library_key, problem.monitor_status].join('|');
-    if (rawItems.length && reportedProblem.current !== key) {
+    if (items.length && reportedProblem.current !== key) {
       reportedProblem.current = key;
       pushToast(`「${problem.name}」${problem.last_error || '未能完整读取'}。其他影片可以继续看，请到管理片源检查目录后重试。`, 'info');
     }
-  }, [problem, rawItems.length, scanning, pushToast]);
+  }, [
+    problem,
+    items.length,
+    scanning,
+    followingScan,
+    discovered,
+    discovery.isError,
+    discovery.isFetched,
+    initialBrowse,
+    isDefaultSort,
+    pushToast,
+    qc,
+  ]);
+
+  const shouldAutoSyncBrowse =
+    initialBrowse &&
+    !discovery.isError &&
+    !isFetching &&
+    !isFetchingNextPage &&
+    !refreshingNextBatch &&
+    effectiveDiscovered > Math.max(browseTotal, syncedDiscovered) &&
+    effectiveDiscovered > syncTargetRef.current &&
+    (items.length === 0 || (isDefaultSort && pageCount === 1 && (scanSessionActive || items.length < 48)));
+
   useEffect(() => {
-    if (!initialBrowse) initialOrder.current = [];
-    else if (scanning && items.length < 48) initialOrder.current = items.map((item) => item.id);
-  }, [initialBrowse, scanning, items]);
-  useEffect(() => {
-    if (!hasResults) return;
-    void refetch();
+    if (!shouldAutoSyncBrowse) return;
+    const target = effectiveDiscovered;
+    syncTargetRef.current = Math.max(syncTargetRef.current, target);
+    void refetch().then((res) => {
+      if (!res.isError) {
+        setSyncedDiscovered((prev) => Math.max(prev, target));
+      }
+    });
     void qc.invalidateQueries({ queryKey: ['client-config'] });
     void qc.invalidateQueries({ queryKey: ['smart-groups'] });
-  }, [hasResults, discovery.dataUpdatedAt, refetch, qc]);
+  }, [shouldAutoSyncBrowse, effectiveDiscovered, refetch, qc]);
+
+  const refreshNextBatch = async () => {
+    if (refreshingNextBatch || isFetching || isFetchingNextPage) return;
+    const sig = browseSignature;
+    const pages = data?.pages ?? [];
+    const currentLastPage = pages[pages.length - 1];
+    const nextTailOffset = currentLastPage
+      ? (currentLastPage.offset || 0) + (currentLastPage.items?.length || 0)
+      : 0;
+    const knownIds = new Set(items.map((item) => item.id));
+
+    setRefreshingNextBatch(true);
+    try {
+      const tailPage = await fetchBrowsePage(nextTailOffset);
+      if (latestBrowseSignatureRef.current !== sig) return;
+
+      const tailNewCount = (tailPage.items || []).filter((item) => !knownIds.has(item.id)).length;
+      const tailTotal = Number(tailPage.total || 0);
+
+      if (tailNewCount > 0) {
+        qc.setQueryData<InfiniteData<BrowsePage, number>>(browseQueryKey, (old) => {
+          if (!old || old.pages.length === 0) {
+            return { pages: [tailPage], pageParams: [nextTailOffset] };
+          }
+          return {
+            pages: [...old.pages, tailPage],
+            pageParams: [...old.pageParams, nextTailOffset],
+          };
+        });
+        setSyncedDiscovered((prev) => Math.max(prev, effectiveDiscovered, tailTotal));
+        syncTargetRef.current = Math.max(syncTargetRef.current, effectiveDiscovered, tailTotal);
+        setDriftExhaustedTotal(0);
+        emptyAutoPageRef.current = 0;
+        void qc.invalidateQueries({ queryKey: ['client-config'] });
+        void qc.invalidateQueries({ queryKey: ['smart-groups'] });
+        return;
+      }
+
+      if (nextTailOffset > 0 && (tailTotal > knownIds.size || effectiveDiscovered > knownIds.size)) {
+        const headPage = await fetchBrowsePage(0);
+        if (latestBrowseSignatureRef.current !== sig) return;
+
+        const headNewCount = (headPage.items || []).filter((item) => !knownIds.has(item.id)).length;
+        const headTotal = Number(headPage.total || 0);
+
+        qc.setQueryData<InfiniteData<BrowsePage, number>>(browseQueryKey, (old) => {
+          if (pinActive || !old || old.pages.length === 0) {
+            return { pages: [headPage], pageParams: [0] };
+          }
+          return {
+            pages: [...old.pages, headPage],
+            pageParams: [...old.pageParams, 0],
+          };
+        });
+        setSyncedDiscovered((prev) => Math.max(prev, effectiveDiscovered, headTotal));
+        syncTargetRef.current = Math.max(syncTargetRef.current, effectiveDiscovered, headTotal);
+        emptyAutoPageRef.current = 0;
+        if (headNewCount === 0) {
+          setDriftExhaustedTotal(Math.max(headTotal, tailTotal));
+        } else {
+          setDriftExhaustedTotal(0);
+          void qc.invalidateQueries({ queryKey: ['client-config'] });
+          void qc.invalidateQueries({ queryKey: ['smart-groups'] });
+        }
+        return;
+      }
+
+      if (tailTotal > browseTotal) {
+        qc.setQueryData<InfiniteData<BrowsePage, number>>(browseQueryKey, (old) => {
+          if (!old || old.pages.length === 0) return old;
+          const nextPages = old.pages.slice();
+          const lastIdx = nextPages.length - 1;
+          nextPages[lastIdx] = { ...nextPages[lastIdx], total: tailTotal };
+          return { ...old, pages: nextPages };
+        });
+      }
+      setSyncedDiscovered((prev) => Math.max(prev, effectiveDiscovered, tailTotal));
+      syncTargetRef.current = Math.max(syncTargetRef.current, effectiveDiscovered, tailTotal);
+      setDriftExhaustedTotal(Math.max(tailTotal, browseTotal));
+    } catch {
+      if (latestBrowseSignatureRef.current === sig) {
+        pushToast('暂时无法刷新下一批影片，请检查连接后重试。', 'info');
+      }
+    } finally {
+      setRefreshingNextBatch(false);
+    }
+  };
+
   const discoveryEmptyMeta = scanning
     ? { title: '正在发现影片', desc: '找到的影片会陆续出现在这里，可以直接播放。', actionLabel: '刷新' }
     : problem
@@ -659,9 +948,12 @@ export const LibraryPage: React.FC = () => {
         : null;
   const handleManualDiscoveryRefresh = () => {
     if (problem && !scanning) return navigate('/admin?tab=sources');
-    setDiscoverySince(Date.now());
+    syncTargetRef.current = 0;
+    setDriftExhaustedTotal(0);
     void discovery.refetch();
-    void refetch();
+    if (items.length === 0 || pageCount <= 1) {
+      void refetch();
+    }
   };
 
   // TanStack Virtual 万级列表窗口行虚拟化（联动云端 grid_columns 列数偏好）
@@ -676,15 +968,37 @@ export const LibraryPage: React.FC = () => {
     scrollMargin: listContainerRef.current?.offsetTop ?? 0,
   });
 
+  useEffect(() => {
+    if (isFetchingNextPage || countBeforeAutoFetchRef.current === null) return;
+    if (items.length > countBeforeAutoFetchRef.current) {
+      emptyAutoPageRef.current = 0;
+    } else {
+      emptyAutoPageRef.current += 1;
+    }
+    countBeforeAutoFetchRef.current = null;
+  }, [isFetchingNextPage, items.length]);
+
   // 滚到底部自动续页
   const virtualItems = rowVirtualizer.getVirtualItems();
   useEffect(() => {
-    if (layout === 'masonry' || !hasNextPage || isFetchingNextPage || virtualItems.length === 0) return;
+    if (
+      layout === 'masonry' ||
+      !canLoadMorePage ||
+      isFetchingNextPage ||
+      refreshingNextBatch ||
+      // Inserts at the front can shift a complete page into the pinned set.
+      // Continue only across the finite overlap with already loaded cards.
+      emptyAutoPageRef.current >= (scanSessionActive ? 1 + Math.ceil(items.length / 48) : 1) ||
+      virtualItems.length === 0
+    ) {
+      return;
+    }
     const last = virtualItems[virtualItems.length - 1];
     if (last && last.index >= rowCount - 2) {
+      countBeforeAutoFetchRef.current = items.length;
       void fetchNextPage();
     }
-  }, [virtualItems, rowCount, layout, hasNextPage, isFetchingNextPage, fetchNextPage]);
+  }, [virtualItems, rowCount, layout, canLoadMorePage, isFetchingNextPage, refreshingNextBatch, scanSessionActive, items.length, fetchNextPage]);
 
   const toggleLibrary = (id: number) =>
     setLibraryIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -1751,12 +2065,50 @@ export const LibraryPage: React.FC = () => {
         )}
       </div>
 
-      {/* 手动加载更多兜底（瀑布流或自动加载后） */}
-      {hasNextPage ? (
-        <div className="flex justify-center pt-4">
-          <GlassCapsule size="lg" edgeLight onClick={() => void fetchNextPage()} disabled={isFetchingNextPage}>
+      {/* 手动加载更多与首次扫描末尾轻量刷新提示（始终位于列表末尾，不顶开现有卡片） */}
+      {canLoadMorePage ? (
+        <div className="flex flex-col items-center gap-2 pt-4">
+          <GlassCapsule
+            size="lg"
+            edgeLight
+            onClick={() => {
+              emptyAutoPageRef.current = 0;
+              void fetchNextPage();
+            }}
+            disabled={isFetchingNextPage}
+          >
             {isFetchingNextPage ? '加载中…' : `加载更多（已加载 ${items.length} / ${total}）`}
           </GlassCapsule>
+          {scanning ? (
+            <span className="text-xs text-[var(--text-dim)]">正在持续发现更多影片</span>
+          ) : null}
+        </div>
+      ) : canRefreshNextBatch ? (
+        <div className="flex flex-col items-center gap-2 pt-4">
+          <GlassCapsule
+            size="lg"
+            edgeLight
+            onClick={() => void refreshNextBatch()}
+            disabled={refreshingNextBatch}
+          >
+            {refreshingNextBatch
+              ? '正在刷新下一批…'
+              : `发现新影片，刷新下一批（已加载 ${items.length} / ${total}）`}
+          </GlassCapsule>
+          {scanning ? (
+            <span className="text-xs text-[var(--text-dim)]">正在持续发现更多影片</span>
+          ) : null}
+        </div>
+      ) : items.length > 0 && discoveryDegraded ? (
+        <div className="flex flex-wrap items-center justify-center gap-2 pt-4 text-xs text-[var(--text-dim)]">
+          <span>暂时无法同步扫描进度，已显示的影片仍可正常观看</span>
+          <GlassCapsule size="sm" onClick={handleManualDiscoveryRefresh}>
+            重新检查
+          </GlassCapsule>
+        </div>
+      ) : items.length > 0 && scanning ? (
+        <div className="flex justify-center pt-4 text-xs text-[var(--text-dim)]">
+          正在继续发现更多影片…
         </div>
       ) : null}
       </>

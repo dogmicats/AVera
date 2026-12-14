@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { applyThemeToDom, DEFAULT_THEME_KEY, getPaletteByKey, type ThemePalette } from '@/design/palettes';
 import { DEFAULT_SHORTCUTS } from '@/design/shortcuts';
@@ -25,6 +25,15 @@ const SAVED_VIEWS_KEY = 'avera.web.savedViews.v1';
 const RAIL_COLLAPSED_KEY = 'avera.web.railCollapsed';
 const USER_PREFS_KEY = 'avera.web.prefs.v1';
 const CARD_TITLE_FIELDS_KEY = 'avera.web.cardTitleFields.v1';
+
+function getAccountSessionKey(me: AuthUser, cfg: TransportConfig): string {
+  const scope = typeof me.local_scope === 'string' ? me.local_scope.trim() : '';
+  if (scope) return `scope:${scope}`;
+  const base = cfg.serverId || cfg.serverBase;
+  const uid = me.id ?? me.user_id ?? '';
+  const libs = Array.isArray(me.allowed_library_ids) ? [...me.allowed_library_ids].sort().join(',') : '*';
+  return `user:${base}|${uid}|${me.username}|${me.role}|${libs}`;
+}
 
 const DEFAULT_PREFS: LocalUserPrefs = {
   ambientGlow: true,
@@ -286,25 +295,63 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, 2800);
   }, []);
 
-  const hydrateCloudPrefs = useCallback(async () => {
-    if (transport.isDemoMode()) return;
-    try {
-      const cp = await fetchUserPreferences();
-      setCloudPrefs(cp);
-      if (cp.card_title_fields?.length) {
-        try {
-          localStorage.setItem(CARD_TITLE_FIELDS_KEY, JSON.stringify(cp.card_title_fields));
-        } catch {
-          // ignore
-        }
-      }
-    } catch {
-      // keep local defaults
-    }
+  const sessionSeqRef = useRef(0);
+  const activeSessionKeyRef = useRef<string | null>(null);
+
+  const nextSessionSeq = useCallback(() => {
+    sessionSeqRef.current += 1;
+    return sessionSeqRef.current;
   }, []);
+
+  const isCurrentSession = useCallback((seq: number) => sessionSeqRef.current === seq, []);
+
+  const clearTransientOverlays = useCallback(() => {
+    setQuickLookItem(null);
+    setQuickLookList([]);
+    setLightbox(null);
+    setMiniPlayer(null);
+    setTagModalItem(null);
+    setHoveredItem(null);
+    setHoveredList([]);
+  }, []);
+
+  const clearSessionCache = useCallback(
+    (mode: 'wipe' | 'switch') => {
+      clearTransientOverlays();
+      void qc.cancelQueries();
+      if (mode === 'wipe') {
+        qc.clear();
+      } else {
+        qc.removeQueries({ type: 'inactive' });
+      }
+    },
+    [clearTransientOverlays, qc],
+  );
+
+  const hydrateCloudPrefs = useCallback(
+    async (seq: number) => {
+      if (transport.isDemoMode() || !isCurrentSession(seq)) return;
+      try {
+        const cp = await fetchUserPreferences();
+        if (transport.isDemoMode() || !isCurrentSession(seq)) return;
+        setCloudPrefs(cp);
+        if (cp.card_title_fields?.length) {
+          try {
+            localStorage.setItem(CARD_TITLE_FIELDS_KEY, JSON.stringify(cp.card_title_fields));
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // keep local defaults
+      }
+    },
+    [isCurrentSession],
+  );
 
   const updateCloudPrefs = useCallback(
     async (patch: Partial<CloudUserPreferences>) => {
+      const seq = sessionSeqRef.current;
       setCloudPrefs((prev) => {
         const next = { ...prev, ...patch };
         if (next.card_title_fields?.length) {
@@ -319,13 +366,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!transport.isDemoMode() && connected) {
         try {
           const saved = await updateUserPreferences(patch);
+          if (!isCurrentSession(seq)) return;
           setCloudPrefs((prev) => ({ ...prev, ...saved }));
         } catch {
+          if (!isCurrentSession(seq)) return;
           pushToast('云端偏好同步失败，已保留本地生效', 'danger');
         }
       }
     },
-    [connected, pushToast],
+    [connected, isCurrentSession, pushToast],
   );
 
   const setThemeKey = useCallback(
@@ -340,15 +389,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const connectServer = useCallback(
     async (patch: Partial<TransportConfig> = {}): Promise<boolean> => {
+      const seq = nextSessionSeq();
+      const wasDemo = transport.isDemoMode();
       if (Object.keys(patch).length > 0) {
         transport.setConfig(patch);
       }
-      setTransportCfg(transport.getConfig());
+      const nextCfg = transport.getConfig();
+      const isNowDemo = transport.isDemoMode();
+      setTransportCfg(nextCfg);
+      if (wasDemo !== isNowDemo) {
+        clearSessionCache('wipe');
+        activeSessionKeyRef.current = null;
+        setAuthUser(null);
+        setConnected(false);
+      }
       setConnecting(true);
       setConnectionError('');
       try {
-        if (transport.isDemoMode()) {
+        if (isNowDemo) {
           const caps = await transport.fetchCapabilities();
+          if (!isCurrentSession(seq)) return false;
+          const nextIdentity = 'demo:preview';
+          if (activeSessionKeyRef.current !== nextIdentity) {
+            clearSessionCache('switch');
+          }
+          activeSessionKeyRef.current = nextIdentity;
           setCapabilities(caps);
           setAuthUser({
             id: 1,
@@ -367,11 +432,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return true;
         }
         await transport.hydrateKeyring();
+        if (!isCurrentSession(seq)) return false;
         await transport.probeBestRoute();
+        if (!isCurrentSession(seq)) return false;
         const caps = await transport.fetchCapabilities();
+        if (!isCurrentSession(seq)) return false;
         setSetupRequired(Boolean(caps.setup_required));
 
         if (caps.setup_required) {
+          if (activeSessionKeyRef.current !== null) {
+            clearSessionCache('wipe');
+            activeSessionKeyRef.current = null;
+          }
           setCapabilities(caps);
           setAuthUser(null);
           setConnected(false);
@@ -380,16 +452,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         const me = await transport.fetchMe();
+        if (!isCurrentSession(seq)) return false;
+        await fetchClientConfig().catch(() => null);
+        if (!isCurrentSession(seq)) return false;
+        const nextIdentity = getAccountSessionKey(me, transport.getConfig());
+        if (activeSessionKeyRef.current !== nextIdentity) {
+          clearSessionCache('switch');
+        }
+        activeSessionKeyRef.current = nextIdentity;
         setAuthUser(me);
         const role = me.role === 'admin' ? 'admin' : 'viewer';
         setCapabilities({ ...caps, role });
-        await fetchClientConfig().catch(() => null);
         setConnected(true);
         setConnectModalOpen(false);
-        void hydrateCloudPrefs();
+        void hydrateCloudPrefs(seq);
         void qc.resetQueries();
         return true;
       } catch (err) {
+        if (!isCurrentSession(seq)) return false;
+        if (activeSessionKeyRef.current !== null) {
+          clearSessionCache('wipe');
+          activeSessionKeyRef.current = null;
+        }
         if (err instanceof TransportError && err.status === 401) {
           setConnectionError('');
           setAuthUser(null);
@@ -404,36 +488,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setConnectModalOpen(true);
         return false;
       } finally {
-        setConnecting(false);
+        if (isCurrentSession(seq)) {
+          setConnecting(false);
+        }
       }
     },
-    [hydrateCloudPrefs, qc],
+    [clearSessionCache, hydrateCloudPrefs, isCurrentSession, nextSessionSeq, qc],
   );
 
   const refreshAuthMe = useCallback(async (): Promise<AuthUser | null> => {
     if (transport.isDemoMode()) return authUser;
+    const seq = sessionSeqRef.current;
     try {
       const me = await transport.fetchMe();
+      if (!isCurrentSession(seq) || transport.isDemoMode()) return null;
+      const nextIdentity = getAccountSessionKey(me, transport.getConfig());
+      const changed = activeSessionKeyRef.current !== null && activeSessionKeyRef.current !== nextIdentity;
+      if (changed) {
+        clearSessionCache('switch');
+      }
+      activeSessionKeyRef.current = nextIdentity;
       setAuthUser(me);
       setCapabilities((prev) => (prev ? { ...prev, role: me.role === 'admin' ? 'admin' : 'viewer' } : prev));
+      if (changed) {
+        void qc.resetQueries();
+      }
       return me;
     } catch {
       return null;
     }
-  }, [authUser]);
+  }, [authUser, clearSessionCache, isCurrentSession, qc]);
 
   const loginWithPassword = useCallback(
     async (username: string, password: string): Promise<boolean> => {
+      const seq = nextSessionSeq();
       setConnectionError('');
       setConnecting(true);
       try {
         await transport.probeBestRoute();
+        if (!isCurrentSession(seq)) return false;
         const res = await transport.login(username, password);
+        if (!isCurrentSession(seq)) return false;
         if (res.session_notice) {
           pushToast(res.session_notice, 'accent');
         }
         return await connectServer({});
       } catch (err) {
+        if (!isCurrentSession(seq)) return false;
         if (err instanceof TransportError && err.status === 429) {
           setConnectionError(`登录失败次数过多，已安全锁定（${err.retryAfter ?? 900} 秒后再试）`);
         } else {
@@ -441,35 +542,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         return false;
       } finally {
-        setConnecting(false);
+        if (isCurrentSession(seq)) {
+          setConnecting(false);
+        }
       }
     },
-    [connectServer, pushToast],
+    [connectServer, isCurrentSession, nextSessionSeq, pushToast],
   );
 
   const setupInitialAdmin = useCallback(
     async (username: string, password: string): Promise<boolean> => {
+      const seq = nextSessionSeq();
       setConnectionError('');
       setConnecting(true);
       try {
         await transport.setupAdmin(username, password);
+        if (!isCurrentSession(seq)) return false;
         await transport.login(username, password);
+        if (!isCurrentSession(seq)) return false;
         setSetupRequired(false);
         return await connectServer({});
       } catch (err) {
+        if (!isCurrentSession(seq)) return false;
         setConnectionError(err instanceof Error ? err.message : '初始化管理员失败');
         return false;
       } finally {
-        setConnecting(false);
+        if (isCurrentSession(seq)) {
+          setConnecting(false);
+        }
       }
     },
-    [connectServer],
+    [connectServer, isCurrentSession, nextSessionSeq],
   );
 
   const completeQrLogin = useCallback(
     async (bearerToken?: string): Promise<boolean> => {
       if (bearerToken) {
-        transport.setConfig({ token: bearerToken });
+        return connectServer({ token: bearerToken });
       }
       return connectServer({});
     },
@@ -477,12 +586,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const logoutSession = useCallback(async () => {
-    await transport.logout();
+    const seq = nextSessionSeq();
+    activeSessionKeyRef.current = null;
+    clearSessionCache('wipe');
+    setAuthUser(null);
+    setConnected(false);
+    setConnecting(false);
+    setConnectionError('');
+    try {
+      await transport.logout();
+    } catch {
+      // ignore logout network failure
+    }
+    if (!isCurrentSession(seq)) return;
+    clearSessionCache('wipe');
     setAuthUser(null);
     setConnected(false);
     setConnectModalOpen(true);
     pushToast('已安全退出当前会话', 'info');
-  }, [pushToast]);
+  }, [clearSessionCache, isCurrentSession, nextSessionSeq, pushToast]);
 
   const enterDemoMode = useCallback(() => {
     void connectServer({ mode: 'demo' });

@@ -628,7 +628,10 @@ def test_plugins_fault_isolation_mcp_rbac_and_userscript(tmp_path: Path) -> None
             headers={"Authorization": f"Bearer {t_read}"},
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ).json()
-        assert len(m_list_read["result"]["tools"]) == 13
+        read_names = {item["name"] for item in m_list_read["result"]["tools"]}
+        assert len(read_names) == len(m_list_read["result"]["tools"]) == 14
+        assert "list_plugins" in read_names and len(read_names - {"list_plugins"}) == 13
+        assert not read_names.intersection({"configure_plugin", "invoke_plugin_action"})
 
         m_deny = client.post(
             "/mcp",
@@ -1156,7 +1159,8 @@ def test_cloud_mount_anti_ban_warmup_and_4m_block_cache_playback(tmp_path: Path,
         pv = client.post("/api/v1/organizer/preview", headers=hdrs, json={"library_key": "cd2-115"}).json()
         assert pv["can_execute"] is False and any("网盘挂载" in r for r in pv["block_reasons"])
 
-        # 7. Playback 4 MiB CloudBlockCache: 5 scattered Range requests inside block 0 -> ONLY 1 upstream read!
+        # 7. A short probe must never force a 4 MiB read. The stream-through
+        # path fills the cache passively only after consuming the whole block.
         app.state.ctx.play_cache.upstream_reads = 0
         app.state.ctx.play_cache.cache_hits = 0
         ranges = [
@@ -1174,6 +1178,18 @@ def test_cloud_mount_anti_ban_warmup_and_4m_block_cache_playback(tmp_path: Path,
             assert resp.status_code == 206
             assert resp.headers.get("X-AVera-Play-Cache") == "cloud-4m-block"
             assert resp.content == vid_bytes[s_pos : e_pos + 1]
+        cache = app.state.ctx.play_cache
+        assert cache.upstream_reads == len(ranges) and cache.cache_hits == 0
+        assert not list(cache.cache_dir.rglob("*.bin"))
+        cache.upstream_reads = 0
+        # A complete opening range followed by four offset reads needs one upstream read.
+        for start, end in [(0, 4 * 1024 * 1024 - 1), *ranges[1:]]:
+            resp = client.get(
+                f"/api/v1/media/play/{src_id}?mode=direct",
+                headers={**hdrs, "Range": f"bytes={start}-{end}"},
+            )
+            assert resp.status_code == 206
+            assert resp.content == vid_bytes[start:end + 1]
         assert app.state.ctx.play_cache.upstream_reads == 1
         assert app.state.ctx.play_cache.cache_hits == 4
 

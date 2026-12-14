@@ -23,6 +23,7 @@ import httpx
 from server.config import PathMapper, ProxyRouter
 from server.db.canonical import parse_media_identity
 from server.db.connection import DatabaseManager, utc_now_iso
+from server.domains.playback_history import merge_imported_progress
 from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
 
 _NSFW_LIB_HINT_RE = re.compile(
@@ -190,11 +191,12 @@ class EmbyJellyfinProvider:
             page_size = 200
             for pid in parent_batches:
                 start = 0
+                pages_seen: set[tuple[str, ...]] = set()
                 while True:
                     params: dict[str, Any] = {
                         "Recursive": "true",
                         "IncludeItemTypes": "Movie,Video",
-                        "Fields": "Path,Overview,People,Genres,Tags,Studios,PremiereDate,RunTimeTicks,OriginalTitle,CommunityRating,UserData,ProviderIds",
+                        "Fields": "Path,Overview,People,Genres,Tags,Studios,PremiereDate,RunTimeTicks,OriginalTitle,CommunityRating,UserData,ProviderIds,MediaSources",
                         "Limit": page_size,
                         "StartIndex": start,
                     }
@@ -203,7 +205,18 @@ class EmbyJellyfinProvider:
                     resp = client.get(f"{base}/Users/{emby_uid}/Items", headers=headers, params=params)
                     resp.raise_for_status()
                     payload = resp.json()
-                    batch = payload.get("Items") or []
+                    batch = payload.get("Items")
+                    if not isinstance(batch, list):
+                        raise ValueError("没有读到媒体列表，请检查所选媒体库后重试。")
+                    total = payload.get("TotalRecordCount")
+                    if not batch:
+                        if total is not None and start < int(total):
+                            raise ValueError("来源只返回了部分媒体，请稍后重试。本次未替换已有进度。")
+                        break
+                    signature = tuple(str(row.get("Id") or row.get("Path") or row.get("Name")) for row in batch)
+                    if signature in pages_seen:
+                        raise ValueError("来源重复返回了同一页，请检查媒体库分页后重试。")
+                    pages_seen.add(signature)
                     for it in batch:
                         eid = str(it.get("Id") or "")
                         if eid and eid in seen_ext_ids:
@@ -215,8 +228,8 @@ class EmbyJellyfinProvider:
                             break
                     if limit > 0 and len(fetched) >= limit:
                         break
-                    start += page_size
-                    if not batch or start >= int(payload.get("TotalRecordCount") or 0):
+                    start += len(batch)
+                    if total is not None and start >= int(total):
                         break
                 if limit > 0 and len(fetched) >= limit:
                     break
@@ -237,8 +250,9 @@ class EmbyJellyfinProvider:
             existing_by_path: dict[str, tuple[int, str]] = {}
             existing_by_basename: dict[str, list[tuple[int, str]]] = {}
             local_item_paths: dict[int, set[str]] = {}
+            path_sources: dict[tuple[int, str], list[tuple[int, str]]] = {}
             for sr in cconn.execute(
-                "SELECT s.item_id, ci.canonical_key, s.provider, s.file_path "
+                "SELECT s.id, s.item_id, ci.canonical_key, s.provider, s.file_path, s.oshash, s.file_size "
                 "FROM catalog_sources s JOIN catalog_items ci ON ci.id = s.item_id WHERE s.file_path != ''"
             ).fetchall():
                 iid = int(sr["item_id"])
@@ -251,6 +265,9 @@ class EmbyJellyfinProvider:
                         existing_by_basename.setdefault(bn, []).append((iid, ck))
                     if str(sr["provider"] or "") in ("local", "strm"):
                         local_item_paths.setdefault(iid, set()).add(fp_norm)
+                        h, size = str(sr["oshash"] or "").lower(), int(sr["file_size"] or 0)
+                        stamp = f"{h}:{size}" if size and re.fullmatch("[a-f0-9]{16}", h) else ""
+                        path_sources.setdefault((iid, canonical_source_path(sr["file_path"])), []).append((sr["id"], stamp))
 
             existing_by_ck: dict[str, int] = {
                 str(r["canonical_key"]): int(r["id"])
@@ -296,6 +313,12 @@ class EmbyJellyfinProvider:
 
                 run_ticks = int(it.get("RunTimeTicks") or 0)
                 runtime_sec = int(run_ticks // 10_000_000) if run_ticks else 0
+
+                progress_sid, progress_stamp = 0, ""
+                # A basename/number can match a work, never a particular cut.
+                exact = path_sources.get((matched_iid, mapped_path), [])
+                if len(exact) == 1:
+                    progress_sid, progress_stamp = exact[0]
 
                 if eff_mode == "memory_only":
                     if matched_iid is None:
@@ -382,7 +405,8 @@ class EmbyJellyfinProvider:
                     if already_local_same_file:
                         sources_deduped_local += 1
                     else:
-                        upsert_catalog_source(
+                        progress_stamp = ""
+                        progress_sid = upsert_catalog_source(
                             cconn,
                             item_id=item_id,
                             provider=provider_name,
@@ -410,19 +434,15 @@ class EmbyJellyfinProvider:
                     pos_ticks = int(ud.get("PlaybackPositionTicks") or 0)
                     pos_sec = pos_ticks / 10_000_000.0
                     played = 1 if ud.get("Played") else 0
-                    play_cnt = max(1, int(ud.get("PlayCount") or 0)) if (played or pos_sec > 30) else 0
-                    if pos_sec > 30 or played:
-                        uconn.execute(
-                            "INSERT INTO history(user_id, canonical_key, position, duration, played_at, client_ts, finished, plays) "
-                            "VALUES(?,?,?,?,?,0,?,?) "
-                            "ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
-                            "position=MAX(history.position, excluded.position), "
-                            "duration=MAX(history.duration, excluded.duration), "
-                            "finished=MAX(history.finished, excluded.finished), "
-                            "plays=MAX(history.plays, excluded.plays)",
-                            (user_id, target_ck, pos_sec, float(runtime_sec), now, played, play_cnt),
-                        )
-                        hist_imported += 1
+                    if pos_sec > 0 or played:
+                        identified = bool(progress_sid and len(it.get("MediaSources") or []) <= 1)
+                        changed = merge_imported_progress(uconn, user_id, target_ck, {
+                            "position": pos_sec, "duration": runtime_sec, "played_at": ud.get("LastPlayedDate"),
+                            "finished": played, "plays": ud.get("PlayCount"),
+                            "file_key": f"f{progress_sid}" if identified else "",
+                            "source_stamp": progress_stamp if identified else "",
+                        }, now=now)
+                        hist_imported += int(changed)
                     raw_ur = ud.get("Rating")
                     if raw_ur is not None:
                         try:

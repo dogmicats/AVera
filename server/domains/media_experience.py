@@ -739,6 +739,21 @@ class MediaExperienceDomainService:
     # 2. Annotations & User Comments CRUD
     # ------------------------------------------------------------------
 
+    def list_catalog_comments(self, canonical_key: str, *, user_id: int) -> list[dict[str, Any]]:
+        # Versions before per-account subscriptions copied personal notes into the
+        # shared catalogue. Keep those records intact, but show only proven notes.
+        with self.db.user_db() as conn:
+            notes = [str(r[0]).strip() for r in conn.execute(
+                "SELECT ingest_note FROM subscription_pool_items WHERE user_id=? AND canonical_key=? "
+                "AND decision='fulfilled' AND ingest_note!=''", (user_id, canonical_key),
+            )]
+        with self.db.catalog_db() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id,source,body,created_at FROM catalog_comments WHERE canonical_key=? "
+                "AND (source!='subscription_pool' OR body IN (SELECT value FROM json_each(?))) "
+                "ORDER BY created_at DESC LIMIT 40", (canonical_key, json.dumps(notes)),
+            )]
+
     def list_item_comments(self, canonical_key: str, *, user_id: int = 1) -> list[dict[str, Any]]:
         with self.db.user_db() as uconn:
             mine = [
@@ -755,21 +770,7 @@ class MediaExperienceDomainService:
                     (user_id, canonical_key),
                 )
             ]
-        with self.db.catalog_db() as cconn:
-            ext = [
-                {
-                    "id": int(r["id"]),
-                    "body": str(r["body"]),
-                    "source": str(r["source"]),
-                    "created_at": str(r["created_at"]),
-                    "mine": False,
-                }
-                for r in cconn.execute(
-                    "SELECT id, source, body, created_at FROM catalog_comments "
-                    "WHERE canonical_key = ? ORDER BY created_at DESC LIMIT 40",
-                    (canonical_key,),
-                )
-            ]
+        ext = [dict(r, mine=False) for r in self.list_catalog_comments(canonical_key, user_id=user_id)]
         return mine + ext
 
     def add_comment(self, canonical_key: str, body: str, *, user_id: int = 1) -> dict[str, Any]:
@@ -1528,7 +1529,8 @@ class MediaExperienceDomainService:
                 "library": lib_names.get(str(s["library_key"]), str(s["library_key"] or "")),
                 "content_type": "video/mp4",
                 "available": avail,
-                "detail": "在线可播" if avail else "离线（冷盘未挂载）",
+                "detail": (("云端来源 · 可尝试播放" if avail else "云端来源待更新") if s["is_strm"] else
+                           ("在线可播" if avail else "离线（冷盘未挂载）")),
                 "url": urls.get("play_direct", ""),
                 "remux_url": urls.get("play_remux", ""),
             })

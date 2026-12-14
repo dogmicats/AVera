@@ -28,6 +28,8 @@ from urllib.parse import unquote
 from pathlib import Path
 from typing import Any, Callable
 
+from server.domains.playback_history import merge_imported_progress
+
 from server.config import AveraSettings, PathMapper
 from server.db.canonical import normalize_number
 from server.db.connection import DatabaseManager, utc_now_iso
@@ -1519,7 +1521,7 @@ class LegacyMigrationEngine:
 
                 # 1. Core Watch Memory
                 legacy_file_id_to_source_id: dict[tuple[str, int], int] = {}
-                if {"annotations", "stream_choice"} & tbls:
+                if {"annotations", "stream_choice", "history"} & tbls:
                     legacy_file_id_to_source_id = self._legacy_file_sources(paths["amane_db"], cconn, id_to_ck)
 
                 def map_file_key(ck: str, raw_fk: str) -> str | None:
@@ -1550,22 +1552,14 @@ class LegacyMigrationEngine:
                         ck, is_g = resolve_ck(r["metadata_id"])
                         ghosts += int(is_g)
                         plays = int(r["plays"] or 1) if "plays" in cols else 1
-                        played_at = str(r["played_at"] or now)
-                        # Incremental catch-up rule: take latest played_at, NEVER clobber newer AVera progress!
-                        uconn.execute(
-                            "INSERT INTO history(user_id, canonical_key, position, duration, played_at, client_ts, finished, plays) "
-                            "VALUES(?,?,?,?,?,0,?,?) "
-                            "ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
-                            "position=CASE WHEN excluded.played_at > history.played_at THEN excluded.position ELSE history.position END, "
-                            "duration=MAX(history.duration, excluded.duration), "
-                            "played_at=CASE WHEN excluded.played_at > history.played_at THEN excluded.played_at ELSE history.played_at END, "
-                            "finished=MAX(history.finished, excluded.finished), "
-                            "plays=MAX(history.plays, excluded.plays)",
-                            (
-                                user_id, ck, float(r["position"] or 0), float(r["duration"] or 0),
-                                played_at, int(r["finished"] or 0), plays,
-                            ),
-                        )
+                        raw_key = str(r["file_key"] or "") if "file_key" in cols else ""
+                        if not raw_key and "file_id" in cols and r["file_id"]:
+                            raw_key = f'f{r["file_id"]}'
+                        file_key = map_file_key(ck, raw_key) or ""
+                        merge_imported_progress(uconn, user_id, ck, {
+                            "position": r["position"], "duration": r["duration"], "played_at": r["played_at"],
+                            "finished": r["finished"], "plays": plays, "file_key": file_key,
+                        }, now=now)
                     rec("history", len(rows), len(rows), ghosts)
 
                 if "play_progress" in tbls:
@@ -2683,8 +2677,8 @@ class LegacyMigrationEngine:
             for r in rows:
                 d = dict(r)
                 uconn.execute(
-                    "INSERT OR REPLACE INTO radar_items(canonical_key, actor_key, source, meta_json, state, updated_at) VALUES(?,?,?,?,?,?)",
-                    (str(d.get("canonical_key") or d.get("number") or ""), str(d.get("actor_key") or ""),
+                    "INSERT OR IGNORE INTO radar_items(user_id,canonical_key,actor_key,source,meta_json,state,updated_at) VALUES(?,?,?,?,?,?,?)",
+                    (user_id, str(d.get("canonical_key") or d.get("number") or ""), str(d.get("actor_key") or ""),
                      str(d.get("source") or ""), str(d.get("meta_json") or "{}"), str(d.get("state") or "new"),
                      str(d.get("updated_at") or now)),
                 )

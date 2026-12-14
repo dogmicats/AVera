@@ -19,7 +19,7 @@ def test_failed_poll_keeps_watermark_then_recovers_once(tmp_path, monkeypatch):
     assert not result["ok"] and result["failed_checks"] == 1 and "private" not in result["error"]
     assert status() == ("2025-01-01", "error")
     records = [{"number": f"DEMO-{n:03d}", "title": f"Sample {n}"} for n in range(15)]
-    def recover(aid, actor, owned, full, limit):
+    def recover(aid, actor, owned, full, limit, cursor, known):
         assert full and limit >= len(records)
         return records, ""
     monkeypatch.setattr(radar, "_actor_releases", recover)

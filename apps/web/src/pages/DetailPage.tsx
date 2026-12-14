@@ -257,6 +257,10 @@ export const DetailPage: React.FC = () => {
 
   const [params, setParams] = useSearchParams();
   const tab = detailTabs.find((key) => key === params.get('tab')) ?? 'overview';
+  const rawMomentMs = params.get('moment_ms');
+  const parsedMomentMs = rawMomentMs !== null && rawMomentMs.trim() !== '' ? Number(rawMomentMs) : NaN;
+  const momentMs = Number.isFinite(parsedMomentMs) && parsedMomentMs >= 0 ? Math.floor(parsedMomentMs) : null;
+  const momentSec = momentMs !== null ? Math.floor(momentMs / 1000) : null;
   const setTab = (key: DetailTab) => {
     if (tab === key) return;
     const next = new URLSearchParams(params);
@@ -308,8 +312,18 @@ export const DetailPage: React.FC = () => {
   const [subModalOpen, setSubModalOpen] = useState(false);
   const [castModal, setCastModal] = useState<CompatCastLinkData | null>(null);
   const [castLoading, setCastLoading] = useState(false);
+  const [resumePickerOpen, setResumePickerOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!resumePickerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setResumePickerOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [resumePickerOpen]);
 
   useEffect(() => {
     if (!moreMenuOpen) return;
@@ -341,7 +355,7 @@ export const DetailPage: React.FC = () => {
     refetchInterval: (q) => (tab === 'highlights' && (q.state.data?.pending ?? 0) > 0 ? 2000 : false),
   });
 
-  const { data: streams = [] } = useQuery({
+  const { data: streams = [], isLoading: streamsLoading } = useQuery({
     queryKey: ['streams', metaId],
     queryFn: () => fetchItemStreams(metaId),
     enabled: metaId > 0,
@@ -370,7 +384,10 @@ export const DetailPage: React.FC = () => {
   const posterUrl = transport.resolveMediaUrl(detail?.poster || detail?.fanart);
   useEffect(() => setPosterBroken(false), [detail?.id, posterUrl]);
   useEffect(() => setFanartBroken(false), [detail?.id, fanartUrl]);
-  useEffect(() => setRescrapeOpen(null), [metaId]);
+  useEffect(() => {
+    setRescrapeOpen(null);
+    setResumePickerOpen(false);
+  }, [metaId]);
 
   const { data: siblings = [] } = useQuery({
     queryKey: ['siblings', canonicalKey],
@@ -426,6 +443,77 @@ export const DetailPage: React.FC = () => {
   const showChaptersTab = hasExistingChapters || canPlotSplit || tab === 'chapters';
   const showRescrape = canRescrape && (rescrapeOpen ?? needsScrape);
   const canResume = (detail.position || 0) > 10;
+  const detailResume = detail as ItemDetail & {
+    resume_file_key?: string | null;
+    resume_status?: 'matched' | 'unassigned' | 'unmatched' | string | null;
+    resume_label?: string | null;
+    resume_versions?: Array<{
+      file_key: string;
+      position: number;
+      duration: number;
+      finished: boolean;
+    }>;
+  };
+  const resumePosSec = Math.max(0, Math.floor(detail.position || 0));
+  const resumeKey = typeof detailResume.resume_file_key === 'string' ? detailResume.resume_file_key.trim() : '';
+  const playableStreams =
+    streams.length > 0
+      ? streams
+      : (detail.files ?? []).map((f) => ({
+          key: `f${f.id}`,
+          file_id: f.id,
+          name: f.path.split('/').pop() || `${detail.number}.mp4`,
+          size: f.size,
+          duration: f.duration,
+          definition: f.definition,
+          has_subtitle: f.has_external_subtitle,
+          library: `库 #${f.library_id}`,
+          content_type: '',
+          available: !mayNeedExternalPlayer(f.path),
+          detail: f.mosaic,
+        }));
+  const hasMultipleVersions = playableStreams.length > 1;
+  const resumeKeyMatched = Boolean(
+    resumeKey && (streamsLoading || playableStreams.length === 0 || playableStreams.some((st) => st.key === resumeKey)),
+  );
+  const resumeUnconfirmed =
+    (!resumeKey &&
+      (detailResume.resume_status === 'unassigned' ||
+        detailResume.resume_status === 'unmatched' ||
+        hasMultipleVersions)) ||
+    (Boolean(resumeKey) && !resumeKeyMatched);
+  const resumeVersionMap = new Map<
+    string,
+    { file_key: string; position: number; duration: number; finished: boolean }
+  >();
+  if (Array.isArray(detailResume.resume_versions)) {
+    for (const rv of detailResume.resume_versions) {
+      const k = typeof rv?.file_key === 'string' ? rv.file_key.trim() : '';
+      if (k) resumeVersionMap.set(k, rv);
+    }
+  } else if (resumeKey && canResume) {
+    resumeVersionMap.set(resumeKey, {
+      file_key: resumeKey,
+      position: detail.position || 0,
+      duration: 0,
+      finished: false,
+    });
+  }
+  const handleHeroPlayClick = () => {
+    if (!canResume) {
+      navigate(`/play/${detail.id}`);
+      return;
+    }
+    if (resumeKey && resumeKeyMatched) {
+      navigate(`/play/${detail.id}?t=${resumePosSec}&key=${encodeURIComponent(resumeKey)}`);
+      return;
+    }
+    if (resumeUnconfirmed) {
+      setResumePickerOpen(true);
+      return;
+    }
+    navigate(`/play/${detail.id}?t=${resumePosSec}`);
+  };
   const resolveSignedExternalUrl = (st?: { key?: string; file_id?: number; url?: string }) => {
     const matchedSrc = detail.sources?.find((s) => (st?.file_id ? s.id === st.file_id : `f${s.id}` === st?.key)) ?? detail.sources?.[0];
     const signedPath = st?.url || matchedSrc?.play_direct || matchedSrc?.play_remux;
@@ -619,19 +707,20 @@ export const DetailPage: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
               <PrimaryCta
                 size="lg"
-                onClick={() =>
-                  navigate(
-                    canResume
-                      ? `/play/${detail.id}?t=${Math.floor(detail.position)}`
-                      : `/play/${detail.id}`,
-                  )
-                }
+                onClick={handleHeroPlayClick}
               >
                 <Play className="w-4 h-4 fill-current shrink-0" />
                 {canResume ? (
                   <span className="flex flex-col items-start leading-tight text-left">
                     <span className="text-[13px] font-bold">继续播放</span>
-                    <span className="text-[10px] opacity-85 tabular-nums">{formatTime(detail.position)} 起</span>
+                    <span className="text-[10px] opacity-85 tabular-nums max-w-[14rem] truncate">
+                      {formatTime(detail.position)} 起
+                      {resumeUnconfirmed
+                        ? ' · 待选版本'
+                        : detailResume.resume_label
+                          ? ` · ${detailResume.resume_label}`
+                          : ''}
+                    </span>
                   </span>
                 ) : (
                   '立即播放'
@@ -1367,24 +1456,32 @@ export const DetailPage: React.FC = () => {
       {tab === 'files' ? (
         <div className="glass-card p-5 space-y-4">
           <SectionHeader title="可播版本" badge={`${streams.length || detail.files?.length || 0} 个`} />
+          {momentMs !== null && momentSec !== null ? (
+            <div className="p-3.5 rounded-2xl bg-[var(--soft)] border border-[rgba(var(--ink-rgb),0.4)] flex flex-wrap items-center justify-between gap-2.5 text-xs">
+              <div className="space-y-0.5 min-w-0 flex-1">
+                <div className="font-semibold text-white">
+                  该片段原版本未确定 · 目标时间{' '}
+                  <span className="text-[var(--ink)] tabular-nums">{formatMs(momentMs)}</span>
+                </div>
+                <div className="text-[11px] text-[var(--text-dim)] leading-relaxed">
+                  选一份从这个时间播放。不同剪辑的画面可能有差异。
+                </div>
+              </div>
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  const next = new URLSearchParams(params);
+                  next.delete('moment_ms');
+                  setParams(next, { replace: true });
+                }}
+              >
+                <X className="w-3 h-3" /> 取消定位
+              </GlassCapsule>
+            </div>
+          ) : null}
           {!streams.length && !detail.files?.length && <EmptyGlassState title="暂无可播版本" />}
           <div className="space-y-2.5">
-            {(streams.length > 0
-              ? streams
-              : (detail.files ?? []).map((f) => ({
-                  key: `f${f.id}`,
-                  file_id: f.id,
-                  name: f.path.split('/').pop() || `${detail.number}.mp4`,
-                  size: f.size,
-                  duration: f.duration,
-                  definition: f.definition,
-                  has_subtitle: f.has_external_subtitle,
-                  library: `库 #${f.library_id}`,
-                  content_type: '',
-                  available: !mayNeedExternalPlayer(f.path),
-                  detail: f.mosaic,
-                }))
-            ).map((st) => {
+            {playableStreams.map((st) => {
               const needExt = mayNeedExternalPlayer(st.name);
               const { label, copyPath } = filmSourceDisplay(
                 detail.sources?.find((s) => s.id === st.file_id),
@@ -1392,6 +1489,13 @@ export const DetailPage: React.FC = () => {
                 authUser?.role === 'admin',
               );
               const streamAbs = resolveSignedExternalUrl(st);
+              const verHist = hasMultipleVersions ? resumeVersionMap.get(st.key) : undefined;
+              const verPosSec = verHist ? Math.max(0, Math.floor(verHist.position || 0)) : 0;
+              const canContinueVer = Boolean(verHist && !verHist.finished && verPosSec > 0);
+              const playFromStartUrl =
+                canContinueVer || (hasMultipleVersions && (resumeVersionMap.size > 0 || canResume))
+                  ? `/play/${detail.id}?t=0&key=${encodeURIComponent(st.key)}`
+                  : `/play/${detail.id}?key=${encodeURIComponent(st.key)}`;
               return (
                 <div
                   key={st.key}
@@ -1408,9 +1512,20 @@ export const DetailPage: React.FC = () => {
                       <span>{st.definition || 'HD'}</span>
                       <span>· {st.library}</span>
                       {st.has_subtitle ? <span className="text-emerald-400">· 外挂字幕</span> : null}
+                      {verHist?.finished ? <span className="text-[var(--ink)]">· 已看完</span> : null}
                       {needExt ? <span className="text-[var(--gold)]">· 建议 libmpv / 外部播</span> : null}
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {momentMs !== null && momentSec !== null ? (
+                        <PrimaryCta
+                          size="sm"
+                          onClick={() => {
+                            navigate(`/play/${detail.id}?t=${momentSec}&key=${encodeURIComponent(st.key)}`);
+                          }}
+                        >
+                          <Play className="w-3 h-3 fill-current" /> 从 {formatMs(momentMs)} 播此版
+                        </PrimaryCta>
+                      ) : null}
                       {copyPath && (
                         <GlassCapsule size="sm" onClick={async () => {
                           const ok = await copyToClipboard(copyPath);
@@ -1419,11 +1534,22 @@ export const DetailPage: React.FC = () => {
                           <Copy className="w-3 h-3" /> 复制路径
                         </GlassCapsule>
                       )}
+                      {canContinueVer ? (
+                        <GlassCapsule
+                          size="sm"
+                          active
+                          onClick={() => {
+                            navigate(`/play/${detail.id}?t=${verPosSec}&key=${encodeURIComponent(st.key)}`);
+                          }}
+                        >
+                          <Play className="w-3 h-3 fill-current" /> 继续 {formatTime(verPosSec)}
+                        </GlassCapsule>
+                      ) : null}
                       <GlassCapsule
                         size="sm"
                         onClick={() => {
                           void saveStreamChoice(detail.id, st.key);
-                          navigate(`/play/${detail.id}?key=${encodeURIComponent(st.key)}`);
+                          navigate(playFromStartUrl);
                         }}
                       >
                         <Play className="w-3 h-3" /> 播放此版
@@ -1597,6 +1723,95 @@ export const DetailPage: React.FC = () => {
           number={detail.number}
           onClose={() => setSubModalOpen(false)}
         />
+      ) : null}
+
+      {/* 旧记录原版本未确认时，点击继续播放弹出的轻量片源选择层 */}
+      {resumePickerOpen && canResume && resumeUnconfirmed ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="选择续播片源"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+          onClick={() => setResumePickerOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl glass-bar edge-light p-5 space-y-4 shadow-2xl text-xs"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-white">选择续播片源</h3>
+                <p className="text-[11px] text-[var(--text-dim)] mt-1 leading-relaxed">
+                  原观看版本未确认，为避免串错剪辑，请明确选择要从{' '}
+                  <span className="text-[var(--ink)] font-semibold tabular-nums">{formatTime(resumePosSec)}</span>{' '}
+                  继续播放的片源。
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭"
+                onClick={() => setResumePickerOpen(false)}
+                className="p-1 text-[var(--text-dim)] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {playableStreams.length > 0 ? (
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
+                {playableStreams.map((st) => {
+                  const { label } = filmSourceDisplay(
+                    detail.sources?.find((s) => s.id === st.file_id),
+                    detail.files?.find((f) => f.id === st.file_id),
+                    authUser?.role === 'admin',
+                  );
+                  return (
+                    <button
+                      key={st.key}
+                      type="button"
+                      onClick={() => {
+                        setResumePickerOpen(false);
+                        navigate(`/play/${detail.id}?t=${resumePosSec}&key=${encodeURIComponent(st.key)}`);
+                      }}
+                      className="w-full p-3 rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] border border-[var(--stroke)] hover:border-[var(--ink)] flex items-center justify-between gap-3 text-left transition-colors cursor-pointer"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-xs font-semibold text-white truncate" title={label}>
+                          {label}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-dim)] truncate tabular-nums">
+                          {st.definition || 'HD'} · {st.library} · {formatBytes(st.size)}
+                        </div>
+                      </div>
+                      <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--soft)] text-[var(--ink)] text-[11px] font-semibold tabular-nums">
+                        <Play className="w-3 h-3 fill-current" /> {formatTime(resumePosSec)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="p-3 rounded-2xl bg-white/[0.04] border border-[var(--stroke)] text-[var(--text-dim)]">
+                当前暂无可选片源，可直接从头播放。
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1 border-t border-[var(--stroke)]">
+              <GlassCapsule
+                size="sm"
+                onClick={() => {
+                  setResumePickerOpen(false);
+                  navigate(`/play/${detail.id}?t=0`);
+                }}
+              >
+                <RotateCcw className="w-3.5 h-3.5" /> 从头
+              </GlassCapsule>
+              <GlassCapsule size="sm" onClick={() => setResumePickerOpen(false)}>
+                取消
+              </GlassCapsule>
+            </div>
+          </div>
+        </div>
       ) : null}
 
       {/* 临时投屏直链弹窗（对照鸿蒙 CastSheet） */}

@@ -42,6 +42,7 @@ from server.media.classifier import (
 from server.media.fingerprint import compute_oshash, compute_rel_path, probe_video_meta
 from server.providers.base import canonical_source_path, upsert_catalog_item, upsert_catalog_source
 from server.providers.fs_probe import PathState, probe_path
+from server.providers.strm import compatible_reference, read_reference
 from server.scraper.affix_learner import AffixLearner
 
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".ts", ".m2ts", ".flv", ".webm", ".m4v", ".strm"}
@@ -545,6 +546,7 @@ class LocalDirProvider:
         # stat() may succeed even when opening a directory is denied. os.walk
         # silently drops such directories unless an error callback is supplied.
         failed_dirs: set[str] = set()
+        unchanged: set[str] = set()
         root_failure = False
 
         def walk_error(exc: OSError) -> None:
@@ -578,7 +580,14 @@ class LocalDirProvider:
                     prev_mt = prev_dir_mtimes.get(norm_dir)
                     if prev_mt is not None and prev_mt == cur_mtime:
                         skipped_unchanged_dirs += 1
-                        continue
+                        if is_cloud_mount:
+                            continue
+                        # A small text file can change without changing the parent mtime.
+                        # Revisit only the local placeholders, never the videos in this folder.
+                        files = [fn for fn in files if fn.lower().endswith(".strm")]
+                        if not files:
+                            continue
+                        unchanged.add(norm_dir)
                 walked_dirs += 1
                 if is_cloud_mount and walked_dirs > 1 and walked_dirs % 25 == 0:
                     # Gentle anti-ban pacing on rclone / CloudDrive2 FUSE mounts
@@ -627,6 +636,12 @@ class LocalDirProvider:
                         lib_default_ct = infer_dir_default_content_type(str(root), str(lrow["name"] or ""))
 
             creator_index = CreatorMatchIndex(conn)
+            placeholders = {
+                r["file_path"]: r for r in conn.execute(
+                    "SELECT id,item_id,file_path,stream_ref,is_online,updated_at FROM catalog_sources "
+                    "WHERE library_key=? AND is_strm=1 AND provider='strm'", (library_key,),
+                )
+            }
             known_cloud_sources: dict[str, tuple[int, int, int]] = {}
             if is_cloud_mount:
                 for kr in conn.execute(
@@ -650,13 +665,15 @@ class LocalDirProvider:
             norm_path = canonical_source_path(file_path)
             rel_path = compute_rel_path(file_path, root)
             # Cloud-mount zero-risk fast path: NEVER open .nfo or stat() already-known files!
-            if is_cloud_mount and norm_path in known_cloud_sources:
+            previous = placeholders.get(norm_path)
+            if (is_cloud_mount and norm_path in known_cloud_sources
+                    and not (previous and is_targeted and watch_files is None)):
                 src_id, known_iid, was_online = known_cloud_sources[norm_path]
                 seen_paths.add(norm_path)
                 items_seen.add(known_iid)
                 skipped_existing_cloud += 1
                 scanned += 1
-                if not was_online:
+                if not was_online and not previous:
                     with self.db.catalog_db() as conn:
                         conn.execute(
                             "UPDATE catalog_sources SET is_online = 1, updated_at = ? WHERE id = ?",
@@ -682,10 +699,26 @@ class LocalDirProvider:
             probed_orientation = ""
             if is_strm:
                 strm_count += 1
-                try:
-                    stream_ref = file_path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0]
-                except Exception:
-                    stream_ref = ""
+                stream_ref = read_reference(file_path)
+                if previous:
+                    before = previous["stream_ref"]
+                    if not compatible_reference(before, stream_ref, norm_path):
+                        stream_ref = ""
+                    # Preserve the work and the last valid identity through replacement
+                    # windows. Never make a failed read fall back to playing the text.
+                    if not stream_ref or canonical_source_path(file_path.parent) in unchanged:
+                        seen_paths.add(norm_path)
+                        items_seen.add(previous["item_id"])
+                        if stream_ref != before or bool(previous["is_online"]) != bool(stream_ref):
+                            with self.db.catalog_db() as conn:
+                                conn.execute(
+                                    "UPDATE catalog_sources SET stream_ref=?,is_online=?,updated_at=? "
+                                    "WHERE id=? AND item_id=? AND stream_ref=? AND is_online=? AND updated_at=?",
+                                    (stream_ref or before, int(bool(stream_ref)), now, previous["id"],
+                                     previous["item_id"], before, previous["is_online"], previous["updated_at"]),
+                                )
+                        scanned += 1
+                        continue
                 # Strict zero-risk policy: NEVER compute OSHash, ffprobe, or fetch remote bytes for .strm
                 file_size = 0
                 media_info: dict[str, Any] = {"strm_zero_probe": True}
@@ -917,12 +950,25 @@ class LocalDirProvider:
                 ep_studio = epd["detected_studio"] or ep_studio
 
             offline_cn_studio = resolve_cn_studio_by_code(cn_code) if (cls.content_type in ("cn", "cn_studio") and cn_code) else ""
+            if previous and existing_source and existing_source["canonical_key"] != eff_ck:
+                # A replacement with conflicting companion identity requires reconciliation.
+                seen_paths.add(norm_path)
+                with self.db.catalog_db() as conn:
+                    conn.execute("UPDATE catalog_sources SET is_online=0,updated_at=? WHERE id=? AND updated_at=?",
+                                 (now, previous["id"], previous["updated_at"]))
+                continue
             if non_jav_identity and existing_source and existing_source["canonical_key"] != eff_ck:
                 if not rekey_local_item(self.db, int(existing_source["item_id"]), eff_ck):
                     eff_ck = existing_source["canonical_key"]
             # One file per transaction bounds writer hold time; all filesystem I/O
             # above is complete before acquiring SQLite's writer lock.
             with self.db.catalog_db() as conn:
+                if previous and not conn.execute(
+                    "SELECT 1 FROM catalog_sources WHERE id=? AND item_id=? AND stream_ref=? AND updated_at=? AND is_online=?",
+                    (previous["id"], previous["item_id"], previous["stream_ref"], previous["updated_at"], previous["is_online"]),
+                ).fetchone():
+                    seen_paths.add(norm_path)
+                    continue
                 existing_row = conn.execute(
                     "SELECT * FROM catalog_items WHERE canonical_key = ?",
                     (eff_ck,),
@@ -1029,7 +1075,7 @@ class LocalDirProvider:
                     library_key=library_key,
                     file_path=norm_path,
                     stream_ref=stream_ref,
-                    is_online=True,
+                    is_online=not is_strm or bool(stream_ref),
                     is_strm=is_strm,
                     disc_part=identity.disc_part,
                     file_size=file_size,

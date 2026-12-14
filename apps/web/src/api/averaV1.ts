@@ -1433,7 +1433,9 @@ export async function decidePoolItem(
   });
 }
 
-export type RadarKind = 'actor' | 'studio' | 'series' | 'director' | 'keyword';
+export type RadarKind = 'actor' | 'studio' | 'series' | 'director' | 'keyword' | 'anime' | 'creator';
+export type CreatableRadarKind = Exclude<RadarKind, 'creator'>;
+export type RadarSyncStatus = 'never' | 'ok' | 'error';
 
 export interface RadarSubscription {
   id: number;
@@ -1441,18 +1443,29 @@ export interface RadarSubscription {
   target_value: string;
   mode: 'new_only' | 'full_backfill';
   legacy_follow?: boolean;
+  last_sync?: string | null;
+  last_attempt?: string | null;
+  last_status?: RadarSyncStatus | string | null;
+  last_error?: string | null;
+  last_fetched?: number | null;
+  last_added?: number | null;
+  last_sources?: string[] | string | null;
 }
 
 export async function fetchRadarSubscriptions(): Promise<RadarSubscription[]> {
-  const res = await transport.request<{ items: RadarSubscription[] }>('/api/v1/radar/subscriptions');
-  return res.items || [];
+  const res = await transport.request<{ items?: RadarSubscription[] }>('/api/v1/radar/subscriptions');
+  return Array.isArray(res.items) ? res.items : [];
 }
 
-export async function createRadarSubscription(payload: Pick<RadarSubscription, 'kind' | 'target_value' | 'mode'>) {
-  const res = await transport.request<{ ok: boolean; subscription: RadarSubscription }>('/api/v1/radar/subscriptions', {
+export async function createRadarSubscription(payload: {
+  kind: CreatableRadarKind;
+  target_value: string;
+  mode: RadarSubscription['mode'];
+}) {
+  const res = await transport.request<{ ok: boolean; subscription: RadarSubscription; error?: string }>('/api/v1/radar/subscriptions', {
     method: 'POST', body: JSON.stringify(payload), timeoutMs: 60000,
   });
-  if (res.ok === false) throw new Error('未能保存订阅，请检查名称后重试');
+  if (res.ok === false) throw new Error(res.error || '未能保存订阅，请检查名称后重试');
   return res.subscription;
 }
 
@@ -1463,7 +1476,12 @@ export async function deleteRadarSubscription(id: number) {
 
 export async function triggerRadarSyncV1() {
   const res = await transport.request<{
-    ok: boolean; error?: string; actors_checked: number; discovered: number; enqueued_to_pool: number;
+    ok: boolean;
+    error?: string;
+    actors_checked: number;
+    discovered: number;
+    enqueued_to_pool: number;
+    failed?: number;
   }>('/api/v1/radar/sync', { method: 'POST', timeoutMs: 120000 });
   if (res.ok === false || ![res.actors_checked, res.discovered, res.enqueued_to_pool].every(Number.isFinite)) {
     throw new Error(res.error || '没有收到完整巡检结果，请稍后刷新雷达');

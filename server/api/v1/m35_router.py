@@ -683,9 +683,8 @@ def build_m35_router() -> APIRouter:
         return ctx.media_exp.get_stream_choice(canonical_key, user_id=principal.user_id)
 
     @router.put("/stream-choice/{canonical_key}")
-    async def v1_put_stream_choice(canonical_key: str, request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
+    def v1_put_stream_choice(canonical_key: str, body: dict[str, Any], principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         assert_item_allowed(ctx, principal, canonical_key=canonical_key)
-        body = await request.json()
         return ctx.media_exp.set_stream_choice(canonical_key, str(body.get("file_key") or ""), user_id=principal.user_id)
 
     @router.get("/playcache")
@@ -1124,7 +1123,7 @@ def build_m35_router() -> APIRouter:
 
     @router.get("/cast/cover/{canonical_key}")
     def v1_cast_cover(canonical_key: str, principal: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
-        if principal.auth_mode not in ("signed", "cast"):
+        if principal.auth_mode != "signed":
             assert_item_allowed(ctx, principal, canonical_key=canonical_key)
         with ctx.db.catalog_db() as cconn:
             row = cconn.execute("SELECT poster_path, fanart_path FROM catalog_items WHERE canonical_key = ?", (canonical_key,)).fetchone()

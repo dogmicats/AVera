@@ -255,6 +255,7 @@ class StashBoxClient:
         self.proxy_router = proxy_router
         self._transport = transport
         self.last_network_error = False
+        self.last_response_invalid = False
         self.timeout = max(3.0, min(30.0, float(timeout)))
 
     @property
@@ -263,6 +264,7 @@ class StashBoxClient:
 
     def _gql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
         self.last_network_error = False
+        self.last_response_invalid = False
         if not self.configured:
             return {}
         kw: dict[str, Any] = {
@@ -285,15 +287,18 @@ class StashBoxClient:
             with httpx.Client(**kw) as hc:
                 resp = hc.post(self.endpoint, json={"query": query, "variables": variables})
             if resp.status_code != 200:
+                self.last_network_error = True
                 return {}
             body = resp.json()
             if isinstance(body, dict) and isinstance(body.get("data"), dict):
+                self.last_response_invalid = bool(body.get("errors"))
                 return body["data"]
         except (httpx.HTTPError, OSError):
             self.last_network_error = True
             return {}
         except Exception:
-            return {}
+            pass
+        self.last_response_invalid = True
         return {}
 
     def find_scenes_by_fingerprints(self, oshash: str, *, duration_sec: int = 0) -> list[dict[str, Any]]:
@@ -318,6 +323,7 @@ class StashBoxClient:
         if not q or not self.configured:
             return []
         data = self._gql(_Q_SEARCH_SCENES, {"term": q, "limit": max(1, min(20, int(limit)))})
+        self.last_response_invalid |= not isinstance(data.get("searchScene"), list)
         return [
             n
             for n in (normalize_stashbox_scene(r, source_name=self.source_name) for r in (data.get("searchScene") or []))
@@ -333,13 +339,14 @@ class StashBoxClient:
             {"input": {"names": q, "page": 1, "per_page": max(1, min(25, int(per_page)))}},
         )
         block = data.get("queryPerformers") or {}
+        self.last_response_invalid |= not isinstance(block.get("performers"), list)
         return [
             n
             for n in (normalize_stashbox_performer(r, source_name=self.source_name) for r in (block.get("performers") or []))
             if n and n.get("external_id")
         ]
 
-    def get_performer_scenes(self, performer_id: str, *, per_page: int = 25) -> list[dict[str, Any]]:
+    def get_performer_scenes(self, performer_id: str, *, per_page: int = 25, page: int = 1) -> list[dict[str, Any]]:
         pid = (performer_id or "").strip()
         if not pid or not self.configured:
             return []
@@ -350,12 +357,13 @@ class StashBoxClient:
                     "performers": {"value": [pid], "modifier": "INCLUDES"},
                     "sort": "DATE",
                     "direction": "DESC",
-                    "page": 1,
+                    "page": max(1, page),
                     "per_page": max(1, min(50, int(per_page))),
                 }
             },
         )
         block = data.get("queryScenes") or {}
+        self.last_response_invalid |= not isinstance(block.get("scenes"), list)
         return [
             n
             for n in (normalize_stashbox_scene(r, source_name=self.source_name) for r in (block.get("scenes") or []))

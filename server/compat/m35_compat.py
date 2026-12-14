@@ -433,7 +433,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
         cid, ck = resolve_ck_by_id(ctx, item_id)
-        if principal.auth_mode not in ("signed", "cast"):
+        if principal.auth_mode != "signed":
             assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
         return _chapter_frame_response(ctx, cid, ck, idx, t_ms=t, slot=0)
 
@@ -447,7 +447,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         ctx: AppContext = Depends(get_ctx),
     ) -> Response:
         cid, ck = resolve_ck_by_id(ctx, item_id)
-        if principal.auth_mode not in ("signed", "cast"):
+        if principal.auth_mode != "signed":
             assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
         return _chapter_frame_response(ctx, cid, ck, idx, t_ms=t, slot=slot)
 
@@ -1625,10 +1625,16 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=404, detail="Media source not found")
         if principal.auth_mode != "signed":
             assert_source_allowed(ctx, principal, int(src["id"]))
-            if int(src["item_id"]) != cid:
-                raise HTTPException(status_code=403, detail="Source does not belong to the requested item")
-        if int(src["is_strm"]) == 1 and str(src["stream_ref"] or "").startswith(("http://", "https://")):
-            return RedirectResponse(url=str(src["stream_ref"]), status_code=302)
+        if int(src["item_id"]) != cid:
+            raise HTTPException(status_code=403, detail="Source does not belong to the requested item")
+        if src["is_strm"]:
+            from server.providers.strm import refresh_link
+            if src["provider"] in ("emby", "jellyfin"):
+                return RedirectResponse(url=_sign_play_fn(ctx)(src["id"])["play_direct"], status_code=302)
+            link = refresh_link(ctx, src)
+            if not link:
+                raise HTTPException(status_code=409, detail="这份云端来源暂不可用，请检查链接后重试，或选择其他版本。")
+            return RedirectResponse(url=link, status_code=302, headers={"Cache-Control": "private, no-store"})
         fp = ctx.resolve_local_media_path(str(src["file_path"]))
         is_cloud = is_library_cloud_mount(ctx.db, str(src["library_key"] or ""))
         return direct_play_response(fp, request, cloud_cache=ctx.play_cache if is_cloud else None)
@@ -1638,16 +1644,17 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         if item_id <= 0:
             raise HTTPException(status_code=422, detail="item_id 必填")
         cid, ck = resolve_ck_by_id(ctx, item_id)
+        assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
         res = ctx.media_exp.get_stream_choice(ck, user_id=principal.user_id)
         return {"item_id": cid, "file_key": res["file_key"], "updated_at": res["updated_at"]}
 
     @router.put("/stream-choice")
-    async def compat_sc_put(request: Request, principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        body = await request.json()
+    def compat_sc_put(body: dict[str, Any], principal: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
         iid = int((body or {}).get("item_id") or 0)
         if iid <= 0:
             raise HTTPException(status_code=422, detail="item_id 必填")
         cid, ck = resolve_ck_by_id(ctx, iid)
+        assert_item_allowed(ctx, principal, item_id=cid, canonical_key=ck)
         res = ctx.media_exp.set_stream_choice(ck, str(body.get("file_key") or ""), user_id=principal.user_id)
         return {"ok": True, "item_id": cid, "file_key": res["file_key"]}
 
@@ -2199,7 +2206,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
     @router.get("/cast/cover/{item_id}")
     def compat_cast_cover(item_id: int, _user: AuthPrincipal = Depends(require_user_or_cast), ctx: AppContext = Depends(get_ctx)) -> Response:
         cid, ck = resolve_ck_by_id(ctx, item_id)
-        if _user.auth_mode not in ("signed", "cast"):
+        if _user.auth_mode != "signed":
             assert_item_allowed(ctx, _user, item_id=cid, canonical_key=ck)
         raw = ""
         with ctx.db.user_db() as uconn:
@@ -2581,7 +2588,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         principal: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        res = ctx.search_curate.get_radar_feed(user_id=principal.user_id)
+        res = ctx.search_curate.get_radar_feed(user_id=principal.user_id, group=False)
         followed_names = res["follows"]
         with ctx.db.user_db() as conn:
             progress = {r["actor_key"]: dict(r) for r in conn.execute(
@@ -2591,7 +2598,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         regular = res["regular_items"]
         folded = res["folded_compilations"]
         names = {str(n).lower() for n in followed_names}
-        names.update(str(it["actor_key"]).lower() for it in regular + folded)
+        names.update(str(it["actor_key"]).lower() for it in regular + folded if it["kind"] == "actor")
         actors = {}
         owned_by_actor: dict[str, set[int]] = {}
         missing_by_actor: dict[str, set[str]] = {}
@@ -2616,8 +2623,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         recent = (today - dt.timedelta(days=180)).isoformat()
         for it in regular + folded:
             nm = it["actor_key"]
-            key = nm.lower()
-            ar = actors.get(key)
+            key = nm.lower() if it["kind"] == "actor" else f"{it['kind']}:{nm}"
+            ar = actors.get(key) if it["kind"] == "actor" else None
             it["actor_id"] = int(ar["id"]) if ar else 0
             it["actor_name"] = ar["canonical_name"] if ar else nm
             it["cover"] = ctx.public_image_url(it["cover_url"])
@@ -2657,6 +2664,8 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             })
         items = [it for it in regular if not actor_id or it["actor_id"] == actor_id]
         noise_items = [it for it in folded if not actor_id or it["actor_id"] == actor_id]
+        items = ctx.search_curate.merge_matches(items)
+        noise_items = ctx.search_curate.merge_matches(noise_items)
         for group in (items, noise_items):
             group.sort(key=lambda it: (it["release_date"], it["number"]), reverse=True)
         tabs = {k: [it for it in items if it["bucket"] == k] for k in ("upcoming", "missing_new", "missing_old")}
@@ -2676,7 +2685,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "last_error": str(h.get("last_error") or ""),
             })
 
-        sync = dict(ctx.search_curate._SYNC_STATE)
+        sync = ctx.search_curate.sync_state(principal.user_id)
         return {
             **res, "items": tabs.get(tab.strip().lower() or "all", tabs["all"]),
             "follows": follows_objs, "tab_counts": counts,
@@ -2727,13 +2736,7 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
             ctx.search_curate.start_radar_sync_bg(actor_id=aid, mode="full", pool_service=ctx.pool,
                                                   user_id=principal.user_id, actor_name=actor_key)
             return dict(ok=True, followed=True, following=True, actor=actor_key, actor_id=aid, actor_name=actor_key)
-        with ctx.db.user_db() as uconn:
-            uconn.execute("DELETE FROM radar_follows WHERE user_id = ? AND lower(actor_key) = lower(?)",
-                          (principal.user_id, actor_key))
-            uconn.execute(
-                "DELETE FROM radar_subscriptions WHERE user_id = ? AND kind = 'actor' AND lower(target_value) = lower(?)",
-                (principal.user_id, actor_key),
-            )
+        ctx.search_curate.unfollow_actor(actor_key, user_id=principal.user_id)
         return dict(ok=True, followed=False, following=False, actor=actor_key, actor_id=aid, actor_name=actor_key)
 
     @router.post("/radar/state")

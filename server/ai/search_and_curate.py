@@ -11,17 +11,21 @@ import time
 import urllib.parse
 
 import httpx
+from server.domains import playback_history
 from server.cache import TTLCache
 from server.ai.vision import public_fetch
 import re
 from collections import Counter
 from typing import Any, Callable
 
+from server.ai.radar_sources import LABELS, anime_releases, catalogue_releases, creator_releases, read_pages
 from server.ai.palette import PaletteService, classify_palette_mood
 from server.ai.vision import VisionIntelligenceService
 from server.db.connection import DatabaseManager, utc_now_iso
 from server.db.text_norm import norm_query, rel_score
-from server.ingest.inventory import inventory_scope, owned_condition, source_condition
+from server.ingest.pool import apply_radar_choice, radar_paused
+from server.ingest.inventory import (inventory_scope, library_aliases, owned_condition, remote_key,
+                                     scene_key, scene_signature, source_condition)
 from server.media.classifier import catalog_content_type, content_type_filter
 from server.providers.base import compute_marks
 from server.scraper.rule_packs import RulePackManager
@@ -39,7 +43,7 @@ _COMPILATION_TITLE_RE = re.compile(
 DEFAULT_NOISE_EXCLUDE_PRESET: tuple[str, ...] = (
     "BEST", "合集", "精选", "精選", "写真", "寫真", "VR", "総集編", "総集编", "ベスト", "BOX", "コンプリート", "4時間", "8時間", "12時間",
 )
-VALID_RADAR_SUB_KINDS: tuple[str, ...] = ("actor", "keyword", "studio", "director", "series")
+VALID_RADAR_SUB_KINDS: tuple[str, ...] = ("actor", "keyword", "studio", "director", "series", "anime")
 _KNOWN_FORMER_NAMES: list[tuple[str, ...]] = [
     ("河北彩伽", "河北彩花", "Saika Kawakita"),
     ("三上悠亜", "鬼頭桃菜", "Yua Mikami"),
@@ -171,8 +175,14 @@ class SearchAndCurateService:
         self.proxy_router = vision.proxy_router
         self._sync_lock = threading.Lock()
         self._sync_queue = []
-        self._sync_user = 0
-        self._SYNC_STATE: dict = {
+        self._sync_states: dict[int, dict[str, Any]] = {}
+        self._active_job = None
+        self._worker_running = False
+        self._poll_lock = threading.Lock()
+
+    @staticmethod
+    def _new_sync_state() -> dict[str, Any]:
+        return {
             "running": False,
             "current_actor": "",
             "done": 0,
@@ -184,6 +194,10 @@ class SearchAndCurateService:
             "last_message": "",
             "last_error": "",
         }
+
+    def sync_state(self, user_id: int) -> dict[str, Any]:
+        with self._sync_lock:
+            return dict(self._sync_states.get(user_id) or self._new_sync_state())
 
     def _pub_url(self, raw: str) -> str:
         s = (raw or "").strip()
@@ -1157,17 +1171,19 @@ class SearchAndCurateService:
         *,
         label: str = "",
         quote_text: str = "",
+        file_key: str = "",
         user_id: int = 1,
     ) -> dict[str, Any]:
         now = utc_now_iso()
+        key, stamp = playback_history.check_source(self.db, canonical_key, file_key, inventory_scope(self.db, user_id))
         with self.db.user_db() as uconn:
             owner = uconn.execute("SELECT user_id FROM moment_playlists WHERE id = ?", (playlist_id,)).fetchone()
             if not owner or int(owner["user_id"]) != user_id:
                 raise PermissionError("Moment playlist does not belong to the current user")
             cur = uconn.execute(
-                "INSERT INTO moment_playlist_items(playlist_id, canonical_key, label, start_ms, end_ms, quote_text, created_at) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (playlist_id, canonical_key, label, int(start_ms), int(end_ms), quote_text, now),
+                "INSERT INTO moment_playlist_items(playlist_id,canonical_key,label,start_ms,end_ms,quote_text,created_at,file_key,source_stamp) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (playlist_id, canonical_key, label, int(start_ms), int(end_ms), quote_text, now, key, stamp),
             )
             mid = int(cur.lastrowid)
         return {"ok": True, "id": mid, "playlist_id": playlist_id, "canonical_key": canonical_key}
@@ -1235,6 +1251,7 @@ class SearchAndCurateService:
                         "item_id": iid, "number": number, "title": title,
                         "poster": sign_fn(iid).get("thumb_md", "") if sign_fn and poster else "",
                     }
+        versions = playback_history.sources_for(self.db, keys, allowed_library_keys)
         for pl in pls:
             visible = []
             for item in pl["items"]:
@@ -1242,6 +1259,10 @@ class SearchAndCurateService:
                 if not film and (allowed_library_keys is not None or private_hidden_ids):
                     continue
                 item.update(film or {"item_id": 0, "number": "", "title": "", "poster": ""})
+                fk, status, label = playback_history.match_source(
+                    item["file_key"], item.pop("source_stamp"), versions[item["canonical_key"]],
+                )
+                item.update(file_key=fk, version_status=status, file_label=label)
                 visible.append(item)
             pl["items"] = visible
         return pls
@@ -1339,7 +1360,7 @@ class SearchAndCurateService:
             pass
 
 
-    def _fetch_avbase_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 10) -> tuple[list[dict], str]:
+    def _fetch_avbase_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 10, *, cursor=None, known=None) -> tuple[list[dict], str]:
         """首选源：avbase.net 演员页 __NEXT_DATA__ 结构化 JSON（支持增量 1 页与全量多页）。"""
         if not self._provider_ok("avbase"):
             return [], "AVBase 处于失败冷却期"
@@ -1354,16 +1375,19 @@ class SearchAndCurateService:
 
         last_err = ""
         max_pages = max(1, min(int(max_pages), 10))
+        cursor = cursor if cursor is not None else {}
+        resume = max(1, int(cursor.get("page", 1)))
+        boundary = max(2, resume - 1)
+        anchor = set(cursor.get("numbers") or [])
+        covered = max(0, int(cursor.get("count", 0)) - len(anchor)) if resume > 2 else 0
         for base_u in urls:
             items: list[dict] = []
             seen: set[str] = set()
             total_reported = 0
             interrupted = False
-            for page in range(1, max_pages + 1):
+            continuation = False
+            for page in [1, *range(boundary, boundary + max_pages - 1)]:
                 u = base_u if page == 1 else f"{base_u}?page={page}"
-                if page > 1:
-                    est_pages = min(max_pages, max(page, (total_reported + 29) // 30)) if total_reported > 0 else max_pages
-                    self._SYNC_STATE["last_message"] = f"正在深度扫描「{actor_name}」完整履历（第 {page}/{est_pages} 页）…"
                 code, html = self._http_fetch(u, timeout=15)
                 if code != 200 or not html:
                     interrupted = True
@@ -1379,21 +1403,33 @@ class SearchAndCurateService:
                 try:
                     nd = json.loads(m_next.group(1))
                     pp = (nd.get("props") or {}).get("pageProps") or {}
-                    works = pp.get("works") or []
+                    works = pp.get("works")
+                    if not isinstance(works, list):
+                        interrupted = True
+                        last_err = "AVBase 未返回作品列表"
+                        break
                     if page == 1:
                         total_reported = int(pp.get("total") or 0)
+                        if not works and pp.get("total") in (0, "0"):
+                            self._provider_mark("avbase", True)
+                            cursor.clear()
+                            return [], ""
                 except Exception as exc:
                     interrupted = True
                     if page == 1:
                         last_err = f"AVBase JSON 解析失败({str(exc)[:60]})"
                     break
                 if not works:
+                    interrupted = covered < total_reported
                     break
                 page_new = 0
+                numbers = []
                 for w in works:
                     if not isinstance(w, dict):
                         continue
                     num = _norm_number(w.get("work_id") or "")
+                    if num:
+                        numbers.append(num)
                     if not num or num in seen:
                         continue
                     seen.add(num)
@@ -1425,12 +1461,32 @@ class SearchAndCurateService:
                         "cover": cover, "stills": stills, "runtime": runtime,
                         "tags": tags, "cast_count": cast_cnt, "source": "avbase",
                     })
-                # 本页全部重复或已达官网标注总数，提前结束分页
-                if page_new == 0 or (total_reported > 0 and len(seen) >= total_reported):
+                if not page_new or len(numbers) != len(works):
+                    interrupted = True
                     break
+                if known and all(num in known for num in numbers):
+                    break
+                if resume > 2:
+                    if page == 1:
+                        continue
+                    if page == boundary and not anchor.intersection(numbers):
+                        cursor.clear()
+                        interrupted = True
+                        break
+                covered += page_new
+                if total_reported and covered >= total_reported:
+                    break
+                cursor.update(page=page + 1, numbers=numbers, count=covered)
+            else:
+                continuation = True
             if items:
-                self._provider_mark("avbase", True)
-                return items, "后续页面读取失败，请稍后重试补齐" if interrupted else ""
+                error = "后续页面读取失败，请稍后重试补齐" if interrupted else ""
+                if continuation:
+                    error = "仍有较早的作品未查完，可继续核对。"
+                if not error:
+                    cursor.clear()
+                self._provider_mark("avbase", not interrupted, error)
+                return items, error
             if not last_err:
                 last_err = "AVBase 未收录该演员作品"
         err_msg = last_err or "AVBase 不可达"
@@ -1438,7 +1494,7 @@ class SearchAndCurateService:
         return [], err_msg
 
 
-    def _fetch_javdb_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 4) -> tuple[list[dict], str]:
+    def _fetch_javdb_actor(self, actor_id: int, actor_name: str, local_nums: set[str], hints: dict[str, str], max_pages: int = 4, *, cursor=None, known=None) -> tuple[list[dict], str]:
         if not self._provider_ok("javdb"):
             return [], "JavDB 处于失败冷却期"
         mf = self._manifest()
@@ -1471,51 +1527,13 @@ class SearchAndCurateService:
                     last_err = "JavDB 未检索到该演员"
             if not ext_id:
                 continue
-            # 注意：不能带 ?t=d 参数，JavDB 对带筛选参数的演员页会强制重定向到 /login；支持多页抓取
-            items: list[dict] = []
-            seen_jdb: set[str] = set()
-            interrupted = False
-            for page in range(1, max(1, min(int(max_pages), 4)) + 1):
-                pu = f"{base}/actors/{ext_id}" if page == 1 else f"{base}/actors/{ext_id}?page={page}"
-                code, html = self._http_fetch(pu)
-                if code != 200 or not html:
-                    interrupted = True
-                    if page == 1:
-                        last_err = f"JavDB 演员页异常(HTTP {code or '超时'})"
-                    break
-                if "登入 | JavDB" in html or "movie-list" not in html:
-                    interrupted = True
-                    if page == 1:
-                        last_err = "JavDB 演员页触发登录限制或无作品列表"
-                    break
-                blocks = re.split(r'<div class="item">', html)[1:45]
-                if not blocks:
-                    break
-                page_new = 0
-                for blk in blocks:
-                    m_num = re.search(r'<strong>([^<]+)</strong>', blk)
-                    if not m_num:
-                        continue
-                    num = _norm_number(m_num.group(1))
-                    if not num or num in seen_jdb:
-                        continue
-                    seen_jdb.add(num)
-                    page_new += 1
-                    m_title = re.search(r'title="([^"]+)"', blk)
-                    title = (m_title.group(1) if m_title else "").strip()
-                    m_date = re.search(r'(\d{4}-\d{2}-\d{2})', blk)
-                    rdate = m_date.group(1) if m_date else ""
-                    m_img = re.search(r'<img[^>]+src="([^"]+)"', blk)
-                    cover = urllib.parse.urljoin(base, m_img.group(1)) if m_img else ""
-                    items.append({
-                        "number": num, "title": title, "release_date": rdate,
-                        "cover": cover, "runtime": 0, "tags": [], "cast_count": 1, "source": "javdb",
-                    })
-                if page_new == 0:
-                    break
-            if items:
-                self._provider_mark("javdb", True)
-                return items, "后续页面读取失败，请稍后重试补齐" if interrupted else ""
+            items, last_err = read_pages(
+                self._http_fetch, base, f"{base}/actors/{ext_id}", _norm_number,
+                max_pages=max(1, min(int(max_pages), 4)), known=known, cursor=cursor,
+            )
+            if items or not last_err:
+                self._provider_mark("javdb", not last_err or bool(cursor), last_err)
+                return items, last_err
         err_msg = last_err or "JavDB 节点均不可达"
         self._provider_mark("javdb", False, err_msg)
         return [], err_msg
@@ -1657,7 +1675,10 @@ class SearchAndCurateService:
 
     def unfollow_actor(self, actor_key: str, *, user_id: int = 1) -> dict[str, Any]:
         with self.db.user_db() as uconn:
-            uconn.execute("DELETE FROM radar_follows WHERE user_id = ? AND actor_key = ?", (user_id, actor_key))
+            uconn.execute("DELETE FROM radar_follows WHERE user_id=? AND lower(actor_key)=lower(?)", (user_id, actor_key))
+            for table in ("radar_subscriptions", "radar_checks"):
+                uconn.execute(f"DELETE FROM {table} WHERE user_id=? AND kind='actor' AND lower(target_value)=lower(?)",
+                              (user_id, actor_key))
         return {"ok": True, "actor_key": actor_key}
 
     def ingest_radar_candidate(
@@ -1671,6 +1692,8 @@ class SearchAndCurateService:
         actors: list[str] | None = None,
         tags: list[str] | None = None,
         source: str = "radar",
+        user_id: int = 1,
+        kind: str = "actor",
         studio: str = "",
         cover_url: str = "",
         search_query: str = "",
@@ -1695,12 +1718,22 @@ class SearchAndCurateService:
             "external_id": external_id,
         }
         with self.db.user_db() as uconn:
-            return self._store_radar(uconn, actor_key, canonical_key, source, meta, now)
+            return self._store_radar(uconn, actor_key, canonical_key, source, meta, now, user_id=user_id, kind=kind)
 
-    def _store_radar(self, conn, actor, ck, source, meta, now):
-        prev = conn.execute("SELECT state, meta_json FROM radar_items WHERE actor_key=? AND canonical_key=?",
-                            (actor, ck)).fetchone()
+    def _store_radar(self, conn, actor, ck, source, meta, now, *, user_id, kind):
+        prev = conn.execute(
+            "SELECT state,meta_json FROM radar_items WHERE user_id=? AND kind=? AND actor_key=? AND canonical_key=?",
+            (user_id, kind, actor, ck),
+        ).fetchone()
         state = prev[0] if prev else "new"
+        if not prev:
+            chosen = conn.execute(
+                "SELECT state FROM radar_items WHERE user_id=? AND canonical_key=? "
+                "AND state IN ('ignored','wanted','legit','promoted_regular') ORDER BY updated_at DESC LIMIT 1",
+                (user_id, ck),
+            ).fetchone()
+            if chosen:
+                state = chosen[0]
         old = json.loads(prev[1]) if prev else {}
         merged = {**old, **{k: v for k, v in meta.items() if v}}
         reason = detect_noise(ck, merged.get("title", ""), int(merged.get("runtime_sec", 0)) // 60,
@@ -1712,19 +1745,47 @@ class SearchAndCurateService:
         if state in ("new", "folded_compilation"):
             state = "folded_compilation" if reason else "new"
         conn.execute(
-            "INSERT INTO radar_items(canonical_key,actor_key,source,meta_json,state,updated_at) VALUES(?,?,?,?,?,?) "
-            "ON CONFLICT(canonical_key,actor_key) DO UPDATE SET source=excluded.source,meta_json=excluded.meta_json,"
-            "state=excluded.state,updated_at=excluded.updated_at",
-            (ck, actor, source, json.dumps(merged, ensure_ascii=False), state, now))
+            "INSERT INTO radar_items(user_id,kind,canonical_key,actor_key,source,meta_json,state,updated_at) VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(user_id,canonical_key,kind,actor_key) DO UPDATE SET source=excluded.source,meta_json=excluded.meta_json,"
+            "state=excluded.state,updated_at=excluded.updated_at "
+            "WHERE state!=excluded.state OR meta_json!=excluded.meta_json OR source!=excluded.source",
+            (user_id, kind, ck, actor, source, json.dumps(merged, ensure_ascii=False), state, now))
         return dict(ok=True, canonical_key=ck, is_compilation=bool(reason), noise_reason=reason, state=state)
 
-    def get_radar_feed(self, *, user_id: int = 1) -> dict[str, Any]:
+    @staticmethod
+    def merge_matches(items):
+        """One card per work. Keep every reason and preserve per-performer views."""
+        grouped = {}
+        for item in items:
+            key = item["canonical_key"]
+            target = {"kind": item["kind"], "target_value": item["actor_key"]}
+            if key not in grouped:
+                grouped[key] = {**item, "matches": [target]}
+                continue
+            card = grouped[key]
+            if target not in card["matches"]:
+                card["matches"].append(target)
+            for field in ("cover_url", "stills", "release_date", "studio", "runtime", "tags"):
+                if item.get(field) and not card.get(field):
+                    card[field] = item[field]
+            if card.get("title") == key and item.get("title"):
+                card["title"] = item["title"]
+        return list(grouped.values())
+
+    def get_radar_feed(self, *, user_id: int = 1, group: bool = True) -> dict[str, Any]:
         owned_sql, args = owned_condition(inventory_scope(self.db, user_id))
+        owned = {}
         with self.db.catalog_db() as cconn:
-            owned = {r["canonical_key"]: (int(r["id"]), r["number"]) for r in cconn.execute(
-                f"SELECT id, canonical_key, number FROM catalog_items ci WHERE {owned_sql}", args,
-            )}
-        owned.update({_norm_number(number): (iid, number) for iid, number in owned.values() if number})
+            for r in cconn.execute(
+                "SELECT id, canonical_key, number, external_ids_json,episode_no,studio,release_date,title,content_type "
+                f"FROM catalog_items ci WHERE {owned_sql}", args,
+            ):
+                item = (int(r["id"]), r["number"])
+                owned[r["canonical_key"]] = item
+                if r["number"] and _norm_number(r["number"]):
+                    owned.setdefault(_norm_number(r["number"]), item)
+                for alias in library_aliases(r):
+                    owned.setdefault(alias, item)
         with self.db.user_db() as uconn:
             follows = [
                 r["actor_key"]
@@ -1733,9 +1794,12 @@ class SearchAndCurateService:
             tombstones = {r["canonical_key"] for r in uconn.execute(
                 "SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,)
             )}
+            tombstones.update(radar_paused(uconn, user_id))
             raw_items = [
                 dict(r)
-                for r in uconn.execute("SELECT * FROM radar_items ORDER BY updated_at DESC").fetchall()
+                for r in uconn.execute(
+                    "SELECT * FROM radar_items WHERE user_id=? ORDER BY updated_at DESC", (user_id,)
+                ).fetchall()
             ]
 
         regular: list[dict[str, Any]] = []
@@ -1767,6 +1831,9 @@ class SearchAndCurateService:
             else:
                 regular.append(it)
 
+        if group:
+            regular = self.merge_matches(regular)
+            folded_compilations = self.merge_matches(folded_compilations)
         return {
             "ok": True,
             "follows": follows,
@@ -1797,32 +1864,28 @@ class SearchAndCurateService:
                 sql += ", meta_json=json_set(meta_json,'$.is_compilation',0,'$.noise_reason','','$.legit',1)"
             elif st == "folded_compilation":
                 sql += ", meta_json=json_set(meta_json,'$.is_compilation',1,'$.noise_reason','手动折叠','$.legit',0)"
-            args = [st, now, ck]
-            sql += " WHERE canonical_key=?"
+            args = [st, now, user_id, ck]
+            sql += " WHERE user_id=? AND canonical_key=?"
             if actor_key.strip():
                 sql += " AND actor_key=?"
                 args.append(actor_key.strip())
             cur = uconn.execute(sql, args)
+            if cur.rowcount and not actor_key.strip():
+                apply_radar_choice(uconn, user_id, ck, st, now)
         return {"ok": True, "canonical_key": ck, "number": ck, "state": st, "updated": cur.rowcount}
 
-    @staticmethod
-    def _western_scene_dedup_sig(studio: str, release_date: str, title: str) -> str:
-        """Cross-source deduplication signature so StashDB & TPDB same scene never produces 2 radar cards."""
-        st = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (studio or "").lower())
-        rd = (release_date or "").strip()[:10]
-        ti = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (title or "").lower())[:36]
-        return f"{st}|{rd}|{ti}"
+    _western_scene_dedup_sig = staticmethod(scene_signature)
 
-    def _fetch_western_creator_releases(self, actor_name: str, *, limit: int = 20) -> list[dict[str, Any]]:
+    def _fetch_western_creator_releases(self, actor_name: str, *, limit: int, cursor: dict, known: set | None):
         """Query StashDB / FansDB / ThePornDB for Western performer & creator release calendars with cross-source dedup."""
         enrich = getattr(self, "creator_enrichment", None)
         if enrich is None or not actor_name.strip():
-            return []
+            return [], "", False
         clients = enrich._build_clients()
         stash_clients = clients.get("stash_clients") or []
         tpdb = clients.get("tpdb")
         if not stash_clients and tpdb is None:
-            return []
+            return [], "", False
 
         # Look up cached external IDs for this actor if present in DB
         cached_eids: dict[str, str] = {}
@@ -1838,24 +1901,59 @@ class SearchAndCurateService:
                     cached_eids = {}
 
         raw_scenes: list[dict[str, Any]] = []
-        for sc_cli in stash_clients:
-            pid = str(cached_eids.get(sc_cli.source_name) or "").strip()
+        resolved = incomplete = False
+        for client in [*stash_clients, tpdb]:
+            if not client:
+                continue
+            provider = "tpdb" if client is tpdb else client.source_name
+            pid = str(cached_eids.get(provider) or "").strip()
             if not pid:
-                hits = sc_cli.find_performers(actor_name.strip(), per_page=3)
-                if hits:
-                    pid = str(hits[0].get("external_id") or "")
-            if pid:
-                raw_scenes.extend(sc_cli.get_performer_scenes(pid, per_page=limit))
+                hits = (client.search_performers(actor_name.strip(), limit=3) if client is tpdb
+                        else client.find_performers(actor_name.strip(), per_page=3))
+                incomplete |= client.last_network_error or client.last_response_invalid
+                candidates = {
+                    str(hit.get("external_id") or "") for hit in hits
+                    if actor_name.casefold().strip() in {
+                        str(label).casefold().strip() for label in [hit.get("name"), *(hit.get("aliases") or [])]
+                    }
+                }
+                if len(candidates) != 1:
+                    incomplete |= bool(hits)
+                    continue
+                pid = candidates.pop()
+            if not pid:
+                continue
+            resolved = True
+            checkpoint = cursor.setdefault(provider, {})
+            offset = max(2, int(checkpoint.get("page", 1)) - 1)
+            anchor = set(checkpoint.get("ids", []))
+            seen = set()
+            for page in [1, *range(offset, offset + 5)]:
+                rows = (client.get_performer_scenes(pid, page=page, limit=50) if client is tpdb
+                        else client.get_performer_scenes(pid, page=page, per_page=50))
+                ids = {str(r["scene_id"]) for r in rows}
+                raw_scenes.extend(rows)
+                if client.last_network_error or client.last_response_invalid or (rows and ids <= seen):
+                    incomplete = True
+                    break
+                if page == offset and offset > 2 and not ids.intersection(anchor):
+                    checkpoint.clear()
+                    incomplete = True
+                    break
+                seen.update(ids)
+                normalized = self._western_scenes(rows, actor_name, len(rows))
+                if len(rows) < 50 or (known and normalized and all(r["canonical_key"] in known for r in normalized)):
+                    checkpoint.clear()
+                    break
+                if page >= offset or offset == 2:
+                    checkpoint.update(page=page + 1, ids=sorted(ids))
+            else:
+                incomplete = True
+        # A presentation limit must not truncate a successful background check.
+        return (self._western_scenes(raw_scenes, actor_name, max(len(raw_scenes), limit)),
+                "部分来源未能查完，请稍后再试。" if incomplete else "", resolved)
 
-        if tpdb is not None:
-            tpid = str(cached_eids.get("tpdb") or "").strip()
-            if not tpid:
-                thits = tpdb.search_performers(actor_name.strip(), limit=3)
-                if thits:
-                    tpid = str(thits[0].get("external_id") or "")
-            if tpid:
-                raw_scenes.extend(tpdb.get_performer_scenes(tpid, limit=limit))
-
+    def _western_scenes(self, raw_scenes, actor_name, limit):
         # Cross-source dedup across StashDB / FansDB / TPDB!
         seen_sigs: set[str] = set()
         out: list[dict[str, Any]] = []
@@ -1864,11 +1962,12 @@ class SearchAndCurateService:
             studio = str(sc.get("studio") or "").strip()
             rel = str(sc.get("release_date") or "").strip()[:10]
             sig = self._western_scene_dedup_sig(studio, rel, title)
-            if sig in seen_sigs:
+            if not sig and sc.get("scene_id"):
+                sig = f"{sc.get('source')}:{sc['scene_id']}"
+            if not sig or sig in seen_sigs:
                 continue
             seen_sigs.add(sig)
-            ck_hash = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:10].upper()
-            ck = f"WSC-{ck_hash}"
+            ck = scene_key(sig)
             out.append({
                 "canonical_key": ck,
                 "number": ck,
@@ -1880,14 +1979,16 @@ class SearchAndCurateService:
                 "search_query": str(sc.get("search_query") or f"{studio} {rel} {actor_name} {title}".strip()),
                 "external_id": f"{sc.get('source')}:{sc.get('scene_id')}",
                 "source": f"radar_{sc.get('source') or 'stashdb'}",
-                "actors": sc.get("actors") or [actor_name],
+                "actors": sc.get("actors") or ([actor_name] if actor_name else []),
                 "tags": sc.get("tags") or [],
                 "is_western": True,
             })
         out.sort(key=lambda x: x.get("release_date") or "", reverse=True)
         return out[:limit]
 
-    def _actor_releases(self, aid, ak, local_nums, full, limit=300):
+    def _actor_releases(self, aid, ak, local_nums, full, limit=300, cursor=None, known=None):
+        cursor = cursor if cursor is not None else {}
+        known = None if full else known
         # Route Western / OF / English-named performers to StashDB / FansDB / TPDB first!
         is_non_jav_actor = False
         with self.db.catalog_db() as cconn:
@@ -1900,34 +2001,60 @@ class SearchAndCurateService:
                 eids = json.loads(arow["external_ids_json"] or "{}") if arow["external_ids_json"] else {}
                 if ckind != "jav_actor" or any(k in eids for k in ("stashdb", "fansdb", "tpdb")):
                     is_non_jav_actor = True
+        confirmed_western = is_non_jav_actor
         if not is_non_jav_actor and all(ord(ch) < 128 for ch in ak):
             # Pure ASCII English name (e.g. "Lana Rhoades") -> try Western registries first
             is_non_jav_actor = True
 
         if is_non_jav_actor:
-            try:
-                west_res = self._fetch_western_creator_releases(ak, limit=limit)
-            except (OSError, ValueError, RuntimeError, httpx.HTTPError):
-                west_res = []
-            if west_res:
-                return west_res, ""
+            west_res, west_error, resolved = self._fetch_western_creator_releases(
+                ak, limit=limit, cursor=cursor.setdefault("western", {}), known=known,
+            )
+            if west_res or resolved or confirmed_western:
+                return west_res, west_error or ("" if resolved else "未匹配到已配置的来源。")
 
         hints = self._actor_source_hints(aid, ak)
-        items, err1 = self._fetch_avbase_actor(aid, ak, local_nums, hints, max_pages=10 if full else 1)
+        avbase, javdb = cursor.setdefault("avbase", {}), cursor.setdefault("javdb", {})
+        items, err1 = [], ""
+        if not javdb:
+            items, err1 = self._fetch_avbase_actor(
+                aid, ak, local_nums, hints, max_pages=10, cursor=avbase, known=known,
+            )
         error = err1
         err2 = err3 = ""
-        if not items:
-            items, err2 = self._fetch_javdb_actor(aid, ak, local_nums, hints, max_pages=4 if full else 1)
+        if not items and (javdb or (error and not avbase)):
+            items, err2 = self._fetch_javdb_actor(
+                aid, ak, local_nums, hints, max_pages=4, cursor=javdb, known=known,
+            )
             error = err2
-        if not items:
+        if not items and error and not (avbase or javdb):
             items, err3 = self._fetch_javbus_actor(aid, ak, local_nums)
             error = err3
         if not items:
-            return [], " / ".join(x for x in (err1, err2, err3) if x) or "所有外部数据源均不可达"
+            return [], " / ".join(x for x in (err1, err2, err3) if x) if error else ""
         missing = [it for it in items if it["number"] not in local_nums and not it.get("stills")]
         for item in missing[:8]:
             self._enrich_r18dev(item)
         return items, error
+
+    def _target_releases(self, kind, target, full, known, cursor=None):
+        if kind == "anime":
+            return anime_releases(self, target)
+        if kind == "studio" and self.creator_enrichment is not None:
+            clients = self.creator_enrichment._build_clients()
+            sources = [*(clients.get("stash_clients") or []), clients.get("tpdb")]
+            scenes, incomplete = [], False
+            for source in sources:
+                if source is None:
+                    continue
+                rows = source.search_scenes(target, limit=20)
+                incomplete |= source.last_network_error or source.last_response_invalid or len(rows) >= 20
+                scenes.extend(row for row in rows if (row.get("studio") or "").casefold().strip() == target.casefold())
+            if scenes:
+                return self._western_scenes(scenes, "", 100), (
+                    "工作室来源只提供了部分结果，已保留可确认的作品。" if incomplete else ""
+                )
+        return catalogue_releases(self, kind, target, full, _norm_number, known, cursor)
 
     def _actor_id(self, name):
         with self.db.catalog_db() as conn:
@@ -1941,124 +2068,153 @@ class SearchAndCurateService:
                 f"SELECT number,canonical_key FROM catalog_items ci WHERE {owned_sql}", args,
             ) for value in row if value}
 
-    def _record_radar_poll(self, name: str, uid: int, fetched: int, error: str) -> None:
-        # last_sync represents a successful check. A failed attempt must not
-        # advance the recovery point, including if some pages were readable.
+    def _record_radar_poll(self, rule, uid, fetched, error, added, sources):
+        kind, target = rule["kind"], rule.get("creator_key") or rule["target_value"]
+        status = "error" if error else "ok"
+        now = utc_now_iso()
         with self.db.user_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._still_followed(conn, rule, uid):
+                return
+            # Partial results are usable, but not a new recovery point.
             conn.execute(
-                "UPDATE radar_follows SET last_sync=CASE WHEN ? THEN last_sync ELSE ? END, "
-                "last_status=?,last_error=?,last_fetched=? WHERE user_id=? AND actor_key=?",
-                (bool(error), utc_now_iso(), "error" if error else "ok", error[:200], fetched, uid, name),
+                "INSERT INTO radar_checks(user_id,kind,target_value,last_attempt,last_sync,last_status,last_error,"
+                "last_fetched,last_added,last_sources,resume_json) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(user_id,kind,target_value) DO UPDATE SET last_attempt=excluded.last_attempt,"
+                "last_sync=CASE WHEN excluded.last_status='ok' THEN excluded.last_sync ELSE last_sync END,"
+                "last_status=excluded.last_status,last_error=excluded.last_error,last_fetched=excluded.last_fetched,"
+                "last_added=excluded.last_added,last_sources=excluded.last_sources,resume_json=excluded.resume_json",
+                (uid, kind, target, now, "" if error else now, status, error, fetched, added,
+                 ", ".join(sorted(sources)), json.dumps(rule.get("_resume") or {}) if error else "{}"),
             )
+            if kind == "actor":
+                conn.execute(
+                    "UPDATE radar_follows SET last_sync=CASE WHEN ? THEN last_sync ELSE ? END, "
+                    "last_status=?,last_error=?,last_fetched=? WHERE user_id=? AND actor_key=?",
+                    (bool(error), now, status, error, fetched, uid, target),
+                )
 
-    def _sync_one(self, name, mode, pool, uid):
-        aid = self._actor_id(name)
+    @staticmethod
+    def _still_followed(conn, rule, uid):
+        if rule.get("creator_key"):
+            return conn.execute(
+                "SELECT 1 FROM subscription_pool_items p JOIN users u ON u.id=p.user_id "
+                "WHERE p.user_id=? AND p.channel='creator_selfie' AND p.decision='following' "
+                "AND p.canonical_key=? AND p.updated_at=? AND u.role='admin' AND NOT u.is_disabled",
+                (uid, rule["creator_key"], rule["updated_at"]),
+            ).fetchone() is not None
+        if rule.get("legacy_follow"):
+            return conn.execute(
+                "SELECT 1 FROM radar_follows WHERE user_id=? AND actor_key=? AND created_at=?",
+                (uid, rule["target_value"], rule["created_at"]),
+            ).fetchone() is not None
+        return conn.execute(
+            "SELECT 1 FROM radar_subscriptions WHERE user_id=? AND id=? AND updated_at=?",
+            (uid, rule["id"], rule["updated_at"]),
+        ).fetchone() is not None
+
+    def _due_targets(self, now: dt.datetime) -> set[tuple[int, str, str]]:
+        # Retry interrupted checks after an hour. Slow providers must not cause
+        # every watchdog tick to enqueue the same pending work.
+        success_before = (now - dt.timedelta(hours=12)).timestamp()
+        retry_before = (now - dt.timedelta(hours=1)).timestamp()
         with self.db.user_db() as conn:
-            count = conn.execute("SELECT count(*) FROM radar_items WHERE actor_key=?", (name,)).fetchone()[0]
-            conn.execute("UPDATE radar_follows SET last_status='syncing',last_error='' WHERE actor_key=? AND user_id=?",
-                         (name, uid))
-        saved, error = 0, ""
-        try:
-            owned = self._owned_numbers(uid)
-            items, error = self._actor_releases(aid, name, owned, mode == "full" or count < 15)
-            batch = []
-            with self.db.user_db() as conn:
-                tombstones = {row[0] for row in conn.execute(
-                    "SELECT canonical_key FROM tombstone_ledger WHERE user_id=?", (uid,))}
-                for item in items:
-                    ck = item["number"]
-                    meta = {**item, "runtime_sec": item.get("runtime_sec") or 60 * int(item.get("runtime") or 0),
-                            "cover_url": item.get("cover") or item.get("cover_url", "")}
-                    if item.get("is_western"):
-                        _, meta["noise_reason"] = self.classify_compilation_noise(
-                            ck, item["title"], runtime_sec=meta["runtime_sec"], tags=item.get("tags"))
-                    result = self._store_radar(conn, name, ck, item["source"], meta, utc_now_iso())
-                    if not result["is_compilation"] and result["state"] != "ignored" and ck not in owned and ck not in tombstones:
-                        batch.append(dict(number=ck, title=item["title"], state="pending",
-                                          ingest_note=f"演员雷达追更：{name}"))
-                saved = len(items)
-                followed = conn.execute("SELECT 1 FROM radar_follows WHERE user_id=? AND actor_key=?", (uid, name)).fetchone()
-            if batch and pool is not None and followed:
-                pool.ingest_items(batch, source_channel="actor_radar", user_id=uid)
-        except Exception as exc:
-            error = f"同步未完成（{type(exc).__name__}），请检查数据源与代理后重试"
-        self._record_radar_poll(name, uid, saved, error)
-        return saved, error
+            rows = conn.execute(
+                "WITH targets AS (SELECT user_id,kind,target_value FROM radar_subscriptions "
+                "UNION SELECT user_id,'actor',actor_key FROM radar_follows "
+                "UNION SELECT user_id,'creator',canonical_key FROM subscription_pool_items "
+                "WHERE channel='creator_selfie' AND decision='following') "
+                "SELECT t.user_id,t.kind,t.target_value FROM targets t JOIN users u ON u.id=t.user_id "
+                "LEFT JOIN radar_checks c USING(user_id,kind,target_value) "
+                "WHERE NOT u.is_disabled AND (t.kind!='creator' OR u.role='admin') "
+                "AND (coalesce(c.last_attempt,'')='' OR "
+                "cast(strftime('%s',c.last_attempt) AS INTEGER) < "
+                "CASE WHEN c.last_status='error' THEN ? ELSE ? END)",
+                (retry_before, success_before),
+            ).fetchall()
+        return {tuple(row) for row in rows}
+
+    def due_radar_users(self, now: dt.datetime) -> list[int]:
+        return sorted(uid for uid in {r[0] for r in self._due_targets(now)} if not self.sync_state(uid)["running"])
 
     def start_radar_sync_bg(self, actor_id=0, mode="incremental", pool_service=None, user_id=1,
-                            *, manual=False, actor_name=""):
-        if manual:
-            with self.db.user_db() as conn:
-                conn.execute("UPDATE radar_provider_health SET cooldown_until=0, fail_count=0, last_error=''")
+                            *, manual=False, actor_name="", due_at=None):
         if actor_id:
             with self.db.catalog_db() as conn:
                 row = conn.execute("SELECT canonical_name FROM actors WHERE id=?", (actor_id,)).fetchone()
             if not row:
                 return dict(ok=False, syncing=False, error="演员不存在")
-            names = [row[0]]
-        elif actor_name:
-            names = [actor_name]
-        else:
-            with self.db.user_db() as conn:
-                names = [r[0] for r in conn.execute("SELECT actor_key FROM radar_follows WHERE user_id=? "
-                                                    "ORDER BY created_at DESC", (user_id,))]
+            actor_name = row[0]
+        rules = self.list_radar_subscriptions(user_id=user_id)["items"]
+        if due_at is not None:
+            due = self._due_targets(due_at)
+            rules = [r for r in rules if (user_id, r["kind"], r.get("creator_key") or r["target_value"]) in due]
+        if actor_name:
+            rules = [r for r in rules if r["kind"] == "actor" and r["target_value"].casefold() == actor_name.casefold()]
+        if not rules:
+            return dict(ok=False, syncing=False, error="请先添加要追更的对象。")
         with self._sync_lock:
-            state = self._SYNC_STATE
+            state = self._sync_states.setdefault(user_id, self._new_sync_state())
             if not state["running"]:
-                self._sync_user = user_id
                 state.update(running=True, current_actor="", done=0, total=0, fetched_total=0,
-                             failed_actors=0, last_status="running", last_message="正在核对关注演员…", last_error="")
-                threading.Thread(target=self._sync_batch_bg, name="radar-sync", daemon=True).start()
-            for name in names:
-                job = (user_id, name, mode, pool_service)
-                if job not in self._sync_queue:
-                    self._sync_queue.append(job)
+                             failed_actors=0, last_status="running", last_message="正在核对关注的更新…", last_error="")
+            # One worker per service, one progress report per user. A refresh or
+            # simultaneous click must not create another copy of the same job.
+            pending = {job[0] for job in self._sync_queue}
+            for rule in rules:
+                key = (user_id, rule["kind"], rule.get("creator_key") or rule["target_value"])
+                if key not in pending and key != self._active_job:
+                    self._sync_queue.append((key, rule, mode, pool_service))
                     state["total"] += 1
+            if not self._worker_running:
+                self._worker_running = True
+                threading.Thread(target=self._sync_batch_bg, name="radar-sync", daemon=True).start()
             return dict(ok=True, syncing=True, actor_id=actor_id, mode=mode, sync_state=dict(state))
 
     def _sync_batch_bg(self):
-        state = self._SYNC_STATE
         while True:
             with self._sync_lock:
                 if not self._sync_queue:
-                    total, failed = state["total"], state["failed_actors"]
-                    status = "idle" if not total else "error" if failed else "ok"
-                    message = f"已核对 {total} 位演员共 {state['fetched_total']} 条记录，{failed} 位失败" if total else "暂无关注演员"
-                    state.update(running=False, current_actor="", last_finished_at=utc_now_iso(),
-                                 last_status=status, last_message=message)
+                    self._worker_running = False
                     return
-                uid, name, mode, pool = self._sync_queue.pop(0)
-                self._sync_user = uid
-                label = "全量深扫" if mode == "full" else "增量更新"
-                state.update(current_actor=name, last_message=f"正在{label}第 {state['done']+1}/{state['total']} 位（{name}）…")
+                key, rule, mode, pool = self._sync_queue.pop(0)
+                self._active_job = key
+                uid, kind, target = key
+                target = rule["target_value"]
+                state = self._sync_states[uid]
+                state.update(current_actor=target, last_message=f"正在核对{LABELS[kind]}「{target}」")
             try:
-                saved, error = self._sync_one(name, mode, pool, uid)
-            except Exception as exc:
-                saved, error = 0, f"同步中断（{type(exc).__name__}），请重试"
-            state["done"] += 1
-            state["fetched_total"] += saved
-            if error:
-                state["failed_actors"] += 1
-                state["last_error"] = error
-            if self._sync_queue:
-                time.sleep(1.2)
+                result = self.poll_followed_actors(user_id=uid, pool_service=pool, _only=rule, _mode=mode)
+                saved, error = result["discovered"], result["error"]
+            except Exception:
+                saved, error = 0, "同步中断，已保留原有记录，请稍后重试。"
+            with self._sync_lock:
+                self._active_job = None
+                state["done"] += 1
+                state["fetched_total"] += saved
+                if error:
+                    state["failed_actors"] += 1
+                    state["last_error"] = error
+                if state["done"] == state["total"]:
+                    failed = state["failed_actors"]
+                    message = f"已核对 {state['done']} 项关注，找到 {state['fetched_total']} 条记录"
+                    if failed:
+                        message += f"，有 {failed} 项未查完"
+                    state.update(running=False, current_actor="", last_finished_at=utc_now_iso(),
+                                 last_status="error" if failed else "ok", last_message=message)
+                more = bool(self._sync_queue)
+            if more:
+                time.sleep(0.5)
 
-    def poll_followed_actors(
-        self,
-        *,
-        fetcher: Any | None = None,
-        pool_service: Any | None = None,
-        user_id: int = 1,
-    ) -> dict[str, Any]:
-        """Active Actor Radar Polling merged directly into SearchAndCurateService (Audit #18, M3.5c & P0-8)."""
+    def poll_followed_actors(self, *, fetcher: Any | None = None, pool_service: Any | None = None,
+                             user_id: int = 1, _only=None, _mode="incremental") -> dict[str, Any]:
+        """Manual updates and scheduled checks must use identical identity and filtering rules."""
+        with self._poll_lock:
+            rules = [_only] if _only else self.list_radar_subscriptions(user_id=user_id)["items"]
+            return self._poll_targets(rules, user_id, fetcher, pool_service, _mode)
+
+    def _poll_targets(self, subs_info, user_id, fetcher, pool_service, mode):
         with self.db.user_db() as uconn:
-            follows = [
-                str(r["actor_key"])
-                for r in uconn.execute(
-                    "SELECT actor_key FROM radar_follows WHERE user_id = ? ORDER BY created_at DESC",
-                    (user_id,),
-                ).fetchall()
-            ]
             tombstones = {
                 str(r["canonical_key"])
                 for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,))
@@ -2066,13 +2222,16 @@ class SearchAndCurateService:
         owned_sql, args = owned_condition(inventory_scope(self.db, user_id))
         with self.db.catalog_db() as cconn:
             owned: set[str] = set()
+            owned_numbers: set[str] = set()
             owned_ext_ids: set[str] = set()
             owned_west_sigs: set[str] = set()
             for r in cconn.execute(
-                "SELECT canonical_key, external_ids_json, studio, release_date, title "
+                "SELECT canonical_key, number, external_ids_json, studio, release_date, title, episode_no, content_type "
                 f"FROM catalog_items ci WHERE {owned_sql}", args,
             ):
                 owned.add(str(r["canonical_key"]))
+                owned.update(library_aliases(r))
+                owned_numbers.update(_norm_number(v) for v in (r["number"], r["canonical_key"]) if v)
                 if r["external_ids_json"] and r["external_ids_json"] != "{}":
                     try:
                         for ek, ev in (json.loads(r["external_ids_json"]) or {}).items():
@@ -2083,70 +2242,68 @@ class SearchAndCurateService:
                 if r["studio"] and r["release_date"]:
                     owned_west_sigs.add(self._western_scene_dedup_sig(str(r["studio"]), str(r["release_date"]), str(r["title"] or "")))
 
-        # Merge 5D radar_subscriptions (with AVWIKI aliases, new_only baseline & noise preset!) + legacy radar_follows
-        subs_info = self.list_radar_subscriptions(user_id=user_id)["items"]
-        sub_by_actor: dict[str, dict[str, Any]] = {}
-        poll_targets: list[tuple[str, dict[str, Any]]] = []
-        seen_poll: set[str] = set()
-        for sub in subs_info:
-            tv = str(sub.get("target_value") or "").strip()
-            if not tv:
-                continue
-            kind = str(sub.get("kind") or "actor")
-            if kind == "actor":
-                sub_by_actor[tv.lower()] = sub
-                for name_q in [tv] + list(sub.get("aliases") or []):
-                    nk = f"actor:{name_q.lower()}"
-                    if nk not in seen_poll:
-                        seen_poll.add(nk)
-                        poll_targets.append((name_q, sub))
-            else:
-                nk = f"{kind}:{tv.lower()}"
-                if nk not in seen_poll:
-                    seen_poll.add(nk)
-                    poll_targets.append((tv, sub))
-
-        failed = 0
-        partial_results = 0
-        with self.db.user_db() as conn:
-            retry = {r[0] for r in conn.execute(
-                "SELECT actor_key FROM radar_follows WHERE user_id=? AND last_status='error'", (user_id,)
-            )}
-        owned_numbers = self._owned_numbers(user_id) if not callable(fetcher) else set()
-        checked = 0
-        ingested = 0
-        folded = 0
-        filtered_out = 0
-        enqueued = 0
+        failed = partial_results = checked = ingested = folded = filtered_out = enqueued = 0
         enqueued_cks: set[str] = set()
-        for actor, sub_rule in poll_targets:
-            checked += 1
-            discovered: list[dict[str, Any]] = []
+        for sub_rule in subs_info:
+            actor = sub_rule["target_value"]
+            kind = sub_rule["kind"]
+            with self.db.user_db() as conn:
+                if not self._still_followed(conn, sub_rule, user_id):
+                    continue
+                known = {row[0] for row in conn.execute(
+                    "SELECT canonical_key FROM radar_items WHERE user_id=? AND kind=? AND actor_key=?",
+                    (user_id, kind, actor),
+                )}
+                previous = conn.execute(
+                    "SELECT resume_json FROM radar_checks WHERE user_id=? AND kind=? AND target_value=?",
+                    (user_id, kind, sub_rule.get("creator_key") or actor),
+                ).fetchone()
+                sub_rule["_resume"] = json.loads(previous[0]) if previous else {}
+            full = (mode == "full" or sub_rule.get("last_status") in ("error", "partial")
+                    or (not sub_rule.get("last_sync") and sub_rule.get("mode") == "full_backfill"))
+            found: dict[str, dict] = {}
             error = ""
-            try:
-                if callable(fetcher):
-                    discovered = list(fetcher(actor) or [])
-                else:
-                    discovered, error = self._actor_releases(
-                        self._actor_id(actor), actor, owned_numbers, actor in retry, 300 if actor in retry else 12,
-                    )
-            except Exception:
-                error = "来源访问失败"
-            # The user may have unfollowed while the external request was in flight.
-            if sub_rule.get("legacy_follow"):
-                with self.db.user_db() as conn:
-                    if not conn.execute("SELECT 1 FROM radar_follows WHERE actor_key=? AND user_id=?",
-                                        (actor, user_id)).fetchone():
-                        continue
-            elif sub_rule.get("id"):
-                with self.db.user_db() as conn:
-                    if not conn.execute("SELECT 1 FROM radar_subscriptions WHERE id=? AND user_id=?",
-                                        (sub_rule["id"], user_id)).fetchone():
-                        continue
+            sources: set[str] = set()
+            # Aliases share a target, its filters, and its success watermark.
+            names = [actor] + (sub_rule.get("aliases", []) if kind == "actor" else [])
+            for name in dict.fromkeys(names):
+                try:
+                    if callable(fetcher):
+                        batch, reason = list(fetcher(name) or []), ""
+                    elif kind == "actor":
+                        batch, reason = self._actor_releases(
+                            self._actor_id(name), name, owned_numbers, full, 300 if full else 12,
+                            sub_rule["_resume"].setdefault(name, {}), known,
+                        )
+                    elif kind == "creator":
+                        batch, reason = creator_releases(self, sub_rule, user_id)
+                    else:
+                        batch, reason = self._target_releases(kind, name, full, known, sub_rule["_resume"])
+                    if reason:
+                        # Actor clients may include transport details. The other
+                        # adapters only return fixed, user-facing explanations.
+                        error = ("未能查完该来源，已保留查到的内容。请核对订阅名称与来源连接后重试。"
+                                 if kind == "actor" else reason)
+                    for item in batch:
+                        ck = str(item.get("canonical_key") or item.get("number") or "").strip().upper()
+                        if ck:
+                            found.setdefault(ck, item)
+                            if item.get("source"):
+                                sources.add(str(item["source"])[:48])
+                except Exception:
+                    error = "来源访问失败，已保留原有记录，请检查连接后重试。"
+
+            with self.db.user_db() as conn:
+                # A name, filter or subscription may have changed during the request.
+                if not self._still_followed(conn, sub_rule, user_id):
+                    continue
+            checked += 1
+            discovered = list(found.values())
+            added_before = enqueued
+            pending: dict[str, list[dict]] = {}
             if error:
                 failed += 1
                 partial_results += int(bool(discovered))
-                error = "未能查完该来源，已保留原有记录。请检查连接后重试。"
             for cand in discovered:
                 ck = str(cand.get("canonical_key") or cand.get("number") or "").strip().upper()
                 ext_id = str(cand.get("external_id") or "").strip()
@@ -2155,7 +2312,8 @@ class SearchAndCurateService:
                     str(cand.get("release_date") or ""),
                     str(cand.get("title") or ""),
                 )
-                if not ck or ck in owned or ck in tombstones or (ext_id and ext_id in owned_ext_ids) or (cand.get("studio") and cand.get("release_date") and w_sig in owned_west_sigs):
+                if (not ck or ck in owned or ck in owned_numbers or ck in tombstones
+                        or (ext_id and ext_id in owned_ext_ids) or (w_sig and w_sig in owned_west_sigs)):
                     continue
                 ok_sub, _filter_reason = self.matches_subscription_filters(
                     sub_rule,
@@ -2167,14 +2325,14 @@ class SearchAndCurateService:
                     filtered_out += 1
                     continue
                 res = self.ingest_radar_candidate(
-                    actor_key=actor,
+                    actor_key=actor, user_id=user_id, kind=kind,
                     canonical_key=ck,
                     title=str(cand.get("title") or ck),
                     release_date=str(cand.get("release_date") or ""),
                     source=str(cand.get("source") or "caretaker_radar"),
                     runtime_sec=int(cand.get("runtime_sec") or 60 * int(cand.get("runtime") or 0)),
                     stills=cand.get("stills") or [], cast_count=int(cand.get("cast_count") or 0),
-                    actors=cand.get("actors") or [actor],
+                    actors=cand.get("actors") or ([actor] if kind == "actor" else []),
                     tags=cand.get("tags") or [],
                     studio=str(cand.get("studio") or ""),
                     cover_url=str(cand.get("cover_url") or cand.get("cover") or ""),
@@ -2184,42 +2342,26 @@ class SearchAndCurateService:
                 ingested += 1
                 if res["is_compilation"]:
                     folded += 1
-                elif pool_service is not None and res["state"] != "ignored":
+                elif pool_service is not None and res["state"] != "ignored" and ck not in enqueued_cks:
                     sq = str(cand.get("search_query") or "").strip()
-                    note_txt = f"欧美/创作者追更：{actor}" + (f" · 搜词：{sq}" if sq else "")
-                    pool_ch = "western_radar" if cand.get("is_western") else "actor_radar"
-                    pr = pool_service.ingest_items(
-                        [{
-                            "number": ck,
-                            "title": str(cand.get("title") or ck),
-                            "ingest_note": note_txt if cand.get("is_western") else f"演员雷达追更：{actor}",
-                            "state": "pending",
-                        }],
-                        source_channel=pool_ch,
-                        user_id=user_id,
-                    )
-                    enqueued += int(pr.get("inserted_new") or 0)
+                    label = "欧美/创作者" if cand.get("is_western") else LABELS[kind]
+                    channel = "western_radar" if cand.get("is_western") else "actor_radar"
+                    pending.setdefault(channel, []).append({
+                        "number": ck, "title": str(cand.get("title") or ck),
+                        "ingest_note": f"{label}追更：{actor}" + (f" · 搜词：{sq}" if sq else ""),
+                        "state": "wanted" if res["state"] == "wanted" else "pending",
+                        "poster_url": cand.get("cover_url") or cand.get("cover") or "",
+                        "links": cand.get("links") or [], "file_size": cand.get("file_size") or 0,
+                    })
                     enqueued_cks.add(ck)
-
-            if actor in follows:
-                self._record_radar_poll(actor, user_id, len(discovered), error)
-
-        # Reconcile existing radar_items against owned/tombstones and auto-sync unqueued fresh items into pool
-        if pool_service is not None and follows:
-            feed = self.get_radar_feed(user_id=user_id)
-            fresh_batch = [
-                {
-                    "number": it["canonical_key"],
-                    "title": it["title"],
-                    "ingest_note": f"演员雷达追更：{it['actor_key']}",
-                    "state": "pending",
-                }
-                for it in feed["regular_items"]
-                if not it["owned"] and it["canonical_key"] not in tombstones and it["canonical_key"] not in enqueued_cks
-            ]
-            if fresh_batch:
-                pr = pool_service.ingest_items(fresh_batch[:30], source_channel="actor_radar", user_id=user_id)
-                enqueued += int(pr.get("inserted_new") or 0)
+            if pending:
+                with self.db.user_db() as conn:
+                    if not self._still_followed(conn, sub_rule, user_id):
+                        continue
+                for channel, entries in pending.items():
+                    pr = pool_service.ingest_items(entries, source_channel=channel, user_id=user_id)
+                    enqueued += int(pr.get("inserted_new") or 0)
+            self._record_radar_poll(sub_rule, user_id, len(found), error, enqueued - added_before, sources)
 
         return {
             "ok": not failed,
@@ -2228,6 +2370,7 @@ class SearchAndCurateService:
             "partial": bool(failed and (failed < checked or partial_results)),
             "error": (f"有 {failed} 项追更未查完，已保留查到的内容。请检查来源连接后重试。" if failed else ""),
             "discovered": ingested,
+            "filtered_out": filtered_out,
             "folded_compilations": folded,
             "enqueued_to_pool": enqueued,
             "polled_at": utc_now_iso(),
@@ -2273,12 +2416,13 @@ class SearchAndCurateService:
                 "SELECT id, canonical_name, aliases_json FROM actors WHERE lower(canonical_name) = lower(?) OR aliases_json LIKE ?",
                 (nm, f"%{nm}%"),
             ).fetchall():
-                _add(str(r["canonical_name"] or ""))
                 try:
-                    for al in json.loads(r["aliases_json"] or "[]"):
-                        _add(str(al))
-                except Exception:
-                    pass
+                    names = [r["canonical_name"], *json.loads(r["aliases_json"] or "[]")]
+                except (ValueError, TypeError):
+                    names = [r["canonical_name"]]
+                if any(str(x or "").casefold().strip() == nm.casefold() for x in names):
+                    for name in names:
+                        _add(str(name or ""))
 
         # 3. Online AVWIKI lookup (graceful offline fallback via ProxyRouter)
         avwiki_hit = False
@@ -2299,13 +2443,22 @@ class SearchAndCurateService:
             with httpx.Client(**kw) as hc:
                 resp = hc.get(url)
             if resp.status_code == 200 and resp.text:
-                # Extract "別名：xxx / 旧名：xxx" or parenthetical former names near actor_name
-                for m in re.finditer(r"(?:別名|旧名|改名|名義|别名)[：:\s]*([^<\n\r]{2,80})", resp.text):
-                    raw_seg = re.sub(r"<[^>]+>", "", m.group(1))
-                    for tok in re.split(r"[/／、,，・\s]+", raw_seg):
-                        tok = tok.strip("()（）[]【】")
-                        if 2 <= len(tok) <= 24:
-                            _add(tok)
+                # A search page also has navigation, suggestions and unrelated profiles.
+                # Only accept a label attached to this exact name in the same record.
+                from html import unescape
+                blocks = re.split(r"</?(?:article|section|p|li|tr|h[1-6])\b[^>]*>", resp.text, flags=re.I)
+                prefix = re.compile(
+                    rf"(?<!\w){re.escape(nm)}[\s（(【:：・-]{{0,8}}(?:別名|旧名|改名|名義|别名)[：:\s]+"
+                    r"([^<>。()（）\n\r]{2,80})", re.I,
+                )
+                for block in blocks:
+                    match = prefix.search(unescape(re.sub(r"<[^>]*>", " ", block)))
+                    if not match:
+                        continue
+                    for token in re.split(r"[/／、,，]+", match[1]):
+                        alias = token.strip(" ()（）[]【】")
+                        if 2 <= len(alias) <= 24 and re.fullmatch(r"[\w\u3040-\u30ff・ .-]+", alias):
+                            _add(alias)
                             avwiki_hit = True
         except Exception:
             pass
@@ -2342,15 +2495,28 @@ class SearchAndCurateService:
             rows = [
                 dict(r)
                 for r in uconn.execute(
-                    "SELECT * FROM radar_subscriptions WHERE user_id = ? ORDER BY updated_at DESC, id DESC",
+                    "SELECT s.*,coalesce(c.last_status,'never') AS last_status,coalesce(c.last_error,'') AS last_error, "
+                    "coalesce(c.last_sync,'') AS last_sync,coalesce(c.last_attempt,'') AS last_attempt, "
+                    "coalesce(c.last_fetched,0) AS last_fetched,coalesce(c.last_added,0) AS last_added, "
+                    "coalesce(c.last_sources,'') AS last_sources "
+                    "FROM radar_subscriptions s LEFT JOIN radar_checks c USING(user_id,kind,target_value) "
+                    "WHERE s.user_id=? ORDER BY s.updated_at DESC,s.id DESC",
                     (user_id,),
                 ).fetchall()
             ]
+            creators = [dict(r) for r in uconn.execute(
+                "SELECT p.canonical_key AS creator_key,p.updated_at,p.created_at,"
+                "c.last_status,c.last_sync,c.last_attempt,c.last_fetched,c.last_added,c.last_sources,c.last_error "
+                "FROM subscription_pool_items p JOIN users u ON u.id=p.user_id "
+                "LEFT JOIN radar_checks c ON c.user_id=p.user_id AND c.kind='creator' AND c.target_value=p.canonical_key "
+                "WHERE p.user_id=? AND p.channel='creator_selfie' AND p.decision='following' "
+                "AND u.role='admin' AND NOT u.is_disabled ORDER BY p.updated_at DESC", (user_id,)
+            )]
             sub_actors = {str(r["target_value"]).lower() for r in rows if r["kind"] == "actor"}
             legacy_follows = [
                 dict(r)
                 for r in uconn.execute(
-                    "SELECT actor_key, created_at FROM radar_follows WHERE user_id = ? ORDER BY created_at DESC",
+                    "SELECT * FROM radar_follows WHERE user_id = ? ORDER BY created_at DESC",
                     (user_id,),
                 ).fetchall()
             ]
@@ -2360,6 +2526,22 @@ class SearchAndCurateService:
             r["aliases"] = json.loads(r.pop("aliases_json", "[]") or "[]")
             r["noise_preset_enabled"] = bool(r.get("noise_preset_enabled", 1))
             out.append(r)
+        if creators:
+            with self.db.catalog_db() as conn:
+                for creator in creators:
+                    key = creator["creator_key"].partition(":")[2]
+                    if not key.isdecimal() or len(key)>18:
+                        continue
+                    row = conn.execute("SELECT canonical_name FROM actors WHERE id=?", (key,)).fetchone()
+                    if not row:
+                        continue
+                    out.append({
+                        "id": 0, "kind": "creator", "creator_id": int(key), "target_value": row[0],
+                        "mode": "full_backfill", "aliases": [], "exclude_keywords": [], "baseline_date": "",
+                        "noise_preset_enabled": False, "last_status": "never", "last_sync": "", "last_error": "",
+                        "last_attempt": "", "last_added": 0, "last_fetched": 0, "last_sources": "",
+                        **{k: v for k, v in creator.items() if v is not None},
+                    })
         for lf in legacy_follows:
             ak = str(lf["actor_key"])
             if ak.lower() not in sub_actors:
@@ -2376,6 +2558,7 @@ class SearchAndCurateService:
                     "created_at": str(lf.get("created_at") or ""),
                     "updated_at": str(lf.get("created_at") or ""),
                     "legacy_follow": True,
+                    **{key:lf[key] for key in ("last_sync","last_status","last_error","last_fetched")},
                 })
         return {
             "ok": True,
@@ -2465,6 +2648,8 @@ class SearchAndCurateService:
             if not row:
                 return {"ok": False, "deleted": False}
             uconn.execute("DELETE FROM radar_subscriptions WHERE id = ? AND user_id = ?", (int(sub_id), user_id))
+            uconn.execute("DELETE FROM radar_checks WHERE user_id=? AND kind=? AND target_value=?",
+                          (user_id, row["kind"], row["target_value"]))
             if row["kind"] == "actor":
                 uconn.execute(
                     "DELETE FROM radar_follows WHERE user_id = ? AND actor_key = ?",
@@ -2751,6 +2936,7 @@ def compute_actor_radar_progress(
             str(r["canonical_key"])
             for r in uconn.execute("SELECT canonical_key FROM tombstone_ledger WHERE user_id = ?", (user_id,))
         }
+        tombstones.update(radar_paused(uconn, user_id))
         tombstones_norm = {_norm_number(k) for k in tombstones}
         f_row = uconn.execute(
             "SELECT last_sync, created_at FROM radar_follows WHERE user_id = ? AND lower(actor_key) IN (?, ?) "
@@ -2758,11 +2944,11 @@ def compute_actor_radar_progress(
             (user_id, nm.lower(), str(aid)),
         ).fetchone()
         if f_row:
-            latest_sync = str(f_row["last_sync"] or f_row["created_at"] or latest_sync)
+            latest_sync = str(f_row["last_sync"] or "")
         rows = uconn.execute(
             "SELECT actor_key, canonical_key, state, meta_json, updated_at FROM radar_items "
-            "WHERE lower(actor_key) IN (?, ?) ORDER BY updated_at DESC",
-            (nm.lower(), str(aid)),
+            "WHERE user_id=? AND kind='actor' AND lower(actor_key) IN (?, ?) ORDER BY updated_at DESC",
+            (user_id, nm.lower(), str(aid)),
         ).fetchall()
         for r in rows:
             if str(r["actor_key"] or "").lower() not in keys_lower:
@@ -2782,7 +2968,7 @@ def compute_actor_radar_progress(
             if is_comp and state != "promoted_regular":
                 continue
             upd = str(r["updated_at"] or "")
-            if upd and upd > latest_sync:
+            if not f_row and upd and upd > latest_sync:
                 latest_sync = upd
             mid = owned_by_key.get(ck) or owned_by_key.get(ck_norm)
             if mid:

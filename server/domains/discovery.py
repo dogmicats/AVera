@@ -24,6 +24,7 @@ from itertools import islice
 
 import httpx
 from PIL import Image
+from server.domains import playback_history
 from server.cache import TTLCache
 from server.ai.vision import _is_placeholder_bytes, public_fetch, wiki_image
 from server.media.image_proxy import ALLOWED_IMAGE_EXTS
@@ -3599,13 +3600,19 @@ class DiscoveryDomainService:
         ph = ",".join("?" * len(keys))
         with self.db.user_db() as uconn:
             progress = {
-                ck: (pos, dur) for ck, pos, dur in uconn.execute(
-                    f"SELECT canonical_key, position, duration FROM history WHERE user_id = ? AND canonical_key IN ({ph})",
-                    (user_id, *keys),
+                row["canonical_key"]: row for row in uconn.execute(
+                    f"SELECT canonical_key,position,duration,file_key,source_stamp FROM history "
+                    f"WHERE user_id=? AND canonical_key IN ({ph})", (user_id, *keys),
                 )
             }
+        from server.ingest.inventory import inventory_scope
+        versions = playback_history.sources_for(self.db, progress, inventory_scope(self.db, user_id)) if progress else {}
         for card in cards:
-            card["position"], card["duration"] = progress.get(card["canonical_key"], (0.0, 0.0))
+            key = card["canonical_key"]
+            row = progress.get(key)
+            card.update(position=row["position"] if row else 0.0, duration=row["duration"] if row else 0.0)
+            if row:
+                card.update(playback_history.resume_fields(row, versions[key]))
 
     def build_hero_free_pool(
         self,

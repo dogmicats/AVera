@@ -16,6 +16,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from server.domains import playback_history
 from server.auth import AuthPrincipal, is_lan_ip
 from server.config import DEFAULT_PORT, FINISH_RATIO, MDNS_SERVICE_TYPE, VERSION, ProxyChannelsConfig
 from server.context import AppContext
@@ -23,7 +24,7 @@ from server.db.canonical import normalize_number
 from server.db.connection import utc_now_iso
 from server.db.text_norm import norm_query
 from server.media.classifier import get_valid_content_types
-from server.media.cloud_guard import is_library_cloud_mount, looks_like_cloud_mount
+from server.media.cloud_guard import configured_cloud_mount, is_library_cloud_mount, looks_like_cloud_mount
 from server.media.image_proxy import _url_matches_origin_base
 from server.media.streaming import direct_play_response, web_remux_response
 from server.media.thumbs import THUMB_ASSET_VERSION
@@ -322,6 +323,8 @@ class CheckBatchPayload(BaseModel):
 
 class HistoryUpsertPayload(BaseModel):
     canonical_key: str
+    file_key: str = Field("", max_length=64)
+    client_ts_ms: int = Field(0, ge=0)
     position: float = 0.0
     duration: float = 0.0
     finished: bool = False
@@ -508,8 +511,17 @@ def build_v1_router() -> APIRouter:
         return {"ok": True}
 
     @router.get("/auth/me")
-    def auth_me(principal: AuthPrincipal = Depends(require_user)) -> dict[str, Any]:
-        return principal.to_me_dict()
+    def auth_me(
+        principal: AuthPrincipal = Depends(require_user),
+        ctx: AppContext = Depends(get_ctx),
+    ) -> dict[str, Any]:
+        # This is only a browser storage namespace, never an authorization token.
+        allowed = resolve_allowed_library_keys(ctx, principal)
+        namespace = json.dumps([
+            ctx.lan_discovery.get_config()["server_id"], principal.user_id,
+            None if allowed is None else sorted(allowed),
+        ])
+        return {**principal.to_me_dict(), "local_scope": hashlib.sha256(namespace.encode()).hexdigest()}
 
     @router.get("/auth/public-users")
     def auth_public_users(
@@ -952,16 +964,8 @@ def build_v1_router() -> APIRouter:
                 if is_virtual or provider not in ("local", "strm")
                 else is_mount_read_only(d.get("root_path") or "")
             )
-            d["is_cloud_mount"] = (
-                False
-                if is_virtual
-                else bool(
-                    cfg.get("is_cloud_mount")
-                    if "is_cloud_mount" in cfg
-                    else (provider == "strm" or looks_like_cloud_mount(d["name"], d["root_path"]))
-                )
-            )
-            if principal.role == "admin" and provider == "local" and not d["is_cloud_mount"]:
+            d["is_cloud_mount"] = configured_cloud_mount(provider, d["name"], d["root_path"], cfg)
+            if principal.role == "admin" and provider in ("local", "strm") and not d["is_cloud_mount"]:
                 d.update(ctx.ingest_pipeline.local_scan_status(d["library_key"]))
             out.append(d)
         return {"items": out}
@@ -1158,13 +1162,10 @@ def build_v1_router() -> APIRouter:
                 ]
         elif payload.is_cloud_mount is not None:
             cfg_data["is_cloud_mount"] = bool(payload.is_cloud_mount)
-        elif "is_cloud_mount" not in cfg_data:
-            cfg_data["is_cloud_mount"] = (
-                payload.provider == "strm" or looks_like_cloud_mount(payload.name, root_path_val)
-            )
+        cfg_data["is_cloud_mount"] = configured_cloud_mount(payload.provider, payload.name, root_path_val, cfg_data)
         with ctx.db.catalog_db() as conn:
             first_local = (
-                payload.initial_scan and payload.provider == "local" and bool(payload.root_path.strip())
+                payload.initial_scan and payload.provider in ("local", "strm") and bool(payload.root_path.strip())
                 and not cfg_data["is_cloud_mount"]
                 and not conn.execute("SELECT 1 FROM libraries WHERE library_key=?", (payload.library_key,)).fetchone()
             )
@@ -1264,6 +1265,10 @@ def build_v1_router() -> APIRouter:
                 new_root = canonical_source_path(rp) if provider in ("local", "strm") else rp
                 if provider in ("emby", "jellyfin"):
                     cfg["base_url"] = new_root
+            if provider == "strm":
+                if new_root != row["root_path"] and (payload.config or {}).get("local_placeholders") is not True:
+                    cfg.pop("local_placeholders", None)
+                cfg["is_cloud_mount"] = configured_cloud_mount(provider, new_name, new_root, cfg)
             conn.execute(
                 "UPDATE libraries SET name=?, root_path=?, read_only=?, writeback_enabled=?, config_json=?, updated_at=? WHERE library_key=?",
                 (new_name, new_root, new_ro, new_wb, json.dumps(cfg, ensure_ascii=False), now, library_key),
@@ -1350,7 +1355,7 @@ def build_v1_router() -> APIRouter:
         eff_limit = limit or ctx.settings.sandbox_limit
 
         if provider in ("local", "strm"):
-            is_cloud = provider == "strm" or bool(cfg.get("is_cloud_mount", False))
+            is_cloud = is_library_cloud_mount(ctx.db, library_key)
             if not is_cloud and not ctx.ingest_pipeline.claim_local_scan(library_key):
                 raise HTTPException(status_code=409, detail="这个片库正在扫描中，可以先去片库查看已发现的影片。")
             try:
@@ -1519,10 +1524,15 @@ def build_v1_router() -> APIRouter:
                     )
                 }
                 for h in uconn.execute(
-                    f"SELECT canonical_key, position, duration, finished, plays FROM history WHERE user_id = ? AND canonical_key IN ({ph})",
+                    f"SELECT canonical_key, position, duration, finished, plays, file_key, source_stamp FROM history WHERE user_id = ? AND canonical_key IN ({ph})",
                     (principal.user_id, *cks),
                 ):
                     hist_map[h["canonical_key"]] = dict(h)
+            version_map = playback_history.sources_for(ctx.db, hist_map, allowed_libs)
+            for key, event in hist_map.items():
+                event.update(playback_history.resume_fields(event, version_map[key]))
+                event.pop("file_key")
+                event.pop("source_stamp")
 
         items = []
         for it in base_items:
@@ -1635,13 +1645,7 @@ def build_v1_router() -> APIRouter:
                 ).fetchall()
                 if allowed_libs is None or str(s["library_key"] or "") in allowed_libs
             ]
-            ext_comments = [
-                dict(c)
-                for c in cconn.execute(
-                    "SELECT id, source, body, created_at FROM catalog_comments WHERE canonical_key = ? ORDER BY created_at DESC LIMIT 40",
-                    (canonical_key,),
-                ).fetchall()
-            ]
+            ext_comments = ctx.media_exp.list_catalog_comments(canonical_key, user_id=principal.user_id)
             comp_row = cconn.execute(
                 "SELECT tier0_status, tier1_json, tier2_json, next_retry_at, updated_at FROM item_completeness WHERE item_id = ?",
                 (r["id"],),
@@ -1670,7 +1674,7 @@ def build_v1_router() -> APIRouter:
                 (principal.user_id, canonical_key),
             ).fetchone()
             hist = uconn.execute(
-                "SELECT position, duration, played_at, client_ts, finished, plays FROM history WHERE user_id = ? AND canonical_key = ?",
+                "SELECT position, duration, played_at, client_ts, finished, plays, file_key, source_stamp FROM history WHERE user_id = ? AND canonical_key = ?",
                 (principal.user_id, canonical_key),
             ).fetchone()
             rating = uconn.execute(
@@ -1743,7 +1747,10 @@ def build_v1_router() -> APIRouter:
             "sources": srcs if principal.role == "admin" else [_viewer_source(s) for s in srcs],
             "favorite": bool(fav),
             "rating": int(rating["score"]) if rating else 0,
-            "history": dict(hist) if hist else None,
+            "history": ({
+                **{k: hist[k] for k in hist.keys() if k not in ("file_key", "source_stamp")},
+                **playback_history.detail_fields(ctx.db, principal.user_id, canonical_key, hist, allowed_libs),
+            } if hist else None),
             "comments": my_comments + ext_comments,
             "annotations": ctx.media_exp.list_annotations(
                 canonical_key, user_id=principal.user_id, allowed_library_keys=allowed_libs,
@@ -1862,39 +1869,16 @@ def build_v1_router() -> APIRouter:
         pos = max(0.0, payload.position)
         dur = max(0.0, payload.duration)
         finished = 1 if (payload.finished or (dur > 0 and pos >= dur * FINISH_RATIO)) else 0
-        if not finished and pos < 5.0:
-            return {"ok": True, "skipped": True}
-        now = utc_now_iso()
-        cts = payload.client_ts if payload.client_ts > 0 else time.time()
-        with ctx.db.user_db() as conn:
-            existing = conn.execute(
-                "SELECT position, duration, played_at, client_ts, finished, plays FROM history "
-                "WHERE user_id = ? AND canonical_key = ?",
-                (principal.user_id, payload.canonical_key),
-            ).fetchone()
-            # Protect against stale device clobbering newer client_ts progress
-            if existing and float(existing["client_ts"] or 0) > cts:
-                return {
-                    "ok": True,
-                    "stale_ignored": True,
-                    "position": existing["position"],
-                    "duration": existing["duration"],
-                    "finished": bool(existing["finished"]),
-                }
-            conn.execute(
-                "INSERT INTO history(user_id, canonical_key, position, duration, played_at, client_ts, finished, plays) "
-                "VALUES(?,?,?,?,?,?,?,1) "
-                "ON CONFLICT(user_id, canonical_key) DO UPDATE SET "
-                "position=excluded.position, duration=excluded.duration, played_at=excluded.played_at, "
-                "client_ts=MAX(history.client_ts, excluded.client_ts), "
-                "finished=MAX(history.finished, excluded.finished), "
-                "plays=history.plays + (CASE WHEN julianday(excluded.played_at) - julianday(history.played_at) >= 0.020833 THEN 1 ELSE 0 END)",
-                (principal.user_id, payload.canonical_key, pos, dur, now, cts, finished),
+        assert_item_allowed(ctx, principal, canonical_key=payload.canonical_key)
+        try:
+            row = playback_history.save_progress(
+                ctx.db, principal.user_id, payload.canonical_key, pos, dur, finished, payload.client_ts,
+                payload.client_ts_ms, payload.file_key, resolve_allowed_library_keys(ctx, principal),
             )
-            row = conn.execute(
-                "SELECT position, duration, finished, plays FROM history WHERE user_id = ? AND canonical_key = ?",
-                (principal.user_id, payload.canonical_key),
-            ).fetchone()
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail="此版本或进度无效，请重新打开影片。") from exc
+        if row.get("skipped") or row.get("stale_ignored"):
+            return row
         # P0-5: Feed unified watch-stats engine from /api/v1/user/history
         if dur > 0:
             ctx.search_stats_tier.add_play_sample(
@@ -2012,8 +1996,14 @@ def build_v1_router() -> APIRouter:
             if lib and not cfg.get("base_url"):
                 cfg["base_url"] = lib["root_path"]
             return _RemotePlayback(request, stream_url, cfg, attachment)
-        if src["is_strm"] and stream_url.startswith(("http://", "https://")):
-            return RedirectResponse(url=stream_url, status_code=302)
+        if src["is_strm"]:
+            if attachment:
+                raise HTTPException(status_code=409, detail="这是云端播放链接，尚没有可下载的本地文件。")
+            from server.providers.strm import refresh_link
+            link = refresh_link(ctx, src)
+            if not link:
+                raise HTTPException(status_code=409, detail="这份云端来源暂不可用，请检查链接后重试，或选择其他版本。")
+            return RedirectResponse(url=link, status_code=302, headers={"Cache-Control": "private, no-store"})
         return None
 
     @router.get("/media/play/{source_id}")
@@ -2041,7 +2031,7 @@ def build_v1_router() -> APIRouter:
             src = cconn.execute("SELECT * FROM catalog_sources WHERE id = ?", (source_id,)).fetchone()
         if not src:
             raise HTTPException(status_code=404, detail="Media source not found")
-        if int(src["is_online"]) == 0:
+        if not src["is_online"] and (not src["is_strm"] or src["provider"] in ("emby", "jellyfin")):
             raise HTTPException(status_code=404, detail="Media source is currently offline (cold drive unmounted)")
         file_path = ctx.resolve_local_media_path(src["file_path"]) if str(src["file_path"] or "").strip() else Path("")
         remote = _remote_media_response(ctx, src, file_path, request, bool(download or dl))
@@ -2080,6 +2070,8 @@ def build_v1_router() -> APIRouter:
             src = cconn.execute("SELECT * FROM catalog_sources WHERE id = ?", (source_id,)).fetchone()
         if not src:
             raise HTTPException(status_code=404, detail="Media source not found")
+        if src["is_strm"] and src["provider"] not in ("emby", "jellyfin"):
+            raise HTTPException(status_code=409, detail="这份来源只提供播放链接，暂时没有可下载的本地文件。")
         if int(src["is_online"]) == 0:
             raise HTTPException(status_code=404, detail="Media source is currently offline (cold drive unmounted)")
         file_path = ctx.resolve_local_media_path(src["file_path"]) if str(src["file_path"] or "").strip() else Path("")
@@ -2761,7 +2753,7 @@ def build_v1_router() -> APIRouter:
         _admin: AuthPrincipal = Depends(require_admin),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.backup.latest_rollback_info()
+        return ctx.backup.latest_rollback_info(user_id=_admin.user_id)
 
     @router.post("/backup/rollback")
     def backup_rollback(

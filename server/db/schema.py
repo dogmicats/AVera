@@ -1375,6 +1375,79 @@ CREATE INDEX IF NOT EXISTS idx_annotations_user_ck_file
     ON annotations(user_id, canonical_key, file_key, t_ms);
 """
 
+# Pre-v11 results had no owner. A single-user installation has an unambiguous
+# owner. On a shared installation retain those rows under a reserved owner;
+# do not infer the author of an ignore or a private follow from a name.
+USER_SCHEMA_V11 = """
+BEGIN IMMEDIATE;
+ALTER TABLE radar_items RENAME TO radar_items_unscoped;
+CREATE TABLE radar_items (
+    user_id        INTEGER NOT NULL DEFAULT 1,
+    kind           TEXT NOT NULL DEFAULT 'actor',
+    canonical_key  TEXT NOT NULL,
+    actor_key      TEXT NOT NULL,
+    source         TEXT NOT NULL DEFAULT '',
+    meta_json      TEXT NOT NULL DEFAULT '{}',
+    state          TEXT NOT NULL DEFAULT 'new',
+    updated_at     TEXT NOT NULL,
+    PRIMARY KEY(user_id, canonical_key, kind, actor_key)
+);
+INSERT INTO radar_items(user_id,canonical_key,actor_key,source,meta_json,state,updated_at)
+SELECT (SELECT CASE WHEN count(*)>1 THEN 0 ELSE coalesce(min(id),1) END FROM users),
+       canonical_key,actor_key,source,meta_json,state,updated_at FROM radar_items_unscoped;
+DROP TABLE radar_items_unscoped;
+CREATE INDEX idx_radar_user_target ON radar_items(user_id,kind,actor_key,updated_at DESC);
+CREATE TABLE radar_checks (
+    user_id        INTEGER NOT NULL,
+    kind           TEXT NOT NULL,
+    target_value   TEXT NOT NULL,
+    last_attempt   TEXT NOT NULL,
+    last_sync      TEXT NOT NULL DEFAULT '',
+    last_status    TEXT NOT NULL DEFAULT 'never',
+    last_error     TEXT NOT NULL DEFAULT '',
+    last_fetched   INTEGER NOT NULL DEFAULT 0,
+    last_added     INTEGER NOT NULL DEFAULT 0,
+    last_sources   TEXT NOT NULL DEFAULT '',
+    resume_json    TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY(user_id,kind,target_value)
+);
+INSERT INTO radar_checks(user_id,kind,target_value,last_attempt,last_sync,last_status,last_error,last_fetched)
+  SELECT user_id,'actor',actor_key,last_sync,last_sync,last_status,last_error,last_fetched FROM radar_follows;
+-- Older installations also stored a global list. Never attribute a shared
+-- account's follows to other people. Existing per-user rows always win.
+INSERT OR IGNORE INTO subscription_pool_items
+    (user_id, canonical_key, channel, decision, meta_json, created_at, updated_at)
+SELECT u.id, 'creator:' || CAST(j.value AS INTEGER), 'creator_selfie', 'following',
+       json_object('creator_id',CAST(j.value AS INTEGER)), a.updated_at, a.updated_at
+FROM app_settings a JOIN users u ON u.role='admin'
+JOIN json_each(CASE WHEN json_valid(a.value_json) THEN a.value_json ELSE '[]' END) j
+WHERE a.key IN ('creator_subscriptions','creator_sniff_subscriptions')
+  AND (SELECT count(*) FROM users)=1 AND a.is_secret=0
+  AND CAST(j.value AS INTEGER)>0 AND CAST(CAST(j.value AS INTEGER) AS TEXT)=CAST(j.value AS TEXT);
+"""
+
+USER_SCHEMA_V12 = """
+BEGIN IMMEDIATE;
+ALTER TABLE history ADD COLUMN file_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE history ADD COLUMN source_stamp TEXT NOT NULL DEFAULT '';
+ALTER TABLE moment_playlist_items ADD COLUMN file_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE moment_playlist_items ADD COLUMN source_stamp TEXT NOT NULL DEFAULT '';
+CREATE TABLE history_versions (
+    user_id       INTEGER NOT NULL,
+    canonical_key TEXT NOT NULL,
+    file_key      TEXT NOT NULL,
+    source_stamp  TEXT NOT NULL DEFAULT '',
+    position      REAL NOT NULL,
+    duration      REAL NOT NULL,
+    played_at     TEXT NOT NULL,
+    client_ts     REAL NOT NULL DEFAULT 0,
+    finished      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(user_id, canonical_key, file_key),
+    FOREIGN KEY(user_id,canonical_key) REFERENCES history(user_id,canonical_key)
+        ON DELETE CASCADE ON UPDATE CASCADE
+);
+"""
+
 USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "M1 initial user.db schema with user_id=1 reservation & full 30+ legacy tables", USER_SCHEMA_V1),
     (2, "M3 caretaker SLA watchdog, smart/moment playlists, magnet/ed2k sniffer, 6-slot plugins, shorts feedback", USER_SCHEMA_V2),
@@ -1386,4 +1459,6 @@ USER_MIGRATIONS: list[tuple[int, str, str]] = [
     (8, "Actor links, radar providers and paced cloud directory index", USER_SCHEMA_V8),
     (9, "Persistent curated and external creator discovery catalog", USER_SCHEMA_V9),
     (10, "Annotation provenance and per-source timeline lookup", USER_SCHEMA_V10),
+    (11, "Account-scoped radar results and per-target polling history", USER_SCHEMA_V11),
+    (12, "Source-bound playback progress and saved moments", USER_SCHEMA_V12),
 ]

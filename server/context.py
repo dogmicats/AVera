@@ -288,6 +288,9 @@ class AppContext:
         self._home_snapshot_lock = threading.Lock()
         self._home_snapshot_cache: dict[tuple, tuple] = {}
         setattr(self.search_curate, "creator_enrichment", self.creator_enrichment)
+        self.search_curate.creator_hub = self.creators
+        self.search_curate.creator_sniffer = self.sniffer
+        self.search_curate.plugin_manager = self.plugins
         setattr(self.ingest_pipeline, "creator_enrichment", self.creator_enrichment)
         setattr(self.shorts, "sign_media_fn", self.sign_media_urls)
 
