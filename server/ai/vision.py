@@ -1962,22 +1962,37 @@ class VisionIntelligenceService:
         actor: str = "",
         probe_remote: bool = False,
         refresh: bool = False,
+        allowed_library_keys: set[str] | None = None,
+        user_id: int = 1,
+        ctx: Any = None,
     ) -> dict[str, Any]:
-        """Dual-Side Contrast Blindbox: forbids single-image self-pairing & matches real aspect ratio via 128KB probe."""
+        """Screen artwork before applying the original ratio and distinct-image tests."""
         import random
 
+        from server.media.scene_art import actor_motion, still_art, still_refs, still_route, valid_ref
+
+        if allowed_library_keys is not None and not allowed_library_keys:
+            return {"ok": True, "items": [], "total": 0}
+        where = ["ci.extrafanart_json != '[]'"]
+        args: list[Any] = []
+        if actor:
+            where.append(
+                "(instr(ci.actors_json, ?) > 0 OR ci.id IN "
+                "(SELECT ia.item_id FROM item_actors ia JOIN actors a ON a.id=ia.actor_id WHERE a.canonical_name=?))"
+            )
+            args.extend([json.dumps(actor, ensure_ascii=False), actor])
+        if allowed_library_keys is not None:
+            keys = sorted(allowed_library_keys)
+            slots = ",".join("?" for _ in keys)
+            where.append(f"ci.id IN (SELECT item_id FROM catalog_sources WHERE library_key IN ({slots}))")
+            args.extend(keys)
+        order = "ci.release_date DESC, ci.updated_at DESC" if actor else "ci.updated_at DESC"
         with self.db.catalog_db() as cconn:
-            if actor:
-                rows = list(cconn.execute(
-                    "SELECT id, canonical_key, number, title, actors_json, poster_path, fanart_path, extrafanart_json "
-                    "FROM catalog_items WHERE actors_json LIKE ? ORDER BY release_date DESC, updated_at DESC",
-                    (f'%"{actor}"%',),
-                ).fetchall())
-            else:
-                rows = list(cconn.execute(
-                    "SELECT id, canonical_key, number, title, actors_json, poster_path, fanart_path, extrafanart_json "
-                    "FROM catalog_items ORDER BY updated_at DESC"
-                ).fetchall())
+            rows = cconn.execute(
+                "SELECT id, canonical_key, number, title, actors_json, poster_path, fanart_path, extrafanart_json "
+                "FROM catalog_items ci WHERE " + " AND ".join(where) + " ORDER BY " + order,
+                args,
+            ).fetchall()
             avatar_map = {
                 str(a["canonical_name"]): str(a["avatar_path"])
                 for a in cconn.execute("SELECT canonical_name, avatar_path FROM actors WHERE avatar_path != ''").fetchall()
@@ -1990,17 +2005,27 @@ class VisionIntelligenceService:
             photo_map: dict[str, list[str]] = {}
             for r in uconn.execute("SELECT actor_key, file_path FROM actor_photos ORDER BY id DESC").fetchall():
                 photo_map.setdefault(r["actor_key"], []).append(r["file_path"])
-            for r in uconn.execute("SELECT actor_key, url FROM actor_gallery ORDER BY id DESC").fetchall():
+            for r in uconn.execute(
+                "SELECT actor_key, url FROM actor_gallery WHERE user_id=? ORDER BY id DESC", (user_id,)
+            ).fetchall():
                 if r["url"]:
                     photo_map.setdefault(str(r["actor_key"]), []).append(str(r["url"]))
 
+        _, roots = get_cloud_mount_scope(self.db)
         pairs: list[dict[str, Any]] = []
         for r in rows:
             if len(pairs) >= limit:
                 break
-            actors = json.loads(r["actors_json"] or "[]")
-            stills = [u for u in json.loads(r["extrafanart_json"] or "[]") if u]
-            actor_primary = actor or (actors[0] if actors else "")
+            stills = still_refs(r["extrafanart_json"])
+            if not stills:
+                continue
+            try:
+                actors = json.loads(r["actors_json"] or "[]")
+            except (TypeError, ValueError):
+                actors = []
+            primary = actors[0] if isinstance(actors, list) and actors else ""
+            actor_primary = actor or (primary if isinstance(primary, str) else "")
+            iid = int(r["id"])
 
             front_cands: list[tuple[str, str]] = []
             for p in photo_map.get(actor_primary, []):
@@ -2011,24 +2036,42 @@ class VisionIntelligenceService:
                 front_cands.append(("sfw_fanart", str(r["fanart_path"])))
             if avatar_map.get(actor_primary):
                 front_cands.append(("sfw_avatar", avatar_map[actor_primary]))
-            if stills:
-                front_cands.append(("sfw_ambient", stills[0]))
-
             back_cands = list(reversed(stills))
             if refresh and len(back_cands) > 1:
                 random.shuffle(back_cands)
-            if not front_cands or not back_cands:
+            # Keep the original 3 x 4 ranking window, but don't spend it on
+            # missing files, blank "printing" cards or offline cloud mounts.
+            art: dict[str, tuple[tuple[int, int] | None, str] | None] = {}
+
+            def candidates(entries, size):
+                selected = []
+                for kind, url in entries:
+                    if not valid_ref(url):
+                        continue
+                    if url not in art:
+                        art[url] = still_art(ctx, url, roots)
+                    if art[url] is not None:
+                        selected.append((kind, url))
+                        if len(selected) == size:
+                            break
+                return selected
+
+            fronts = candidates(front_cands[:24], 3)
+            if len(fronts) < 3:
+                fronts.extend(candidates((("sfw_ambient", url) for url in stills[:48]), 1))
+            backs = candidates((("", url) for url in back_cands[:48]), 4)
+            if not fronts or not backs:
                 continue
 
             best_pair: tuple[float, str, str, str, tuple[int, int] | None, tuple[int, int] | None, float] | None = None
-            for f_kind, f_url in front_cands[:3]:
-                f_dims = self.probe_image_dims(f_url, allow_remote=probe_remote)
+            for f_kind, f_url in fronts:
+                f_dims = art[f_url][0] if ctx else self.probe_image_dims(f_url, allow_remote=probe_remote)
                 f_ar = (f_dims[0] / float(f_dims[1])) if f_dims else None
-                for b_url in back_cands[:4]:
+                for _, b_url in backs:
                     # Strictly FORBID single-image self-pairing!
                     if b_url == f_url:
                         continue
-                    b_dims = self.probe_image_dims(b_url, allow_remote=probe_remote)
+                    b_dims = art[b_url][0] if ctx else self.probe_image_dims(b_url, allow_remote=probe_remote)
                     b_ar = (b_dims[0] / float(b_dims[1])) if b_dims else None
                     if f_ar is not None and b_ar is not None:
                         diff = abs(f_ar - b_ar)
@@ -2045,8 +2088,15 @@ class VisionIntelligenceService:
             if best_pair is None:
                 continue
             _diff, f_kind, front_url, back_url, f_dims, b_dims, ar_use = best_pair
+            if ctx:
+                # Never hand a client raw CDN or disk references. The image
+                # handler checks remote pixels too, including unnamed placeholders.
+                if front_url in stills:
+                    front_url = still_route(iid, front_url, art[front_url][1])
+                back_url = still_route(iid, back_url, art[back_url][1])
             pairs.append({
-                "id": int(r["id"]),
+                "id": iid,
+                **(actor_motion(ctx.settings.assets_dir, iid, self._pub_url) if ctx else {}),
                 "canonical_key": r["canonical_key"],
                 "number": r["number"],
                 "title": r["title"],

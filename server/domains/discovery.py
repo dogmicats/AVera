@@ -2861,8 +2861,7 @@ class DiscoveryDomainService:
     def get_actor_stills(self, actor_id: int, *, limit: int = 12,
                          allowed_library_keys: set[str] | None = None, ctx: Any = None) -> dict[str, Any]:
         from server.media.cloud_guard import get_cloud_mount_scope
-        from server.media.live_portrait import get_live_cover_path
-        from server.media.scene_art import SCENE_VERSION, inspect_file, local_still, still_id, still_refs
+        from server.media.scene_art import actor_motion, still_art, still_id, still_refs, still_route
 
         lim = max(1, min(int(limit or 12), 36))
         with self.db.catalog_db() as conn:
@@ -2872,7 +2871,7 @@ class DiscoveryDomainService:
                 ph = ",".join("?" for _ in keys) or "NULL"
                 scope = f" AND ci.id IN (SELECT item_id FROM catalog_sources WHERE library_key IN ({ph}))"
             rows = conn.execute(
-                "SELECT ci.id,ci.number,ci.extrafanart_json FROM item_actors ia "
+                "SELECT ci.id,ci.canonical_key,ci.number,ci.extrafanart_json FROM item_actors ia "
                 "JOIN catalog_items ci ON ci.id=ia.item_id "
                 "WHERE ia.actor_id=? AND ci.extrafanart_json!='[]'" + scope + " ORDER BY RANDOM() LIMIT ?",
                 (actor_id, *keys, max(lim * 3, 24)),
@@ -2882,14 +2881,14 @@ class DiscoveryDomainService:
             urls = still_refs(row["extrafanart_json"])
             if urls:
                 random.shuffle(urls)
-                lanes.append((int(row["id"]), str(row["number"] or ""), urls))
+                lanes.append((int(row["id"]), str(row["canonical_key"]), str(row["number"] or ""), urls))
         _, roots = get_cloud_mount_scope(self.db)
         items: list[dict[str, Any]] = []
         seen: set[str] = set()
         checked_motion: set[int] = set()
         # Interleave works. A rejected image does not consume one of the visible places.
-        for round_no in range(min(48, max((len(urls) for _, _, urls in lanes), default=0))):
-            for iid, num, urls in lanes:
+        for round_no in range(min(48, max((len(urls) for _, _, _, urls in lanes), default=0))):
+            for iid, ck, num, urls in lanes:
                 if len(items) >= lim or len(seen) >= lim * 6:
                     return {"items": items, "actor_id": actor_id}
                 if round_no >= len(urls):
@@ -2899,37 +2898,18 @@ class DiscoveryDomainService:
                 if key in seen:
                     continue
                 seen.add(key)
-                ratio = 0.
-                revision = str(SCENE_VERSION)
-                if ctx is not None and not raw.lower().startswith(("http://", "https://")):
-                    path = local_still(ctx, raw, roots)
-                    if not path:
-                        continue
-                    dims = inspect_file(path)
-                    if not dims:
-                        continue
-                    ratio = round(dims[0] / dims[1], 3)
-                    try:
-                        revision += "-" + str(path.stat().st_mtime_ns)
-                    except OSError:
-                        continue
-                item = {"id": iid, "number": num, "ratio": ratio, "url": self._pub_url(
-                    f"/api/user/items/{iid}/still/{key}?v={revision}" if ctx else raw
-                )}
+                art = still_art(ctx, raw, roots)
+                if not art:
+                    continue
+                dims, revision = art
+                item = {
+                    "id": iid, "canonical_key": ck, "number": num,
+                    "ratio": round(dims[0] / dims[1], 3) if dims else 0.,
+                    "url": self._pub_url(still_route(iid, raw, revision) if ctx else raw),
+                }
                 if iid not in checked_motion:
                     checked_motion.add(iid)
-                    for wide in (True, False):
-                        clip = get_live_cover_path(self.assets_dir, iid, wide=wide)
-                        if clip:
-                            try:
-                                stamp = clip.stat().st_mtime_ns
-                            except OSError:
-                                continue
-                            variant = "variant=wide&" if wide else ""
-                            item["live_cover_wide" if wide else "live_cover"] = self._pub_url(
-                                f"/api/user/items/{iid}/live-cover?{variant}v={stamp}"
-                            )
-                            break
+                    item.update(actor_motion(self.assets_dir, iid, self._pub_url))
                 items.append(item)
         return {"items": items, "actor_id": actor_id}
 

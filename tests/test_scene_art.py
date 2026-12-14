@@ -109,3 +109,71 @@ def test_creator_wall_uses_only_visible_local_works_and_refreshes_signed_images(
         assert all(url.startswith("/api/v1/media/") for url in result["preview_images"])
         assert all(client.get(url).is_success for url in result["preview_images"])
     assert not ctx.creators.list_creators(creator_kind="cn_selfie", allowed_library_keys={"elsewhere"})["items"]
+
+
+def test_actor_flip_shares_still_filter_and_keeps_gallery_per_viewer(api, tmp_path):
+    import secrets
+
+    from server.media.live_portrait import _live_cover_dest
+    from test_subscription_inventory import _login, _source
+
+    client, ctx = api
+    iid, aid = seed(ctx, tmp_path)
+    folder = ctx.settings.assets_dir / "stills"
+    front = folder / "other.png"
+    Image.new("RGB", (640, 360), "green").save(front)
+    # The invalid still has no telltale file name. It would have been ranked first.
+    bad = [str(folder / "coming.png"), str(folder / "no-such.png"),
+           "https://invalid.example/now%20printing.jpg"]
+    with ctx.db.catalog_db() as conn:
+        conn.execute(
+            "UPDATE catalog_items SET extrafanart_json=? WHERE id=?",
+            (json.dumps([bad[0], str(front), str(folder / "good.png"), *bad]), iid),
+        )
+    _source(ctx, iid, "private", library="local")
+    credentials = {"username": "viewer", "password": secrets.token_urlsafe(18)}
+    assert client.post("/api/v1/users", json={**credentials, "allowed_library_ids": ["sample"]}).is_success
+    limited = _login(client, credentials)
+    urls = [f"/api/user/actors/{aid}/contrast-box", "/api/user/ai/contrast-blindbox",
+            "/api/v1/ai/contrast-blindbox?actor=Test"]
+    for url in urls:
+        assert not client.get(url, headers=limited).json()["items"]
+    assert not ctx.vision.build_contrast_blindbox(allowed_library_keys=set())["items"]
+    _source(ctx, iid, "also_visible")
+    with ctx.db.user_db() as conn:
+        conn.execute(
+            "INSERT INTO actor_gallery(user_id,actor_key,url,created_at) VALUES(1,'Test',?,'2026-01-01')",
+            ("https://example.invalid/private.jpg",),
+        )
+
+    live = _live_cover_dest(ctx.settings.assets_dir, iid, wide=True)
+    live.parent.mkdir(exist_ok=True, parents=True)
+    # Use a real, large-enough locally generated WebP, never a real portrait.
+    Image.effect_noise((640, 360), 56).convert("RGB").save(live)
+    stills = client.get(f"/api/v1/actors/{aid}/stills", headers=limited).json()["items"]
+    assert len(stills) == 2 and stills[0]["canonical_key"] == "SAMPLE-200"
+    assert sum(bool(s.get("live_cover_wide")) for s in stills) == 1
+
+    bare = TestClient(client.app)
+    try:
+        for url in urls:
+            pair, = client.get(url, headers=limited).json()["items"]
+            if url == urls[0]:
+                assert pair["ratio"] == pair["back_ratio"] == 1.778
+            for key, color in (("front", (0, 128, 0)), ("back", (0, 0, 255))):
+                ref = pair[key] if isinstance(pair[key], str) else pair[key]["url"]
+                assert f"/items/{iid}/still/" in ref and str(folder) not in ref
+                pic = bare.get(ref)
+                assert pic.is_success and Image.open(BytesIO(pic.content)).getpixel((0, 0)) == color
+            assert "once=1" in pair["live_cover_wide"]
+            assert bare.get(pair["live_cover_wide"]).content == live.read_bytes()
+        # Only the owner may see the extra, otherwise valid front photo.
+        with ctx.db.catalog_db() as conn:
+            conn.execute(
+                "UPDATE catalog_items SET extrafanart_json=? WHERE id=?",
+                (json.dumps([str(folder / "good.png"), *bad]), iid),
+            )
+        assert not client.get(urls[0], headers=limited).json()["items"]
+        assert client.get(urls[0]).json()["pairs"][0]["front_kind"] == "sfw_photo"
+    finally:
+        bare.close()

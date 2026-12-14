@@ -16,13 +16,17 @@ from PIL import Image, ImageStat
 from server.media.cloud_guard import get_cloud_mount_scope, is_path_on_cloud_mount
 from server.media.ffmpeg_guard import FFmpegBusyError, run_ffmpeg_guarded
 from server.media.image_proxy import fetch_remote_image_cached, is_allowed_local_image, media_type_for_path
-from server.media.live_portrait import _enforce_dir_budget, resolve_local_item_video
+from server.media.live_portrait import _enforce_dir_budget, get_live_cover_path, resolve_local_item_video
 
 SCENE_VERSION = 2
 _MAX_FRAMES = 1600
 _MAX_BYTES = 256 * 1024 * 1024
 _CLEAN_LOCK = threading.Lock()
 _PLACEHOLDER = re.compile(r"(?:^|[/._?&=\s-])(?:now[\s._-]*printing|no[\s._-]*image|image[\s._-]*pending)(?:[/._?&=\s-]|$)", re.I)
+
+
+def valid_ref(ref: str) -> bool:
+    return bool(ref.strip()) and not _PLACEHOLDER.search(unquote(ref.replace("\\", "/")))
 
 
 def still_refs(raw: str) -> list[str]:
@@ -33,7 +37,7 @@ def still_refs(raw: str) -> list[str]:
     if not isinstance(refs, list):
         return []
     return list(dict.fromkeys(u.strip() for u in refs if isinstance(u, str)
-                              and u.strip() and not _PLACEHOLDER.search(unquote(u))))
+                              and valid_ref(u)))
 
 
 def still_id(ref: str) -> str:
@@ -90,6 +94,41 @@ def local_still(ctx, raw: str, roots: list[str]) -> Path | None:
         return path
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
+
+
+def still_art(ctx, raw: str, roots: list[str]) -> tuple[tuple[int, int] | None, str] | None:
+    """Screen local stills before ranking. Remote files are screened once requested."""
+    if not valid_ref(raw):
+        return None
+    if ctx is None or raw.lower().startswith(("http://", "https://")):
+        return None, str(SCENE_VERSION)
+    path = local_still(ctx, raw, roots)
+    if not path or not (dims := inspect_file(path)):
+        return None
+    try:
+        return dims, f"{SCENE_VERSION}-{path.stat().st_mtime_ns}"
+    except OSError:
+        return None
+
+
+def still_route(iid: int, raw: str, revision: str) -> str:
+    return f"/api/user/items/{iid}/still/{still_id(raw)}?v={revision}"
+
+
+def actor_motion(assets_dir: Path, iid: int, sign) -> dict[str, str]:
+    """Offer an existing preview only. Browsing an actor must not encode the filmography."""
+    for wide in (True, False):
+        clip = get_live_cover_path(assets_dir, iid, wide=wide)
+        if not clip:
+            continue
+        try:
+            stamp = clip.stat().st_mtime_ns
+        except OSError:
+            continue
+        variant = "variant=wide&" if wide else ""
+        url = f"/api/user/items/{iid}/live-cover?{variant}once=1&v={stamp}"
+        return {"live_cover_wide" if wide else "live_cover": sign(url)}
+    return {}
 
 
 def actor_image(ctx, ref: str, roots: list[str]) -> tuple[Path, str] | None:

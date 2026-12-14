@@ -22,7 +22,7 @@ import 'shorts_page.dart';
 /// 首页 / 片库 / 演员 / 发现 / 刷一刷 / 我的
 ///
 /// Exact amane-hap visual & motion baseline:
-/// - Floating 58vp Frosted Glass Dock (`sideMargin: 12`, `bottomMargin: max(14, navInset - 10)`)
+/// - Floating 58vp Frosted Glass Dock (`sideMargin: 12`, `bottomMargin: avoid the Android system buttons`)
 /// - Auto-hide on scroll down (`NavBarWatch`: height -> 0 + horizontal shrink to center)
 /// - Flowing EdgeLight spotlight (`spotW x 44`, `radius: 18`) gliding from old tab to new tab
 ///   with lagging radial trail (`travelTail`) and pure-white expanding press glow (`34 -> 88vp`)
@@ -32,6 +32,15 @@ class AveraAppShell extends StatefulWidget {
   const AveraAppShell({super.key, this.showLaunchVeil = false});
 
   final bool showLaunchVeil;
+
+  // A gesture handle can share the translucent edge. Three-button navigation
+  // cannot: Android lays out that entire area on top of the Flutter surface.
+  static double dockGap(TargetPlatform platform, double inset) {
+    if (platform == TargetPlatform.android && inset >= 36) {
+      return inset + 6;
+    }
+    return (inset - 10).clamp(14.0, 36.0);
+  }
 
   @override
   State<AveraAppShell> createState() => _AveraAppShellState();
@@ -177,7 +186,7 @@ class _AveraAppShellState extends State<AveraAppShell> {
 
     final bottomInset = MediaQuery.paddingOf(context).bottom;
     final screenW = MediaQuery.sizeOf(context).width;
-    final barBottomGap = bottomInset > 12 ? (bottomInset - 10).clamp(14.0, 36.0) : 14.0;
+    final barBottomGap = AveraAppShell.dockGap(Theme.of(context).platform, bottomInset);
     final hideDock = _navHidden || _minusOpen || _tab == 4;
 
     return Scaffold(

@@ -8,6 +8,7 @@ import 'package:avera/core/models.dart';
 import 'package:avera/core/storage.dart';
 import 'package:avera/pages/account_workbench_page.dart';
 import 'package:avera/pages/actors_page.dart';
+import 'package:avera/pages/app_shell.dart';
 import 'package:avera/pages/connection_page.dart';
 import 'package:avera/pages/detail_page.dart';
 import 'package:avera/pages/discover_page.dart';
@@ -468,6 +469,16 @@ Future<String?> _loadAuditFontsIfAvailable(WidgetTester tester, String? outDir) 
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('Android button navigation cannot cover the floating dock', () {
+    for (final inset in [36.0, 48.0, 64.0]) {
+      expect(AveraAppShell.dockGap(TargetPlatform.android, inset), greaterThan(inset));
+    }
+    expect(AveraAppShell.dockGap(TargetPlatform.android, 0), 14);
+    expect(AveraAppShell.dockGap(TargetPlatform.android, 24), 14);
+    expect(AveraAppShell.dockGap(TargetPlatform.iOS, 34), 24);
+    expect(AveraAppShell.dockGap(TargetPlatform.iOS, 48), 36);
+  });
 
   testWidgets('hero keeps its actions in bounds on phones and tablets with larger type', (tester) async {
     final outDir = Platform.environment['AVERA_SCREENSHOT_DIR'];

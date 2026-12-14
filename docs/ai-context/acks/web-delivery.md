@@ -185,3 +185,9 @@
 - 05 · 首页预览补齐与延迟请求　实包 /user/home.hero 有预览而每日榜无，优先前者，缺图和浏览器一致只为当前可见项按需准备，保留减少动态效果与静态选择。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/pages/home_page.dart`、`apps/harmony/entry/src/main/ets/view/HeroBanner.ets`、`server/compat/m35_compat.py`。
 
 - 05 · 真实素材的有效像素与重试时刻　NAS 同一只读样本 20 部 236 个可读时刻，59 个单人脸中 25 个因占比落选。仅对像素足够、清晰、高置信且完整的脸补验实际裁切尺寸，维持单脸与原身份门槛，不动人工肖像，不记录图片或身份。重试要真正去另一组时间。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/media/live_portrait.py`、`tests/test_live_previews.py`。
+
+- 05 · 演员反差页和剧照墙同一组可见作品　模拟器实测鸿蒙默认先走反差翻面，需让翻面两侧沿用与剧照相同的可见范围、真实图片检查和单次预览，保持翻面比例与手势，给移动端返回真实作品标识。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `server/ai/vision.py`、`server/media/scene_art.py`、`server/domains/discovery.py`、`server/compat/m35_compat.py`、`server/api/v1/m3_router.py`、`tests/test_scene_art.py`。
+
+- 05 · 安卓系统导航遮住底栏　720×1560 三键系统导航下实机模拟器截图裁掉悬浮底栏下沿，按真实系统安全区避让，不改布局、图标或滚动隐退。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/lib/pages/app_shell.dart`、`apps/mobile/test/live_and_visual_audit_test.dart`。
+
+- 05 · 鸿蒙演员页两条入口　保留写真翻面和换一组，沿用已签名可见剧照，动图只在少量剧照可见时出现，加载失败不留破图。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/ext/actors/ActorDetailPage.ets`、`apps/harmony/entry/src/main/ets/view/ContrastFlipCard.ets`、`apps/harmony/entry/src/main/ets/ext/actors/ActorTypes.ets`、`apps/harmony/entry/src/main/ets/view/StillsWall.ets`。

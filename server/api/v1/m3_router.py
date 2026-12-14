@@ -597,7 +597,10 @@ def build_m3_router() -> APIRouter:
         _user: AuthPrincipal = Depends(require_user),
         ctx: AppContext = Depends(get_ctx),
     ) -> dict[str, Any]:
-        return ctx.vision.build_contrast_blindbox(limit=limit, actor=actor)
+        return ctx.vision.build_contrast_blindbox(
+            limit=limit, actor=actor, ctx=ctx, user_id=_user.user_id,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, _user),
+        )
 
     # --- 5. 3D Hybrid Search, Taste, Smart/Moment Playlists & Actor Radar ---
 

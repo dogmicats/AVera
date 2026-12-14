@@ -912,11 +912,15 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
         nm = ctx.discovery._resolve_actor_name_by_id(aid)
         if not nm:
             return {"ok": True, "pairs": [], "items": []}
-        res = ctx.vision.build_contrast_blindbox(limit=max(1, min(24, count)), actor=nm, refresh=bool(refresh))
+        res = ctx.vision.build_contrast_blindbox(
+            limit=max(1, min(24, count)), actor=nm, refresh=bool(refresh), ctx=ctx, user_id=_user.user_id,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, _user),
+        )
         pairs = []
         for idx, it in enumerate(res.get("items") or [], 1):
             front_obj = it.get("front") if isinstance(it.get("front"), dict) else {}
             back_obj = it.get("back") if isinstance(it.get("back"), dict) else {}
+            front_dims, back_dims = front_obj.get("dims"), back_obj.get("dims")
             pairs.append({
                 "id": f"{aid}-{it.get('id')}-{idx}",
                 "metadata_id": int(it.get("id") or 0),
@@ -925,6 +929,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
                 "front": str(front_obj.get("url") or ""),
                 "back": str(back_obj.get("url") or ""),
                 "front_kind": str(front_obj.get("kind") or "sfw_photo"),
+                "front_source": str(front_obj.get("kind") or "sfw_photo"),
+                "ratio": round(front_dims[0] / front_dims[1], 3) if front_dims else 0.,
+                "back_ratio": round(back_dims[0] / back_dims[1], 3) if back_dims else 0.,
+                **{k: it[k] for k in ("live_cover_wide", "live_cover") if it.get(k)},
                 "aspect_ratio": float(it.get("aspect_ratio") or 1.5),
             })
         return {"ok": True, "pairs": pairs, "items": pairs, "total": len(pairs)}
@@ -2408,7 +2416,10 @@ def mount_m35_compat_routes(router: APIRouter) -> None:
 
     @router.get("/ai/contrast-blindbox")
     def compat_ai_blindbox(limit: int = 12, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
-        return ctx.vision.build_contrast_blindbox(limit=limit)
+        return ctx.vision.build_contrast_blindbox(
+            limit=max(1, min(40, limit)), ctx=ctx, user_id=_u.user_id,
+            allowed_library_keys=resolve_allowed_library_keys(ctx, _u),
+        )
 
     @router.get("/ai/plot-tags")
     def compat_ai_plot_tags(limit: int = 80, _u: AuthPrincipal = Depends(require_user), ctx: AppContext = Depends(get_ctx)) -> dict[str, Any]:
