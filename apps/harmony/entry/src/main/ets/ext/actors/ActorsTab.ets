@@ -1,13 +1,13 @@
 import { curves, router } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { httpGet } from '../../common/Http';
-import { Store } from '../../common/Store';
+import { AccountSession, Store } from '../../common/Store';
 import { Theme } from '../../common/Theme';
 import { NavBarWatch } from '../../common/NavBarWatch';
 import { SwipeSession } from '../../common/SwipeSession';
 import { Personalize } from '../../common/Personalize';
 import { ChipOption, SortOption } from '../../common/BrowseOptions';
-import { ActorItem, ActorList, ActorParams, safeActorList } from './ActorTypes';
+import { ActorItem, ActorList, ActorParams, safeActor, safeActorList, watchPortrait, unwatchPortrait } from './ActorTypes';
 import { KeywordBox } from '../../view/KeywordBox';
 import { BottomSheet, ChipGroup, SortSheet, ToolPill } from '../../view/ListSheets';
 import { GlassBox, GlassCapsule, GlassSearchBar, PageTitle } from '../../view/GlassKit';
@@ -25,6 +25,8 @@ const PAGE_SIZE: number = 30;
  */
 let ACT_CACHE: ActorItem[] = [];
 let ACT_TOTAL: number = 0;
+let ACT_OWNER: AccountSession | undefined = undefined;
+let ACT_QUERY: string = '';
 
 /**
  * 公开扩展 actors：底部「演员」Tab。
@@ -86,6 +88,7 @@ export struct ActorsTab {
   /** 我的评分筛选：''=不限 / none=未给星 / 1..5 */
   @State rating: string = '';
   private placeTimer: number = -1;
+  private requestId: number = 0;
   private sorts: SortOption[] = [
     { key: 'count', label: '作品数', def: 'desc' },
     { key: 'name', label: '名字', def: 'asc' },
@@ -141,9 +144,32 @@ export struct ActorsTab {
     { key: '95+', label: '95+' }
   ];
 
+  private receivePortrait: (id: number, avatar: string) => void = (id: number, avatar: string): void => {
+    const owner: AccountSession | undefined = ACT_OWNER;
+    if (owner === undefined || !Store.I.isSessionCurrent(owner) || avatar.length === 0) {
+      return;
+    }
+    const i: number = this.items.findIndex((entry: ActorItem) => entry.id === id);
+    if (i < 0 || this.items[i].avatar === avatar) {
+      return;
+    }
+    const next: ActorItem[] = this.items.slice();
+    const item: ActorItem = safeActor(this.items[i]);
+    item.avatar = avatar;
+    item.portraitRevision = Date.now();
+    next[i] = item;
+    this.items = next;
+    if (ACT_QUERY === this.buildUrl(0)) {
+      ACT_CACHE = next.slice(0, PAGE_SIZE);
+    }
+  };
+
   aboutToAppear(): void {
+    watchPortrait(this.receivePortrait);
     // 切回本 tab（TabContent 重建）：先用上次的列表铺满，**不转圈**，再静默换新
-    if (ACT_CACHE.length > 0) {
+    const owner: AccountSession | undefined = ACT_OWNER;
+    if (owner !== undefined && Store.I.isSessionCurrent(owner) &&
+      ACT_CACHE.length > 0 && ACT_QUERY === this.buildUrl(0)) {
       this.items = ACT_CACHE;
       this.total = ACT_TOTAL;
       this.loading = false;
@@ -154,6 +180,12 @@ export struct ActorsTab {
   }
 
   aboutToDisappear(): void {
+    unwatchPortrait(this.receivePortrait);
+    this.requestId++;
+    this.cancelPlaceTimer();
+  }
+
+  private cancelPlaceTimer(): void {
     if (this.placeTimer >= 0) {
       clearTimeout(this.placeTimer);
       this.placeTimer = -1;
@@ -217,6 +249,9 @@ export struct ActorsTab {
    */
   private filterCount(): number {
     let n: number = 0;
+    if (this.rating.length > 0) {
+      n++;
+    }
     if (this.gender !== 'female') {
       n++;
     }
@@ -244,14 +279,86 @@ export struct ActorsTab {
     return n;
   }
 
+  private chipLabel(options: ChipOption[], key: string): string {
+    for (let i: number = 0; i < options.length; i++) {
+      if (options[i].key === key) {
+        return options[i].label;
+      }
+    }
+    return key;
+  }
+
+  private activeFilterLabels(): string[] {
+    const out: string[] = [];
+    if (this.gender === 'female') {
+      out.push('女性');
+    } else if (this.gender === 'male') {
+      out.push('男性');
+    } else if (this.gender.length > 0) {
+      out.push(this.gender);
+    }
+    if (this.onlyImage) {
+      out.push('仅有头像');
+    }
+    if (this.onlyPerson) {
+      out.push('仅有资料');
+    }
+    if (this.rating === 'none') {
+      out.push('未给星');
+    } else if (this.rating.length > 0) {
+      out.push(`评分 ★${this.rating}`);
+    }
+    if (this.ageBand.length > 0) {
+      out.push(`年龄 ${this.ageBand}`);
+    }
+    if (this.heightBand.length > 0) {
+      out.push(`身高 ${this.chipLabel(this.heights, this.heightBand)}cm`);
+    }
+    if (this.cupBand.length > 0) {
+      out.push(`罩杯 ${this.cupBand}`);
+    }
+    if (this.bustBand.length > 0) {
+      out.push(`胸围 ${this.chipLabel(this.busts, this.bustBand)}cm`);
+    }
+    if (this.place.length > 0) {
+      out.push(`出生地「${this.place}」`);
+    }
+    return out;
+  }
+
+  private hasActiveFilters(): boolean {
+    return this.activeFilterLabels().length > 0;
+  }
+
+  private emptyTitle(): string {
+    if (this.keyword.length > 0) {
+      return `没有找到「${this.keyword}」`;
+    }
+    return this.hasActiveFilters() ? '没有符合条件的演员' : '暂无演员';
+  }
+
+  private emptyDesc(): string {
+    const active: string[] = this.activeFilterLabels();
+    if (active.length > 0) {
+      const cond: string = `已筛选 · ${active.join('、')}`;
+      return this.keyword.length > 0 ? `${cond}，可放宽条件或换个搜索词试试` : cond;
+    }
+    if (this.keyword.length > 0) {
+      return '换个搜索词试试';
+    }
+    return '可先补全演员资料';
+  }
+
   private buildUrl(offset: number): string {
     const parts: string[] = [
       `offset=${offset}`,
       `limit=${PAGE_SIZE}`,
       `sort_by=${this.sortBy}`,
-      `order=${this.order}`,
-      `has_image=${this.onlyImage ? 'true' : 'false'}`
+      `order=${this.order}`
     ];
+    if (this.onlyImage) {
+      parts.push('has_image=true');
+    }
     if (this.keyword.length > 0) {
       parts.push(`search=${encodeURIComponent(this.keyword)}`);
     }
@@ -318,6 +425,9 @@ export struct ActorsTab {
     // 条件/筛选真的变了才走这里：缓存一并作废（否则重建时又铺回旧条件的结果）
     ACT_CACHE = [];
     ACT_TOTAL = 0;
+    ACT_OWNER = undefined;
+    ACT_QUERY = '';
+    this.loadingMore = false;
     this.items = [];
     this.total = 0;
     this.error = '';
@@ -326,23 +436,33 @@ export struct ActorsTab {
   }
 
   private async load(offset: number, append: boolean): Promise<void> {
+    const id: number = ++this.requestId;
+    const session: AccountSession = Store.I.captureSession();
+    const query: string = this.buildUrl(offset);
     try {
-      const text: string = await httpGet(this.buildUrl(offset), Store.I.token);
+      const text: string = await httpGet(query, Store.I.token);
+      if (this.requestId !== id || !Store.I.isSessionCurrent(session)) {
+        return;
+      }
+      this.error = '';
       const data: ActorList = safeActorList(JSON.parse(text) as ActorList);
       this.items = append ? this.items.concat(data.items) : data.items;
       this.total = data.total;
       if (!append) {
         ACT_CACHE = this.items;
         ACT_TOTAL = this.total;
+        ACT_OWNER = session;
+        ACT_QUERY = query;
       }
     } catch (err) {
-      const e = err as BusinessError;
-      console.error(`[amane] actors: ${e.code} ${e.message}`);
+      if (this.requestId !== id || !Store.I.isSessionCurrent(session)) {
+        return;
+      }
       if (!append) {
-        // 老服务端没装 actors 扩展时是 404：给一句能解释清楚的话，而不是「加载失败」
-        this.error = e.code === 404
-          ? '服务端未启用演员扩展（需 amane-user 1.3.0+）'
-          : '加载失败，点这里重试';
+        const e = err as BusinessError;
+        this.error = e.code === 401 || e.code === 403
+          ? '当前账号无法查看演员，请检查权限后点此重试'
+          : '暂时无法读取演员，点这里重试';
       }
     }
     this.loading = false;
@@ -360,10 +480,7 @@ export struct ActorsTab {
   }
 
   private onPlace(value: string): void {
-    if (this.placeTimer >= 0) {
-      clearTimeout(this.placeTimer);
-      this.placeTimer = -1;
-    }
+    this.cancelPlaceTimer();
     const p: string = value.trim();
     this.placeTimer = setTimeout(() => {
       this.placeTimer = -1;
@@ -389,10 +506,12 @@ export struct ActorsTab {
     this.reload();
   }
 
-  private resetFilters(): void {
-    this.gender = 'female';
-    this.onlyImage = true;
+  private resetFilters(unrestricted: boolean = false): void {
+    this.cancelPlaceTimer();
+    this.gender = unrestricted ? '' : 'female';
+    this.onlyImage = !unrestricted;
     this.onlyPerson = false;
+    this.rating = '';
     this.ageBand = '';
     this.heightBand = '';
     this.cupBand = '';
@@ -769,26 +888,28 @@ export struct ActorsTab {
             Text('☺')
               .fontSize(34)
               .fontColor(Theme.TEXT_FAINT)
-            Text(this.keyword.length > 0 ? `没有找到「${this.keyword}」` : '没有符合条件的演员')
+            Text(this.emptyTitle())
               .fontSize(14)
               .fontColor(Theme.TEXT_DIM)
-            Text(this.filterCount() > 0 || !this.onlyImage ? '试试放宽筛选条件' : '换个搜索词试试')
+            Text(this.emptyDesc())
               .fontSize(11)
               .fontColor(Theme.TEXT_FAINT)
-            if (this.filterCount() > 0) {
-              Text('重置筛选')
+              .textAlign(TextAlign.Center)
+            if (this.hasActiveFilters()) {
+              Text(this.keyword.length > 0 ? '在全部演员中搜索' : '查看全部演员')
                 .fontSize(12)
                 .fontColor(Theme.ACCENT)
                 .padding({ left: 16, right: 16, top: 7, bottom: 7 })
                 .backgroundColor(Theme.ACCENT_SOFT)
                 .borderRadius(15)
                 .onClick(() => {
-                  this.resetFilters();
+                  this.resetFilters(true);
                 })
             }
           }
           .width('100%')
           .layoutWeight(1)
+          .padding({ left: Theme.PAGE_PAD, right: Theme.PAGE_PAD })
           .justifyContent(FlexAlign.Center)
         } else {
           Grid(this.sc) {
@@ -796,7 +917,7 @@ export struct ActorsTab {
               GridItem() {
                 this.Cell(a)
               }
-            }, (a: ActorItem) => `actor-${a.id}`)
+            }, (a: ActorItem) => `actor-${a.id}-${a.portraitRevision ?? 0}`)
 
             if (this.items.length < this.total) {
               GridItem() {

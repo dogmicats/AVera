@@ -4,9 +4,10 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { util } from '@kit.ArkTS';
-import { cachedBody, httpGet, httpPost } from '../../common/Http';
+import { cachedBody, HttpError, httpGet, httpPost } from '../../common/Http';
 import { cachePut } from '../../common/PageCache';
 import { AccountSession, Store } from '../../common/Store';
+import { portraitChanged } from './ActorTypes';
 import { spacedStillMotion } from '../../common/StillMotion';
 import { Theme } from '../../common/Theme';
 import { rateColor, rateLabel, StarPick } from '../../common/RateStyle';
@@ -31,6 +32,17 @@ const STILL_COUNT: number = 10;
 /** 一次抓一批存本地：换一批先轮换这批，不用等网络（服务端上限 36）。 */
 const STILL_POOL: number = 30;
 const PREF_REDUCE_MOTION: string = 'reduce_motion';
+const LIVE_PORTRAIT_TIMEOUT_MS: number = 90000;
+
+interface LivePortraitResp {
+  ok?: boolean;
+  live_portrait?: string;
+  avatar?: string;
+  error?: string;
+  detail?: string;
+  message?: string;
+  reason?: string;
+}
 
 interface FetchResult {
   ok: boolean;
@@ -174,13 +186,32 @@ struct ActorDetailPage {
   @StorageProp('amaneReduceMotion') reduceMotion: boolean = false;
   @State private prefReduceMotion: boolean = false;
   @State private pageActive: boolean = true;
+  @State private livePortraitEnabled: boolean = false;
+  @State private livePortraitBusy: boolean = false;
+  @State private livePortraitBrokenUrl: string = '';
+  @State private livePortraitReadyUrl: string = '';
+  @State private avatarBrokenUrl: string = '';
+  @State private heroVisible: boolean = true;
   private contrastRequest: number = 0;
   private stillRequest: number = 0;
+  private detailRequest: number = 0;
+  private livePortraitRequest: number = 0;
+  private destroyed: boolean = false;
+  private toastTimer: number = -1;
   private actorId: number = 0;
   private pendingName: string = '';
 
   aboutToAppear(): void {
+    this.destroyed = false;
     this.pageActive = true;
+    this.livePortraitEnabled = false;
+    this.livePortraitBusy = false;
+    this.livePortraitBrokenUrl = '';
+    this.livePortraitReadyUrl = '';
+    this.avatarBrokenUrl = '';
+    this.heroVisible = true;
+    this.detailRequest++;
+    this.livePortraitRequest++;
     this.prefReduceMotion = Store.I.prefString(PREF_REDUCE_MOTION, '0') === '1';
     const p = router.getParams() as ActorParams;
     if (p !== undefined && p !== null) {
@@ -199,9 +230,22 @@ struct ActorDetailPage {
   }
 
   aboutToDisappear(): void {
+    this.destroyed = true;
     this.contrastRequest++;
     this.stillRequest++;
+    this.detailRequest++;
+    this.livePortraitRequest++;
     this.pageActive = false;
+    this.livePortraitReadyUrl = '';
+    if (this.toastTimer >= 0) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = -1;
+    }
+  }
+
+  // A warm first frame can contain personal ratings and signed local images.
+  private detailCacheKey(id: number, session: AccountSession): string {
+    return `actor-detail:${session.serverId}:${session.lanBase}:${session.wanBase}:${session.userId}:${session.tokenHash}:${id}`;
   }
 
   private async load(): Promise<void> {
@@ -210,8 +254,12 @@ struct ActorDetailPage {
       this.loading = false;
       return;
     }
-    const url: string = `${Store.I.user}/api/user/actors/${this.actorId}`;
-    const stale: string | undefined = cachedBody(url);
+    const targetActorId: number = this.actorId;
+    const session: AccountSession = Store.I.captureSession();
+    const requestId: number = ++this.detailRequest;
+    const url: string = `${Store.I.user}/api/user/actors/${targetActorId}`;
+    const key: string = this.detailCacheKey(targetActorId, session);
+    const stale: string | undefined = cachedBody(key);
     if (stale !== undefined) {
       try {
         this.data = safeActorDetail(JSON.parse(stale) as ActorDetail);
@@ -221,12 +269,34 @@ struct ActorDetailPage {
       } catch (_ce) {}
     }
     try {
+      const previousPortrait: string = this.livePortraitUrl();
       const text: string = await httpGet(url, Store.I.token);
-      this.data = safeActorDetail(JSON.parse(text) as ActorDetail);
+      if (this.destroyed || requestId !== this.detailRequest ||
+        targetActorId !== this.actorId || !Store.I.isSessionCurrent(session)) {
+        return;
+      }
+      const next: ActorDetail = safeActorDetail(JSON.parse(text) as ActorDetail);
+      if (previousPortrait !== this.livePortraitUrl()) {
+        // The user made a portrait while this detail was still loading.
+        next.avatar = this.data.avatar;
+        next.live_portrait = this.data.live_portrait;
+      }
+      if (next.avatar !== this.data.avatar) {
+        this.avatarBrokenUrl = '';
+      }
+      if (next.live_portrait !== this.data.live_portrait) {
+        this.livePortraitBrokenUrl = '';
+        this.livePortraitReadyUrl = '';
+      }
+      this.data = next;
       this.fav = this.data.isFavorite;
       this.myStars = this.data.myRating === undefined ? 0 : this.data.myRating;
-      cachePut(url, text, 1800000);
+      cachePut(key, JSON.stringify(next), 1800000);
     } catch (err) {
+      if (this.destroyed || requestId !== this.detailRequest ||
+        targetActorId !== this.actorId || !Store.I.isSessionCurrent(session)) {
+        return;
+      }
       const e = err as BusinessError;
       console.error(`[amane] actor detail: ${e.code} ${e.message}`);
       if (this.data.id <= 0) {
@@ -294,6 +364,272 @@ struct ActorDetailPage {
     return this.pageActive && !this.isReducedMotion() &&
       !this.showPhotoWall && !this.showAddPhoto &&
       this.activeOutfit === undefined && !this.zoomOn;
+  }
+
+  private actorInitial(): string {
+    const raw: string = this.data.name.trim().length > 0 ? this.data.name.trim() : this.pendingName.trim();
+    return raw.length > 0 ? raw.substring(0, 1) : '?';
+  }
+
+  private livePortraitUrl(): string {
+    return typeof this.data.live_portrait === 'string' ? this.data.live_portrait.trim() : '';
+  }
+
+  private canGenerateLivePortrait(): boolean {
+    return this.data.can_generate_live_portrait === true;
+  }
+
+  private hasLivePortraitEntry(): boolean {
+    return this.livePortraitUrl().length > 0 || this.canGenerateLivePortrait();
+  }
+
+  private shouldShowLivePortrait(): boolean {
+    const liveUrl: string = this.livePortraitUrl();
+    return liveUrl.length > 0 &&
+      this.livePortraitEnabled &&
+      this.livePortraitBrokenUrl !== liveUrl &&
+      this.heroVisible &&
+      this.pageActive &&
+      !this.isReducedMotion() &&
+      !this.showPhotoWall &&
+      !this.showAddPhoto &&
+      this.activeOutfit === undefined &&
+      !this.zoomOn;
+  }
+
+  private livePortraitChipLabel(): string {
+    if (this.livePortraitBusy) {
+      return '生成中…';
+    }
+    if (this.shouldShowLivePortrait()) {
+      return '动态中';
+    }
+    return '动态肖像';
+  }
+
+  private showTimedToast(msg: string, ms: number = 2400): void {
+    if (this.destroyed) {
+      return;
+    }
+    if (this.toastTimer >= 0) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = -1;
+    }
+    this.toast = msg;
+    this.toastTimer = setTimeout(() => {
+      this.toastTimer = -1;
+      if (!this.destroyed && this.toast === msg) {
+        this.toast = '';
+      }
+    }, ms);
+  }
+
+  private cloneDetailPortrait(
+    src: ActorDetail,
+    avatar: string,
+    livePortrait: string,
+    canGenerate: boolean
+  ): ActorDetail {
+    const copy: ActorDetail = safeActorDetail(src);
+    copy.avatar = avatar;
+    copy.live_portrait = livePortrait;
+    copy.can_generate_live_portrait = canGenerate;
+    return copy;
+  }
+
+  private isLiveRequestCurrent(requestId: number, targetActorId: number, session: AccountSession): boolean {
+    return !this.destroyed &&
+      requestId === this.livePortraitRequest &&
+      targetActorId === this.actorId &&
+      Store.I.isSessionCurrent(session);
+  }
+
+  private pickRespMessage(resp: LivePortraitResp, fallback: string): string {
+    if (typeof resp.error === 'string' && resp.error.trim().length > 0) {
+      return resp.error.trim();
+    }
+    if (typeof resp.detail === 'string' && resp.detail.trim().length > 0) {
+      return resp.detail.trim();
+    }
+    if (typeof resp.message === 'string' && resp.message.trim().length > 0) {
+      return resp.message.trim();
+    }
+    return fallback;
+  }
+
+  private extractLiveError(err: Object, fallback: string): string {
+    if (err instanceof HttpError) {
+      if (err.code === -1) {
+        return '连接超时，请检查与服务器的连接后再试。';
+      }
+      if (err.code === 401 || err.code === 403) {
+        return '当前账号无法使用这些本地作品，请检查登录状态和片库权限。';
+      }
+    }
+    return fallback;
+  }
+
+  private toggleLivePortraitMode(): void {
+    if (this.shouldShowLivePortrait()) {
+      this.livePortraitEnabled = false;
+      this.livePortraitReadyUrl = '';
+      return;
+    }
+    if (this.livePortraitUrl().length === 0) {
+      return;
+    }
+    if (this.isReducedMotion()) {
+      this.showTimedToast('系统已开启减弱动态，保持静态显示');
+      return;
+    }
+    this.livePortraitBrokenUrl = '';
+    this.livePortraitReadyUrl = '';
+    this.livePortraitEnabled = true;
+  }
+
+  private openLivePortraitSheet(): void {
+    if (!this.hasLivePortraitEntry()) {
+      return;
+    }
+    const hasLive: boolean = this.livePortraitUrl().length > 0;
+    const canGen: boolean = this.canGenerateLivePortrait();
+    if (this.livePortraitBusy && !hasLive) {
+      this.showTimedToast('正在从本地作品生成动态肖像，请稍候…');
+      return;
+    }
+    const showingLive: boolean = this.shouldShowLivePortrait();
+    const sheets: SheetInfo[] = [];
+    const id: number = this.actorId;
+    const session: AccountSession = Store.I.captureSession();
+    const request: number = this.livePortraitRequest;
+    if (hasLive) {
+      sheets.push({
+        title: showingLive ? '切为静态' : '显示动态',
+        action: () => {
+          if (this.isLiveRequestCurrent(request, id, session)) {
+            this.toggleLivePortraitMode();
+          }
+        }
+      });
+    }
+    if (canGen && !this.livePortraitBusy) {
+      sheets.push({
+        title: hasLive ? '使用本地作品换一帧' : '使用本地作品生成动态肖像',
+        action: () => {
+          if (this.isLiveRequestCurrent(request, id, session)) {
+            this.generateLivePortrait();
+          }
+        }
+      });
+    }
+    if (sheets.length === 0) {
+      return;
+    }
+    let msg: string = '选择动态肖像操作';
+    if (this.livePortraitBusy) {
+      msg = '正在从本地作品生成动态肖像，请稍候…';
+    } else if (hasLive && this.isReducedMotion()) {
+      msg = '系统已开启减弱动态，当前保持静态展示';
+    }
+    this.getUIContext().showActionSheet({
+      title: '动态肖像',
+      message: msg,
+      autoCancel: true,
+      confirm: {
+        value: '取消',
+        action: () => {}
+      },
+      sheets: sheets
+    });
+  }
+
+  private async refreshPortraitFields(
+    targetActorId: number,
+    session: AccountSession,
+    requestId: number,
+    liveUrl: string
+  ): Promise<void> {
+    const detailUrl: string = `${Store.I.user}/api/user/actors/${targetActorId}`;
+    try {
+      const text: string = await httpGet(detailUrl, Store.I.token);
+      if (!this.isLiveRequestCurrent(requestId, targetActorId, session)) {
+        return;
+      }
+      const fresh: ActorDetail = safeActorDetail(JSON.parse(text) as ActorDetail);
+      const freshAvatar: string = fresh.avatar.trim();
+      const nextAvatar: string = freshAvatar.length > 0 && freshAvatar !== liveUrl
+        ? freshAvatar : this.data.avatar;
+      const nextCanGen: boolean = fresh.can_generate_live_portrait === true;
+      if (nextAvatar !== this.data.avatar) {
+        this.avatarBrokenUrl = '';
+        portraitChanged(targetActorId, nextAvatar);
+      }
+      this.data = this.cloneDetailPortrait(this.data, nextAvatar, liveUrl, nextCanGen);
+      cachePut(this.detailCacheKey(targetActorId, session), JSON.stringify(this.data), 1800000);
+    } catch (_ignored) {
+      // 仅补刷头像首帧，失败保留已拿到的动态肖像与原头像
+    }
+  }
+
+  private async generateLivePortrait(): Promise<void> {
+    if (this.actorId <= 0 || !this.canGenerateLivePortrait() || this.livePortraitBusy) {
+      return;
+    }
+    const targetActorId: number = this.actorId;
+    const session: AccountSession = Store.I.captureSession();
+    const requestId: number = ++this.livePortraitRequest;
+    const regenerate: boolean = this.livePortraitUrl().length > 0;
+    const prevAvatar: string = this.data.avatar;
+    this.livePortraitBusy = true;
+    try {
+      const url: string = `${Store.I.user}/api/user/actors/${targetActorId}/live-portrait`;
+      const text: string = await httpPost(
+        url,
+        Store.I.token,
+        JSON.stringify({ regenerate: regenerate }),
+        LIVE_PORTRAIT_TIMEOUT_MS
+      );
+      if (!this.isLiveRequestCurrent(requestId, targetActorId, session)) {
+        return;
+      }
+      let resp: LivePortraitResp = {};
+      if (text.trim().length > 0) {
+        resp = JSON.parse(text) as LivePortraitResp;
+      }
+      const nextLive: string = typeof resp.live_portrait === 'string' ? resp.live_portrait.trim() : '';
+      if (resp.ok !== true || nextLive.length === 0) {
+        this.showTimedToast(this.pickRespMessage(resp, '动态肖像生成失败'));
+        return;
+      }
+      const respAvatar: string = typeof resp.avatar === 'string' ? resp.avatar.trim() : '';
+      const nextAvatar: string = respAvatar.length > 0 && respAvatar !== nextLive ? respAvatar : prevAvatar;
+      if (nextAvatar !== prevAvatar) {
+        this.avatarBrokenUrl = '';
+        portraitChanged(targetActorId, nextAvatar);
+      }
+      this.data = this.cloneDetailPortrait(this.data, nextAvatar, nextLive, this.canGenerateLivePortrait());
+      this.livePortraitBrokenUrl = '';
+      this.livePortraitReadyUrl = '';
+      this.livePortraitEnabled = true;
+      cachePut(this.detailCacheKey(targetActorId, session), JSON.stringify(this.data), 1800000);
+      if (this.isReducedMotion()) {
+        this.showTimedToast(regenerate ? '已换一帧（减弱动态已开启，保持静态显示）' : '动态肖像已生成（减弱动态已开启，保持静态显示）');
+      } else {
+        this.showTimedToast(regenerate ? '已换取新的动态肖像片段' : '动态肖像已生成');
+      }
+      if (respAvatar.length === 0 && (prevAvatar.length === 0 || regenerate)) {
+        this.refreshPortraitFields(targetActorId, session, requestId, nextLive);
+      }
+    } catch (err) {
+      if (!this.isLiveRequestCurrent(requestId, targetActorId, session)) {
+        return;
+      }
+      this.showTimedToast(this.extractLiveError(err as Object, '动态肖像生成失败'));
+    } finally {
+      if (!this.destroyed && requestId === this.livePortraitRequest) {
+        this.livePortraitBusy = false;
+      }
+    }
   }
 
   private pickLiveUrl(liveWide: string | undefined, liveCover: string | undefined): string {
@@ -824,6 +1160,7 @@ struct ActorDetailPage {
 
   onPageHide(): void {
     this.pageActive = false;
+    this.livePortraitReadyUrl = '';
   }
 
   /** 作品按 3 个一组成行，宽度自适应屏幕。 */
@@ -1241,18 +1578,54 @@ struct ActorDetailPage {
   @Builder
   Header() {
     Stack({ alignContent: Alignment.BottomStart }) {
-      if (this.data.avatar.length > 0) {
-        Image(Store.I.img(this.data.avatar))
-          .width('100%')
-          .height(360)
-          .objectFit(ImageFit.Cover)
-          .backgroundColor(Theme.CARD)
-          .alt($r('app.media.placeholder'))
-      } else {
-        Column()
-          .width('100%')
-          .height(360)
-          .backgroundColor(Theme.CARD_HI)
+      Column() {
+        Text(this.actorInitial())
+          .fontSize(64)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Theme.TEXT_FAINT)
+      }
+      .width('100%')
+      .height(360)
+      .padding({ bottom: 96 })
+      .backgroundColor(Theme.CARD_HI)
+      .justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Center)
+      // Keep the branches bound to @State. Each entry captures its own URL
+      // so a late image callback cannot hide or expose a newer portrait.
+      if (this.data.avatar.length > 0 && this.avatarBrokenUrl !== this.data.avatar) {
+        ForEach([this.data.avatar], (avatar: string) => {
+          Image(Store.I.img(avatar))
+            .width('100%')
+            .height(360)
+            .objectFit(ImageFit.Cover)
+            .onError(() => {
+              if (!this.destroyed && avatar === this.data.avatar) {
+                this.avatarBrokenUrl = avatar;
+              }
+            })
+        }, (avatar: string) => avatar)
+      }
+      if (this.shouldShowLivePortrait()) {
+        ForEach([this.livePortraitUrl()], (live: string) => {
+          Image(Store.I.imgPlain(live))
+            .key(`live-portrait-${live}`)
+            .width('100%')
+            .height(360)
+            .objectFit(ImageFit.Cover)
+            .opacity(this.livePortraitReadyUrl === live ? 1 : 0)
+            .onComplete(() => {
+              if (!this.destroyed && this.shouldShowLivePortrait() && live === this.livePortraitUrl()) {
+                this.livePortraitReadyUrl = live;
+              }
+            })
+            .onError(() => {
+              if (!this.destroyed && this.shouldShowLivePortrait() && live === this.livePortraitUrl()) {
+                this.livePortraitReadyUrl = '';
+                this.livePortraitBrokenUrl = live;
+                this.showTimedToast('动态肖像暂时未能加载，已保留静态画面。');
+              }
+            })
+        }, (live: string) => live)
       }
       Column()
         .width('100%')
@@ -1326,10 +1699,24 @@ struct ActorDetailPage {
             .backgroundColor(this.radarFollow ? Theme.ACCENT : Theme.accentAlpha(0.22))
             .border({ width: 0.6, color: Theme.inkAlpha(0.45) })
             .borderRadius(10)
-            .margin({ top: 2 })
+            .margin({ right: 6, top: 2 })
             .onClick(() => {
               this.toggleRadar();
             })
+          if (this.hasLivePortraitEntry()) {
+            Text(this.livePortraitChipLabel())
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.shouldShowLivePortrait() ? Theme.ON_ACCENT : Theme.ACCENT_INK)
+              .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+              .backgroundColor(this.shouldShowLivePortrait() ? Theme.ACCENT : Theme.accentAlpha(0.22))
+              .border({ width: 0.6, color: Theme.inkAlpha(0.45) })
+              .borderRadius(10)
+              .margin({ top: 2 })
+              .onClick(() => {
+                this.openLivePortraitSheet();
+              })
+          }
         }
         .width('100%')
       }
@@ -1346,6 +1733,15 @@ struct ActorDetailPage {
     }
     .width('100%')
     .height(360)
+    .onVisibleAreaChange([0.0, 0.15], (_isExpanding: boolean, currentRatio: number) => {
+      const vis: boolean = currentRatio >= 0.15;
+      if (this.heroVisible !== vis) {
+        this.heroVisible = vis;
+        if (!vis) {
+          this.livePortraitReadyUrl = '';
+        }
+      }
+    })
     .onClick(() => {
       this.openGallery();
     })

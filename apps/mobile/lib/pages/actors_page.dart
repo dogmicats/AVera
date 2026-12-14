@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../core/browse_options.dart';
 import '../core/models.dart';
@@ -88,6 +90,25 @@ class _ActorsPageState extends State<ActorsPage> {
   void dispose() {
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  // Do not reload or reorder a shuffled wall when just one portrait changes.
+  void _replaceAvatar(int id, String url) {
+    if (!mounted || url.isEmpty) return;
+    final index = _actors.indexWhere((a) => a.id == id);
+    if (index == -1 || _actors[index].image == url) return;
+    final a = _actors[index];
+    final updated = ActorSummary(
+      id: id,
+      image: url,
+      name: a.name,
+      count: a.count,
+      gender: a.gender,
+      favorite: a.favorite,
+      myRating: a.myRating,
+      aliases: a.aliases,
+    );
+    setState(() => _actors = [..._actors]..[index] = updated);
   }
 
   Future<void> _load() async {
@@ -183,7 +204,11 @@ class _ActorsPageState extends State<ActorsPage> {
                             return GestureDetector(
                               onTap: () => Navigator.of(context).push(
                                 MaterialPageRoute(
-                                  builder: (_) => ActorDetailPage(actorId: a.id, actorName: a.name),
+                                  builder: (_) => ActorDetailPage(
+                                    actorId: a.id,
+                                    actorName: a.name,
+                                    onPortraitChanged: (url) => _replaceAvatar(a.id, url),
+                                  ),
                                 ),
                               ),
                               child: Container(
@@ -395,7 +420,8 @@ class _ActorsPageState extends State<ActorsPage> {
 
 /// Living Actor Universe Detail Page (生涯曲线 / 人设衣橱 / 反差 3D 翻卡盲盒 / 写真画廊 / 共演).
 class ActorDetailPage extends StatefulWidget {
-  const ActorDetailPage({super.key, required this.actorId, required this.actorName});
+  const ActorDetailPage({super.key, required this.actorId, required this.actorName, this.onPortraitChanged});
+  final ValueChanged<String>? onPortraitChanged;
   final int actorId;
   final String actorName;
 
@@ -415,8 +441,12 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
   List<String> _stillLiveUrls = const [];
   bool _fav = false;
   bool _loading = true;
+  bool _livePortraitEnabled = false;
+  bool _livePortraitBusy = false;
+  String _failedLivePortraitUrl = '';
   String? _sessionKey;
   int _loadSeq = 0;
+  int _livePortraitSeq = 0;
 
   @override
   void didChangeDependencies() {
@@ -426,6 +456,7 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
     if (nextKey == _sessionKey) return;
     _sessionKey = nextKey;
     _loadSeq++;
+    _livePortraitSeq++;
     _clearData();
     if (nextKey.isEmpty) {
       _loading = false;
@@ -443,12 +474,20 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.actorId != widget.actorId || oldWidget.actorName != widget.actorName) {
       _loadSeq++;
+      _livePortraitSeq++;
       _clearData();
       _loading = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _load();
       });
     }
+  }
+
+  @override
+  void dispose() {
+    _loadSeq++;
+    _livePortraitSeq++;
+    super.dispose();
   }
 
   void _clearData() {
@@ -459,6 +498,9 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
     _gallery = const [];
     _syncStillView(const []);
     _fav = false;
+    _livePortraitEnabled = false;
+    _livePortraitBusy = false;
+    _failedLivePortraitUrl = '';
   }
 
   void _syncStillView(List<ActorStill> list) {
@@ -610,6 +652,306 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
     }
   }
 
+  String _pickNonEmpty(dynamic first, [dynamic second]) {
+    if (first is String && first.trim().isNotEmpty) return first.trim();
+    if (second is String && second.trim().isNotEmpty) return second.trim();
+    return '';
+  }
+
+  String _avatarRaw() => _pickNonEmpty(_detail['avatar'], _detail['image']);
+
+  String _livePortraitRaw() => _pickNonEmpty(_detail['live_portrait']);
+
+  bool _canGenerateLivePortrait() => _detail['can_generate_live_portrait'] == true;
+
+  bool _isReduceMotion(BuildContext context) =>
+      MediaQuery.maybeDisableAnimationsOf(context) ??
+      WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations;
+
+  void _showMessage(String message) {
+    if (!mounted || message.trim().isEmpty) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(SnackBar(content: Text(message.trim())));
+  }
+
+  void _toggleLivePortraitMode(BuildContext context) {
+    final app = AveraAppScope.of(context);
+    final liveRaw = _livePortraitRaw();
+    if (liveRaw.isEmpty) return;
+    final resolvedLive = app.api.resolveUrl(liveRaw);
+    final reduceMotion = _isReduceMotion(context);
+    final showingLive = _livePortraitEnabled &&
+        !reduceMotion &&
+        _failedLivePortraitUrl != resolvedLive;
+    if (showingLive) {
+      setState(() => _livePortraitEnabled = false);
+      return;
+    }
+    if (reduceMotion) {
+      _showMessage('系统已开启减弱动态，当前保持静态显示');
+      return;
+    }
+    setState(() {
+      _failedLivePortraitUrl = '';
+      _livePortraitEnabled = true;
+    });
+  }
+
+  Future<void> _refreshPortraitFields(
+    AveraApiClient api,
+    int targetActorId,
+    String sessionKey,
+    int seq,
+    String liveUrl,
+  ) async {
+    try {
+      final det = _asMap(await api.getJson('/api/v1/actors/$targetActorId'));
+      if (!mounted) return;
+      final app = AveraAppScope.of(context);
+      if (seq != _livePortraitSeq ||
+          targetActorId != widget.actorId ||
+          !app.isLoggedIn ||
+          app.api.sessionKey != sessionKey) {
+        return;
+      }
+      final freshAvatar = _pickNonEmpty(det['avatar'], det['image']);
+      final nextDetail = Map<String, dynamic>.from(_detail);
+      var changed = false;
+      if (freshAvatar.isNotEmpty && freshAvatar != liveUrl && freshAvatar != _avatarRaw()) {
+        nextDetail['avatar'] = freshAvatar;
+        widget.onPortraitChanged?.call(freshAvatar);
+        changed = true;
+      }
+      if (det['can_generate_live_portrait'] is bool &&
+          det['can_generate_live_portrait'] != _detail['can_generate_live_portrait']) {
+        nextDetail['can_generate_live_portrait'] = det['can_generate_live_portrait'];
+        changed = true;
+      }
+      if (changed) {
+        setState(() => _detail = nextDetail);
+      }
+    } catch (_) {
+      // 仅补刷头像首帧，失败时保留已生成的动态肖像与原头像
+    }
+  }
+
+  Future<void> _generateLivePortrait() async {
+    final app = AveraAppScope.of(context);
+    final sessionKey = app.isLoggedIn ? app.api.sessionKey : '';
+    final targetActorId = widget.actorId;
+    if (sessionKey.isEmpty ||
+        targetActorId <= 0 ||
+        !_canGenerateLivePortrait() ||
+        _livePortraitBusy) {
+      return;
+    }
+    final seq = ++_livePortraitSeq;
+    final regenerate = _livePortraitRaw().isNotEmpty;
+    final prevAvatar = _avatarRaw();
+    bool isCurrent() =>
+        mounted &&
+        seq == _livePortraitSeq &&
+        targetActorId == widget.actorId &&
+        app.isLoggedIn &&
+        app.api.sessionKey == sessionKey;
+
+    setState(() => _livePortraitBusy = true);
+    try {
+      final res = await app.api.postJson(
+        '/api/user/actors/$targetActorId/live-portrait',
+        body: {'regenerate': regenerate},
+        timeout: const Duration(seconds: 90),
+      );
+      if (!mounted || !isCurrent()) return;
+      final ok = res['ok'] == true;
+      final nextLive = _pickNonEmpty(res['live_portrait']);
+      if (!ok || nextLive.isEmpty) {
+        final serverErr = _pickNonEmpty(
+          _pickNonEmpty(res['error'], res['detail']),
+          res['message'],
+        );
+        _showMessage(serverErr.isNotEmpty ? serverErr : '动态肖像生成失败');
+        return;
+      }
+      final respAvatar = _pickNonEmpty(res['avatar'], res['image']);
+      final nextDetail = Map<String, dynamic>.from(_detail);
+      nextDetail['live_portrait'] = nextLive;
+      if (respAvatar.isNotEmpty && respAvatar != nextLive) {
+        nextDetail['avatar'] = respAvatar;
+        widget.onPortraitChanged?.call(respAvatar);
+      }
+      setState(() {
+        _detail = nextDetail;
+        _failedLivePortraitUrl = '';
+        _livePortraitEnabled = true;
+      });
+      final reduceMotion = _isReduceMotion(context);
+      if (reduceMotion) {
+        _showMessage(
+          regenerate ? '已换一帧（减弱动态已开启，保持静态显示）' : '动态肖像已生成（减弱动态已开启，保持静态显示）',
+        );
+      } else {
+        _showMessage(regenerate ? '已换取新的动态肖像片段' : '动态肖像已生成');
+      }
+      if (respAvatar.isEmpty && (prevAvatar.isEmpty || regenerate)) {
+        _refreshPortraitFields(app.api, targetActorId, sessionKey, seq, nextLive);
+      }
+    } on ApiException catch (error) {
+      if (!isCurrent()) return;
+      _showMessage(error.statusCode == 401 || error.statusCode == 403
+          ? '当前账号无法使用这些本地作品，请检查登录状态和片库权限。'
+          : '暂时无法生成动态肖像，请稍后重试。');
+    } on TimeoutException {
+      if (!isCurrent()) return;
+      _showMessage('动态肖像生成超时，请稍后重试');
+    } catch (_) {
+      if (!isCurrent()) return;
+      _showMessage('动态肖像生成失败，请稍后重试');
+    } finally {
+      if (mounted && seq == _livePortraitSeq) {
+        setState(() => _livePortraitBusy = false);
+      }
+    }
+  }
+
+  void _openLivePortraitSheet(BuildContext context) {
+    final app = AveraAppScope.of(context);
+    final pal = AveraThemeScope.paletteOf(context);
+    final liveRaw = _livePortraitRaw();
+    final hasLive = liveRaw.isNotEmpty;
+    final openSeq = _livePortraitSeq;
+    final canGen = _canGenerateLivePortrait();
+    if (!hasLive && !canGen) return;
+    if (_livePortraitBusy && !hasLive) {
+      _showMessage('正在从本地作品生成动态肖像，请稍候…');
+      return;
+    }
+    final resolvedLive = hasLive ? app.api.resolveUrl(liveRaw) : '';
+    final reduceMotion = _isReduceMotion(context);
+    final showingLive = hasLive &&
+        _livePortraitEnabled &&
+        !reduceMotion &&
+        _failedLivePortraitUrl != resolvedLive;
+
+    showModalBottomSheet<void>(
+      context: context,
+      useSafeArea: true,
+      isScrollControlled: true,
+      backgroundColor: pal.card,
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        side: const BorderSide(color: AveraTokens.stroke, width: 0.75),
+      ),
+      builder: (sheetCtx) => SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: AveraTokens.stroke,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                '动态肖像',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                  color: AveraTokens.textPrimary,
+                ),
+              ),
+              if (_livePortraitBusy || (hasLive && reduceMotion)) ...[
+                const SizedBox(height: 4),
+                Text(
+                  _livePortraitBusy
+                      ? '正在从本地作品生成动态肖像，请稍候…'
+                      : '系统已开启减弱动态，当前保持静态展示',
+                  style: const TextStyle(fontSize: 12, color: AveraTokens.textDim),
+                ),
+              ],
+              const SizedBox(height: 8),
+              if (hasLive)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(
+                    showingLive
+                        ? Icons.pause_circle_outline_rounded
+                        : Icons.play_circle_outline_rounded,
+                    color: pal.ink,
+                  ),
+                  title: Text(
+                    showingLive ? '切为静态' : '显示动态',
+                    style: const TextStyle(color: AveraTokens.textPrimary),
+                  ),
+                  subtitle: reduceMotion && !showingLive
+                      ? const Text(
+                          '已跟随系统减弱动态保持静态',
+                          style: TextStyle(fontSize: 12, color: AveraTokens.textFaint),
+                        )
+                      : null,
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    if (mounted && openSeq == _livePortraitSeq) _toggleLivePortraitMode(context);
+                  },
+                ),
+              if (canGen)
+                ListTile(
+                  enabled: !_livePortraitBusy,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(
+                    hasLive ? Icons.refresh_rounded : Icons.auto_awesome_rounded,
+                    color: _livePortraitBusy ? AveraTokens.textFaint : pal.ink,
+                  ),
+                  title: Text(
+                    _livePortraitBusy
+                        ? '生成中…'
+                        : (hasLive ? '使用本地作品换一帧' : '使用本地作品生成动态肖像'),
+                    style: TextStyle(
+                      color: _livePortraitBusy
+                          ? AveraTokens.textFaint
+                          : AveraTokens.textPrimary,
+                    ),
+                  ),
+                  subtitle: const Text(
+                    '从本地作品提取无声动态肖像片段',
+                    style: TextStyle(fontSize: 12, color: AveraTokens.textFaint),
+                  ),
+                  onTap: _livePortraitBusy
+                      ? null
+                      : () {
+                          Navigator.of(sheetCtx).pop();
+                          if (mounted && openSeq == _livePortraitSeq) _generateLivePortrait();
+                        },
+                ),
+              const SizedBox(height: 4),
+              SizedBox(
+                width: double.infinity,
+                child: TextButton(
+                  onPressed: () => Navigator.of(sheetCtx).pop(),
+                  child: const Text(
+                    '取消',
+                    style: TextStyle(color: AveraTokens.textDim),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = AveraAppScope.of(context);
@@ -619,7 +961,19 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
     final hasSpan = span != null && span['from_year'] != null && span['to_year'] != null;
     final wardrobe = _asMapList(_universe['wardrobe']);
     final costars = _asMapList(_universe['costars']);
-    final avatar = '${_detail['image'] ?? _detail['avatar'] ?? ''}'.trim();
+    final avatarRaw = _avatarRaw();
+    final resolvedAvatar = avatarRaw.isNotEmpty ? app.api.resolveUrl(avatarRaw) : '';
+    final livePortraitRaw = _livePortraitRaw();
+    final resolvedLivePortrait =
+        livePortraitRaw.isNotEmpty ? app.api.resolveUrl(livePortraitRaw) : '';
+    final hasLivePortrait = resolvedLivePortrait.isNotEmpty;
+    final canGenLivePortrait = _canGenerateLivePortrait();
+    final hasLivePortraitEntry = hasLivePortrait || canGenLivePortrait;
+    final reduceMotion = _isReduceMotion(context);
+    final showingLivePortrait = hasLivePortrait &&
+        _livePortraitEnabled &&
+        !reduceMotion &&
+        _failedLivePortraitUrl != resolvedLivePortrait;
     final liveActive =
         !_loading && app.isLoggedIn && (ModalRoute.of(context)?.isCurrent ?? true);
 
@@ -664,13 +1018,36 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                             border: Border.all(color: AveraTokens.stroke),
                           ),
                           child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               ClipRRect(
                                 borderRadius: BorderRadius.circular(12),
-                                child: AveraCachedImage(
-                                  url: app.api.resolveUrl(avatar),
+                                child: SizedBox(
                                   width: 72,
                                   height: 92,
+                                  child: StillMotionImage(
+                                    staticUrl: resolvedAvatar,
+                                    liveUrl: showingLivePortrait ? resolvedLivePortrait : '',
+                                    liveActive: liveActive,
+                                    fallback: ColoredBox(
+                                      color: pal.cardHi,
+                                      child: Center(
+                                        child: Text(
+                                          widget.actorName.trim().characters.firstOrNull ?? '?',
+                                          style: const TextStyle(
+                                            fontSize: 28,
+                                            fontWeight: FontWeight.w600,
+                                            color: AveraTokens.textFaint,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    onLiveError: (badUrl) {
+                                      if (!mounted || _failedLivePortraitUrl == badUrl) return;
+                                      setState(() => _failedLivePortraitUrl = badUrl);
+                                      _showMessage('动态肖像暂时未能加载，已保留静态画面。');
+                                    },
+                                  ),
                                 ),
                               ),
                               const SizedBox(width: 14),
@@ -680,6 +1057,8 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                                   children: [
                                     Text(
                                       widget.actorName,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
                                         fontSize: 18,
                                         fontWeight: FontWeight.bold,
@@ -690,31 +1069,55 @@ class _ActorDetailPageState extends State<ActorDetailPage> {
                                     if (hasSpan)
                                       Text(
                                         '生涯跨度：${span['from_year']} — ${span['to_year']}',
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
                                         style: TextStyle(fontSize: 12, color: pal.ink),
                                       ),
                                     const SizedBox(height: 6),
-                                    GlassCapsule(
-                                      label: '关注追更雷达',
-                                      icon: Icons.radar_rounded,
-                                      fontSize: 11,
-                                      padH: 10,
-                                      padV: 5,
-                                      onTap: () async {
-                                        try {
-                                          await app.api.postJson('/api/v1/radar/follows', body: {'actor_key': widget.actorName});
-                                          if (context.mounted) {
-                                            ScaffoldMessenger.of(context).showSnackBar(
-                                              SnackBar(content: Text('已将 ${widget.actorName} 加入追更雷达')),
-                                            );
-                                          }
-                                        } catch (e) {
-                                          if (context.mounted) {
-                                            ScaffoldMessenger.of(context).showSnackBar(
-                                              SnackBar(content: Text('追更失败：$e')),
-                                            );
-                                          }
-                                        }
-                                      },
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 6,
+                                      children: [
+                                        GlassCapsule(
+                                          label: '关注追更雷达',
+                                          icon: Icons.radar_rounded,
+                                          fontSize: 11,
+                                          padH: 10,
+                                          padV: 5,
+                                          onTap: () async {
+                                            try {
+                                              await app.api.postJson('/api/v1/radar/follows', body: {'actor_key': widget.actorName});
+                                              if (context.mounted) {
+                                                ScaffoldMessenger.of(context).showSnackBar(
+                                                  SnackBar(content: Text('已将 ${widget.actorName} 加入追更雷达')),
+                                                );
+                                              }
+                                            } catch (e) {
+                                              if (context.mounted) {
+                                                ScaffoldMessenger.of(context).showSnackBar(
+                                                  SnackBar(content: Text('追更失败：$e')),
+                                                );
+                                              }
+                                            }
+                                          },
+                                        ),
+                                        if (hasLivePortraitEntry)
+                                          GlassCapsule(
+                                            label: _livePortraitBusy
+                                                ? '生成中…'
+                                                : (showingLivePortrait ? '动态中' : '动态肖像'),
+                                            icon: _livePortraitBusy
+                                                ? Icons.hourglass_top_rounded
+                                                : (showingLivePortrait
+                                                    ? Icons.motion_photos_on_rounded
+                                                    : Icons.auto_awesome_outlined),
+                                            active: showingLivePortrait || _livePortraitBusy,
+                                            fontSize: 11,
+                                            padH: 10,
+                                            padV: 5,
+                                            onTap: () => _openLivePortraitSheet(context),
+                                          ),
+                                      ],
                                     ),
                                   ],
                                 ),

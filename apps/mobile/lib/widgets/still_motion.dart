@@ -64,6 +64,8 @@ class StillMotionImage extends StatefulWidget {
     this.liveActive = false,
     this.fit = BoxFit.cover,
     this.onStaticError,
+    this.onLiveError,
+    this.fallback,
   });
 
   final String staticUrl;
@@ -71,6 +73,9 @@ class StillMotionImage extends StatefulWidget {
   final bool liveActive;
   final BoxFit fit;
   final VoidCallback? onStaticError;
+  final ValueChanged<String>? onLiveError;
+  // Actor portraits may exist without a photo. A monogram is a usable base layer.
+  final Widget? fallback;
 
   @override
   State<StillMotionImage> createState() => _StillMotionImageState();
@@ -239,6 +244,7 @@ class _StillMotionImageState extends State<StillMotionImage>
       _liveErrorScheduled = false;
       if (!mounted || widget.liveUrl != url) return;
       setState(() => _failedLiveUrl = url);
+      widget.onLiveError?.call(url);
     });
   }
 
@@ -250,7 +256,7 @@ class _StillMotionImageState extends State<StillMotionImage>
     final occluded = ExperienceFocusBoundary.isOccludedOf(context);
     final tickerEnabled = TickerMode.of(context);
     if (!widget.liveActive ||
-        !_staticLoaded ||
+        (!_staticLoaded && widget.fallback == null) ||
         !_inViewport ||
         _failedLiveUrl == widget.liveUrl) {
       return false;
@@ -349,7 +355,7 @@ class _StillMotionImageState extends State<StillMotionImage>
     return (visible.width * visible.height) >= fullArea * 0.15;
   }
 
-  Widget _buildPlaceholder(AveraPalette pal) => Container(
+  Widget _buildPlaceholder(AveraPalette pal) => widget.fallback ?? Container(
         decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topLeft,

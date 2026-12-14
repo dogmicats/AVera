@@ -8,6 +8,23 @@
 import { PosterRef } from '../../common/Types';
 import { safePosterRefs } from '../../common/Safe';
 
+// Report the new still to any mounted actor grid. No persisted URLs or
+// cross-session notification queue, and no need to discard later grid pages.
+type PortraitListener = (id: number, avatar: string) => void;
+const listeners: Set<PortraitListener> = new Set<PortraitListener>();
+
+export function watchPortrait(listener: PortraitListener): void {
+  listeners.add(listener);
+}
+
+export function unwatchPortrait(listener: PortraitListener): void {
+  listeners.delete(listener);
+}
+
+export function portraitChanged(id: number, avatar: string): void {
+  listeners.forEach((listener: PortraitListener) => listener(id, avatar));
+}
+
 export interface ActorItem {
   id: number;
   name: string;
@@ -21,6 +38,7 @@ export interface ActorItem {
   hip: number;
   cup: string;
   avatar: string;
+  portraitRevision?: number;
   /** 是否已收藏（存在旁挂 user.db，上游 actors 表没有收藏列）。 */
   isFavorite: boolean;
   /** 我给这位演员打的星（0 = 没打）。 */
@@ -38,6 +56,8 @@ export interface ActorDetail {
   height: number;
   cup: string;
   avatar: string;
+  live_portrait?: string;
+  can_generate_live_portrait?: boolean;
   aliases: string[];
   overview: string;
   tagline: string;
@@ -119,6 +139,7 @@ function sl(v: string[]): string[] {
 export function emptyActorDetail(): ActorDetail {
   const d: ActorDetail = {
     id: 0, name: '', count: 0, gender: '', birthday: '', height: 0, cup: '', avatar: '',
+    live_portrait: '', can_generate_live_portrait: false,
     aliases: [], overview: '', tagline: '', birthplace: '', bust: 0, waist: 0, hip: 0,
     avatars: [], updated_at: '', isFavorite: false
   };
@@ -147,6 +168,7 @@ export function safeActor(raw: ActorItem): ActorItem {
   a.cup = s(raw.cup);
   a.avatar = s(raw.avatar);
   a.isFavorite = raw.isFavorite === true;
+  a.myRating = raw.myRating === undefined ? 0 : Math.trunc(n(raw.myRating));
   a.posters = safePosterRefs(raw.posters);
   return a;
 }
@@ -179,6 +201,8 @@ export function safeActorDetail(raw: ActorDetail): ActorDetail {
   d.height = Math.trunc(n(raw.height));
   d.cup = s(raw.cup);
   d.avatar = s(raw.avatar);
+  d.live_portrait = optTrim(raw.live_portrait);
+  d.can_generate_live_portrait = raw.can_generate_live_portrait === true;
   d.aliases = sl(raw.aliases);
   d.overview = s(raw.overview);
   d.tagline = s(raw.tagline);
