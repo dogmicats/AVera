@@ -4,7 +4,7 @@ import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { dropPageCache, httpDelete, httpGet, httpPost } from '../../common/Http';
-import { Store } from '../../common/Store';
+import { AccountSession, Store } from '../../common/Store';
 import { Theme } from '../../common/Theme';
 import { StarPick } from '../../common/RateStyle';
 import { Personalize } from '../../common/Personalize';
@@ -78,6 +78,9 @@ struct FacetPage {
   @State keyword: string = '';
   @State showSort: boolean = false;
   @State showFilter: boolean = false;
+  @StorageProp('averaPersonalTagChange') @Watch('onPersonalTagChange') tagChange: number = 0;
+  private tagOwner: AccountSession | undefined = undefined;
+  private mediaRequest: number = 0;
   private kind: string = 'tag';
   private facetId: number = 0;
   private title: string = '';
@@ -100,7 +103,15 @@ struct FacetPage {
     { key: '1', label: '只看有字幕' }
   ];
 
+  private onPersonalTagChange(): void {
+    const owner: AccountSession | undefined = this.tagOwner;
+    if (this.kind === 'user_tag' && owner !== undefined && Store.I.isSessionCurrent(owner)) {
+      this.load(0, false);
+    }
+  }
+
   aboutToAppear(): void {
+    this.tagOwner = Store.I.captureSession();
     const p = router.getParams() as FacetParams;
     if (p !== undefined && p !== null) {
       this.kind = p.kind === undefined || p.kind === null ? 'tag' : p.kind;
@@ -133,6 +144,13 @@ struct FacetPage {
    */
   onPageShow(): void {
     this.setFullScreen(true);
+    const owner: AccountSession | undefined = this.tagOwner;
+    if (this.kind === 'user_tag' && owner !== undefined && !Store.I.isSessionCurrent(owner)) {
+      this.items = [];
+      this.title = '';
+      router.back();
+      return;
+    }
     // 从详情页回来：刚才可能点了「要 / 不要」，那条的标签已经被摘掉 —— 重拉第一页，
     // 否则列表里还挂着它，看着就像「点了没生效」（2026-11-19 用户第一反应）。
     if (this.pickOn && this.items.length > 0) {
@@ -281,6 +299,8 @@ struct FacetPage {
   }
 
   private async load(offset: number, append: boolean): Promise<void> {
+    const seq: number = ++this.mediaRequest;
+    const session: AccountSession = Store.I.captureSession();
     // 自建分类没有 id，只能靠名字（服务端按名字把库里 + 覆盖层里的片一起取）
     if (this.facetId <= 0 && this.facetName().length === 0) {
       this.error = '分类不存在';
@@ -313,6 +333,7 @@ struct FacetPage {
     const url: string = `${Store.I.user}/api/user/facets/${this.kind}/${this.facetId}/media?` + parts.join('&');
     try {
       const text: string = await httpGet(url, Store.I.token);
+      if (!Store.I.isSessionCurrent(session) || seq !== this.mediaRequest) { return; }
       const r: FacetMediaList = safeFacetMediaList(JSON.parse(text) as FacetMediaList);
       this.baseOffset = r.offset;
       this.facet = r.facet;
@@ -321,7 +342,7 @@ struct FacetPage {
       this.error = '';
     } catch (err) {
       const e = err as BusinessError;
-      console.error(`[amane] facet media: ${e.code} ${e.message}`);
+      if (!Store.I.isSessionCurrent(session) || seq !== this.mediaRequest) { return; }
       if (!append) {
         this.error = e.code === 404 ? '服务端未启用分类扩展' : '加载失败，点这里重试';
       }

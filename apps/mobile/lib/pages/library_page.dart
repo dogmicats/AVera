@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
+import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../core/browse_options.dart';
 import '../core/models.dart';
@@ -27,14 +28,18 @@ class LibraryPage extends StatefulWidget {
   const LibraryPage({
     super.key,
     this.initialLibraryKey,
-    required this.onOpenAdvancedFilter,
-    required this.onOpenPlaylists,
+    this.userTagId,
+    this.userTagName,
+    this.onOpenAdvancedFilter,
+    this.onOpenPlaylists,
     this.onScrollDelta,
   });
 
   final String? initialLibraryKey;
-  final VoidCallback onOpenAdvancedFilter;
-  final VoidCallback onOpenPlaylists;
+  final int? userTagId;
+  final String? userTagName;
+  final VoidCallback? onOpenAdvancedFilter;
+  final VoidCallback? onOpenPlaylists;
   final ValueChanged<double>? onScrollDelta;
 
   @override
@@ -69,7 +74,15 @@ class _LibraryPageState extends State<LibraryPage> {
   int _total = 0;
   bool _loading = true;
   bool _loadingMore = false;
+  bool _userTagUnavailable = false;
   String _error = '';
+  int _loadSeq = 0;
+  String _loadedScopeKey = '';
+
+  bool get _isUserTagMode => (widget.userTagId ?? 0) > 0;
+
+  String _scopeKey(AveraAppState app) =>
+      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
 
   @override
   void initState() {
@@ -80,8 +93,52 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final app = AveraAppScope.of(context);
+    final nextScope = _scopeKey(app);
+    if (_loadedScopeKey.isEmpty) {
+      _loadedScopeKey = nextScope;
+      return;
+    }
+    if (_loadedScopeKey != nextScope) {
+      _loadedScopeKey = nextScope;
+      _loadSeq++;
+      _items = const [];
+      _total = 0;
+      _error = '';
+      _loadingMore = false;
+      if (_isUserTagMode) {
+        _loading = false;
+        _userTagUnavailable = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && Navigator.of(context).canPop()) {
+            Navigator.of(context).pop();
+          }
+        });
+      } else {
+        _userTagUnavailable = false;
+        _loading = app.isLoggedIn;
+        if (app.isLoggedIn) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _load(reset: true);
+          });
+        }
+      }
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant LibraryPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.userTagId != oldWidget.userTagId) {
+      _items = const [];
+      _total = 0;
+      _error = '';
+      _userTagUnavailable = false;
+      _load(reset: true);
+      return;
+    }
     if (widget.initialLibraryKey != oldWidget.initialLibraryKey &&
         widget.initialLibraryKey != null) {
       _libraryKey = widget.initialLibraryKey!;
@@ -91,6 +148,7 @@ class _LibraryPageState extends State<LibraryPage> {
 
   @override
   void dispose() {
+    _loadSeq++;
     _searchDebounce?.cancel();
     _scrollCtrl.dispose();
     super.dispose();
@@ -167,21 +225,33 @@ class _LibraryPageState extends State<LibraryPage> {
 
   Future<void> _load({required bool reset}) async {
     final app = AveraAppScope.of(context);
-    if (!app.isLoggedIn) {
-      setState(() => _loading = false);
+    final reqScope = _scopeKey(app);
+    _loadedScopeKey = reqScope;
+    if (!app.isLoggedIn || (_isUserTagMode && !app.api.hasAuth)) {
+      _loadSeq++;
+      setState(() {
+        _loading = false;
+        _loadingMore = false;
+        _items = const [];
+        _total = 0;
+        _userTagUnavailable = _isUserTagMode;
+      });
       return;
     }
-    if (_gachaMode) {
+    if (_gachaMode && !_isUserTagMode) {
       await _loadGacha(reset: reset);
       return;
     }
+    if (!reset && _loadingMore) return;
+    final reqSeq = ++_loadSeq;
     if (reset) {
       setState(() {
         _loading = _items.isEmpty;
+        _loadingMore = false;
+        _userTagUnavailable = false;
         _error = '';
       });
     } else {
-      if (_loadingMore) return;
       setState(() => _loadingMore = true);
     }
 
@@ -192,7 +262,9 @@ class _LibraryPageState extends State<LibraryPage> {
         'order': _order,
         'offset': '$offset',
         'limit': '36',
-        if (_libraryKey.isNotEmpty) 'library_key': _libraryKey,
+        if (_isUserTagMode) 'facet_kind': 'user_tag_id',
+        if (_isUserTagMode) 'facet_name': '${widget.userTagId}',
+        if (!_isUserTagMode && _libraryKey.isNotEmpty) 'library_key': _libraryKey,
         if (_keyword.isNotEmpty) 'q': _keyword,
         if (_fState.isNotEmpty) 'state': _fState,
         if (_fSub.isNotEmpty) 'sub': _fSub,
@@ -206,14 +278,44 @@ class _LibraryPageState extends State<LibraryPage> {
       };
       final page = await app.api.listCatalogItems(params);
       if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (reqSeq != _loadSeq ||
+          _scopeKey(curApp) != reqScope ||
+          !curApp.isLoggedIn) {
+        return;
+      }
       setState(() {
         _items = reset ? page.items : [..._items, ...page.items];
         _total = page.total;
         _loading = false;
         _loadingMore = false;
+        _userTagUnavailable = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (reqSeq != _loadSeq || _scopeKey(curApp) != reqScope) return;
+      if (_isUserTagMode &&
+          (e.statusCode == 401 || e.statusCode == 403 || e.statusCode == 404)) {
+        setState(() {
+          _items = const [];
+          _total = 0;
+          _error = '';
+          _userTagUnavailable = true;
+          _loading = false;
+          _loadingMore = false;
+        });
+        return;
+      }
+      setState(() {
+        _error = '请检查网络连接后重试';
+        _loading = false;
+        _loadingMore = false;
       });
     } catch (e) {
       if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (reqSeq != _loadSeq || _scopeKey(curApp) != reqScope) return;
       setState(() {
         _error = '$e';
         _loading = false;
@@ -463,21 +565,23 @@ class _LibraryPageState extends State<LibraryPage> {
               spacing: 8,
               runSpacing: 8,
               children: [
-                VelvetChip(
-                  label: '高级筛选 / 甄选',
-                  active: true,
-                  onTap: () {
-                    Navigator.of(ctx).pop();
-                    widget.onOpenAdvancedFilter();
-                  },
-                ),
-                VelvetChip(
-                  label: '智能片单 & 片段精选',
-                  onTap: () {
-                    Navigator.of(ctx).pop();
-                    widget.onOpenPlaylists();
-                  },
-                ),
+                if (widget.onOpenAdvancedFilter != null)
+                  VelvetChip(
+                    label: '高级筛选 / 甄选',
+                    active: true,
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      widget.onOpenAdvancedFilter?.call();
+                    },
+                  ),
+                if (widget.onOpenPlaylists != null)
+                  VelvetChip(
+                    label: '智能片单 & 片段精选',
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      widget.onOpenPlaylists?.call();
+                    },
+                  ),
                 for (final c in const [2, 3, 4])
                   VelvetChip(
                     label: '$c 列海报',
@@ -504,220 +608,219 @@ class _LibraryPageState extends State<LibraryPage> {
     final cols = app.preferences.gridColumns;
     final pinchScale = <double>[1.0];
 
-    return Material(
-      color: AveraTokens.bgRoot,
-      child: DynamicAmbientBackdrop(
-        child: Stack(
+    final content = DynamicAmbientBackdrop(
+      child: Stack(
         children: [
           // 1. Full-bleed Grid / Gacha Wall scrolling UNDER floating glass top bar (1:1 LibraryTab.ets)
           GestureDetector(
             onScaleStart: (_) => pinchScale[0] = 1.0,
             onScaleUpdate: (d) => pinchScale[0] = d.scale,
             onScaleEnd: (_) {
-              if (_gachaMode) {
+              if (_gachaMode && !_isUserTagMode) {
                 app.zoomStillColumns(pinchScale[0]);
               } else {
                 app.zoomGridColumns(pinchScale[0]);
               }
             },
-            child: _gachaMode
+            child: (_gachaMode && !_isUserTagMode)
                 ? _buildGachaBody(app, pal, barTopPad)
                 : _buildFilmGridBody(app, pal, cols, barTopPad),
           ),
 
           // 2. Floating SearchLayer directly beneath 46px header — ZERO grid jump! (1:1 LibraryTab.ets:484-527)
-          Positioned(
-            top: top + 50,
-            left: 10,
-            right: 12,
-            child: IgnorePointer(
-              ignoring: !_searchOpen,
-              child: AnimatedOpacity(
-                duration: Duration(milliseconds: _searchOpen ? 240 : 180),
-                opacity: _searchOpen ? 1 : 0,
-                child: AnimatedSlide(
-                  duration: Duration(milliseconds: _searchOpen ? 260 : 200),
-                  curve: Curves.easeOutCubic,
-                  offset: _searchOpen ? Offset.zero : const Offset(0, -0.25),
-                  child: GlassSearchBar(
-                    placeholder: '搜索番号 / 标题 / 演员 / 系列',
-                    boxH: 42,
-                    radius: 21,
-                    iconSize: 18,
-                    forceOpen: _searchOpen,
-                    onCommit: (kw) {
-                      _searchDebounce?.cancel();
-                      _searchDebounce = Timer(const Duration(milliseconds: 240), () {
-                        if (!mounted) return;
-                        _keyword = kw;
-                        _load(reset: true);
-                      });
-                    },
-                    onClosed: () {
-                      setState(() {
-                        _searchOpen = false;
-                        if (_keyword.isNotEmpty) {
-                          _keyword = '';
+          if (!_isUserTagMode)
+            Positioned(
+              top: top + 50,
+              left: 10,
+              right: 12,
+              child: IgnorePointer(
+                ignoring: !_searchOpen,
+                child: AnimatedOpacity(
+                  duration: Duration(milliseconds: _searchOpen ? 240 : 180),
+                  opacity: _searchOpen ? 1 : 0,
+                  child: AnimatedSlide(
+                    duration: Duration(milliseconds: _searchOpen ? 260 : 200),
+                    curve: Curves.easeOutCubic,
+                    offset: _searchOpen ? Offset.zero : const Offset(0, -0.25),
+                    child: GlassSearchBar(
+                      placeholder: '搜索番号 / 标题 / 演员 / 系列',
+                      boxH: 42,
+                      radius: 21,
+                      iconSize: 18,
+                      forceOpen: _searchOpen,
+                      onCommit: (kw) {
+                        _searchDebounce?.cancel();
+                        _searchDebounce = Timer(const Duration(milliseconds: 240), () {
+                          if (!mounted) return;
+                          _keyword = kw;
                           _load(reset: true);
-                        }
-                      });
-                    },
+                        });
+                      },
+                      onClosed: () {
+                        setState(() {
+                          _searchOpen = false;
+                          if (_keyword.isNotEmpty) {
+                            _keyword = '';
+                            _load(reset: true);
+                          }
+                        });
+                      },
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
 
-          // 3. Floating Single-Row 46px Glass Top Bar (1:1 LibraryTab.ets:437-829)
-          // Left block: `媒体库` + unboxed `‹ 库名 ›` (ZERO glass-on-glass!)
-          // Right side: 42x42 search sphere + 3 independent glass pills (`排序` / `筛选` / fixed 58px `抽卡`)
+          // 3. Floating Single-Row 46px Glass Top Bar
           Positioned(
             top: top + 4,
             left: 10,
             right: 10,
             height: 46,
-            child: Row(
-              children: [
-                Flexible(
-                  child: GlassBox(
-                    height: 46,
-                    radius: 23,
-                    padH: 10,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const PageTitle(text: '媒体库', fs: 19),
-                        const SizedBox(width: 2),
-                        GestureDetector(
-                          onTap: _canSwipeLib(app, -1) ? () => _cycleLibrary(app, -1) : null,
-                          behavior: HitTestBehavior.opaque,
-                          child: SizedBox(
-                            width: 14,
-                            height: 30,
-                            child: Transform.translate(
-                              offset: const Offset(0, -2.5),
-                              child: Center(
-                                child: Text(
-                                  '‹',
-                                  style: TextStyle(
-                                    fontSize: 19,
-                                    color: _canSwipeLib(app, -1)
-                                        ? const Color(0xD9FFFFFF)
-                                        : const Color(0x3DFFFFFF),
-                                    shadows: const [
-                                      Shadow(color: Color(0x59000000), blurRadius: 3, offset: Offset(0, 1)),
-                                    ],
+            child: _isUserTagMode
+                ? _buildUserTagTopBar(pal)
+                : Row(
+                    children: [
+                      Flexible(
+                        child: GlassBox(
+                          height: 46,
+                          radius: 23,
+                          padH: 10,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const PageTitle(text: '媒体库', fs: 19),
+                              const SizedBox(width: 2),
+                              GestureDetector(
+                                onTap: _canSwipeLib(app, -1) ? () => _cycleLibrary(app, -1) : null,
+                                behavior: HitTestBehavior.opaque,
+                                child: SizedBox(
+                                  width: 14,
+                                  height: 30,
+                                  child: Transform.translate(
+                                    offset: const Offset(0, -2.5),
+                                    child: Center(
+                                      child: Text(
+                                        '‹',
+                                        style: TextStyle(
+                                          fontSize: 19,
+                                          color: _canSwipeLib(app, -1)
+                                              ? const Color(0xD9FFFFFF)
+                                              : const Color(0x3DFFFFFF),
+                                          shadows: const [
+                                            Shadow(color: Color(0x59000000), blurRadius: 3, offset: Offset(0, 1)),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                          ),
-                        ),
-                        Flexible(
-                          child: GestureDetector(
-                            onTap: () => _openLibPicker(app),
-                            behavior: HitTestBehavior.opaque,
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(minWidth: 28, maxWidth: 82),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
-                                child: Text(
-                                  _currentLibName(app),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w500,
-                                    color: Colors.white,
-                                    shadows: kPillTextShadows,
+                              Flexible(
+                                child: GestureDetector(
+                                  onTap: () => _openLibPicker(app),
+                                  behavior: HitTestBehavior.opaque,
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(minWidth: 28, maxWidth: 82),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
+                                      child: Text(
+                                        _currentLibName(app),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w500,
+                                          color: Colors.white,
+                                          shadows: kPillTextShadows,
+                                        ),
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                          ),
-                        ),
-                        GestureDetector(
-                          onTap: _canSwipeLib(app, 1) ? () => _cycleLibrary(app, 1) : null,
-                          behavior: HitTestBehavior.opaque,
-                          child: SizedBox(
-                            width: 14,
-                            height: 30,
-                            child: Transform.translate(
-                              offset: const Offset(0, -2.5),
-                              child: Center(
-                                child: Text(
-                                  '›',
-                                  style: TextStyle(
-                                    fontSize: 19,
-                                    color: _canSwipeLib(app, 1)
-                                        ? const Color(0xD9FFFFFF)
-                                        : const Color(0x3DFFFFFF),
-                                    shadows: const [
-                                      Shadow(color: Color(0x59000000), blurRadius: 3, offset: Offset(0, 1)),
-                                    ],
+                              GestureDetector(
+                                onTap: _canSwipeLib(app, 1) ? () => _cycleLibrary(app, 1) : null,
+                                behavior: HitTestBehavior.opaque,
+                                child: SizedBox(
+                                  width: 14,
+                                  height: 30,
+                                  child: Transform.translate(
+                                    offset: const Offset(0, -2.5),
+                                    child: Center(
+                                      child: Text(
+                                        '›',
+                                        style: TextStyle(
+                                          fontSize: 19,
+                                          color: _canSwipeLib(app, 1)
+                                              ? const Color(0xD9FFFFFF)
+                                              : const Color(0x3DFFFFFF),
+                                          shadows: const [
+                                            Shadow(color: Color(0x59000000), blurRadius: 3, offset: Offset(0, 1)),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
+                            ],
                           ),
                         ),
-                      ],
-                    ),
+                      ),
+                      const SizedBox(width: 5),
+                      GlassIconButton(
+                        icon: Icons.search_rounded,
+                        size: 40,
+                        iconSize: 18,
+                        radius: 20,
+                        active: _searchOpen,
+                        onTap: () => setState(() => _searchOpen = !_searchOpen),
+                      ),
+                      const SizedBox(width: 5),
+                      GlassCapsule(
+                        label: _sortCustom ? _sortLabel() : '排序',
+                        active: _sortCustom,
+                        fontSize: 13,
+                        padH: 8,
+                        padV: 7,
+                        radius: 16,
+                        maxWidth: 74,
+                        onTap: _openSortSheet,
+                      ),
+                      const SizedBox(width: 5),
+                      GlassCapsule(
+                        label: '筛选',
+                        active: _filterCount > 0,
+                        badgeCount: _filterCount,
+                        fontSize: 13,
+                        padH: 8,
+                        padV: 7,
+                        radius: 16,
+                        onTap: _openFilterSheet,
+                      ),
+                      const SizedBox(width: 5),
+                      // Fixed width 56px so `抽卡` <-> `抽卡中` NEVER jumps layout! (1:1 LibraryTab.ets:807-829)
+                      GlassCapsule(
+                        label: _gachaMode ? '抽卡中' : '抽卡',
+                        active: _gachaMode,
+                        width: 56,
+                        fontSize: 13,
+                        padH: 4,
+                        padV: 7,
+                        radius: 16,
+                        onTap: () {
+                          setState(() => _gachaMode = !_gachaMode);
+                          _load(reset: true);
+                        },
+                      ),
+                    ],
                   ),
-                ),
-                const SizedBox(width: 5),
-                GlassIconButton(
-                  icon: Icons.search_rounded,
-                  size: 40,
-                  iconSize: 18,
-                  radius: 20,
-                  active: _searchOpen,
-                  onTap: () => setState(() => _searchOpen = !_searchOpen),
-                ),
-                const SizedBox(width: 5),
-                GlassCapsule(
-                  label: _sortCustom ? _sortLabel() : '排序',
-                  active: _sortCustom,
-                  fontSize: 13,
-                  padH: 8,
-                  padV: 7,
-                  radius: 16,
-                  maxWidth: 74,
-                  onTap: _openSortSheet,
-                ),
-                const SizedBox(width: 5),
-                GlassCapsule(
-                  label: '筛选',
-                  active: _filterCount > 0,
-                  badgeCount: _filterCount,
-                  fontSize: 13,
-                  padH: 8,
-                  padV: 7,
-                  radius: 16,
-                  onTap: _openFilterSheet,
-                ),
-                const SizedBox(width: 5),
-                // Fixed width 56px so `抽卡` <-> `抽卡中` NEVER jumps layout! (1:1 LibraryTab.ets:807-829)
-                GlassCapsule(
-                  label: _gachaMode ? '抽卡中' : '抽卡',
-                  active: _gachaMode,
-                  width: 56,
-                  fontSize: 13,
-                  padH: 4,
-                  padV: 7,
-                  radius: 16,
-                  onTap: () {
-                    setState(() => _gachaMode = !_gachaMode);
-                    _load(reset: true);
-                  },
-                ),
-              ],
-            ),
           ),
 
           // 4. Bottom-right floating 46x46 glass SwipeOrb (1:1 LibraryTab.ets:415-435 & 944-977)
-          if (!_gachaMode && !_searchOpen)
+          if (!_isUserTagMode && !_gachaMode && !_searchOpen)
             Positioned(
               right: 16,
               bottom: AveraTokens.bottomSafe + 6,
@@ -751,13 +854,90 @@ class _LibraryPageState extends State<LibraryPage> {
             ),
         ],
       ),
-    ),
+    );
+
+    if (_isUserTagMode) {
+      return Scaffold(
+        backgroundColor: AveraTokens.bgRoot,
+        body: content,
+      );
+    }
+    return Material(
+      color: AveraTokens.bgRoot,
+      child: content,
+    );
+  }
+
+  Widget _buildUserTagTopBar(AveraPalette pal) {
+    final tagLabel = (widget.userTagName ?? '').trim();
+    final title = tagLabel.isNotEmpty ? tagLabel : '我的标签';
+    return Row(
+      children: [
+        const GlassBack(scrim: false),
+        const SizedBox(width: 6),
+        Expanded(
+          child: GlassBox(
+            height: 46,
+            radius: 23,
+            padH: 12,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.label_outline_rounded, size: 15, color: pal.ink),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: AveraTokens.textPrimary,
+                      shadows: kPillTextShadows,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(width: 6),
+        GlassCapsule(
+          label: _sortCustom ? _sortLabel() : '排序',
+          active: _sortCustom,
+          fontSize: 12.5,
+          padH: 8,
+          padV: 7,
+          radius: 16,
+          maxWidth: 74,
+          onTap: _openSortSheet,
+        ),
+        const SizedBox(width: 5),
+        GlassCapsule(
+          label: '筛选',
+          active: _filterCount > 0,
+          badgeCount: _filterCount,
+          fontSize: 12.5,
+          padH: 8,
+          padV: 7,
+          radius: 16,
+          onTap: _openFilterSheet,
+        ),
+      ],
     );
   }
 
   Widget _buildFilmGridBody(AveraAppState app, AveraPalette pal, int cols, double topPad) {
     if (_loading) {
       return const Center(child: CircularProgressIndicator());
+    }
+    if (_isUserTagMode && _userTagUnavailable) {
+      return const AveraEmptyState(
+        icon: Icons.lock_outline_rounded,
+        title: '当前账号暂不可查看该标签',
+        subtitle: '请确认已登录对应账号，或确认服务端已支持个人标签。',
+      );
     }
     if (_error.isNotEmpty && _items.isEmpty) {
       return AveraEmptyState(
@@ -770,9 +950,13 @@ class _LibraryPageState extends State<LibraryPage> {
     }
     if (_items.isEmpty) {
       return AveraEmptyState(
-        icon: Icons.filter_alt_off_rounded,
-        title: _keyword.isNotEmpty ? '没有找到「$_keyword」' : '暂无符合条件的影片',
-        subtitle: _filterCount > 0 ? '尝试清除部分筛选条件' : '请在服务端扫描媒体目录后下拉刷新',
+        icon: _isUserTagMode ? Icons.bookmark_border_rounded : Icons.filter_alt_off_rounded,
+        title: _isUserTagMode
+            ? (_filterCount > 0 ? '暂无符合条件的影片' : '该标签下暂无影片')
+            : (_keyword.isNotEmpty ? '没有找到「$_keyword」' : '暂无符合条件的影片'),
+        subtitle: _filterCount > 0
+            ? '尝试清除部分筛选条件'
+            : (_isUserTagMode ? '可能已从影片移除了这个私有标签' : '请在服务端扫描媒体目录后下拉刷新'),
         actionLabel: _filterCount > 0 ? '重置筛选' : '刷新',
         onAction: () {
           if (_filterCount > 0) {
@@ -814,11 +998,17 @@ class _LibraryPageState extends State<LibraryPage> {
           return PosterCard(
             item: item,
             showDate: true,
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => DetailPage(canonicalKey: item.canonicalKey, previewItem: item),
-              ),
-            ),
+            onTap: () => Navigator.of(context)
+                .push(
+                  MaterialPageRoute(
+                    builder: (_) => DetailPage(canonicalKey: item.canonicalKey, previewItem: item),
+                  ),
+                )
+                .then((_) {
+              if (mounted && _isUserTagMode) {
+                _load(reset: true);
+              }
+            }),
           );
         },
       ),

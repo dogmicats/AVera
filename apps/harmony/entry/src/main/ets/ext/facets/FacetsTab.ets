@@ -160,6 +160,13 @@ export struct FacetsTab {
     }
   }
 
+  @StorageProp('averaPersonalTagChange') @Watch('onPersonalTagChange') tagChange: number = 0;
+  private onPersonalTagChange(): void {
+    FAC_CACHE.delete('user_tag');
+    FAC_TOTAL.delete('user_tag');
+    if (this.kind === 'user_tag') { this.onRefresh(); }
+  }
+
   onRefresh(): void {
     if (!this.useCurrentAccount()) {
       this.reload();
@@ -1157,7 +1164,8 @@ export struct FacetsTab {
               .fontColor(Theme.TEXT_DIM)
             Text(this.keyword.length > 0
               ? '换个关键字试试'
-              : (this.onlyFav ? '点卡片右下角的小心心收藏这个分类' : '先去媒体库刮削几部影片'))
+              : (this.onlyFav ? '点卡片右下角的小心心收藏这个分类'
+                : (this.kind === 'user_tag' ? '去影片详情，点「我的标签 ＋」给影片加上你的标签' : '先去媒体库刮削几部影片')))
               .fontSize(11)
               .fontColor(Theme.TEXT_FAINT)
           }
@@ -1174,7 +1182,7 @@ export struct FacetsTab {
                   this.Cell(f)
                 }
               }
-            }, (f: FacetItem) => `facet-${this.kind}-${f.id}-${f.name}-${f.isFavorite ? 1 : 0}` +
+            }, (f: FacetItem) => `facet-${this.kind}-${f.id}-${f.name}-${f.count}-${f.isFavorite ? 1 : 0}` +
               `-${this.selecting ? 1 : 0}${this.isPicked(f.id) ? 1 : 0}` +
               `-${this.kind === 'plot' && f.cover !== undefined && f.cover !== null ? f.cover : (f.cover === undefined || f.cover === null || f.cover.length === 0 ? '0' : '1')}`)
 

@@ -28,7 +28,8 @@ import { FileDeleteRow } from '../ext/ldel/FileDeleteRow';
 import { ActorChips } from '../ext/actors/ActorChips';
 import { addWatchLater, removeWatchLater } from '../ext/watchlater/WatchLaterApi';
 import { FacetTagChips, SeriesCard } from '../ext/facets/ItemFacetBlocks';
-import { ItemFacets, emptyItemFacets, safeItemFacets } from '../ext/facets/FacetTypes';
+import { FacetItem, ItemFacets, emptyItemFacets, safeItemFacets } from '../ext/facets/FacetTypes';
+import { PersonalTags } from '../ext/facets/PersonalTags';
 import { HighlightStrip } from '../ext/highlights/HighlightStrip';
 import { MarkBadges } from '../view/MarkBadges';
 import { CollectionSheet } from '../ext/collections/CollectionSheet';
@@ -103,6 +104,7 @@ export struct DetailPage {
   /** 「从横屏转回竖屏」时高亮评分区（第 3 条：不弹窗）。 */
   @State rateHint: boolean = false;
   @State facets: ItemFacets = emptyItemFacets();
+  @State personalSessionSig: number = 0;
   /** 本片已选字幕（SubtitleBlock 双向绑定；服务端另有一份 choice，播放器据此自动套用）。 */
   @State subChosenId: string = '';
   @State streams: StreamItem[] = [];
@@ -1071,6 +1073,7 @@ export struct DetailPage {
     if (!this.embedded) {
       setPageFullScreen(getContext(this), true);
     }
+    this.personalSessionSig = this.personalSessionSig + 1;
     this.activateDetailFocus();
     // 重新回到前台（例如从相似影片的二级详情页返回）：恢复本页对 PlaySession 的回调归属
     if (this.myHandoff !== undefined) {
@@ -1608,6 +1611,21 @@ export struct DetailPage {
       const e = err as BusinessError;
       console.error(`[amane] item similar: ${e.code} ${e.message}`);
     }
+  }
+
+  private syncPersonalTags(items: FacetItem[]): void {
+    const next: ItemFacets = {
+      id: this.facets.id,
+      prefix: this.facets.prefix,
+      series: this.facets.series,
+      studio: this.facets.studio,
+      publisher: this.facets.publisher,
+      tags: this.facets.tags,
+      user_tags: items,
+      directors: this.facets.directors
+    };
+    this.facets = next;
+    this.applyPendingFromFacets(next);
   }
 
   private async loadFacets(): Promise<void> {
@@ -3403,25 +3421,48 @@ export struct DetailPage {
                   .margin({ top: 14 })
                 }
 
-                // 标签
-                if (AppConfig.ENABLE_FACETS
-                  && (this.facets.tags.length > 0 || this.facets.user_tags.length > 0
-                    || this.facets.directors.length > 0)) {
+                // 标签（原私签药丸位常驻我的标签，避免两处重复）
+                if (AppConfig.ENABLE_FACETS) {
                   FacetTagChips({
+                    metaId: this.detail.id > 0 ? this.detail.id : this.metaId,
+                    sessionSig: this.personalSessionSig,
                     tags: this.facets.tags,
                     userTags: this.facets.user_tags,
                     directors: this.facets.directors,
                     studio: this.facets.studio,
-                    prefix: this.facets.prefix
+                    prefix: this.facets.prefix,
+                    onUserTagsChanged: (items: FacetItem[]) => {
+                      this.syncPersonalTags(items);
+                    }
                   })
-                } else if (this.detail.tags.length > 0) {
-                  Flex({ wrap: FlexWrap.Wrap }) {
-                    ForEach(this.detail.tags, (tag: string) => {
-                      this.Chip(tag)
-                    }, (tag: string) => `tag-${tag}`)
+                  if (this.facets.tags.length === 0 && this.facets.directors.length === 0
+                    && this.detail.tags.length > 0) {
+                    Flex({ wrap: FlexWrap.Wrap }) {
+                      ForEach(this.detail.tags, (tag: string) => {
+                        this.Chip(tag)
+                      }, (tag: string) => `tag-${tag}`)
+                    }
+                    .width('100%')
+                    .margin({ top: 10 })
                   }
-                  .width('100%')
-                  .margin({ top: 14 })
+                } else {
+                  PersonalTags({
+                    metaId: this.detail.id > 0 ? this.detail.id : this.metaId,
+                    sessionSig: this.personalSessionSig,
+                    standalone: true,
+                    onTagsChanged: (items: FacetItem[]) => {
+                      this.syncPersonalTags(items);
+                    }
+                  })
+                  if (this.detail.tags.length > 0) {
+                    Flex({ wrap: FlexWrap.Wrap }) {
+                      ForEach(this.detail.tags, (tag: string) => {
+                        this.Chip(tag)
+                      }, (tag: string) => `tag-${tag}`)
+                    }
+                    .width('100%')
+                    .margin({ top: 14 })
+                  }
                 }
 
                 // 相似影片

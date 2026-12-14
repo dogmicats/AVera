@@ -211,3 +211,15 @@
 - 05 · 演员翻面素材　旧翻面截图用四对空地址代表剧照，新版会剔除，采用真实解码的几何样本，保留原翻牌断言并增加全失效检查。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/test/live_and_visual_audit_test.dart`。
 
 - 05 · 热门短剧移动端　对照 Web 双来源服务、首页已有发现及原生路由，按剧与分集区分追更与留池，不代人外发。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/pages/ShortDramaPage.ets`、`apps/mobile/lib/pages/short_drama_page.dart`、`apps/harmony/entry/src/main/ets/pages/HomeTab.ets`、`apps/mobile/lib/pages/home_page.dart`、`apps/harmony/entry/src/main/resources/base/profile/main_pages.json`。
+
+- 05 · 移动端个人标签回归　同名公开标签、单用户收回、切号丢弃、旧服务权限受限和窄屏放大覆盖。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/test/personal_tags_test.dart`。
+
+- 05 · 创作者多图原生端　把用户认可的站外多图与片库创作者体验接在同处，来源区分、权限和失败回退。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/pages/CreatorsPage.ets`、`apps/mobile/lib/pages/creators_page.dart`、`apps/harmony/entry/src/main/ets/pages/HomeTab.ets`、`apps/mobile/lib/pages/home_page.dart`、`apps/harmony/entry/src/main/resources/base/profile/main_pages.json`。
+
+- 05 · 短剧多源对账　多份线索不等同于多集，普通用户与管理端分别走通，延用 Web 的候选和落池边界。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/web/src/components/media/ShortDramaView.tsx`、`apps/mobile/test/short_drama_test.dart`。
+
+- 05 · 返回私签牌墙　鸿蒙设备实测个人卡片摘签后服务返回1但退回仍列2，按签变更刷新，保留未改时滚动。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/ext/facets/FacetPage.ets`、`apps/harmony/entry/src/main/ets/common/Store.ets`。
+
+- 05 · 标签计数联动　追加私签变动计数通知，不带标签名字，原待下载变动处理保持不变。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/harmony/entry/src/main/ets/ext/facets/FacetsTab.ets`。
+
+- 05 · 仅由用户打开短剧来源　网页线索只给用户点按打开，与 Web 对齐，系统浏览器隔离，禁止自动打开或把站外页面当订阅资源。同一主线、公共件与独占锁沿上，前端由 Neon 在隔离副本，主线整合复测。登记 `apps/mobile/pubspec.yaml`、`apps/mobile/pubspec.lock`。

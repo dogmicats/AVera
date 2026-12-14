@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../core/api_client.dart';
 import '../core/app_state.dart';
 import '../core/models.dart';
 import '../theme/avera_theme.dart';
@@ -11,6 +12,7 @@ import '../widgets/plot_wall.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/stills_wall.dart';
 import 'detail_page.dart';
+import 'library_page.dart';
 
 /// Top-Level Tab #4: Discovery Hub (发现)
 ///
@@ -51,6 +53,14 @@ class _DiscoverPageState extends State<DiscoverPage> {
   // Facets
   String _facetKind = 'tag';
   List<FacetItem> _facets = const [];
+  int _facetSeq = 0;
+  bool _facetLoading = false;
+  bool _facetHidden = false;
+  String _facetError = '';
+  String _loadedScopeKey = '';
+
+  String _scopeKey(AveraAppState app) =>
+      '${app.isLoggedIn ? 1 : 0}|${app.displayName}|${app.api.sessionKey}';
 
   // Subscription Pool + Radar
   String _poolChannel = '';
@@ -70,7 +80,32 @@ class _DiscoverPageState extends State<DiscoverPage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final app = AveraAppScope.of(context);
+    final nextScope = _scopeKey(app);
+    if (_loadedScopeKey.isEmpty) {
+      _loadedScopeKey = nextScope;
+      return;
+    }
+    if (_loadedScopeKey != nextScope) {
+      _loadedScopeKey = nextScope;
+      _facetSeq++;
+      _facets = const [];
+      _facetLoading = false;
+      _facetHidden = false;
+      _facetError = '';
+      if (app.isLoggedIn) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _loadCurrentSegment();
+        });
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    _facetSeq++;
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -153,15 +188,116 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   Future<void> _loadFacets() async {
     final app = AveraAppScope.of(context);
-    try {
-      final res = await app.api.getJson('/api/v1/facets/$_facetKind', query: {'limit': '48'});
-      final raw = ((res['items'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
+    final reqScope = _scopeKey(app);
+    _loadedScopeKey = reqScope;
+    final reqKind = _facetKind;
+    final reqSeq = ++_facetSeq;
+
+    if (!app.isLoggedIn || (reqKind == 'user_tag' && !app.api.hasAuth)) {
       if (mounted) {
         setState(() {
-          _facets = raw.map((m) => FacetItem.fromJson(m, fallbackKind: _facetKind)).toList();
+          _facets = const [];
+          _facetLoading = false;
+          _facetHidden = reqKind == 'user_tag';
+          _facetError = '';
         });
       }
-    } catch (_) {}
+      return;
+    }
+
+    if (mounted) {
+      setState(() {
+        _facetLoading = true;
+        _facetHidden = false;
+        _facetError = '';
+      });
+    }
+
+    try {
+      final res = await app.api.getJson('/api/v1/facets/$reqKind', query: {'limit': '48'});
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (reqSeq != _facetSeq ||
+          _facetKind != reqKind ||
+          _scopeKey(curApp) != reqScope ||
+          !curApp.isLoggedIn) {
+        return;
+      }
+      final raw = ((res['items'] as List?) ?? const []).whereType<Map<String, dynamic>>().toList();
+      final parsed = <FacetItem>[];
+      final seenIds = <int>{};
+      for (final m in raw) {
+        final item = FacetItem.fromJson(m, fallbackKind: reqKind);
+        if (reqKind == 'user_tag') {
+          if (item.id <= 0 || item.name.trim().isEmpty || !seenIds.add(item.id)) {
+            continue;
+          }
+        }
+        parsed.add(item);
+      }
+      setState(() {
+        _facets = parsed;
+        _facetLoading = false;
+        _facetHidden = false;
+        _facetError = '';
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (reqSeq != _facetSeq ||
+          _facetKind != reqKind ||
+          _scopeKey(curApp) != reqScope) {
+        return;
+      }
+      if (reqKind == 'user_tag' &&
+          (e.statusCode == 401 || e.statusCode == 403 || e.statusCode == 404)) {
+        setState(() {
+          _facets = const [];
+          _facetLoading = false;
+          _facetHidden = true;
+          _facetError = '';
+        });
+        return;
+      }
+      setState(() {
+        _facets = const [];
+        _facetLoading = false;
+        _facetHidden = false;
+        _facetError = '加载失败，请稍后重试';
+      });
+    } catch (_) {
+      if (!mounted) return;
+      final curApp = AveraAppScope.of(context);
+      if (reqSeq != _facetSeq ||
+          _facetKind != reqKind ||
+          _scopeKey(curApp) != reqScope) {
+        return;
+      }
+      setState(() {
+        _facets = const [];
+        _facetLoading = false;
+        _facetHidden = false;
+        _facetError = '请检查网络连接后重试';
+      });
+    }
+  }
+
+  void _openUserTagLibrary(FacetItem facet) {
+    if (facet.id <= 0) return;
+    Navigator.of(context)
+        .push(
+          MaterialPageRoute(
+            builder: (_) => LibraryPage(
+              userTagId: facet.id,
+              userTagName: facet.name,
+            ),
+          ),
+        )
+        .then((_) {
+      if (mounted && _seg == 4 && _facetKind == 'user_tag') {
+        _loadFacets();
+      }
+    });
   }
 
   Future<void> _loadPoolAndRadar() async {
@@ -905,65 +1041,134 @@ class _DiscoverPageState extends State<DiscoverPage> {
 
   Widget _buildFacets() {
     final pal = AveraThemeScope.paletteOf(context);
-    const kinds = [('tag', '标签'), ('series', '系列'), ('director', '导演'), ('studio', '片商')];
+    const kinds = [
+      ('tag', '标签'),
+      ('user_tag', '我的标签'),
+      ('series', '系列'),
+      ('director', '导演'),
+      ('studio', '片商'),
+    ];
+    final isUserTag = _facetKind == 'user_tag';
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 2.0);
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, AveraTokens.bottomSafe),
       children: [
-        Row(
-          children: kinds.map((k) {
-            return Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: GlassCapsule(
-                label: k.$2,
-                active: _facetKind == k.$1,
-                fontSize: 12,
-                onTap: () {
-                  setState(() => _facetKind = k.$1);
-                  _loadFacets();
-                },
-              ),
-            );
-          }).toList(),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: kinds.map((k) {
+              return Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: GlassCapsule(
+                  label: k.$2,
+                  active: _facetKind == k.$1,
+                  fontSize: 12,
+                  onTap: () {
+                    if (_facetKind == k.$1 && !_facetLoading && _facetError.isEmpty) {
+                      return;
+                    }
+                    setState(() {
+                      _facetKind = k.$1;
+                      _facets = const [];
+                      _facetError = '';
+                      _facetHidden = false;
+                      _facetLoading = true;
+                    });
+                    _loadFacets();
+                  },
+                ),
+              );
+            }).toList(),
+          ),
         ),
         const SizedBox(height: 12),
-        if (_facets.isEmpty)
-          const AveraEmptyState(icon: Icons.category_outlined, title: '当前分类暂无条目')
+        if (_facetLoading)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 42),
+            child: Center(child: CircularProgressIndicator(color: pal.accent)),
+          )
+        else if (_facetError.isNotEmpty)
+          AveraEmptyState(
+            icon: Icons.error_outline_rounded,
+            title: isUserTag ? '我的标签加载失败' : '分类加载失败',
+            subtitle: _facetError,
+            actionLabel: '重试',
+            onAction: _loadFacets,
+          )
+        else if (isUserTag && _facetHidden)
+          const AveraEmptyState(
+            icon: Icons.lock_outline_rounded,
+            title: '当前账号暂不可用我的标签',
+            subtitle: '请使用正式账号登录，或确认服务端已支持个人标签。',
+          )
+        else if (_facets.isEmpty)
+          isUserTag
+              ? const AveraEmptyState(
+                  icon: Icons.bookmark_border_rounded,
+                  title: '还没有我的标签',
+                  subtitle: '在影片详情页点「我的标签 ＋」即可添加仅自己可见的私有标签。',
+                )
+              : const AveraEmptyState(icon: Icons.category_outlined, title: '当前分类暂无条目')
         else
-          GridView.builder(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            itemCount: _facets.length,
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 3,
-              crossAxisSpacing: 8,
-              mainAxisSpacing: 8,
-              childAspectRatio: 1.85,
-            ),
-            itemBuilder: (_, i) {
-              final f = _facets[i];
-              return Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                decoration: BoxDecoration(
-                  color: pal.card,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: AveraTokens.stroke),
+          LayoutBuilder(
+            builder: (_, constraints) {
+              final cols = (constraints.maxWidth < 360 || textScale >= 1.35) ? 2 : 3;
+              final tileH = (58 * textScale).clamp(58.0, 98.0);
+              return GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: _facets.length,
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: cols,
+                  crossAxisSpacing: 8,
+                  mainAxisSpacing: 8,
+                  mainAxisExtent: tileH,
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      f.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AveraTokens.textPrimary),
+                itemBuilder: (_, i) {
+                  final f = _facets[i];
+                  final canOpenUserTag = isUserTag && f.id > 0;
+                  final card = Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: pal.card,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: canOpenUserTag
+                            ? pal.ink.withValues(alpha: 0.34)
+                            : AveraTokens.stroke,
+                      ),
                     ),
-                    Text(
-                      '${f.count} 部',
-                      style: const TextStyle(fontSize: 10, color: AveraTokens.textFaint),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          f.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: AveraTokens.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '${f.count} 部',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 10, color: AveraTokens.textFaint),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
+                  );
+                  if (!canOpenUserTag) return card;
+                  return GestureDetector(
+                    onTap: () => _openUserTagLibrary(f),
+                    behavior: HitTestBehavior.opaque,
+                    child: card,
+                  );
+                },
               );
             },
           ),

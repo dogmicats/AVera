@@ -124,6 +124,13 @@ export class Store {
   libraries: LibraryInfo[] = [];
   favIds: Set<number> = new Set<number>();
   facetDirty: boolean = false;
+  private personalTagChange: number = 0;
+
+  notePersonalTagChange(): void {
+    this.personalTagChange++;
+    AppStorage.setOrCreate('averaPersonalTagChange', this.personalTagChange);
+  }
+
   itemRemoved: boolean = false;
   coverDirty: boolean = false;
   private detailCache: Map<number, ItemDetail> = new Map<number, ItemDetail>();

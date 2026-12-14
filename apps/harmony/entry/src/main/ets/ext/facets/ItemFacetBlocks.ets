@@ -2,6 +2,7 @@ import { router } from '@kit.ArkUI';
 import { Store } from '../../common/Store';
 import { Theme } from '../../common/Theme';
 import { FacetItem, emptyFacet, FacetParams, PrefixParams, facetLabel } from './FacetTypes';
+import { PersonalTags } from './PersonalTags';
 import { SectionHead } from '../../view/SectionHead';
 
 /** @Prop 的默认值必须是完整字面量：FacetItem 新增字段时只改这里，别散落在组件里。 */
@@ -138,6 +139,8 @@ export struct SeriesCard {
  */
 @Component
 export struct FacetTagChips {
+  @Prop metaId: number = 0;
+  @Prop sessionSig: number = 0;
   @Prop tags: FacetItem[] = [];
   @Prop userTags: FacetItem[] = [];
   @Prop directors: FacetItem[] = [];
@@ -145,6 +148,17 @@ export struct FacetTagChips {
   @Prop studio: FacetItem = emptyFacet();
   /** 本部番号的前缀；非空时给一个「同番号前缀」标签。 */
   @Prop prefix: string = '';
+  onUserTagsChanged: (items: FacetItem[]) => void = (_items: FacetItem[]) => {};
+  @State personalVisible: boolean = false;
+
+  private hasTagSection(): boolean {
+    const hasPersonal: boolean = this.metaId > 0 ? this.personalVisible : this.userTags.length > 0;
+    return hasPersonal || this.tags.length > 0 || this.directors.length > 0;
+  }
+
+  private hasSourceSection(): boolean {
+    return this.studio.id > 0 || this.prefix.length > 0;
+  }
 
   private openPrefix(): void {
     if (this.prefix.length === 0) {
@@ -187,11 +201,25 @@ export struct FacetTagChips {
   }
 
   build() {
-    Column({ space: 12 }) {
+    Column({ space: this.hasTagSection() || this.hasSourceSection() ? 12 : 0 }) {
       // 分区总标题（2.6.1.23）：这块原来只有「标签 / 导演」两个子标签，没有自己的头，
       // 夹在带竖标的其它块之间会显得「没头没尾」—— 用户点名的三个标题之一。
-      SectionHead({ title: '标签' })
-      if (this.userTags.length > 0) {
+      if (this.hasTagSection()) {
+        SectionHead({ title: '标签' })
+      }
+      if (this.metaId > 0) {
+        PersonalTags({
+          metaId: this.metaId,
+          sessionSig: this.sessionSig,
+          onVisibilityChange: (visible: boolean) => {
+            this.personalVisible = visible;
+          },
+          onTagsChanged: (items: FacetItem[]) => {
+            this.onUserTagsChanged(items);
+          }
+        })
+          .visibility(this.personalVisible ? Visibility.Visible : Visibility.None)
+      } else if (this.userTags.length > 0) {
         this.Group(facetLabel('user_tag'), 'user_tag', this.userTags)
       }
       if (this.tags.length > 0) {
@@ -203,7 +231,7 @@ export struct FacetTagChips {
       }
       // 制片厂 / 同番号前缀：和标签同一套小标签样式，放在标签栏最下面。
       // 这两个是「这部片从哪来、还有哪些同编号的」，性质与标签不同，但入口就在这里最顺手。
-      if (this.studio.id > 0 || this.prefix.length > 0) {
+      if (this.hasSourceSection()) {
         Column({ space: 6 }) {
           SectionHead({ title: '出处' })
           Flex({ wrap: FlexWrap.Wrap }) {
@@ -241,6 +269,6 @@ export struct FacetTagChips {
     .width('100%')
     // 左对齐（2.6.1.23）：不加这行时 Column 默认居中，分区标题的竖标会跑到屏幕中间
     .alignItems(HorizontalAlign.Start)
-    .margin({ top: 14 })
+    .margin({ top: this.hasTagSection() || this.hasSourceSection() ? 14 : 0 })
   }
 }

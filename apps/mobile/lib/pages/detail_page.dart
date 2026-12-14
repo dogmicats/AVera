@@ -14,9 +14,11 @@ import '../widgets/ambient_backdrop.dart';
 import '../widgets/fx.dart';
 import '../widgets/glass_kit.dart';
 import '../widgets/mark_badges.dart';
+import '../widgets/personal_tags.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/stills_wall.dart';
 import 'image_viewer_page.dart';
+import 'library_page.dart';
 import 'player_page.dart';
 
 /// Core Page #3: Film Detail Page (1:1 fidelity to amane-hap DetailPage.ets + DESIGN_UI_RULES §2.1).
@@ -750,6 +752,18 @@ class _DetailPageState extends State<DetailPage> {
     return 'ultimate';
   }
 
+  void _openPersonalTag(PersonalTagItem tag) {
+    if (tag.id <= 0) return;
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => LibraryPage(
+          userTagId: tag.id,
+          userTagName: tag.name,
+        ),
+      ),
+    );
+  }
+
   void _openStoryMode() {
     final d = _detail;
     if (d == null || d.item.id <= 0) return;
@@ -1392,6 +1406,13 @@ class _DetailPageState extends State<DetailPage> {
                                         .toList(),
                                   ),
                                 ],
+
+                                // Personal tags (account-private, independent from source tags)
+                                if (_currentItemId > 0)
+                                  PersonalTagsSection(
+                                    itemId: _currentItemId,
+                                    onOpenTag: _openPersonalTag,
+                                  ),
 
                                 // Tags chips
                                 if ((item?.tags.isNotEmpty ?? false)) ...[
